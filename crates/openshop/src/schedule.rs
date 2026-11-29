@@ -167,7 +167,7 @@ impl<'a> SchedulingProblem<'a> {
         let mut improved_commitment = false;
         while options.time_limit - started.elapsed().as_secs_f64() > 0.01 {
             let remaining = options.time_limit - started.elapsed().as_secs_f64();
-            let proposal = match crate::commitment::propose(
+            let mut proposal = match crate::commitment::propose(
                 self,
                 best.as_ref().or(reference.as_ref()),
                 &excluded,
@@ -191,6 +191,15 @@ impl<'a> SchedulingProblem<'a> {
                 break;
             }
             budget.max_iterations = options.max_iterations.min(200);
+            if let Some(incumbent) = &best
+                && (proposal.grid != incumbent.grid
+                    || proposal.routing_grid != incumbent.routing_grid)
+            {
+                // Retain numerical resolution across changes in commitment.
+                // The proposed flows still initialize a new nonlinear dispatch.
+                proposal = proposal.on_grid(&incumbent.grid)?.into_owned();
+                proposal.routing_grid.clone_from(&incumbent.routing_grid);
+            }
             let physical_start = if initial.is_some() && dispatched.len() == 1 {
                 best.as_ref()
                     .or(reference.as_ref())
