@@ -296,7 +296,32 @@ impl SchedulingProblem<'_> {
                 let feasible = physical.as_ref().is_some_and(|s| s.validation.feasible)
                     && projected.as_ref().is_some_and(|p| p.controls == controls);
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
-                current = if feasible {
+                let revenue =
+                    if !feasible && !polished && projected.is_some() && budget.time_limit > 0.02 {
+                        // The water and pressure equations already have a reconstructed
+                        // start. Let revenue guide the first correction of operating
+                        // limits, retaining time for recovery and finer replay.
+                        let mut trial = budget.clone();
+                        trial.time_limit /= 2.;
+                        match problem.dispatch_with_objective(
+                            controls.clone(),
+                            projected.as_ref(),
+                            &trial,
+                            backend,
+                            DispatchObjective::Revenue,
+                        ) {
+                            Ok(result) if result.validation.feasible => Some(result),
+                            Ok(_) | Err(Error::Solver(_)) => None,
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        None
+                    };
+                budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
+                current = if revenue.is_some() {
+                    polished = true;
+                    revenue
+                } else if feasible {
                     physical
                 } else if budget.time_limit > 0.01 {
                     // Restore the water plan before optimizing revenue or
@@ -408,6 +433,15 @@ impl SchedulingProblem<'_> {
             result.validation.feasible = false;
             if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
                 return Ok(best.unwrap_or(result));
+            }
+            if polished && let Some((fine, _)) = &replay {
+                // Carry a revenue solution onto the mesh on which it was just
+                // tested. Operating limits may need a correction on that mesh.
+                warm = Some(crate::commitment::Proposal::from_schedule(problem, fine)?);
+                mesh = Some(self.on_mesh(&fine.grid, &fine.routing_grid)?);
+                last = Some(result);
+                polished = false;
+                continue;
             }
             let mut grid = if result.time_error.as_ref().is_some_and(|e| !e.converged()) {
                 let defects = problem.hydraulic_defects(&result, &options.time_accuracy)?;

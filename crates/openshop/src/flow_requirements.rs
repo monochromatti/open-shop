@@ -572,12 +572,17 @@ impl FlowEquations {
         model: &'a oximo::Model,
         columns: &[oximo::expr::Expr<'a>],
         zero: oximo::expr::Expr<'a>,
-    ) -> oximo::expr::Expr<'a> {
+        initial: Option<&[f64]>,
+    ) -> Result<oximo::expr::Expr<'a>, Error> {
         use oximo::prelude::*;
         variable!(model, change[k in 0..self.changes.len()] >= 0.);
         variable!(model, deficit[k in 0..self.release_penalties.len()] >= 0.);
         let mut cost = zero;
         for (k, penalty) in self.release_penalties.iter().enumerate() {
+            if let Some(initial) = initial {
+                let shortfall = (penalty.minimum - penalty.rate.value(initial)).max(0.);
+                model.set_initial(deficit[[k]], shortfall / penalty.scale)?;
+            }
             let rate = crate::nlp::linear_expression(&penalty.rate, columns, zero);
             constraint!(
                 model,
@@ -586,12 +591,15 @@ impl FlowEquations {
             cost = cost + deficit[[k]] * (penalty.scale * penalty.cost_per_rate);
         }
         for (k, (difference, coefficient, scale)) in self.changes.iter().enumerate() {
+            if let Some(initial) = initial {
+                model.set_initial(change[[k]], difference.value(initial).abs() / scale)?;
+            }
             let delta = crate::nlp::linear_expression(difference, columns, zero) / *scale;
             constraint!(model, change[[k]] >= delta);
             constraint!(model, change[[k]] >= -delta);
             cost = cost + change[[k]] * (coefficient * scale);
         }
-        cost
+        Ok(cost)
     }
 }
 

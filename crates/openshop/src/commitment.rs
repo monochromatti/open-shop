@@ -885,7 +885,10 @@ pub(crate) fn propose(
         }
     }
     revenue = revenue + crate::nlp::linear_expression(&problem.water_value, &river_columns, zero());
-    revenue = revenue - problem.observations.cost(&m, &river_columns, zero());
+    revenue = revenue
+        - problem
+            .observations
+            .cost(&m, &river_columns, zero(), None)?;
     revenue = revenue - river_transition_cost;
     objective!(m, Max, revenue / 1000.);
     let options = ScipOptions::default()
