@@ -30,6 +30,12 @@ reconstruct finer hydraulic and river-mixing steps with the same controls.
 The returned schedule checks physical feasibility; the accompanying error
 compares numerical convergence between the grids.
 
+`problem.solve_from(&controls, &options)` starts the commitment search from
+physical controls, such as `schedule.controls()?` after a forecast update on
+the same grid. It reconstructs them with the current inputs and retains a
+schedule that passes finer replay while searching for improvements. Use
+`problem.refine(&controls, &options)` to hold the discrete controls fixed.
+
 From the repository's pinned Nix development shell:
 
 ```sh

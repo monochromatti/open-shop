@@ -93,7 +93,19 @@ impl<'a> SchedulingProblem<'a> {
         self.case
     }
     pub fn solve(&self, options: &SolveOptions) -> Result<Schedule, Error> {
-        self.solve_with_backend(options, Backend::Ipopt)
+        self.solve_with_backend(options, Backend::Ipopt, None)
+    }
+    /// Start the commitment search from physical controls on this case's grid.
+    ///
+    /// The controls are reconstructed with the current inputs. A schedule
+    /// that passes finer replay is retained until a better schedule is found.
+    /// Unit states and gate positions remain free wherever the case permits.
+    pub fn solve_from(
+        &self,
+        controls: &crate::Controls,
+        options: &SolveOptions,
+    ) -> Result<Schedule, Error> {
+        self.solve_with_backend(options, Backend::Ipopt, Some(controls))
     }
     /// Improve continuous dispatch from physical controls while holding unit
     /// commitments, river flow states and selectable tunnel positions fixed. A feasible supplied
@@ -127,23 +139,44 @@ impl<'a> SchedulingProblem<'a> {
         &self,
         options: &SolveOptions,
         backend: Backend,
+        initial: Option<&crate::Controls>,
     ) -> Result<Schedule, Error> {
         options.validate()?;
         let started = Instant::now();
+        let mut reference = initial
+            .map(|controls| self.reconstruct(controls))
+            .transpose()?;
+        if let Some(schedule) = reference.as_mut().filter(|s| s.validation.feasible) {
+            match self.validate_replay(schedule, &options.time_accuracy) {
+                Ok((fine, error)) => {
+                    schedule.validation.feasible = fine.validation.feasible && error.converged();
+                    schedule.time_error = Some(error);
+                }
+                Err(Error::Solver(_)) => schedule.validation.feasible = false,
+                Err(error) => return Err(error),
+            }
+        }
+        let mut best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
+            reference.take()
+        } else {
+            None
+        };
         let mut excluded = Vec::new();
         let mut dispatched = Vec::new();
-        let mut best: Option<Schedule> = None;
         let mut last = None;
+        let mut improved_commitment = false;
         while options.time_limit - started.elapsed().as_secs_f64() > 0.01 {
             let remaining = options.time_limit - started.elapsed().as_secs_f64();
-            let Some(proposal) = crate::commitment::propose(
+            let proposal = match crate::commitment::propose(
                 self,
-                best.as_ref(),
+                best.as_ref().or(reference.as_ref()),
                 &excluded,
                 remaining.min(options.time_limit / 4.),
-            )?
-            else {
-                break;
+            ) {
+                Ok(Some(proposal)) => proposal,
+                Ok(None) => break,
+                Err(Error::Solver(_)) if best.is_some() => break,
+                Err(error) => return Err(error),
             };
             // Re-solving an unchanged integer assignment adds no new search
             // direction. Use the remaining allowance to refine its dispatch.
@@ -158,14 +191,36 @@ impl<'a> SchedulingProblem<'a> {
                 break;
             }
             budget.max_iterations = options.max_iterations.min(200);
-            let result =
-                self.dispatch(proposal.controls.clone(), Some(&proposal), &budget, backend)?;
-            if result.validation.feasible {
-                if best.as_ref().is_none_or(|p| result.objective > p.objective) {
-                    best = Some(result.clone());
-                } else {
-                    break;
+            let physical_start = if initial.is_some() && dispatched.len() == 1 {
+                best.as_ref()
+                    .or(reference.as_ref())
+                    .map(|s| crate::commitment::Proposal::from_schedule(self, s))
+                    .transpose()?
+                    .filter(|p| p.controls == proposal.controls)
+            } else {
+                None
+            };
+            let result = match self.dispatch(
+                proposal.controls.clone(),
+                physical_start.as_ref().or(Some(&proposal)),
+                &budget,
+                backend,
+            ) {
+                Ok(result) => result,
+                Err(Error::Solver(_)) if best.is_some() => {
+                    excluded.push(proposal.controls);
+                    continue;
                 }
+                Err(error) => return Err(error),
+            };
+            if result.validation.feasible {
+                if let Some(incumbent) = best {
+                    if result.objective <= incumbent.objective {
+                        return Ok(incumbent);
+                    }
+                    improved_commitment = true;
+                }
+                best = Some(result.clone());
             } else {
                 // This excludes a failed local trial only from this proposal
                 // search; it is not a proof that the assignment is infeasible.
@@ -175,7 +230,7 @@ impl<'a> SchedulingProblem<'a> {
         }
         // An infeasible linearization does not prove nonlinear infeasibility.
         // If every discrete control is prescribed, solve those equations directly.
-        if last.is_none() {
+        if best.is_none() && last.is_none() {
             let unit_on = self
                 .case
                 .system
@@ -225,12 +280,18 @@ impl<'a> SchedulingProblem<'a> {
                 }
             }
         }
-        let result = best.or(last).ok_or_else(|| {
+        let result = best.or(last).or(reference).ok_or_else(|| {
             Error::Solver(
                 "no unit and gate schedule produced a nonlinear trial point within the time limit"
                     .into(),
             )
         })?;
+        // A search that has improved an independently verified schedule
+        // returns that schedule when the discrete search ends. Reserve the
+        // final continuous refinement for a lone feasible assignment.
+        if improved_commitment {
+            return Ok(result);
+        }
         let remaining = options.time_limit - started.elapsed().as_secs_f64();
         if remaining > 0.01 {
             let start = crate::commitment::Proposal::from_schedule(self, &result)?;
@@ -829,7 +890,7 @@ mod tests {
         options: &SolveOptions,
         backend: Backend,
     ) -> Result<Schedule, Error> {
-        SchedulingProblem::new(case)?.solve_with_backend(options, backend)
+        SchedulingProblem::new(case)?.solve_with_backend(options, backend, None)
     }
 
     fn reservoir_case() -> ScheduleCase {
@@ -1784,6 +1845,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn commitment_search_can_improve_on_supplied_controls() {
+        let mut case = reservoir_case();
+        case.commitment.clear();
+        case.prices[0] = -100.;
+        let controls = crate::Controls {
+            head_guess: None,
+            commitment: vec![vec![true]],
+            unit_flow: vec![vec![10.]],
+            river_opening: vec![],
+            tunnel_opening: vec![],
+        };
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let initial = problem.reconstruct(&controls).unwrap();
+        assert!(initial.validation.feasible);
+        let result = problem
+            .solve_from(&controls, &SolveOptions::default())
+            .unwrap();
+        assert!(result.validation.feasible);
+        assert!(result.objective > initial.objective);
+        assert_eq!(result.controls().unwrap().commitment, vec![vec![false]]);
+        assert_eq!(result.unit_flow[0], vec![0.]);
+    }
+
+    #[test]
+    fn starting_controls_are_checked_against_the_current_case() {
+        let mut case = reservoir_case();
+        case.commitment.clear();
+        let controls = crate::Controls {
+            head_guess: None,
+            commitment: vec![vec![true]],
+            unit_flow: vec![vec![10.]],
+            river_opening: vec![],
+            tunnel_opening: vec![],
+        };
+        let options = SolveOptions {
+            time_limit: 1e-6,
+            ..Default::default()
+        };
+        let feasible = SchedulingProblem::new(&case)
+            .unwrap()
+            .solve_from(&controls, &options)
+            .unwrap();
+        assert!(feasible.validation.feasible);
+        assert!(feasible.time_error.unwrap().converged());
+        case.operations.push(crate::OperationalSeries {
+            object: crate::Object::Reservoir("Lake".into()),
+            attribute: crate::Attribute::StorageMin,
+            times: vec![1.],
+            values: vec![3e6],
+        });
+        let shortfall = SchedulingProblem::new(&case)
+            .unwrap()
+            .solve_from(&controls, &options)
+            .unwrap();
+        assert!(!shortfall.validation.feasible);
     }
 
     #[test]
