@@ -141,8 +141,7 @@ relaxation with shared reservoir and junction heads. Conservation bounds the
 volumes a reservoir can reach. Linear inequalities limit the pressure drop
 along each tunnel and the power available to each unit. For measured turbines,
 affine power bounds enclose whole interpolation cells. With time remaining,
-SCIP adds the nonlinear pressure, storage,
-river and conversion equations and can branch on continuous variable ranges.
+SCIP adds the nonlinear pressure, storage, river and conversion equations and can branch on continuous variable ranges.
 Reserve activation uses the station tailwater and the same machine conversion
 laws as nominal dispatch.
 
