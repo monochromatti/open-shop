@@ -29,7 +29,9 @@ provide reference equations and regression cases.
 - [ ] Run release comparisons on full synthetic networks and Tokke–Vinje using
   equal allowances and input semantics. Preserve feasible schedules as
   reproducible controls and report objective, replay results, and variability
-  across runs.
+  across runs. Compare the best verified objective at several short time
+  allowances. A longer allowance can spend more time on each commitment and
+  leave less time to examine alternatives.
 
 ## Model and API parity
 

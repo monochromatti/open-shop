@@ -196,14 +196,14 @@ impl<'a> SchedulingProblem<'a> {
                 break;
             }
             budget.max_iterations = options.max_iterations.min(200);
-            if let Some(incumbent) = &best
-                && (proposal.grid != incumbent.grid
-                    || proposal.routing_grid != incumbent.routing_grid)
+            if let Some(previous) = best.as_ref().or(last.as_ref())
+                && (proposal.grid != previous.grid
+                    || proposal.routing_grid != previous.routing_grid)
             {
-                // Retain numerical resolution across changes in commitment.
-                // The proposed flows still initialize a new nonlinear dispatch.
-                proposal = proposal.on_grid(&incumbent.grid)?.into_owned();
-                proposal.routing_grid.clone_from(&incumbent.routing_grid);
+                // Retain the hydraulic resolution across changes in commitment.
+                // The proposed flows still initialize each nonlinear dispatch.
+                proposal = proposal.on_grid(&previous.grid)?.into_owned();
+                proposal.routing_grid.clone_from(&previous.routing_grid);
             }
             let physical_start = if initial.is_some() && dispatched.len() == 1 {
                 best.as_ref()

@@ -398,7 +398,9 @@ and returned array order are unchanged. The sparse derivative callbacks reuse
 allocated buffers.
 
 Nonlinear dispatch evaluates the integer proposals, and search can change earlier
-commitments. The proposal objective is **not a global bound**. POUNCE's optimizer
+commitments. Later proposals reuse the hydraulic and river grids from the best
+schedule or the most recent dispatch when no feasible schedule is available.
+The proposal objective is **not a global bound**. POUNCE's optimizer
 is exercised in comparison tests, rather than exposed as a user option.
 
 `validation` reports water balance, pressure and operating residuals on the
