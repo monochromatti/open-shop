@@ -303,3 +303,46 @@ fn commitment_optimization_with_outfalls_uses_the_nonlinear_river_responses() {
         assert!((water - 5e5).abs() < 1e-4);
     }
 }
+
+#[test]
+fn global_bound_accounts_for_release_dependent_travel_time() {
+    let mut case = network(4);
+    case.grid = vec![0., 1.];
+    case.prices = vec![0.];
+    case.operations.clear();
+    case.routing_grid.clear();
+    let mut pond = case.system.reservoirs[0].clone();
+    pond.name = "Pond".into();
+    pond.water_value = 0.01;
+    case.system.reservoirs.push(pond);
+    case.system.rivers = vec![reach(
+        "Reach",
+        "Lake",
+        "Pond",
+        RiverTransport::Distributed {
+            curves: vec![
+                DelayCurve::new(0., vec![0., 0.25], vec![1.]).unwrap(),
+                DelayCurve::new(40., vec![2., 3.], vec![1.]).unwrap(),
+            ],
+        },
+    )];
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem
+        .reconstruct(&Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![],
+            unit_flow: vec![],
+            tunnel_opening: vec![],
+            river_opening: vec![vec![0.25]],
+        })
+        .unwrap();
+    assert!(schedule.validation.feasible);
+    let bound = problem
+        .objective_bound(&schedule, BoundScope::Case, 4.)
+        .unwrap();
+    // q(1 - q/40) reaches its maximum of 10 m³/s at a release of 20 m³/s.
+    // A uniform delay up to a quarter hour delivers seven eighths of that water.
+    let maximum = 0.01 * 3600. * (7. / 8.) * 10.;
+    assert!((bound.upper_bound - maximum).abs() < 1e-3, "{bound:?}");
+}

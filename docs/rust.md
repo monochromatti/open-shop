@@ -143,7 +143,9 @@ along each tunnel and the power available to each unit. For measured turbines,
 affine power bounds enclose whole interpolation cells. With time remaining,
 SCIP adds the nonlinear pressure, storage, river and conversion equations and can branch on continuous variable ranges.
 Reserve activation uses the station tailwater and the same machine conversion
-laws as nominal dispatch.
+laws as nominal dispatch. A flow-dependent release uses one discharge variable
+for all of its travel-time curves. Storage volumes at changes in river inflow
+keep the nonlinear level equations sparse.
 
 With `BoundScope::ScheduleUnitCommitment`, unit states are fixed to the
 supplied schedule. Both scopes enforce case-level prescriptions. The report

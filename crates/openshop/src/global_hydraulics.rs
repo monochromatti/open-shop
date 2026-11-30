@@ -55,7 +55,7 @@ impl<'m> Network<'_, 'm> {
         let (tunnel_opening, gate_cost) = self.constrain_tunnels(problem, model, head)?;
         self.constrain_units(problem, model, pressure)?;
         let outlet_opening = self.constrain_rivers(problem, model, head)?;
-        self.constrain_transfer(problem, model);
+        self.constrain_transfer(problem, model)?;
         let cost = gate_cost + self.constrain_operating_limits(problem, model, head)?;
         Ok(CoupledNetwork {
             cost,
@@ -86,7 +86,16 @@ impl<'m> Network<'_, 'm> {
             .sum();
         variable!(model, segment_head[i in 0..segments]);
         variable!(model, divided_slope[i in 0..segments]);
+        let interiors = problem
+            .routing
+            .storage_shape
+            .iter()
+            .flatten()
+            .map(|path| path.len() - 2)
+            .sum::<usize>();
+        variable!(model, interior_volume[k in 0..interiors]);
         let mut i = 0;
+        let mut k = 0;
         for (r, reservoir) in s.reservoirs.iter().enumerate() {
             let volume = reservoir.storage;
             let range = volume.max - volume.min;
@@ -97,17 +106,26 @@ impl<'m> Network<'_, 'm> {
                     (limit.min - volume.min) / range,
                     (limit.max - volume.min) / range,
                 );
-                let vertices: Vec<_> = problem.routing.storage_shape[r][t]
-                    .iter()
-                    .map(|(f, correction)| {
-                        (
-                            *f,
-                            self.storage[r][t] * (1. - f)
-                                + self.storage[r][t + 1] * *f
-                                + linear_expression(correction, self.columns, self.zero) / range,
-                        )
-                    })
-                    .collect();
+                let path = &problem.routing.storage_shape[r][t];
+                let mut vertices = Vec::with_capacity(path.len());
+                for (index, (f, correction)) in path.iter().enumerate() {
+                    let value = self.storage[r][t] * (1. - f)
+                        + self.storage[r][t + 1] * *f
+                        + linear_expression(correction, self.columns, self.zero) / range;
+                    let volume = if index > 0 && index + 1 < path.len() {
+                        // Keep the storage polynomials in endpoint volumes.
+                        // Expanding the upstream flux sum inside a square
+                        // would create one term for each pair of fluxes.
+                        let interior = interior_volume[[k]];
+                        k += 1;
+                        model.set_bounds(interior, domain.min, domain.max)?;
+                        constraint!(model, interior == value);
+                        interior.into()
+                    } else {
+                        value
+                    };
+                    vertices.push((*f, volume));
+                }
                 let potential = match &reservoir.level {
                     StorageCurve::Table(curve) => {
                         Some(curves::StoragePotential::new(curve, volume, domain))
@@ -734,20 +752,41 @@ impl<'m> Network<'_, 'm> {
         Ok(river_cost + target_cost)
     }
 
-    fn constrain_transfer(&self, problem: &SchedulingProblem<'_>, model: &'m Model) {
-        for (k, rule) in problem.routing.transfers.iter().enumerate() {
-            let q = linear_expression(&rule.flow, self.columns, self.zero);
-            let fraction = &rule.fraction;
-            let scale = fraction.references.last().copied().unwrap_or(1.).max(1.);
-            let weights: Vec<_> = fraction
-                .coefficients
-                .iter()
-                .map(|&c| self.zero + c)
-                .collect();
-            let domain = Bounds::new(fraction.references[0], *fraction.references.last().unwrap());
-            let weight = curves::linear(q, domain, &fraction.references, &weights);
-            let transfer = self.columns[problem.routing.primary_columns + k];
-            equation(model, (transfer - q * weight) / scale);
+    fn constrain_transfer(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+    ) -> Result<(), Error> {
+        let partitions = problem
+            .routing
+            .transfers
+            .split_inclusive(|rule| rule.partition_end);
+        let count = partitions.clone().count();
+        variable!(model, release[k in 0..count]);
+        let mut column = problem.routing.primary_columns;
+        for (k, partition) in partitions.enumerate() {
+            let flow = &partition[0].flow;
+            let knots = &partition[0].fraction.references;
+            let domain = Bounds::new(knots[0], *knots.last().unwrap());
+            let scale = domain.max.max(1.);
+            // The parts of a release share one flow coordinate. Its
+            // conservation row stays affine in the upstream transport.
+            let q = release[[k]];
+            model.set_bounds(q, domain.min / scale, domain.max / scale)?;
+            let upstream = linear_expression(flow, self.columns, self.zero);
+            constraint!(model, q == upstream / scale);
+            for rule in partition {
+                let weights: Vec<_> = rule
+                    .fraction
+                    .coefficients
+                    .iter()
+                    .map(|&c| self.zero + c)
+                    .collect();
+                let fraction = curves::linear((q * scale).into(), domain, knots, &weights);
+                equation(model, self.columns[column] / scale - q * fraction);
+                column += 1;
+            }
         }
+        Ok(())
     }
 }
