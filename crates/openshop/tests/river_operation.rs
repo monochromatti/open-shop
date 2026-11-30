@@ -565,3 +565,54 @@ fn river_flow_commitment_requires_a_separated_domain_and_known_initial_state() {
     c.system.rivers[0].history_release.clear();
     assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
 }
+
+#[test]
+fn release_penalty_settings_follow_series_boundaries_and_replay_cost() {
+    let mut c = case(RiverTransport::Fixed { delay: 0.5 });
+    c.system.rivers[0].operation.minimum_arrival = 0.;
+    c.operations = vec![
+        OperationalSeries {
+            object: Object::River("Reach".into()),
+            attribute: Attribute::MinRelease,
+            times: vec![0.],
+            values: vec![5.],
+        },
+        OperationalSeries {
+            object: Object::River("Reach".into()),
+            attribute: Attribute::ReleasePenalty,
+            times: vec![1.],
+            values: vec![0.1],
+        },
+    ];
+    let problem = SchedulingProblem::new(&c).unwrap();
+    let settings = problem.penalty_settings();
+    assert_eq!(
+        settings.releases[0].coefficient_origin,
+        PenaltyOrigin::DefaultZero
+    );
+    assert_eq!(settings.releases[0].max_shortfall, 0.);
+    let priced = &settings.releases[1];
+    assert_eq!(priced.minimum_origin, PenaltyOrigin::OperatingSeries);
+    assert_eq!(priced.coefficient_origin, PenaltyOrigin::OperatingSeries);
+    assert_eq!(priced.max_shortfall, 5.);
+    let schedule = problem.reconstruct(&controls(vec![0.25, 0.2])).unwrap();
+    assert!(schedule.validation.feasible);
+    let parts = problem.objective_components(&schedule).unwrap();
+    assert!((parts.release_penalty_cost - priced.coefficient * priced.cost_factor).abs() < 1e-8);
+}
+
+#[test]
+fn release_history_reconstructs_arrival_jumps_inside_a_control_interval() {
+    let mut c = case(RiverTransport::Fixed { delay: 0.25 });
+    c.system.rivers[0].history_release[0] = 4.;
+    c.system.rivers[0].operation.minimum_arrival = 0.;
+    let p = SchedulingProblem::new(&c).unwrap();
+    let schedule = p.reconstruct(&controls(vec![0.25, 0.5])).unwrap();
+    let releases = p.river_release_history(&schedule, "Reach").unwrap();
+    assert_eq!(releases.release(), [4., 5., 10.]);
+    assert_eq!(releases.arrival_rate(0.25, TimeSide::Left).unwrap(), 4.);
+    assert_eq!(releases.arrival_rate(0.25, TimeSide::Right).unwrap(), 5.);
+    let minimum = releases.minimum_arrival(0.25, 1.25).unwrap();
+    assert_eq!(minimum.rate, 5.);
+    assert_eq!(minimum.time, 0.25);
+}

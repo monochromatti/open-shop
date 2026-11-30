@@ -73,21 +73,7 @@ impl SchedulingProblem<'_> {
 
         // Exact history needs the routed release series, rather than hydraulic
         // cell averages, because a delayed inflow can change inside a cell.
-        let mut columns: Vec<_> = physical
-            .unit_flow
-            .iter()
-            .flatten()
-            .copied()
-            .chain(physical.tunnel_flow.iter().flatten().copied())
-            .chain(
-                problem
-                    .routing
-                    .outlets
-                    .iter()
-                    .flat_map(|&e| physical.river_withdrawal[e].iter().copied()),
-            )
-            .collect();
-        problem.routing.complete_columns(&mut columns);
+        let columns = problem.routing.physical_columns(&physical);
         for (r, reservoir) in next.system.reservoirs.iter_mut().enumerate() {
             reservoir.initial_storage = physical.storage[r][vertex];
             let windows = &mut reservoir.operation.level_windows;

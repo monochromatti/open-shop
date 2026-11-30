@@ -8,6 +8,7 @@ mod commitment;
 mod constitutive;
 mod curve;
 mod dispatch;
+mod economics;
 mod flow_requirements;
 mod gate_interlocks;
 mod head_limits;
@@ -17,6 +18,7 @@ mod machine;
 mod model;
 mod native_ipopt;
 mod nlp;
+mod objective_bound;
 mod operating_data;
 mod operating_equations;
 mod operating_points;
@@ -24,6 +26,7 @@ mod operation;
 mod physics;
 mod restart;
 mod river;
+mod river_history;
 mod river_laws;
 mod river_operation;
 mod river_transport;
@@ -35,6 +38,7 @@ mod trajectory;
 mod turbine;
 
 pub use curve::TableCurve;
+pub use economics::{ObjectiveComponents, energy_conversion_factor, volume_water_value};
 pub use flow_requirements::{FlowRequirement, PeriodRamp, RollingRamp, VolumeWindow};
 pub use gate_interlocks::{ClosureWait, TunnelInterlock};
 pub use hydraulics::{Controls, HeadGuess};
@@ -44,13 +48,18 @@ pub use model::{
     Boundary, Bounds, CommitmentExclusion, Efficiency, HydroSystem, Junction, Plant, Reservoir,
     River, ScheduleCase, StorageCurve, Tunnel, Unit, UnitMode,
 };
+pub use objective_bound::{BoundScope, ObjectiveBound};
 pub use operating_data::{Attribute, Object, OperationalSeries, ReservoirOperation};
 pub use operation::{PlantOperation, RampRates, UnitOperation};
+pub use river_history::{MinimumArrival, RiverReleaseHistory};
 pub use river_laws::{LevelFlowCurve, ReferenceLevel, RiverLaw};
 pub use river_operation::{ArrivalPolicy, RiverOperation};
 pub use river_transport::{DelayCurve, RiverTransport, TimeSide};
 pub use schedule::SchedulingProblem;
-pub use soft_constraints::{PenaltyLimit, SoftConstraint, SoftSlack, SoftTarget};
+pub use soft_constraints::{
+    PenaltyLimit, PenaltyOrigin, PenaltySettings, ReleasePenalty, SoftConstraint, SoftSlack,
+    SoftTarget, TargetPenalty,
+};
 pub use time_integration::{TimeAccuracy, TimeIntegrationError};
 pub use trajectory::{Schedule, Validation};
 pub use turbine::{DischargeInterpolation, Extrapolation, TurbineOptions, TurbineTable};

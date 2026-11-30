@@ -344,22 +344,6 @@ pub(crate) fn propose(
         .map(|p| p.positions.len())
         .sum();
     variable!(m,position[k in 0..choices],Bin);
-    // Use the same physical elevation boxes for tunnel and machine bounds.
-    let node_head = |node: usize, t: usize| {
-        if node < nr {
-            let storage = operating.reservoirs[node].interval_storage[t];
-            let curve = &s.reservoirs[node].level;
-            crate::Bounds::new(
-                curve.trial_level(storage.min),
-                curve.trial_level(storage.max),
-            )
-        } else if node < nr + s.junctions.len() {
-            s.junctions[node - nr].head
-        } else {
-            let head = s.boundaries[node - nr - s.junctions.len()].head;
-            crate::Bounds::new(head, head)
-        }
-    };
     let mut gate_weights = Vec::new();
     let mut gate_opening = Vec::new();
     let mut gate_on = Vec::new();
@@ -395,7 +379,10 @@ pub(crate) fn propose(
             // Monotone storage curves enclose every interval head, including
             // means of routed, piecewise-linear storage paths. Inverting the
             // signed tunnel loss gives a discharge interval for each gate.
-            let (a, b) = (node_head(source, t), node_head(target, t));
+            let (a, b) = (
+                problem.node_head_bounds(source, t),
+                problem.node_head_bounds(target, t),
+            );
             let lower_capacity = if topology.tunnel_outfalls[e].is_some() {
                 0.
             } else {
@@ -719,26 +706,7 @@ pub(crate) fn propose(
                     );
                 }
             }
-            let (source, target) = (node_head(a, t), node_head(b, t));
-            let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
-            let plant_max_flow = operating.plants[topology.unit_plants[g]][t].flow.max;
-            let (tail_min, tail_max) = plant.tailwater_curve.as_ref().map_or((0., 0.), |c| {
-                let max_flow: f64 = topology.plant_units[topology.unit_plants[g]]
-                    .iter()
-                    .map(|&j| operating.units[j][t].flow.max)
-                    .sum();
-                (
-                    c.extended_value(0.),
-                    c.extended_value(plant_max_flow.min(max_flow)),
-                )
-            });
-            let head_range = crate::machine::net_head_bounds(
-                unit,
-                source,
-                crate::Bounds::new(target.min.max(floor), target.max.max(floor)),
-                crate::Bounds::new(tail_min, tail_max),
-                limits.flow,
-            );
+            let head_range = problem.unit_head_bounds(g, t);
             let flow_limits = if let crate::Efficiency::Table(table) = &unit.efficiency {
                 let table_flow = table.discharge_bounds(head_range);
                 crate::Bounds::new(

@@ -116,6 +116,36 @@ Cargo uses incremental compilation and modest optimization in development.
 which caches dependencies independently of the package source. Native solver
 libraries come from Nix. No nightly Rust compiler is needed.
 
+## Economic accounting
+
+`problem.objective_components(&schedule)?` recomputes energy revenue, inventory
+value and each cost from the schedule arrays and prepared operating inputs.
+Its `total()` gives the objective in the case's currency. Reconstruction and
+finer replay are separate physical checks.
+
+`energy_conversion_factor(head, efficiency)?` gives MWh per m³ at a supplied
+reference head and combined efficiency. `volume_water_value(price, factor,
+downstream_value)?` converts a reference energy value to currency per m³.
+Use zero downstream value when the conversion already covers the full path.
+
+`problem.penalty_settings()` reports active and inactive targets, hard bounds,
+the effective river release minima and penalty coefficients for each operating
+interval, and the time factor for converting their deviations into a cost.
+
+## Objective bounds
+
+`problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
+the supplied controls on the schedule's hydraulic and river grids, then uses
+SCIP to bound an outer approximation on those same grids. The approximation
+keeps water balances, discrete unit limits and bounds on electrical power per
+unit discharge. It relaxes pressure and conversion equations and drops
+selected nonnegative costs, so the upper bound can be loose. With
+`BoundScope::ScheduleUnitCommitment`, the bound holds with the supplied unit
+states fixed, including any case-level prescriptions.
+The report includes the reconstructed objective, upper bound, absolute gap and
+relative gap. It uses numerical solver tolerances and concerns the finite
+interval model.
+
 ## Continue a schedule
 
 Use `problem.restart_case(&schedule, time)?` to continue from an interior
@@ -474,6 +504,11 @@ in m³. Arrival fractions integrate the nonnegative pieces of the trapezoidal
 arrival density directly. Remaining inventory integrates survival probability
 directly, avoiding cancellation when only a small tail remains in transit.
 
+
+Use `problem.river_release_history(&schedule, "Reach")?` to recover the
+represented release series for a directed river, including its history.
+`arrival_rate(time, side)` evaluates either limit of an arrival jump, and
+`minimum_arrival(start, end)` checks all knots in an observation window.
 
 ## River operation
 

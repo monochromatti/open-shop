@@ -76,6 +76,134 @@ pub struct SoftSlack {
     pub penalty_cost: f64,
 }
 
+/// Whether a penalty coefficient or nominal limit came from input or a default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PenaltyOrigin {
+    Absent,
+    HardLimit,
+    ExplicitPenalty,
+    DefaultZero,
+    OperatingSeries,
+}
+
+/// A target with its effective cost equation. Cost is the coefficient times
+/// the deviation in `unit` times `cost_factor`.
+#[derive(Clone, Debug, Serialize)]
+pub struct TargetPenalty {
+    pub rule: SoftConstraint,
+    pub active: bool,
+    pub unit: &'static str,
+    pub coefficient_unit: &'static str,
+    pub cost_factor: f64,
+    pub lower_origin: PenaltyOrigin,
+    pub upper_origin: PenaltyOrigin,
+}
+
+/// Effective river release minimum and penalty over one operating interval.
+/// The minimum and allowance are in m³/s, the coefficient in currency/m³,
+/// and `cost_factor` is the interval duration in seconds.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReleasePenalty {
+    pub river: String,
+    pub start_time: f64,
+    pub end_time: f64,
+    pub minimum: f64,
+    pub coefficient: f64,
+    pub max_shortfall: f64,
+    pub cost_factor: f64,
+    pub minimum_origin: PenaltyOrigin,
+    pub coefficient_origin: PenaltyOrigin,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PenaltySettings {
+    pub targets: Vec<TargetPenalty>,
+    pub releases: Vec<ReleasePenalty>,
+}
+
+impl crate::SchedulingProblem<'_> {
+    /// Inspect the effective penalty equations before solving. A missing
+    /// river series defaults to zero. A target with zero allowed deviation
+    /// remains a hard limit. An inactive target contributes no cost.
+    pub fn penalty_settings(&self) -> PenaltySettings {
+        use crate::{Attribute, Object};
+        use PenaltyOrigin::*;
+        let origin = |limit: Option<PenaltyLimit>| match limit {
+            None => Absent,
+            Some(limit) if limit.allowance == 0. => HardLimit,
+            Some(_) => ExplicitPenalty,
+        };
+        let targets = self
+            .case
+            .soft_constraints
+            .iter()
+            .zip(&self.soft_limits.limits)
+            .map(|(rule, limit)| {
+                let (unit, coefficient_unit) = match rule.target {
+                    SoftTarget::Storage { .. } => ("m³", "currency/m³"),
+                    SoftTarget::Level { .. } => ("m", "currency/m"),
+                    SoftTarget::UnitPower { .. } | SoftTarget::PlantPower { .. } => {
+                        ("MW", "currency/MWh")
+                    }
+                    SoftTarget::UnitDischarge { .. } | SoftTarget::PlantDischarge { .. } => {
+                        ("m³/s", "currency/m³")
+                    }
+                };
+                TargetPenalty {
+                    rule: rule.clone(),
+                    active: limit.target.is_some(),
+                    unit,
+                    coefficient_unit,
+                    cost_factor: limit.factor,
+                    lower_origin: origin(limit.lower),
+                    upper_origin: origin(limit.upper),
+                }
+            })
+            .collect();
+        let mut releases = Vec::new();
+        for (r, river) in self.case.system.rivers.iter().enumerate() {
+            if river.law.is_delta() {
+                continue;
+            }
+            let object = Object::River(river.name.clone());
+            let series_start = |attribute| {
+                self.case
+                    .operations
+                    .iter()
+                    .find(|s| s.object == object && s.attribute == attribute)
+                    .map_or(f64::INFINITY, |s| s.times[0])
+            };
+            let minimum_start = series_start(Attribute::MinRelease);
+            let coefficient_start = series_start(Attribute::ReleasePenalty);
+            for (t, w) in self.case.grid.windows(2).enumerate() {
+                let minimum = self.operating.river_min_release[r][t];
+                let coefficient = self.operating.river_release_penalty[r][t];
+                releases.push(ReleasePenalty {
+                    river: river.name.clone(),
+                    start_time: w[0],
+                    end_time: w[1],
+                    minimum,
+                    coefficient,
+                    max_shortfall: if coefficient > 0. { minimum } else { 0. },
+                    cost_factor: (w[1] - w[0]) * 3600.,
+                    minimum_origin: if minimum_start <= w[0] {
+                        OperatingSeries
+                    } else {
+                        DefaultZero
+                    },
+                    coefficient_origin: if coefficient_start <= w[0] {
+                        OperatingSeries
+                    } else {
+                        DefaultZero
+                    },
+                });
+            }
+        }
+        PenaltySettings { targets, releases }
+    }
+}
+
 pub(crate) enum Target {
     Storage(usize, usize),
     Level(usize, usize),

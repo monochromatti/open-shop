@@ -220,8 +220,10 @@ bound `U` imply that no feasible improvement exceeds `U-L`. MILP proposals and
 local stationary points supply no such upper bound. Tightening a relaxation is
 valid only if it retains every feasible point, including idle and off states.
 
-The commitment proposal objective gives no global bound. A future bound must
-enclose the objective on the declared interval model at the same physical
-inputs and time grid. Original-grid validation, finer replay and an objective
-gap answer different questions. See the [paper](../paper/paper.pdf) for the
-bound construction and the [backlog](../TODO.md) for implementation status.
+The commitment proposal objective gives no global bound. The separate
+[objective-bound model](rust.md#objective-bounds) retains water balance and
+relaxes pressure and conversion equations. Its numerical bound applies to
+the declared interval model at the same physical inputs and grids.
+Original-grid validation checks that model's restrictions. Finer replay
+compares the discretizations. The objective gap measures possible improvement
+within the declared interval model.

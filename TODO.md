@@ -42,24 +42,17 @@ provide reference equations and regression cases.
   returned controls. See the paper and the
   [earlier reserve tests](https://github.com/monochromatti/open-shop/blob/71c8344d940647cc8e2fbebed0c3883709cfed8c/test/reserve_tests.jl)
   for the equations and test cases.
-- [ ] Implement global objective bounds for the declared interval model. Check
-  outer bounds on measured curves, hydraulic domains and integer rules, and
-  compare the enclosing bound with a feasible value on the **same** model and
-  objective. Report absolute and relative gaps separately from finer replay.
-  Include conditional bounds for fixed commitments and regressions for weak
-  relaxations. Use the paper, the Lean identities and the prior global tests
-  as references.
-- [ ] Restore the effective-penalty inspection API. Show bounds, allowed
-  violations, units, time accrual, coefficients and their origin before
-  solving. Compare its reported defaults and overrides with objective terms
-  and reconstructed slack costs. Rust already supports explicit priced
-  targets and shortfalls.
-- [ ] Restore the water-value and objective-accounting utilities. Convert
-  energy-equivalent values to currency per cubic metre from explicit inputs,
-  and report a breakdown of revenue, operating costs, penalties,
-  reservoir inventory and river inventory. The solver already accepts explicit
-  volumetric values. Keep calibration policy outside the hydraulic equations.
+- [x] Report a numerical objective bound and same-grid gap for the interval
+  model under free or fixed unit commitment. The water-balance relaxation uses
+  physical power bounds and distinguishes its scope from finer replay.
+- [ ] Strengthen the global bound with measured-curve and pressure
+  formulations, and restore global improvement of the feasible solution.
+  Compare bounds and feasible values on the same model and objective. Use the
+  paper, Lean identities and prior global tests as references.
+- [x] Restore effective penalty inspection for priced targets and river
+  release requirements. Add reserve penalties when reserve scheduling lands.
+- [x] Restore water-value conversion and objective accounting in native units.
 - [ ] Review the remaining public physical queries against the previous
-  implementation. Cover pointwise arrival and history queries, transport
-  checks and direct control reconstruction through the Rust API. Port missing
+  implementation. Rust exposes pointwise arrival and release-history queries,
+  transport primitives and direct control reconstruction. Port missing
   behavior tests where Rust does not already cover the physical contract.

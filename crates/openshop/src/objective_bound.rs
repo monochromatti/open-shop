@@ -1,0 +1,339 @@
+//! An outer approximation of the interval model. Water is conserved on
+//! the declared grids. Pressure and conversion laws are relaxed to bounds.
+
+use crate::{
+    Bounds, Error, Schedule, SchedulingProblem,
+    nlp::linear_expression,
+    operating_equations::{OperatingExpressions, constrain},
+};
+use oximo::{ScipOptions, prelude::*, solvers::Scip};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// Scope of the objective bound. Case-level prescriptions apply in either scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundScope {
+    #[default]
+    Case,
+    ScheduleUnitCommitment,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ObjectiveBound {
+    pub scope: BoundScope,
+    pub hydraulic_grid: Vec<f64>,
+    pub routing_grid: Vec<f64>,
+    pub feasible_value: f64,
+    /// Numerical SCIP bound for the stated interval model.
+    pub upper_bound: f64,
+    pub absolute_gap: f64,
+    /// Absolute gap divided by max(1, |feasible_value|).
+    pub relative_gap: f64,
+}
+
+impl SchedulingProblem<'_> {
+    /// Bound the objective on the supplied schedule's hydraulic and routing
+    /// grids. Reconstruct its controls on those grids to establish the feasible
+    /// value. The bound concerns the finite model and uses solver tolerances.
+    /// The time limit in seconds applies to the SCIP solve.
+    pub fn objective_bound(
+        &self,
+        schedule: &Schedule,
+        scope: BoundScope,
+        time_limit: f64,
+    ) -> Result<ObjectiveBound, Error> {
+        let allowance = Duration::try_from_secs_f64(time_limit)
+            .ok()
+            .filter(|time| !time.is_zero())
+            .ok_or_else(|| {
+                Error::Input("objective bound needs a positive finite allowance".into())
+            })?;
+        if schedule.operating_grid != self.case.grid {
+            return Err(Error::Input(
+                "schedule operating grid does not match the case".into(),
+            ));
+        }
+        let problem = self.on_mesh(&schedule.grid, &schedule.routing_grid)?;
+        let controls = schedule.controls()?;
+        let feasible = problem.reconstruct(&controls)?;
+        if !feasible.validation.feasible || !feasible.objective.is_finite() {
+            return Err(Error::Input(
+                "objective bounds require a feasible schedule on the stated grids".into(),
+            ));
+        }
+        let fixed =
+            (scope == BoundScope::ScheduleUnitCommitment).then_some(controls.commitment.as_slice());
+        let upper_bound = problem.solve_relaxation(fixed, allowance)?;
+        let feasible_value = feasible.objective;
+        if upper_bound < feasible_value {
+            return Err(Error::Solver(format!(
+                "the numerical upper bound {upper_bound} is below the reconstructed objective {feasible_value}"
+            )));
+        }
+        let absolute_gap = upper_bound - feasible_value;
+        Ok(ObjectiveBound {
+            scope,
+            hydraulic_grid: feasible.grid,
+            routing_grid: feasible.routing_grid,
+            feasible_value,
+            upper_bound,
+            absolute_gap,
+            relative_gap: absolute_gap / feasible_value.abs().max(1.),
+        })
+    }
+
+    fn solve_relaxation(
+        &self,
+        fixed_unit_commitment: Option<&[Vec<bool>]>,
+        allowance: Duration,
+    ) -> Result<f64, Error> {
+        let (case, mesh, topology, routing, operating) = (
+            self.case,
+            &self.mesh,
+            &self.topology,
+            &self.routing,
+            &self.operating,
+        );
+        let system = &case.system;
+        let nr = system.reservoirs.len();
+        let nu = system.units.len();
+        let nc = case.prices.len();
+        let nt = mesh.dt.len();
+        let model = Model::new("hydropower objective bound");
+        variable!(model, 0. <= storage[r in 0..nr,t in 0..=nt] <= 1.);
+        variable!(model, q[g in 0..nu,t in 0..nt] >= 0.);
+        variable!(model, power[g in 0..nu,t in 0..nt] >= 0.);
+        variable!(model, tunnel[e in 0..system.tunnels.len(),t in 0..nt]);
+        variable!(model, withdrawal[e in 0..routing.outlets.len(),t in 0..nt]);
+        variable!(model, transfer[k in 0..routing.transfers.len()] >= 0.);
+        variable!(model, on[g in 0..nu,j in 0..nc], Bin);
+        variable!(model, 0. <= start[g in 0..nu,j in 0..nc] <= 1.);
+        variable!(model, 0. <= plant_on[p in 0..system.plants.len(),j in 0..nc] <= 1.);
+        let zero: Expr<'_> = Expr::constant(storage[[0, 0]].arena(), 0.).into();
+        let flow_scale = system
+            .units
+            .iter()
+            .map(|u| u.flow.max)
+            .chain(system.tunnels.iter().map(|e| e.capacity))
+            .chain(system.rivers.iter().map(|r| r.capacity))
+            .fold(1., f64::max);
+        let mut value = zero;
+        let mut columns = Vec::new();
+        let mut all_power = Vec::new();
+        let mut all_flow = Vec::new();
+        let mut all_on = Vec::new();
+        let mut all_start = Vec::new();
+        let mut all_stop = Vec::new();
+        for (g, unit) in system.units.iter().enumerate() {
+            let power_scale = unit.power.max.max(1.);
+            let mut starts = Vec::new();
+            let mut stops = Vec::new();
+            for j in 0..nc {
+                let state = on[[g, j]];
+                let previous = if j == 0 {
+                    zero + f64::from(unit.operation.initial_on)
+                } else {
+                    on[[g, j - 1]].into()
+                };
+                let started = start[[g, j]];
+                constraint!(model, started >= state - previous);
+                constraint!(model, started <= state);
+                constraint!(model, started <= 1. - previous);
+                let stopped = started - state + previous;
+                let limits = &operating.units[g][j];
+                let fixed = fixed_unit_commitment
+                    .map(|u| u[g][j])
+                    .or_else(|| case.commitment.get(&unit.name).map(|u| u[j]));
+                if let Some(fixed) = fixed {
+                    model.fix(state, f64::from(fixed))?;
+                }
+                value = value - started * limits.startup_cost - stopped * limits.shutdown_cost;
+                starts.push(started.into());
+                stops.push(stopped);
+            }
+            let mut unit_power = Vec::new();
+            let mut unit_flow = Vec::new();
+            for t in 0..nt {
+                let j = mesh.interval[t];
+                let limits = &operating.units[g][j];
+                let state = on[[g, j]];
+                let flow = q[[g, t]];
+                let p = power[[g, t]];
+                let head = self.unit_head_bounds(g, j);
+                let discharge = if let crate::Efficiency::Table(table) = &unit.efficiency {
+                    let table = table.discharge_bounds(head);
+                    Bounds::new(
+                        limits.flow.min.max(table.min),
+                        limits.flow.max.min(table.max),
+                    )
+                } else {
+                    limits.flow
+                };
+                let per_discharge =
+                    crate::machine::power_per_discharge_bounds(unit, limits.flow, head);
+                constraint!(model, flow >= state * (discharge.min / flow_scale));
+                constraint!(model, flow <= state * (discharge.max / flow_scale));
+                constraint!(model, p >= state * (limits.power.min / power_scale));
+                constraint!(model, p <= state * (limits.power.max / power_scale));
+                constraint!(
+                    model,
+                    p >= flow * (per_discharge.min * flow_scale / power_scale)
+                );
+                if per_discharge.max.is_finite() {
+                    constraint!(
+                        model,
+                        p <= flow * (per_discharge.max * flow_scale / power_scale)
+                    );
+                }
+                columns.push((flow * flow_scale).into());
+                unit_flow.push((flow * flow_scale).into());
+                unit_power.push((p * power_scale).into());
+                value = value
+                    + p * (power_scale * unit.mode.power_sign() * case.prices[j] * mesh.dt[t]);
+            }
+            all_power.push(unit_power);
+            all_flow.push(unit_flow);
+            all_on.push((0..nc).map(|j| on[[g, j]].into()).collect());
+            all_start.push(starts);
+            all_stop.push(stops);
+        }
+        let plant_states = topology
+            .plant_units
+            .iter()
+            .enumerate()
+            .map(|(p, units)| {
+                (0..nc)
+                    .map(|j| {
+                        let state = plant_on[[p, j]];
+                        let mut total = zero;
+                        for &g in units {
+                            constraint!(model, on[[g, j]] <= state);
+                            total = total + on[[g, j]];
+                        }
+                        constraint!(model, state <= total);
+                        state.into()
+                    })
+                    .collect()
+            })
+            .collect();
+        constrain(
+            &model,
+            case,
+            topology,
+            operating,
+            &OperatingExpressions {
+                power: mesh.means(&all_power, zero)?,
+                flow: mesh.means(&all_flow, zero)?,
+                on: all_on,
+                starts: all_start,
+                stops: all_stop,
+                plant_on: plant_states,
+            },
+        );
+
+        for (e, intervals) in operating.tunnels.iter().enumerate() {
+            for t in 0..nt {
+                let interval = &intervals[mesh.interval[t]];
+                let capacity = if interval.positions.iter().any(|p| p.opening > 0.) {
+                    interval.capacity / flow_scale
+                } else {
+                    0.
+                };
+                let lower = if topology.tunnel_outfalls[e].is_some() {
+                    0.
+                } else {
+                    -capacity
+                };
+                model.set_bounds(tunnel[[e, t]], lower, capacity)?;
+                columns.push((tunnel[[e, t]] * flow_scale).into());
+            }
+        }
+        for (e, &r) in routing.outlets.iter().enumerate() {
+            let signed = system.rivers[r].law.is_delta();
+            for t in 0..nt {
+                let capacity = operating.river_capacity[r][mesh.interval[t]] / flow_scale;
+                model.set_bounds(
+                    withdrawal[[e, t]],
+                    if signed { -capacity } else { 0. },
+                    capacity,
+                )?;
+                columns.push((withdrawal[[e, t]] * flow_scale).into());
+            }
+        }
+        // Every represented fraction is nonnegative and their sum is at most
+        // the release. The remaining fraction is eliminated by conservation.
+        let mut partition = zero;
+        for (k, equation) in routing.transfers.iter().enumerate() {
+            let fraction = transfer[[k]];
+            let Bounds { max, .. } = equation.fraction.affine_residual_bounds(0.);
+            constraint!(model, fraction <= max / flow_scale);
+            partition = partition + fraction;
+            if equation.partition_end {
+                constraint!(
+                    model,
+                    partition <= linear_expression(&equation.flow, &columns, zero) / flow_scale
+                );
+                partition = zero;
+            }
+            columns.push((fraction * flow_scale).into());
+        }
+
+        for (r, reservoir) in system.reservoirs.iter().enumerate() {
+            let base = reservoir.storage.min;
+            let range = reservoir.storage.max - base;
+            for j in 0..=nc {
+                let bounds = operating.reservoirs[r].storage[j];
+                model.set_bounds(
+                    storage[[r, mesh.vertices[j]]],
+                    (bounds.min - base) / range,
+                    (bounds.max - base) / range,
+                )?;
+            }
+            model.fix(storage[[r, 0]], (reservoir.initial_storage - base) / range)?;
+        }
+        for node in 0..nr + system.junctions.len() {
+            for t in 0..nt {
+                let mut net = zero;
+                for &(g, sign) in &topology.incidence[node] {
+                    net = net + q[[g, t]] * sign;
+                }
+                for &(e, sign) in &topology.tunnel_incidence[node] {
+                    net = net + tunnel[[e, t]] * sign;
+                }
+                if node < nr {
+                    let range =
+                        system.reservoirs[node].storage.max - system.reservoirs[node].storage.min;
+                    let inflow = operating.reservoirs[node].inflow[mesh.interval[t]];
+                    let river = linear_expression(&routing.reservoir_net[node][t], &columns, zero);
+                    let change = (storage[[node, t + 1]] - storage[[node, t]])
+                        * (range / (3600. * mesh.dt[t]) / flow_scale);
+                    constraint!(model, change == net + (river + inflow) / flow_scale);
+                } else {
+                    constraint!(model, net == 0.);
+                }
+            }
+        }
+        self.observations.constrain(&model, &columns, zero);
+        value = value + linear_expression(&self.water_value, &columns, zero);
+        value = value - self.observations.cost(&model, &columns, zero, None)?;
+        // Omitted gate, river-transition and soft-target costs are nonnegative.
+        objective!(model, Max, value / 1000.);
+        let result = Scip::new()
+            .solve(
+                &model,
+                &ScipOptions::default()
+                    .time_limit(allowance)
+                    .threads(1)
+                    .verbose(false),
+            )
+            .map_err(|e| Error::Solver(e.to_string()))?;
+        let bound = result
+            .best_bound
+            .map(|b| b * 1000.)
+            .filter(|b| b.is_finite())
+            .ok_or_else(|| Error::Solver("SCIP returned no finite objective bound".into()))?;
+        // Allow for roundoff in the reported bound and conversion to currency.
+        Ok(bound + 1e-8 * bound.abs().max(1.))
+    }
+}

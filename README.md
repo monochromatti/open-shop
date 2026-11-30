@@ -56,7 +56,8 @@ Ipopt solves nonlinear dispatch. The commitment search can revise earlier
 decisions.
 
 The current solver reports feasible schedules and their objective values.
-Spinning reserves and global objective bounds are still open. See the
+It can also report numerical bounds from a water-balance relaxation. Spinning
+reserves and stronger global formulations are still open. See the
 [implementation backlog](TODO.md) for the remaining work toward full replacement
 coverage.
 

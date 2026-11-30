@@ -457,6 +457,23 @@ impl Routing {
             storage_shape,
         })
     }
+    pub fn physical_columns(&self, schedule: &crate::Schedule) -> Vec<f64> {
+        let mut columns = schedule
+            .unit_flow
+            .iter()
+            .flatten()
+            .copied()
+            .chain(schedule.tunnel_flow.iter().flatten().copied())
+            .chain(
+                self.outlets
+                    .iter()
+                    .flat_map(|&r| schedule.river_withdrawal[r].iter().copied()),
+            )
+            .collect();
+        self.complete_columns(&mut columns);
+        columns
+    }
+
     /// Complete physical routing values in dependency order. This is also used
     /// to validate a solver result independently of its lifted transfer variables.
     pub fn complete_columns(&self, columns: &mut Vec<f64>) {

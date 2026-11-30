@@ -348,3 +348,51 @@ fn zero_allowance_is_a_hard_target_and_large_allowance_cannot_relax_reservoir_sa
     assert!(!failed.validation.feasible);
     assert!(failed.storage[0][2] < c.system.reservoirs[0].storage.min);
 }
+
+#[test]
+fn prepared_penalties_and_objective_match_the_physical_costs() {
+    let mut c = case();
+    c.system.reservoirs[0].water_value = 0.01;
+    c.system.units[0].operation.startup_cost = 17.;
+    c.soft_constraints.push(lower(
+        SoftTarget::UnitDischarge {
+            unit: "Unit".into(),
+            start_time: 0.,
+            end_time: 0.5,
+        },
+        8.,
+        3.,
+        0.2,
+    ));
+    let problem = SchedulingProblem::new(&c).unwrap();
+    let settings = problem.penalty_settings();
+    let target = &settings.targets[0];
+    assert!(target.active);
+    assert_eq!(target.lower_origin, PenaltyOrigin::ExplicitPenalty);
+    assert_eq!(target.upper_origin, PenaltyOrigin::Absent);
+    assert_eq!(target.cost_factor, 1800.);
+
+    let mut schedule = problem.reconstruct(&controls()).unwrap();
+    assert!(schedule.validation.feasible);
+    let original = schedule.objective;
+    schedule.objective = -1.;
+    schedule.soft_penalty_cost = 0.;
+    let parts = problem.objective_components(&schedule).unwrap();
+    assert_eq!(parts.unit_startup_cost, 17.);
+    assert!((parts.soft_penalty_cost - (8. - 5.) * 1800. * 0.2).abs() < 1e-8);
+    let inventory_change = -(5. * 1800. + 15. * 5400.);
+    assert!((parts.reservoir_value - 0.01 * inventory_change).abs() < 1e-8);
+    assert!((parts.total() - original).abs() < 1e-8);
+    schedule.unit_power.clear();
+    assert!(problem.objective_components(&schedule).is_err());
+}
+
+#[test]
+fn energy_value_uses_cubic_metres_and_explicit_downstream_value() {
+    let factor = energy_conversion_factor(120., 0.90).unwrap();
+    assert!((factor - 0.0002943).abs() < 1e-15);
+    let value = volume_water_value(30., factor, 0.0060168).unwrap();
+    assert!((value - 0.0148458).abs() < 1e-15);
+    assert!(energy_conversion_factor(120., 1.01).is_err());
+    assert!(volume_water_value(30., -factor, 0.).is_err());
+}

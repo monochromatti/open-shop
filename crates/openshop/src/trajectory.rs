@@ -1,6 +1,6 @@
 //! Physical trajectories, revenue and residuals. No solver or I/O operations.
 
-use crate::ScheduleCase;
+use crate::{Error, ObjectiveComponents, ScheduleCase, SchedulingProblem};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -187,20 +187,7 @@ pub(crate) fn evaluate(
         &problem.operating,
     );
     let s = &case.system;
-    let mut columns: Vec<_> = schedule
-        .unit_flow
-        .iter()
-        .flatten()
-        .copied()
-        .chain(schedule.tunnel_flow.iter().flatten().copied())
-        .chain(
-            routing
-                .outlets
-                .iter()
-                .flat_map(|&r| schedule.river_withdrawal[r].iter().copied()),
-        )
-        .collect();
-    routing.complete_columns(&mut columns);
+    let columns = routing.physical_columns(&schedule);
     schedule.observed_flow = problem
         .observations
         .rates
@@ -309,7 +296,6 @@ pub(crate) fn evaluate(
                 .collect()
         })
         .collect();
-    schedule.gate_adjustment_cost = gate_adjustment_cost(&s.tunnels, &schedule.tunnel_opening);
     let values = OperatingValues::new(mesh, &schedule)?;
     let (slacks, penalty_cost, soft_excess) =
         problem
@@ -317,131 +303,169 @@ pub(crate) fn evaluate(
             .assess(case, &values.storage, &values.unit_power, &values.unit_flow);
     schedule.soft_slacks = slacks;
     schedule.soft_penalty_cost = penalty_cost;
-    schedule.release_shortfall_volume = operating
-        .river_release_penalty
-        .iter()
-        .enumerate()
-        .map(|(r, prices)| {
-            prices
-                .iter()
-                .enumerate()
-                .map(|(t, &price)| {
-                    if price == 0. {
-                        0.
-                    } else {
-                        (operating.river_min_release[r][t] - values.river_release[r][t]).max(0.)
-                            * (3600. * mesh.duration[t])
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    schedule.release_penalty_cost = schedule
-        .release_shortfall_volume
-        .iter()
-        .zip(&operating.river_release_penalty)
-        .flat_map(|(volumes, prices)| volumes.iter().zip(prices).map(|(v, p)| v * p))
-        .sum();
-    schedule.objective = objective(case, &schedule, &values, operating);
+    let (shortfalls, release_cost) = release_penalty(case, operating, &values.river_release);
+    schedule.release_shortfall_volume = shortfalls;
+    schedule.release_penalty_cost = release_cost;
+    let objective = objective_components(
+        case,
+        &schedule,
+        &values,
+        operating,
+        release_cost,
+        penalty_cost,
+    );
+    schedule.gate_adjustment_cost = objective.gate_adjustment_cost;
+    schedule.objective = objective.total();
     schedule.validation = validate(problem, &schedule, &values, tolerance);
     schedule.validation.operating_limits = schedule.validation.operating_limits.max(soft_excess);
     schedule.validation.feasible &= soft_excess <= tolerance;
     Ok(schedule)
 }
 
-fn objective(
+impl SchedulingProblem<'_> {
+    /// Recompute revenue, costs and inventory value from the supplied
+    /// schedule's arrays and this case's coefficients. Reported objective and
+    /// cost fields are ignored. Use reconstruction and replay to check physics.
+    pub fn objective_components(&self, schedule: &Schedule) -> Result<ObjectiveComponents, Error> {
+        let case = self.case;
+        let system = &case.system;
+        if schedule.operating_grid != case.grid {
+            return Err(Error::Input(
+                "schedule operating grid does not match the case".into(),
+            ));
+        }
+        let mesh = crate::time_discretization::TimeDiscretization::new(&case.grid, &schedule.grid)?;
+        for (rows, count, columns) in [
+            (
+                &schedule.storage,
+                system.reservoirs.len(),
+                schedule.grid.len(),
+            ),
+            (&schedule.unit_flow, system.units.len(), mesh.dt.len()),
+            (&schedule.unit_power, system.units.len(), mesh.dt.len()),
+            (&schedule.river_release, system.rivers.len(), mesh.dt.len()),
+            (
+                &schedule.river_storage,
+                system.rivers.len(),
+                schedule.grid.len(),
+            ),
+            (
+                &schedule.tunnel_opening,
+                system.tunnels.len(),
+                mesh.dt.len(),
+            ),
+        ] {
+            if rows.len() != count
+                || rows
+                    .iter()
+                    .any(|row| row.len() != columns || !row.iter().all(|v| v.is_finite()))
+            {
+                return Err(Error::Input(
+                    "schedule data must be finite and match the case axes".into(),
+                ));
+            }
+        }
+        let values = OperatingValues::new(&mesh, schedule)?;
+        let (_, soft_penalty_cost, _) =
+            self.soft_limits
+                .assess(case, &values.storage, &values.unit_power, &values.unit_flow);
+        let (_, release_penalty_cost) =
+            release_penalty(case, &self.operating, &values.river_release);
+        Ok(objective_components(
+            case,
+            schedule,
+            &values,
+            &self.operating,
+            release_penalty_cost,
+            soft_penalty_cost,
+        ))
+    }
+}
+
+/// Priced shortages are missing water volume over the operating intervals.
+fn release_penalty(
+    case: &ScheduleCase,
+    operating: &crate::operating_data::OperatingData,
+    release: &[Vec<f64>],
+) -> (Vec<Vec<f64>>, f64) {
+    let mut cost = 0.;
+    let volumes = release
+        .iter()
+        .enumerate()
+        .map(|(r, rates)| {
+            rates
+                .iter()
+                .enumerate()
+                .map(|(t, &rate)| {
+                    let price = operating.river_release_penalty[r][t];
+                    if price == 0. {
+                        return 0.;
+                    }
+                    let volume = (operating.river_min_release[r][t] - rate).max(0.)
+                        * (3600. * (case.grid[t + 1] - case.grid[t]));
+                    cost += price * volume;
+                    volume
+                })
+                .collect()
+        })
+        .collect();
+    (volumes, cost)
+}
+
+fn objective_components(
     case: &ScheduleCase,
     schedule: &Schedule,
     values: &OperatingValues,
     operating: &crate::operating_data::OperatingData,
-) -> f64 {
-    let revenue = case
-        .system
-        .units
-        .iter()
-        .enumerate()
-        .map(|(i, u)| {
-            case.prices
-                .iter()
-                .enumerate()
-                .map(|(t, &price)| {
-                    let (start, stop) = u.operation.transitions(&values.controls.commitment[i], t);
-                    price
-                        * u.mode.power_sign()
-                        * values.unit_power[i][t]
-                        * (case.grid[t + 1] - case.grid[t])
-                        - if start {
-                            operating.units[i][t].startup_cost
-                        } else {
-                            0.
-                        }
-                        - if stop {
-                            operating.units[i][t].shutdown_cost
-                        } else {
-                            0.
-                        }
-                })
-                .sum::<f64>()
-        })
-        .sum::<f64>();
-    let river_cost: f64 = case
-        .system
-        .rivers
-        .iter()
-        .enumerate()
-        .map(|(e, r)| {
-            (0..case.prices.len())
-                .map(|t| {
-                    let prior = if t == 0 {
-                        r.previous_release().map(|(q, _)| q)
-                    } else {
-                        Some(values.river_release[e][t - 1])
-                    };
-                    prior.map_or(0., |q| {
-                        let release = values.river_release[e][t];
-                        let before = r.flow_on(q);
-                        let after = r.flow_on(release);
-                        operating.river_change_cost[e][t] * (release - q).abs()
-                            + if after && !before {
-                                operating.river_startup_cost[e][t]
-                            } else {
-                                0.
-                            }
-                            + if before && !after {
-                                operating.river_shutdown_cost[e][t]
-                            } else {
-                                0.
-                            }
-                    })
-                })
-                .sum::<f64>()
-        })
-        .sum();
-    revenue
-        - schedule.gate_adjustment_cost
-        - river_cost
-        - schedule.soft_penalty_cost
-        - schedule.release_penalty_cost
-        + case
-            .system
-            .rivers
-            .iter()
-            .enumerate()
-            .map(|(r, river)| {
-                river.water_value
-                    * (schedule.river_storage[r][schedule.grid.len() - 1]
-                        - schedule.river_storage[r][0])
-            })
-            .sum::<f64>()
-        + case
-            .system
-            .reservoirs
-            .iter()
-            .enumerate()
-            .map(|(r, res)| {
-                res.water_value * (values.storage[r][case.prices.len()] - res.initial_storage)
-            })
-            .sum::<f64>()
+    release_penalty_cost: f64,
+    soft_penalty_cost: f64,
+) -> ObjectiveComponents {
+    let mut result = ObjectiveComponents {
+        release_penalty_cost,
+        soft_penalty_cost,
+        gate_adjustment_cost: gate_adjustment_cost(&case.system.tunnels, &schedule.tunnel_opening),
+        ..Default::default()
+    };
+    for (g, unit) in case.system.units.iter().enumerate() {
+        for (t, &price) in case.prices.iter().enumerate() {
+            let (start, stop) = unit
+                .operation
+                .transitions(&values.controls.commitment[g], t);
+            result.energy_revenue += price
+                * unit.mode.power_sign()
+                * values.unit_power[g][t]
+                * (case.grid[t + 1] - case.grid[t]);
+            if start {
+                result.unit_startup_cost += operating.units[g][t].startup_cost;
+            }
+            if stop {
+                result.unit_shutdown_cost += operating.units[g][t].shutdown_cost;
+            }
+        }
+    }
+    for (r, river) in case.system.rivers.iter().enumerate() {
+        let mut prior = river.previous_release().map(|(q, _)| q);
+        for (t, &release) in values.river_release[r].iter().enumerate() {
+            if let Some(q) = prior {
+                let (before, after) = (river.flow_on(q), river.flow_on(release));
+                result.river_change_cost += operating.river_change_cost[r][t] * (release - q).abs();
+                if after && !before {
+                    result.river_startup_cost += operating.river_startup_cost[r][t];
+                }
+                if before && !after {
+                    result.river_shutdown_cost += operating.river_shutdown_cost[r][t];
+                }
+            }
+            prior = Some(release);
+        }
+        result.transit_value += river.water_value
+            * (schedule.river_storage[r][schedule.grid.len() - 1] - schedule.river_storage[r][0]);
+    }
+    for (r, reservoir) in case.system.reservoirs.iter().enumerate() {
+        result.reservoir_value += reservoir.water_value
+            * (values.storage[r][case.prices.len()] - reservoir.initial_storage);
+    }
+    result
 }
 
 /// Express the change in stored-water value through conserved water fluxes.

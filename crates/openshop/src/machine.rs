@@ -167,6 +167,60 @@ pub(crate) fn hydraulic_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit,
     }
 }
 
+impl crate::SchedulingProblem<'_> {
+    /// Physical node head bounds for an operating interval.
+    pub(crate) fn node_head_bounds(&self, node: usize, interval: usize) -> Bounds {
+        let s = &self.case.system;
+        if node < s.reservoirs.len() {
+            let storage = self.operating.reservoirs[node].interval_storage[interval];
+            let curve = &s.reservoirs[node].level;
+            Bounds::new(
+                curve.trial_level(storage.min),
+                curve.trial_level(storage.max),
+            )
+        } else if node < s.reservoirs.len() + s.junctions.len() {
+            s.junctions[node - s.reservoirs.len()].head
+        } else {
+            let head = s.boundaries[node - s.reservoirs.len() - s.junctions.len()].head;
+            Bounds::new(head, head)
+        }
+    }
+
+    pub(crate) fn unit_head_bounds(&self, g: usize, interval: usize) -> Bounds {
+        let s = &self.case.system;
+        let unit = &s.units[g];
+        let p = self.topology.unit_plants[g];
+        let plant = &s.plants[p];
+        let (a, b) = self.topology.unit_nodes[g];
+        let source = self.node_head_bounds(a, interval);
+        let outlet = self.node_head_bounds(b, interval);
+        let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
+        let outlet = Bounds::new(outlet.min.max(floor), outlet.max.max(floor));
+        let tailwater = plant
+            .tailwater_curve
+            .as_ref()
+            .map_or(Bounds::new(0., 0.), |curve| {
+                let mut max_flow: f64 = self.topology.plant_units[p]
+                    .iter()
+                    .map(|&j| self.operating.units[j][interval].flow.max)
+                    .sum();
+                // Generating discharges are held over the operating interval.
+                // Fixed-speed pumps can exceed the interval-average plant flow.
+                if unit.mode == UnitMode::Generate {
+                    max_flow = max_flow.min(self.operating.plants[p][interval].flow.max);
+                }
+                Bounds::new(curve.extended_value(0.), curve.extended_value(max_flow))
+            });
+        net_head_bounds(
+            unit,
+            source,
+            outlet,
+            tailwater,
+            self.operating.units[g][interval].flow,
+        )
+    }
+}
+
 /// Net head over the elevation, tailwater and discharge boxes of an operating
 /// interval. The outlet box already includes any minimum outlet level.
 pub(crate) fn net_head_bounds(
