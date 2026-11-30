@@ -221,9 +221,16 @@ local stationary points supply no such upper bound. Tightening a relaxation is
 valid only if it retains every feasible point, including idle and off states.
 
 The commitment proposal objective gives no global bound. The separate
-[objective-bound model](rust.md#objective-bounds) retains water balance and
-relaxes pressure and conversion equations. Its numerical bound applies to
-the declared interval model at the same physical inputs and grids.
+[objective-bound model](rust.md#objective-bounds) starts with linear
+inequalities enclosing storage levels, tunnel pressure drops and the product
+of discharge and running head. For measured units, Bernstein coefficients
+bound the difference between the generating power surface and each proposed
+plane over the entire discharge and head cell. The derivatives of the measured
+surface select the plane slopes. A second solve adds coupled hydraulic
+equations and algebraic forms of the measured curves. Its scaled nonlinear equality
+bands enclose the mathematical equations before numerical solver tolerances.
+The smaller of the available numerical bounds applies to the declared interval
+model at the same physical inputs and grids.
 Original-grid validation checks that model's restrictions. Finer replay
 compares the discretizations. The objective gap measures possible improvement
 within the declared interval model.

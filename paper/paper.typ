@@ -22,8 +22,8 @@
   proposals and Ipopt for nonlinear dispatch. A separate integration checks
   the controls on the optimization grid and a finer grid. Spinning reserve
   capacity is co-optimized at scheduled hydraulic heads. We derive bounds
-  for the finite interval model and discuss stronger curve and pressure
-  formulations for global search.
+  for the finite interval model using shared pressure bounds and algebraic
+  forms of measured curves.
 ]
 
 = The scheduling problem
@@ -1465,11 +1465,18 @@ continuous physical time.
 
 == Bounding the remaining objective improvement
 
-A feasible schedule gives an achievable objective value $L$. The solver can also bound the objective on the declared interval model using
-water balance and bounds on electrical power per unit discharge. The
-formulations below describe how to obtain stronger upper bounds $U$. A global solver can tighten relaxations and branch on discrete choices
-or continuous variable ranges. A region can be discarded if its bound cannot
-improve the current feasible value.
+A feasible schedule gives an achievable objective value $L$. To bound the
+remaining improvement, we first solve a linear relaxation. Each tunnel and
+turbine uses the same head variables as the reservoirs and junctions to which
+it is connected. Conservation bounds the reachable reservoir volumes. Linear
+inequalities bound storage levels, pressure losses, and power. For a measured
+turbine, the derivatives of the power surface give the slopes of candidate
+planes. The Bernstein coefficients on each interpolation cell set the
+intercept that makes each plane an upper bound on electrical power. We then add the algebraic
+hydraulic equations to this model. SCIP can tighten the resulting relaxations and
+branch on discrete choices or continuous variable ranges @scip. A region can
+be discarded if its bound cannot improve the current feasible value. We
+retain the smallest upper bound $U$ available across both solves.
 
 #block(breakable: false)[
 A _relaxation_ enlarges the feasible set. Its maximum is an upper bound on
@@ -1481,9 +1488,9 @@ feasible schedule and can exclude some of these excessive values.
 
 The algebraic curve and bound constructions are given in @sec:graphs.
 
-For numerical bounding, each scalar equality $f(x)=b$ is enclosed by
+For numerical bounding, each nonlinear equality $f(x)=b$ is enclosed by
 $b-delta <= f(x) <= b+delta$, with $delta=10^(-9)$ in the equation's model
-coordinates. The solver feasibility tolerance is $10^(-10)$. This explicit
+coordinates. This explicit
 band prevents small inconsistencies between floating-point curve graphs from
 making the bounding problem empty. It enlarges the feasible set, so its
 upper bound also bounds exact equality solutions. The band is used only in

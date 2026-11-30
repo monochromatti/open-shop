@@ -4,6 +4,21 @@ import Mathlib
 These theorems do not verify program implementations or floating-point evaluation. -/
 namespace OpenSHOP
 
+/-- The four linear bounds on hydraulic head times discharge. Both coordinates
+must lie in the stated physical box. -/
+theorem head_discharge_product_envelope (q h qlo qhi hlo hhi : ℝ)
+    (qmin : qlo ≤ q) (qmax : q ≤ qhi) (hmin : hlo ≤ h) (hmax : h ≤ hhi) :
+    hlo*q + qlo*h - hlo*qlo ≤ q*h ∧
+    hhi*q + qhi*h - hhi*qhi ≤ q*h ∧
+    q*h ≤ hlo*q + qhi*h - hlo*qhi ∧
+    q*h ≤ hhi*q + qlo*h - hhi*qlo := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · nlinarith [mul_nonneg (sub_nonneg.mpr qmin) (sub_nonneg.mpr hmin)]
+  · nlinarith [mul_nonneg (sub_nonneg.mpr qmax) (sub_nonneg.mpr hmax)]
+  · nlinarith [mul_nonneg (sub_nonneg.mpr qmax) (sub_nonneg.mpr hmin)]
+  · nlinarith [mul_nonneg (sub_nonneg.mpr qmin) (sub_nonneg.mpr hmax)]
+
+
 /-- Bounds on power per unit discharge remain valid when power and discharge
 are integrated over the hydraulic steps of an operating interval. -/
 theorem power_discharge_enclosure_sum {I : Type*} [Fintype I]

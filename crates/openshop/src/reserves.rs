@@ -307,5 +307,5 @@ mod model;
 mod trajectory;
 
 pub(crate) use model::{
-    CapacityIds, allocate, constrain_hydraulics, constrain_power, read_capacity,
+    CapacityIds, ReserveVariables, allocate, constrain_hydraulics, constrain_power, read_capacity,
 };

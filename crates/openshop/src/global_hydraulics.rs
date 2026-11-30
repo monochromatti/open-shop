@@ -1,0 +1,753 @@
+//! Coupled algebraic interval hydraulics for SCIP's spatial search.
+
+use crate::{
+    Attribute, Bounds, Efficiency, Error, Object, ReferenceLevel, RiverLaw, SchedulingProblem,
+    StorageCurve, UnitMode,
+    global_curves::{self as curves, positive},
+    nlp::linear_expression,
+    reserves::{ReserveVariables, response_allowance},
+};
+use oximo::prelude::*;
+
+pub(crate) const HEAD_SCALE: f64 = 100.;
+// Applied after scaling, on nonlinear equalities only.
+const EQUATION_RADIUS: f64 = 1e-9;
+
+fn equation(model: &Model, residual: Expr<'_>) {
+    constraint!(model, -EQUATION_RADIUS <= residual <= EQUATION_RADIUS);
+}
+
+pub(crate) struct Network<'a, 'm> {
+    pub storage_domain: &'a [Vec<Bounds>],
+    pub storage: &'a [Vec<Expr<'m>>],
+    pub flow: &'a [Vec<Expr<'m>>],
+    pub power: &'a [Vec<Expr<'m>>],
+    pub unit_on: &'a [Vec<Expr<'m>>],
+    pub starts: &'a [Vec<Expr<'m>>],
+    pub plant_on: &'a [Vec<Expr<'m>>],
+    pub reserve: Option<&'a ReserveVariables<'m>>,
+    pub tunnel: &'a [Vec<Expr<'m>>],
+    pub withdrawal: &'a [Vec<Expr<'m>>],
+    pub columns: &'a [Expr<'m>],
+    pub zero: Expr<'m>,
+}
+
+pub(crate) struct CoupledNetwork<'m> {
+    pub cost: Expr<'m>,
+    pub tunnel_opening: Vec<Vec<Expr<'m>>>,
+    pub outlet_opening: Vec<Vec<Expr<'m>>>,
+}
+
+pub(crate) struct PressureVariables<'m> {
+    pub node: Vec<Vec<Expr<'m>>>,
+    pub running_unit: Vec<Vec<Expr<'m>>>,
+}
+
+impl<'m> Network<'_, 'm> {
+    pub fn constrain(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+        pressure: &PressureVariables<'m>,
+    ) -> Result<CoupledNetwork<'m>, Error> {
+        let head = &pressure.node;
+        self.constrain_storage_means(problem, model, head)?;
+        let (tunnel_opening, gate_cost) = self.constrain_tunnels(problem, model, head)?;
+        self.constrain_units(problem, model, pressure)?;
+        let outlet_opening = self.constrain_rivers(problem, model, head)?;
+        self.constrain_transfer(problem, model);
+        let cost = gate_cost + self.constrain_operating_limits(problem, model, head)?;
+        Ok(CoupledNetwork {
+            cost,
+            tunnel_opening,
+            outlet_opening,
+        })
+    }
+
+    fn constrain_storage_means(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+        node_head: &[Vec<Expr<'m>>],
+    ) -> Result<(), Error> {
+        let s = &problem.case.system;
+        let mesh = &problem.mesh;
+        let segments: usize = s
+            .reservoirs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r.level, StorageCurve::Table(_)))
+            .map(|(r, _)| {
+                problem.routing.storage_shape[r]
+                    .iter()
+                    .map(|v| v.len() - 1)
+                    .sum::<usize>()
+            })
+            .sum();
+        variable!(model, segment_head[i in 0..segments]);
+        variable!(model, divided_slope[i in 0..segments]);
+        let mut i = 0;
+        for (r, reservoir) in s.reservoirs.iter().enumerate() {
+            let volume = reservoir.storage;
+            let range = volume.max - volume.min;
+            for (t, &j) in mesh.interval.iter().enumerate() {
+                let head = problem.node_head_bounds(r, j);
+                let limit = self.storage_domain[r][t];
+                let domain = Bounds::new(
+                    (limit.min - volume.min) / range,
+                    (limit.max - volume.min) / range,
+                );
+                let vertices: Vec<_> = problem.routing.storage_shape[r][t]
+                    .iter()
+                    .map(|(f, correction)| {
+                        (
+                            *f,
+                            self.storage[r][t] * (1. - f)
+                                + self.storage[r][t + 1] * *f
+                                + linear_expression(correction, self.columns, self.zero) / range,
+                        )
+                    })
+                    .collect();
+                let potential = match &reservoir.level {
+                    StorageCurve::Table(curve) => {
+                        Some(curves::StoragePotential::new(curve, volume, domain))
+                    }
+                    StorageCurve::Polynomial { .. } => None,
+                };
+                let mut mean = self.zero;
+                for pair in vertices.windows(2) {
+                    let (start, a) = pair[0];
+                    let (end, b) = pair[1];
+                    let level = if let Some(potential) = &potential {
+                        let h = segment_head[[i]];
+                        let d = divided_slope[[i]];
+                        i += 1;
+                        let slope = potential.slope_range();
+                        let reference = potential.reference_level();
+                        if slope.min == slope.max {
+                            model.fix(h, 0.)?;
+                            model.fix(d, 0.)?;
+                            self.zero + reference + ((a + b) * 0.5 - domain.min) * slope.min
+                        } else {
+                            model.set_bounds(
+                                h,
+                                (head.min - reference) / HEAD_SCALE,
+                                (head.max - reference) / HEAD_SCALE,
+                            )?;
+                            model.set_bounds(
+                                d,
+                                slope.min / (2. * HEAD_SCALE),
+                                slope.max / (2. * HEAD_SCALE),
+                            )?;
+                            equation(
+                                model,
+                                h - (b - a) * d - potential.relative_level(a) / HEAD_SCALE,
+                            );
+                            equation(
+                                model,
+                                (b - a) * h
+                                    - (potential.integral(b) - potential.integral(a)) / HEAD_SCALE,
+                            );
+                            (h * HEAD_SCALE + reference).into()
+                        }
+                    } else {
+                        curves::polynomial_mean(&reservoir.level, a, b, volume)
+                    };
+                    mean = mean + level * (end - start);
+                }
+                equation(model, (node_head[r][t] - mean) / HEAD_SCALE);
+            }
+        }
+        Ok(())
+    }
+
+    fn constrain_tunnels(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+        head: &[Vec<Expr<'m>>],
+    ) -> Result<(Vec<Vec<Expr<'m>>>, Expr<'m>), Error> {
+        let case = problem.case;
+        let mesh = &problem.mesh;
+        let count: usize = problem
+            .operating
+            .tunnels
+            .iter()
+            .flatten()
+            .filter(|interval| interval.positions.len() > 1)
+            .map(|interval| interval.positions.len())
+            .sum();
+        variable!(model, gate_choice[k in 0..count], Bin);
+        let mut gate_on = Vec::new();
+        let mut openings = Vec::new();
+        let mut next = 0;
+        let mut cost = self.zero;
+        for (e, intervals) in problem.operating.tunnels.iter().enumerate() {
+            let (a, b) = problem.topology.tunnel_nodes[e];
+            let tunnel = &case.system.tunnels[e];
+            let mut on = Vec::new();
+            let mut row = Vec::new();
+            let mut previous = self.zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
+            for (j, interval) in intervals.iter().enumerate() {
+                let mut open = self.zero;
+                let mut resistance = self.zero;
+                let mut opening = self.zero;
+                if let [gate] = interval.positions.as_slice() {
+                    opening = opening + gate.opening;
+                    if gate.opening > 0. {
+                        open = open + 1.;
+                        resistance = resistance + gate.resistance;
+                    }
+                } else {
+                    let mut total = self.zero;
+                    for gate in &interval.positions {
+                        let w = gate_choice[[next]];
+                        next += 1;
+                        total = total + w;
+                        opening = opening + w * gate.opening;
+                        if gate.opening > 0. {
+                            open = open + w;
+                            resistance = resistance + w * gate.resistance;
+                        }
+                    }
+                    constraint!(model, total == 1.);
+                }
+                on.push(open);
+                row.push(opening);
+                if tunnel.gate_adjustment_cost > 0. {
+                    cost = cost + (opening - previous).abs() * tunnel.gate_adjustment_cost;
+                }
+                previous = opening;
+                let scale = interval.capacity.max(1.);
+                for t in mesh.cells[j].clone() {
+                    let q = self.tunnel[e][t] / scale;
+                    constraint!(model, q <= open * (interval.capacity / scale));
+                    constraint!(model, -q <= open * (interval.capacity / scale));
+                    let drop = (head[a][t] - head[b][t]) / HEAD_SCALE;
+                    let signed_square = q * q.abs();
+                    equation(
+                        model,
+                        open * drop - signed_square * resistance * (scale * (scale / HEAD_SCALE)),
+                    );
+                }
+            }
+            gate_on.push(on);
+            openings.push(row);
+        }
+        problem
+            .interlocks
+            .constrain(model, self.unit_on, &gate_on, self.zero, case.prices.len());
+        Ok((openings, cost))
+    }
+
+    fn constrain_units(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+        pressure: &PressureVariables<'m>,
+    ) -> Result<(), Error> {
+        let head = &pressure.node;
+        let s = &problem.case.system;
+        let mesh = &problem.mesh;
+        let nt = mesh.dt.len();
+        let reserve_units = problem
+            .reserves
+            .response_hours
+            .iter()
+            .enumerate()
+            .filter(|(_, hours)| hours.is_some())
+            .map(|(p, _)| problem.topology.plant_units[p].len())
+            .sum::<usize>();
+        let points = s.units.len() + 2 * reserve_units;
+        variable!(model, activated_head[i in 0..2 * reserve_units,t in 0..nt]);
+        variable!(model, 0. <= efficiency[i in 0..points,t in 0..nt] <= 1.);
+        variable!(model, activation[i in 0..2 * reserve_units,t in 0..nt] >= 0.);
+        let mut point = 0;
+        let mut active_point = s.units.len();
+        for (plant_id, plant) in s.plants.iter().enumerate() {
+            let members = &problem.topology.plant_units[plant_id];
+            if members.is_empty() {
+                continue;
+            }
+            let (source, target) = problem.topology.unit_nodes[members[0]];
+            let nominal = members.iter().map(|&g| &self.flow[g]).collect::<Vec<_>>();
+            for direction in [None, Some(0), Some(1)] {
+                let market = direction.and_then(|d| {
+                    Some((d, self.reserve?, problem.reserves.response_hours[plant_id]?))
+                });
+                if direction.is_some() && market.is_none() {
+                    continue;
+                }
+                let index = if market.is_some() {
+                    active_point
+                } else {
+                    point
+                };
+                let activated: Vec<Vec<_>> = if market.is_some() {
+                    (0..members.len())
+                        .map(|i| {
+                            (0..nt)
+                                .map(|t| activation[[index + i - s.units.len(), t]].into())
+                                .collect()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let flows = if market.is_some() {
+                    activated.iter().collect()
+                } else {
+                    nominal.clone()
+                };
+                for (t, &j) in mesh.interval.iter().enumerate() {
+                    let total = flows.iter().fold(self.zero, |sum, row| sum + row[t]);
+                    let cap: f64 = members
+                        .iter()
+                        .map(|&g| problem.operating.units[g][j].flow.max)
+                        .sum();
+                    let tail = plant.tailwater_curve.as_ref().map_or(self.zero, |curve| {
+                        curves::table(total, Bounds::new(0., cap), curve, self.zero)
+                    });
+                    let outlet = plant.outlet_head_floor.map_or(head[target][t], |floor| {
+                        self.zero + floor + positive(head[target][t] - floor)
+                    });
+                    let time = mesh.grid[t] + mesh.dt[t] / 2.;
+                    let rates = [Attribute::FlowRampUp, Attribute::FlowRampDown];
+                    let mut change = self.zero;
+                    for (i, &g) in members.iter().enumerate() {
+                        let unit = &s.units[g];
+                        let qscale = unit.flow.max.max(1.);
+                        let pscale = unit.power.max.max(1.);
+                        let on = self.unit_on[g][j];
+                        let q = flows[i][t];
+                        let p = self.power[g][t];
+                        let limits = &problem.operating.units[g][j];
+                        let p = if let Some((d, reserve, hours)) = market {
+                            let sign = if d == 0 { 1. } else { -1. };
+                            model.set_bounds(q, 0., limits.flow.max)?;
+                            constraint!(model, q / qscale >= on * (limits.flow.min / qscale));
+                            constraint!(model, q / qscale <= on * (limits.flow.max / qscale));
+                            let delta = (q - nominal[i][t]) * sign;
+                            constraint!(model, delta / qscale >= 0.);
+                            if let Some(max) = response_allowance(
+                                problem.case,
+                                &Object::Unit(unit.name.clone()),
+                                &unit.operation.flow_ramp,
+                                rates,
+                                time,
+                                hours,
+                                d,
+                            ) {
+                                constraint!(model, delta / qscale <= max / qscale);
+                            }
+                            change = change + delta;
+                            p + reserve.total(d, g, j) * sign
+                        } else {
+                            p
+                        };
+                        let physical =
+                            (head[source][t] - outlet - tail - q.square() * unit.loss_factor)
+                                * unit.mode.power_sign();
+                        let range = problem.unit_head_bounds(g, j);
+                        let h = if market.is_some() {
+                            let h = activated_head[[index + i - s.units.len(), t]];
+                            let lo = range.min / HEAD_SCALE;
+                            let hi = range.max / HEAD_SCALE;
+                            model.set_bounds(h, lo.min(0.), hi.max(0.))?;
+                            constraint!(model, h >= on * lo);
+                            constraint!(model, h <= on * hi);
+                            h.into()
+                        } else {
+                            pressure.running_unit[g][t]
+                        };
+                        equation(model, h - on * (physical / HEAD_SCALE));
+                        let safe_head = h * HEAD_SCALE + (1. - on) * range.min;
+                        let flow_domain = limits.flow;
+                        let safe_flow = q + (1. - on) * flow_domain.min;
+                        let eta = if let Some(pump) = &unit.pump_characteristic {
+                            let ordinate = |efficiency| {
+                                pump.heads()
+                                    .iter()
+                                    .map(|&h| self.zero + pump.coefficients(h, efficiency).1)
+                                    .collect::<Vec<_>>()
+                            };
+                            let discharge =
+                                curves::linear(safe_head, range, pump.heads(), &ordinate(false));
+                            equation(model, (q - on * discharge) / qscale);
+                            curves::linear(safe_head, range, pump.heads(), &ordinate(true))
+                        } else {
+                            match &unit.efficiency {
+                                Efficiency::Quadratic {
+                                    peak,
+                                    best_flow,
+                                    flow_curvature,
+                                    best_head,
+                                    head_curvature,
+                                } => crate::physics::quadratic_efficiency(
+                                    *peak,
+                                    *best_flow,
+                                    *flow_curvature,
+                                    *best_head,
+                                    *head_curvature,
+                                    safe_flow,
+                                    safe_head,
+                                ),
+                                Efficiency::Table(table) => {
+                                    let discharge = |max| {
+                                        table
+                                            .flow_envelopes()
+                                            .iter()
+                                            .map(|q| self.zero + if max { q.max } else { q.min })
+                                            .collect::<Vec<_>>()
+                                    };
+                                    let minimum = curves::linear(
+                                        safe_head,
+                                        range,
+                                        table.heads(),
+                                        &discharge(false),
+                                    );
+                                    let maximum = curves::linear(
+                                        safe_head,
+                                        range,
+                                        table.heads(),
+                                        &discharge(true),
+                                    );
+                                    constraint!(
+                                        model,
+                                        (q - on * minimum) / qscale >= -EQUATION_RADIUS
+                                    );
+                                    constraint!(
+                                        model,
+                                        (q - on * maximum) / qscale <= EQUATION_RADIUS
+                                    );
+                                    curves::turbine(
+                                        table,
+                                        safe_flow / qscale,
+                                        flow_domain,
+                                        qscale,
+                                        safe_head,
+                                        range,
+                                    )
+                                }
+                            }
+                        };
+                        let eta_var = efficiency[[index + i, t]];
+                        constraint!(model, eta_var >= unit.minimum_efficiency * on);
+                        equation(model, eta_var - on * eta);
+                        let hydraulic = (h * q) * (0.00981 * HEAD_SCALE / pscale);
+                        if range.min < 0. {
+                            constraint!(model, hydraulic >= 0.);
+                        }
+                        if unit.mode == UnitMode::Pump {
+                            equation(
+                                model,
+                                (p / pscale) * eta_var * unit.motor_efficiency - hydraulic,
+                            );
+                        } else {
+                            let electrical = unit.generator_efficiency_curve.as_ref().map_or(
+                                self.zero + 1.,
+                                |curve| {
+                                    curves::table(
+                                        p,
+                                        Bounds::new(0., limits.power.max),
+                                        curve,
+                                        self.zero,
+                                    )
+                                },
+                            );
+                            equation(model, p / pscale - hydraulic * eta_var * electrical);
+                        }
+                    }
+                    if let Some((d, _, hours)) = market {
+                        let limits = &problem.operating.plants[plant_id][j];
+                        let scale = cap.max(1.);
+                        constraint!(
+                            model,
+                            total / scale >= self.plant_on[plant_id][j] * (limits.flow.min / scale)
+                        );
+                        constraint!(model, total / scale <= limits.flow.max / scale);
+                        if let Some(max) = response_allowance(
+                            problem.case,
+                            &Object::Plant(plant.name.clone()),
+                            &plant.operation.flow_ramp,
+                            rates,
+                            time,
+                            hours,
+                            d,
+                        ) {
+                            constraint!(model, change / scale <= max / scale);
+                        }
+                    }
+                }
+                if market.is_some() {
+                    active_point += members.len();
+                } else {
+                    point += members.len();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn constrain_rivers(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+        head: &[Vec<Expr<'m>>],
+    ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
+        let s = &problem.case.system;
+        let mesh = &problem.mesh;
+        let outlets = &problem.routing.outlets;
+        variable!(model, outlet_gate[k in 0..outlets.len(),j in 0..problem.case.prices.len()]);
+        for (k, &r) in outlets.iter().enumerate() {
+            let river = &s.rivers[r];
+            let source = s
+                .reservoirs
+                .iter()
+                .position(|v| v.name == river.source)
+                .unwrap();
+            for j in 0..problem.case.prices.len() {
+                let gate = problem.operating.river_gate[r][j];
+                model.set_bounds(outlet_gate[[k, j]], gate.min, gate.max)?;
+            }
+            for (t, &j) in mesh.interval.iter().enumerate() {
+                let gate = outlet_gate[[k, j]];
+                let h = head[source][t];
+                let domain = problem.node_head_bounds(source, j);
+                let discharge: Expr<'_> = match &river.law {
+                    RiverLaw::Controlled => {
+                        let net = problem.operating.river_capacity[r][j]
+                            - problem.operating.river_inflow[r][j];
+                        (gate * net).into()
+                    }
+                    RiverLaw::Level { curve } => curves::table(h, domain, curve, self.zero) * gate,
+                    RiverLaw::Delta { curve, reference } => {
+                        let target = s
+                            .reservoirs
+                            .iter()
+                            .position(|v| v.name == river.target)
+                            .unwrap();
+                        let outlet = problem.node_head_bounds(target, j);
+                        let delta = h - head[target][t];
+                        let box_delta =
+                            Bounds::new(domain.min - outlet.max, domain.max - outlet.min);
+                        let (h_ref, domain) = match reference {
+                            ReferenceLevel::Upstream => (h, domain),
+                            ReferenceLevel::Downstream => (head[target][t], outlet),
+                        };
+                        // A reference outside the measured columns uses the nearest column.
+                        let vl = curve.reference_levels()[0];
+                        let vu = *curve.reference_levels().last().unwrap();
+                        let clamped = self.zero + vl + positive(h_ref - vl) - positive(h_ref - vu);
+                        let domain =
+                            Bounds::new(domain.min.clamp(vl, vu), domain.max.clamp(vl, vu));
+                        curves::interpolate_columns(
+                            clamped,
+                            domain,
+                            curve.reference_levels(),
+                            |j| curves::table(delta, box_delta, &curve.curves()[j], self.zero),
+                        )
+                    }
+                    RiverLaw::Orifice {
+                        coefficient,
+                        crest,
+                        allow_dry,
+                    }
+                    | RiverLaw::Weir {
+                        coefficient,
+                        crest,
+                        allow_dry,
+                    } => {
+                        let depth = h - *crest;
+                        let wet = if *allow_dry { positive(depth) } else { depth };
+                        let root = wet.sqrt();
+                        if matches!(river.law, RiverLaw::Weir { .. }) {
+                            root * wet * *coefficient
+                        } else {
+                            (root * gate * *coefficient).into()
+                        }
+                    }
+                };
+                equation(
+                    model,
+                    (self.withdrawal[k][t] - discharge) / river.capacity.max(1.),
+                );
+            }
+        }
+        Ok((0..outlets.len())
+            .map(|k| {
+                (0..problem.case.prices.len())
+                    .map(|j| outlet_gate[[k, j]].into())
+                    .collect()
+            })
+            .collect())
+    }
+
+    fn constrain_operating_limits(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+        head: &[Vec<Expr<'m>>],
+    ) -> Result<Expr<'m>, Error> {
+        let case = problem.case;
+        let s = &case.system;
+        let mesh = &problem.mesh;
+        let nc = case.prices.len();
+        let level = |r: usize, fraction: Expr<'m>| {
+            let reservoir = &s.reservoirs[r];
+            let domain = reservoir.storage;
+            match &reservoir.level {
+                StorageCurve::Table(curve) => curves::table(
+                    fraction * (domain.max - domain.min) + domain.min,
+                    domain,
+                    curve,
+                    self.zero,
+                ),
+                StorageCurve::Polynomial { .. } => {
+                    curves::polynomial_mean(&reservoir.level, fraction, fraction, domain)
+                }
+            }
+        };
+        let levels: Vec<Vec<_>> = s
+            .reservoirs
+            .iter()
+            .enumerate()
+            .map(|(r, _)| {
+                mesh.vertices
+                    .iter()
+                    .map(|&i| level(r, self.storage[r][i]))
+                    .collect()
+            })
+            .collect();
+        for (r, row) in levels.iter().enumerate() {
+            for (j, pair) in row.windows(2).enumerate() {
+                let limit = problem.operating.reservoirs[r].level_change[j];
+                let change = (pair[1] - pair[0]) / HEAD_SCALE;
+                if let Some(up) = limit.up {
+                    constraint!(model, change <= up / HEAD_SCALE);
+                }
+                if let Some(down) = limit.down {
+                    constraint!(model, -change <= down / HEAD_SCALE);
+                }
+            }
+        }
+        variable!(model, level_band[k in 0..problem.level_windows.bands.len()]);
+        for (k, band) in problem.level_windows.bands.iter().enumerate() {
+            let r = band.reservoir;
+            let range = s.reservoirs[r].storage.max - s.reservoirs[r].storage.min;
+            let floor = level_band[[k]];
+            model.set_bounds(
+                floor,
+                band.floor.min / HEAD_SCALE,
+                band.floor.max / HEAD_SCALE,
+            )?;
+            for point in &band.points {
+                let t = point.interval;
+                let f = point.fraction;
+                let fraction = self.storage[r][t] * (1. - f)
+                    + self.storage[r][t + 1] * f
+                    + linear_expression(&point.correction, self.columns, self.zero) / range;
+                let delta = level(r, fraction) / HEAD_SCALE - floor;
+                constraint!(model, 0. <= delta <= band.max_change / HEAD_SCALE);
+            }
+        }
+        let operating_head = mesh.means(head, self.zero)?;
+        let level_at = |node: usize, j: usize| {
+            if node < s.reservoirs.len() {
+                levels[node][j]
+            } else {
+                self.zero + s.boundaries[node - s.reservoirs.len() - s.junctions.len()].head
+            }
+        };
+        for (g, reference) in problem.topology.gross_heads.iter().enumerate() {
+            let Some(reference) = reference else { continue };
+            let sign = s.units[g].mode.power_sign() / HEAD_SCALE;
+            let source = &operating_head[reference.source];
+            let target = &operating_head[reference.target];
+            for (j, (&source_head, &target_head)) in source.iter().zip(target).enumerate() {
+                let off = 1. - self.unit_on[g][j];
+                let row = &problem.operating.units[g][j];
+                let gross = (source_head - target_head) * sign;
+                if let Some(min) = row.gross_head_min {
+                    constraint!(
+                        model,
+                        gross
+                            >= min / HEAD_SCALE
+                                - off * ((min - reference.range.min).max(0.) / HEAD_SCALE)
+                    );
+                }
+                if let Some(max) = row.gross_head_max {
+                    constraint!(
+                        model,
+                        gross
+                            <= max / HEAD_SCALE
+                                + off * ((reference.range.max - max).max(0.) / HEAD_SCALE)
+                    );
+                }
+                if let Some(min) = row.startup_gross_head_min {
+                    let value =
+                        (level_at(reference.source, j) - level_at(reference.target, j)) * sign;
+                    let inactive = 1. - self.starts[g][j];
+                    constraint!(
+                        model,
+                        value
+                            >= min / HEAD_SCALE
+                                - inactive * ((min - reference.range.min).max(0.) / HEAD_SCALE)
+                    );
+                }
+            }
+        }
+
+        let nr = problem.observations.domains.len();
+        variable!(model, river_on[k in 0..nr,j in 0..nc], Bin);
+        variable!(model, 0. <= river_start[k in 0..nr,j in 0..nc] <= 1.);
+        let on: Vec<Vec<Expr<'m>>> = (0..nr)
+            .map(|k| (0..nc).map(|j| river_on[[k, j]].into()).collect())
+            .collect();
+        let starts: Vec<Vec<Expr<'m>>> = (0..nr)
+            .map(|k| (0..nc).map(|j| river_start[[k, j]].into()).collect())
+            .collect();
+        let river_cost =
+            problem
+                .observations
+                .constrain_states(model, self.columns, &on, &starts, self.zero);
+        let volumes = s
+            .reservoirs
+            .iter()
+            .enumerate()
+            .map(|(r, reservoir)| {
+                let width = reservoir.storage.max - reservoir.storage.min;
+                mesh.vertices
+                    .iter()
+                    .map(|&i| self.storage[r][i] * width + reservoir.storage.min)
+                    .collect()
+            })
+            .collect::<Vec<Vec<_>>>();
+        let target_cost = problem.soft_limits.constrain(
+            model,
+            &volumes,
+            &levels,
+            &mesh.means(self.power, self.zero)?,
+            &mesh.means(self.flow, self.zero)?,
+            self.zero,
+        )?;
+        Ok(river_cost + target_cost)
+    }
+
+    fn constrain_transfer(&self, problem: &SchedulingProblem<'_>, model: &'m Model) {
+        for (k, rule) in problem.routing.transfers.iter().enumerate() {
+            let q = linear_expression(&rule.flow, self.columns, self.zero);
+            let fraction = &rule.fraction;
+            let scale = fraction.references.last().copied().unwrap_or(1.).max(1.);
+            let weights: Vec<_> = fraction
+                .coefficients
+                .iter()
+                .map(|&c| self.zero + c)
+                .collect();
+            let domain = Bounds::new(fraction.references[0], *fraction.references.last().unwrap());
+            let weight = curves::linear(q, domain, &fraction.references, &weights);
+            let transfer = self.columns[problem.routing.primary_columns + k];
+            equation(model, (transfer - q * weight) / scale);
+        }
+    }
+}

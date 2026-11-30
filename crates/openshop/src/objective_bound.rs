@@ -1,5 +1,5 @@
-//! An outer approximation of the interval model. Water is conserved on
-//! the declared grids. Pressure and conversion laws are relaxed to bounds.
+//! Objective bounds from linear envelopes and coupled spatial search.
+//! Both models conserve water on the declared hydraulic and routing grids.
 
 use crate::{
     Bounds, Controls, Error, Schedule, SchedulingProblem, SolveOptions,
@@ -27,6 +27,9 @@ pub struct ObjectiveBound {
     pub feasible_value: f64,
     /// Numerical SCIP bound for the stated interval model.
     pub upper_bound: f64,
+    /// Bound from the coupled nonlinear model, when the solver returned one.
+    #[serde(default)]
+    pub coupled_upper_bound: Option<f64>,
     pub absolute_gap: f64,
     /// Absolute gap divided by max(1, |feasible_value|).
     pub relative_gap: f64,
@@ -42,10 +45,12 @@ pub struct BoundedSchedule {
 struct Relaxation {
     upper_bound: f64,
     controls: Option<Controls>,
+    coupled_upper_bound: Option<f64>,
 }
 
 impl ObjectiveBound {
-    fn new(schedule: &Schedule, scope: BoundScope, upper_bound: f64) -> Result<Self, Error> {
+    fn new(schedule: &Schedule, scope: BoundScope, relaxation: &Relaxation) -> Result<Self, Error> {
+        let upper_bound = relaxation.upper_bound;
         let feasible_value = schedule.objective;
         if upper_bound < feasible_value {
             return Err(Error::Solver(format!(
@@ -59,6 +64,7 @@ impl ObjectiveBound {
             routing_grid: schedule.routing_grid.clone(),
             feasible_value,
             upper_bound,
+            coupled_upper_bound: relaxation.coupled_upper_bound,
             absolute_gap,
             relative_gap: absolute_gap / feasible_value.abs().max(1.),
         })
@@ -86,8 +92,8 @@ impl SchedulingProblem<'_> {
         let controls = feasible.controls()?;
         let fixed =
             (scope == BoundScope::ScheduleUnitCommitment).then_some(controls.commitment.as_slice());
-        let relaxation = problem.solve_relaxation(fixed, allowance, None)?;
-        ObjectiveBound::new(&feasible, scope, relaxation.upper_bound)
+        let relaxation = problem.solve_relaxation(fixed, allowance, &feasible, None)?;
+        ObjectiveBound::new(&feasible, scope, &relaxation)
     }
 
     /// Improve a supplied feasible schedule from the global relaxation's
@@ -119,14 +125,15 @@ impl SchedulingProblem<'_> {
                 "time allowance expired before solving the objective bound".into(),
             ));
         }
-        let relaxation = problem.solve_relaxation(
+        let mut relaxation = problem.solve_relaxation(
             fixed,
             Duration::from_secs_f64(remaining / 2.),
+            &best,
             Some(controls.clone()),
         )?;
         let mut budget = options.clone();
         budget.time_limit -= started.elapsed().as_secs_f64();
-        if let Some(controls) = relaxation.controls
+        if let Some(controls) = relaxation.controls.take()
             && budget.time_limit > 0.01
             && let Ok(trial) = problem.refine(&controls, &budget)
             && trial.validation.feasible
@@ -143,7 +150,7 @@ impl SchedulingProblem<'_> {
             physical.time_error = Some(error);
             best = physical;
         }
-        let bound = ObjectiveBound::new(&best, scope, relaxation.upper_bound)?;
+        let bound = ObjectiveBound::new(&best, scope, &relaxation)?;
         Ok(BoundedSchedule {
             schedule: best,
             bound,
@@ -170,8 +177,10 @@ impl SchedulingProblem<'_> {
         &self,
         fixed_unit_commitment: Option<&[Vec<bool>]>,
         allowance: Duration,
+        feasible: &Schedule,
         controls: Option<Controls>,
     ) -> Result<Relaxation, Error> {
+        let started = Instant::now();
         let (case, mesh, topology, routing, operating) = (
             self.case,
             &self.mesh,
@@ -204,6 +213,7 @@ impl SchedulingProblem<'_> {
             .fold(1., f64::max);
         let mut value = zero;
         let mut columns = Vec::new();
+        let mut column_bounds = Vec::new();
         let mut all_power = Vec::new();
         let mut all_flow = Vec::new();
         let mut all_on = Vec::new();
@@ -293,6 +303,7 @@ impl SchedulingProblem<'_> {
                     );
                 }
                 columns.push((flow * flow_scale).into());
+                column_bounds.push(Bounds::new(0., discharge.max.max(0.)));
                 unit_flow.push((flow * flow_scale).into());
                 unit_power.push((p * power_scale).into());
                 value = value
@@ -323,7 +334,7 @@ impl SchedulingProblem<'_> {
                     .collect()
             })
             .collect();
-        let reserve_ids = if self.reserves.groups.is_empty() {
+        let reserve = if self.reserves.groups.is_empty() {
             None
         } else {
             let reserve = crate::reserves::allocate(self, &model, &all_on, None, zero)?;
@@ -339,7 +350,7 @@ impl SchedulingProblem<'_> {
                 zero,
             );
             value = value + reserve.value;
-            Some(reserve.ids())
+            Some(reserve)
         };
         constrain(
             &model,
@@ -349,10 +360,10 @@ impl SchedulingProblem<'_> {
             &OperatingExpressions {
                 power: mesh.means(&all_power, zero)?,
                 flow: mesh.means(&all_flow, zero)?,
-                on: all_on,
-                starts: all_start,
+                on: all_on.clone(),
+                starts: all_start.clone(),
                 stops: all_stop,
-                plant_on: plant_states,
+                plant_on: plant_states.clone(),
             },
         );
 
@@ -395,18 +406,21 @@ impl SchedulingProblem<'_> {
                     bounds.max / flow_scale,
                 )?;
                 columns.push((tunnel[[e, t]] * flow_scale).into());
+                column_bounds.push(bounds);
             }
         }
         for (e, &r) in routing.outlets.iter().enumerate() {
             let signed = system.rivers[r].law.is_delta();
             for t in 0..nt {
-                let capacity = operating.river_capacity[r][mesh.interval[t]] / flow_scale;
+                let capacity = operating.river_capacity[r][mesh.interval[t]];
+                let bounds = Bounds::new(if signed { -capacity } else { 0. }, capacity);
                 model.set_bounds(
                     withdrawal[[e, t]],
-                    if signed { -capacity } else { 0. },
-                    capacity,
+                    bounds.min / flow_scale,
+                    bounds.max / flow_scale,
                 )?;
                 columns.push((withdrawal[[e, t]] * flow_scale).into());
+                column_bounds.push(bounds);
             }
         }
         // Every represented fraction is nonnegative and their sum is at most
@@ -425,15 +439,16 @@ impl SchedulingProblem<'_> {
                 partition = zero;
             }
             columns.push((fraction * flow_scale).into());
+            column_bounds.push(Bounds::new(0., max));
         }
 
+        let storage_domains = crate::global_relaxation::StorageDomains::new(self, &column_bounds)?;
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
             let base = reservoir.storage.min;
             let range = reservoir.storage.max - base;
-            for j in 0..=nc {
-                let bounds = operating.reservoirs[r].storage[j];
+            for (t, bounds) in storage_domains.vertex[r].iter().enumerate() {
                 model.set_bounds(
-                    storage[[r, mesh.vertices[j]]],
+                    storage[[r, t]],
                     (bounds.min - base) / range,
                     (bounds.max - base) / range,
                 )?;
@@ -504,19 +519,84 @@ impl SchedulingProblem<'_> {
         value = value - self.observations.cost(&model, &columns, zero, None)?;
         // Omitted gate, river-transition and soft-target costs are nonnegative.
         objective!(model, Max, value / 1000.);
-        let result = Scip::new()
-            .solve(
-                &model,
-                &ScipOptions::default()
-                    .time_limit(allowance)
-                    .threads(1)
-                    .verbose(false),
-            )
-            .map_err(|e| Error::Solver(e.to_string()))?;
-        let bound = result
-            .best_bound
-            .map(|b| b * 1000.)
-            .filter(|b| b.is_finite())
+        let storage_rows: Vec<Vec<Expr<'_>>> = (0..nr)
+            .map(|r| (0..=nt).map(|t| storage[[r, t]].into()).collect())
+            .collect();
+        let tunnel_rows: Vec<Vec<Expr<'_>>> = (0..system.tunnels.len())
+            .map(|e| {
+                (0..nt)
+                    .map(|t| (tunnel[[e, t]] * flow_scale).into())
+                    .collect()
+            })
+            .collect();
+        let withdrawal_rows: Vec<Vec<Expr<'_>>> = (0..routing.outlets.len())
+            .map(|r| {
+                (0..nt)
+                    .map(|t| (withdrawal[[r, t]] * flow_scale).into())
+                    .collect()
+            })
+            .collect();
+        let network = crate::global_hydraulics::Network {
+            storage: &storage_rows,
+            storage_domain: &storage_domains.cell,
+            flow: &all_flow,
+            power: &all_power,
+            unit_on: &all_on,
+            starts: &all_start,
+            plant_on: &plant_states,
+            reserve: reserve.as_ref(),
+            tunnel: &tunnel_rows,
+            withdrawal: &withdrawal_rows,
+            columns: &columns,
+            zero,
+        };
+        let pressure = network.constrain_envelopes(self, &model)?;
+        let mut solver = Scip::new();
+        let mut solve = |time_limit| {
+            let options = ScipOptions::default()
+                .time_limit(time_limit)
+                .threads(1)
+                .verbose(false);
+            solver
+                .solve(&model, &options)
+                .map_err(|error| Error::Solver(error.to_string()))
+        };
+        let bound_of = |value: Option<f64>| {
+            value
+                .map(|b| b * 1000.)
+                .filter(|b| b.is_finite())
+                .map(|b| b + 1e-8 * b.abs().max(1.))
+        };
+        let coarse = solve(allowance / 2)?;
+        let mut upper_bound = bound_of(coarse.best_bound);
+        let mut coupled_upper_bound = None;
+        let mut result = coarse;
+        let mut coupled_controls = None;
+        if allowance.saturating_sub(started.elapsed()).as_secs_f64() > 0.01
+            && upper_bound
+                .is_none_or(|b| b - feasible.objective > 1e-6 * feasible.objective.abs().max(1.))
+        {
+            let coupled_model = network.constrain(self, &model, &pressure)?;
+            objective!(model, Max, (value - coupled_model.cost) / 1000.);
+            let remaining = allowance.saturating_sub(started.elapsed());
+            if remaining.as_secs_f64() > 0.01 {
+                let coupled = solve(remaining)?;
+                coupled_upper_bound =
+                    bound_of(coupled.best_bound).filter(|&b| b >= feasible.objective);
+                if let Some(b) = coupled_upper_bound {
+                    upper_bound = Some(upper_bound.map_or(b, |old| old.min(b)));
+                }
+                if coupled.has_solution()
+                    && coupled
+                        .objective()
+                        .is_some_and(|x| x * 1000. > feasible.objective)
+                {
+                    result = coupled;
+                    coupled_controls = Some(coupled_model);
+                }
+            }
+        }
+        let upper_bound = upper_bound
             .ok_or_else(|| Error::Solver("SCIP returned no finite objective bound".into()))?;
         let controls = if let Some(mut controls) = controls
             && let Some(best) = result.best()
@@ -542,17 +622,58 @@ impl SchedulingProblem<'_> {
                     };
                 }
             }
-            controls.reserve_capacity = reserve_ids.as_ref().map(|ids| {
-                crate::reserves::read_capacity(ids, |id| best.value(id).unwrap_or(f64::NAN))
+            if let Some(coupled) = coupled_controls {
+                let head = pressure
+                    .node
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|&h| result.value_of(h).ok().flatten())
+                            .collect()
+                    })
+                    .collect::<Option<Vec<Vec<_>>>>();
+                if let Some(head) = head {
+                    controls.head_guess = Some(crate::HeadGuess {
+                        grid: mesh.grid.clone(),
+                        head,
+                    });
+                }
+
+                for (e, row) in coupled.tunnel_opening.iter().enumerate() {
+                    for (j, &expr) in row.iter().enumerate() {
+                        if let Some(value) = result.value_of(expr).ok().flatten() {
+                            controls.tunnel_opening[e][j] = operating.tunnels[e][j]
+                                .positions
+                                .iter()
+                                .map(|gate| gate.opening)
+                                .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
+                                .unwrap();
+                        }
+                    }
+                }
+                for (k, row) in coupled.outlet_opening.iter().enumerate() {
+                    let river = routing.outlets[k];
+                    for (j, &expr) in row.iter().enumerate() {
+                        if let Some(value) = result.value_of(expr).ok().flatten() {
+                            let bounds = operating.river_gate[river][j];
+                            controls.river_opening[river][j] = value.clamp(bounds.min, bounds.max);
+                        }
+                    }
+                }
+            }
+            controls.reserve_capacity = reserve.map(|reserve| {
+                crate::reserves::read_capacity(&reserve.ids(), |id| {
+                    best.value(id).unwrap_or(f64::NAN)
+                })
             });
             Some(controls)
         } else {
             None
         };
-        // Allow for roundoff in the reported bound and conversion to currency.
         Ok(Relaxation {
-            upper_bound: bound + 1e-8 * bound.abs().max(1.),
+            upper_bound,
             controls,
+            coupled_upper_bound,
         })
     }
 }

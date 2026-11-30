@@ -14,7 +14,11 @@ pub(crate) struct ReserveVariables<'a> {
     pub value: Expr<'a>,
 }
 
-impl ReserveVariables<'_> {
+impl<'a> ReserveVariables<'a> {
+    pub fn total(&self, direction: usize, unit: usize, interval: usize) -> Expr<'a> {
+        self.total[direction][unit][interval]
+    }
+
     pub fn ids(self) -> CapacityIds {
         self.ids
     }

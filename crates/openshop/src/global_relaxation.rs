@@ -1,0 +1,461 @@
+//! Linear pressure and power envelopes shared by both stages of global search.
+
+use crate::{
+    Bounds, Error, SchedulingProblem, StorageCurve,
+    global_hydraulics::{HEAD_SCALE, Network, PressureVariables},
+    nlp::linear_expression,
+};
+use oximo::prelude::*;
+
+impl<'m> Network<'_, 'm> {
+    pub fn constrain_envelopes(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+    ) -> Result<PressureVariables<'m>, Error> {
+        let case = problem.case;
+        let s = &case.system;
+        let mesh = &problem.mesh;
+        let nt = mesh.dt.len();
+        let nr = s.reservoirs.len();
+        variable!(model, head_scaled[n in 0..nr+s.junctions.len(),t in 0..nt]);
+        let head: Vec<Vec<Expr<'_>>> = (0..nr + s.junctions.len())
+            .map(|n| {
+                (0..nt)
+                    .map(|t| (head_scaled[[n, t]] * HEAD_SCALE).into())
+                    .collect()
+            })
+            .chain(s.boundaries.iter().map(|b| vec![self.zero + b.head; nt]))
+            .collect();
+        for n in 0..nr + s.junctions.len() {
+            for (t, &j) in mesh.interval.iter().enumerate() {
+                let b = if let Some(reservoir) = s.reservoirs.get(n) {
+                    let volume = self.storage_domain[n][t];
+                    Bounds::new(
+                        reservoir.level.trial_level(volume.min),
+                        reservoir.level.trial_level(volume.max),
+                    )
+                } else {
+                    problem.node_head_bounds(n, j)
+                };
+                model.set_bounds(head_scaled[[n, t]], b.min / HEAD_SCALE, b.max / HEAD_SCALE)?;
+            }
+        }
+        for (r, reservoir) in s.reservoirs.iter().enumerate() {
+            let range = reservoir.storage.max - reservoir.storage.min;
+            for t in 0..nt {
+                let interval = self.storage_domain[r][t];
+                let path = &problem.routing.storage_shape[r][t];
+                // The affine envelope can be integrated along every storage
+                // segment without allocating a separate vertex variable.
+                let mean = path.windows(2).fold(self.zero, |sum, pair| {
+                    let fraction = (pair[0].0 + pair[1].0) / 2.;
+                    let weight = pair[1].0 - pair[0].0;
+                    let a = linear_expression(&pair[0].1, self.columns, self.zero);
+                    let b = linear_expression(&pair[1].1, self.columns, self.zero);
+                    sum + (self.storage[r][t] * (1. - fraction)
+                        + self.storage[r][t + 1] * fraction
+                        + (a + b) / (2. * range))
+                        * weight
+                });
+                let midpoint = (interval.min + interval.max) * 0.5;
+                let datum = reservoir.level.trial_level(midpoint);
+                let center = (midpoint - reservoir.storage.min) / range;
+                let slope = if interval.min < interval.max {
+                    (reservoir.level.trial_level(interval.max)
+                        - reservoir.level.trial_level(interval.min))
+                        / (interval.max - interval.min)
+                } else {
+                    0.
+                };
+                let residual =
+                    storage_residual_bounds(&reservoir.level, interval, midpoint, datum, slope);
+                let deviation = head_scaled[[r, t]]
+                    - datum / HEAD_SCALE
+                    - (mean - center) * (slope * (range / HEAD_SCALE));
+                constraint!(model, deviation >= residual.min / HEAD_SCALE);
+                constraint!(model, deviation <= residual.max / HEAD_SCALE);
+            }
+        }
+
+        for (e, intervals) in problem.operating.tunnels.iter().enumerate() {
+            let (a, b) = problem.topology.tunnel_nodes[e];
+            for (t, &j) in mesh.interval.iter().enumerate() {
+                let interval = &intervals[j];
+                let source = problem.node_head_bounds(a, j);
+                let target = problem.node_head_bounds(b, j);
+                let drop = Bounds::new(source.min - target.max, source.max - target.min);
+                let capacity = Bounds::new(
+                    if problem.topology.tunnel_outfalls[e].is_some() {
+                        0.
+                    } else {
+                        -interval.capacity
+                    },
+                    interval.capacity,
+                );
+                let flows: Vec<_> = interval
+                    .positions
+                    .iter()
+                    .map(|gate| {
+                        if gate.opening > 0. {
+                            crate::physics::tunnel_discharge_bounds(
+                                source,
+                                target,
+                                gate.resistance,
+                                capacity,
+                            )
+                        } else {
+                            Bounds::new(0., 0.)
+                        }
+                    })
+                    .collect();
+                // Support lines bound all allowed gate positions. At a closed
+                // gate any head drop in the physical box is allowed.
+                for fraction in [0., 0.25, 0.5, 0.75, 1.] {
+                    let slope = interval
+                        .positions
+                        .iter()
+                        .zip(&flows)
+                        .filter(|(gate, _)| gate.opening > 0.)
+                        .map(|(gate, q)| {
+                            2. * gate.resistance * q.min.abs().max(q.max.abs()) * fraction
+                        })
+                        .fold(0., f64::max);
+                    let mut range = Bounds::new(f64::INFINITY, f64::NEG_INFINITY);
+                    for (gate, q) in interval.positions.iter().zip(&flows) {
+                        let b = if gate.opening > 0. {
+                            tunnel_residual_bounds(*q, gate.resistance, slope)
+                        } else {
+                            drop
+                        };
+                        range.min = range.min.min(b.min);
+                        range.max = range.max.max(b.max);
+                    }
+                    let residual =
+                        (head[a][t] - head[b][t] - self.tunnel[e][t] * slope) / HEAD_SCALE;
+                    constraint!(model, residual >= range.min / HEAD_SCALE);
+                    constraint!(model, residual <= range.max / HEAD_SCALE);
+                }
+            }
+        }
+        let running_unit = self.constrain_power_envelopes(problem, model, &head)?;
+        Ok(PressureVariables {
+            node: head,
+            running_unit,
+        })
+    }
+
+    fn constrain_power_envelopes(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+        head: &[Vec<Expr<'m>>],
+    ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
+        let s = &problem.case.system;
+        let mesh = &problem.mesh;
+        let nt = mesh.dt.len();
+        variable!(model, on_head[g in 0..s.units.len(),t in 0..nt]);
+        for (g, unit) in s.units.iter().enumerate() {
+            let (source, target) = problem.topology.unit_nodes[g];
+            let plant_id = problem.topology.unit_plants[g];
+            let plant = &s.plants[plant_id];
+            let pscale = unit.power.max.max(1.);
+            for (t, &j) in mesh.interval.iter().enumerate() {
+                let bounds = problem.unit_head_bounds(g, j);
+                let limits = &problem.operating.units[g][j];
+                let q = self.flow[g][t];
+                let on = self.unit_on[g][j];
+                let p = self.power[g][t] / pscale;
+                let h = on_head[[g, t]];
+                model.set_bounds(
+                    h,
+                    bounds.min.min(0.) / HEAD_SCALE,
+                    bounds.max.max(0.) / HEAD_SCALE,
+                )?;
+                constraint!(model, h >= on * (bounds.min / HEAD_SCALE));
+                constraint!(model, h <= on * (bounds.max / HEAD_SCALE));
+                if bounds.max <= 0. {
+                    continue;
+                }
+
+                let a = problem.node_head_bounds(source, j);
+                let b = problem.node_head_bounds(target, j);
+                let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
+                // For generation use the higher of the receiving head and
+                // outlet floor. For pumping the direction is reversed.
+                let true_outlet = Bounds::new(b.min.max(floor), b.max.max(floor));
+                let outlet = if floor >= b.max {
+                    self.zero + floor
+                } else if floor <= b.min || unit.mode == crate::UnitMode::Generate {
+                    head[target][t]
+                } else {
+                    self.zero
+                        + floor
+                        + (head[target][t] - b.min) * ((b.max - floor) / (b.max - b.min))
+                };
+                let (tail_lo, tail_hi) = plant.tailwater_curve.as_ref().map_or((0., 0.), |curve| {
+                    let limit: f64 = problem.topology.plant_units[plant_id]
+                        .iter()
+                        .map(|&g| problem.operating.units[g][j].flow.max)
+                        .sum();
+                    (curve.extended_value(0.), curve.extended_value(limit))
+                });
+                let sign = unit.mode.power_sign();
+                // A valid upper bound on head for this on-state. A tangent
+                // to the square supplies a lower bound on generation loss.
+                let midpoint = (limits.flow.min + limits.flow.max) / 2.;
+                let loss = if unit.mode == crate::UnitMode::Generate {
+                    (q * (2. * midpoint) - on * (midpoint * midpoint)) * unit.loss_factor
+                } else {
+                    (q * (limits.flow.min + limits.flow.max)
+                        - on * (limits.flow.min * limits.flow.max))
+                        * unit.loss_factor
+                };
+                let tail = if unit.mode == crate::UnitMode::Generate {
+                    tail_lo
+                } else {
+                    tail_hi
+                };
+                let gross = (head[source][t] - outlet - tail - loss) * (sign / HEAD_SCALE);
+                let inactive = if unit.mode == crate::UnitMode::Generate {
+                    a.min - true_outlet.max - tail
+                } else {
+                    true_outlet.min + tail - a.max
+                };
+                constraint!(
+                    model,
+                    h <= gross + (1. - on) * ((-inactive).max(0.) / HEAD_SCALE)
+                );
+                // The complementary head inequality is needed by lower
+                // power bounds, in particular when pumping consumes energy.
+                let low_outlet = if floor >= b.max {
+                    self.zero + floor
+                } else if floor <= b.min || unit.mode == crate::UnitMode::Pump {
+                    head[target][t]
+                } else {
+                    self.zero
+                        + floor
+                        + (head[target][t] - b.min) * ((b.max - floor) / (b.max - b.min))
+                };
+                let lower_loss = if unit.mode == crate::UnitMode::Pump {
+                    (q * (2. * midpoint) - on * (midpoint * midpoint)) * unit.loss_factor
+                } else {
+                    (q * (limits.flow.min + limits.flow.max)
+                        - on * (limits.flow.min * limits.flow.max))
+                        * unit.loss_factor
+                };
+                let tail = if unit.mode == crate::UnitMode::Pump {
+                    tail_lo
+                } else {
+                    tail_hi
+                };
+                let gross =
+                    (head[source][t] - low_outlet - tail - lower_loss) * (sign / HEAD_SCALE);
+                let inactive = if unit.mode == crate::UnitMode::Generate {
+                    a.max - true_outlet.min - tail
+                } else {
+                    true_outlet.max + tail - a.min
+                };
+                constraint!(
+                    model,
+                    h >= gross - (1. - on) * (inactive.max(0.) / HEAD_SCALE)
+                );
+
+                // The binary perspective of the four bilinear envelope
+                // rows vanishes with the machine's flow and head when off.
+                let (hl, hu) = (bounds.min / HEAD_SCALE, bounds.max / HEAD_SCALE);
+                let (ql, qu) = (limits.flow.min, limits.flow.max);
+                let work = crate::machine::power_per_discharge_bounds(unit, limits.flow, bounds);
+                if work.max.is_finite() {
+                    let factor = work.max / hu / pscale;
+                    constraint!(model, p <= (q * hl + h * qu - on * (hl * qu)) * factor);
+                    constraint!(model, p <= (q * hu + h * ql - on * (hu * ql)) * factor);
+                }
+                if hl > 0. && work.min > 0. {
+                    let factor = work.min / hl / pscale;
+                    constraint!(model, p >= (q * hl + h * ql - on * (hl * ql)) * factor);
+                    constraint!(model, p >= (q * hu + h * qu - on * (hu * qu)) * factor);
+                }
+                if unit.mode == crate::UnitMode::Generate
+                    && let crate::Efficiency::Table(table) = &unit.efficiency
+                {
+                    let electrical_max = unit
+                        .generator_efficiency_curve
+                        .as_ref()
+                        .map_or(1., |curve| {
+                            curve.values().iter().copied().fold(0., f64::max)
+                        });
+                    for (a, b, c) in crate::global_curves::power_planes(
+                        table,
+                        limits.flow,
+                        bounds,
+                        electrical_max,
+                    ) {
+                        constraint!(model, p <= (q * a + h * (HEAD_SCALE * b) + on * c) / pscale);
+                    }
+                }
+            }
+        }
+        Ok((0..s.units.len())
+            .map(|g| (0..nt).map(|t| on_head[[g, t]].into()).collect())
+            .collect())
+    }
+}
+
+fn storage_residual_bounds(
+    curve: &StorageCurve,
+    domain: Bounds,
+    center: f64,
+    datum: f64,
+    slope: f64,
+) -> Bounds {
+    let mut range = Bounds::new(f64::INFINITY, f64::NEG_INFINITY);
+    let mut sample = |x| {
+        let delta = curve.trial_level(x) - datum - (x - center) * slope;
+        range.min = range.min.min(delta);
+        range.max = range.max.max(delta);
+    };
+    sample(domain.min);
+    sample(domain.max);
+    match curve {
+        StorageCurve::Table(table) => {
+            for &x in table.coordinates() {
+                if domain.min < x && x < domain.max {
+                    sample(x);
+                }
+            }
+        }
+        StorageCurve::Polynomial {
+            curvature,
+            reference_volume,
+            slope: linear,
+            ..
+        } => {
+            if *curvature != 0. {
+                let x = reference_volume + (slope - linear) / (2. * curvature);
+                if domain.min < x && x < domain.max {
+                    sample(x);
+                }
+            }
+        }
+    }
+    range
+}
+
+fn tunnel_residual_bounds(flow: Bounds, resistance: f64, slope: f64) -> Bounds {
+    let stationary = (slope / resistance) / 2.;
+    [
+        flow.min,
+        flow.max,
+        stationary.clamp(flow.min, flow.max),
+        (-stationary).clamp(flow.min, flow.max),
+    ]
+    .into_iter()
+    .map(|q| q * (resistance * q.abs() - slope))
+    .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |b, r| {
+        Bounds::new(b.min.min(r), b.max.max(r))
+    })
+}
+
+/// Reservoir volumes reachable from the initial state and permitted endpoints.
+/// The calculation allows flows to vary independently within their boxes.
+pub(crate) struct StorageDomains {
+    pub vertex: Vec<Vec<Bounds>>,
+    pub cell: Vec<Vec<Bounds>>,
+}
+
+impl StorageDomains {
+    pub fn new(problem: &SchedulingProblem<'_>, flow: &[Bounds]) -> Result<Self, Error> {
+        let mesh = &problem.mesh;
+        let nt = mesh.dt.len();
+        let system = &problem.case.system;
+        let routing = &problem.routing;
+        // Each operation rounds outwards so cancellation in a large flow
+        // through a small reservoir cannot shrink the enclosing interval.
+        let add = |b: Bounds, a: f64, x: Bounds| {
+            let first = a * x.min;
+            let last = a * x.max;
+            Bounds::new(
+                (b.min + first.min(last).next_down()).next_down(),
+                (b.max + first.max(last).next_up()).next_up(),
+            )
+        };
+        let enclose = |form: &crate::river::LinearForm| {
+            form.coefficients
+                .iter()
+                .fold(Bounds::new(form.constant, form.constant), |b, (&i, &a)| {
+                    add(b, a, flow[i])
+                })
+        };
+        let mut vertex = Vec::with_capacity(system.reservoirs.len());
+        let mut cell = Vec::with_capacity(system.reservoirs.len());
+        for (r, reservoir) in system.reservoirs.iter().enumerate() {
+            let limits = &problem.operating.reservoirs[r];
+            let initial = reservoir.initial_storage;
+            let mut volume: Vec<_> = (0..=nt)
+                .map(|t| match mesh.vertices.binary_search(&t) {
+                    Ok(j) => limits.storage[j],
+                    Err(_) => limits.interval_storage[mesh.interval[t]],
+                })
+                .collect();
+            volume[0] = Bounds::new(initial, initial);
+            let pad = (reservoir.storage.max - reservoir.storage.min) * 1e-8
+                + 32. * f64::EPSILON * reservoir.storage.min.abs().max(reservoir.storage.max.abs());
+            let delta: Vec<_> = (0..nt)
+                .map(|t| {
+                    let inflow = limits.inflow[mesh.interval[t]];
+                    let mut net = enclose(&routing.reservoir_net[r][t]);
+                    net = add(net, 1., Bounds::new(inflow, inflow));
+                    for &(g, sign) in &problem.topology.incidence[r] {
+                        let value = flow[g * nt + t];
+                        net = add(net, sign, value);
+                    }
+                    for &(e, sign) in &problem.topology.tunnel_incidence[r] {
+                        let value = flow[(system.units.len() + e) * nt + t];
+                        net = add(net, sign, value);
+                    }
+                    let seconds = mesh.dt[t] * 3600.;
+                    add(Bounds::new(-pad, pad), seconds, net)
+                })
+                .collect();
+            for t in 0..nt {
+                volume[t + 1].min = volume[t + 1]
+                    .min
+                    .max((volume[t].min + delta[t].min).next_down());
+                volume[t + 1].max = volume[t + 1]
+                    .max
+                    .min((volume[t].max + delta[t].max).next_up());
+            }
+            for t in (1..nt).rev() {
+                volume[t].min = volume[t]
+                    .min
+                    .max((volume[t + 1].min - delta[t].max).next_down());
+                volume[t].max = volume[t]
+                    .max
+                    .min((volume[t + 1].max - delta[t].min).next_up());
+            }
+            for range in &volume {
+                range.validate(&reservoir.name)?;
+            }
+            let path = (0..nt)
+                .map(|t| {
+                    let a = volume[t];
+                    let b = volume[t + 1];
+                    let bounds = routing.storage_shape[r][t].iter().fold(
+                        Bounds::new(f64::INFINITY, f64::NEG_INFINITY),
+                        |range, (fraction, correction)| {
+                            let sample =
+                                add(add(enclose(correction), 1. - fraction, a), *fraction, b);
+                            Bounds::new(range.min.min(sample.min), range.max.max(sample.max))
+                        },
+                    );
+                    let allowed = limits.interval_storage[mesh.interval[t]];
+                    Bounds::new(bounds.min.max(allowed.min), bounds.max.min(allowed.max))
+                })
+                .collect();
+            vertex.push(volume);
+            cell.push(path);
+        }
+        Ok(Self { vertex, cell })
+    }
+}

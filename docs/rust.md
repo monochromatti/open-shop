@@ -136,21 +136,27 @@ interval, and the time factor for converting their deviations into a cost.
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
 the supplied controls on the schedule's hydraulic and river grids, then uses
-SCIP to bound an outer approximation on those same grids. The approximation
-keeps water balances, discrete unit limits and bounds on electrical power per
-unit discharge. It relaxes pressure and conversion equations and drops
-selected nonnegative costs, so the upper bound can be loose. With
-`BoundScope::ScheduleUnitCommitment`, the bound holds with the supplied unit
-states fixed, including any case-level prescriptions.
-The report includes the reconstructed objective, upper bound, absolute gap and
-relative gap. It uses numerical solver tolerances and concerns the finite
-interval model.
+SCIP to bound the objective on those same grids. SCIP first solves a linear
+relaxation with shared reservoir and junction heads. Conservation bounds the
+volumes a reservoir can reach. Linear inequalities limit the pressure drop
+along each tunnel and the power available to each unit. For measured turbines,
+affine power bounds enclose whole interpolation cells. With time remaining,
+SCIP adds the nonlinear pressure, storage,
+river and conversion equations and can branch on continuous variable ranges.
+Reserve activation uses the station tailwater and the same machine conversion
+laws as nominal dispatch.
+
+With `BoundScope::ScheduleUnitCommitment`, unit states are fixed to the
+supplied schedule. Both scopes enforce case-level prescriptions. The report
+includes the reconstructed value, the smallest available numerical upper
+bound, and the absolute and relative gaps. `coupled_upper_bound` reports the
+bound from the nonlinear pass when SCIP supplies one. The linear bound remains
+available if the nonlinear pass runs out of time.
 
 Use `problem.improve_with_bound(&schedule, scope, &options)?` to try
-nonlinear dispatch from the relaxation's unit decisions. It starts with
-the supplied gate settings and keeps the better schedule only after
-reconstruction on the bounded grids and finer replay. The returned objective
-and upper bound therefore refer to the same interval model.
+refining a schedule derived from either SCIP pass. OpenSHOP keeps an improvement
+only after reconstruction on the bounded grids and finer replay. The returned
+objective and bound concern the same finite interval model.
 
 ## Continue a schedule
 

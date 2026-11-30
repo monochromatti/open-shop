@@ -45,10 +45,12 @@ provide reference equations and regression cases.
   physical power bounds and distinguishes its scope from finer replay.
 - [x] Use the global relaxation to propose a better dispatch and retain the
   improvement only when the original equations and finer replay pass.
-- [ ] Close global gaps more effectively with coupled pressure and
-  measured-curve formulations. The current model bounds turbine response and
-  tunnel discharges separately. Test spatial branching on pressure and curve
-  cells using the paper, Lean identities and prior global tests.
+- [x] Couple pressure, measured conversion curves and reserve activation in
+  SCIP's nonlinear interval model. Return the available linear bound when
+  the nonlinear search has not established a tighter one.
+- [ ] Reduce the time required to get a useful nonlinear bound on multi-plant
+  watercourses. Compare the time to the first finite bound and the remaining
+  gap on the same grids and with the same feasible schedule.
 - [x] Restore effective penalty inspection for priced targets and river
   release requirements and reserve shortfalls.
 - [x] Restore water-value conversion and objective accounting in native units.

@@ -208,3 +208,32 @@ fn overlapping_reserves_share_response_energy_and_restart_preserves_qualificatio
             < 1e-8
     );
 }
+
+#[test]
+fn spatial_bound_limits_reserve_by_activated_discharge() {
+    let mut case = case();
+    case.prices[0] = 0.;
+    case.system.units[0].operation.flow_ramp.up = Some(4.);
+    let reserve = &mut case.reserve_groups[0];
+    reserve.up_requirement = 0.;
+    reserve.down_requirement = 0.;
+    reserve.down_price = 0.;
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem
+        .reconstruct(&Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![vec![true]],
+            unit_flow: vec![vec![5.]],
+            river_opening: vec![],
+            tunnel_opening: vec![],
+        })
+        .unwrap();
+    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+    let bound = problem
+        .objective_bound(&schedule, BoundScope::Case, 4.)
+        .unwrap();
+    // The unit can increase discharge by at most 4 × 0.25 m³/s.
+    let optimum = 100. * 0.00981 * 100. * 0.9;
+    assert!((bound.upper_bound - optimum).abs() < 1e-3, "{bound:?}");
+}
