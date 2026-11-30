@@ -4,6 +4,19 @@ import Mathlib
 These theorems do not verify program implementations or floating-point evaluation. -/
 namespace OpenSHOP
 
+/-- Bounds on power per unit discharge remain valid when power and discharge
+are integrated over the hydraulic steps of an operating interval. -/
+theorem power_discharge_enclosure_sum {I : Type*} [Fintype I]
+    (duration flow power : I → ℝ) (lo hi : ℝ)
+    (nonnegative : ∀ i, 0 ≤ duration i)
+    (enclosed : ∀ i, lo * flow i ≤ power i ∧ power i ≤ hi * flow i) :
+    lo * (∑ i, duration i * flow i) ≤ (∑ i, duration i * power i) ∧
+      (∑ i, duration i * power i) ≤ hi * (∑ i, duration i * flow i) := by
+  simp only [Finset.mul_sum, mul_left_comm lo, mul_left_comm hi]
+  exact ⟨
+    Finset.sum_le_sum fun i _ => mul_le_mul_of_nonneg_left (enclosed i).1 (nonnegative i),
+    Finset.sum_le_sum fun i _ => mul_le_mul_of_nonneg_left (enclosed i).2 (nonnegative i)⟩
+
 /-- If the source and target heads lie in given intervals, the inverse tunnel
 law gives lower and upper discharge bounds for a fixed positive resistance. -/
 theorem tunnel_discharge_enclosure (r source target a b c d : ℝ)

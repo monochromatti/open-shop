@@ -201,7 +201,9 @@ impl SchedulingProblem<'_> {
         let releases = mesh.means(&physical.river_release, 0.)?;
         for (r, river) in next.system.rivers.iter_mut().enumerate() {
             let op = &mut river.operation;
-            if !op.arrival_window_grid.is_empty() {
+            if matches!(op.arrival_policy, crate::ArrivalPolicy::Pointwise) {
+                op.arrival_window_grid.clear();
+            } else if !op.arrival_window_grid.is_empty() {
                 let edge = op
                     .arrival_window_grid
                     .iter()

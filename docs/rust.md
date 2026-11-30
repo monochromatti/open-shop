@@ -123,9 +123,10 @@ Use `problem.restart_case(&schedule, time)?` to continue from an interior
 operating boundary. Reconstruction on the schedule's hydraulic and river
 grids supplies the executed reservoir states, interval releases, operating
 histories and pending gate closure waits. The continuation retains absolute
-times and accounts for water already counted by flow observations. Restart
-at a boundary of every declared arrival averaging window and outside the
-interior of any priced target window. The continuation's objective measures
+times and accounts for water already counted by flow observations. With
+interval-average arrivals, restart at a boundary of every declared arrival
+window. Pointwise arrivals allow any interior operating boundary. Both
+policies require restarting outside the interior of any priced target window. The continuation's objective measures
 water value changes from the new initial state.
 
 ## Storage curves
@@ -291,6 +292,13 @@ discharge through a unit produces `P = 0.00981 Q H η(Q,H)` MW, with quadratic o
 efficiency and quadratic penstock losses. Unit commitment enforces either zero discharge
 or the stated on-state discharge, head and power ranges. Startup costs and changes in stored and in-transit water value enter the revenue
 objective. Initial inventory value is subtracted, matching the Julia convention.
+
+The commitment model bounds a separate power variable by the unit rating and
+by the range of electrical power per unit discharge over admissible heads and
+efficiencies. These bounds allow power and discharge setpoints to constrain
+the same interval. The commitment objective takes the lower revenue estimate
+from the reference conversion and the bounded power variable. Nonlinear
+dispatch evaluates the physical power law at the chosen discharge and head.
 
 Tunnel flow is signed. Open tunnels satisfy
 `(H_source − H_target) opening = loss_factor Q |Q|` without a gate-loss curve.
@@ -617,10 +625,9 @@ An `Opening` time series is a hard schedule after its first knot; preceding
 intervals retain the full declared choice. Empty `gate_positions` keeps the
 opening prescribed, including arbitrary continuous scheduled values.
 
-SCIP proposes unit states and gate positions together. Pressure tangents
-distinguish positions hydraulically, with inactive-row bounds derived from the
-affine head and flow domains. Nonlinear dispatch solves the original pressure
-law at the selected position. Search exclusions include both unit and gate
+SCIP proposes unit states and gate positions together. The physical head
+bounds give a discharge range for each gate position. Nonlinear dispatch
+solves the pressure law at the selected position. Search exclusions include both unit and gate
 decisions, so fixing all units does not lock free gates.
 
 `gate_adjustment_cost` charges each absolute position change, including the

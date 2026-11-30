@@ -1857,6 +1857,66 @@ mod tests {
     }
 
     #[test]
+    fn cold_commitment_accepts_power_targets_at_the_changing_head() {
+        for (power_only, plant_target) in [(false, false), (true, false), (false, true)] {
+            let mut case = reservoir_case();
+            case.commitment.clear();
+            case.system
+                .plants
+                .push(Plant::new("Other station", "Lake", "Sea"));
+            let mut other = case.system.units[0].clone();
+            other.name = "Other unit".into();
+            other.plant = "Other station".into();
+            case.system.units.push(other);
+            let flow = if power_only {
+                case.inflows.insert("Lake".into(), vec![100.]);
+                20.
+            } else {
+                10.
+            };
+            let controls = crate::Controls {
+                head_guess: None,
+                commitment: vec![vec![true], vec![false]],
+                unit_flow: vec![vec![flow], vec![0.]],
+                river_opening: vec![],
+                tunnel_opening: vec![],
+            };
+            let witness = SchedulingProblem::new(&case)
+                .unwrap()
+                .reconstruct(&controls)
+                .unwrap();
+            let target = witness.unit_power[0][0];
+            let object = if plant_target {
+                crate::Object::Plant("Station".into())
+            } else {
+                crate::Object::Unit("Unit".into())
+            };
+            case.operations.push(crate::OperationalSeries {
+                object: object.clone(),
+                attribute: crate::Attribute::Power,
+                times: vec![0.],
+                values: vec![target],
+            });
+            if !power_only {
+                case.operations.push(crate::OperationalSeries {
+                    object,
+                    attribute: crate::Attribute::Discharge,
+                    times: vec![0.],
+                    values: vec![flow],
+                });
+            }
+            let problem = SchedulingProblem::new(&case).unwrap();
+            assert!(problem.reconstruct(&controls).unwrap().validation.feasible);
+            let result = problem.solve(&SolveOptions::default()).unwrap();
+            assert!(result.validation.feasible, "{:?}", result.validation);
+            assert!((result.unit_power[0][0] - target).abs() < 1e-6);
+            if !power_only {
+                assert!((result.unit_flow[0][0] - flow).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
     fn commitment_search_can_improve_on_supplied_controls() {
         let mut case = reservoir_case();
         case.commitment.clear();

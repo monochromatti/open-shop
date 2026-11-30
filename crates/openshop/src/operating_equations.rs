@@ -4,6 +4,8 @@ use crate::{ScheduleCase, model::Topology};
 use oximo::prelude::*;
 
 pub(crate) struct OperatingExpressions<'a> {
+    /// Electrical power in MW. The commitment model supplies a power variable
+    /// enclosed by physical limits. Dispatch supplies power from the exact law.
     pub power: Vec<Vec<Expr<'a>>>,
     pub flow: Vec<Vec<Expr<'a>>>,
     pub on: Vec<Vec<Expr<'a>>>,

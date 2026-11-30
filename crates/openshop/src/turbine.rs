@@ -284,6 +284,22 @@ impl TurbineTable {
             hessian: [[0.; 2]; 2],
         }
     }
+    /// The discharge envelope is affine between adjacent head knots.
+    pub(crate) fn discharge_bounds(&self, head: Bounds) -> Bounds {
+        let heads = self
+            .heads()
+            .iter()
+            .copied()
+            .filter(|h| head.min < *h && *h < head.max)
+            .chain([head.min, head.max]);
+        heads.fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |b, h| {
+            Bounds::new(
+                b.min.min(self.envelope_data(h, false).value),
+                b.max.max(self.envelope_data(h, true).value),
+            )
+        })
+    }
+
     pub(crate) fn validate_domain(&self, flow: Bounds, head: Bounds) -> Result<(), Error> {
         self.check_head(head.min)?;
         self.check_head(head.max)?;

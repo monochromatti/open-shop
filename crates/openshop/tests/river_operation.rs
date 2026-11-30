@@ -100,6 +100,30 @@ fn instantaneous_arrivals_preserve_fixed_delay_jumps_and_distributed_waves() {
 }
 
 #[test]
+fn pointwise_arrival_can_restart_inside_an_unused_average_window() {
+    let mut c = case(RiverTransport::Fixed { delay: 0.5 });
+    c.system.rivers[0].history_release[0] = 4.;
+    c.system.rivers[0].operation.arrival_window_grid = vec![0., 2.];
+    let u = controls(vec![0.2, 0.2]);
+    let averaged = SchedulingProblem::new(&c).unwrap();
+    let full = averaged.reconstruct(&u).unwrap();
+    assert!(full.validation.feasible);
+    assert!(averaged.restart_case(&full, 1.).is_err());
+
+    c.system.rivers[0].operation.arrival_policy = ArrivalPolicy::Pointwise;
+    let pointwise = SchedulingProblem::new(&c).unwrap();
+    let full = pointwise.reconstruct(&u).unwrap();
+    assert!(full.validation.feasible);
+    let next = pointwise.restart_case(&full, 1.).unwrap();
+    let suffix = SchedulingProblem::new(&next)
+        .unwrap()
+        .reconstruct(&controls(vec![0.2]))
+        .unwrap();
+    assert!(suffix.validation.feasible);
+    assert!((suffix.river_arrival_volume[0][0] - full.river_arrival_volume[0][1]).abs() < 1e-8);
+}
+
+#[test]
 fn interval_minima_do_not_imply_an_instantaneous_minimum() {
     let mut c = case(RiverTransport::Fixed { delay: 0.5 });
     let u = controls(vec![0.4, 0.]);

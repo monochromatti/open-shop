@@ -1,6 +1,8 @@
 //! Hydraulic work balances, pump characteristics and electrical conversion.
 
-use crate::{Error, Extrapolation, TableCurve, Unit, UnitMode, curve::Derivatives2};
+use crate::{
+    Bounds, Efficiency, Error, Extrapolation, TableCurve, Unit, UnitMode, curve::Derivatives2,
+};
 use num_dual::DualNum;
 use serde::{Deserialize, Serialize};
 
@@ -162,6 +164,102 @@ pub(crate) fn hydraulic_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit,
             h,
         ),
         crate::Efficiency::Table(c) => c.trial_efficiency(q, h),
+    }
+}
+
+/// Net head over the elevation, tailwater and discharge boxes of an operating
+/// interval. The outlet box already includes any minimum outlet level.
+pub(crate) fn net_head_bounds(
+    unit: &Unit,
+    source: Bounds,
+    outlet: Bounds,
+    tailwater: Bounds,
+    discharge: Bounds,
+) -> Bounds {
+    let low =
+        source.min - outlet.max - tailwater.max - unit.loss_factor * discharge.max * discharge.max;
+    let high =
+        source.max - outlet.min - tailwater.min - unit.loss_factor * discharge.min * discharge.min;
+    let (low, high) = match unit.mode {
+        UnitMode::Generate => (low, high),
+        UnitMode::Pump => (-high, -low),
+    };
+    Bounds::new(
+        low.clamp(unit.head.min, unit.head.max),
+        high.clamp(unit.head.min, unit.head.max),
+    )
+}
+
+/// Enclose electrical power per unit discharge over the admissible flow and
+/// head ranges. Nonnegative discharge gives linear power bounds that also
+/// hold for duration-weighted averages. A pump with no positive efficiency
+/// floor may have an unbounded ratio despite its finite power rating.
+pub(crate) fn power_per_discharge_bounds(u: &Unit, flow: Bounds, head: Bounds) -> Bounds {
+    let hydraulic_min = 0.00981 * head.min.max(0.);
+    let hydraulic_max = 0.00981 * head.max.max(0.);
+    let mut efficiency_min = u.minimum_efficiency;
+    let mut efficiency_max = 1.;
+    if let Some(curve) = &u.pump_characteristic {
+        let heads = curve
+            .heads()
+            .iter()
+            .copied()
+            .filter(|h| head.min < *h && *h < head.max)
+            .chain([head.min, head.max]);
+        let (low, high) = heads
+            .map(|h| curve.trial_efficiency(h))
+            .fold((f64::INFINITY, 0_f64), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        efficiency_min = efficiency_min.max(low);
+        efficiency_max = high;
+    } else if let Efficiency::Quadratic {
+        best_flow,
+        best_head,
+        ..
+    } = u.efficiency
+    {
+        // The separable concave quadratic attains its minimum at a corner
+        // and its maximum at the best point projected onto the box.
+        let minimum = [flow.min, flow.max]
+            .into_iter()
+            .flat_map(|q| [head.min, head.max].map(|h| u.efficiency.trial_value(q, h)))
+            .fold(f64::INFINITY, f64::min);
+        efficiency_min = efficiency_min.max(minimum);
+        efficiency_max = u.efficiency.trial_value(
+            best_flow.clamp(flow.min, flow.max),
+            best_head.clamp(head.min, head.max),
+        );
+    }
+    // Leave rejection of an empty efficiency range to nonlinear dispatch.
+    let efficiency_max = efficiency_max.max(efficiency_min);
+    let efficiency_max = if efficiency_max > 0. {
+        efficiency_max
+    } else {
+        1.
+    };
+    match u.mode {
+        UnitMode::Generate => {
+            let (electrical_min, electrical_max) =
+                u.generator_efficiency_curve
+                    .as_ref()
+                    .map_or((1., 1.), |curve| {
+                        curve
+                            .values()
+                            .iter()
+                            .fold((1_f64, 0_f64), |(lo, hi), &v| (lo.min(v), hi.max(v)))
+                    });
+            Bounds::new(
+                hydraulic_min * efficiency_min * electrical_min,
+                hydraulic_max * efficiency_max * electrical_max,
+            )
+        }
+        UnitMode::Pump => Bounds::new(
+            hydraulic_min / (efficiency_max * u.motor_efficiency),
+            if efficiency_min > 0. {
+                hydraulic_max / (efficiency_min * u.motor_efficiency)
+            } else {
+                f64::INFINITY
+            },
+        ),
     }
 }
 
