@@ -2,13 +2,13 @@
 //! the declared grids. Pressure and conversion laws are relaxed to bounds.
 
 use crate::{
-    Bounds, Error, Schedule, SchedulingProblem,
+    Bounds, Controls, Error, Schedule, SchedulingProblem, SolveOptions,
     nlp::linear_expression,
     operating_equations::{OperatingExpressions, constrain},
 };
 use oximo::{ScipOptions, prelude::*, solvers::Scip};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Scope of the objective bound. Case-level prescriptions apply in either scope.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +32,39 @@ pub struct ObjectiveBound {
     pub relative_gap: f64,
 }
 
+/// A verified dispatch and an enclosing numerical bound on the same grids.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BoundedSchedule {
+    pub schedule: Schedule,
+    pub bound: ObjectiveBound,
+}
+
+struct Relaxation {
+    upper_bound: f64,
+    controls: Option<Controls>,
+}
+
+impl ObjectiveBound {
+    fn new(schedule: &Schedule, scope: BoundScope, upper_bound: f64) -> Result<Self, Error> {
+        let feasible_value = schedule.objective;
+        if upper_bound < feasible_value {
+            return Err(Error::Solver(format!(
+                "the numerical upper bound {upper_bound} is below the reconstructed objective {feasible_value}"
+            )));
+        }
+        let absolute_gap = upper_bound - feasible_value;
+        Ok(Self {
+            scope,
+            hydraulic_grid: schedule.grid.clone(),
+            routing_grid: schedule.routing_grid.clone(),
+            feasible_value,
+            upper_bound,
+            absolute_gap,
+            relative_gap: absolute_gap / feasible_value.abs().max(1.),
+        })
+    }
+}
+
 impl SchedulingProblem<'_> {
     /// Bound the objective on the supplied schedule's hydraulic and routing
     /// grids. Reconstruct its controls on those grids to establish the feasible
@@ -49,45 +82,96 @@ impl SchedulingProblem<'_> {
             .ok_or_else(|| {
                 Error::Input("objective bound needs a positive finite allowance".into())
             })?;
+        let (problem, feasible) = self.bound_model(schedule)?;
+        let controls = feasible.controls()?;
+        let fixed =
+            (scope == BoundScope::ScheduleUnitCommitment).then_some(controls.commitment.as_slice());
+        let relaxation = problem.solve_relaxation(fixed, allowance, None)?;
+        ObjectiveBound::new(&feasible, scope, relaxation.upper_bound)
+    }
+
+    /// Improve a supplied feasible schedule from the global relaxation's
+    /// unit decisions. The pressure equations are restored by dispatch and
+    /// the accepted result must pass finer replay on the original model.
+    /// The time allowance is shared by bounding and dispatch.
+    pub fn improve_with_bound(
+        &self,
+        incumbent: &Schedule,
+        scope: BoundScope,
+        options: &SolveOptions,
+    ) -> Result<BoundedSchedule, Error> {
+        options.validate()?;
+        let started = Instant::now();
+        let (problem, mut best) = self.bound_model(incumbent)?;
+        let (fine, error) = problem.validate_replay(&best, &options.time_accuracy)?;
+        if !fine.validation.feasible || !error.converged() {
+            return Err(Error::Input(
+                "bounded improvement needs a schedule that passes finer replay".into(),
+            ));
+        }
+        best.time_error = Some(error);
+        let controls = best.controls()?;
+        let fixed =
+            (scope == BoundScope::ScheduleUnitCommitment).then_some(controls.commitment.as_slice());
+        let remaining = options.time_limit - started.elapsed().as_secs_f64();
+        if remaining <= 0.01 {
+            return Err(Error::Solver(
+                "time allowance expired before solving the objective bound".into(),
+            ));
+        }
+        let relaxation = problem.solve_relaxation(
+            fixed,
+            Duration::from_secs_f64(remaining / 2.),
+            Some(controls.clone()),
+        )?;
+        let mut budget = options.clone();
+        budget.time_limit -= started.elapsed().as_secs_f64();
+        if let Some(controls) = relaxation.controls
+            && budget.time_limit > 0.01
+            && let Ok(trial) = problem.refine(&controls, &budget)
+            && trial.validation.feasible
+            && let Ok(controls) = trial.controls()
+            && let Ok(mut physical) = problem.reconstruct(&controls)
+            && physical.validation.feasible
+            && physical.objective > best.objective
+            && let Ok((fine, error)) = problem.validate_replay(&physical, &options.time_accuracy)
+            && fine.validation.feasible
+            && error.converged()
+        {
+            physical.solver_status = trial.solver_status;
+            physical.iterations = trial.iterations;
+            physical.time_error = Some(error);
+            best = physical;
+        }
+        let bound = ObjectiveBound::new(&best, scope, relaxation.upper_bound)?;
+        Ok(BoundedSchedule {
+            schedule: best,
+            bound,
+        })
+    }
+
+    fn bound_model(&self, schedule: &Schedule) -> Result<(Self, Schedule), Error> {
         if schedule.operating_grid != self.case.grid {
             return Err(Error::Input(
                 "schedule operating grid does not match the case".into(),
             ));
         }
         let problem = self.on_mesh(&schedule.grid, &schedule.routing_grid)?;
-        let controls = schedule.controls()?;
-        let feasible = problem.reconstruct(&controls)?;
+        let feasible = problem.reconstruct(&schedule.controls()?)?;
         if !feasible.validation.feasible || !feasible.objective.is_finite() {
             return Err(Error::Input(
                 "objective bounds require a feasible schedule on the stated grids".into(),
             ));
         }
-        let fixed =
-            (scope == BoundScope::ScheduleUnitCommitment).then_some(controls.commitment.as_slice());
-        let upper_bound = problem.solve_relaxation(fixed, allowance)?;
-        let feasible_value = feasible.objective;
-        if upper_bound < feasible_value {
-            return Err(Error::Solver(format!(
-                "the numerical upper bound {upper_bound} is below the reconstructed objective {feasible_value}"
-            )));
-        }
-        let absolute_gap = upper_bound - feasible_value;
-        Ok(ObjectiveBound {
-            scope,
-            hydraulic_grid: feasible.grid,
-            routing_grid: feasible.routing_grid,
-            feasible_value,
-            upper_bound,
-            absolute_gap,
-            relative_gap: absolute_gap / feasible_value.abs().max(1.),
-        })
+        Ok((problem, feasible))
     }
 
     fn solve_relaxation(
         &self,
         fixed_unit_commitment: Option<&[Vec<bool>]>,
         allowance: Duration,
-    ) -> Result<f64, Error> {
+        controls: Option<Controls>,
+    ) -> Result<Relaxation, Error> {
         let (case, mesh, topology, routing, operating) = (
             self.case,
             &self.mesh,
@@ -159,6 +243,10 @@ impl SchedulingProblem<'_> {
                 let limits = &operating.units[g][j];
                 let state = on[[g, j]];
                 let flow = q[[g, t]];
+                let first = mesh.cells[j].start;
+                if unit.pump_characteristic.is_none() && t != first {
+                    constraint!(model, flow == q[[g, first]]);
+                }
                 let p = power[[g, t]];
                 let head = self.unit_head_bounds(g, j);
                 let discharge = if let crate::Efficiency::Table(table) = &unit.efficiency {
@@ -235,7 +323,9 @@ impl SchedulingProblem<'_> {
                     .collect()
             })
             .collect();
-        if !self.reserves.groups.is_empty() {
+        let reserve_ids = if self.reserves.groups.is_empty() {
+            None
+        } else {
             let reserve = crate::reserves::allocate(self, &model, &all_on, None, zero)?;
             crate::reserves::constrain_power(
                 self,
@@ -249,7 +339,8 @@ impl SchedulingProblem<'_> {
                 zero,
             );
             value = value + reserve.value;
-        }
+            Some(reserve.ids())
+        };
         constrain(
             &model,
             case,
@@ -348,6 +439,16 @@ impl SchedulingProblem<'_> {
                 )?;
             }
             model.fix(storage[[r, 0]], (reservoir.initial_storage - base) / range)?;
+            for (j, vertices) in mesh.vertices.windows(2).enumerate() {
+                let change = storage[[r, vertices[1]]] - storage[[r, vertices[0]]];
+                let limit = operating.reservoirs[r].volume_change[j];
+                if let Some(up) = limit.up {
+                    constraint!(model, change <= up / range);
+                }
+                if let Some(down) = limit.down {
+                    constraint!(model, -change <= down / range);
+                }
+            }
         }
         for node in 0..nr + system.junctions.len() {
             for t in 0..nt {
@@ -366,8 +467,35 @@ impl SchedulingProblem<'_> {
                     let change = (storage[[node, t + 1]] - storage[[node, t]])
                         * (range / (3600. * mesh.dt[t]) / flow_scale);
                     constraint!(model, change == net + (river + inflow) / flow_scale);
+                    let volume = &system.reservoirs[node].storage;
+                    let bounds = operating.reservoirs[node].interval_storage[mesh.interval[t]];
+                    for (fraction, correction) in &routing.storage_shape[node][t] {
+                        if *fraction > 0. && *fraction < 1. {
+                            let state = storage[[node, t]] * (1. - fraction)
+                                + storage[[node, t + 1]] * *fraction
+                                + linear_expression(correction, &columns, zero) / range;
+                            constraint!(model, state >= (bounds.min - volume.min) / range);
+                            constraint!(model, state <= (bounds.max - volume.min) / range);
+                        }
+                    }
                 } else {
                     constraint!(model, net == 0.);
+                }
+            }
+        }
+        for (r, release) in routing.releases.iter().enumerate() {
+            let signed = system.rivers[r].law.is_delta();
+            for (t, rate) in release.rates.iter().enumerate() {
+                let interval = case
+                    .grid
+                    .partition_point(|&t0| t0 <= release.grid[t])
+                    .saturating_sub(1)
+                    .min(nc - 1);
+                let limit = operating.river_capacity[r][interval] / flow_scale;
+                let rate = linear_expression(rate, &columns, zero) / flow_scale;
+                constraint!(model, rate <= limit);
+                if signed {
+                    constraint!(model, rate >= -limit);
                 }
             }
         }
@@ -390,7 +518,41 @@ impl SchedulingProblem<'_> {
             .map(|b| b * 1000.)
             .filter(|b| b.is_finite())
             .ok_or_else(|| Error::Solver("SCIP returned no finite objective bound".into()))?;
+        let controls = if let Some(mut controls) = controls
+            && let Some(best) = result.best()
+        {
+            for g in 0..system.units.len() {
+                for j in 0..nc {
+                    let state = best.value(on[[g, j]].var_id().unwrap()).unwrap_or(0.) > 0.5;
+                    controls.commitment[g][j] = state;
+                    controls.unit_flow[g][j] = if state {
+                        let limits = operating.units[g][j].flow;
+                        let duration = mesh.duration[j];
+                        mesh.cells[j]
+                            .clone()
+                            .map(|t| {
+                                best.value(q[[g, t]].var_id().unwrap()).unwrap_or(0.)
+                                    * flow_scale
+                                    * (mesh.dt[t] / duration)
+                            })
+                            .sum::<f64>()
+                            .clamp(limits.min, limits.max)
+                    } else {
+                        0.
+                    };
+                }
+            }
+            controls.reserve_capacity = reserve_ids.as_ref().map(|ids| {
+                crate::reserves::read_capacity(ids, |id| best.value(id).unwrap_or(f64::NAN))
+            });
+            Some(controls)
+        } else {
+            None
+        };
         // Allow for roundoff in the reported bound and conversion to currency.
-        Ok(bound + 1e-8 * bound.abs().max(1.))
+        Ok(Relaxation {
+            upper_bound: bound + 1e-8 * bound.abs().max(1.),
+            controls,
+        })
     }
 }

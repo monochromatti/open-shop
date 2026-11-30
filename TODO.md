@@ -43,10 +43,12 @@ provide reference equations and regression cases.
 - [x] Report a numerical objective bound and same-grid gap for the interval
   model under free or fixed unit commitment. The water-balance relaxation uses
   physical power bounds and distinguishes its scope from finer replay.
-- [ ] Strengthen the global bound with measured-curve and pressure
-  formulations, and restore global improvement of the feasible solution.
-  Compare bounds and feasible values on the same model and objective. Use the
-  paper, Lean identities and prior global tests as references.
+- [x] Use the global relaxation to propose a better dispatch and retain the
+  improvement only when the original equations and finer replay pass.
+- [ ] Close global gaps more effectively with coupled pressure and
+  measured-curve formulations. The current model bounds turbine response and
+  tunnel discharges separately. Test spatial branching on pressure and curve
+  cells using the paper, Lean identities and prior global tests.
 - [x] Restore effective penalty inspection for priced targets and river
   release requirements and reserve shortfalls.
 - [x] Restore water-value conversion and objective accounting in native units.

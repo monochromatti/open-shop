@@ -49,7 +49,7 @@ pub use model::{
     Boundary, Bounds, CommitmentExclusion, Efficiency, HydroSystem, Junction, Plant, Reservoir,
     River, ScheduleCase, StorageCurve, Tunnel, Unit, UnitMode,
 };
-pub use objective_bound::{BoundScope, ObjectiveBound};
+pub use objective_bound::{BoundScope, BoundedSchedule, ObjectiveBound};
 pub use operating_data::{Attribute, Object, OperationalSeries, ReservoirOperation};
 pub use operation::{PlantOperation, RampRates, UnitOperation};
 pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};

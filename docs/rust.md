@@ -146,6 +146,12 @@ The report includes the reconstructed objective, upper bound, absolute gap and
 relative gap. It uses numerical solver tolerances and concerns the finite
 interval model.
 
+Use `problem.improve_with_bound(&schedule, scope, &options)?` to try
+nonlinear dispatch from the relaxation's unit decisions. It starts with
+the supplied gate settings and keeps the better schedule only after
+reconstruction on the bounded grids and finer replay. The returned objective
+and upper bound therefore refer to the same interval model.
+
 ## Continue a schedule
 
 Use `problem.restart_case(&schedule, time)?` to continue from an interior

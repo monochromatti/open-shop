@@ -55,6 +55,19 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
         .objective_bound(&schedule, BoundScope::ScheduleUnitCommitment, 2.)
         .unwrap();
     assert!(fixed.absolute_gap < 1e-6);
+    let improved = problem
+        .improve_with_bound(
+            &schedule,
+            BoundScope::Case,
+            &SolveOptions {
+                time_limit: 3.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(improved.schedule.validation.feasible);
+    assert!((improved.schedule.objective - analytic).abs() < 1e-4);
+    assert!(improved.bound.relative_gap < 1e-6);
     controls.commitment[0][0] = true;
     controls.unit_flow[0][0] = 10.;
     let mut schedule = problem.reconstruct(&controls).unwrap();
