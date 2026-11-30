@@ -37,6 +37,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
     );
     let problem = SchedulingProblem::new(&case).unwrap();
     let mut controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![false]],
         unit_flow: vec![vec![0.]],

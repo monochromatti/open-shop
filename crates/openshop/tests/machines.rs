@@ -52,6 +52,7 @@ fn pumped_case() -> ScheduleCase {
     pump.operation.startup_cost = 10.;
     ScheduleCase {
         soft_constraints: vec![],
+        reserve_groups: vec![],
         flow_requirements: vec![],
         routing_grid: vec![],
         operations: Default::default(),

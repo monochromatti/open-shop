@@ -20,6 +20,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
     tunnel.discharge_river = Some("Reach".into());
     ScheduleCase {
         soft_constraints: vec![],
+        reserve_groups: vec![],
         flow_requirements: vec![],
         routing_grid: vec![],
         operations: vec![],
@@ -192,6 +193,7 @@ fn restarting_preserves_delayed_arrivals_and_counted_observation_water() {
         let restarted = SchedulingProblem::new(&next).unwrap();
         let suffix = restarted
             .reconstruct(&Controls {
+                reserve_capacity: None,
                 head_guess: None,
                 commitment: vec![],
                 unit_flow: vec![],

@@ -22,6 +22,7 @@ fn case() -> ScheduleCase {
     e.gate_adjustment_cost = 10.;
     ScheduleCase {
         soft_constraints: vec![],
+        reserve_groups: vec![],
         flow_requirements: vec![],
         routing_grid: vec![],
         operations: vec![],

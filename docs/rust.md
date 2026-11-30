@@ -748,6 +748,46 @@ computed again from the returned schedule rather than copied from optimization
 variables. `soft_penalty_cost` is their total cost and is subtracted from
 `objective`. A permitted deviation is feasible; exceeding its allowance is not.
 
+## Spinning reserve capacity
+
+Add a `ReserveGroup` to `case.reserve_groups` with named generating units,
+upward and downward MW requirements, capacity prices and a response time in
+hours. Optional maxima cap the MW offered by the group. An omitted
+`shortfall_cost` makes both requirements hard. A positive coefficient prices
+unserved MW over the duration of the operating interval.
+
+For example, a single-unit group with a hard upward requirement can be
+attached to a case as follows.
+
+```rust
+let mut spinning = openshop::ReserveGroup::new("Spinning", vec!["Unit".into()], 0.25);
+spinning.up_requirement = 3.0;
+spinning.up_price = 25.0;
+case.reserve_groups.push(spinning);
+```
+
+The group can change requirements, prices and maxima through time series on
+`Object::ReserveGroup`. A unit's `reserve.available` flag and the
+`ReserveAvailable` series control eligibility over time. A positive activation
+duration requires per-unit `reserve.up_energy` and `reserve.down_energy` budgets
+in MWh. Allocations across groups share those budgets and the same power and
+discharge headroom. The fastest group response at a plant determines the
+available change in power and discharge over its response window.
+
+A station's upward and downward operating points use the scheduled hydraulic
+node heads, their own total discharge for shared tailwater, and the original
+unit conversion laws. The unit stays on at both points and obeys its
+operating limits. This capacity model holds scheduled node heads fixed during
+the response. It leaves activation routing and reservoir trajectories outside
+the reserve calculation.
+
+`schedule.reserves` reports allocations by group, eligible member and
+operating interval. It also contains activated discharges by unit and
+hydraulic cell, minimum unserved MW and the capacity revenue and cost.
+`Controls::reserve_capacity` prescribes allocations for reconstruction.
+Finer replay holds the allocation and recalculates the operating points at
+the replayed heads. The reserve qualification budgets persist at restart.
+
 ## Time axes
 
 `Schedule.grid` records hydraulic time edges; storage and river inventory use

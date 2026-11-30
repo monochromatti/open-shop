@@ -4,7 +4,8 @@ A Rust library for nonlinear hydropower scheduling on connected watercourses.
 The numerical core describes water balances, hydraulic pressure laws, turbine
 production and operating restrictions. Ipopt solves nonlinear dispatch. SCIP
 proposes unit commitments. A separate water-balance relaxation gives
-numerical objective bounds. Spinning reserve scheduling is open work.
+numerical objective bounds. Spinning reserve capacity uses the same physical
+activation points in dispatch and reconstruction.
 
 The primary Rust interface is a prepared scheduling problem:
 

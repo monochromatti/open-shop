@@ -62,6 +62,9 @@ pub struct Controls {
     /// pressure or conservation equation.
     #[serde(default)]
     pub head_guess: Option<HeadGuess>,
+    /// Reserved MW, held on the operating grid. Omit for zero allocations.
+    #[serde(default)]
+    pub reserve_capacity: Option<crate::ReserveCapacity>,
     pub commitment: Vec<Vec<bool>>,
     pub unit_flow: Vec<Vec<f64>>,
     pub river_opening: Vec<Vec<f64>>,
@@ -113,6 +116,7 @@ impl Schedule {
             ));
         }
         Ok(Controls {
+            reserve_capacity: self.reserves.as_ref().map(|r| r.capacity.clone()),
             head_guess: Some(HeadGuess {
                 grid: self.grid.clone(),
                 head: self.head.clone(),
@@ -850,6 +854,7 @@ impl SchedulingProblem<'_> {
             tunnel_flow: vec![vec![0.; nt]; s.tunnels.len()],
             river_withdrawal: vec![vec![0.; nt]; s.rivers.len()],
             gate_adjustment_cost: 0.,
+            reserves: None,
             observed_flow: vec![],
             observed_volume: vec![],
             river_release: vec![],
@@ -907,7 +912,13 @@ impl SchedulingProblem<'_> {
             previous.clone_from(&state.storage);
             reference = Some(state);
         }
-        let mut physical = crate::trajectory::evaluate(self, schedule, junctions, 1e-7)?;
+        let mut physical = crate::trajectory::evaluate(
+            self,
+            schedule,
+            junctions,
+            controls.reserve_capacity.as_ref(),
+            1e-7,
+        )?;
         self.routing.complete_columns(&mut columns);
         let points = self
             .operating_points

@@ -40,6 +40,7 @@ fn case() -> ScheduleCase {
         routing_grid: vec![],
         flow_requirements: vec![],
         soft_constraints: vec![],
+        reserve_groups: vec![],
     }
 }
 fn lower(target: SoftTarget, value: f64, allowance: f64, cost: f64) -> SoftConstraint {
@@ -56,6 +57,7 @@ fn lower(target: SoftTarget, value: f64, allowance: f64, cost: f64) -> SoftConst
 }
 fn controls() -> Controls {
     Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![5., 15.]],

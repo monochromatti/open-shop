@@ -50,6 +50,8 @@ pub struct Schedule {
     pub release_shortfall_volume: Vec<Vec<f64>>,
     /// Shortfall cost subtracted from the objective.
     pub release_penalty_cost: f64,
+    #[serde(default)]
+    pub reserves: Option<crate::ReserveSchedule>,
     pub objective: f64,
     /// Ipopt termination code for an optimized result; None for pure reconstruction.
     pub solver_status: Option<i32>,
@@ -176,6 +178,7 @@ pub(crate) fn evaluate(
     problem: &crate::SchedulingProblem<'_>,
     mut schedule: Schedule,
     junction_head: Vec<Vec<f64>>,
+    reserve_capacity: Option<&crate::ReserveCapacity>,
     tolerance: f64,
 ) -> Result<Schedule, crate::Error> {
     schedule.time_error = None;
@@ -296,6 +299,11 @@ pub(crate) fn evaluate(
                 .collect()
         })
         .collect();
+    let (reserves, reserve_error) =
+        problem
+            .reserves
+            .assess(problem, &schedule, reserve_capacity)?;
+    schedule.reserves = reserves;
     let values = OperatingValues::new(mesh, &schedule)?;
     let (slacks, penalty_cost, soft_excess) =
         problem
@@ -317,8 +325,12 @@ pub(crate) fn evaluate(
     schedule.gate_adjustment_cost = objective.gate_adjustment_cost;
     schedule.objective = objective.total();
     schedule.validation = validate(problem, &schedule, &values, tolerance);
-    schedule.validation.operating_limits = schedule.validation.operating_limits.max(soft_excess);
-    schedule.validation.feasible &= soft_excess <= tolerance;
+    schedule.validation.operating_limits = schedule
+        .validation
+        .operating_limits
+        .max(soft_excess)
+        .max(reserve_error);
+    schedule.validation.feasible &= soft_excess.max(reserve_error) <= tolerance;
     Ok(schedule)
 }
 
@@ -371,14 +383,18 @@ impl SchedulingProblem<'_> {
                 .assess(case, &values.storage, &values.unit_power, &values.unit_flow);
         let (_, release_penalty_cost) =
             release_penalty(case, &self.operating, &values.river_release);
-        Ok(objective_components(
+        let mut result = objective_components(
             case,
             schedule,
             &values,
             &self.operating,
             release_penalty_cost,
             soft_penalty_cost,
-        ))
+        );
+        (result.reserve_revenue, result.reserve_shortfall_cost) = self
+            .reserves
+            .objective_values(case, values.controls.reserve_capacity.as_ref())?;
+        Ok(result)
     }
 }
 
@@ -423,6 +439,8 @@ fn objective_components(
     let mut result = ObjectiveComponents {
         release_penalty_cost,
         soft_penalty_cost,
+        reserve_revenue: schedule.reserves.as_ref().map_or(0., |r| r.revenue),
+        reserve_shortfall_cost: schedule.reserves.as_ref().map_or(0., |r| r.shortfall_cost),
         gate_adjustment_cost: gate_adjustment_cost(&case.system.tunnels, &schedule.tunnel_opening),
         ..Default::default()
     };
@@ -1120,12 +1138,14 @@ mod tests {
             commitment: Default::default(),
             operations: vec![],
             soft_constraints: vec![],
+            reserve_groups: vec![],
             flow_requirements: vec![],
             routing_grid: vec![],
         };
         let problem = SchedulingProblem::new(&case).unwrap();
         let physical = problem
             .reconstruct(&Controls {
+                reserve_capacity: None,
                 head_guess: None,
                 commitment: vec![vec![true; 2]],
                 unit_flow: vec![vec![10.; 2]],

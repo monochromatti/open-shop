@@ -434,6 +434,7 @@ mod tests {
         let case = ScheduleCase::new(system, vec![0., 0.5, 2.], vec![50., 100.]);
         let problem = SchedulingProblem::new(&case).unwrap();
         let controls = Controls {
+            reserve_capacity: None,
             head_guess: None,
             commitment: vec![],
             unit_flow: vec![],

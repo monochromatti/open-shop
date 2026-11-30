@@ -15,6 +15,7 @@ pub enum Object {
     River(String),
     FlowRequirement(String),
     TunnelInterlock(String),
+    ReserveGroup(String),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +54,13 @@ pub enum Attribute {
     MinArrival,
     FlowChangeCost,
     MaxOpen,
+    ReserveAvailable,
+    ReserveUpRequirement,
+    ReserveDownRequirement,
+    ReserveUpPrice,
+    ReserveDownPrice,
+    ReserveUpMax,
+    ReserveDownMax,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,7 +81,7 @@ impl OperationalSeries {
             Some(self.values[k - 1])
         }
     }
-    fn integral(&self, a: f64, b: f64, default: Option<f64>) -> Option<f64> {
+    pub(crate) fn integral(&self, a: f64, b: f64, default: Option<f64>) -> Option<f64> {
         let mut k = self.times.partition_point(|&t| t <= a);
         let mut rate = self.at(a, default, false)?;
         let mut previous = a;
@@ -240,6 +248,7 @@ impl OperatingData {
                                 | PowerRampDown
                                 | FlowRampUp
                                 | FlowRampDown
+                                | ReserveAvailable
                         )
                 }
                 Object::Plant(name) => {
@@ -284,6 +293,18 @@ impl OperatingData {
                 Object::FlowRequirement(name) => {
                     case.flow_requirements.iter().any(|r| &r.name == name)
                         && matches!(s.attribute, FlowMin | FlowMax | Inflow)
+                }
+                Object::ReserveGroup(name) => {
+                    case.reserve_groups.iter().any(|group| &group.name == name)
+                        && matches!(
+                            s.attribute,
+                            ReserveUpRequirement
+                                | ReserveDownRequirement
+                                | ReserveUpPrice
+                                | ReserveDownPrice
+                                | ReserveUpMax
+                                | ReserveDownMax
+                        )
                 }
                 Object::River(name) => {
                     system.rivers.iter().any(|x| {
@@ -340,7 +361,8 @@ impl OperatingData {
                 match s.attribute {
                     MinOpen | MaxOpen => s.values.iter().all(|v| *v >= 0. && v.fract() == 0.),
                     ForcedOn => s.values.iter().all(|v| [-1., 0., 1.].contains(v)),
-                    Maintenance => s.values.iter().all(|v| [0., 1.].contains(v)),
+                    ReserveUpPrice | ReserveDownPrice => true,
+                    Maintenance | ReserveAvailable => s.values.iter().all(|v| [0., 1.].contains(v)),
                     Opening | GateMin | GateMax => s.values.iter().all(|v| (0. ..=1.).contains(v)),
                     _ => s.values.iter().all(|v| *v >= 0.),
                 }
@@ -388,7 +410,7 @@ impl OperatingData {
                         .tunnels
                         .len() as f64,
                 )),
-                Object::FlowRequirement(_) => None,
+                Object::FlowRequirement(_) | Object::ReserveGroup(_) => None,
                 Object::River(name) => {
                     let r = system.rivers.iter().find(|r| &r.name == name).unwrap();
                     match s.attribute {

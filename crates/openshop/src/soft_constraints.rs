@@ -85,6 +85,7 @@ pub enum PenaltyOrigin {
     ExplicitPenalty,
     DefaultZero,
     OperatingSeries,
+    GroupValue,
 }
 
 /// A target with its effective cost equation. Cost is the coefficient times
@@ -116,10 +117,30 @@ pub struct ReleasePenalty {
     pub coefficient_origin: PenaltyOrigin,
 }
 
+/// Effective shortfall terms for one reserve group and operating interval.
+/// Requirements and allowable shortfalls are MW. The coefficient is currency
+/// per MW-hour and the cost factor is the duration in hours.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReservePenalty {
+    pub group: String,
+    pub start_time: f64,
+    pub end_time: f64,
+    pub up_requirement: f64,
+    pub down_requirement: f64,
+    pub coefficient: Option<f64>,
+    pub max_up_shortfall: f64,
+    pub max_down_shortfall: f64,
+    pub cost_factor: f64,
+    pub up_requirement_origin: PenaltyOrigin,
+    pub down_requirement_origin: PenaltyOrigin,
+    pub coefficient_origin: PenaltyOrigin,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PenaltySettings {
     pub targets: Vec<TargetPenalty>,
     pub releases: Vec<ReleasePenalty>,
+    pub reserves: Vec<ReservePenalty>,
 }
 
 impl crate::SchedulingProblem<'_> {
@@ -200,7 +221,44 @@ impl crate::SchedulingProblem<'_> {
                 });
             }
         }
-        PenaltySettings { targets, releases }
+        let mut reserves = Vec::new();
+        for (spec, group) in self.case.reserve_groups.iter().zip(&self.reserves.groups) {
+            let object = Object::ReserveGroup(spec.name.clone());
+            let origin = |attribute, time| {
+                if self.case.operations.iter().any(|series| {
+                    series.object == object
+                        && series.attribute == attribute
+                        && series.times[0] <= time
+                }) {
+                    OperatingSeries
+                } else {
+                    GroupValue
+                }
+            };
+            for (w, market) in self.case.grid.windows(2).zip(&group.market) {
+                let [up, down] = market.map(|x| x.requirement);
+                let priced = spec.shortfall_cost.is_some();
+                reserves.push(ReservePenalty {
+                    group: spec.name.clone(),
+                    start_time: w[0],
+                    end_time: w[1],
+                    up_requirement: up,
+                    down_requirement: down,
+                    coefficient: spec.shortfall_cost,
+                    max_up_shortfall: if priced { up } else { 0. },
+                    max_down_shortfall: if priced { down } else { 0. },
+                    cost_factor: w[1] - w[0],
+                    up_requirement_origin: origin(Attribute::ReserveUpRequirement, w[0]),
+                    down_requirement_origin: origin(Attribute::ReserveDownRequirement, w[0]),
+                    coefficient_origin: if priced { ExplicitPenalty } else { HardLimit },
+                });
+            }
+        }
+        PenaltySettings {
+            targets,
+            releases,
+            reserves,
+        }
     }
 }
 

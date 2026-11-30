@@ -47,6 +47,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
         commitment: BTreeMap::new(),
         operations: vec![],
         soft_constraints: vec![],
+        reserve_groups: vec![],
         flow_requirements: vec![],
         routing_grid: vec![],
     }
@@ -54,6 +55,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
 
 fn controls(opening: Vec<f64>) -> Controls {
     Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![],
         unit_flow: vec![],
@@ -615,4 +617,25 @@ fn release_history_reconstructs_arrival_jumps_inside_a_control_interval() {
     let minimum = releases.minimum_arrival(0.25, 1.25).unwrap();
     assert_eq!(minimum.rate, 5.);
     assert_eq!(minimum.time, 0.25);
+}
+
+#[test]
+fn restart_keeps_a_forebay_at_its_closed_storage_limit() {
+    let mut c = case(RiverTransport::Fixed { delay: 0. });
+    let reservoir = &mut c.system.reservoirs[0];
+    reservoir.storage.max = 1000.;
+    reservoir.initial_storage = 100.;
+    c.system.rivers[0].operation.minimum_arrival = 0.;
+    c.inflows
+        .insert("Lake".into(), vec![(900. + 5e-12) / 3600., 0.]);
+    let problem = SchedulingProblem::new(&c).unwrap();
+    let schedule = problem.reconstruct(&controls(vec![0., 0.])).unwrap();
+    assert!(schedule.validation.feasible);
+    let next = problem.restart_case(&schedule, 1.).unwrap();
+    let suffix = SchedulingProblem::new(&next)
+        .unwrap()
+        .reconstruct(&controls(vec![0.]))
+        .unwrap();
+    assert!(suffix.validation.feasible);
+    assert!((suffix.storage[0][0] - 1000.).abs() < 1e-10);
 }

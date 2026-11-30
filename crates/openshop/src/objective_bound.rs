@@ -170,8 +170,26 @@ impl SchedulingProblem<'_> {
                 } else {
                     limits.flow
                 };
-                let per_discharge =
+                let mut per_discharge =
                     crate::machine::power_per_discharge_bounds(unit, limits.flow, head);
+                if let crate::Efficiency::Table(table) = &unit.efficiency
+                    && unit.mode == crate::UnitMode::Generate
+                {
+                    let efficiency = table.efficiency_bounds(limits.flow, head);
+                    let best = efficiency.max.clamp(unit.minimum_efficiency, 1.);
+                    per_discharge.max *= best;
+                    let electrical = unit
+                        .generator_efficiency_curve
+                        .as_ref()
+                        .map_or(1., |curve| {
+                            curve.values().iter().copied().fold(1., f64::min)
+                        });
+                    per_discharge.min = (0.00981
+                        * head.min.max(0.)
+                        * efficiency.min.clamp(unit.minimum_efficiency, best)
+                        * electrical)
+                        .max(per_discharge.min);
+                }
                 constraint!(model, flow >= state * (discharge.min / flow_scale));
                 constraint!(model, flow <= state * (discharge.max / flow_scale));
                 constraint!(model, p >= state * (limits.power.min / power_scale));
@@ -198,7 +216,7 @@ impl SchedulingProblem<'_> {
             all_start.push(starts);
             all_stop.push(stops);
         }
-        let plant_states = topology
+        let plant_states: Vec<Vec<Expr<'_>>> = topology
             .plant_units
             .iter()
             .enumerate()
@@ -217,6 +235,21 @@ impl SchedulingProblem<'_> {
                     .collect()
             })
             .collect();
+        if !self.reserves.groups.is_empty() {
+            let reserve = crate::reserves::allocate(self, &model, &all_on, None, zero)?;
+            crate::reserves::constrain_power(
+                self,
+                &model,
+                &reserve,
+                &all_on,
+                &plant_states,
+                &all_power,
+                &mesh.grid,
+                &mesh.interval,
+                zero,
+            );
+            value = value + reserve.value;
+        }
         constrain(
             &model,
             case,
@@ -233,19 +266,43 @@ impl SchedulingProblem<'_> {
         );
 
         for (e, intervals) in operating.tunnels.iter().enumerate() {
+            let (a, b) = topology.tunnel_nodes[e];
             for t in 0..nt {
-                let interval = &intervals[mesh.interval[t]];
-                let capacity = if interval.positions.iter().any(|p| p.opening > 0.) {
-                    interval.capacity / flow_scale
-                } else {
-                    0.
-                };
-                let lower = if topology.tunnel_outfalls[e].is_some() {
-                    0.
-                } else {
-                    -capacity
-                };
-                model.set_bounds(tunnel[[e, t]], lower, capacity)?;
+                let j = mesh.interval[t];
+                let interval = &intervals[j];
+                let capacity = Bounds::new(
+                    if topology.tunnel_outfalls[e].is_some() {
+                        0.
+                    } else {
+                        -interval.capacity
+                    },
+                    interval.capacity,
+                );
+                let source = self.node_head_bounds(a, j);
+                let target = self.node_head_bounds(b, j);
+                let bounds = interval
+                    .positions
+                    .iter()
+                    .map(|gate| {
+                        if gate.opening == 0. {
+                            Bounds::new(0., 0.)
+                        } else {
+                            crate::physics::tunnel_discharge_bounds(
+                                source,
+                                target,
+                                gate.resistance,
+                                capacity,
+                            )
+                        }
+                    })
+                    .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |a, b| {
+                        Bounds::new(a.min.min(b.min), a.max.max(b.max))
+                    });
+                model.set_bounds(
+                    tunnel[[e, t]],
+                    bounds.min / flow_scale,
+                    bounds.max / flow_scale,
+                )?;
                 columns.push((tunnel[[e, t]] * flow_scale).into());
             }
         }

@@ -20,10 +20,10 @@
   averaging at river junctions. Distributed delays use interval releases and track
   water still in transit. The Rust implementation uses SCIP for commitment
   proposals and Ipopt for nonlinear dispatch. A separate integration checks
-  the controls on the optimization grid and a finer grid. We also formulate
-  spinning reserve capacity at scheduled hydraulic heads and derive upper
-  bounds for the finite interval model. These extensions are outside the
-  current implementation.
+  the controls on the optimization grid and a finer grid. Spinning reserve
+  capacity is co-optimized at scheduled hydraulic heads. We derive bounds
+  for the finite interval model and discuss stronger curve and pressure
+  formulations for global search.
 ]
 
 = The scheduling problem
@@ -959,8 +959,8 @@ All permitted deviations and their costs are explicit case data.
 Zero allowances retain hard limits; no implicit endpoint penalty is added.
 = Spinning reserve capacity
 
-This section extends the scheduling model with reserve capacity. The current
-solver uses the energy and water model without reserve allocations.
+Reserve capacity is optional. With no groups configured, the optimization
+uses only the energy and water model.
 
 A reserve group $k in cal(K)$ has eligible generating units $cal(G)_k$,
 upward and downward requirements $D_(k t)^(plus.minus)$, capacity ceilings
@@ -1465,10 +1465,9 @@ continuous physical time.
 
 == Bounding the remaining objective improvement
 
-A feasible schedule gives an achievable objective value $L$. The current
-solver reports that value and the replay results. The bounding formulation
-below describes how to obtain an upper bound $U$ for the declared interval
-model. A global solver can tighten relaxations and branch on discrete choices
+A feasible schedule gives an achievable objective value $L$. The solver can also bound the objective on the declared interval model using
+water balance and bounds on electrical power per unit discharge. The
+formulations below describe how to obtain stronger upper bounds $U$. A global solver can tighten relaxations and branch on discrete choices
 or continuous variable ranges. A region can be discarded if its bound cannot
 improve the current feasible value.
 

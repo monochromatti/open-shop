@@ -284,6 +284,49 @@ impl TurbineTable {
             hessian: [[0.; 2]; 2],
         }
     }
+    /// Enclose a measured response on the full discharge/head box.
+    /// Each column is monotone between its discharge knots (including PCHIP)
+    /// and affine outside its knots. Head interpolation is piecewise affine.
+    pub(crate) fn efficiency_bounds(&self, flow: Bounds, head: Bounds) -> Bounds {
+        let columns: Vec<_> = self
+            .data
+            .curves
+            .iter()
+            .enumerate()
+            .map(|(j, c)| {
+                let edge = [self.column(j, flow.min), self.column(j, flow.max)];
+                c.coordinates()
+                    .iter()
+                    .zip(c.values())
+                    .filter_map(|(&q, &eta)| (flow.min < q && q < flow.max).then_some(eta))
+                    .chain(edge)
+                    .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |r, x| {
+                        Bounds::new(r.min.min(x), r.max.max(x))
+                    })
+            })
+            .collect();
+        self.data
+            .heads
+            .iter()
+            .copied()
+            .filter(|&h| head.min < h && h < head.max)
+            .chain([head.min, head.max])
+            .map(|h| {
+                let (j, k, w) = self.head_weights(h);
+                // Signed weights also enclose declared linear extrapolation.
+                let weighted = |x: Bounds, w: f64| {
+                    let (a, b) = (x.min * w, x.max * w);
+                    Bounds::new(a.min(b), a.max(b))
+                };
+                let a = weighted(columns[j], 1. - w);
+                let b = weighted(columns[k], w);
+                Bounds::new(a.min + b.min, a.max + b.max)
+            })
+            .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |a, b| {
+                Bounds::new(a.min.min(b.min), a.max.max(b.max))
+            })
+    }
+
     /// The discharge envelope is affine between adjacent head knots.
     pub(crate) fn discharge_bounds(&self, head: Bounds) -> Bounds {
         let heads = self

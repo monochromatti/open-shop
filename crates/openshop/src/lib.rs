@@ -24,6 +24,7 @@ mod operating_equations;
 mod operating_points;
 mod operation;
 mod physics;
+mod reserves;
 mod restart;
 mod river;
 mod river_history;
@@ -51,14 +52,15 @@ pub use model::{
 pub use objective_bound::{BoundScope, ObjectiveBound};
 pub use operating_data::{Attribute, Object, OperationalSeries, ReservoirOperation};
 pub use operation::{PlantOperation, RampRates, UnitOperation};
+pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};
 pub use river_history::{MinimumArrival, RiverReleaseHistory};
 pub use river_laws::{LevelFlowCurve, ReferenceLevel, RiverLaw};
 pub use river_operation::{ArrivalPolicy, RiverOperation};
 pub use river_transport::{DelayCurve, RiverTransport, TimeSide};
 pub use schedule::SchedulingProblem;
 pub use soft_constraints::{
-    PenaltyLimit, PenaltyOrigin, PenaltySettings, ReleasePenalty, SoftConstraint, SoftSlack,
-    SoftTarget, TargetPenalty,
+    PenaltyLimit, PenaltyOrigin, PenaltySettings, ReleasePenalty, ReservePenalty, SoftConstraint,
+    SoftSlack, SoftTarget, TargetPenalty,
 };
 pub use time_integration::{TimeAccuracy, TimeIntegrationError};
 pub use trajectory::{Schedule, Validation};

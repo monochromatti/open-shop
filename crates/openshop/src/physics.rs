@@ -49,3 +49,16 @@ pub(crate) fn quadratic_efficiency<T: Scalar>(
     let dh = head - best_head;
     (dq * dq) * (-flow_curvature) + (dh * dh) * (-head_curvature) + peak
 }
+
+/// Invert the signed quadratic pressure loss over bounded endpoint heads.
+pub(crate) fn tunnel_discharge_bounds(
+    source: crate::Bounds,
+    target: crate::Bounds,
+    resistance: f64,
+    capacity: crate::Bounds,
+) -> crate::Bounds {
+    let flow = |drop: f64| {
+        (drop.signum() * (drop.abs() / resistance).sqrt()).clamp(capacity.min, capacity.max)
+    };
+    crate::Bounds::new(flow(source.min - target.max), flow(source.max - target.min))
+}

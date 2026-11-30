@@ -48,6 +48,7 @@ fn case(reservoirs: Vec<Reservoir>, r: River) -> ScheduleCase {
         inflows: BTreeMap::new(),
         commitment: BTreeMap::new(),
         soft_constraints: vec![],
+        reserve_groups: vec![],
         flow_requirements: vec![],
         routing_grid: vec![],
         operations: vec![],

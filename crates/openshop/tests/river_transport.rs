@@ -122,6 +122,7 @@ fn network(cells: usize) -> ScheduleCase {
         grid,
         prices: vec![0.; 3],
         soft_constraints: vec![],
+        reserve_groups: vec![],
         flow_requirements: vec![],
         routing_grid,
         operations,
@@ -232,6 +233,7 @@ fn finer_replay_refines_river_mixing_without_new_gate_decisions() {
     let c = network(1);
     let problem = SchedulingProblem::new(&c).unwrap();
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![],
         unit_flow: vec![],

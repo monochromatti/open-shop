@@ -50,6 +50,8 @@ pub struct ObjectiveComponents {
     pub energy_revenue: f64,
     pub reservoir_value: f64,
     pub transit_value: f64,
+    pub reserve_revenue: f64,
+    pub reserve_shortfall_cost: f64,
     pub unit_startup_cost: f64,
     pub unit_shutdown_cost: f64,
     pub gate_adjustment_cost: f64,
@@ -62,7 +64,7 @@ pub struct ObjectiveComponents {
 
 impl ObjectiveComponents {
     pub fn total(&self) -> f64 {
-        self.energy_revenue + self.reservoir_value + self.transit_value
+        self.energy_revenue + self.reservoir_value + self.transit_value + self.reserve_revenue
             - self.unit_startup_cost
             - self.unit_shutdown_cost
             - self.gate_adjustment_cost
@@ -71,5 +73,6 @@ impl ObjectiveComponents {
             - self.river_shutdown_cost
             - self.release_penalty_cost
             - self.soft_penalty_cost
+            - self.reserve_shortfall_cost
     }
 }

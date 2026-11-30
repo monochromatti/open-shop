@@ -24,6 +24,7 @@ pub(crate) struct Proposal {
     pub river_withdrawal: Vec<Vec<f64>>,
     pub river_opening: Vec<Vec<f64>>,
     pub head: Vec<Vec<f64>>,
+    pub reserve_capacity: Option<crate::ReserveCapacity>,
 }
 
 impl Proposal {
@@ -37,6 +38,7 @@ impl Proposal {
         let flow = mesh.means(&self.flow, 0.)?;
         let opening = mesh.means(&self.river_opening, 0.)?;
         Ok(crate::Controls {
+            reserve_capacity: self.reserve_capacity.clone(),
             head_guess: Some(crate::HeadGuess {
                 grid: self.grid.clone(),
                 head: self.head.clone(),
@@ -137,6 +139,7 @@ impl Proposal {
             river_withdrawal: result.river_withdrawal.clone(),
             river_opening: result.river_opening.clone(),
             head: result.head.clone(),
+            reserve_capacity: physical_controls.reserve_capacity,
         })
     }
     /// Transfer a starting trajectory between nested grids. Rates use volume-
@@ -195,6 +198,7 @@ impl Proposal {
             river_withdrawal,
             river_opening,
             head,
+            reserve_capacity: self.reserve_capacity.clone(),
         }))
     }
 }
@@ -391,12 +395,14 @@ pub(crate) fn propose(
             let (mut lower, mut upper) = (zero(), zero());
             for (&selected, law) in weights.iter().zip(&interval.positions) {
                 if law.opening > 0. {
-                    let flow = |drop: f64| {
-                        let q = drop.signum() * (drop.abs() / law.resistance).sqrt();
-                        q.clamp(lower_capacity, interval.capacity) / flow_scale
-                    };
-                    lower = lower + selected * flow(a.min - b.max);
-                    upper = upper + selected * flow(a.max - b.min);
+                    let flows = crate::physics::tunnel_discharge_bounds(
+                        a,
+                        b,
+                        law.resistance,
+                        crate::Bounds::new(lower_capacity, interval.capacity),
+                    );
+                    lower = lower + selected * (flows.min / flow_scale);
+                    upper = upper + selected * (flows.max / flow_scale);
                 }
             }
             m.set_bounds(
@@ -828,6 +834,24 @@ pub(crate) fn propose(
                 zero(),
             )?;
     }
+    let reserve_ids = if problem.reserves.groups.is_empty() {
+        None
+    } else {
+        let reserve = crate::reserves::allocate(problem, &m, &all_on, None, zero())?;
+        crate::reserves::constrain_power(
+            problem,
+            &m,
+            &reserve,
+            &all_on,
+            &plant_states,
+            &all_power,
+            &case.grid,
+            &problem.mesh.interval,
+            zero(),
+        );
+        revenue = revenue + reserve.value;
+        Some(reserve.ids())
+    };
     crate::operating_equations::constrain(
         &m,
         case,
@@ -991,6 +1015,9 @@ pub(crate) fn propose(
         &columns,
         junction_head,
     );
+    let reserve_capacity = reserve_ids
+        .as_ref()
+        .map(|ids| crate::reserves::read_capacity(ids, |id| result.value(id).unwrap_or(f64::NAN)));
     Ok(Some(Proposal {
         grid: case.grid.clone(),
         routing_grid: routing.mixing_grid.clone(),
@@ -1011,5 +1038,6 @@ pub(crate) fn propose(
         river_withdrawal,
         river_opening,
         head,
+        reserve_capacity,
     }))
 }

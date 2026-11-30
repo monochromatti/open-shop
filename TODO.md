@@ -16,14 +16,12 @@ provide reference equations and regression cases.
   schedule if early solves consume the budget. Include the pressure-loop
   regression, delayed river junctions with small reservoirs, fixed-speed pumps,
   and six-hour and full-day Tokke–Vinje.
-- [ ] Rebuild the long-running optimization fuzz and rolling-horizon campaigns
-  around native Rust cases. Generate physically feasible controls before
-  imposing restrictions, save failing case JSON with its seed and solver
-  allowance, and isolate each solve in its own process. Compare cold and warm
-  replanning after changes in forecasts, outages and operating limits. Keep
-  these campaigns separate from per-PR CI. The
-  [earlier campaign documentation](https://github.com/monochromatti/open-shop/blob/71c8344d940647cc8e2fbebed0c3883709cfed8c/docs/qualification.md)
-  describes the test scenarios.
+- [x] Restore isolated fuzz and rolling-horizon campaigns for native Rust
+  cases. Generate restrictions from verified reference schedules and save
+  each input with its seed and solver allowance. Compare cold and warm
+  replanning after forecast changes, outages and tighter limits.
+- [ ] Expand the campaign corpus with varied watercourse sizes, pumping and
+  distributed transport. Keep long campaigns separate from per-PR CI.
 - [ ] Make the boundary between commitment search and fixed-commitment dispatch
   explicit if changing the search policy. Keep time-budget decisions in solver
   orchestration and shared physical constraints in their existing numerical
@@ -35,7 +33,7 @@ provide reference equations and regression cases.
 
 ## Model and API parity
 
-- [ ] Port spinning reserve capacity. Include eligibility and availability,
+- [x] Port spinning reserve capacity. Include eligibility and availability,
   upward and downward allocations, bounded priced shortfalls, and station
   operating points with shared tailwater at scheduled hydraulic heads. Enforce
   response-rate and duration restrictions and verify reserve values from
@@ -50,7 +48,7 @@ provide reference equations and regression cases.
   Compare bounds and feasible values on the same model and objective. Use the
   paper, Lean identities and prior global tests as references.
 - [x] Restore effective penalty inspection for priced targets and river
-  release requirements. Add reserve penalties when reserve scheduling lands.
+  release requirements and reserve shortfalls.
 - [x] Restore water-value conversion and objective accounting in native units.
 - [ ] Review the remaining public physical queries against the previous
   implementation. Rust exposes pointwise arrival and release-history queries,

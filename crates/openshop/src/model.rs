@@ -446,6 +446,8 @@ pub struct Unit {
     pub loss_factor: f64,
     #[serde(default)]
     pub operation: crate::UnitOperation,
+    #[serde(default)]
+    pub reserve: crate::ReserveQualification,
 }
 impl Unit {
     pub fn new(
@@ -473,6 +475,7 @@ impl Unit {
             generator_efficiency_curve: None,
             loss_factor: 0.,
             operation: Default::default(),
+            reserve: Default::default(),
         }
     }
     /// Electrical output or consumption, MW, at discharge and net working head.
@@ -597,6 +600,8 @@ fn one() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct ScheduleCase {
     #[serde(default)]
+    pub reserve_groups: Vec<crate::ReserveGroup>,
+    #[serde(default)]
     pub soft_constraints: Vec<crate::SoftConstraint>,
     #[serde(default)]
     pub flow_requirements: Vec<crate::FlowRequirement>,
@@ -654,6 +659,7 @@ impl ScheduleCase {
             routing_grid: vec![],
             flow_requirements: vec![],
             soft_constraints: vec![],
+            reserve_groups: vec![],
         }
     }
     pub(crate) fn topology(&self) -> Result<Topology, Error> {

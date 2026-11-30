@@ -26,6 +26,7 @@ pub struct SchedulingProblem<'a> {
     pub(crate) interlocks: Arc<crate::gate_interlocks::GateInterlocks>,
     pub(crate) operating_points: crate::operating_points::OperatingPoints,
     pub(crate) soft_limits: Arc<crate::soft_constraints::SoftLimits>,
+    pub(crate) reserves: Arc<crate::reserves::ReserveData>,
     pub(crate) water_value: crate::river::LinearForm,
 }
 
@@ -36,6 +37,7 @@ impl<'a> SchedulingProblem<'a> {
         let mesh = crate::time_discretization::TimeDiscretization::new(&case.grid, &case.grid)?;
         let soft_limits = Arc::new(crate::soft_constraints::SoftLimits::new(case, &topology)?);
         let operating = Arc::new(crate::operating_data::OperatingData::new(case, &topology)?);
+        let reserves = Arc::new(crate::reserves::ReserveData::new(case, &topology)?);
         let routing = Routing::new(case, &topology, &operating, &mesh, &case.routing_grid)?;
         let observations =
             crate::flow_requirements::FlowEquations::new(case, &routing, &operating, &mesh)?;
@@ -50,6 +52,7 @@ impl<'a> SchedulingProblem<'a> {
             mesh,
             soft_limits,
             water_value,
+            reserves,
             operating_points,
             interlocks,
             level_windows,
@@ -83,6 +86,7 @@ impl<'a> SchedulingProblem<'a> {
             level_windows,
             operating_points,
             water_value,
+            reserves: Arc::clone(&self.reserves),
             topology: Arc::clone(&self.topology),
             operating: Arc::clone(&self.operating),
             interlocks: Arc::clone(&self.interlocks),
@@ -805,6 +809,10 @@ impl SchedulingProblem<'_> {
                     .collect()
             })
             .collect();
+        let reserve_capacity = dispatch
+            .reserve_capacity
+            .as_ref()
+            .map(|ids| crate::reserves::read_capacity(ids, |id| x[id.index()]));
         let mut schedule = Schedule {
             grid: self.mesh.grid.clone(),
             routing_grid: self.routing.mixing_grid.clone(),
@@ -827,6 +835,7 @@ impl SchedulingProblem<'_> {
                     .collect::<Vec<_>>(),
             )?,
             gate_adjustment_cost: 0.,
+            reserves: None,
             river_withdrawal: vec![vec![0.; self.mesh.dt.len()]; case.system.rivers.len()],
             river_opening: vec![vec![0.; self.mesh.dt.len()]; case.system.rivers.len()],
             observed_flow: Vec::new(),
@@ -872,8 +881,13 @@ impl SchedulingProblem<'_> {
             .iter()
             .map(|row| row.iter().map(|i| 100. * x[i.index()]).collect())
             .collect();
-        let mut schedule =
-            crate::trajectory::evaluate(self, schedule, junction_head, tolerance.max(1e-7))?;
+        let mut schedule = crate::trajectory::evaluate(
+            self,
+            schedule,
+            junction_head,
+            reserve_capacity.as_ref(),
+            tolerance.max(1e-7),
+        )?;
         match self.reconstruct(&schedule.controls()?) {
             Ok(physical) => Ok(physical),
             Err(Error::Solver(_) | Error::Input(_)) => {
@@ -905,6 +919,7 @@ mod tests {
     fn reservoir_case() -> ScheduleCase {
         ScheduleCase {
             soft_constraints: vec![],
+            reserve_groups: vec![],
             flow_requirements: vec![],
             routing_grid: vec![],
             operations: Default::default(),
@@ -988,6 +1003,7 @@ mod tests {
             upper: None,
         });
         let controls = crate::Controls {
+            reserve_capacity: None,
             head_guess: None,
             commitment: vec![vec![true; 2]],
             unit_flow: vec![vec![5., 15.]],
@@ -1047,6 +1063,7 @@ mod tests {
             values: vec![0., expected_power],
         });
         let controls = crate::Controls {
+            reserve_capacity: None,
             head_guess: None,
             commitment: vec![vec![false, true]],
             unit_flow: vec![vec![0., 10.]],
@@ -1103,6 +1120,7 @@ mod tests {
             .unwrap(),
         );
         let controls = crate::Controls {
+            reserve_capacity: None,
             head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![10.]],
@@ -1142,6 +1160,7 @@ mod tests {
             crate::TableCurve::new(vec![0., 400., 600., 1000.], vec![45., 48., 51., 55.]).unwrap(),
         );
         let controls = crate::Controls {
+            reserve_capacity: None,
             head_guess: None,
             commitment: vec![vec![true; 2]; 2],
             unit_flow: vec![vec![20.; 2], vec![10.; 2]],
@@ -1226,6 +1245,7 @@ mod tests {
         ));
         case.commitment.insert("Lower unit".into(), vec![true]);
         let mut controls = crate::Controls {
+            reserve_capacity: None,
             head_guess: None,
             commitment: vec![vec![true]; 2],
             unit_flow: vec![vec![4.2], vec![6.]],
@@ -1312,6 +1332,7 @@ mod tests {
             history_release: vec![],
         });
         let controls = crate::Controls {
+            reserve_capacity: None,
             head_guess: None,
             commitment: vec![],
             unit_flow: vec![],
@@ -1875,6 +1896,7 @@ mod tests {
                 10.
             };
             let controls = crate::Controls {
+                reserve_capacity: None,
                 head_guess: None,
                 commitment: vec![vec![true], vec![false]],
                 unit_flow: vec![vec![flow], vec![0.]],
@@ -1922,6 +1944,7 @@ mod tests {
         case.commitment.clear();
         case.prices[0] = -100.;
         let controls = crate::Controls {
+            reserve_capacity: None,
             head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![10.]],
@@ -1945,6 +1968,7 @@ mod tests {
         let mut case = reservoir_case();
         case.commitment.clear();
         let controls = crate::Controls {
+            reserve_capacity: None,
             head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![10.]],
@@ -2519,7 +2543,7 @@ mod tests {
         assert!(result.validation.feasible, "{:?}", result.validation);
         result.tunnel_flow[0][0] += 1e-5;
         result.storage[0][1] -= 3600. * 1e-5;
-        let checked = crate::trajectory::evaluate(&problem, result, vec![], 1e-7).unwrap();
+        let checked = crate::trajectory::evaluate(&problem, result, vec![], None, 1e-7).unwrap();
         assert!(!checked.validation.feasible);
         assert!(checked.validation.water_balance < 1e-8);
         assert!(checked.validation.pressure_balance > 0.01);

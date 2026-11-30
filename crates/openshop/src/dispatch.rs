@@ -22,6 +22,7 @@ pub(crate) struct DispatchVariables {
     pub unit_flow_scale: Vec<f64>,
     pub tunnel_flow_scale: Vec<f64>,
     pub river_flow_scale: Vec<f64>,
+    pub reserve_capacity: Option<crate::reserves::CapacityIds>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1041,6 +1042,46 @@ pub(crate) fn build_dispatch(
             &mesh.means(&all_flow, zero())?,
             zero(),
         )?;
+    let reserve_capacity = if problem.reserves.groups.is_empty() {
+        None
+    } else {
+        let reserve = crate::reserves::allocate(
+            problem,
+            &m,
+            &all_on,
+            start.and_then(|p| p.reserve_capacity.as_ref()),
+            zero(),
+        )?;
+        crate::reserves::constrain_power(
+            problem,
+            &m,
+            &reserve,
+            &all_on,
+            &plant_on,
+            &all_power,
+            &mesh.grid,
+            &mesh.interval,
+            zero(),
+        );
+        let nominal_head: Vec<_> = (0..nu)
+            .map(|g| (0..nt).map(|t| (ht[[g, t]] * 100.).into()).collect())
+            .collect();
+        crate::reserves::constrain_hydraulics(
+            problem,
+            &m,
+            &reserve,
+            commitment,
+            &all_power,
+            &all_flow,
+            &nominal_head,
+            &head,
+            start,
+            &mut laws,
+            zero(),
+        )?;
+        revenue = revenue + reserve.value;
+        Some(reserve.ids())
+    };
     crate::operating_equations::constrain(
         &m,
         case,
@@ -1142,6 +1183,7 @@ pub(crate) fn build_dispatch(
             unit_flow_scale: unit_scale,
             tunnel_flow_scale: tunnel_scale,
             river_flow_scale: river_scale,
+            reserve_capacity,
         },
     })
 }

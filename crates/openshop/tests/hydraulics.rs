@@ -46,6 +46,7 @@ fn pressure_loop() -> ScheduleCase {
         commitment: BTreeMap::new(),
         operations: vec![],
         soft_constraints: vec![],
+        reserve_groups: vec![],
         flow_requirements: vec![],
         routing_grid: vec![],
     }
@@ -55,6 +56,7 @@ fn pressure_loop() -> ScheduleCase {
 fn prescribed_controls_reconstruct_pressure_loops_energy_and_reversed_flows() {
     let case = pressure_loop();
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
@@ -87,6 +89,7 @@ fn reconstruction_reports_overdraw_instead_of_clipping_storage() {
     case.system.reservoirs[0].storage = Bounds::new(0., 1000.);
     case.system.reservoirs[0].initial_storage = 500.;
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
@@ -107,6 +110,7 @@ fn inconsistent_injection_at_a_disconnected_junction_cannot_be_hidden_by_a_press
     let mut case = pressure_loop();
     case.system.tunnels.clear();
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![1.; 2]],
@@ -163,6 +167,7 @@ fn invalid_axes_and_off_unit_flows_are_rejected_before_reconstruction() {
     let case = pressure_loop();
     let problem = SchedulingProblem::new(&case).unwrap();
     let mut controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
@@ -187,6 +192,7 @@ fn average_power_below_a_limit_does_not_hide_an_initial_power_peak() {
     let mut case = pressure_loop();
     case.system.units[0].power.max = 13.1;
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![10.; 2]],
@@ -266,6 +272,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
     case.commitment.insert("Unit".into(), vec![true]);
     let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true]],
         unit_flow: vec![vec![10.]],
@@ -363,6 +370,7 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
     case.commitment.insert("Downstream unit".into(), vec![true]);
     let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![10.], vec![20.]],
@@ -407,6 +415,7 @@ fn floating_pressure_reference_respects_absolute_bounds_without_changing_flow() 
     ];
     case.system.tunnels = vec![Tunnel::new("Link", "A", "B", 20., 0.1)];
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![],
         unit_flow: vec![],
@@ -467,6 +476,7 @@ fn crossing_an_outlet_head_floor_cannot_hide_an_interior_power_peak() {
     case.commitment.insert("Downstream unit".into(), vec![true]);
     let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![10.], vec![20.]],
@@ -504,6 +514,7 @@ fn reconstruction_checks_prescribed_commitment_in_addition_to_water_and_pressure
     let mut case = pressure_loop();
     case.commitment.insert("Unit".into(), vec![true; 2]);
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
@@ -577,6 +588,7 @@ fn zero_efficiency_cannot_hide_uphill_transfer_through_a_generating_unit() {
     };
     case.commitment.insert("Unit".into(), vec![true; 2]);
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![20.; 2]],
@@ -596,6 +608,7 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
     let case = pressure_loop();
     let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![2.; 2]],
@@ -636,6 +649,7 @@ fn continuous_refinement_cannot_remove_a_commitment_time_restriction() {
     let mut case = pressure_loop();
     case.system.units[0].operation.minimum_up_time = 2.;
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true, false]],
         unit_flow: vec![vec![5., 0.]],
@@ -661,6 +675,7 @@ fn continuous_refinement_restores_infeasible_flows_before_improving_revenue() {
     let mut case = pressure_loop();
     case.system.units[0].power = Bounds::new(10., 20.);
     let controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![40.; 2]],
@@ -756,6 +771,7 @@ fn specified_intermediate_pressure_is_retained_when_series_discharge_does_not_de
         let mut c = serial_turbines();
         c.system.junctions[0].head = Bounds::new(pressure, pressure);
         let input = Controls {
+            reserve_capacity: None,
             head_guess: None,
             commitment: vec![vec![true]; 2],
             unit_flow: vec![vec![20.]; 2],
@@ -777,6 +793,7 @@ fn specified_intermediate_pressure_is_retained_when_series_discharge_does_not_de
 fn pressure_guesses_select_a_free_allocation_without_overriding_fixed_heads() {
     let c = serial_turbines();
     let input = Controls {
+        reserve_capacity: None,
         head_guess: Some(HeadGuess {
             grid: c.grid.clone(),
             head: vec![vec![999.], vec![40.], vec![-999.]],
@@ -799,6 +816,7 @@ fn pressure_guesses_select_a_free_allocation_without_overriding_fixed_heads() {
 fn an_incorrect_pressure_guess_cannot_replace_an_anchored_tunnel_pressure_equation() {
     let c = pressure_loop();
     let input = Controls {
+        reserve_capacity: None,
         head_guess: Some(HeadGuess {
             grid: c.grid.clone(),
             head: vec![vec![1000.; 2]; 3],
@@ -844,6 +862,7 @@ fn an_incorrect_pressure_guess_cannot_replace_an_anchored_tunnel_pressure_equati
 fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
     let c = pressure_loop();
     let coarse_controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
@@ -858,6 +877,7 @@ fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
     fine_case.grid = vec![0., 0.25, 1., 1.25, 1.5];
     fine_case.prices = vec![100., 100., 20., 20.];
     let fine_controls = Controls {
+        reserve_capacity: None,
         head_guess: None,
         commitment: vec![vec![true; 4]],
         unit_flow: vec![vec![30.; 4]],
@@ -914,6 +934,7 @@ fn head_starting_profiles_use_time_window_means_on_different_partitions() {
         ("Lower".into(), vec![true; 2]),
     ]);
     let mut input = Controls {
+        reserve_capacity: None,
         head_guess: Some(HeadGuess {
             grid: vec![0., 0.25, 1.],
             head: vec![vec![100.; 2], vec![21., 73.], vec![20.; 2]],

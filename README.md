@@ -51,13 +51,13 @@ reconstruction, restarts and operating restrictions. The
 OpenSHOP schedules a deterministic horizon with measured storage and turbine
 curves, generating and pumping units, pressure networks, finite gate choices,
 and river travel times and junctions. It handles operating histories, ramps,
-environmental limits and priced targets. SCIP proposes discrete decisions and
+environmental limits, priced targets and spinning reserve capacity. SCIP proposes discrete decisions and
 Ipopt solves nonlinear dispatch. The commitment search can revise earlier
 decisions.
 
 The current solver reports feasible schedules and their objective values.
-It can also report numerical bounds from a water-balance relaxation. Spinning
-reserves and stronger global formulations are still open. See the
+It can also report numerical bounds from a water-balance relaxation. Stronger
+global formulations remain open. See the
 [implementation backlog](TODO.md) for the remaining work toward full replacement
 coverage.
 

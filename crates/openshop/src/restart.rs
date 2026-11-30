@@ -75,7 +75,24 @@ impl SchedulingProblem<'_> {
         // cell averages, because a delayed inflow can change inside a cell.
         let columns = problem.routing.physical_columns(&physical);
         for (r, reservoir) in next.system.reservoirs.iter_mut().enumerate() {
-            reservoir.initial_storage = physical.storage[r][vertex];
+            let storage = physical.storage[r][vertex];
+            let bounds = problem.operating.reservoirs[r].storage[edge];
+            let bounded = storage.clamp(bounds.min, bounds.max);
+            // Restart validation uses closed bounds. Normalize arithmetic
+            // roundoff at an executed boundary without accepting an excursion.
+            let scale = storage
+                .abs()
+                .max(bounds.min.abs())
+                .max(bounds.max.abs())
+                .max(1.);
+            let roundoff = 64. * f64::EPSILON * scale;
+            if (storage - bounded).abs() > roundoff {
+                return Err(Error::Input(format!(
+                    "{}: executed storage lies outside its bounds at restart",
+                    reservoir.name,
+                )));
+            }
+            reservoir.initial_storage = bounded;
             let windows = &mut reservoir.operation.level_windows;
             windows.retain(|w| w.end_time > time);
             if windows.iter().any(|w| w.start_time < time) || reservoir.operation.history.is_some()
@@ -100,7 +117,9 @@ impl SchedulingProblem<'_> {
                         if end <= *history.times.last().unwrap() {
                             continue;
                         }
-                        let volume = if *fraction == 1. {
+                        let volume = if end == time {
+                            reservoir.initial_storage
+                        } else if *fraction == 1. {
                             physical.storage[r][k + 1]
                         } else {
                             (1. - fraction) * physical.storage[r][k]

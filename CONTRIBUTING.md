@@ -23,7 +23,9 @@ Test conservation, known solutions, invalid inputs and difficult cases through
 public operations. For solver comparisons, record the case, decision grid,
 solver version, requested allowance and actual elapsed time. Distinguish the
 time to a feasible schedule from objective improvement after that point. Keep
-experiment outputs outside the repository.
+experiment outputs outside the repository. The
+[optimization campaign](docs/testing.md) runs seeded stress tests and compares
+cold and warm replanning.
 
 Run the [Tokke–Vinje importer tests](examples/tokke_vinje/README.md) when editing
 the data example. Keep upstream data external and check its redistribution
