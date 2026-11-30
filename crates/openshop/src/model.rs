@@ -217,7 +217,7 @@ pub struct Tunnel {
     /// Forward water destination; target remains the pressure reference.
     #[serde(default)]
     pub discharge_river: Option<String>,
-    /// Head multiplier in [0,1] when no gate-loss curve is supplied.
+    /// Head multiplier in `[0, 1]` when no gate-loss curve is supplied.
     pub opening: f64,
     #[serde(default)]
     pub gate_positions: Vec<f64>,
