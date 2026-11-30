@@ -639,3 +639,36 @@ fn restart_keeps_a_forebay_at_its_closed_storage_limit() {
     assert!(suffix.validation.feasible);
     assert!((suffix.storage[0][0] - 1000.).abs() < 1e-10);
 }
+
+#[test]
+fn refining_decisions_preserves_existing_arrival_windows() {
+    let mut c = case(RiverTransport::Fixed { delay: 0.5 });
+    c.prices = vec![100., 25.];
+    c.inflows.insert("Lake".into(), vec![1., 3.]);
+    c.system.rivers[0].history_release[0] = 4.;
+    let exact = SchedulingProblem::new(&c)
+        .unwrap()
+        .reconstruct(&controls(vec![0.2, 0.2]))
+        .unwrap();
+    let grid = vec![0., 0.25, 1., 1.75, 2.];
+    let refined = c.with_grid(grid.clone()).unwrap();
+    assert_eq!(refined.prices, [100., 100., 25., 25.]);
+    assert_eq!(refined.inflows["Lake"], [1., 1., 3., 3.]);
+    assert_eq!(
+        refined.system.rivers[0].operation.arrival_window_grid,
+        c.grid
+    );
+    let controls = exact.controls().unwrap().on_grid(&c.grid, &grid).unwrap();
+    let replay = SchedulingProblem::new(&refined)
+        .unwrap()
+        .reconstruct(&controls)
+        .unwrap();
+    assert!(replay.validation.feasible);
+    assert!(
+        (exact.river_arrival_volume[0].iter().sum::<f64>()
+            - replay.river_arrival_volume[0].iter().sum::<f64>())
+        .abs()
+            < 1e-8
+    );
+    assert!(c.with_grid(vec![0., 0.25, 2.]).is_err());
+}

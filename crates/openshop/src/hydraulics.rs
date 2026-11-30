@@ -130,6 +130,25 @@ impl Schedule {
 }
 
 impl Controls {
+    /// Hold existing decisions and reserve offers on a finer operating grid.
+    pub fn on_grid(&self, original: &[f64], refined: &[f64]) -> Result<Self, Error> {
+        let mesh = crate::time_discretization::TimeDiscretization::new(original, refined)?;
+        let mut controls = Self {
+            head_guess: self.head_guess.clone(),
+            reserve_capacity: self.reserve_capacity.clone(),
+            commitment: mesh.hold(&self.commitment)?,
+            unit_flow: mesh.hold(&self.unit_flow)?,
+            river_opening: mesh.hold(&self.river_opening)?,
+            tunnel_opening: mesh.hold(&self.tunnel_opening)?,
+        };
+        if let Some(capacity) = &mut controls.reserve_capacity {
+            for group in capacity.up.iter_mut().chain(&mut capacity.down) {
+                *group = mesh.hold(group)?;
+            }
+        }
+        Ok(controls)
+    }
+
     fn validate(&self, p: &SchedulingProblem<'_>) -> Result<(), Error> {
         let s = &p.case.system;
         let nt = p.case.prices.len();

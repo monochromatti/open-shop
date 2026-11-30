@@ -164,6 +164,13 @@ window. Pointwise arrivals allow any interior operating boundary. Both
 policies require restarting outside the interior of any priced target window.
 The continuation measures water value changes from the new initial state.
 
+Use `case.with_grid(refined_grid)?` when decisions may change at additional
+times. Every existing operating boundary stays on the grid. The refinement
+holds the existing prices, inflows and prescribed states and keeps the
+original arrival averaging windows. To reuse an older schedule as a starting
+point, map its controls with `controls.on_grid(&old_grid, &new_grid)?`.
+Hydraulic replay alone leaves the original decision times in place.
+
 ## Storage curves
 
 Use `StorageCurve::Polynomial { reference_volume, elevation, slope, curvature }`

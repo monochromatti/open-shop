@@ -662,6 +662,41 @@ impl ScheduleCase {
             reserve_groups: vec![],
         }
     }
+    /// Add operating boundaries within the same horizon. Prices, inflows and
+    /// prescribed unit states retain their values on each original interval.
+    /// Absolute operating times and existing river averaging windows are kept.
+    /// The refined grid permits free controls to change at its new boundaries.
+    pub fn with_grid(&self, grid: Vec<f64>) -> Result<Self, Error> {
+        let mesh = crate::time_discretization::TimeDiscretization::new(&self.grid, &grid)?;
+        let mut case = self.clone();
+        case.prices = mesh.hold_row(&self.prices)?;
+        for rates in case.inflows.values_mut() {
+            *rates = mesh.hold_row(rates)?;
+        }
+        for on in case.commitment.values_mut() {
+            *on = mesh.hold_row(on)?;
+        }
+        for river in &mut case.system.rivers {
+            let operation = &mut river.operation;
+            if !river.law.is_delta()
+                && matches!(
+                    operation.arrival_policy,
+                    crate::ArrivalPolicy::IntervalAverage
+                )
+                && operation.arrival_window_grid.is_empty()
+            {
+                operation.arrival_window_grid.clone_from(&self.grid);
+            }
+        }
+        if !case.routing_grid.is_empty() {
+            case.routing_grid.extend(grid.iter().copied());
+            case.routing_grid.sort_unstable_by(f64::total_cmp);
+            case.routing_grid.dedup();
+        }
+        case.grid = grid;
+        Ok(case)
+    }
+
     pub(crate) fn topology(&self) -> Result<Topology, Error> {
         let s = &self.system;
         let periods = self.prices.len();

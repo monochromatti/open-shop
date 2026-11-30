@@ -52,7 +52,7 @@ provide reference equations and regression cases.
 - [x] Restore effective penalty inspection for priced targets and river
   release requirements and reserve shortfalls.
 - [x] Restore water-value conversion and objective accounting in native units.
-- [ ] Review the remaining public physical queries against the previous
-  implementation. Rust exposes pointwise arrival and release-history queries,
-  transport primitives and direct control reconstruction. Port missing
-  behavior tests where Rust does not already cover the physical contract.
+- [x] Restore public physical queries and control-grid refinement. The Rust
+  API exposes directed release history, pointwise arrivals, transport
+  primitives and reconstruction from physical controls. Refinement retains
+  existing operating data and arrival averaging windows.

@@ -101,16 +101,17 @@ impl TimeDiscretization {
             .map(|row| self.vertices.iter().map(|&k| row[k].clone()).collect())
             .collect())
     }
-    pub fn hold<D: Clone>(&self, controls: &[Vec<D>]) -> Result<Vec<Vec<D>>, Error> {
-        if controls.iter().any(|row| row.len() != self.duration.len()) {
+    pub fn hold_row<D: Clone>(&self, controls: &[D]) -> Result<Vec<D>, Error> {
+        if controls.len() != self.duration.len() {
             return Err(Error::Input(
                 "control columns must match operating intervals".into(),
             ));
         }
-        Ok(controls
-            .iter()
-            .map(|row| self.interval.iter().map(|&j| row[j].clone()).collect())
-            .collect())
+        Ok(self.interval.iter().map(|&j| controls[j].clone()).collect())
+    }
+
+    pub fn hold<D: Clone>(&self, controls: &[Vec<D>]) -> Result<Vec<Vec<D>>, Error> {
+        controls.iter().map(|row| self.hold_row(row)).collect()
     }
 }
 
