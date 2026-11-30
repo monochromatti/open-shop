@@ -168,6 +168,7 @@ impl<'a> SchedulingProblem<'a> {
         let mut excluded = Vec::new();
         let mut dispatched = Vec::new();
         let mut last = None;
+        let mut dispatch_error = None;
         let mut improved_commitment = false;
         while options.time_limit - started.elapsed().as_secs_f64() > 0.01 {
             let remaining = options.time_limit - started.elapsed().as_secs_f64();
@@ -220,7 +221,8 @@ impl<'a> SchedulingProblem<'a> {
                 backend,
             ) {
                 Ok(result) => result,
-                Err(Error::Solver(_)) if best.is_some() => {
+                Err(error @ Error::Solver(_)) => {
+                    dispatch_error = Some(error);
                     excluded.push(proposal.controls);
                     continue;
                 }
@@ -294,10 +296,9 @@ impl<'a> SchedulingProblem<'a> {
             }
         }
         let result = best.or(last).or(reference).ok_or_else(|| {
-            Error::Solver(
-                "no unit and gate schedule produced a nonlinear trial point within the time limit"
-                    .into(),
-            )
+            dispatch_error.unwrap_or_else(|| {
+                Error::Solver("no nonlinear dispatch point found within the time allowance".into())
+            })
         })?;
         // A search that has improved an independently verified schedule
         // returns that schedule when the discrete search ends. Reserve the
