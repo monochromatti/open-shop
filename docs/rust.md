@@ -1,14 +1,13 @@
-# Rust development
+# OpenSHOP user guide
 
-The Rust library is being developed alongside the Julia
-package. They use the same physical units except that Rust storage and river
-inventory are in **m³**, rather than Julia's Mm³. The JSON schemas differ.
-The Rust code does not yet implement the complete model in the paper.
+Storage, cumulative release and river inventory are in **m³**. Flows use
+m³/s, elevations and heads use metres, the time grid uses hours, power uses MW
+and electricity prices use currency/MWh.
 
 ## Build and run
 
 ```sh
-nix develop .#rust
+nix develop
 cargo nextest run -p openshop
 cargo run -p openshop --example schedule -- crates/openshop/examples/data/cascade.json 10
 ```
@@ -126,8 +125,8 @@ histories and pending gate closure waits. The continuation retains absolute
 times and accounts for water already counted by flow observations. With
 interval-average arrivals, restart at a boundary of every declared arrival
 window. Pointwise arrivals allow any interior operating boundary. Both
-policies require restarting outside the interior of any priced target window. The continuation's objective measures
-water value changes from the new initial state.
+policies require restarting outside the interior of any priced target window.
+The continuation measures water value changes from the new initial state.
 
 ## Storage curves
 
@@ -291,7 +290,7 @@ Its exact integral mean remains well defined when the two volumes are equal. Con
 discharge through a unit produces `P = 0.00981 Q H η(Q,H)` MW, with quadratic or tabulated
 efficiency and quadratic penstock losses. Unit commitment enforces either zero discharge
 or the stated on-state discharge, head and power ranges. Startup costs and changes in stored and in-transit water value enter the revenue
-objective. Initial inventory value is subtracted, matching the Julia convention.
+objective. Initial inventory value is subtracted from the reported objective.
 
 The commitment model bounds a separate power variable by the unit rating and
 by the range of electrical power per unit discharge over admissible heads and
@@ -362,11 +361,8 @@ its own grid. `solver_status` is Ipopt's termination code, and `iterations`
 counts iterations in the reported solve. The feasibility checks establish
 neither continuous-time error bounds nor global optimality.
 
-Remaining work includes reserves and global bounds. Complete synthetic watercourses and Tokke–Vinje must exercise
-those capabilities before the Rust implementation can replace Julia. Small
-examples establish correctness of their equations; they cannot settle the final
-speed and solution comparison.
-
+See the [implementation backlog](../TODO.md) for remaining model coverage and
+planned solver experiments.
 
 ## Plants and pumping
 

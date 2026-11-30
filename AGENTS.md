@@ -49,14 +49,10 @@ read like the physical equations and numerical methods it implements.
 - Separate input/output and solver statistics from physical calculations.
   Validation evaluates the model; it must not silently change the model or
   relax its physical restrictions.
-- Use idiomatic Julia arrays, views, in-place operations and structured linear
-  algebra where they improve clarity and measured performance. Preserve the
-  distinction between control intervals, hydraulic steps and transport cells.
-- In Rust, assemble topology and derivative structure once, use owned contiguous
-  buffers, and keep allocation out of repeated numerical evaluations. Keep unsafe
-  code at documented native-library boundaries. Keep the Julia reference runnable
-  until the Rust implementation covers the complete model; small examples cannot
-  establish that a solver or formulation is superior.
+- Assemble topology and derivative structure once, use contiguous buffers and
+  keep allocation out of repeated numerical evaluations. Keep unsafe code at
+  documented native-library boundaries. Preserve the distinction between
+  control intervals, hydraulic steps and transport cells.
 - A terminology refactor must preserve equations, tolerances, solver settings,
   physical units and numerical behavior. Avoid combining it with algorithm changes.
 
@@ -65,10 +61,7 @@ read like the physical equations and numerical methods it implements.
 - Test observable behavior: conservation, physical laws, operating restrictions,
   returned solutions, numerical convergence and supported input/output contracts.
   Avoid assertions about private names, variable counts or exact code structure.
-- Run the relevant Julia tests and the complete suite for changes spanning
-  numerical modules. The normal package command is
-  `./scripts/julia.sh -e 'using Pkg; Pkg.test()'`.
-- For Rust changes, use `nix develop .#rust`; run `cargo nextest run -p openshop`,
+- Use `nix develop`; run `cargo nextest run -p openshop`,
   `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all --check`.
   Exercise both native Rust construction and external-data examples.
 - If formal statements change, build `test/formal` with `lake build --wfail`

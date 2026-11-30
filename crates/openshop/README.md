@@ -2,9 +2,9 @@
 
 A Rust library for nonlinear hydropower scheduling on connected watercourses.
 The numerical core describes water balances, hydraulic pressure laws, turbine
-production and operating restrictions. Ipopt solves nonlinear dispatch; SCIP
-proposes unit commitments. The library does not yet implement the complete
-physical and operational model in the Julia reference.
+production and operating restrictions. Ipopt solves nonlinear dispatch. SCIP
+proposes unit commitments. Spinning reserve scheduling and global objective
+bounds are open work.
 
 The primary Rust interface is a prepared scheduling problem:
 
@@ -39,7 +39,7 @@ schedule that passes finer replay while searching for improvements. Use
 From the repository's pinned Nix development shell:
 
 ```sh
-nix develop .#rust
+nix develop
 cargo run -p openshop --example reservoir
 cargo run -p openshop --example schedule
 cargo nextest run -p openshop

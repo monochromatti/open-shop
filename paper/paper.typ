@@ -18,13 +18,12 @@
   tabulated equipment curves keep their specified interpolants. For fixed
   river travel times, releases are shifted through the network without
   averaging at river junctions. Distributed delays use interval releases and track
-  water still in transit. SCIP searches the full model using feasible starts
-  prepared by mixed-integer proposals and nonlinear dispatch. A separate
-  integration checks the controls on the optimization grid and a finer grid.
-  Optional spinning capacity uses feasible unit operating points at scheduled
-  hydraulic node heads, with shared tailwater and qualified response limits.
-  We state the limits of the resulting objective-gap certificate. The
-  implementation uses Julia and open-source solvers.
+  water still in transit. The Rust implementation uses SCIP for commitment
+  proposals and Ipopt for nonlinear dispatch. A separate integration checks
+  the controls on the optimization grid and a finer grid. We also formulate
+  spinning reserve capacity at scheduled hydraulic heads and derive upper
+  bounds for the finite interval model. These extensions are outside the
+  current implementation.
 ]
 
 = The scheduling problem
@@ -960,6 +959,9 @@ All permitted deviations and their costs are explicit case data.
 Zero allowances retain hard limits; no implicit endpoint penalty is added.
 = Spinning reserve capacity
 
+This section extends the scheduling model with reserve capacity. The current
+solver uses the energy and water model without reserve allocations.
+
 A reserve group $k in cal(K)$ has eligible generating units $cal(G)_k$,
 upward and downward requirements $D_(k t)^(plus.minus)$, capacity ceilings
 $overline(R)_(k t)^(plus.minus)$ and response time $theta_k>0$ in hours.
@@ -1099,30 +1101,23 @@ leaves the optimal decisions unchanged.
 
 == Finding feasible controls
 
-We build the models in JuMP~@jump. SCIP first solves a MILP approximation
-for unit states, river states and gate positions. Ipopt~@ipopt then optimizes
-dispatch with these choices fixed. On a cold start it first solves a
-constant-objective feasibility problem, stopping when unscaled constraints
-and bounds meet the primal tolerance. Revenue optimization follows independent
-acceptance; the feasible trajectory is retained if this improvement fails.
+SCIP~@scip solves a mixed-integer linear model for unit states, river states
+and gate positions. It balances water on the operating grid. Electrical power
+has its own variable, bounded by the unit rating and by inequalities of the
+form $a q <= P <= b q$. The coefficients enclose electrical power per unit
+discharge over the admissible head and efficiency ranges. The same bounds
+apply to interval means by duration-weighted summation. Power and discharge
+setpoints can therefore constrain the same operating interval even when the
+reference-head conversion gives a different power estimate. The proposal
+objective uses the lower of the revenue estimated at the reference conversion
+and the revenue from the bounded power variable.
 
-An interior-point iterate need not satisfy the hydraulic equations. Its controls
-may nevertheless produce a feasible trajectory when the states are independently
-integrated. During revenue optimization we reconstruct these controls at each
-regular iterate and retain the highest-value trajectory that satisfies the
-original constraints and fixed discrete choices. A trajectory whose computed
-value cannot improve the retained feasible plan needs no further operating-limit
-checks. Admission uses the primal tolerance, so a validation allowance at a
-binding limit cannot create an apparent revenue gain. The optimizer can finish at an infeasible point without losing
-an earlier improvement. Its termination status does not establish stationarity
-of the retained trajectory.
-
-The final trial point still guides constraint generation once the NLP equations
-and bounds meet the primal tolerance. Physical violations at that point can
-identify missing restrictions even when an earlier feasible plan exists.
-If the NLP has not met its primal tolerance, a reconstructed feasible plan can
-instead proceed to finer replay. Keeping these two points distinct prevents
-feasible-plan retention from stopping constraint generation prematurely.
+Ipopt~@ipopt solves the original nonlinear dispatch equations with those discrete
+choices fixed. When the initial controls do not give a feasible trajectory,
+the first solve seeks nearby flows satisfying the physical and operating
+constraints. Revenue optimization starts from feasible controls, and
+reconstruction and finer replay check the resulting trajectory. The search
+retains a feasible schedule when a later solve fails or reduces revenue.
 
 The release law at a reservoir outlet has the form
 $R=I+alpha F(Z)$. Here $I>=0$ is natural river inflow, $alpha>=0$ is
@@ -1157,17 +1152,12 @@ $ sum_(j: overline(z)_j=1) (1-z_j) + sum_(j: overline(z)_j=0) z_j
   + sum_(e,t) (1-w_(e t overline(k)_(e t))) >= 1. $
 
 Prescribed gate positions contribute zero. This row excludes exactly one
-assignment from the proposal model. A local failure does not prove infeasibility;
-the full nonlinear model retains every permitted assignment. Preparation ends
-when accepted choices repeat, an accepted dispatch makes no gain, or the time
-budget expires. Repeated choices do not trigger another dispatch solve. This
-heuristic stopping rule gives no optimality guarantee.
-For each assignment, construction, feasibility restoration, refinement and
-revenue optimization share one dispatch allowance. Adding constraints does
-not restart this allowance. The best accepted trajectory supplies a start
-for the full SCIP search~@scip, which can change
-all discrete choices. The MILP objective approximates @eq:objective and supplies
-no enclosing bound.
+assignment from the proposal model. A local failure does not establish that the
+assignment is infeasible. The search ends when choices repeat, an accepted
+dispatch makes no further gain, or the time allowance expires. Construction,
+restoration and revenue refinement share the dispatch allowance. Individual
+dispatch trials hold the discrete choices fixed, and the next proposal can
+change them. The proposal objective supplies no enclosing bound.
 
 Both preparation models also bound storage at transport vertices inside a
 hydraulic interval. Let $N_(i t)$ be the interval's net inflow excluding
@@ -1202,7 +1192,7 @@ Its level observations use first-order affine approximations at the reference
 storage, or at initial storage when no reference is available. Each approximation
 equals the physical level at its reference point. Its power observations use the
 proposal's power surrogate. The
-nonlinear dispatch and global model retain the original observation laws.
+nonlinear dispatch retains the original observation laws.
 Dispatch with the discrete choices fixed is a piecewise-smooth, nonconvex
 problem. A stationary solution need not be globally optimal.
 
@@ -1235,7 +1225,7 @@ integrated analytically. Anchoring each control window keeps the
 accumulated integrals local to that window. Source releases and fixed linear
 mixtures retain direct transfer coefficients.
 
-Global search needs finite integral domains. Let $overline(psi)_(r j t)$ be the
+The global bounding formulation requires finite integral domains. Let $overline(psi)_(r j t)$ be the
 maximum of $psi_(r j)(q)$ over $0<=q<=C_(r t)$. For $e=s-tau_t$, integration
 of this upper bound gives
 
@@ -1251,10 +1241,10 @@ assessed on a finer transport grid.
 An independent integration holds the selected unit discharges and openings
 fixed and recovers the resulting water trajectory. At each interval, Newton's
 method solves jointly for ending storage, junction heads, tunnel flows and
-active outlet releases. Column-pivoted QR handles rank deficiency in the
-linearized equations, including cycles with zero tunnel flow. ForwardDiff
-computes the residual Jacobian by forward-mode automatic differentiation~@forwarddiff,
-with dual-number work arrays reused between Newton iterations.
+active outlet releases. Singular value decomposition handles deficient
+rank in the linearized equations, including cycles with zero tunnel flow.
+Forward-mode automatic differentiation computes the residual Jacobian.
+Dual-number work arrays are reused between Newton iterations.
 Nonnegative outlet and pump flow domains are imposed on Newton trial iterates;
 convergence still requires all the original equations. The jointly converged
 flows are retained, since reevaluating separate outlet laws can disturb a
@@ -1331,8 +1321,7 @@ $ eta_K = kappa sum_(r,l) sum_(j subset K) Delta tau_j
 Using Dörfler’s bulk-marking rule~@doerfler1996, mark cells whose indicators
 account for at least half the total and bisect them. Reconstruct the current controls on the selected mesh to
 start the next solve. This changes the transport approximation while retaining
-the original control times. The accepted mesh carries into revenue optimization
-and, when the hydraulic mesh is fixed, the global model; the returned problem records it.
+the original control times. The accepted mesh carries into revenue optimization.
 
 Hydraulic refinement also preserves the operator's decision times. Let
 $T_0 < dots < T_J$ be those times, and let the hydraulic vertices
@@ -1458,16 +1447,6 @@ model. Recheck accuracy after controls change, and retain the best independently
 accepted schedule if a later solve fails or exhausts its budget. The mesh stays
 fixed during each nonlinear solve.
 
-Global search retains its declared finite hydraulic model. Its cell-average
-power graph is an outer model for the additional pressure-observation and
-head-range restrictions: its upper bounds remain enclosing, while every returned
-schedule must pass the stronger physical checks. Its preparation may
-add refined-grid equations sharing the same controls, but the objective and
-returned trajectory then belong to the original mesh. This requires feasibility
-on both meshes. A global bound for that model does not certify a schedule on a
-different hydraulic discretization. Transport refinement can carry into the
-global model because the returned problem records that transport mesh explicitly.
-
 The discrete-gradient chain rule removes artificial storage-cycle work.
 For direct internal transfers, multiply each node balance by its own interval
 head and sum: the internal edge terms become minus transferred volume times
@@ -1486,11 +1465,12 @@ continuous physical time.
 
 == Bounding the remaining objective improvement
 
-A feasible schedule gives an achievable objective value $L$. Global search
-provides an upper bound $U$ that no feasible schedule in the declared model
-can exceed. SCIP obtains such bounds from relaxations, tightens them and
-branches on discrete choices or continuous variable ranges. A region can
-be discarded when its bound cannot improve the current feasible value.
+A feasible schedule gives an achievable objective value $L$. The current
+solver reports that value and the replay results. The bounding formulation
+below describes how to obtain an upper bound $U$ for the declared interval
+model. A global solver can tighten relaxations and branch on discrete choices
+or continuous variable ranges. A region can be discarded if its bound cannot
+improve the current feasible value.
 
 #block(breakable: false)[
 A _relaxation_ enlarges the feasible set. Its maximum is an upper bound on
@@ -1500,8 +1480,7 @@ exceeds the physical conversion law. A _valid inequality_ holds for every
 feasible schedule and can exclude some of these excessive values.
 ]
 
-The algebraic curve representations and bound constructions are given in
-@sec:graphs.
+The algebraic curve and bound constructions are given in @sec:graphs.
 
 For numerical bounding, each scalar equality $f(x)=b$ is enclosed by
 $b-delta <= f(x) <= b+delta$, with $delta=10^(-9)$ in the equation's model

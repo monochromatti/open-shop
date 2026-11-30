@@ -155,7 +155,6 @@ require a reservoir source and cannot replace a zero-storage river junction.
 Represent each penstock by a tunnel leading to its own intake junction. Connect
 the corresponding Plants to one common outlet junction, then connect that
 junction to the receiving reservoir or boundary through a tailrace tunnel.
-The [shared-tailrace example](../examples/shared_tailrace.jl) gives a complete case.
 For two generating branches with positive discharges, conservation and the
 ordinary tunnel laws give
 
@@ -171,14 +170,11 @@ h_i=H_{intake,i}-H_{tail}.
 The penstock resistances can differ. Both units see the same outlet pressure,
 so increasing either discharge reduces both turbine heads. The shared loss is
 applied once through that pressure; do not repeat it in `tailwater_curve`.
-Forward simulation, nonlinear dispatch and global optimization use this same
-network and its conservation equations. No special tailrace object is needed.
+Reconstruction and nonlinear dispatch use the same network and conservation equations.
 
 Each `Plant` groups units with a common intake and outlet reference. Separate
-Plants do not automatically share power caps, ramps, dwell rules, maintenance
-or reserve constraints merely because their outlets join. The capacity reserve
-contract holds scheduled hydraulic node heads fixed for its operating-point
-operating points; it does not re-solve the shared tunnel network during activation.
+Plants retain their own power caps, ramps, minimum run and stop times, and
+maintenance schedules.
 
 ## Turbine outlet elevation
 
@@ -197,8 +193,7 @@ Neither the elevation floor nor tailwater changes the destination of the water.
 The tests compare these equations with independently calculated flows, storage,
 power and objectives, including closed/half/full gates, forward/reverse flow,
 dry/crest/wet outlets and receiver levels on both sides of the outlet floor.
-They run nonlinear and global optimization and finer replay; they do not assert
-the number or names of solver variables.
+The tests exercise nonlinear optimization and finer replay through the public API.
 
 The public [tunnel reference](https://docs.shop.sintef.energy/objects/tunnel/tunnel.html)
 describes additional entrance and exit geometry, and the

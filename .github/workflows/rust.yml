@@ -28,12 +28,12 @@ jobs:
           restore-prefixes-first-match: rust-${{ runner.os }}-${{ hashFiles('flake.lock', 'rust-toolchain.toml', 'Cargo.lock') }}-
           paths: target
       - name: Format
-        run: nix develop .#rust -c cargo fmt --all --check
+        run: nix develop -c cargo fmt --all --check
       - name: Clippy
-        run: nix develop .#rust -c cargo clippy --workspace --all-targets -- -D warnings
+        run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
       - name: Physical and derivative tests
-        run: nix develop .#rust -c cargo nextest run -p openshop
+        run: nix develop -c cargo nextest run -p openshop
       - name: Native Rust API
-        run: nix develop .#rust -c cargo run -p openshop --example reservoir
+        run: nix develop -c cargo run -p openshop --example reservoir
       - name: Connected watercourse
-        run: nix develop .#rust -c cargo run -p openshop --example schedule -- crates/openshop/examples/data/cascade.json 10 > "$RUNNER_TEMP/schedule.json"
+        run: nix develop -c cargo run -p openshop --example schedule -- crates/openshop/examples/data/cascade.json 10 > "$RUNNER_TEMP/schedule.json"
