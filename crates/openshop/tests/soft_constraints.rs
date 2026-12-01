@@ -398,3 +398,47 @@ fn energy_value_uses_cubic_metres_and_explicit_downstream_value() {
     assert!(energy_conversion_factor(120., 1.01).is_err());
     assert!(volume_water_value(30., -factor, 0.).is_err());
 }
+
+#[test]
+fn objective_bound_accounts_for_unavoidable_storage_and_level_costs() {
+    let mut case = case();
+    case.prices.fill(0.);
+    case.system.reservoirs[0].level = StorageCurve::Table(
+        TableCurve::new(vec![1e6, 2.9e6, 3e6, 4e6], vec![60., 90., 100., 120.]).unwrap(),
+    );
+    case.operations.push(OperationalSeries {
+        object: Object::Unit("Unit".into()),
+        attribute: Attribute::Discharge,
+        times: vec![0., 0.5],
+        values: vec![5., 15.],
+    });
+    case.soft_constraints.push(lower(
+        SoftTarget::Storage {
+            reservoir: "Lake".into(),
+            time: 2.,
+        },
+        3e6,
+        2e5,
+        0.001,
+    ));
+    let mut level = lower(
+        SoftTarget::Level {
+            reservoir: "Lake".into(),
+            time: 2.,
+        },
+        100.,
+        20.,
+        3.,
+    );
+    level.name = "Terminal level".into();
+    case.soft_constraints.push(level);
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.reconstruct(&controls()).unwrap();
+    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+    // Exactly 90,000 m³ must be discharged. The final level is 91 m.
+    assert!((schedule.objective + 117.).abs() < 1e-8);
+    let bound = problem
+        .objective_bound(&schedule, BoundScope::Case, 3.)
+        .unwrap();
+    assert!(bound.absolute_gap < 1e-3, "{bound:?}");
+}

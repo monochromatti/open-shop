@@ -49,6 +49,7 @@ impl<'m> Network<'_, 'm> {
         problem: &SchedulingProblem<'_>,
         model: &'m Model,
         pressure: &PressureVariables<'m>,
+        target_levels: &[Vec<Expr<'m>>],
     ) -> Result<CoupledNetwork<'m>, Error> {
         let head = &pressure.node;
         self.constrain_storage_means(problem, model, head)?;
@@ -56,9 +57,9 @@ impl<'m> Network<'_, 'm> {
         self.constrain_units(problem, model, pressure)?;
         let outlet_opening = self.constrain_rivers(problem, model, head)?;
         self.constrain_transfer(problem, model)?;
-        let cost = gate_cost + self.constrain_operating_limits(problem, model, head)?;
+        self.constrain_operating_limits(problem, model, head, target_levels)?;
         Ok(CoupledNetwork {
-            cost,
+            cost: gate_cost,
             tunnel_opening,
             outlet_opening,
         })
@@ -606,11 +607,11 @@ impl<'m> Network<'_, 'm> {
         problem: &SchedulingProblem<'_>,
         model: &'m Model,
         head: &[Vec<Expr<'m>>],
-    ) -> Result<Expr<'m>, Error> {
+        target_levels: &[Vec<Expr<'m>>],
+    ) -> Result<(), Error> {
         let case = problem.case;
         let s = &case.system;
         let mesh = &problem.mesh;
-        let nc = case.prices.len();
         let level = |r: usize, fraction: Expr<'m>| {
             let reservoir = &s.reservoirs[r];
             let domain = reservoir.storage;
@@ -637,6 +638,11 @@ impl<'m> Network<'_, 'm> {
                     .collect()
             })
             .collect();
+        for (enclosed, exact) in target_levels.iter().zip(&levels) {
+            for (&value, &level) in enclosed.iter().zip(exact) {
+                equation(model, (value - level) / HEAD_SCALE);
+            }
+        }
         for (r, row) in levels.iter().enumerate() {
             for (j, pair) in row.windows(2).enumerate() {
                 let limit = problem.operating.reservoirs[r].level_change[j];
@@ -716,6 +722,18 @@ impl<'m> Network<'_, 'm> {
             }
         }
 
+        Ok(())
+    }
+
+    pub fn constrain_economics(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+        target_levels: &[Vec<Expr<'m>>],
+    ) -> Result<Expr<'m>, Error> {
+        let nc = problem.case.prices.len();
+        let mesh = &problem.mesh;
+        let s = &problem.case.system;
         let nr = problem.observations.domains.len();
         variable!(model, river_on[k in 0..nr,j in 0..nc], Bin);
         variable!(model, 0. <= river_start[k in 0..nr,j in 0..nc] <= 1.);
@@ -744,7 +762,7 @@ impl<'m> Network<'_, 'm> {
         let target_cost = problem.soft_limits.constrain(
             model,
             &volumes,
-            &levels,
+            target_levels,
             &mesh.means(self.power, self.zero)?,
             &mesh.means(self.flow, self.zero)?,
             self.zero,

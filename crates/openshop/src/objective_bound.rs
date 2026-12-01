@@ -410,10 +410,23 @@ impl SchedulingProblem<'_> {
             }
         }
         for (e, &r) in routing.outlets.iter().enumerate() {
-            let signed = system.rivers[r].law.is_delta();
-            for t in 0..nt {
-                let capacity = operating.river_capacity[r][mesh.interval[t]];
-                let bounds = Bounds::new(if signed { -capacity } else { 0. }, capacity);
+            let law = &system.rivers[r].law;
+            for (t, &j) in mesh.interval.iter().enumerate() {
+                let capacity = operating.river_capacity[r][j];
+                let rate = withdrawal[[e, t]];
+                let bounds = if matches!(law, crate::RiverLaw::Controlled) {
+                    // The controlled outlet is linear and its opening is held
+                    // over each operating interval. Project out that opening.
+                    let first = mesh.cells[j].start;
+                    if t != first {
+                        constraint!(model, rate == withdrawal[[e, first]]);
+                    }
+                    let net = capacity - operating.river_inflow[r][j];
+                    let gate = operating.river_gate[r][j];
+                    Bounds::new(net * gate.min, net * gate.max)
+                } else {
+                    Bounds::new(if law.is_delta() { -capacity } else { 0. }, capacity)
+                };
                 model.set_bounds(
                     withdrawal[[e, t]],
                     bounds.min / flow_scale,
@@ -517,8 +530,6 @@ impl SchedulingProblem<'_> {
         self.observations.constrain(&model, &columns, zero);
         value = value + linear_expression(&self.water_value, &columns, zero);
         value = value - self.observations.cost(&model, &columns, zero, None)?;
-        // Omitted gate, river-transition and soft-target costs are nonnegative.
-        objective!(model, Max, value / 1000.);
         let storage_rows: Vec<Vec<Expr<'_>>> = (0..nr)
             .map(|r| (0..=nt).map(|t| storage[[r, t]].into()).collect())
             .collect();
@@ -551,6 +562,10 @@ impl SchedulingProblem<'_> {
             zero,
         };
         let pressure = network.constrain_envelopes(self, &model)?;
+        let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
+        value = value - network.constrain_economics(self, &model, &target_levels)?;
+        // Gate-movement costs are nonnegative and enter with the exact gate graph.
+        objective!(model, Max, value / 1000.);
         let mut solver = Scip::new();
         let mut solve = |time_limit| {
             let options = ScipOptions::default()
@@ -576,7 +591,7 @@ impl SchedulingProblem<'_> {
             && upper_bound
                 .is_none_or(|b| b - feasible.objective > 1e-6 * feasible.objective.abs().max(1.))
         {
-            let coupled_model = network.constrain(self, &model, &pressure)?;
+            let coupled_model = network.constrain(self, &model, &pressure, &target_levels)?;
             objective!(model, Max, (value - coupled_model.cost) / 1000.);
             let remaining = allowance.saturating_sub(started.elapsed());
             if remaining.as_secs_f64() > 0.01 {

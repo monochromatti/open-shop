@@ -8,6 +8,45 @@ use crate::{
 use oximo::prelude::*;
 
 impl<'m> Network<'_, 'm> {
+    /// Levels that appear in a priced target have an affine enclosure in
+    /// the first pass and are tied to the measured curve in the second.
+    pub fn constrain_target_levels(
+        &self,
+        problem: &SchedulingProblem<'_>,
+        model: &'m Model,
+        storage: &StorageDomains,
+    ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
+        let reservoirs = &problem.case.system.reservoirs;
+        let vertices = &problem.mesh.vertices;
+        let active = (0..reservoirs.len()).filter(|&r| problem.soft_limits.needs_level(r));
+        let count = active.clone().count();
+        variable!(model, target_level[k in 0..count, j in 0..vertices.len()]);
+        let mut levels = vec![Vec::new(); reservoirs.len()];
+        for (k, r) in active.enumerate() {
+            let reservoir = &reservoirs[r];
+            let range = reservoir.storage.max - reservoir.storage.min;
+            for (j, &t) in vertices.iter().enumerate() {
+                let domain = storage.vertex[r][t];
+                let lo = reservoir.level.trial_level(domain.min);
+                let hi = reservoir.level.trial_level(domain.max);
+                let slope = if domain.max > domain.min {
+                    (hi - lo) / (domain.max - domain.min)
+                } else {
+                    0.
+                };
+                let error =
+                    storage_residual_bounds(&reservoir.level, domain, domain.min, lo, slope);
+                let h = target_level[[k, j]];
+                model.set_bounds(h, lo / HEAD_SCALE, hi / HEAD_SCALE)?;
+                let v = self.storage[r][t] * range + (reservoir.storage.min - domain.min);
+                let residual = h - lo / HEAD_SCALE - v * (slope / HEAD_SCALE);
+                constraint!(model, error.min / HEAD_SCALE <= residual <= error.max / HEAD_SCALE);
+                levels[r].push((h * HEAD_SCALE).into());
+            }
+        }
+        Ok(levels)
+    }
+
     pub fn constrain_envelopes(
         &self,
         problem: &SchedulingProblem<'_>,

@@ -140,7 +140,9 @@ SCIP to bound the objective on those same grids. SCIP first solves a linear
 relaxation with shared reservoir and junction heads. Conservation bounds the
 volumes a reservoir can reach. Linear inequalities limit the pressure drop
 along each tunnel and the power available to each unit. For measured turbines,
-affine power bounds enclose whole interpolation cells. With time remaining,
+affine power bounds enclose whole interpolation cells. Both passes charge
+priced targets and river operating costs. The linear pass encloses the
+reservoir levels used in priced targets. With time remaining,
 SCIP adds the nonlinear pressure, storage, river and conversion equations and can branch on continuous variable ranges.
 Reserve activation uses the station tailwater and the same machine conversion
 laws as nominal dispatch. A flow-dependent release uses one discharge variable
