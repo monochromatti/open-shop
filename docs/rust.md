@@ -393,12 +393,15 @@ linear generation estimates and the same water balances and river transport.
 For a cold or physically infeasible start, dispatch first finds a feasible water
 plan by minimizing duration-weighted squared discharge changes under the same
 hard equations. It stops this first solve when the original constraints pass,
-then maximizes revenue. An already feasible supplied plan skips that first solve
-and is retained if revenue refinement fails or makes it worse. No conservation
-or operating constraint is softened during this initialization.
+then maximizes revenue. During revenue optimization, OpenSHOP keeps the best
+physical reconstruction observed so far, including when the time budget
+expires. Finer replay is still required for acceptance. An already feasible
+supplied plan skips the first solve and is retained if refinement makes it worse.
 
 Affine terms are separated from nonlinear expressions before derivative
-preparation. The Ipopt adapter identifies variables that occur only linearly
+preparation. Affine rows with the same coefficients constrain the same quantity,
+so their permitted ranges are intersected before the solve. The Ipopt adapter
+identifies variables that occur only linearly
 and restricts its limited-memory curvature approximation to the remaining
 coordinates. This uses a prepared variable permutation; physical variable IDs
 and returned array order are unchanged. The sparse derivative callbacks reuse

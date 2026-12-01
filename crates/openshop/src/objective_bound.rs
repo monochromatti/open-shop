@@ -458,9 +458,19 @@ impl SchedulingProblem<'_> {
             if domain.max > domain.min {
                 let slope = (law.data(domain.max).value - law.data(domain.min).value)
                     / (domain.max - domain.min);
-                let residual = fraction - release * (slope / flow_scale);
-                let error = law.affine_residual_bounds_on(slope, domain);
-                constraint!(model, (error.min - pad) / flow_scale <= residual <= (error.max + pad) / flow_scale);
+                let slopes = [
+                    slope,
+                    law.data(domain.min).gradient[0],
+                    law.data(domain.max).gradient[0],
+                ];
+                for (i, &slope) in slopes.iter().enumerate() {
+                    if slopes[..i].contains(&slope) {
+                        continue;
+                    }
+                    let residual = fraction - release * (slope / flow_scale);
+                    let error = law.affine_residual_bounds_on(slope, domain);
+                    constraint!(model, (error.min - pad) / flow_scale <= residual <= (error.max + pad) / flow_scale);
+                }
             }
             partition = partition + fraction;
             if equation.partition_end {

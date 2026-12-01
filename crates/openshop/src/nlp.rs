@@ -13,7 +13,7 @@ use oximo::{
     core::{Domain, ObjectiveSense},
     expr::{ExprArena, ExprId, ExprNode, UnaryOp as OximoUnary, extract_linear, split_linear},
 };
-use pounce_nl::nl_reader::{BinOp, Expr, NlBody, NlProblem, NlProblemParts, NlTnlp, UnaryOp};
+use pounce_nl::nl_reader::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp, UnaryOp};
 #[cfg(test)]
 use pounce_nlp::tnlp::TNLP;
 
@@ -76,43 +76,67 @@ pub(crate) fn prepare(model: &Model, laws: Vec<Equation>) -> Result<Nlp, Error> 
         .try_objective()
         .map_err(|e| Error::Model(e.to_string()))?;
     let rows = model.constraints();
-    let rows: Vec<_> = rows
-        .algebraic()
-        .iter()
-        .filter(|row| {
-            row.active
-                && !extract_linear(&arena, row.lhs).is_some_and(|linear| {
-                    // Stopped equipment can turn a row into a constant even
-                    // when the expression still names its fixed variables.
-                    // Keeping a tight constant inequality introduces a slack
-                    // with no strict interior. Keep contradictory constants.
-                    let constant = linear
-                        .coeffs
-                        .iter()
-                        .try_fold(linear.constant, |sum, (v, c)| {
-                            let variable = &variables[v.index()];
-                            if *c == 0. {
-                                Some(sum)
-                            } else if variable.lb == variable.ub {
-                                Some(sum + c * variable.lb)
-                            } else {
-                                None
-                            }
-                        });
-                    constant.is_some_and(|value| {
-                        value.is_finite() && row.lower <= value && value <= row.upper
-                    })
+    let mut constraints = Vec::new();
+    let mut con_linear = Vec::new();
+    let mut con_names = Vec::new();
+    let mut g_l: Vec<f64> = Vec::new();
+    let mut g_u: Vec<f64> = Vec::new();
+    let mut affine_rows = std::collections::HashMap::<_, usize>::new();
+    for row in rows.algebraic().iter().filter(|row| row.active) {
+        let (linear, residual) = split_linear(&arena, row.lhs);
+        // A redundant fixed row may otherwise introduce an inequality slack
+        // with no strict interior. Contradictory fixed rows still reach Ipopt.
+        if residual.is_empty()
+            && linear
+                .coeffs
+                .iter()
+                .try_fold(linear.constant, |sum, (v, c)| {
+                    let variable = &variables[v.index()];
+                    if *c == 0. {
+                        Some(sum)
+                    } else if variable.lb == variable.ub {
+                        Some(sum + c * variable.lb)
+                    } else {
+                        None
+                    }
                 })
-        })
-        .collect();
+                .is_some_and(|value| value.is_finite() && row.lower <= value && value <= row.upper)
+        {
+            continue;
+        }
+        let lo = row.lower - linear.constant;
+        let hi = row.upper - linear.constant;
+        if residual.is_empty() {
+            // Equal coefficient vectors constrain the same quantity. Their
+            // intersection has the same feasible set and needs one solver row.
+            let key: Vec<_> = linear
+                .coeffs
+                .iter()
+                .map(|(v, c)| (v.index(), c.to_bits()))
+                .collect();
+            if let Some(&previous) = affine_rows.get(&key) {
+                let intersection = (lo.max(g_l[previous]), hi.min(g_u[previous]));
+                if intersection.0 <= intersection.1 {
+                    g_l[previous] = intersection.0;
+                    g_u[previous] = intersection.1;
+                    continue;
+                }
+            } else {
+                affine_rows.insert(key, constraints.len());
+            }
+        }
+        constraints.push(lower_residual(&arena, residual, &mut expressions)?);
+        con_linear.push(linear.coeffs.iter().map(|(v, c)| (v.index(), *c)).collect());
+        con_names.push(row.name.to_string());
+        g_l.push(lo);
+        g_u.push(hi);
+    }
+    let (linear, residual) = split_linear(&arena, objective.expr);
     let mut problem = NlProblem::from_expressions(NlProblemParts {
         minimize: objective.sense == ObjectiveSense::Minimize,
-        objective: lower(&arena, objective.expr, &mut expressions)?,
-        obj_constant: 0.0,
-        constraints: rows
-            .iter()
-            .map(|row| lower(&arena, row.lhs, &mut expressions))
-            .collect::<Result<_, _>>()?,
+        objective: lower_residual(&arena, residual, &mut expressions)?,
+        obj_constant: linear.constant,
+        constraints,
         x_l: variables.iter().map(|v| v.lb).collect(),
         x_u: variables.iter().map(|v| v.ub).collect(),
         x0: variables
@@ -127,26 +151,14 @@ pub(crate) fn prepare(model: &Model, laws: Vec<Equation>) -> Result<Nlp, Error> 
                 })
             })
             .collect(),
-        g_l: rows.iter().map(|row| row.lower).collect(),
-        g_u: rows.iter().map(|row| row.upper).collect(),
+        g_l,
+        g_u,
         var_names: variables.iter().map(|v| v.name.to_string()).collect(),
-        con_names: rows.iter().map(|row| row.name.to_string()).collect(),
+        con_names,
     })
     .map_err(Error::Model)?;
-    // Keep affine terms out of the nonlinear expression graph, including
-    // heads in a pressure-loss equation such as H_a - H_b - R Q |Q| = 0.
-    for (i, row) in rows.iter().enumerate() {
-        let (linear, residual) = split_linear(&arena, row.lhs);
-        problem.con_linear[i] = linear.coeffs.iter().map(|(v, c)| (v.index(), *c)).collect();
-        problem.con_nonlinear[i] =
-            NlBody::Tree(lower_residual(&arena, residual, &mut expressions)?);
-        problem.g_l[i] -= linear.constant;
-        problem.g_u[i] -= linear.constant;
-    }
-    let (linear, residual) = split_linear(&arena, objective.expr);
+    problem.con_linear = con_linear;
     problem.obj_linear = linear.coeffs.iter().map(|(v, c)| (v.index(), *c)).collect();
-    problem.obj_nonlinear = NlBody::Tree(lower_residual(&arena, residual, &mut expressions)?);
-    problem.obj_constant = linear.constant;
     Nlp::new(NlTnlp::try_new(problem).map_err(Error::Model)?, laws)
 }
 
@@ -317,6 +329,31 @@ mod tests {
     use super::*;
     use oximo::prelude::*;
     use pounce_nlp::tnlp::SparsityRequest;
+
+    #[test]
+    fn intersected_affine_limits_preserve_both_boundaries() {
+        for sense in [-1., 1.] {
+            let m = Model::new("interval release limits");
+            variable!(m, 0. <= upstream <= 5., initial = 1.);
+            variable!(m, 0. <= downstream <= 5., initial = 1.);
+            constraint!(m, upstream + downstream >= 2.);
+            constraint!(m, upstream + downstream + 1. <= 4.);
+            constraint!(m, upstream + downstream <= 4.);
+            objective!(m, Min, sense * (upstream + downstream));
+            let point = solve(
+                prepare(&m, vec![]).unwrap(),
+                &SolveOptions::default(),
+                Backend::Ipopt,
+                Termination::Optimality,
+                None,
+            )
+            .unwrap();
+            let release = point.x[upstream.var_id().unwrap().index()]
+                + point.x[downstream.var_id().unwrap().index()];
+            let expected = if sense > 0. { 2. } else { 3. };
+            assert!((release - expected).abs() < 1e-5);
+        }
+    }
 
     #[test]
     fn mixed_affine_and_nonlinear_equations_return_original_physical_coordinates() {
