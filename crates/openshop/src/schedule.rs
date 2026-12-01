@@ -734,7 +734,7 @@ impl SchedulingProblem<'_> {
             DispatchObjective::Revenue => nlp::Termination::Optimality,
             DispatchObjective::FlowDistance => nlp::Termination::Feasibility,
         };
-        let mut verified = None;
+        let mut verified: Option<Schedule> = None;
         let mut check = |x: &[f64]| {
             if let Ok(schedule) =
                 self.reconstruct_iterate(&variables, &controls, x, options.tolerance)
@@ -743,18 +743,32 @@ impl SchedulingProblem<'_> {
                     || crate::commitment::Proposal::from_schedule(self, &schedule)
                         .is_ok_and(|p| p.controls == controls))
             {
-                verified = Some(schedule);
+                if verified
+                    .as_ref()
+                    .is_none_or(|s| s.objective < schedule.objective)
+                {
+                    verified = Some(schedule);
+                }
                 true
             } else {
                 false
             }
         };
-        let physical_check = (objective == DispatchObjective::FlowDistance)
-            .then_some(&mut check as &mut nlp::PhysicalFeasibility<'_>);
-        let point = nlp::solve(problem, options, backend, termination, physical_check)?;
-        let mut schedule = match verified {
-            Some(s) => s,
-            None => self.reconstruct_iterate(&variables, &controls, &point.x, options.tolerance)?,
+        let point = nlp::solve(problem, options, backend, termination, Some(&mut check))?;
+        let mut schedule = match (verified, termination) {
+            (Some(s), nlp::Termination::Feasibility) => s,
+            (best, _) => {
+                match self.reconstruct_iterate(&variables, &controls, &point.x, options.tolerance) {
+                    Ok(s)
+                        if s.validation.feasible
+                            && best.as_ref().is_none_or(|b| s.objective >= b.objective) =>
+                    {
+                        s
+                    }
+                    Ok(s) => best.unwrap_or(s),
+                    Err(error) => best.ok_or(error)?,
+                }
+            }
         };
         schedule.solver_status = Some(point.status);
         schedule.iterations = point.iterations;

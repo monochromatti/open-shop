@@ -1117,9 +1117,13 @@ choices fixed. Until a feasible schedule is available, we try several distinct
 assignments already found by SCIP before solving another mixed-integer model.
 When the initial controls do not give a feasible trajectory,
 the first solve seeks nearby flows satisfying the physical and operating
-constraints. Revenue optimization starts from feasible controls, and
-reconstruction and finer replay check the resulting trajectory. The search
-retains a feasible schedule when a later solve fails or reduces revenue.
+constraints. During revenue optimization, we retain the best physically
+reconstructed iterate observed so far. Finer replay checks that schedule
+before it is accepted. Later solves can improve the retained schedule.
+
+When two affine rows have the same coefficients, they bound the same quantity.
+We intersect their allowed intervals before solving. This removes redundant
+rows without changing the feasible set~@fourer_gay_presolve.
 
 The release law at a reservoir outlet has the form
 $R=I+alpha F(Z)$. Here $I>=0$ is natural river inflow, $alpha>=0$ is
@@ -1477,8 +1481,12 @@ planes. The Bernstein coefficients on each interpolation cell set the
 intercept that makes each plane an upper bound on electrical power. Both solves
 charge for missed targets and river operation. The linear relaxation encloses
 the reservoir levels used in priced targets over the reachable storage range.
-We then add the algebraic
-hydraulic equations to this model. SCIP can tighten the resulting relaxations and
+For a flow-dependent delay, it propagates discharge bounds downstream.
+On each reachable discharge range, subtracting a line from the transfer law
+leaves a piecewise quadratic function. Its extrema give the intercepts of
+two lines that enclose the transferred flow. We use the secant slope and the
+derivative at each endpoint to obtain these enclosures.
+We then add the algebraic hydraulic equations. SCIP can tighten the resulting relaxations and
 branch on discrete choices or continuous variable ranges @scip. A region can
 be discarded if its bound cannot improve the current feasible value. We
 retain the smallest upper bound $U$ available across both solves.

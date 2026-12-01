@@ -50,6 +50,13 @@ impl LinearForm {
                 .map(|(&i, &a)| a * x[i])
                 .sum::<f64>()
     }
+
+    pub(crate) fn bounds(&self, box_bounds: &[crate::Bounds]) -> crate::Bounds {
+        self.coefficients.iter().fold(
+            crate::Bounds::new(self.constant, self.constant),
+            |b, (&i, &a)| b.add_scaled(a, box_bounds[i]),
+        )
+    }
 }
 
 #[derive(Clone, Debug)]

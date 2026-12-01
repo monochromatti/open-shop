@@ -330,16 +330,32 @@ impl ReleaseFraction {
     /// domain. Each interval is quadratic, with extrema at its endpoints
     /// or the stationary point.
     pub(crate) fn affine_residual_bounds(&self, slope: f64) -> crate::Bounds {
+        self.affine_residual_bounds_on(
+            slope,
+            crate::Bounds::new(self.references[0], *self.references.last().unwrap()),
+        )
+    }
+
+    pub(crate) fn affine_residual_bounds_on(
+        &self,
+        slope: f64,
+        domain: crate::Bounds,
+    ) -> crate::Bounds {
         let mut lower = f64::INFINITY;
         let mut upper = f64::NEG_INFINITY;
         for (q, weights) in self.references.windows(2).zip(self.coefficients.windows(2)) {
+            let first = q[0].max(domain.min);
+            let last = q[1].min(domain.max);
+            if first > last {
+                continue;
+            }
             let a = (weights[1] - weights[0]) / (q[1] - q[0]);
             let stationary = if a == 0. {
-                q[0]
+                first
             } else {
-                (0.5 * (q[0] + (slope - weights[0]) / a)).clamp(q[0], q[1])
+                (0.5 * (q[0] + (slope - weights[0]) / a)).clamp(first, last)
             };
-            for release in [q[0], q[1], stationary] {
+            for release in [first, last, stationary] {
                 let residual = release * (weights[0] + a * (release - q[0]) - slope);
                 lower = lower.min(residual);
                 upper = upper.max(residual);
@@ -352,6 +368,26 @@ impl ReleaseFraction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_enclosure_includes_an_interior_flux_peak() {
+        let fraction = ReleaseFraction {
+            references: vec![0., 40.],
+            coefficients: vec![0.9, 0.1],
+        };
+        let domain = crate::Bounds::new(14., 28.);
+        let flux = |q| fraction.data(q).value;
+        let bounds = fraction.affine_residual_bounds_on(0., domain);
+        assert!((bounds.min - flux(14.)).abs() < 1e-12);
+        assert!((bounds.max - flux(22.5)).abs() < 1e-12);
+        let slope = (flux(28.) - flux(14.)) / 14.;
+        let bounds = fraction.affine_residual_bounds_on(slope, domain);
+        for q in [14., 17., 21., 24., 28.] {
+            let residual = flux(q) - slope * q;
+            assert!(residual >= bounds.min - 1e-12 && residual <= bounds.max + 1e-12);
+        }
+    }
+
     #[test]
     fn released_transfer_derivatives_include_reference_blend_curvature() {
         let f = ReleaseFraction {

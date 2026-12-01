@@ -507,7 +507,7 @@ unsafe extern "C" fn intermediate(
     mode: i32,
     iter: i32,
     objective: f64,
-    _pr: f64,
+    primal_infeasibility: f64,
     _du: f64,
     _mu: f64,
     _dn: f64,
@@ -521,25 +521,28 @@ unsafe extern "C" fn intermediate(
     unsafe {
         callback(data, |c| {
             c.iterations = iter.max(0) as usize;
-            if mode != 0
-                || !objective.is_finite()
-                || (c.termination == crate::nlp::Termination::Optimality
-                    && objective >= c.best_objective)
-            {
+            if mode != 0 || !objective.is_finite() {
                 return true;
             }
-            // A physical reconstruction is costlier than a row test. Probe
-            // periodically and let the usual algebraic stopping test run on
-            // every iteration. Keep its coordinates out of the AD workspace.
-            if iter % 32 == 0 && c.physical_feasibility.is_some() && c.read_iterate() {
+            // Use the solver's residual and iteration count to limit the cost
+            // of physical reconstruction. Keep that iterate out of the AD workspace.
+            let restoring = c.termination == crate::nlp::Termination::Feasibility;
+            if iter % 32 == 0
+                && (restoring || primal_infeasibility <= c.tolerance.sqrt())
+                && c.physical_feasibility.is_some()
+                && c.read_iterate()
+            {
                 for (&i, &value) in c.order.original.iter().zip(&c.current_x) {
                     c.physical_x[i] = value;
                 }
-                if c.physical_feasibility.as_mut().unwrap()(&c.physical_x) {
+                if c.physical_feasibility.as_mut().unwrap()(&c.physical_x) && restoring {
                     c.best_x.copy_from_slice(&c.current_x);
                     c.best_objective = objective;
                     return false;
                 }
+            }
+            if !restoring && objective >= c.best_objective {
+                return true;
             }
             let n = c.current_x.len() as i32;
             let m = c.constraint_violation.len() as i32;
@@ -572,7 +575,7 @@ unsafe extern "C" fn intermediate(
                     c.best_x.copy_from_slice(&c.current_x);
                     c.best_objective = objective;
                 }
-                return c.termination != crate::nlp::Termination::Feasibility;
+                return !restoring;
             }
             true
         })
