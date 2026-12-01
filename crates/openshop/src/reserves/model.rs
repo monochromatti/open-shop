@@ -61,7 +61,7 @@ pub(crate) fn allocate<'a>(
     initial: Option<&ReserveCapacity>,
     zero: Expr<'a>,
 ) -> Result<ReserveVariables<'a>, Error> {
-    let case = problem.case;
+    let case = problem.case();
     let data = &problem.reserves;
     let nc = case.prices.len();
     let nu = case.system.units.len();
@@ -144,7 +144,7 @@ pub(crate) fn constrain_power<'a>(
     intervals: &[usize],
     zero: Expr<'a>,
 ) {
-    let case = problem.case;
+    let case = problem.case();
     for (p, members) in problem.topology.plant_units.iter().enumerate() {
         let Some(hours) = problem.reserves.response_hours[p] else {
             continue;
@@ -240,7 +240,7 @@ pub(crate) fn constrain_hydraulics<'a>(
         nlp::linear_form,
     };
     use std::sync::Arc;
-    let case = problem.case;
+    let case = problem.case();
     let s = &case.system;
     let mesh = &problem.mesh;
     let nt = mesh.dt.len();

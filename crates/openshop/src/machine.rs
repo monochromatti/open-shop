@@ -170,7 +170,7 @@ pub(crate) fn hydraulic_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit,
 impl crate::SchedulingProblem<'_> {
     /// Physical node head bounds for an operating interval.
     pub(crate) fn node_head_bounds(&self, node: usize, interval: usize) -> Bounds {
-        let s = &self.case.system;
+        let s = &self.case().system;
         if node < s.reservoirs.len() {
             let storage = self.operating.reservoirs[node].interval_storage[interval];
             let curve = &s.reservoirs[node].level;
@@ -187,7 +187,7 @@ impl crate::SchedulingProblem<'_> {
     }
 
     pub(crate) fn unit_head_bounds(&self, g: usize, interval: usize) -> Bounds {
-        let s = &self.case.system;
+        let s = &self.case().system;
         let unit = &s.units[g];
         let p = self.topology.unit_plants[g];
         let plant = &s.plants[p];

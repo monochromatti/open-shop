@@ -29,7 +29,7 @@ Serde, prepare and solve the problem:
 use openshop::{Error, Schedule, ScheduleCase, SchedulingProblem, SolveOptions};
 
 fn schedule(case: &ScheduleCase) -> Result<Schedule, Error> {
-    let problem = SchedulingProblem::new(case)?;
+    let mut problem = SchedulingProblem::new(case)?;
     problem.solve(&SolveOptions {
         time_limit: 60.0,
         ..SolveOptions::default()

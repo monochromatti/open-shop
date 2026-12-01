@@ -71,7 +71,7 @@ impl<'m> Network<'_, 'm> {
         model: &'m Model,
         node_head: &[Vec<Expr<'m>>],
     ) -> Result<(), Error> {
-        let s = &problem.case.system;
+        let s = &problem.case().system;
         let mesh = &problem.mesh;
         let segments: usize = s
             .reservoirs
@@ -186,7 +186,7 @@ impl<'m> Network<'_, 'm> {
         model: &'m Model,
         head: &[Vec<Expr<'m>>],
     ) -> Result<(Vec<Vec<Expr<'m>>>, Expr<'m>), Error> {
-        let case = problem.case;
+        let case = problem.case();
         let mesh = &problem.mesh;
         let count: usize = problem
             .operating
@@ -266,7 +266,7 @@ impl<'m> Network<'_, 'm> {
         pressure: &PressureVariables<'m>,
     ) -> Result<(), Error> {
         let head = &pressure.node;
-        let s = &problem.case.system;
+        let s = &problem.case().system;
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
         let reserve_units = problem
@@ -349,7 +349,7 @@ impl<'m> Network<'_, 'm> {
                             let delta = (q - nominal[i][t]) * sign;
                             constraint!(model, delta / qscale >= 0.);
                             if let Some(max) = response_allowance(
-                                problem.case,
+                                problem.case(),
                                 &Object::Unit(unit.name.clone()),
                                 &unit.operation.flow_ramp,
                                 rates,
@@ -486,7 +486,7 @@ impl<'m> Network<'_, 'm> {
                         );
                         constraint!(model, total / scale <= limits.flow.max / scale);
                         if let Some(max) = response_allowance(
-                            problem.case,
+                            problem.case(),
                             &Object::Plant(plant.name.clone()),
                             &plant.operation.flow_ramp,
                             rates,
@@ -514,10 +514,10 @@ impl<'m> Network<'_, 'm> {
         model: &'m Model,
         head: &[Vec<Expr<'m>>],
     ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
-        let s = &problem.case.system;
+        let s = &problem.case().system;
         let mesh = &problem.mesh;
         let outlets = &problem.routing.outlets;
-        variable!(model, outlet_gate[k in 0..outlets.len(),j in 0..problem.case.prices.len()]);
+        variable!(model, outlet_gate[k in 0..outlets.len(),j in 0..problem.case().prices.len()]);
         for (k, &r) in outlets.iter().enumerate() {
             let river = &s.rivers[r];
             let source = s
@@ -525,7 +525,7 @@ impl<'m> Network<'_, 'm> {
                 .iter()
                 .position(|v| v.name == river.source)
                 .unwrap();
-            for j in 0..problem.case.prices.len() {
+            for j in 0..problem.case().prices.len() {
                 let gate = problem.operating.river_gate[r][j];
                 model.set_bounds(outlet_gate[[k, j]], gate.min, gate.max)?;
             }
@@ -595,7 +595,7 @@ impl<'m> Network<'_, 'm> {
         }
         Ok((0..outlets.len())
             .map(|k| {
-                (0..problem.case.prices.len())
+                (0..problem.case().prices.len())
                     .map(|j| outlet_gate[[k, j]].into())
                     .collect()
             })
@@ -609,7 +609,7 @@ impl<'m> Network<'_, 'm> {
         head: &[Vec<Expr<'m>>],
         target_levels: &[Vec<Expr<'m>>],
     ) -> Result<(), Error> {
-        let case = problem.case;
+        let case = problem.case();
         let s = &case.system;
         let mesh = &problem.mesh;
         let level = |r: usize, fraction: Expr<'m>| {
@@ -731,9 +731,9 @@ impl<'m> Network<'_, 'm> {
         model: &'m Model,
         target_levels: &[Vec<Expr<'m>>],
     ) -> Result<Expr<'m>, Error> {
-        let nc = problem.case.prices.len();
+        let nc = problem.case().prices.len();
         let mesh = &problem.mesh;
-        let s = &problem.case.system;
+        let s = &problem.case().system;
         let nr = problem.observations.domains.len();
         variable!(model, river_on[k in 0..nr,j in 0..nc], Bin);
         variable!(model, 0. <= river_start[k in 0..nr,j in 0..nc] <= 1.);

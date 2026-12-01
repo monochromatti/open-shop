@@ -8,7 +8,7 @@ use crate::{
     nlp::{self, Backend},
     river::Routing,
 };
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{borrow::Cow, collections::VecDeque, sync::Arc, time::Instant};
 
 /// Optimize unit states and tunnel gates with SCIP proposals and nonlinear dispatch.
 /// Prescribed commitments remain fixed; other units can change commitment
@@ -16,7 +16,9 @@ use std::{collections::VecDeque, sync::Arc, time::Instant};
 /// An infeasible or unfinished solve is reported through `validation.feasible`;
 /// a solver's success flag alone does not establish physical feasibility.
 pub struct SchedulingProblem<'a> {
-    pub(crate) case: &'a ScheduleCase,
+    case: Cow<'a, ScheduleCase>,
+    pub(crate) plan: Option<crate::planning_state::Plan>,
+    pub(crate) schedule: Option<Schedule>,
     pub(crate) mesh: crate::time_discretization::TimeDiscretization,
     pub(crate) topology: Arc<Topology>,
     pub(crate) routing: Routing,
@@ -31,8 +33,17 @@ pub struct SchedulingProblem<'a> {
 }
 
 impl<'a> SchedulingProblem<'a> {
+    pub(crate) fn from_owned(case: ScheduleCase) -> Result<Self, Error> {
+        Self::prepare(Cow::Owned(case))
+    }
+
     /// Validate inputs and prepare network incidence and transport once.
     pub fn new(case: &'a ScheduleCase) -> Result<Self, Error> {
+        Self::prepare(Cow::Borrowed(case))
+    }
+
+    fn prepare(data: Cow<'a, ScheduleCase>) -> Result<Self, Error> {
+        let case = data.as_ref();
         let topology = Arc::new(case.topology()?);
         let mesh = crate::time_discretization::TimeDiscretization::new(&case.grid, &case.grid)?;
         let soft_limits = Arc::new(crate::soft_constraints::SoftLimits::new(case, &topology)?);
@@ -49,6 +60,8 @@ impl<'a> SchedulingProblem<'a> {
         let water_value =
             crate::trajectory::water_value_change(case, &topology, &routing, &operating, &mesh);
         Ok(Self {
+            plan: None,
+            schedule: None,
             mesh,
             soft_limits,
             water_value,
@@ -57,14 +70,18 @@ impl<'a> SchedulingProblem<'a> {
             interlocks,
             level_windows,
             observations,
-            case,
+            case: data,
             topology,
             routing,
             operating,
         })
     }
-    pub(crate) fn on_mesh(&self, grid: &[f64], mixing_grid: &[f64]) -> Result<Self, Error> {
-        let case = self.case;
+    pub(crate) fn on_mesh(
+        &self,
+        grid: &[f64],
+        mixing_grid: &[f64],
+    ) -> Result<SchedulingProblem<'_>, Error> {
+        let case = self.case();
         let mesh = crate::time_discretization::TimeDiscretization::new(&case.grid, grid)?;
         let routing = Routing::new(case, &self.topology, &self.operating, &mesh, mixing_grid)?;
         let observations =
@@ -78,8 +95,10 @@ impl<'a> SchedulingProblem<'a> {
             &self.operating,
             &mesh,
         );
-        Ok(Self {
-            case,
+        Ok(SchedulingProblem {
+            case: Cow::Borrowed(case),
+            plan: None,
+            schedule: None,
             mesh,
             routing,
             observations,
@@ -94,10 +113,19 @@ impl<'a> SchedulingProblem<'a> {
         })
     }
     pub fn case(&self) -> &ScheduleCase {
-        self.case
+        self.case.as_ref()
     }
-    pub fn solve(&self, options: &SolveOptions) -> Result<Schedule, Error> {
-        self.solve_with_backend(options, Backend::Ipopt, None)
+    /// Optimize the current inputs, using any compatible controls retained
+    /// from the last verified solve.
+    pub fn solve(&mut self, options: &SolveOptions) -> Result<Schedule, Error> {
+        let controls = self.plan.as_ref().map(|p| &p.controls);
+        let mesh = self
+            .plan
+            .as_ref()
+            .map(|p| (p.hydraulic_grid.as_slice(), p.routing_grid.as_slice()));
+        let result = self.solve_with_backend(options, Backend::Ipopt, controls, mesh)?;
+        self.remember(&result, &options.time_accuracy)?;
+        Ok(result)
     }
     /// Start the commitment search from physical controls on this case's grid.
     ///
@@ -105,11 +133,13 @@ impl<'a> SchedulingProblem<'a> {
     /// that passes finer replay is retained until a better schedule is found.
     /// Unit states and gate positions remain free wherever the case permits.
     pub fn solve_from(
-        &self,
+        &mut self,
         controls: &crate::Controls,
         options: &SolveOptions,
     ) -> Result<Schedule, Error> {
-        self.solve_with_backend(options, Backend::Ipopt, Some(controls))
+        let result = self.solve_with_backend(options, Backend::Ipopt, Some(controls), None)?;
+        self.remember(&result, &options.time_accuracy)?;
+        Ok(result)
     }
     /// Improve continuous dispatch from physical controls while holding unit
     /// commitments, river flow states and selectable tunnel positions fixed. A feasible supplied
@@ -144,12 +174,22 @@ impl<'a> SchedulingProblem<'a> {
         options: &SolveOptions,
         backend: Backend,
         initial: Option<&crate::Controls>,
+        initial_mesh: Option<(&[f64], &[f64])>,
     ) -> Result<Schedule, Error> {
         options.validate()?;
         let started = Instant::now();
-        let mut reference = initial
-            .map(|controls| self.reconstruct(controls))
-            .transpose()?;
+        let mut reference = match (initial, initial_mesh) {
+            (Some(controls), Some((grid, routing_grid))) => {
+                match self.reconstruct_on_mesh(controls, grid, routing_grid) {
+                    Ok(schedule) => Some(schedule),
+                    // Forecast and operating changes can invalidate a warm start.
+                    Err(Error::Input(_) | Error::Solver(_)) => None,
+                    Err(error) => return Err(error),
+                }
+            }
+            (Some(controls), None) => Some(self.reconstruct(controls)?),
+            (None, _) => None,
+        };
         if let Some(schedule) = reference.as_mut().filter(|s| s.validation.feasible) {
             match self.validate_replay(schedule, &options.time_accuracy) {
                 Ok((fine, error)) => {
@@ -267,7 +307,7 @@ impl<'a> SchedulingProblem<'a> {
                         .iter()
                         .enumerate()
                         .map(|(t, interval)| {
-                            self.case
+                            self.case()
                                 .commitment
                                 .get(&u.name)
                                 .map(|on| on[t])
@@ -543,7 +583,7 @@ impl SchedulingProblem<'_> {
                 match transport {
                     Ok(transport) => {
                         let error = crate::TimeIntegrationError::between(
-                            self.case,
+                            self.case(),
                             &result,
                             &transport,
                             &options.time_accuracy,
@@ -729,7 +769,7 @@ impl SchedulingProblem<'_> {
         objective: DispatchObjective,
     ) -> Result<Schedule, Error> {
         let crate::dispatch::Dispatch { problem, variables } =
-            build_dispatch(self, &controls, start, points, objective)?;
+            build_dispatch(self, &controls, start, points, objective, backend)?;
         let termination = match objective {
             DispatchObjective::Revenue => nlp::Termination::Optimality,
             DispatchObjective::FlowDistance => nlp::Termination::Feasibility,
@@ -782,7 +822,7 @@ impl SchedulingProblem<'_> {
         x: &[f64],
         tolerance: f64,
     ) -> Result<Schedule, Error> {
-        let (case, routing) = (self.case, &self.routing);
+        let (case, routing) = (self.case(), &self.routing);
         let storage = dispatch
             .storage
             .iter()
@@ -938,7 +978,7 @@ mod tests {
         options: &SolveOptions,
         backend: Backend,
     ) -> Result<Schedule, Error> {
-        SchedulingProblem::new(case)?.solve_with_backend(options, backend, None)
+        SchedulingProblem::new(case)?.solve_with_backend(options, backend, None, None)
     }
 
     fn reservoir_case() -> ScheduleCase {
@@ -1454,7 +1494,7 @@ mod tests {
     #[test]
     fn prepared_problem_can_be_solved_repeatedly_without_changing_inputs() {
         let case = reservoir_case();
-        let problem = SchedulingProblem::new(&case).unwrap();
+        let mut problem = SchedulingProblem::new(&case).unwrap();
         let first = problem.solve(&SolveOptions::default()).unwrap();
         let second = problem.solve(&SolveOptions::default()).unwrap();
         assert!(first.validation.feasible && second.validation.feasible);
@@ -1952,7 +1992,7 @@ mod tests {
                     values: vec![flow],
                 });
             }
-            let problem = SchedulingProblem::new(&case).unwrap();
+            let mut problem = SchedulingProblem::new(&case).unwrap();
             assert!(problem.reconstruct(&controls).unwrap().validation.feasible);
             let result = problem.solve(&SolveOptions::default()).unwrap();
             assert!(result.validation.feasible, "{:?}", result.validation);
@@ -1976,7 +2016,7 @@ mod tests {
             river_opening: vec![],
             tunnel_opening: vec![],
         };
-        let problem = SchedulingProblem::new(&case).unwrap();
+        let mut problem = SchedulingProblem::new(&case).unwrap();
         let initial = problem.reconstruct(&controls).unwrap();
         assert!(initial.validation.feasible);
         let result = problem
@@ -2563,7 +2603,7 @@ mod tests {
             gate_adjustment_cost: 0.,
             gate_loss_factor_curve: None,
         }];
-        let problem = SchedulingProblem::new(&case).unwrap();
+        let mut problem = SchedulingProblem::new(&case).unwrap();
         let mut result = problem.solve(&SolveOptions::default()).unwrap();
         assert!(result.validation.feasible, "{:?}", result.validation);
         result.tunnel_flow[0][0] += 1e-5;

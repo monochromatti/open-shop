@@ -13,7 +13,7 @@ The primary Rust interface is a prepared scheduling problem:
 use openshop::{ScheduleCase, SchedulingProblem, SolveOptions};
 
 fn optimize(case: &ScheduleCase) -> Result<(), openshop::Error> {
-    let problem = SchedulingProblem::new(case)?;
+    let mut problem = SchedulingProblem::new(case)?;
     let schedule = problem.solve(&SolveOptions::default())?;
     if schedule.validation.feasible {
         println!("Revenue: {}", schedule.objective);
@@ -23,19 +23,17 @@ fn optimize(case: &ScheduleCase) -> Result<(), openshop::Error> {
 ```
 
 Inputs use metres, m³, m³/s, hours, MW and currency/MWh. Network incidence and
-transport are prepared once; the problem borrows immutable inputs and can be
-solved repeatedly. Physical validation checks equations and restrictions. It
+transport are prepared for the current inputs. Physical validation checks equations and restrictions. It
 does not establish global optimality. Use
 `problem.validate_replay(&schedule, &openshop::TimeAccuracy::default())` to
 reconstruct finer hydraulic and river-mixing steps with the same controls.
 The returned schedule checks physical feasibility; the accompanying error
 compares numerical convergence between the grids.
 
-`problem.solve_from(&controls, &options)` starts the commitment search from
-physical controls, such as `schedule.controls()?` after a forecast update on
-the same grid. It reconstructs them with the current inputs and retains a
-schedule that passes finer replay while searching for improvements. Use
-`problem.refine(&controls, &options)` to hold the discrete controls fixed.
+Edit inputs with `problem.update(|case| { ... })?`, then call `solve` again.
+Compatible saved controls initialize the next solve. Call `advance` to carry
+executed history forward. Serde can save and restore the scheduling problem
+along with its controls and history.
 
 From the repository's pinned Nix development shell:
 

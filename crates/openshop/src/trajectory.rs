@@ -184,7 +184,7 @@ pub(crate) fn evaluate(
     schedule.time_error = None;
     let mesh = &problem.mesh;
     let (case, topology, routing, operating) = (
-        problem.case,
+        problem.case(),
         &problem.topology,
         &problem.routing,
         &problem.operating,
@@ -339,7 +339,7 @@ impl SchedulingProblem<'_> {
     /// schedule's arrays and this case's coefficients. Reported objective and
     /// cost fields are ignored. Use reconstruction and replay to check physics.
     pub fn objective_components(&self, schedule: &Schedule) -> Result<ObjectiveComponents, Error> {
-        let case = self.case;
+        let case = self.case();
         let system = &case.system;
         if schedule.operating_grid != case.grid {
             return Err(Error::Input(
@@ -529,7 +529,7 @@ fn validate(
     tolerance: f64,
 ) -> Validation {
     let (case, topology, routing, operating) = (
-        problem.case,
+        problem.case(),
         &problem.topology,
         &problem.routing,
         &problem.operating,

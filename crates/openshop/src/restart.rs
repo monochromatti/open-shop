@@ -29,7 +29,17 @@ impl SchedulingProblem<'_> {
     /// averaging window or priced target cannot straddle the restart boundary.
     /// The new objective measures changes in water value from the restart state.
     pub fn restart_case(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
-        let original = self.case;
+        let next = self.remaining_case(schedule, time)?;
+        SchedulingProblem::new(&next)?;
+        Ok(next)
+    }
+
+    pub(crate) fn remaining_case(
+        &self,
+        schedule: &Schedule,
+        time: f64,
+    ) -> Result<ScheduleCase, Error> {
+        let original = self.case();
         let edge = original
             .grid
             .iter()
@@ -273,7 +283,6 @@ impl SchedulingProblem<'_> {
         }
         next.soft_constraints
             .retain(|rule| assessment_window(&rule.target).1 > time);
-        SchedulingProblem::new(&next)?;
         Ok(next)
     }
 }

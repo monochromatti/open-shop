@@ -79,7 +79,7 @@ windows. Nonlinear generation is evaluated before taking time averages.
 ```rust,no_run
 use openshop::{ScheduleCase, SchedulingProblem, SolveOptions};
 fn optimize(case: &ScheduleCase) -> Result<(), openshop::Error> {
-let problem = SchedulingProblem::new(case)?;
+let mut problem = SchedulingProblem::new(case)?;
 let schedule = problem.solve(&SolveOptions::default())?;
 if schedule.validation.feasible {
     println!("Revenue: {}", schedule.objective);
@@ -164,12 +164,39 @@ refining a schedule derived from either SCIP pass. OpenSHOP keeps an improvement
 only after reconstruction on the bounded grids and finer replay. The returned
 objective and bound concern the same finite interval model.
 
-## Continue a schedule
+## Update, continue and save a problem
 
-Use `problem.restart_case(&schedule, time)?` to continue from an interior
-operating boundary. Reconstruction on the schedule's hydraulic and river
-grids supplies the executed reservoir states, interval releases, operating
-histories and pending gate closure waits. The continuation retains absolute
+Use the same `SchedulingProblem` for the first solve and every subsequent
+solve. Edit inputs with `update`. A valid edit replaces the prepared problem
+and retains the previous controls when the grid and control axes still match.
+The next `solve` reconstructs that starting point under the updated inputs.
+When some of the schedule has been executed, call `advance` first to carry
+forward storage, water in transit, and operating history.
+
+```rust,ignore
+let mut problem = SchedulingProblem::new(&case)?;
+let first = problem.solve(&options)?;
+problem.advance(executed_through)?;
+problem.update(|inputs| inputs.prices = new_prices)?;
+let next = problem.solve(&options)?;
+
+let checkpoint = serde_json::to_vec(&problem)?;
+let mut restored: SchedulingProblem<'static> = serde_json::from_slice(&checkpoint)?;
+let next = restored.solve(&options)?;
+```
+
+Serialization saves the remaining inputs, history, and any saved controls and
+grids. Deserialization rebuilds the numerical problem and rechecks any
+verified plan. Each solve starts a fresh solver session. Use
+`problem.schedule()` to get the schedule eligible for
+another advance. A solve can return an unverified trial. Check its validation
+before using it. Applications can publish a checkpoint as one atomic write to
+durable storage after changing the inputs, advancing, or solving.
+
+Advance is defined at interior operating boundaries. Reconstruction on the
+schedule's hydraulic and river grids supplies the executed reservoir states,
+interval releases, operating histories and pending gate closure waits. The
+continuation retains absolute
 times and accounts for water already counted by flow observations. With
 interval-average arrivals, restart at a boundary of every declared arrival
 window. Pointwise arrivals allow any interior operating boundary. Both

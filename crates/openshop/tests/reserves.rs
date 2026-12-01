@@ -60,7 +60,7 @@ fn case() -> ScheduleCase {
 #[test]
 fn cold_solve_co_optimizes_energy_and_spinning_capacity() {
     let case = case();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .solve(&SolveOptions {
             time_limit: 8.,
@@ -99,7 +99,7 @@ fn unavailable_unit_includes_shortfall_cost_without_spinning_capacity() {
         times: vec![0.],
         values: vec![0.],
     });
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .solve(&SolveOptions {
             time_limit: 8.,

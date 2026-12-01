@@ -16,7 +16,7 @@ impl<'m> Network<'_, 'm> {
         model: &'m Model,
         storage: &StorageDomains,
     ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
-        let reservoirs = &problem.case.system.reservoirs;
+        let reservoirs = &problem.case().system.reservoirs;
         let vertices = &problem.mesh.vertices;
         let active = (0..reservoirs.len()).filter(|&r| problem.soft_limits.needs_level(r));
         let count = active.clone().count();
@@ -52,7 +52,7 @@ impl<'m> Network<'_, 'm> {
         problem: &SchedulingProblem<'_>,
         model: &'m Model,
     ) -> Result<PressureVariables<'m>, Error> {
-        let case = problem.case;
+        let case = problem.case();
         let s = &case.system;
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
@@ -190,7 +190,7 @@ impl<'m> Network<'_, 'm> {
         model: &'m Model,
         head: &[Vec<Expr<'m>>],
     ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
-        let s = &problem.case.system;
+        let s = &problem.case().system;
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
         variable!(model, on_head[g in 0..s.units.len(),t in 0..nt]);
@@ -407,7 +407,7 @@ impl StorageDomains {
     pub fn new(problem: &SchedulingProblem<'_>, flow: &[Bounds]) -> Result<Self, Error> {
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
-        let system = &problem.case.system;
+        let system = &problem.case().system;
         let routing = &problem.routing;
         let mut vertex = Vec::with_capacity(system.reservoirs.len());
         let mut cell = Vec::with_capacity(system.reservoirs.len());

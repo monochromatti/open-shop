@@ -113,7 +113,7 @@ impl SchedulingProblem<'_> {
         river: &str,
     ) -> Result<RiverReleaseHistory, Error> {
         let (r, reach) = self
-            .case
+            .case()
             .system
             .rivers
             .iter()
@@ -125,7 +125,7 @@ impl SchedulingProblem<'_> {
                 "a signed channel has no directed release history".into(),
             ));
         }
-        if schedule.operating_grid != self.case.grid {
+        if schedule.operating_grid != self.case().grid {
             return Err(Error::Input(
                 "schedule operating grid does not match the case".into(),
             ));

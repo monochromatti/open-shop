@@ -129,7 +129,7 @@ fn inconsistent_injection_at_a_disconnected_junction_cannot_be_hidden_by_a_press
 fn optimized_storage_and_transport_agree_with_independent_reconstruction() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../examples/data/tabulated_cascade.json")).unwrap();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let solution = problem
         .solve(&SolveOptions {
             time_limit: 5.,
@@ -213,7 +213,7 @@ fn optimization_respects_instantaneous_power_as_well_as_interval_average_power()
     let mut case = pressure_loop();
     case.system.units[0].power.max = 13.1;
     case.commitment.insert("Unit".into(), vec![true; 2]);
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let solution = problem
         .solve(&SolveOptions {
             time_limit: 5.,
@@ -270,7 +270,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
         .unwrap(),
     );
     case.commitment.insert("Unit".into(), vec![true]);
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -368,7 +368,7 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
     case.prices = vec![100.];
     case.commitment.insert("Unit".into(), vec![true]);
     case.commitment.insert("Downstream unit".into(), vec![true]);
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -474,7 +474,7 @@ fn crossing_an_outlet_head_floor_cannot_hide_an_interior_power_peak() {
     case.prices = vec![100.];
     case.commitment.insert("Unit".into(), vec![true]);
     case.commitment.insert("Downstream unit".into(), vec![true]);
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -548,7 +548,7 @@ fn a_committed_idle_unit_can_have_negative_head_without_transferring_water_uphil
     u.power = Bounds::new(0., 20.);
     u.head = Bounds::new(-20., 20.);
     case.commitment.insert("Unit".into(), vec![true; 2]);
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let solution = problem
         .solve(&SolveOptions {
             time_limit: 5.,
@@ -745,7 +745,7 @@ fn serial_turbines() -> ScheduleCase {
 #[test]
 fn optimized_serial_turbines_retain_their_pressure_allocation_during_reconstruction() {
     let c = serial_turbines();
-    let p = SchedulingProblem::new(&c).unwrap();
+    let mut p = SchedulingProblem::new(&c).unwrap();
     let s = p
         .solve(&SolveOptions {
             time_limit: 3.,
