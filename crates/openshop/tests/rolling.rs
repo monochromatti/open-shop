@@ -118,7 +118,7 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     assert_eq!(problem.schedule().unwrap().objective, original.objective);
 
     let interrupted = SolveOptions {
-        time_limit: 1e-9,
+        time_limit: 0.009,
         ..options.clone()
     };
     problem.update(|case| case.prices.fill(200.)).unwrap();

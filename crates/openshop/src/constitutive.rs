@@ -761,6 +761,7 @@ mod tests {
             &prepared.operating_points,
             crate::dispatch::DispatchObjective::Revenue,
             crate::nlp::Backend::Pounce,
+            crate::deadline::Deadline::default(),
         )
         .unwrap()
         .problem;

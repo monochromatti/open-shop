@@ -1,7 +1,7 @@
 //! Simultaneous nonlinear water balances, pressure laws and operating equations.
 
-use crate::Error;
 use crate::nlp;
+use crate::{Error, deadline::Deadline};
 use oximo::{
     expr::{Expr, VarId},
     prelude::*,
@@ -38,7 +38,9 @@ pub(crate) fn build_dispatch(
     points: &crate::operating_points::OperatingPoints,
     objective: DispatchObjective,
     backend: nlp::Backend,
+    deadline: Deadline,
 ) -> Result<Dispatch, Error> {
+    deadline.check()?;
     let (case, topology, routing, operating) = (
         problem.case(),
         &problem.topology,
@@ -155,6 +157,7 @@ pub(crate) fn build_dispatch(
         }
     }
     for (k, &e) in routing.outlets.iter().enumerate() {
+        deadline.check()?;
         for t in 0..nt {
             let lower = if s.rivers[e].law.is_delta() {
                 -operating.river_capacity[e][mesh.interval[t]] / river_scale[e]
@@ -199,6 +202,7 @@ pub(crate) fn build_dispatch(
             .collect()
     });
     for (k, e) in routing.transfers.iter().enumerate() {
+        deadline.check()?;
         let q0 = e.flow.value(&reference_columns);
         let value = e.fraction.data(q0).value;
         reference_columns.push(value);
@@ -255,6 +259,7 @@ pub(crate) fn build_dispatch(
             .observations
             .constrain_states(&m, &river_columns, &river_on, &river_starts, zero());
     for (i, series) in routing.releases.iter().enumerate() {
+        deadline.check()?;
         for (k, rate) in series.rates.iter().enumerate() {
             let period = case
                 .grid
@@ -269,6 +274,7 @@ pub(crate) fn build_dispatch(
         }
     }
     for (r, reservoir) in s.reservoirs.iter().enumerate() {
+        deadline.check()?;
         let range = reservoir.storage.max - reservoir.storage.min;
         if range <= 0. {
             return Err(Error::Input(format!(
@@ -330,6 +336,7 @@ pub(crate) fn build_dispatch(
     }
     let mut vertex_levels = vec![vec![zero(); nc + 1]; nr];
     for (r, reservoir) in s.reservoirs.iter().enumerate() {
+        deadline.check()?;
         if !operating.reservoirs[r]
             .level_change
             .iter()
@@ -436,6 +443,7 @@ pub(crate) fn build_dispatch(
     }
     let mut head = Vec::new();
     for t in 0..nt {
+        deadline.check()?;
         let mut values: Vec<Expr<'_>> = Vec::new();
         for (r, reservoir) in s.reservoirs.iter().enumerate() {
             let range = reservoir.storage.max - reservoir.storage.min;
@@ -547,6 +555,7 @@ pub(crate) fn build_dispatch(
     // and tunnels. Square-root lifts keep wet outlet derivatives finite.
     variable!(m,root[k in 0..routing.outlets.len(),t in 0..nt]>=0.);
     for (k, &e) in routing.outlets.iter().enumerate() {
+        deadline.check()?;
         let river = &s.rivers[e];
         let source = s
             .reservoirs
@@ -809,6 +818,7 @@ pub(crate) fn build_dispatch(
     let mut all_stops = Vec::new();
     let mut revenue = zero();
     for (i, u) in s.units.iter().enumerate() {
+        deadline.check()?;
         let (source, target) = topology.unit_nodes[i];
         let mut powers = Vec::new();
         let mut flows = Vec::new();
@@ -1171,7 +1181,7 @@ pub(crate) fn build_dispatch(
         .map(|r| (0..nt).map(|t| qr[[r, t]].var_id().unwrap()).collect())
         .collect();
     Ok(Dispatch {
-        problem: nlp::prepare(&m, laws, backend)?,
+        problem: nlp::prepare_before(&m, laws, backend, deadline)?,
         variables: DispatchVariables {
             storage,
             flow,

@@ -17,7 +17,7 @@ use pounce_nl::nl_reader::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp, Unary
 #[cfg(test)]
 use pounce_nlp::tnlp::TNLP;
 
-use crate::{Error, SolveOptions};
+use crate::{Error, SolveOptions, deadline::Deadline};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Backend {
@@ -63,7 +63,18 @@ pub(crate) fn linear_expression<'a>(
         .fold(zero + form.constant, |sum, (&i, &a)| sum + columns[i] * a)
 }
 
+#[cfg(test)]
 pub(crate) fn prepare(model: &Model, laws: Vec<Equation>, backend: Backend) -> Result<Nlp, Error> {
+    prepare_before(model, laws, backend, Deadline::default())
+}
+
+pub(crate) fn prepare_before(
+    model: &Model,
+    laws: Vec<Equation>,
+    backend: Backend,
+    deadline: Deadline,
+) -> Result<Nlp, Error> {
+    deadline.check()?;
     // Native Ipopt uses limited-memory curvature. For an affine input
     // with k nonzero coefficients, exact Hessian assembly can cost O(k²).
     let exact_hessian = match backend {
@@ -90,6 +101,7 @@ pub(crate) fn prepare(model: &Model, laws: Vec<Equation>, backend: Backend) -> R
     let mut g_u: Vec<f64> = Vec::new();
     let mut affine_rows = std::collections::HashMap::<_, usize>::new();
     for row in rows.algebraic().iter().filter(|row| row.active) {
+        deadline.check()?;
         let (linear, residual) = split_linear(&arena, row.lhs);
         // A redundant fixed row may otherwise introduce an inequality slack
         // with no strict interior. Contradictory fixed rows still reach Ipopt.
@@ -166,11 +178,10 @@ pub(crate) fn prepare(model: &Model, laws: Vec<Equation>, backend: Backend) -> R
     .map_err(Error::Model)?;
     problem.con_linear = con_linear;
     problem.obj_linear = linear.coeffs.iter().map(|(v, c)| (v.index(), *c)).collect();
-    Nlp::new(
-        NlTnlp::try_new(problem).map_err(Error::Model)?,
-        laws,
-        exact_hessian,
-    )
+    deadline.check()?;
+    let base = NlTnlp::try_new(problem).map_err(Error::Model)?;
+    deadline.check()?;
+    Nlp::new(base, laws, exact_hessian)
 }
 
 fn lower_residual(

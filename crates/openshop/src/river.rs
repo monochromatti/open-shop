@@ -4,7 +4,10 @@
 //! interval. At a river junction we retain every arriving interval boundary.
 //! The resulting sparse linear maps are shared by commitment and dispatch.
 
-use crate::{Error, ScheduleCase, model::Topology, time_discretization::TimeDiscretization};
+use crate::{
+    Error, ScheduleCase, deadline::Deadline, model::Topology,
+    time_discretization::TimeDiscretization,
+};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, Default)]
@@ -77,7 +80,17 @@ impl ReleaseSeries {
     /// Integral in (m³/s)·hours. Conversion to m³ is explicit at call sites.
     pub fn integral(&self, start: f64, end: f64) -> LinearForm {
         let mut volume = LinearForm::default();
-        for (k, pair) in self.grid.windows(2).enumerate() {
+        let first = self
+            .grid
+            .partition_point(|&time| time <= start)
+            .saturating_sub(1);
+        for (k, pair) in self
+            .grid
+            .windows(2)
+            .enumerate()
+            .skip(first)
+            .take_while(|(_, t)| t[0] < end)
+        {
             let overlap = end.min(pair[1]) - start.max(pair[0]);
             if overlap > 0. {
                 volume.add_scaled(&self.rates[k], overlap);
@@ -124,6 +137,25 @@ impl Routing {
         hydraulic: &TimeDiscretization,
         mixing_grid: &[f64],
     ) -> Result<Self, Error> {
+        Self::new_before(
+            case,
+            topology,
+            operating,
+            hydraulic,
+            mixing_grid,
+            Deadline::default(),
+        )
+    }
+
+    pub fn new_before(
+        case: &ScheduleCase,
+        topology: &Topology,
+        operating: &crate::operating_data::OperatingData,
+        hydraulic: &TimeDiscretization,
+        mixing_grid: &[f64],
+        deadline: Deadline,
+    ) -> Result<Self, Error> {
+        deadline.check()?;
         let s = &case.system;
         let nt = hydraulic.dt.len();
         let (start, end) = (hydraulic.grid[0], hydraulic.grid[nt]);
@@ -279,6 +311,7 @@ impl Routing {
                 upstream,
                 order,
                 history,
+                deadline,
             );
         }
         let mut releases: Vec<_> = (0..s.rivers.len())
@@ -501,6 +534,7 @@ impl Routing {
         upstream: Vec<Vec<usize>>,
         order: Vec<usize>,
         history: Vec<ReleaseSeries>,
+        deadline: Deadline,
     ) -> Result<Self, Error> {
         let s = &case.system;
         let nt = hydraulic.dt.len();
@@ -523,6 +557,11 @@ impl Routing {
         mixing_grid.extend(hydraulic.grid.iter().copied());
         mixing_grid.sort_by(f64::total_cmp);
         mixing_grid.dedup();
+        let mixing_vertices: Vec<_> = hydraulic
+            .grid
+            .iter()
+            .map(|t| mixing_grid.partition_point(|v| v < t))
+            .collect();
         let mut releases = vec![
             ReleaseSeries {
                 grid: vec![],
@@ -535,6 +574,7 @@ impl Routing {
         let mut arrival_limits = Vec::new();
         let mut inventory = vec![vec![]; nr];
         for i in order {
+            deadline.check()?;
             let r = &s.rivers[i];
             let grid = if upstream[i].is_empty() {
                 hydraulic.grid.clone()
@@ -598,18 +638,14 @@ impl Routing {
                     mean.scaled(1. / (w[1] - w[0]))
                 })
                 .collect();
-            arrivals[i] = hydraulic
-                .grid
+            arrivals[i] = mixing_vertices
                 .windows(2)
                 .map(|w| {
+                    let cells = w[0]..w[1];
+                    let duration = mixing_grid[w[1]] - mixing_grid[w[0]];
                     let mut mean = LinearForm::default();
-                    for (k, cell) in mixing_grid.windows(2).enumerate() {
-                        if w[0] <= cell[0] && cell[1] <= w[1] {
-                            mean.add_scaled(
-                                &mesh_arrival[i][k],
-                                (cell[1] - cell[0]) / (w[1] - w[0]),
-                            );
-                        }
+                    for (k, cell) in cells.zip(mixing_grid[w[0]..=w[1]].windows(2)) {
+                        mean.add_scaled(&mesh_arrival[i][k], (cell[1] - cell[0]) / duration);
                     }
                     mean
                 })
@@ -656,10 +692,8 @@ impl Routing {
             for (t, w) in hydraulic.grid.windows(2).enumerate() {
                 let mut vertices = vec![(0., LinearForm::default())];
                 let mut correction = LinearForm::default();
-                for (k, cell) in mixing_grid.windows(2).enumerate() {
-                    if cell[0] < w[0] || cell[1] > w[1] {
-                        continue;
-                    }
+                let (first, last) = (mixing_vertices[t], mixing_vertices[t + 1]);
+                for (k, cell) in (first..last).zip(mixing_grid[first..=last].windows(2)) {
                     for &i in &incoming {
                         correction.add_scaled(&mesh_arrival[i][k], 3600. * (cell[1] - cell[0]));
                         correction.add_scaled(&arrivals[i][t], -3600. * (cell[1] - cell[0]));
@@ -753,9 +787,41 @@ pub(crate) fn transport_series(
     observation: crate::river_transport::Observation,
 ) -> LinearForm {
     let mut total = LinearForm::default();
-    for (j, w) in series.grid.windows(2).enumerate() {
+    if series.rates.is_empty() {
+        return total;
+    }
+    use crate::river_transport::Observation;
+    let (start, end) = match observation {
+        Observation::Arrival(a, b) => (a, b),
+        Observation::Point(t, _) | Observation::Transit(t) => (t, t),
+    };
+    let past = &series.grid[1..];
+    let future = &series.grid[..series.rates.len()];
+    // Water can contribute only while it is in the finite travel-time
+    // window. Keep its endpoints for the fixed-delay one-sided observations.
+    let (first, last) = match transport {
+        crate::RiverTransport::Fixed { delay } => {
+            let first = past.partition_point(|&e| e + delay < start);
+            let last = if matches!(observation, Observation::Transit(_)) {
+                future.partition_point(|&s| s <= end)
+            } else {
+                future.partition_point(|&s| s + delay <= end)
+            };
+            (first, last)
+        }
+        crate::RiverTransport::Distributed { curves } => {
+            let maximum = curves
+                .iter()
+                .map(|c| c.edges()[c.edges().len() - 1])
+                .fold(0., f64::max);
+            let first = past.partition_point(|&e| (e - start) + maximum < 0.);
+            let last = future.partition_point(|&s| s <= end);
+            (first, last)
+        }
+    };
+    for (w, release) in series.grid.windows(2).zip(flux).take(last).skip(first) {
         let fraction = transport.fraction(observation, w[0], w[1]);
-        for (column, &coefficient) in flux[j].iter().zip(&fraction.coefficients) {
+        for (column, &coefficient) in release.iter().zip(&fraction.coefficients) {
             let duration = if matches!(
                 observation,
                 crate::river_transport::Observation::Point(_, _)

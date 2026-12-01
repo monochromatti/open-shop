@@ -70,4 +70,9 @@ read like the physical equations and numerical methods it implements.
 - Update examples and documentation with public API changes. Keep the paper's
   terminology aligned with the implementation, while preserving its equations
   and the meaning of cited research.
+- Use seven-day horizons as the primary cases for solver performance studies
+  and fourteen-day horizons to check scaling. Include a realistic watercourse
+  that combines pressure tunnels and delayed rivers. Report the time to first
+  verified schedule, the actual return time, and the returned objective. Use
+  shorter horizons to isolate specific numerical costs.
 - Keep long experiment outputs and performance reports outside the repository.
