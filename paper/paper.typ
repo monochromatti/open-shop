@@ -1113,7 +1113,9 @@ objective uses the lower of the revenue estimated at the reference conversion
 and the revenue from the bounded power variable.
 
 Ipopt~@ipopt solves the original nonlinear dispatch equations with those discrete
-choices fixed. When the initial controls do not give a feasible trajectory,
+choices fixed. Until a feasible schedule is available, we try several distinct
+assignments already found by SCIP before solving another mixed-integer model.
+When the initial controls do not give a feasible trajectory,
 the first solve seeks nearby flows satisfying the physical and operating
 constraints. Revenue optimization starts from feasible controls, and
 reconstruction and finer replay check the resulting trajectory. The search
@@ -1472,7 +1474,10 @@ it is connected. Conservation bounds the reachable reservoir volumes. Linear
 inequalities bound storage levels, pressure losses, and power. For a measured
 turbine, the derivatives of the power surface give the slopes of candidate
 planes. The Bernstein coefficients on each interpolation cell set the
-intercept that makes each plane an upper bound on electrical power. We then add the algebraic
+intercept that makes each plane an upper bound on electrical power. Both solves
+charge for missed targets and river operation. The linear relaxation encloses
+the reservoir levels used in priced targets over the reachable storage range.
+We then add the algebraic
 hydraulic equations to this model. SCIP can tighten the resulting relaxations and
 branch on discrete choices or continuous variable ranges @scip. A region can
 be discarded if its bound cannot improve the current feasible value. We

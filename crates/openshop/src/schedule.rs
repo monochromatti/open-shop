@@ -8,7 +8,7 @@ use crate::{
     nlp::{self, Backend},
     river::Routing,
 };
-use std::{sync::Arc, time::Instant};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 /// Optimize unit states and tunnel gates with SCIP proposals and nonlinear dispatch.
 /// Prescribed commitments remain fixed; other units can change commitment
@@ -166,22 +166,31 @@ impl<'a> SchedulingProblem<'a> {
             None
         };
         let mut excluded = Vec::new();
+        let mut proposals = VecDeque::new();
         let mut dispatched = Vec::new();
         let mut last = None;
         let mut dispatch_error = None;
         let mut improved_commitment = false;
         while options.time_limit - started.elapsed().as_secs_f64() > 0.01 {
             let remaining = options.time_limit - started.elapsed().as_secs_f64();
-            let mut proposal = match crate::commitment::propose(
-                self,
-                best.as_ref().or(reference.as_ref()),
-                &excluded,
-                remaining.min(options.time_limit / 4.),
-            ) {
-                Ok(Some(proposal)) => proposal,
-                Ok(None) => break,
-                Err(Error::Solver(_)) if best.is_some() => break,
-                Err(error) => return Err(error),
+            if proposals.is_empty() {
+                // Before the first feasible dispatch, try assignments already
+                // found by SCIP before spending time on another MILP.
+                let maximum = if best.is_none() { 4 } else { 1 };
+                proposals = match crate::commitment::propose(
+                    self,
+                    best.as_ref().or(reference.as_ref()),
+                    &excluded,
+                    remaining.min(options.time_limit / 4.),
+                    maximum,
+                ) {
+                    Ok(proposals) => proposals.into(),
+                    Err(Error::Solver(_)) if best.is_some() => break,
+                    Err(error) => return Err(error),
+                };
+            }
+            let Some(mut proposal) = proposals.pop_front() else {
+                break;
             };
             // Re-solving an unchanged integer assignment adds no new search
             // direction. Use the remaining allowance to refine its dispatch.
@@ -236,6 +245,7 @@ impl<'a> SchedulingProblem<'a> {
                     improved_commitment = true;
                 }
                 best = Some(result.clone());
+                proposals.clear();
             } else {
                 // This excludes a failed local trial only from this proposal
                 // search; it is not a proof that the assignment is infeasible.

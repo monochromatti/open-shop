@@ -208,7 +208,8 @@ pub(crate) fn propose(
     previous: Option<&Schedule>,
     excluded: &[DiscreteControls],
     seconds: f64,
-) -> Result<Option<Proposal>, Error> {
+    maximum: usize,
+) -> Result<Vec<Proposal>, Error> {
     let (case, topology, routing, operating) = (
         problem.case,
         &problem.topology,
@@ -928,116 +929,131 @@ pub(crate) fn propose(
     let result = Scip::new()
         .solve(&m, &options)
         .map_err(|e| Error::Solver(e.to_string()))?;
-    if !result.has_solution() {
-        return Ok(None);
-    }
-    let value = |variable| {
-        result
-            .value_of(variable)
-            .map_err(|e| Error::Solver(e.to_string()))?
-            .ok_or_else(|| Error::Solver("SCIP returned an incomplete solution".into()))
-    };
-    let mut commitment = vec![vec![false; nt]; nu];
-    let mut storage = vec![vec![0.; nt + 1]; nr];
-    let mut flow = vec![vec![0.; nt]; nu];
-    let mut tunnel_flow = vec![vec![0.; nt]; s.tunnels.len()];
-    let mut river_withdrawal = vec![vec![0.; nt]; s.rivers.len()];
-    let mut river_opening = vec![vec![0.; nt]; s.rivers.len()];
-    for r in 0..nr {
-        for t in 0..=nt {
-            let volume = value(v[[r, t]])?;
-            storage[r][t] = s.reservoirs[r].storage.min
-                + volume * (s.reservoirs[r].storage.max - s.reservoirs[r].storage.min);
-        }
-    }
-    for g in 0..nu {
-        for t in 0..nt {
-            commitment[g][t] = value(on[[g, t]])? > 0.5;
-            flow[g][t] = flow_scale * value(q[[g, t]])?;
-        }
-    }
-    for e in 0..s.tunnels.len() {
-        for t in 0..nt {
-            tunnel_flow[e][t] = flow_scale * value(qt[[e, t]])?;
-        }
-    }
-    for (k, &r) in routing.outlets.iter().enumerate() {
-        for t in 0..nt {
-            river_withdrawal[r][t] = flow_scale * value(qr[[k, t]])?;
-            river_opening[r][t] = value(ga[[k, t]])?;
-        }
-    }
-    let mut index = 0;
-    let gate_position = operating
-        .tunnels
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|interval| {
-                    if interval.positions.len() == 1 {
-                        return Ok(0);
-                    }
-                    let values = (index..index + interval.positions.len())
-                        .map(|j| value(position[[j]]))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    index += interval.positions.len();
-                    Ok(values
-                        .iter()
-                        .enumerate()
-                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                        .unwrap()
-                        .0)
-                })
-                .collect::<Result<Vec<_>, Error>>()
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let junction_head = (nr..nr + s.junctions.len())
-        .map(|j| previous.map_or_else(|| vec![initial_head[j]; nt], |p| p.head[j].clone()))
-        .collect();
-    let mut columns: Vec<_> = flow
-        .iter()
-        .flatten()
-        .copied()
-        .chain(tunnel_flow.iter().flatten().copied())
-        .chain(
-            routing
-                .outlets
-                .iter()
-                .flat_map(|&r| river_withdrawal[r].iter().copied()),
-        )
-        .collect();
-    routing.complete_columns(&mut columns);
-    let head = crate::trajectory::hydraulic_heads(
-        case,
-        routing,
-        &problem.mesh,
-        &storage,
-        &columns,
-        junction_head,
-    );
-    let reserve_capacity = reserve_ids
-        .as_ref()
-        .map(|ids| crate::reserves::read_capacity(ids, |id| result.value(id).unwrap_or(f64::NAN)));
-    Ok(Some(Proposal {
-        grid: case.grid.clone(),
-        routing_grid: routing.mixing_grid.clone(),
-        controls: DiscreteControls {
-            unit_on: commitment,
+    let mut proposals = Vec::new();
+    for point in &result.solutions {
+        let value = |variable| {
+            point
+                .value_of(variable)
+                .map_err(|e| Error::Solver(e.to_string()))?
+                .ok_or_else(|| Error::Solver("SCIP returned an incomplete solution".into()))
+        };
+        let unit_on = (0..nu)
+            .map(|g| {
+                (0..nt)
+                    .map(|t| value(on[[g, t]]).map(|v| v > 0.5))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut index = 0;
+        let gate_position = operating
+            .tunnels
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|interval| {
+                        if interval.positions.len() == 1 {
+                            return Ok(0);
+                        }
+                        let values = (index..index + interval.positions.len())
+                            .map(|j| value(position[[j]]))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        index += interval.positions.len();
+                        Ok(values
+                            .iter()
+                            .enumerate()
+                            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                            .unwrap()
+                            .0)
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let river_on = (0..nd)
+            .map(|k| {
+                (0..nt)
+                    .map(|t| value(river_state[[k, t]]).map(|v| v > 0.5))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let controls = DiscreteControls {
+            unit_on,
             gate_position,
-            river_on: (0..nd)
-                .map(|k| {
-                    (0..nt)
-                        .map(|t| value(river_state[[k, t]]).map(|v| v > 0.5))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        },
-        storage,
-        flow,
-        tunnel_flow,
-        river_withdrawal,
-        river_opening,
-        head,
-        reserve_capacity,
-    }))
+            river_on,
+        };
+        if proposals.iter().any(|p: &Proposal| p.controls == controls) {
+            continue;
+        }
+
+        let mut storage = vec![vec![0.; nt + 1]; nr];
+        let mut flow = vec![vec![0.; nt]; nu];
+        let mut tunnel_flow = vec![vec![0.; nt]; s.tunnels.len()];
+        let mut river_withdrawal = vec![vec![0.; nt]; s.rivers.len()];
+        let mut river_opening = vec![vec![0.; nt]; s.rivers.len()];
+        for r in 0..nr {
+            for t in 0..=nt {
+                let volume = value(v[[r, t]])?;
+                storage[r][t] = s.reservoirs[r].storage.min
+                    + volume * (s.reservoirs[r].storage.max - s.reservoirs[r].storage.min);
+            }
+        }
+        for g in 0..nu {
+            for t in 0..nt {
+                flow[g][t] = flow_scale * value(q[[g, t]])?;
+            }
+        }
+        for e in 0..s.tunnels.len() {
+            for t in 0..nt {
+                tunnel_flow[e][t] = flow_scale * value(qt[[e, t]])?;
+            }
+        }
+        for (k, &r) in routing.outlets.iter().enumerate() {
+            for t in 0..nt {
+                river_withdrawal[r][t] = flow_scale * value(qr[[k, t]])?;
+                river_opening[r][t] = value(ga[[k, t]])?;
+            }
+        }
+        let junction_head = (nr..nr + s.junctions.len())
+            .map(|j| previous.map_or_else(|| vec![initial_head[j]; nt], |p| p.head[j].clone()))
+            .collect();
+        let mut columns: Vec<_> = flow
+            .iter()
+            .flatten()
+            .copied()
+            .chain(tunnel_flow.iter().flatten().copied())
+            .chain(
+                routing
+                    .outlets
+                    .iter()
+                    .flat_map(|&r| river_withdrawal[r].iter().copied()),
+            )
+            .collect();
+        routing.complete_columns(&mut columns);
+        let head = crate::trajectory::hydraulic_heads(
+            case,
+            routing,
+            &problem.mesh,
+            &storage,
+            &columns,
+            junction_head,
+        );
+        let reserve_capacity = reserve_ids.as_ref().map(|ids| {
+            crate::reserves::read_capacity(ids, |id| point.value(id).unwrap_or(f64::NAN))
+        });
+        proposals.push(Proposal {
+            grid: case.grid.clone(),
+            routing_grid: routing.mixing_grid.clone(),
+            controls,
+            storage,
+            flow,
+            tunnel_flow,
+            river_withdrawal,
+            river_opening,
+            head,
+            reserve_capacity,
+        });
+        if proposals.len() == maximum {
+            break;
+        }
+    }
+    Ok(proposals)
 }
