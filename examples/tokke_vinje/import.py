@@ -23,6 +23,8 @@ import platform
 import re
 import subprocess
 
+from case_json import schedule_case
+
 SOURCE_URL = "https://gitlab.sintef.no/energy/open-modelling-tools/open-datasets/tokke-vinje-watercourse"
 PINNED_COMMIT = "ba2f2fc1f95d18978a04dd2c658aeef79126981b"
 UTC = dt.timezone.utc
@@ -658,7 +660,6 @@ def apply_operating_rules(case, source, at, hours, inflows):
             "local_inflow": "enters Vest once and reaches Bandak through river transport",
         }
     )
-    case["name"] = f"tokke_vinje_operating_{hours}h"
     return coverage
 
 
@@ -666,8 +667,6 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
     model = data["model"]
     edges = data["connections"]
     case = {
-        "schema_version": 2,
-        "name": f"tokke_vinje_hydraulic_generation_{hours}h",
         "grid": list(map(float, range(hours + 1))),
         "prices": prices[:hours],
         "reservoirs": [],
@@ -676,7 +675,6 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
         "tunnels": [],
         "plants": [],
         "generators": [],
-        "river_junctions": [],
         "rivers": [],
         "operations": [],
     }
@@ -967,14 +965,7 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
                         "qmax": discharges[-1],
                         "pmin": obj["p_min"],
                         "pmax": obj["p_max"],
-                        "efficiency": max(max(row) for row in efficiencies),
                         "min_efficiency": 0.0,
-                        "qbest": 0.85 * discharges[-1],
-                        "qcurvature": 0.0,
-                        "hbest": model["generator"][unit]["turb_eff_curves"][
-                            1 if len(curves) > 2 else 0
-                        ]["ref"],
-                        "hcurvature": 0.0,
                         "hmin": 1e-3,
                         "hmax": operating_head_max,
                         "initial_on": 0,
@@ -1351,7 +1342,8 @@ def main():
                 case, args.source, at, hours, inflows
             )
         path = args.output / f"tokke_vinje_{hours}h.json"
-        text = json.dumps(case, indent=2, allow_nan=False) + "\n"
+        output = schedule_case(case)
+        text = json.dumps(output, indent=2, allow_nan=False) + "\n"
         path.write_text(text)
         metadata["cases"].append(
             {
@@ -1359,14 +1351,14 @@ def main():
                 "file": str(path),
                 "sha256": hashlib.sha256(text.encode()).hexdigest(),
                 "compiled_inventory": {
-                    k: len(case[k])
+                    k: len(output["system"][k])
                     for k in (
                         "reservoirs",
                         "junctions",
                         "boundaries",
                         "tunnels",
                         "plants",
-                        "generators",
+                        "units",
                         "rivers",
                     )
                 },

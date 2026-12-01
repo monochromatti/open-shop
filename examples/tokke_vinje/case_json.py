@@ -1,0 +1,116 @@
+"""Serialize the reconstructed Tokke–Vinje watercourse as an OpenSHOP case."""
+
+CUBIC_METRES_PER_MILLION = 1_000_000.0
+
+
+def bounds(lower, upper):
+    return {"min": lower, "max": upper}
+
+
+def schedule_case(case):
+    volume = CUBIC_METRES_PER_MILLION
+    grid = case["grid"]
+    reservoirs = [
+        dict(
+            name=r["name"],
+            storage=bounds(r["vmin"] * volume, r["vmax"] * volume),
+            initial_storage=r["v0"] * volume,
+            level=dict(kind="table", x=[x * volume for x in r["level_curve"]["x"]],
+                       y=r["level_curve"]["y"]),
+            water_value=r["water_value"] / volume,
+        )
+        for r in case["reservoirs"]
+    ]
+    plants = [
+        dict(
+            name=p["name"], source=p["source"], target=p["target"],
+            power_max=p["pmax"], outlet_head_floor=p["outlet_head_floor"],
+            discharge_river=p.get("discharge_river"),
+            operation=dict(power_ramp=dict(up=p["ramp"], down=p["ramp"])),
+        )
+        for p in case["plants"]
+    ]
+    units = []
+    for unit in case["generators"]:
+        table = unit["turbine_table"]
+        curves = [
+            dict(x=table["discharge"], y=[row[j] for row in table["efficiency"]])
+            for j in range(len(table["heads"]))
+        ]
+        units.append(dict(
+            name=unit["name"], plant=unit["plant"],
+            flow=bounds(unit["qmin"], unit["qmax"]),
+            power=bounds(unit["pmin"], unit["pmax"]),
+            head=bounds(unit["hmin"], unit["hmax"]),
+            efficiency=dict(
+                kind="table", heads=table["heads"], curves=curves,
+                flow=[bounds(lo, hi) for lo, hi in zip(table["qmin"], table["qmax"], strict=True)],
+                options=dict(interpolation="linear", head_extrapolation=table["head_extrapolation"]),
+            ),
+            minimum_efficiency=unit["min_efficiency"],
+            generator_efficiency_curve=unit["generator_efficiency_curve"],
+            operation=dict(
+                initial_on=bool(unit["initial_on"]), initial_duration=unit["initial_age"],
+                minimum_up_time=unit["minup"], minimum_down_time=unit["mindown"],
+                startup_cost=unit["startup"], shutdown_cost=unit["shutdown"],
+            ),
+        ))
+
+    # A mixed reach collects its tributaries at a river node. Plant outfalls
+    # still name the receiving reach and retain their own hydraulic reference.
+    merge_nodes = {
+        r["name"]: f"__river_merge__{r['name']}"
+        for r in case["rivers"] if r["law"] == "junction"
+    }
+    rivers = []
+    for r in case["rivers"]:
+        law = r["law"]
+        if law == "weir":
+            discharge_law = dict(kind="level", curve=r["discharge_curve"])
+            gate = bounds(1.0, 1.0)
+        elif law in {"controlled", "junction"}:
+            discharge_law = dict(kind="controlled")
+            gate = bounds(0.0, 1.0)
+        else:
+            raise ValueError(f"{r['name']}: unsupported discharge law {law}")
+        rivers.append(dict(
+            name=r["name"], source=merge_nodes.get(r["name"], r["source"]),
+            target=merge_nodes.get(r["target"], r["target"]), capacity=r["capacity"],
+            inflow=r.get("inflow", 0.0), law=discharge_law, gate=gate,
+            transport=dict(kind="fixed", delay=r["deterministic_delay"]),
+            water_value=r["water_value"] / volume, history_grid=r["history_grid"],
+            history_release=r["history_release"],
+        ))
+
+    reservoir_names = {r["name"] for r in reservoirs}
+    river_names = {r["name"] for r in rivers}
+    operations = []
+    for op in case["operations"]:
+        name, attribute = op["object"], op["attribute"]
+        values = op["values"]
+        if name in reservoir_names:
+            kind = "reservoir"
+            if attribute == "vmin":
+                attribute = "storage_min"
+                values = [value * volume for value in values]
+            elif attribute != "inflow":
+                raise ValueError(f"{name}: unsupported reservoir attribute {attribute}")
+        elif name in river_names and attribute in {"inflow", "gate_max", "min_release"}:
+            kind = "river"
+        else:
+            raise ValueError(f"{name}: unsupported operating attribute {attribute}")
+        operations.append(dict(object={kind: name}, attribute=attribute,
+                               times=op["times"], values=values))
+
+    return dict(
+        system=dict(
+            reservoirs=reservoirs, plants=plants, units=units, rivers=rivers,
+            boundaries=case["boundaries"],
+            junctions=[dict(name=j["name"], head=bounds(j["hmin"], j["hmax"]))
+                       for j in case["junctions"]],
+            tunnels=[dict(name=t["name"], source=t["source"], target=t["target"],
+                          capacity=t["capacity"], loss_factor=t["resistance"],
+                          opening=t["opening"]) for t in case["tunnels"]],
+        ),
+        grid=grid, prices=case["prices"], operations=operations,
+    )

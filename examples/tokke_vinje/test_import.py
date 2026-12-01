@@ -2,7 +2,7 @@
 """Repeatable importer checks; synthetic rule fixtures need no external data.
 
 Pass --source to also check the pinned historical operating and seasonal cases.
-The integration check reads external data without running Julia or SHOP.
+The integration check reads the pinned external source.
 """
 import argparse
 import copy
@@ -209,6 +209,23 @@ class ExternalInputTests(unittest.TestCase):
                 expected_cap += next(g["qmax"] for g in case["generators"] if g["name"] == "Lio_G1")
                 expected_cap += max(inflows[IMPORTER.VEST_NAME][:hours])
                 self.assertEqual(vest["capacity"], expected_cap)
+                output = IMPORTER.schedule_case(case)
+                rust_vest = next(r for r in output["system"]["rivers"]
+                                 if r["name"] == IMPORTER.VEST_NAME)
+                self.assertEqual(rust_vest["inflow"], inflows[IMPORTER.VEST_NAME][0])
+                self.assertEqual({r["name"] for r in output["system"]["rivers"]
+                                  if r["target"] == rust_vest["source"]},
+                                 set(IMPORTER.VEST_RIVERS))
+                rust_bandak = next(r for r in output["system"]["reservoirs"]
+                                   if r["name"] == "Bandak")
+                self.assertAlmostEqual(rust_bandak["initial_storage"], bandak["v0"] * 1e6)
+                original_minimums = [op["values"] for op in case["operations"]
+                                     if op["attribute"] == "vmin"]
+                rust_minimums = [op["values"] for op in output["operations"]
+                                 if op["attribute"] == "storage_min"]
+                self.assertEqual(rust_minimums, [[v * 1e6 for v in values]
+                                                for values in original_minimums])
+
                 self.assertEqual(sum(z["object"] == IMPORTER.VEST_NAME and
                     z["attribute"] == "inflow" for z in case["operations"]), 1)
                 if hours == 48:

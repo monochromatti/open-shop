@@ -1,203 +1,160 @@
 #!/usr/bin/env python3
-"""Run isolated, reproducible optimization cases. No third-party Python packages."""
+"""Run isolated scheduling experiments on native JSON watercourses."""
 
 import argparse
-import hashlib
+import copy
 import json
-import os
-from pathlib import Path
-import platform
-import shutil
+import pathlib
+import random
 import subprocess
-import sys
 import time
-from datetime import datetime, timezone
 
 
-ROOT = Path(__file__).resolve().parents[1]
-FAMILIES = ("cascade", "pressure", "rivers", "small_storage", "channels", "pumping")
-SIZES = ("small", "medium", "large")
-STAGES = ("local", "warm", "cold")
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
-def atomic_json(path, value):
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
-    temporary.replace(path)
-
-
-def selection(value, allowed):
-    result = value.split(",")
-    if not result or len(set(result)) != len(result) or any(v not in allowed for v in result):
-        raise argparse.ArgumentTypeError("choose comma-separated values from " + ",".join(allowed))
-    return result
-
-
-def arguments(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cases", type=int, default=100, help="total cases, including resumed cases")
-    parser.add_argument("--seed", type=int, default=20261023, help="campaign seed")
-    parser.add_argument("--families", type=lambda s: selection(s, FAMILIES), default=list(FAMILIES))
-    parser.add_argument("--sizes", type=lambda s: selection(s, SIZES), default=["small", "medium"])
-    parser.add_argument("--stages", type=lambda s: selection(s, STAGES), default=list(STAGES))
-    parser.add_argument("--generate-only", action="store_true", help="check references without optimization")
-    parser.add_argument("--time-limit", type=float, default=60.0, help="seconds per optimization")
-    parser.add_argument("--timeout", type=float, default=900.0, help="hard seconds per isolated case")
-    parser.add_argument("--relative-gap", type=float, default=0.01)
-    parser.add_argument("--replay-factor", type=int, default=4)
-    parser.add_argument("--julia", default=shutil.which("julia"), help="Julia executable; run inside nix develop")
-    parser.add_argument("--output", type=Path, help="artifact directory, outside the package checkout")
-    parser.add_argument("--resume", action="store_true", help="skip completed cases in --output")
-    parser.add_argument("--replay", type=Path, help="re-run an exact saved input.json")
-    parser.add_argument("--strict", action="store_true", help="also exit nonzero for warnings")
-    args = parser.parse_args(argv)
-    if args.cases < 1 or not 0 <= args.seed < 2**63:
-        parser.error("--cases must be positive and --seed must fit a nonnegative signed 64-bit integer")
-    if not 0 < args.time_limit < float("inf") or not 0 < args.timeout < float("inf"):
-        parser.error("time limits must be finite and positive")
-    if not 0 <= args.relative_gap < 1 or args.replay_factor < 2:
-        parser.error("--relative-gap must be in [0,1) and --replay-factor must be at least 2")
-    if not args.julia:
-        parser.error("Julia was not found; use nix develop -c python3 scripts/fuzz.py")
-    args.julia = str(Path(args.julia).resolve())
-    if not Path(args.julia).is_file():
-        parser.error("--julia must name an executable file")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    args.output = (args.output or ROOT.parent / "work" / ("fuzz-" + stamp)).resolve()
-    if args.output == ROOT or ROOT in args.output.parents:
-        parser.error("keep run artifacts outside the package checkout")
-    if args.resume and not (args.output / "run.json").is_file():
-        parser.error("--resume needs an existing --output with run.json")
-    if args.replay:
-        args.replay = args.replay.resolve()
-        if not args.replay.is_file():
-            parser.error("--replay must name a saved input.json")
-        args.cases = 1
-    if args.generate_only:
-        args.stages = []
-    return args
-
-
-def source_identity():
-    paths = sorted((ROOT / "src").glob("*.jl")) + [ROOT / "Manifest.toml"]
-    paths += [ROOT / "scripts" / name for name in ("fuzz.py", "fuzz_cases.jl", "fuzz_worker.jl")]
-    digest = hashlib.sha256()
-    for path in paths:
-        digest.update(str(path.relative_to(ROOT)).encode())
-        digest.update(path.read_bytes())
-    revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
-                              text=True, capture_output=True, check=True).stdout.strip()
-    return {"git_revision": revision, "source_sha256": digest.hexdigest()}
-
-
-def case_request(args, index):
-    # Every case has its own RNG stream. Resuming or reordering a campaign cannot
-    # change subsequent inputs. Exact saved inputs also survive RNG version changes.
-    digest = hashlib.sha256(f"{args.seed}:{index}".encode()).digest()
-    seed = int.from_bytes(digest[:8], "little") & (2**63 - 1)
-    request = {"seed": str(seed), "family": args.families[(index - 1) % len(args.families)],
-               "size": args.sizes[((index - 1) // len(args.families)) % len(args.sizes)],
-               "stages": args.stages, "time_limit": args.time_limit,
-               "relative_gap": args.relative_gap, "replay_factor": args.replay_factor,
-               "replay": str(args.replay) if args.replay else None}
-    if args.replay and (args.replay.parent / "request.json").is_file():
-        original = json.loads((args.replay.parent / "request.json").read_text())
-        request.update({key: original[key] for key in ("seed", "family", "size")})
-        request["seed"] = str(request["seed"])
-    return request
-
-
-def run_case(args, directory, request, worker="fuzz_worker.jl"):
-    directory.mkdir(parents=True, exist_ok=True)
-    atomic_json(directory / "request.json", request)
-    command = [args.julia, "--startup-file=no", "--pkgimages=no", f"--project={ROOT}",
-               str(ROOT / "scripts" / worker), str(directory / "request.json")]
-    environment = {**os.environ, "JULIA_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
-    environment.setdefault("JULIA_DEPOT_PATH", str(ROOT / ".depot"))
+def run(executable, arguments, timeout):
     started = time.monotonic()
-    failure = None
-    with (directory / "worker.log").open("w") as log:
-        try:
-            process = subprocess.run(command, cwd=ROOT, env=environment, stdout=log,
-                                     stderr=subprocess.STDOUT, timeout=args.timeout, check=False)
-            if process.returncode:
-                failure = ("process_exit", f"worker exited with code {process.returncode}")
-        except subprocess.TimeoutExpired:
-            failure = ("hard_timeout", f"worker exceeded {args.timeout:g} seconds")
-        except OSError as error:
-            failure = ("launch_error", str(error))
-    result_path = directory / "result.json"
-    if failure is None:
-        try:
-            result = json.loads(result_path.read_text())
-            if not isinstance(result, dict) or result.get("outcome") not in ("pass", "review", "fail"):
-                raise ValueError("missing or invalid worker outcome")
-            if not isinstance(result.get("findings"), list) or any(
-                not isinstance(f, dict) or not isinstance(f.get("kind"), str)
-                or f.get("severity") not in ("warning", "error") for f in result["findings"]
-            ):
-                raise ValueError("missing or malformed worker findings")
-        except (OSError, ValueError) as error:
-            failure = ("missing_result", str(error))
-    if failure is not None:
-        result = {"seed": request["seed"], "family": request["family"], "size": request["size"],
-                  "outcome": "fail", "findings": [{"severity": "error", "kind": failure[0],
-                                                       "stage": "process", "detail": failure[1]}]}
-        # Retain completed stages if a later stage crashed or timed out.
-        partial = directory / "partial.json"
-        if partial.is_file():
-            result["partial"] = json.loads(partial.read_text())
-    result["wall_seconds"] = time.monotonic() - started
-    atomic_json(result_path, result)
-    return result
-
-
-def main(argv=None):
-    args = arguments(argv)
-    configuration = {**case_request(args, 1), "seed": args.seed, "families": args.families,
-                     "sizes": args.sizes, "timeout": args.timeout, "julia": args.julia,
-                     "source": source_identity()}
-    if args.replay:
-        configuration["replay_sha256"] = hashlib.sha256(args.replay.read_bytes()).hexdigest()
-    metadata_path = args.output / "run.json"
-    if args.resume:
-        old = json.loads(metadata_path.read_text())
-        if old["configuration"] != configuration:
-            raise SystemExit("Resume configuration or source changed. Start a new run or use --replay.")
-    elif args.output.exists() and any(args.output.iterdir()):
-        raise SystemExit("Output directory is not empty. Use --resume or choose another directory.")
-    else:
-        args.output.mkdir(parents=True, exist_ok=True)
-        atomic_json(metadata_path, {"configuration": configuration,
-                    "created_utc": datetime.now(timezone.utc).isoformat(),
-                    "python": platform.python_version(), "platform": platform.platform()})
-    counts = {"pass": 0, "review": 0, "fail": 0}
-    findings = {}
-    print(f"Artifacts: {args.output}", flush=True)
     try:
-        for index in range(1, args.cases + 1):
-            directory = args.output / f"{index:06d}"
-            if args.resume and (directory / "result.json").is_file():
-                result = json.loads((directory / "result.json").read_text())
+        result = subprocess.run(
+            [executable, *map(str, arguments)],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, {"seconds": time.monotonic() - started, "error": "process timeout"}
+    record = {"seconds": time.monotonic() - started, "exit_status": result.returncode}
+    try:
+        return json.loads(result.stdout), record
+    except json.JSONDecodeError:
+        record["error"] = result.stderr.strip()[-2000:] or "missing JSON result"
+        return None, record
+
+
+def perturb(base, rng):
+    case = copy.deepcopy(base)
+    case["prices"] = [price * rng.uniform(0.75, 1.25) for price in case["prices"]]
+    for rates in case.get("inflows", {}).values():
+        scale = rng.uniform(0.9, 1.1)
+        rates[:] = [rate * scale for rate in rates]
+    case.setdefault("operations", [])
+    scheduled = {
+        tuple(op["object"].items())[0]
+        for op in case["operations"] if op["attribute"] == "opening"
+    }
+    for tunnel in case["system"].get("tunnels", []):
+        opening = tunnel.get("opening", 1.0)
+        if (opening == 1.0 and tunnel.get("initial_opening") in (None, 1.0)
+                and not tunnel.get("gate_positions")
+                and ("tunnel", tunnel["name"]) not in scheduled):
+            # Leave the original geometry available. The solve may try a
+            # partially open gate while respecting the actual pressure law.
+            tunnel["gate_positions"] = [rng.uniform(0.65, 0.95), 1.0]
+    return case
+
+
+def restrict(case, witness, rng):
+    case = copy.deepcopy(case)
+    system = case["system"]
+    operations = case.setdefault("operations", [])
+    existing = {(next(iter(op["object"].items())), op["attribute"]) for op in operations}
+    cells = [witness["grid"].index(t) for t in case["grid"][:-1]]
+
+    def add(kind, name, attribute, times, values):
+        if ((kind, name), attribute) not in existing:
+            operations.append(dict(object={kind: name}, attribute=attribute,
+                                   times=times, values=values))
+
+    for u, unit in enumerate(system.get("units", [])):
+        if rng.random() < 0.55 and not unit.get("pump_characteristic"):
+            add("unit", unit["name"], "discharge", case["grid"][:-1],
+                [witness["unit_flow"][u][t] for t in cells])
+    for e, tunnel in enumerate(system.get("tunnels", [])):
+        if tunnel.get("gate_positions") and rng.random() < 0.5:
+            add("tunnel", tunnel["name"], "opening", case["grid"][:-1],
+                [witness["tunnel_opening"][e][t] for t in cells])
+    for r, river in enumerate(system.get("rivers", [])):
+        if isinstance(river.get("law"), dict) and river["law"].get("kind") == "delta":
+            continue
+        if rng.random() < 0.45:
+            minima = []
+            for j, start in enumerate(cells):
+                end = witness["grid"].index(case["grid"][j + 1])
+                volume = sum(witness["river_arrival_volume"][r][start:end])
+                mean = volume / (3600.0 * (case["grid"][j + 1] - case["grid"][j]))
+                minima.append(max(0.0, mean * rng.uniform(0.5, 0.9)))
+            operation = river.get("operation", {})
+            if operation.get("arrival_policy") != "pointwise" and not operation.get("arrival_window_grid"):
+                add("river", river["name"], "min_arrival", case["grid"][:-1], minima)
+    return case
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--schedule", type=pathlib.Path, required=True, help="compiled schedule example")
+    parser.add_argument("--replan", type=pathlib.Path, help="compiled rolling_horizon example")
+    parser.add_argument("--input", type=pathlib.Path, action="append",
+                        help="native case JSON; repeat for a diverse case corpus")
+    parser.add_argument("--output", type=pathlib.Path, required=True)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--count", type=int, default=24)
+    parser.add_argument("--seconds", type=float, default=8.0)
+    parser.add_argument("--reference-seconds", type=float, default=60.0)
+    args = parser.parse_args()
+    args.output = args.output.resolve()
+    if args.output.is_relative_to(ROOT) or args.count < 1 or not 0 < args.seconds <= args.reference_seconds:
+        parser.error("use an output directory outside the repository and positive ordered allowances")
+    args.output.mkdir(parents=True, exist_ok=True)
+    for executable in (args.schedule, args.replan):
+        if executable is not None and not executable.is_file():
+            parser.error(f"missing executable {executable}")
+    args.schedule = args.schedule.resolve()
+    args.replan = args.replan.resolve() if args.replan else None
+    inputs = args.input or sorted((ROOT / "crates/openshop/examples/data").glob("*.json"))
+    bases = [json.loads(path.read_text()) for path in inputs]
+    with (args.output / "runs.jsonl").open("x") as report:
+        for i in range(args.count):
+            seed = args.seed + i
+            directory = args.output / f"seed-{seed}"
+            directory.mkdir()
+            record = {"seed": seed, "base": str(inputs[i % len(inputs)]), "allowance": args.seconds}
+            rng = random.Random(seed)
+            case = perturb(bases[i % len(bases)], rng)
+            original = directory / "reference_case.json"
+            save(original, case)
+            reference, record["reference"] = run(
+                args.schedule, [original, args.reference_seconds], args.reference_seconds + 15,
+            )
+            if reference is not None and reference["validation"]["feasible"]:
+                witness = directory / "reference_schedule.json"
+                save(witness, reference)
+                candidate = directory / "case.json"
+                save(candidate, restrict(case, reference, rng))
+                result, record["solve"] = run(
+                    args.schedule, [candidate, args.seconds], args.seconds + 15,
+                )
+                if result is not None:
+                    save(directory / "schedule.json", result)
+                    record["solve"].update(
+                        feasible=result["validation"]["feasible"], objective=result["objective"],
+                    )
+                if args.replan and len(case["prices"]) >= 2:
+                    scenario = ("forecast", "outage", "restriction")[i % 3]
+                    replanned, record["replan"] = run(
+                        args.replan, [original, witness, args.seconds, scenario, directory / "restart_case.json"],
+                        2 * args.seconds + 20,
+                    )
+                    if replanned:
+                        record["replan"].update(replanned)
             else:
-                request = case_request(args, index)
-                print(f"[{index}/{args.cases}] {request['family']} {request['size']} "
-                      f"seed={request['seed']}", flush=True)
-                result = run_case(args, directory, request)
-            counts[result["outcome"]] += 1
-            for finding in result["findings"]:
-                kind = finding["kind"]
-                findings[kind] = findings.get(kind, 0) + 1
-            atomic_json(args.output / "summary.json", {"completed": sum(counts.values()),
-                        "outcomes": counts, "findings": findings})
-            print(f"  {result['outcome']}: " + ", ".join(
-                sorted({f['kind'] for f in result['findings']})), flush=True)
-    except KeyboardInterrupt:
-        print("\nInterrupted. Completed cases are saved; use --resume to continue.", file=sys.stderr)
-        return 130
-    print(json.dumps({"outcomes": counts, "findings": findings}, indent=2))
-    return 1 if counts["fail"] or (args.strict and counts["review"]) else 0
+                record["reference"]["feasible"] = False
+            report.write(json.dumps(record, allow_nan=False) + "\n")
+            report.flush()
+            print(json.dumps(record), flush=True)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

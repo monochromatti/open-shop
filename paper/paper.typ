@@ -18,13 +18,12 @@
   tabulated equipment curves keep their specified interpolants. For fixed
   river travel times, releases are shifted through the network without
   averaging at river junctions. Distributed delays use interval releases and track
-  water still in transit. SCIP searches the full model using feasible starts
-  prepared by mixed-integer proposals and nonlinear dispatch. A separate
-  integration checks the controls on the optimization grid and a finer grid.
-  Optional spinning capacity uses feasible unit operating points at scheduled
-  hydraulic node heads, with shared tailwater and qualified response limits.
-  We state the limits of the resulting objective-gap certificate. The
-  implementation uses Julia and open-source solvers.
+  water still in transit. The Rust implementation uses SCIP for commitment
+  proposals and Ipopt for nonlinear dispatch. A separate integration checks
+  the controls on the optimization grid and a finer grid. Spinning reserve
+  capacity is co-optimized at scheduled hydraulic heads. We derive bounds
+  for the finite interval model using shared pressure bounds and algebraic
+  forms of measured curves.
 ]
 
 = The scheduling problem
@@ -960,6 +959,9 @@ All permitted deviations and their costs are explicit case data.
 Zero allowances retain hard limits; no implicit endpoint penalty is added.
 = Spinning reserve capacity
 
+Reserve capacity is optional. With no groups configured, the optimization
+uses only the energy and water model.
+
 A reserve group $k in cal(K)$ has eligible generating units $cal(G)_k$,
 upward and downward requirements $D_(k t)^(plus.minus)$, capacity ceilings
 $overline(R)_(k t)^(plus.minus)$ and response time $theta_k>0$ in hours.
@@ -1099,30 +1101,25 @@ leaves the optimal decisions unchanged.
 
 == Finding feasible controls
 
-We build the models in JuMP~@jump. SCIP first solves a MILP approximation
-for unit states, river states and gate positions. Ipopt~@ipopt then optimizes
-dispatch with these choices fixed. On a cold start it first solves a
-constant-objective feasibility problem, stopping when unscaled constraints
-and bounds meet the primal tolerance. Revenue optimization follows independent
-acceptance; the feasible trajectory is retained if this improvement fails.
+SCIP~@scip solves a mixed-integer linear model for unit states, river states
+and gate positions. It balances water on the operating grid. Electrical power
+has its own variable, bounded by the unit rating and by inequalities of the
+form $a q <= P <= b q$. The coefficients enclose electrical power per unit
+discharge over the admissible head and efficiency ranges. The same bounds
+apply to interval means by duration-weighted summation. Power and discharge
+setpoints can therefore constrain the same operating interval even when the
+reference-head conversion gives a different power estimate. The proposal
+objective uses the lower of the revenue estimated at the reference conversion
+and the revenue from the bounded power variable.
 
-An interior-point iterate need not satisfy the hydraulic equations. Its controls
-may nevertheless produce a feasible trajectory when the states are independently
-integrated. During revenue optimization we reconstruct these controls at each
-regular iterate and retain the highest-value trajectory that satisfies the
-original constraints and fixed discrete choices. A trajectory whose computed
-value cannot improve the retained feasible plan needs no further operating-limit
-checks. Admission uses the primal tolerance, so a validation allowance at a
-binding limit cannot create an apparent revenue gain. The optimizer can finish at an infeasible point without losing
-an earlier improvement. Its termination status does not establish stationarity
-of the retained trajectory.
-
-The final trial point still guides constraint generation once the NLP equations
-and bounds meet the primal tolerance. Physical violations at that point can
-identify missing restrictions even when an earlier feasible plan exists.
-If the NLP has not met its primal tolerance, a reconstructed feasible plan can
-instead proceed to finer replay. Keeping these two points distinct prevents
-feasible-plan retention from stopping constraint generation prematurely.
+Ipopt~@ipopt solves the original nonlinear dispatch equations with those discrete
+choices fixed. Until a feasible schedule is available, we try several distinct
+assignments already found by SCIP before solving another mixed-integer model.
+When the initial controls do not give a feasible trajectory,
+the first solve seeks nearby flows satisfying the physical and operating
+constraints. Revenue optimization starts from feasible controls, and
+reconstruction and finer replay check the resulting trajectory. The search
+retains a feasible schedule when a later solve fails or reduces revenue.
 
 The release law at a reservoir outlet has the form
 $R=I+alpha F(Z)$. Here $I>=0$ is natural river inflow, $alpha>=0$ is
@@ -1157,17 +1154,12 @@ $ sum_(j: overline(z)_j=1) (1-z_j) + sum_(j: overline(z)_j=0) z_j
   + sum_(e,t) (1-w_(e t overline(k)_(e t))) >= 1. $
 
 Prescribed gate positions contribute zero. This row excludes exactly one
-assignment from the proposal model. A local failure does not prove infeasibility;
-the full nonlinear model retains every permitted assignment. Preparation ends
-when accepted choices repeat, an accepted dispatch makes no gain, or the time
-budget expires. Repeated choices do not trigger another dispatch solve. This
-heuristic stopping rule gives no optimality guarantee.
-For each assignment, construction, feasibility restoration, refinement and
-revenue optimization share one dispatch allowance. Adding constraints does
-not restart this allowance. The best accepted trajectory supplies a start
-for the full SCIP search~@scip, which can change
-all discrete choices. The MILP objective approximates @eq:objective and supplies
-no enclosing bound.
+assignment from the proposal model. A local failure does not establish that the
+assignment is infeasible. The search ends when choices repeat, an accepted
+dispatch makes no further gain, or the time allowance expires. Construction,
+restoration and revenue refinement share the dispatch allowance. Individual
+dispatch trials hold the discrete choices fixed, and the next proposal can
+change them. The proposal objective supplies no enclosing bound.
 
 Both preparation models also bound storage at transport vertices inside a
 hydraulic interval. Let $N_(i t)$ be the interval's net inflow excluding
@@ -1202,7 +1194,7 @@ Its level observations use first-order affine approximations at the reference
 storage, or at initial storage when no reference is available. Each approximation
 equals the physical level at its reference point. Its power observations use the
 proposal's power surrogate. The
-nonlinear dispatch and global model retain the original observation laws.
+nonlinear dispatch retains the original observation laws.
 Dispatch with the discrete choices fixed is a piecewise-smooth, nonconvex
 problem. A stationary solution need not be globally optimal.
 
@@ -1235,7 +1227,7 @@ integrated analytically. Anchoring each control window keeps the
 accumulated integrals local to that window. Source releases and fixed linear
 mixtures retain direct transfer coefficients.
 
-Global search needs finite integral domains. Let $overline(psi)_(r j t)$ be the
+The global bounding formulation requires finite integral domains. Let $overline(psi)_(r j t)$ be the
 maximum of $psi_(r j)(q)$ over $0<=q<=C_(r t)$. For $e=s-tau_t$, integration
 of this upper bound gives
 
@@ -1251,10 +1243,10 @@ assessed on a finer transport grid.
 An independent integration holds the selected unit discharges and openings
 fixed and recovers the resulting water trajectory. At each interval, Newton's
 method solves jointly for ending storage, junction heads, tunnel flows and
-active outlet releases. Column-pivoted QR handles rank deficiency in the
-linearized equations, including cycles with zero tunnel flow. ForwardDiff
-computes the residual Jacobian by forward-mode automatic differentiation~@forwarddiff,
-with dual-number work arrays reused between Newton iterations.
+active outlet releases. Singular value decomposition handles deficient
+rank in the linearized equations, including cycles with zero tunnel flow.
+Forward-mode automatic differentiation computes the residual Jacobian.
+Dual-number work arrays are reused between Newton iterations.
 Nonnegative outlet and pump flow domains are imposed on Newton trial iterates;
 convergence still requires all the original equations. The jointly converged
 flows are retained, since reevaluating separate outlet laws can disturb a
@@ -1263,16 +1255,22 @@ shorter than the interval, some current release arrives before the interval
 ends and belongs in the same hydraulic
 solve. Equation @eq:power then gives electrical output.
 
-In some isolated pressure components, the equations determine only head
-differences. A common shift in all heads leaves the flows unchanged.
-We choose one reference head for the numerical solve and keep every water
-balance. We can then shift the recovered heads to satisfy the junction
-bounds if the bounds admit such a shift.
-Replay retains the solution's pressure reference where the equations permit
-this freedom. An idle committed unit can still have an operating head bound
-relative to another component, so choosing a different reference can wrongly
-make its operating point appear inadmissible. The reference does not replace
-any hydraulic equation or absolute head restriction.
+A group of junctions containing no prescribed head can admit a common head
+shift. We use this freedom only when the shift preserves tunnel head differences
+and every machine's working head. The chosen reference must satisfy the
+absolute junction bounds, and every water balance is retained.
+
+An intermediate head can also remain undetermined by the flow equations.
+Its value affects generation. Two turbines in series carry the same discharge $Q$.
+With constant overall efficiencies $eta_1$ and $eta_2$, upstream head $H_u$,
+downstream head $H_d$ and intermediate head $h$, their combined power is
+
+$ P_1 + P_2 = gamma Q (eta_1 (H_u-h) + eta_2 (h-H_d)). $
+
+If the efficiencies differ, discharge alone does not determine this power.
+The optimization selects the intermediate head as well as the discharge.
+Replay uses the optimized junction heads as Newton starting values. It solves
+the original hydraulic equations and checks the absolute head restrictions.
 
 The nonlinear step need not have a unique solution. For example, a channel
 can be passive at each reference level while its conductance decreases so
@@ -1325,8 +1323,7 @@ $ eta_K = kappa sum_(r,l) sum_(j subset K) Delta tau_j
 Using Dörfler’s bulk-marking rule~@doerfler1996, mark cells whose indicators
 account for at least half the total and bisect them. Reconstruct the current controls on the selected mesh to
 start the next solve. This changes the transport approximation while retaining
-the original control times. The accepted mesh carries into revenue optimization
-and, when the hydraulic mesh is fixed, the global model; the returned problem records it.
+the original control times. The accepted mesh carries into revenue optimization.
 
 Hydraulic refinement also preserves the operator's decision times. Let
 $T_0 < dots < T_J$ be those times, and let the hydraulic vertices
@@ -1452,16 +1449,6 @@ model. Recheck accuracy after controls change, and retain the best independently
 accepted schedule if a later solve fails or exhausts its budget. The mesh stays
 fixed during each nonlinear solve.
 
-Global search retains its declared finite hydraulic model. Its cell-average
-power graph is an outer model for the additional pressure-observation and
-head-range restrictions: its upper bounds remain enclosing, while every returned
-schedule must pass the stronger physical checks. Its preparation may
-add refined-grid equations sharing the same controls, but the objective and
-returned trajectory then belong to the original mesh. This requires feasibility
-on both meshes. A global bound for that model does not certify a schedule on a
-different hydraulic discretization. Transport refinement can carry into the
-global model because the returned problem records that transport mesh explicitly.
-
 The discrete-gradient chain rule removes artificial storage-cycle work.
 For direct internal transfers, multiply each node balance by its own interval
 head and sum: the internal edge terms become minus transferred volume times
@@ -1480,11 +1467,21 @@ continuous physical time.
 
 == Bounding the remaining objective improvement
 
-A feasible schedule gives an achievable objective value $L$. Global search
-provides an upper bound $U$ that no feasible schedule in the declared model
-can exceed. SCIP obtains such bounds from relaxations, tightens them and
-branches on discrete choices or continuous variable ranges. A region can
-be discarded when its bound cannot improve the current feasible value.
+A feasible schedule gives an achievable objective value $L$. To bound the
+remaining improvement, we first solve a linear relaxation. Each tunnel and
+turbine uses the same head variables as the reservoirs and junctions to which
+it is connected. Conservation bounds the reachable reservoir volumes. Linear
+inequalities bound storage levels, pressure losses, and power. For a measured
+turbine, the derivatives of the power surface give the slopes of candidate
+planes. The Bernstein coefficients on each interpolation cell set the
+intercept that makes each plane an upper bound on electrical power. Both solves
+charge for missed targets and river operation. The linear relaxation encloses
+the reservoir levels used in priced targets over the reachable storage range.
+We then add the algebraic
+hydraulic equations to this model. SCIP can tighten the resulting relaxations and
+branch on discrete choices or continuous variable ranges @scip. A region can
+be discarded if its bound cannot improve the current feasible value. We
+retain the smallest upper bound $U$ available across both solves.
 
 #block(breakable: false)[
 A _relaxation_ enlarges the feasible set. Its maximum is an upper bound on
@@ -1494,12 +1491,11 @@ exceeds the physical conversion law. A _valid inequality_ holds for every
 feasible schedule and can exclude some of these excessive values.
 ]
 
-The algebraic curve representations and bound constructions are given in
-@sec:graphs.
+The algebraic curve and bound constructions are given in @sec:graphs.
 
-For numerical bounding, each scalar equality $f(x)=b$ is enclosed by
+For numerical bounding, each nonlinear equality $f(x)=b$ is enclosed by
 $b-delta <= f(x) <= b+delta$, with $delta=10^(-9)$ in the equation's model
-coordinates. The solver feasibility tolerance is $10^(-10)$. This explicit
+coordinates. This explicit
 band prevents small inconsistencies between floating-point curve graphs from
 making the bounding problem empty. It enlarges the feasible set, so its
 upper bound also bounds exact equality solutions. The band is used only in
@@ -1560,192 +1556,103 @@ flow, head, efficiency and travel response. SCIP needs algebraic equations
 for these functions and relaxations from which to compute upper objective
 bounds.
 
-== Representing supplied curves exactly
+== Algebraic forms of measured curves
 
-For a curve $y=f(x)$, the _graph_ is the set of pairs $(x,y)$ satisfying
-that equation. We reproduce the specified interpolant in the optimization
-model. Exactness here refers to the interpolant, not to the watercourse it
-approximates. A piecewise-linear curve with knots $(x_i,y_i)$ has the graph
+Write $x_+=(x+abs(x))/2$. Let $p_0$ be the polynomial on the first
+cell of the relevant domain and $p_j$ the polynomial immediately to
+the right of knot $x_j$. Continuity gives $p_j(x_j)=p_(j-1)(x_j)$.
+The interpolant can be written as
 
-$ lambda_i >= 0, quad sum_i lambda_i = 1, quad
-  x = sum_i x_i lambda_i, quad y = sum_i y_i lambda_i, quad lambda in op("SOS2"). $ <eq:sos>
+$ f(x)=p_0(x)+sum_j sum_(r=1)^d
+  frac(p_j^((r))(x_j)-p_(j-1)^((r))(x_j), r!) (x-x_j)_+^r. $ <eq:knotform>
 
-SOS2 restricts the weights to one segment~@bealetomlin. The two neighboring weights
-sum to one, and the equation for $x$ fixes the interpolation fraction.
-The equation for $y$ then gives the interpolated output. Without adjacency,
-weights on distant knots could produce points away from the curve.
+Passing a knot adds the difference between the two cell polynomials.
+The formula uses the original coefficients and applies to linear and cubic
+cells. Where extrapolation is allowed, end secants are included as affine
+cells. Restricting the domain changes which knots appear in the sum.
 
-For a reservoir level table, integrate each linear cell to obtain a quadratic
-potential. The endpoint level and potential share the same coordinate weights.
-Writing $delta v_k=v_(k+1)-v_k$ and
-$s_k=(Z_(k+1)-Z_k)/delta v_k$, the potential graph is
+For a storage table, choose a volume $v_0$ at the start of the relevant
+domain. Let $s_0$ be the level slope there and $Delta s_j$ the changes of slope
+at subsequent knots. The shifted level and its integral are
 
-$ Psi(v)=sum_k Psi(v_k) lambda_k
-  - sum_k (s_k delta v_k^2)/2 lambda_k lambda_(k+1). $ <eq:potentialgraph>
+$ Z(v)-Z(v_0)=s_0(v-v_0)+sum_j Delta s_j (v-v_j)_+,   Psi(v)=frac(s_0,2)(v-v_0)^2+sum_j frac(Delta s_j,2)(v-v_j)_+^2. $
 
-The correction removes the quadratic's chord error. For endpoint volumes
-$a,b$, impose the work equation and a bounded divided-difference row:
+Using a relative level avoids subtracting large absolute potentials. For
+endpoint volumes $a,b$, let $H'=H-Z(v_0)$. The mean-head equations are
 
-$ (b-a) H=Psi(b)-Psi(a), quad H=Z(a)+D(b-a), quad
-  (min_k s_k)/2 <= D <= (max_k s_k)/2. $ <eq:storagegraph>
+$ (b-a) H'=Psi(b)-Psi(a), quad H'=Z(a)-Z(v_0)+D(b-a), quad
+  frac(min_k s_k,2) <= D <= frac(max_k s_k,2). $ <eq:storagegraph>
 
-The slope bounds range over cells intersecting the permitted storage domain.
-They follow from
+The slope bounds follow from
 $D=integral_0^1 (1-theta) Z'(a+theta(b-a)) dif theta$.
-For $a != b$, the first row fixes the mean head. At $a=b$, it is only $0=0$;
-the second row fixes $H=Z(a)$ without a direction binary or a volume-change
-threshold. Local dispatch and replay evaluate the segment integral directly.
-The global model subtracts one common elevation reference from $Z$ and
-integrates that shifted level, which leaves the equations unchanged while
-reducing cancellation. Polynomial storage uses @eq:polynomialhead directly.
+For $a != b$, the first row fixes the mean. For equal endpoint volumes, the
+second row gives $H=Z(a)$. Polynomial storage uses @eq:polynomialhead directly.
 
-For a turbine table, let $q_i$ be the sorted union of the original discharge
-knots. These coordinates partition the interpolants; they are not newly
-measured calibration points. Discharge weights $lambda_i$ and head weights
-$mu_j$ each satisfy the corresponding SOS2 and coordinate constraints.
-Let $E_(i j)=f_j(q_i)$ be the original curve's value at a partition point.
-Linear interpolation in head combines the
-values $eta_j$ on the neighboring head curves. For head-independent data,
-each head vertex uses the same efficiency column. A shape-preserving cubic in
-discharge uses the weighted harmonic interior slopes of Fritsch and
-Butland~@fritsch and clipped one-sided endpoint slopes~@moler. We represent
-that interpolant by adding corrections to the linear curve:
+Each turbine column is an interpolant in discharge. Shape-preserving cubic
+columns use Fritsch and Butland's interior slopes~@fritsch and clipped one-sided
+endpoint slopes~@moler. Write $f_j(q)$ for the resulting column at head $h_j$
+and $ell_j(h)$ for its piecewise-linear interpolation weight in head. Then
+$eta(q,h)=sum_j ell_j(h)f_j(q)$. At an interior head, only the two neighboring
+columns can have positive weight. A one-column table is independent of head.
+The same assembly applies to the discharge of a channel with reference-level
+columns. For running-unit equations that multiply an interpolant by the unit
+state, the off state evaluates the interpolant at a finite point in its
+running domain.
 
-$ w_i = lambda_i lambda_(i+1), quad r_i = lambda_i w_i, \
-  eta_j = sum_i E_(i j) lambda_i
-    + sum_i [A_(i j) r_i + B_(i j) (w_i - r_i)], quad
-  eta = sum_j mu_j eta_j. $ <eq:cubic>
+== Tunnel and outlet equations
 
-For segment width $delta q_i=q_(i+1)-q_i$, secant slope
-$d_(i j)=(E_(i+1,j)-E_(i j)) \/ delta q_i$ and original polynomial derivatives
-$m_(i j)^"left",m_(i j)^"right"$ at the cell's two endpoints, use
+For a tunnel with finite gate positions, binary selectors sum to one.
+The opening $b$, open state $o$, and resistance $K(b)$ are sums of the
+corresponding position values weighted by the selectors. The equations
 
-$ A_(i j) = delta q_i (m_(i j)^"left" - d_(i j)), quad
-  B_(i j) = delta q_i (d_(i j) - m_(i j)^"right"). $ <eq:hermitecoefficients>
+$ abs(Q) <= C o, quad o(H_v-H_w)=K(b)Q abs(Q) $
 
-On the active segment, the two correction terms are multiples of
-$lambda_i^2 lambda_(i+1)$ and $lambda_i lambda_(i+1)^2$. They vanish at the
-endpoints and adjust the derivatives to match the
-original slopes. The variables $w_i,r_i$ express the corrections through
-quadratic equalities. Setting $A=B=0$ gives bilinear interpolation.
-Each original cubic is re-expressed on its union-grid subcells, retaining the
-derivatives from that polynomial. Recalculating PCHIP slopes from the
-partition-point values would generally change the interpolant and is not
-performed. Endpoint derivatives are taken from within each selected cell,
-including the linear continuation outside its original discharge data.
-Restricting the curve's domain leaves its cubic slopes unchanged. We use the
-declared end secants for discharge outside the table and for head extrapolation
-where allowed.
-
-An off unit can have a network head outside its running table. A finite
-extension lets us evaluate the graph there. Its running head and efficiency
-limits are inactive, and $q=P=0$.
-
-Units with the same net-head variable and compatible table grids can share
-head weights. For each release interval, the same flow weights determine arrivals,
-environmental checks and terminal inventory. Channel responses use a
-piecewise-bilinear graph. The product equalities in @eq:cubic, @eq:power and
-@eq:arrival remain nonlinear.
-
-== Quadratic equations for tunnels and gates
-
-A binary direction variable separates positive and negative tunnel flow:
-
-$ Q = Q^+ - Q^-, quad 0 <= Q^+ <= C z, quad 0 <= Q^- <= C(1-z), \
-  S = (Q^+)^2 - (Q^-)^2, quad z in {0, 1}. $ <eq:signedloss>
-
-At $z=1$, flow is nonnegative and $Q^-=0$. At $z=0$, flow is nonpositive
-and $Q^+=0$. This gives $S=Q abs(Q)$ in either case. Directed outfalls use
-$S=Q^2$. Known head ordering can also fix the direction.
-
-For each finite gate position, a binary selector identifies whether that
-position is chosen. Exactly one selector is active, so $b$, the open state
-$o$ and the selected resistance $K(b)$ are weighted sums of known values.
-To impose the loss equation only when the gate is open, define
-$d_o=o(H_v-H_w)$. If $L<=H_v-H_w<=U$, this binary product is represented by
-
-$ L o <= d_o <= U o, quad
-  H_v - H_w - U(1-o) <= d_o <= H_v - H_w - L(1-o). $ <eq:binaryhull>
-
-These are the McCormick product inequalities~@mccormick, exact when one
-factor is binary. When $o=0$, @eq:binaryhull forces $d_o=0$. When $o=1$, it forces
-$d_o=H_v-H_w$. Adding $abs(Q)<=C o$ and $d_o=K(b)S$ gives the open and
-closed gate laws in @eq:tunnel and @eq:closed. The resistance assigned to
-the closed selector may be any finite value, since $S=0$ there. All the
-product equalities are quadratic.
-
-The outlet law also has a binary wet/dry branch for
-$ell=max(H-z^"crest",0)$. Its square root in @eq:outlets can be written
-using $r>=0$ and $r^2=ell$.
+combine @eq:tunnel and @eq:closed. A shut gate gives $Q=0$ and leaves the
+head difference free. For a directed outfall the discharge is nonnegative.
+A drying outlet uses $(H-z^"crest")_+$ for its effective depth in
+@eq:outlets. Flow-dependent river transfers use the interpolated fraction
+times the release, as in @eq:arrival.
 
 == Upper bounds for global optimization
 
-We bound variables using storage and equipment limits. Water balances
-propagate initial and terminal restrictions through the horizon to narrow
-these ranges. The bounds must hold for every admissible schedule.
+Water balance and equipment capacities bound the volumes that each reservoir
+can reach. For a storage segment with volumes in this domain, bound the residual
+$Z(v)-L(v)$ of an affine approximation $L$. The same residual bounds hold for
+the mean level minus the mean of $L$. The mean of $L$ depends linearly on the
+endpoint volumes. For a tunnel, bounding $K Q abs(Q)-alpha Q$ at endpoints and
+stationary points gives a pair of affine bounds on the head difference. The
+bounds cover every eligible opening and the permitted head differences of a
+shut gate.
 
-#block(breakable: false)[
-We omit unit and time indices in the following bounds.
-These strengthening rows apply only to generating modes. Pump rows retain
-the original bounded work equality @eq:pump, without applying generation
-supports to consumption.
-For a running generating unit with nonnegative $q h eta$, let $overline(e)$ bound its
-electrical efficiency. Then $p^"ub" (q,h)=gamma overline(e) q h eta(q,h)$
-is an upper bound on physical electrical power. It is polynomial within
-each interpolation cell even when @eq:power is implicit in $P$.
-Suppose a plane $a q+b h+c$ bounds this polynomial throughout the running
-domain, with #box[$b>=0$]. For a head lower bound $h_*$ valid in both operating
-states, the following inequality includes the off state:
+For a running unit let $q_l,q_u,h_l,h_u$ be bounds on discharge and net head.
+Let $h_"on"$ be the net head when the unit runs and zero otherwise. Let $w=q h$
+when running and $w=0$ when off. The product inequalities are
 
-$ P <= a q + b(h - h_*) + (c + b h_*) u. $ <eq:support>
-]
+$ w >= q_l h_"on"+ h_l q - q_l h_l u, quad
+  w >= q_u h_"on"+ h_u q - q_u h_u u,   w <= q_u h_"on"+ h_l q - q_u h_l u, quad
+  w <= q_l h_"on"+ h_u q - q_l h_u u. $
 
-When the unit runs, it reduces to $P<=a q+b h+c$. When it is off,
-$P=q=0$ and the right side is nonnegative. To establish $c$, we bound the
-residual $p^"ub"-a q-b h$ over every original interpolation cell.
-In a Bernstein representation of a polynomial on a box, the basis weights
-are nonnegative and sum to one, so its value cannot exceed its largest
-coefficient~@bernstein. Subdivision tightens this enclosure.
-The coefficient bound covers the whole cell. Fitting a plane at a few
-samples alone could miss a larger residual between them.
+When $u=1$ these are the McCormick inequalities~@mccormick. For example,
+$(q-q_l)(h-h_l)>=0$ gives the first lower bound. When $u=0$, both $q$ and
+$h_"on"$ are zero. Bounds on efficiency then convert the hydraulic-work bounds
+to bounds on electrical output or consumption. An upper bound on pump power
+per unit hydraulic work requires a positive lower bound on pump efficiency.
 
-A box containing the admissible running values of $q,h,eta$ has up to eight
-corners $(q_c,h_c,eta_c)$. The convex hull of a multilinear graph on a box
-is generated by its vertex values~@rikun. We couple these variables with weights on the
-corners. Exact binary-product inequalities, as in
-@eq:binaryhull, define $h_"on"=u h$ and $eta_"on"=u eta$.
-Nonnegative weights $z_c$ on the corners satisfy
+For a generating unit with a measured turbine curve, let $overline(e)$ bound
+the electrical efficiency. On the running domain, where hydraulic work and
+efficiency are nonnegative, $p^"ub"(q,h)=gamma overline(e) q h eta(q,h)$
+is an upper bound on power. It is polynomial within each interpolation cell.
+If $a q+b h+c$ bounds $p^"ub"$ throughout the domain, then
 
-$ sum_c z_c = u, quad sum_c q_c z_c = q, quad
-  sum_c h_c z_c = h_"on", quad sum_c eta_c z_c = eta_"on", \
-  gamma e_min sum_c q_c h_c eta_c z_c
-  <= P <= gamma e_max sum_c q_c h_c eta_c z_c. $ <eq:box>
+$ P <= a q+b h_"on"+c u. $ <eq:support>
 
-Here $e_min,e_max$ bound electrical efficiency over the power range.
-Their use assumes $q h eta>=0$, which follows from @eq:power for nonnegative
-power and positive electrical efficiency. Commitment alone does not imply
-$h>=0$: an idle unit with zero minimum power may have any head in its declared
-running domain. The corner box retains that domain, and bounds on $h_"on"$
-include both zero and any negative running heads.
-For any point in the box, multilinear interpolation weights reproduce its
-coordinates and the product $q h eta$. Hence the inequalities include every
-physical running point. When $u=0$, all corner weights vanish. The original
-efficiency and power equalities still determine the physical output.
-
-For a tabulated turbine, we can use its head knots $h_j$ and weights $mu_j$
-to bound power. Define $zeta_j=mu_j$ for a running unit and $zeta_j=0$ for
-an off unit through the following constraints:
-
-$ 0 <= zeta_j <= mu_j, quad sum_j zeta_j = u, quad
-  sum_j (h_j - h_1) zeta_j = h_"on" - h_1 u, \
-  P <= a q + sum_j c_j zeta_j. $ <eq:coordinatecuts>
-
-The coefficients $c_j$ are chosen so that the weighted expression bounds the
-polynomial upper bound $p^"ub"$, including its variation between head knots.
-The constraints give $zeta=mu$ when $u=1$, and $zeta=0$ when $u=0$ without
-fixing the head of an off unit. Discharge weights support analogous bounds
-along the other table axis. We may add further planes during the search after verifying each over its
-complete domain.
+The derivatives of $p^"ub"$ supply slopes $(a,b)$ at selected points. To set the
+intercept $c$, express $p^"ub"-a q-b h$ in the Bernstein basis on each cell.
+The basis weights are nonnegative and sum to one, so the largest coefficient
+bounds the entire polynomial from above~@bernstein. Subdividing a cell
+tightens the coefficient bound. Taking the maximum across all cells gives one
+intercept valid over the full running domain. The physical power equation
+still determines generation in the nonlinear model.
 
 #block(breakable: false)[
   #bibliography("references.bib", style: "ieee", title: "References")

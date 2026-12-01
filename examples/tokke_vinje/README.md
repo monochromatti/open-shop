@@ -9,17 +9,18 @@ Python. Source data and generated cases remain external to the package.
 From the package root:
 
 ```sh
-nix develop . -c python3 examples/tokke_vinje/fetch.py
-nix develop . -c python3 examples/tokke_vinje/import.py --hours 24 --output examples/tokke_vinje/generated
-./scripts/julia.sh -e 'using OpenSHOP; c=readcase("examples/tokke_vinje/generated/tokke_vinje_24h.json"); r=solve(c; time_limit=300.0); writejson("schedule.json", r)'
+nix develop .#data -c python3 examples/tokke_vinje/fetch.py
+nix develop .#data -c python3 examples/tokke_vinje/import.py --hours 24 --output examples/tokke_vinje/generated
+nix develop -c cargo run --release -p openshop --example schedule -- examples/tokke_vinje/generated/tokke_vinje_24h.json 60 > schedule.json
 ```
 
-The Nix shell supplies Python and PyYAML. Without Nix, use Python 3 with PyYAML
+The data shell supplies Git, Python and PyYAML. Without Nix, use Python 3 with PyYAML
 or Ruby/Psych; Git fetches and verifies the source revision. An existing checkout
 can be supplied with `--source /path/to/checkout`. The importer accepts `--start`,
 `--hours`, `--output` and `--profile operating|hydraulic`. The default operating
 profile includes the current source's seasonal hard release and storage rules;
-the hydraulic profile omits those rules. Input dates use UTC.
+the hydraulic profile omits those rules. Input dates use UTC. Generated JSON
+uses the Rust case schema, with storage in cubic metres.
 
 The reconstruction uses historical prices, scaled historical inflows and
 initial reservoir levels. Shared intakes and penstocks are explicit pressure
@@ -43,13 +44,13 @@ exclusions; consult it before interpreting a result as an operating schedule.
 Synthetic importer tests need no external data:
 
 ```sh
-python3 -m unittest discover -s examples/tokke_vinje -p 'test_*.py'
+nix develop .#data -c python3 -m unittest discover -s examples/tokke_vinje -p 'test_*.py'
 ```
 
 The optional integration check uses an external pinned checkout:
 
 ```sh
-python3 examples/tokke_vinje/test_import.py --source examples/tokke_vinje/data/tokke-vinje-watercourse
+nix develop .#data -c python3 examples/tokke_vinje/test_import.py --source examples/tokke_vinje/data/tokke-vinje-watercourse
 ```
 
 No explicit redistribution license was found in the pinned source revision.

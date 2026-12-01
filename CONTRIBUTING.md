@@ -1,43 +1,35 @@
 # Contributing
 
-Run the test suite before submitting a change:
+Use the pinned toolchain and native solver libraries in the Nix shell.
 
 ```sh
-./scripts/julia.sh -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
+nix develop
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run -p openshop
+cargo run -p openshop --example reservoir
+cargo run -p openshop --example schedule -- crates/openshop/examples/data/tabulated_cascade.json
 ```
 
-For changes to physical equations or numerical solvers, also consider an
-overnight [optimization fuzz campaign](docs/fuzzing.md). It saves exact synthetic
-inputs and solver diagnostics; it is separate from the per-PR suite.
-The [operational qualification campaign](docs/qualification.md) compares short
-budgets with longer searches and tests replanning after operating changes.
+CI runs the Rust checks on Ubuntu and macOS. Lean checks selected mathematical
+identities separately. See the [proof project](test/formal/README.md) and run
+`nix develop .#paper -c make -C paper` to rebuild the paper.
 
-Physical changes need an independent conservation or equation check, not only
-a test of the JuMP model that implements them. Solver changes should preserve
-the distinction between feasibility, finer replay and global bound quality.
-Record the case, control grid, solver version, limits and actual elapsed time
-when reporting a performance change.
+Keep equations together in numerical modules. Separate input conversion and
+serialization from model preparation and repeated numerical evaluation. Document
+units, array axes and numerical tolerances at public boundaries.
 
-Do not add external watercourse data without checking its redistribution terms.
+Test conservation, known solutions, invalid inputs and difficult cases through
+public operations. For solver comparisons, record the case, decision grid,
+solver version, requested allowance and actual elapsed time. Distinguish the
+time to a feasible schedule from objective improvement after that point. Keep
+experiment outputs outside the repository. The
+[optimization campaign](docs/testing.md) runs seeded stress tests and compares
+cold and warm replanning.
 
-## Julia and numerical code
+Run the [Tokke–Vinje importer tests](examples/tokke_vinje/README.md) when editing
+the data example. Keep upstream data external and check its redistribution
+terms before adding fixtures.
 
-Keep the equations visible, with documented units and array axes. Separate input
-conversion and result serialization from repeated numerical evaluation. Use
-concrete array storage and ordinary functions; introduce a type when it represents
-physical data, an operator or reusable numerical workspace.
-
-Keep related equations together. Extract a shared mathematical operation when it
-removes duplicated knowledge, rather than splitting calculations into preparation
-and processing layers. Document public methods with signatures, dimensions,
-mutation behavior and the distinction between convergence and feasibility.
-
-Refactors should preserve physical results and model semantics. Test conservation,
-known solutions, invalid inputs and difficult domains through public operations.
-Use kernel inference/allocation checks only where they protect a measured numerical
-property. Report compilation separately from warm timings, and do not describe a
-replay improvement as an end-to-end solver speedup.
-
-The [paper](paper/paper.typ) states the model and solution method. Update it
-when changing physical equations, interpolation or certificate scope. Keep
-experiment outputs outside the repository.
+Update the [user guide](docs/rust.md) when supported inputs or results change
+and the [paper](paper/paper.typ) when the mathematical model changes.

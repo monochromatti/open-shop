@@ -8,27 +8,14 @@ matters even when a solver closes the objective gap.
 
 The [paper](../paper/paper.pdf) gives the equations. The
 [Lean project](../test/formal/README.md) checks selected identities over the
-real numbers. Julia regression tests connect those statements to numerical
-examples. The Julia implementation, its translation through JuMP, and the
-solvers have not been formally verified.
+real numbers. Rust tests check numerical examples. The proofs cover the
+stated real-arithmetic assumptions. Floating-point evaluation and solver
+behavior are checked separately.
 
-Global search uses a numerical outer problem: each scalar equality `f(x)=b`
-is enclosed by `b−10⁻⁹ ≤ f(x) ≤ b+10⁻⁹` in its existing model coordinates.
-The solver's feasibility tolerance is `10⁻¹⁰`, below this explicit radius.
-These bands prevent microscopic inconsistencies between coupled floating-point
-curve graphs from being treated as an empty bounding problem. Every exact
-equality solution remains in its band, so a genuine upper bound over the
-outer problem also bounds the original equations. Lean checks this implication.
-The radius is a numerical relaxation, not a rigorous error bound for SCIP or
-for coefficient arithmetic. Returned schedules are independently reconstructed
-and checked against the original equations and operating restrictions.
-
-Local dispatch also checks prescribed-volume pressure states at both ends of
-each hydraulic cell, and unit equipment limits over the head range between
-those observations. The global cell-average power graph is an outer model for
-these additional restrictions. Its bounds remain enclosing; a returned schedule
-must pass the stronger physical checks. Neither the observations nor the
-head-range check prove that a continuous trajectory has no unobserved excursion.
+Dispatch checks pressure states at hydraulic vertices and checks equipment
+limits over the represented head range. Finer replay measures the change
+when the hydraulic and river-mixing grids are refined. These checks cannot
+bound excursions of an unmodeled continuous trajectory.
 See [instantaneous equipment limits](hydraulics.md#instantaneous-equipment-limits).
 
 Input validation does not promise a nonempty feasible set. Physical limits,
@@ -84,7 +71,7 @@ levels when intervening knots change the slope. Local evaluation uses segment
 slopes and normalized lengths; it never subtracts nearby potentials or uses a
 small-volume cutoff.
 
-The tabulated global graph uses exact piecewise-quadratic endpoint potentials.
+For a piecewise-linear level table, the endpoint potential is piecewise quadratic.
 It also imposes `H̄=Z(a)+D*(b-a)`, where `D` lies between half the minimum and half
 the maximum segment slope over the permitted storage range. At `a=b` this fixes
 the head, whereas the work equation alone reduces to `0=0`. Away from the
@@ -130,7 +117,7 @@ x=3-K\!\left(\frac{3+x}{2}\right)(x-1).
 ```
 
 The distinct values `x=1.5,2,2.5` all solve it. Every reference curve is passive
-and increasing in delta head. Lean verifies this counterexample; Julia evaluates
+and increasing in delta head. Lean verifies this counterexample and evaluates
 all three roots with zero hydraulic residual. Their admissibility as discrete
 roots does not make them the same continuous trajectory.
 This is adversarial synthetic input, not a calibrated channel: the strong decrease
@@ -165,7 +152,7 @@ nonnegative efficiency imply positive generating head. Commitment by itself
 does not. In particular, an idle unit can have negative head if its declared
 operating domain permits it.
 
-The global power envelope therefore retains the full running head interval.
+Any enclosing power bound must therefore retain the full running head interval.
 Its on-head moment uses bounds including zero and both ends of that interval.
 The four binary-product inequalities remain valid for signed heads. Rank-one
 corner weights reproduce `q h η` for signed head coordinates as well.
@@ -233,13 +220,17 @@ bound `U` imply that no feasible improvement exceeds `U-L`. MILP proposals and
 local stationary points supply no such upper bound. Tightening a relaxation is
 valid only if it retains every feasible point, including idle and off states.
 
-SCIP bounds, polynomial coefficient bounds and schedule checks use floating-point
-arithmetic and feasibility tolerances. Guard margins reduce rounding exposure;
-they are not directed-rounding proofs. `global_certificate` is a numerical gap
-certificate for the declared interval model and any stated fixed decisions.
-It is neither a Lean certificate of a solver result nor a bound on the optimum
-of the continuous physical system. Original-grid validation, finer replay and
-the global gap answer different questions. A schedule that passes physical
-acceptance but fails the stricter global representation check can still be
-returned for use. Its objective is not used as a lower bound for that global
-model, so no optimality gap or certificate is attached to it.
+The commitment proposal objective gives no global bound. The separate
+[objective-bound model](rust.md#objective-bounds) starts with linear
+inequalities enclosing storage levels, tunnel pressure drops and the product
+of discharge and running head. For measured units, Bernstein coefficients
+bound the difference between the generating power surface and each proposed
+plane over the entire discharge and head cell. The derivatives of the measured
+surface select the plane slopes. A second solve adds coupled hydraulic
+equations and algebraic forms of the measured curves. Its scaled nonlinear equality
+bands enclose the mathematical equations before numerical solver tolerances.
+The smaller of the available numerical bounds applies to the declared interval
+model at the same physical inputs and grids.
+Original-grid validation checks that model's restrictions. Finer replay
+compares the discretizations. The objective gap measures possible improvement
+within the declared interval model.
