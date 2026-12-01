@@ -5,7 +5,7 @@
 //! follow from conservation and the constitutive laws. No operating bound is
 //! imposed by clipping a physical state.
 
-use crate::{Error, Schedule, SchedulingProblem};
+use crate::{Error, Schedule, SchedulingProblem, deadline::Deadline};
 use nalgebra::{Const, DMatrix, DVector, U1};
 use num_dual::{DualNum, DualSVec64};
 use serde::{Deserialize, Serialize};
@@ -220,14 +220,14 @@ pub(crate) struct HydraulicState {
 struct Workspace<D> {
     head: Vec<D>,
     flow: Vec<D>,
-    columns: Vec<D>,
+    transfers: Vec<D>,
 }
 impl<D: DualNum<Primitive = f64> + Copy> Workspace<D> {
     fn new(p: &SchedulingProblem<'_>) -> Self {
         Self {
             head: vec![D::from(0.); p.topology.incidence.len() + p.case().system.boundaries.len()],
             flow: vec![D::from(0.); p.case().system.units.len()],
-            columns: Vec::with_capacity(p.routing.primary_columns + p.routing.transfers.len()),
+            transfers: Vec::new(),
         }
     }
 }
@@ -240,7 +240,7 @@ struct HydraulicStep<'a, 'b> {
     interval: usize,
     previous: &'a [f64],
     duration: f64,
-    columns: &'a [f64],
+    routing: StepRouting<'a>,
     pumps: Vec<usize>,
     resistance: Vec<Option<f64>>,
     scales: Vec<f64>,
@@ -248,10 +248,138 @@ struct HydraulicStep<'a, 'b> {
     nonnegative: Vec<usize>,
 }
 
-fn linear<D: DualNum<Primitive = f64> + Copy>(f: &crate::river::LinearForm, x: &[D]) -> D {
-    f.coefficients
-        .iter()
-        .fold(D::from(f.constant), |v, (&i, &a)| v + x[i] * a)
+/// Restrict the river equations to this step's unknown discharges. The
+/// remaining primary discharges are fixed during Newton's method.
+#[derive(Default)]
+struct Affine {
+    constant: f64,
+    coefficients: Vec<(usize, f64)>,
+}
+
+impl Affine {
+    fn value<D: DualNum<Primitive = f64> + Copy>(&self, x: &[D], transfers: &[D]) -> D {
+        self.coefficients
+            .iter()
+            .fold(D::from(self.constant), |sum, &(i, a)| {
+                sum + if i < x.len() {
+                    x[i]
+                } else {
+                    transfers[i - x.len()]
+                } * a
+            })
+    }
+}
+
+#[derive(Default)]
+struct StepRouting<'a> {
+    transfers: Vec<(&'a crate::river_transport::ReleaseFraction, Affine)>,
+    net: Vec<Affine>,
+    path: Vec<Vec<(f64, Affine)>>,
+}
+
+impl<'a> StepRouting<'a> {
+    fn new(
+        p: &'a SchedulingProblem<'_>,
+        interval: usize,
+        primary: &[f64],
+        unknowns: &[(usize, usize, f64)],
+        dimension: usize,
+    ) -> Self {
+        // Dependencies of each transfer precede it in the full routing graph.
+        // Visit only the ancestors of this step's balance and storage path.
+        let mut transfer = std::collections::BTreeMap::new();
+        let mut transfers = Vec::new();
+        let mut restrict = |form| {
+            restrict_flow(
+                form,
+                &p.routing,
+                primary,
+                unknowns,
+                dimension,
+                &mut transfer,
+                &mut transfers,
+            )
+        };
+        let net = p
+            .routing
+            .reservoir_net
+            .iter()
+            .map(|row| restrict(&row[interval]))
+            .collect();
+        let path = p
+            .routing
+            .storage_shape
+            .iter()
+            .map(|row| {
+                row[interval]
+                    .iter()
+                    .map(|(t, form)| (*t, restrict(form)))
+                    .collect()
+            })
+            .collect();
+        Self {
+            transfers,
+            net,
+            path,
+        }
+    }
+}
+
+/// Substitute fixed columns and retain the nonlinear transport chain in
+/// topological order. A transfer with no live inputs is evaluated just once.
+fn restrict_flow<'a>(
+    form: &crate::river::LinearForm,
+    routing: &'a crate::river::Routing,
+    primary: &[f64],
+    unknowns: &[(usize, usize, f64)],
+    dimension: usize,
+    resolved: &mut std::collections::BTreeMap<usize, (usize, f64)>,
+    transfers: &mut Vec<(&'a crate::river_transport::ReleaseFraction, Affine)>,
+) -> Affine {
+    let mut local = Affine {
+        constant: form.constant,
+        ..Default::default()
+    };
+    for (&i, &a) in &form.coefficients {
+        if i < routing.primary_columns {
+            if let Ok(k) = unknowns.binary_search_by_key(&i, |&(column, _, _)| column) {
+                let (_, j, scale) = unknowns[k];
+                local.coefficients.push((j, a * scale));
+            } else {
+                local.constant += a * primary[i];
+            }
+        } else {
+            let (j, value) = if let Some(&known) = resolved.get(&i) {
+                known
+            } else {
+                let transfer = &routing.transfers[i - routing.primary_columns];
+                let q = restrict_flow(
+                    &transfer.flow,
+                    routing,
+                    primary,
+                    unknowns,
+                    dimension,
+                    resolved,
+                    transfers,
+                );
+                let column = if q.coefficients.is_empty() {
+                    (usize::MAX, transfer.fraction.data(q.constant).value)
+                } else {
+                    let j = dimension + transfers.len();
+                    transfers.push((&*transfer.fraction, q));
+                    (j, 0.)
+                };
+                resolved.insert(i, column);
+                column
+            };
+            if j == usize::MAX {
+                local.constant += a * value;
+            } else {
+                local.coefficients.push((j, a));
+            }
+        }
+    }
+    local
 }
 
 impl HydraulicStep<'_, '_> {
@@ -270,35 +398,24 @@ impl HydraulicStep<'_, '_> {
     ) {
         let p = self.p;
         let (s, topology, routing) = (&p.case().system, &p.topology, &p.routing);
-        let (nr, nj, nt) = (s.reservoirs.len(), s.junctions.len(), p.mesh.dt.len());
+        let (nr, nj) = (s.reservoirs.len(), s.junctions.len());
         let nv = self.storage_count();
         let tunnel = nv + nj;
         let outlet = tunnel + s.tunnels.len();
         let pump = outlet + routing.outlets.len();
         let t = self.interval;
         let j = p.mesh.interval[t];
-        w.columns.clear();
-        w.columns.extend(self.columns.iter().map(|&v| D::from(v)));
         for (g, q) in w.flow.iter_mut().enumerate() {
             *q = D::from(self.controls.unit_flow[g][j]);
         }
         for (k, &g) in self.pumps.iter().enumerate() {
             w.flow[g] = x[pump + k] * self.scales[pump + k];
-            w.columns[g * nt + t] = w.flow[g];
         }
-        for e in 0..s.tunnels.len() {
-            w.columns[(s.units.len() + e) * nt + t] = x[tunnel + e] * self.scales[tunnel + e];
-        }
-        for k in 0..routing.outlets.len() {
-            w.columns[(s.units.len() + s.tunnels.len() + k) * nt + t] =
-                x[outlet + k] * self.scales[outlet + k];
-        }
-        // First-order lifting of the scalar transfer supplies its exact chain
-        // rule to Newton's Jacobian, including shared reference fluxes.
-        for transfer in &routing.transfers {
-            let q = linear(&transfer.flow, &w.columns);
-            let d = transfer.fraction.data(q.re());
-            w.columns.push((q - q.re()) * d.gradient[0] + d.value);
+        w.transfers.clear();
+        for (fraction, flow) in &self.routing.transfers {
+            let q = flow.value(x, &w.transfers);
+            let d = fraction.data(q.re());
+            w.transfers.push((q - q.re()) * d.gradient[0] + d.value);
         }
         for (r, reservoir) in s.reservoirs.iter().enumerate() {
             if nv == 0 {
@@ -306,11 +423,13 @@ impl HydraulicStep<'_, '_> {
                 w.head[r] = D::from(reservoir.level.trial_level(self.previous[r]));
             } else {
                 let after = x[r] * self.scales[r] + reservoir.storage.min;
-                let path = &routing.storage_shape[r][t];
+                let path = &self.routing.path[r];
                 let mut mean = D::from(0.);
                 for vertices in path.windows(2) {
-                    let volume = |v: &(f64, crate::river::LinearForm)| {
-                        after * v.0 + self.previous[r] * (1. - v.0) + linear(&v.1, &w.columns)
+                    let volume = |(fraction, correction): &(f64, Affine)| {
+                        after * *fraction
+                            + self.previous[r] * (1. - fraction)
+                            + correction.value(x, &w.transfers)
                     };
                     let a = volume(&vertices[0]);
                     let b = volume(&vertices[1]);
@@ -344,7 +463,7 @@ impl HydraulicStep<'_, '_> {
             }
             let row = if node < nr { node } else { nv + node - nr };
             if node < nr {
-                net += linear(&routing.reservoir_net[node][t], &w.columns);
+                net += self.routing.net[node].value(x, &w.transfers);
                 let change = x[node] * self.scales[node] + s.reservoirs[node].storage.min
                     - self.previous[node];
                 f[row] = (change / self.duration - net) / self.rows[row];
@@ -780,13 +899,29 @@ pub(crate) fn hydraulic_step(
         rows.push(scale);
         nonnegative.push(nr + nj + ne + p.routing.outlets.len() + k);
     }
+    let nt = p.mesh.dt.len();
+    let outlet = nr + nj + ne;
+    let pump = outlet + p.routing.outlets.len();
+    let unknowns: Vec<_> = pumps
+        .iter()
+        .enumerate()
+        .map(|(k, &g)| (g, pump + k))
+        .chain((0..ne).map(|e| (s.units.len() + e, nr + nj + e)))
+        .chain((0..p.routing.outlets.len()).map(|k| (s.units.len() + ne + k, outlet + k)))
+        .map(|(column, index)| (column * nt + interval, index, scales[index]))
+        .collect();
+    let routing = if duration == 0. {
+        StepRouting::default()
+    } else {
+        StepRouting::new(p, interval, columns, &unknowns, x.len())
+    };
     let step = HydraulicStep {
         p,
         controls,
         interval,
         previous,
         duration,
-        columns,
+        routing,
         pumps,
         resistance,
         scales,
@@ -824,10 +959,21 @@ impl SchedulingProblem<'_> {
         grid: &[f64],
         routing_grid: &[f64],
     ) -> Result<Schedule, Error> {
+        self.reconstruct_on_mesh_before(controls, grid, routing_grid, Deadline::default())
+    }
+
+    pub(crate) fn reconstruct_on_mesh_before(
+        &self,
+        controls: &Controls,
+        grid: &[f64],
+        routing_grid: &[f64],
+        deadline: Deadline,
+    ) -> Result<Schedule, Error> {
         if self.mesh.grid == grid && self.routing.mixing_grid == routing_grid {
-            self.reconstruct(controls)
+            self.reconstruct_before(controls, deadline)
         } else {
-            self.on_mesh(grid, routing_grid)?.reconstruct(controls)
+            self.on_mesh_before(grid, routing_grid, deadline)?
+                .reconstruct_before(controls, deadline)
         }
     }
 
@@ -867,6 +1013,15 @@ impl SchedulingProblem<'_> {
     /// The returned validation reports operating violations; reconstruction does
     /// not clip storage, heads, capacities or controls to make a schedule feasible.
     pub fn reconstruct(&self, controls: &Controls) -> Result<Schedule, Error> {
+        self.reconstruct_before(controls, Deadline::default())
+    }
+
+    pub(crate) fn reconstruct_before(
+        &self,
+        controls: &Controls,
+        deadline: Deadline,
+    ) -> Result<Schedule, Error> {
+        deadline.check()?;
         controls.validate(self)?;
         let s = &self.case().system;
         let nt = self.mesh.dt.len();
@@ -913,6 +1068,7 @@ impl SchedulingProblem<'_> {
         let mut reference = None;
         let mut junctions = vec![vec![0.; nt]; s.junctions.len()];
         for t in 0..nt {
+            deadline.check()?;
             let state = hydraulic_step(
                 self,
                 controls,
@@ -944,6 +1100,7 @@ impl SchedulingProblem<'_> {
             previous.clone_from(&state.storage);
             reference = Some(state);
         }
+        deadline.check()?;
         let mut physical = crate::trajectory::evaluate(
             self,
             schedule,
@@ -951,6 +1108,7 @@ impl SchedulingProblem<'_> {
             controls.reserve_capacity.as_ref(),
             1e-7,
         )?;
+        deadline.check()?;
         self.routing.complete_columns(&mut columns);
         let points = self
             .operating_points
@@ -958,6 +1116,7 @@ impl SchedulingProblem<'_> {
         let excess = points.residual(self, &physical)?;
         physical.validation.operating_limits = physical.validation.operating_limits.max(excess);
         physical.validation.feasible &= excess <= 1e-7;
+        deadline.check()?;
         Ok(physical)
     }
 }

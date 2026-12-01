@@ -3,6 +3,7 @@
 //! The differences are numerical convergence estimates, not rigorous bounds on
 //! continuous-time error. Physical feasibility is checked on the finer replay.
 
+use crate::deadline::Deadline;
 use crate::{Error, Schedule, SchedulingProblem};
 use serde::{Deserialize, Serialize};
 
@@ -206,9 +207,10 @@ impl SchedulingProblem<'_> {
         &self,
         schedule: &Schedule,
         accuracy: &TimeAccuracy,
+        deadline: Deadline,
     ) -> Result<Vec<f64>, Error> {
         let grid = bisect(&schedule.grid);
-        let fine = self.on_mesh(&grid, &schedule.routing_grid)?;
+        let fine = self.on_mesh_before(&grid, &schedule.routing_grid, deadline)?;
         let controls = schedule.controls()?;
         let point = crate::commitment::Proposal::from_schedule(self, schedule)?;
         let initial = point.on_grid(&grid)?;
@@ -231,7 +233,7 @@ impl SchedulingProblem<'_> {
         let cells = crate::time_discretization::TimeDiscretization::new(&schedule.grid, &grid)?;
         let mut defects = vec![0.; schedule.grid.len() - 1];
         for (t, children) in cells.cells.iter().enumerate() {
-            columns.copy_from_slice(&base);
+            deadline.check()?;
             let mut previous: Vec<_> = schedule.storage.iter().map(|row| row[t]).collect();
             let mut energy = 0.;
             for k in children.clone() {
@@ -273,6 +275,12 @@ impl SchedulingProblem<'_> {
                     defects[t] = defects[t].max(volume / (accuracy.absolute_storage / 10.));
                 }
                 previous = state.storage;
+            }
+            // Only these two intervals can have changed in the local solve.
+            for k in children.clone() {
+                for i in (k..fine.routing.primary_columns).step_by(nt) {
+                    columns[i] = base[i];
+                }
             }
             if defects[t].is_infinite() {
                 continue;
@@ -322,7 +330,17 @@ impl SchedulingProblem<'_> {
         schedule: &Schedule,
         accuracy: &TimeAccuracy,
     ) -> Result<(Schedule, TimeIntegrationError), Error> {
+        self.replay_before(schedule, accuracy, Deadline::default())
+    }
+
+    pub(crate) fn replay_before(
+        &self,
+        schedule: &Schedule,
+        accuracy: &TimeAccuracy,
+        deadline: Deadline,
+    ) -> Result<(Schedule, TimeIntegrationError), Error> {
         accuracy.validate()?;
+        deadline.check()?;
         let mesh =
             crate::time_discretization::TimeDiscretization::new(&self.case().grid, &schedule.grid)?;
         let s = &self.case().system;
@@ -361,14 +379,14 @@ impl SchedulingProblem<'_> {
             bisect(&schedule.routing_grid)
         };
         let controls = self.held_controls(schedule, &mesh)?;
-        let problem = self.on_mesh(&grid, &mixing)?;
-        let replay = problem.reconstruct(&controls)?;
+        let problem = self.on_mesh_before(&grid, &mixing, deadline)?;
+        let replay = problem.reconstruct_before(&controls, deadline)?;
         let mut error = TimeIntegrationError::between(self.case(), schedule, &replay, accuracy)?;
         if !mixing.is_empty() {
             // Isolate river-mixing error so it cannot cancel a hydraulic error.
             let transport = self
-                .on_mesh(&schedule.grid, &mixing)?
-                .reconstruct(&controls)?;
+                .on_mesh_before(&schedule.grid, &mixing, deadline)?
+                .reconstruct_before(&controls, deadline)?;
             let transport_error =
                 TimeIntegrationError::between(self.case(), schedule, &transport, accuracy)?;
             for (a, b) in error
@@ -404,6 +422,7 @@ impl SchedulingProblem<'_> {
                 .max(transport_error.objective_difference);
             error.normalized_max = error.normalized_max.max(transport_error.normalized_max);
         }
+        deadline.check()?;
         Ok((replay, error))
     }
 }
@@ -449,6 +468,11 @@ mod tests {
         assert_eq!(error.storage_difference, vec![0.]);
         assert_eq!(error.level_difference, vec![0.]);
         assert_eq!(error.objective_difference, 0.);
+        let expired = Deadline::after(std::time::Instant::now(), 0.);
+        assert!(matches!(
+            problem.replay_before(&schedule, &TimeAccuracy::default(), expired),
+            Err(Error::Solver(_))
+        ));
         for value in [0., -1., f64::NAN, f64::INFINITY] {
             let accuracy = TimeAccuracy {
                 level: value,

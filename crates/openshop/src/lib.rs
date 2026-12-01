@@ -7,6 +7,7 @@
 mod commitment;
 mod constitutive;
 mod curve;
+mod deadline;
 mod dispatch;
 mod economics;
 mod flow_requirements;
@@ -92,6 +93,8 @@ impl From<oximo::ModelError> for Error {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SolveOptions {
+    /// Wall-clock solve allowance in seconds, including hydraulic replay.
+    /// Numerical work checks the deadline at points where it can stop safely.
     pub time_limit: f64,
     pub max_iterations: i32,
     pub tolerance: f64,

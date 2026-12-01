@@ -1,5 +1,6 @@
 //! Nonlinear dispatch and independent evaluation of its physical equations.
 
+use crate::deadline::Deadline;
 use crate::dispatch::{DispatchObjective, build_dispatch};
 use crate::trajectory::{Schedule, Validation};
 use crate::{
@@ -81,9 +82,27 @@ impl<'a> SchedulingProblem<'a> {
         grid: &[f64],
         mixing_grid: &[f64],
     ) -> Result<SchedulingProblem<'_>, Error> {
+        self.on_mesh_before(grid, mixing_grid, Deadline::default())
+    }
+
+    pub(crate) fn on_mesh_before(
+        &self,
+        grid: &[f64],
+        mixing_grid: &[f64],
+        deadline: Deadline,
+    ) -> Result<SchedulingProblem<'_>, Error> {
+        deadline.check()?;
         let case = self.case();
         let mesh = crate::time_discretization::TimeDiscretization::new(&case.grid, grid)?;
-        let routing = Routing::new(case, &self.topology, &self.operating, &mesh, mixing_grid)?;
+        let routing = Routing::new_before(
+            case,
+            &self.topology,
+            &self.operating,
+            &mesh,
+            mixing_grid,
+            deadline,
+        )?;
+        deadline.check()?;
         let observations =
             crate::flow_requirements::FlowEquations::new(case, &routing, &self.operating, &mesh)?;
         let level_windows = crate::level_windows::LevelEquations::new(case, &routing, &mesh)?;
@@ -152,7 +171,8 @@ impl<'a> SchedulingProblem<'a> {
     ) -> Result<Schedule, Error> {
         options.validate()?;
         let started = Instant::now();
-        let mut physical = self.reconstruct(controls)?;
+        let deadline = Deadline::after(started, options.time_limit);
+        let mut physical = self.reconstruct_before(controls, deadline)?;
         let start = crate::commitment::Proposal::from_schedule(self, &physical)?;
         let mut budget = options.clone();
         budget.time_limit -= started.elapsed().as_secs_f64();
@@ -165,6 +185,7 @@ impl<'a> SchedulingProblem<'a> {
             Some(&start),
             &budget,
             Backend::Ipopt,
+            deadline,
         )?;
         Ok(refined)
     }
@@ -178,20 +199,21 @@ impl<'a> SchedulingProblem<'a> {
     ) -> Result<Schedule, Error> {
         options.validate()?;
         let started = Instant::now();
+        let deadline = Deadline::after(started, options.time_limit);
         let mut reference = match (initial, initial_mesh) {
             (Some(controls), Some((grid, routing_grid))) => {
-                match self.reconstruct_on_mesh(controls, grid, routing_grid) {
+                match self.reconstruct_on_mesh_before(controls, grid, routing_grid, deadline) {
                     Ok(schedule) => Some(schedule),
                     // Forecast and operating changes can invalidate a warm start.
                     Err(Error::Input(_) | Error::Solver(_)) => None,
                     Err(error) => return Err(error),
                 }
             }
-            (Some(controls), None) => Some(self.reconstruct(controls)?),
+            (Some(controls), None) => Some(self.reconstruct_before(controls, deadline)?),
             (None, _) => None,
         };
         if let Some(schedule) = reference.as_mut().filter(|s| s.validation.feasible) {
-            match self.validate_replay(schedule, &options.time_accuracy) {
+            match self.replay_before(schedule, &options.time_accuracy, deadline) {
                 Ok((fine, error)) => {
                     schedule.validation.feasible = fine.validation.feasible && error.converged();
                     schedule.time_error = Some(error);
@@ -268,6 +290,7 @@ impl<'a> SchedulingProblem<'a> {
                 physical_start.as_ref().or(Some(&proposal)),
                 &budget,
                 backend,
+                deadline,
             ) {
                 Ok(result) => result,
                 Err(error @ Error::Solver(_)) => {
@@ -341,6 +364,7 @@ impl<'a> SchedulingProblem<'a> {
                         None,
                         &budget,
                         backend,
+                        deadline,
                     );
                 }
             }
@@ -361,12 +385,17 @@ impl<'a> SchedulingProblem<'a> {
             let start = crate::commitment::Proposal::from_schedule(self, &result)?;
             let mut budget = options.clone();
             budget.time_limit = remaining;
-            let refined =
-                match self.dispatch(start.controls.clone(), Some(&start), &budget, backend) {
-                    Ok(refined) => refined,
-                    Err(Error::Solver(_)) if result.validation.feasible => return Ok(result),
-                    Err(error) => return Err(error),
-                };
+            let refined = match self.dispatch(
+                start.controls.clone(),
+                Some(&start),
+                &budget,
+                backend,
+                deadline,
+            ) {
+                Ok(refined) => refined,
+                Err(Error::Solver(_)) if result.validation.feasible => return Ok(result),
+                Err(error) => return Err(error),
+            };
             if refined.validation.feasible
                 && (!result.validation.feasible || refined.objective >= result.objective)
             {
@@ -384,29 +413,31 @@ impl SchedulingProblem<'_> {
         start: Option<&crate::commitment::Proposal>,
         options: &SolveOptions,
         backend: Backend,
+        deadline: Deadline,
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
         let mut mesh = start
             .filter(|p| p.grid != self.mesh.grid || p.routing_grid != self.routing.mixing_grid)
-            .map(|p| self.on_mesh(&p.grid, &p.routing_grid))
+            .map(|p| self.on_mesh_before(&p.grid, &p.routing_grid, deadline))
             .transpose()?;
         let mut warm = None;
         let mut current: Option<Schedule> = None;
         let mut best: Option<Schedule> = None;
         let mut last = None;
         let mut polished = false;
-        loop {
+        let outcome = (|| loop {
+            deadline.check()?;
             let problem = mesh.as_ref().unwrap_or(self);
             let mut budget = options.clone();
             budget.time_limit -= started.elapsed().as_secs_f64();
             let restoring = current.is_none();
             if restoring {
                 if budget.time_limit <= 0.01 {
-                    return best.or(last).ok_or_else(|| Error::Solver("dispatch time allowance expired before a physical trajectory was available".into()));
+                    return best.take().or(last.take()).ok_or_else(|| Error::Solver("dispatch time allowance expired before a physical trajectory was available".into()));
                 }
                 let initial = warm.as_ref().or(start);
                 let physical = if let Some(point) = initial {
-                    match problem.reconstruct(&point.physical_controls(problem)?) {
+                    match problem.reconstruct_before(&point.physical_controls(problem)?, deadline) {
                         Ok(s) => Some(s),
                         Err(Error::Input(_) | Error::Solver(_)) => None,
                         Err(error) => return Err(error),
@@ -434,6 +465,7 @@ impl SchedulingProblem<'_> {
                             &trial,
                             backend,
                             DispatchObjective::Revenue,
+                            deadline,
                         ) {
                             Ok(result) if result.validation.feasible => Some(result),
                             Ok(_) | Err(Error::Solver(_)) => None,
@@ -457,9 +489,10 @@ impl SchedulingProblem<'_> {
                         &budget,
                         backend,
                         DispatchObjective::FlowDistance,
+                        deadline,
                     ) {
                         Ok(restored) => restored,
-                        Err(Error::Solver(_)) if best.is_some() => return Ok(best.unwrap()),
+                        Err(Error::Solver(_)) if best.is_some() => return Ok(best.take().unwrap()),
                         Err(error) => return Err(error),
                     };
                     let remaining = options.time_limit - started.elapsed().as_secs_f64();
@@ -469,7 +502,9 @@ impl SchedulingProblem<'_> {
                                 && restored.objective < target.objective
                                 && remaining > 0.01 =>
                         {
-                            problem.restore_on_segment(restored, target, &controls, remaining)?
+                            problem.restore_on_segment(
+                                restored, target, &controls, remaining, deadline,
+                            )?
                         }
                         _ => restored,
                     };
@@ -479,7 +514,7 @@ impl SchedulingProblem<'_> {
                 };
             }
             let Some(mut result) = current.take() else {
-                return best.or(last).ok_or_else(|| {
+                return best.take().or(last.take()).ok_or_else(|| {
                     Error::Solver("dispatch time allowance expired during reconstruction".into())
                 });
             };
@@ -490,7 +525,7 @@ impl SchedulingProblem<'_> {
             if result.validation.water_balance > tolerance
                 || result.validation.pressure_balance > 100. * tolerance
             {
-                return Ok(best.unwrap_or(result));
+                return Ok(best.take().unwrap_or(result));
             }
             if !result.validation.feasible
                 && !restoring
@@ -504,18 +539,23 @@ impl SchedulingProblem<'_> {
                 last = Some(result);
                 continue;
             }
-            let replay = match problem.validate_replay(&result, &options.time_accuracy) {
+            let replay = match problem.replay_before(&result, &options.time_accuracy, deadline) {
                 Ok((fine, error)) => {
                     let converged =
                         result.validation.feasible && fine.validation.feasible && error.converged();
                     if !result.validation.feasible && !fine.validation.feasible && error.converged()
                     {
-                        return Ok(best.unwrap_or(result));
+                        return Ok(best.take().unwrap_or(result));
                     }
                     result.time_error = Some(error);
                     Some((fine, converged))
                 }
                 Err(Error::Solver(_)) => None,
+                Err(Error::Input(_)) => {
+                    // This trajectory came from the optimizer. A point outside
+                    // the domain of replay leaves the verified plan available.
+                    return Err(Error::Solver("nonlinear iterate cannot be replayed".into()));
+                }
                 Err(error) => return Err(error),
             };
             let converged = replay.as_ref().is_some_and(|(_, converged)| *converged);
@@ -533,7 +573,7 @@ impl SchedulingProblem<'_> {
                 if budget.time_limit <= 0.01
                     || (polished && (!improved || matches!(result.solver_status, Some(0 | 1))))
                 {
-                    return Ok(best.unwrap());
+                    return Ok(best.take().unwrap());
                 }
                 let point = crate::commitment::Proposal::from_schedule(problem, &result)?;
                 // Revenue solves yield checkpoints while time remains to
@@ -545,9 +585,10 @@ impl SchedulingProblem<'_> {
                     &budget,
                     backend,
                     DispatchObjective::Revenue,
+                    deadline,
                 ) {
                     Ok(s) => Some(s),
-                    Err(Error::Solver(_)) => return Ok(best.unwrap()),
+                    Err(Error::Solver(_)) => return Ok(best.take().unwrap()),
                     Err(error) => return Err(error),
                 };
                 polished = true;
@@ -556,20 +597,23 @@ impl SchedulingProblem<'_> {
             // A finite-grid solution is not an accepted time trajectory until
             // the independently finer physics and numerical comparison pass.
             result.validation.feasible = false;
-            if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
-                return Ok(best.unwrap_or(result));
+            if deadline.check().is_err()
+                || options.time_limit - started.elapsed().as_secs_f64() <= 0.01
+            {
+                return Ok(best.take().unwrap_or(result));
             }
             if polished && let Some((fine, _)) = &replay {
                 // Carry a revenue solution onto the mesh on which it was just
                 // tested. Operating limits may need a correction on that mesh.
                 warm = Some(crate::commitment::Proposal::from_schedule(problem, fine)?);
-                mesh = Some(self.on_mesh(&fine.grid, &fine.routing_grid)?);
+                mesh = Some(self.on_mesh_before(&fine.grid, &fine.routing_grid, deadline)?);
                 last = Some(result);
                 polished = false;
                 continue;
             }
             let mut grid = if result.time_error.as_ref().is_some_and(|e| !e.converged()) {
-                let defects = problem.hydraulic_defects(&result, &options.time_accuracy)?;
+                let defects =
+                    problem.hydraulic_defects(&result, &options.time_accuracy, deadline)?;
                 crate::time_integration::bulk_refined_grid(&result.grid, &defects)
             } else {
                 crate::time_integration::bisect(&result.grid)
@@ -578,8 +622,8 @@ impl SchedulingProblem<'_> {
             if !mixing.is_empty() && result.time_error.as_ref().is_some_and(|e| !e.converged()) {
                 let finer_mixing = crate::time_integration::bisect(&mixing);
                 let transport = self
-                    .on_mesh(&result.grid, &finer_mixing)?
-                    .reconstruct(&result.controls()?);
+                    .on_mesh_before(&result.grid, &finer_mixing, deadline)?
+                    .reconstruct_before(&result.controls()?, deadline);
                 match transport {
                     Ok(transport) => {
                         let error = crate::TimeIntegrationError::between(
@@ -603,15 +647,19 @@ impl SchedulingProblem<'_> {
                 grid = crate::time_integration::bisect(&result.grid);
             }
             if grid == result.grid && mixing == result.routing_grid {
-                return Ok(best.unwrap_or(result));
+                return Ok(best.take().unwrap_or(result));
             }
             let initial = replay.as_ref().map_or(&result, |(fine, _)| fine);
             warm = Some(crate::commitment::Proposal::from_schedule(
                 problem, initial,
             )?);
-            mesh = Some(self.on_mesh(&grid, &mixing)?);
+            mesh = Some(self.on_mesh_before(&grid, &mixing, deadline)?);
             last = Some(result);
             polished = false;
+        })();
+        match outcome {
+            Err(Error::Solver(_)) if best.is_some() => Ok(best.unwrap()),
+            outcome => outcome,
         }
     }
 
@@ -625,6 +673,7 @@ impl SchedulingProblem<'_> {
         target: &Schedule,
         choices: &crate::commitment::DiscreteControls,
         seconds: f64,
+        deadline: Deadline,
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
         let from = best.controls()?;
@@ -634,7 +683,10 @@ impl SchedulingProblem<'_> {
         }
         let mut controls = to.clone();
         let mut bracket = (0., 1.);
-        while bracket.1 - bracket.0 > 1e-3 && started.elapsed().as_secs_f64() < seconds {
+        while bracket.1 - bracket.0 > 1e-3
+            && started.elapsed().as_secs_f64() < seconds
+            && deadline.check().is_ok()
+        {
             let step = (bracket.0 + bracket.1) * 0.5;
             for (trial, base, target) in [
                 (&mut controls.unit_flow, &from.unit_flow, &to.unit_flow),
@@ -650,7 +702,7 @@ impl SchedulingProblem<'_> {
                     }
                 }
             }
-            match self.reconstruct(&controls) {
+            match self.reconstruct_before(&controls, deadline) {
                 Ok(s)
                     if s.validation.feasible
                         && crate::commitment::Proposal::from_schedule(self, &s)?.controls
@@ -675,6 +727,7 @@ impl SchedulingProblem<'_> {
         options: &SolveOptions,
         backend: Backend,
         objective: DispatchObjective,
+        deadline: Deadline,
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
         let initial = start.map(|s| s.on_grid(&self.mesh.grid)).transpose()?;
@@ -707,6 +760,7 @@ impl SchedulingProblem<'_> {
                 return best_trial.or(last).ok_or_else(|| Error::Solver(
                     "nonlinear dispatch exceeded its time allowance before producing a trial point".into()));
             }
+            deadline.check()?;
             let result = self.dispatch_on_points(
                 controls.clone(),
                 warm.as_ref().or(start),
@@ -714,6 +768,7 @@ impl SchedulingProblem<'_> {
                 &budget,
                 backend,
                 objective,
+                deadline,
             )?;
             let tolerance = options.tolerance.max(1e-7);
             if objective == DispatchObjective::Revenue
@@ -759,6 +814,7 @@ impl SchedulingProblem<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_on_points(
         &self,
         controls: crate::commitment::DiscreteControls,
@@ -767,9 +823,16 @@ impl SchedulingProblem<'_> {
         options: &SolveOptions,
         backend: Backend,
         objective: DispatchObjective,
+        deadline: Deadline,
     ) -> Result<Schedule, Error> {
+        deadline.check()?;
         let crate::dispatch::Dispatch { problem, variables } =
-            build_dispatch(self, &controls, start, points, objective, backend)?;
+            build_dispatch(self, &controls, start, points, objective, backend, deadline)?;
+        let mut budget = options.clone();
+        budget.time_limit = options.time_limit.min(deadline.remaining());
+        if budget.time_limit <= 0. {
+            return Err(Error::Solver("solve time allowance expired".into()));
+        }
         let termination = match objective {
             DispatchObjective::Revenue => nlp::Termination::Optimality,
             DispatchObjective::FlowDistance => nlp::Termination::Feasibility,
@@ -777,7 +840,7 @@ impl SchedulingProblem<'_> {
         let mut verified: Option<Schedule> = None;
         let mut check = |x: &[f64]| {
             if let Ok(schedule) =
-                self.reconstruct_iterate(&variables, &controls, x, options.tolerance)
+                self.reconstruct_iterate(&variables, &controls, x, options.tolerance, deadline)
                 && schedule.validation.feasible
                 && (controls.river_on.is_empty()
                     || crate::commitment::Proposal::from_schedule(self, &schedule)
@@ -794,11 +857,17 @@ impl SchedulingProblem<'_> {
                 false
             }
         };
-        let point = nlp::solve(problem, options, backend, termination, Some(&mut check))?;
+        let point = nlp::solve(problem, &budget, backend, termination, Some(&mut check))?;
         let mut schedule = match (verified, termination) {
             (Some(s), nlp::Termination::Feasibility) => s,
             (best, _) => {
-                match self.reconstruct_iterate(&variables, &controls, &point.x, options.tolerance) {
+                match self.reconstruct_iterate(
+                    &variables,
+                    &controls,
+                    &point.x,
+                    options.tolerance,
+                    deadline,
+                ) {
                     Ok(s)
                         if s.validation.feasible
                             && best.as_ref().is_none_or(|b| s.objective >= b.objective) =>
@@ -821,7 +890,9 @@ impl SchedulingProblem<'_> {
         controls: &crate::commitment::DiscreteControls,
         x: &[f64],
         tolerance: f64,
+        deadline: Deadline,
     ) -> Result<Schedule, Error> {
+        deadline.check()?;
         let (case, routing) = (self.case(), &self.routing);
         let storage = dispatch
             .storage
@@ -953,7 +1024,7 @@ impl SchedulingProblem<'_> {
             reserve_capacity.as_ref(),
             tolerance.max(1e-7),
         )?;
-        match self.reconstruct(&schedule.controls()?) {
+        match self.reconstruct_before(&schedule.controls()?, deadline) {
             Ok(physical) => Ok(physical),
             Err(Error::Solver(_) | Error::Input(_)) => {
                 schedule.validation.feasible = false;
@@ -2041,7 +2112,7 @@ mod tests {
             tunnel_opening: vec![],
         };
         let options = SolveOptions {
-            time_limit: 1e-6,
+            time_limit: 0.009,
             ..Default::default()
         };
         let feasible = SchedulingProblem::new(&case)
