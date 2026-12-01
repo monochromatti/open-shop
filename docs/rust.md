@@ -143,8 +143,10 @@ along each tunnel and the power available to each unit. For measured turbines,
 affine power bounds enclose whole interpolation cells. Both passes charge
 priced targets and river operating costs. The linear pass encloses the
 reservoir levels used in priced targets and uses actual gate limits to bound
-withdrawals at head-independent river outlets. With time remaining,
-SCIP adds the nonlinear pressure, storage, river and conversion equations and can branch on continuous variable ranges.
+withdrawals at head-independent river outlets. It propagates discharge bounds
+downstream and encloses nonlinear river transfers on those narrower ranges.
+With time remaining, SCIP adds the nonlinear pressure, storage, river and
+conversion equations and can branch on continuous variable ranges.
 Reserve activation uses the station tailwater and the same machine conversion
 laws as nominal dispatch. A flow-dependent release uses one discharge variable
 for all of its travel-time curves. Storage volumes at changes in river inflow

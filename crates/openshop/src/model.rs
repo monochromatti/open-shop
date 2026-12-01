@@ -13,6 +13,16 @@ pub struct Bounds {
 }
 
 impl Bounds {
+    /// Enclose interval addition with an outward-rounded scalar product.
+    pub(crate) fn add_scaled(self, scale: f64, other: Self) -> Self {
+        let first = scale * other.min;
+        let last = scale * other.max;
+        Self::new(
+            (self.min + first.min(last).next_down()).next_down(),
+            (self.max + first.max(last).next_up()).next_up(),
+        )
+    }
+
     pub fn new(min: f64, max: f64) -> Self {
         Self { min, max }
     }

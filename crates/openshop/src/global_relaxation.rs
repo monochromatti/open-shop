@@ -409,23 +409,6 @@ impl StorageDomains {
         let nt = mesh.dt.len();
         let system = &problem.case.system;
         let routing = &problem.routing;
-        // Each operation rounds outwards so cancellation in a large flow
-        // through a small reservoir cannot shrink the enclosing interval.
-        let add = |b: Bounds, a: f64, x: Bounds| {
-            let first = a * x.min;
-            let last = a * x.max;
-            Bounds::new(
-                (b.min + first.min(last).next_down()).next_down(),
-                (b.max + first.max(last).next_up()).next_up(),
-            )
-        };
-        let enclose = |form: &crate::river::LinearForm| {
-            form.coefficients
-                .iter()
-                .fold(Bounds::new(form.constant, form.constant), |b, (&i, &a)| {
-                    add(b, a, flow[i])
-                })
-        };
         let mut vertex = Vec::with_capacity(system.reservoirs.len());
         let mut cell = Vec::with_capacity(system.reservoirs.len());
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
@@ -443,18 +426,19 @@ impl StorageDomains {
             let delta: Vec<_> = (0..nt)
                 .map(|t| {
                     let inflow = limits.inflow[mesh.interval[t]];
-                    let mut net = enclose(&routing.reservoir_net[r][t]);
-                    net = add(net, 1., Bounds::new(inflow, inflow));
+                    let mut net = routing.reservoir_net[r][t]
+                        .bounds(flow)
+                        .add_scaled(1., Bounds::new(inflow, inflow));
                     for &(g, sign) in &problem.topology.incidence[r] {
                         let value = flow[g * nt + t];
-                        net = add(net, sign, value);
+                        net = net.add_scaled(sign, value);
                     }
                     for &(e, sign) in &problem.topology.tunnel_incidence[r] {
                         let value = flow[(system.units.len() + e) * nt + t];
-                        net = add(net, sign, value);
+                        net = net.add_scaled(sign, value);
                     }
                     let seconds = mesh.dt[t] * 3600.;
-                    add(Bounds::new(-pad, pad), seconds, net)
+                    Bounds::new(-pad, pad).add_scaled(seconds, net)
                 })
                 .collect();
             for t in 0..nt {
@@ -483,8 +467,10 @@ impl StorageDomains {
                     let bounds = routing.storage_shape[r][t].iter().fold(
                         Bounds::new(f64::INFINITY, f64::NEG_INFINITY),
                         |range, (fraction, correction)| {
-                            let sample =
-                                add(add(enclose(correction), 1. - fraction, a), *fraction, b);
+                            let sample = correction
+                                .bounds(flow)
+                                .add_scaled(1. - fraction, a)
+                                .add_scaled(*fraction, b);
                             Bounds::new(range.min.min(sample.min), range.max.max(sample.max))
                         },
                     );

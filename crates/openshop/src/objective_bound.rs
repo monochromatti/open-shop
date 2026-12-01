@@ -435,18 +435,40 @@ impl SchedulingProblem<'_> {
         let mut partition = zero;
         for (k, equation) in routing.transfers.iter().enumerate() {
             let fraction = transfer[[k]];
-            let Bounds { max, .. } = equation.fraction.affine_residual_bounds(0.);
-            constraint!(model, fraction <= max / flow_scale);
+            let law = &equation.fraction;
+            let reference = Bounds::new(law.references[0], *law.references.last().unwrap());
+            // An upstream transfer already has a flow enclosure when it enters
+            // the next partition. Bound the local quadratic flux on that range.
+            let reachable = equation.flow.bounds(&column_bounds);
+            let domain = Bounds::new(
+                reachable.min.max(reference.min),
+                reachable.max.min(reference.max),
+            );
+            let domain = if domain.min <= domain.max {
+                domain
+            } else {
+                reference
+            };
+            // Match the residual allowance in the scaled nonlinear transport law.
+            let pad = 1e-9 * reference.max.max(1.);
+            let range = law.affine_residual_bounds_on(0., domain);
+            let range = Bounds::new((range.min - pad).max(0.), range.max + pad);
+            model.set_bounds(fraction, range.min / flow_scale, range.max / flow_scale)?;
+            let release = linear_expression(&equation.flow, &columns, zero);
+            if domain.max > domain.min {
+                let slope = (law.data(domain.max).value - law.data(domain.min).value)
+                    / (domain.max - domain.min);
+                let residual = fraction - release * (slope / flow_scale);
+                let error = law.affine_residual_bounds_on(slope, domain);
+                constraint!(model, (error.min - pad) / flow_scale <= residual <= (error.max + pad) / flow_scale);
+            }
             partition = partition + fraction;
             if equation.partition_end {
-                constraint!(
-                    model,
-                    partition <= linear_expression(&equation.flow, &columns, zero) / flow_scale
-                );
+                constraint!(model, partition <= release / flow_scale);
                 partition = zero;
             }
             columns.push((fraction * flow_scale).into());
-            column_bounds.push(Bounds::new(0., max));
+            column_bounds.push(range);
         }
 
         let storage_domains = crate::global_relaxation::StorageDomains::new(self, &column_bounds)?;

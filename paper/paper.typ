@@ -1477,8 +1477,11 @@ planes. The Bernstein coefficients on each interpolation cell set the
 intercept that makes each plane an upper bound on electrical power. Both solves
 charge for missed targets and river operation. The linear relaxation encloses
 the reservoir levels used in priced targets over the reachable storage range.
-We then add the algebraic
-hydraulic equations to this model. SCIP can tighten the resulting relaxations and
+For a flow-dependent delay, it propagates discharge bounds downstream.
+Over each reachable discharge range, the difference between the transfer law
+and its secant line is piecewise quadratic. Its extrema give two parallel
+lines that enclose the transferred flow.
+We then add the algebraic hydraulic equations. SCIP can tighten the resulting relaxations and
 branch on discrete choices or continuous variable ranges @scip. A region can
 be discarded if its bound cannot improve the current feasible value. We
 retain the smallest upper bound $U$ available across both solves.
