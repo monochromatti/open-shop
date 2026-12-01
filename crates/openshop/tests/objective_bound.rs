@@ -83,7 +83,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
 fn global_bound_encloses_the_reconstructed_tabulated_network() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../examples/data/tabulated_cascade.json")).unwrap();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .solve(&SolveOptions {
             time_limit: 4.,

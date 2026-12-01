@@ -94,12 +94,12 @@ impl OperatingPoints {
         for point in &self.points {
             fractions[point.interval].push(point.fraction);
         }
-        for (r, reservoir) in p.case.system.reservoirs.iter().enumerate() {
+        for (r, reservoir) in p.case().system.reservoirs.iter().enumerate() {
             let mut cuts = match &reservoir.level {
                 crate::StorageCurve::Table(curve) => curve.coordinates().to_vec(),
                 _ => Vec::new(),
             };
-            for plant in &p.case.system.plants {
+            for plant in &p.case().system.plants {
                 if plant.target != reservoir.name {
                     continue;
                 }
@@ -173,7 +173,7 @@ impl OperatingPoints {
         start: Option<&crate::commitment::Proposal>,
         laws: &mut Vec<Equation>,
     ) -> Result<(), Error> {
-        let s = &p.case.system;
+        let s = &p.case().system;
         let (nr, nj, nu, np) = (
             s.reservoirs.len(),
             s.junctions.len(),
@@ -595,7 +595,7 @@ impl OperatingPoints {
     }
 
     pub fn residual(&self, p: &SchedulingProblem<'_>, schedule: &Schedule) -> Result<f64, Error> {
-        let s = &p.case.system;
+        let s = &p.case().system;
         let controls = schedule.controls()?;
         let mut columns: Vec<_> = schedule
             .unit_flow

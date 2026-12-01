@@ -157,8 +157,8 @@ impl SchedulingProblem<'_> {
         })
     }
 
-    fn bound_model(&self, schedule: &Schedule) -> Result<(Self, Schedule), Error> {
-        if schedule.operating_grid != self.case.grid {
+    fn bound_model(&self, schedule: &Schedule) -> Result<(SchedulingProblem<'_>, Schedule), Error> {
+        if schedule.operating_grid != self.case().grid {
             return Err(Error::Input(
                 "schedule operating grid does not match the case".into(),
             ));
@@ -182,7 +182,7 @@ impl SchedulingProblem<'_> {
     ) -> Result<Relaxation, Error> {
         let started = Instant::now();
         let (case, mesh, topology, routing, operating) = (
-            self.case,
+            self.case(),
             &self.mesh,
             &self.topology,
             &self.routing,

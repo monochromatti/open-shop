@@ -27,6 +27,7 @@ mod operating_equations;
 mod operating_points;
 mod operation;
 mod physics;
+mod planning_state;
 mod reserves;
 mod restart;
 mod river;

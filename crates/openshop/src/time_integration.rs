@@ -212,7 +212,7 @@ impl SchedulingProblem<'_> {
         let controls = schedule.controls()?;
         let point = crate::commitment::Proposal::from_schedule(self, schedule)?;
         let initial = point.on_grid(&grid)?;
-        let s = &self.case.system;
+        let s = &self.case().system;
         let nt = grid.len() - 1;
         let base: Vec<_> = initial
             .flow
@@ -301,7 +301,7 @@ impl SchedulingProblem<'_> {
                 .map(|(g, u)| u.mode.power_sign() * schedule.unit_power[g][t])
                 .sum();
             let objective = ((energy - original * cells.duration[t])
-                * self.case.prices[self.mesh.interval[t]])
+                * self.case().prices[self.mesh.interval[t]])
                 .abs();
             defects[t] = defects[t].max(if objective.is_finite() {
                 objective / (accuracy.relative_objective * schedule.objective.abs().max(1.))
@@ -324,9 +324,9 @@ impl SchedulingProblem<'_> {
     ) -> Result<(Schedule, TimeIntegrationError), Error> {
         accuracy.validate()?;
         let mesh =
-            crate::time_discretization::TimeDiscretization::new(&self.case.grid, &schedule.grid)?;
-        let s = &self.case.system;
-        if schedule.operating_grid != self.case.grid
+            crate::time_discretization::TimeDiscretization::new(&self.case().grid, &schedule.grid)?;
+        let s = &self.case().system;
+        if schedule.operating_grid != self.case().grid
             || schedule.storage.len() != s.reservoirs.len()
             || schedule.river_storage.len() != s.rivers.len()
             || schedule.river_arrival_volume.len() != s.rivers.len()
@@ -355,7 +355,7 @@ impl SchedulingProblem<'_> {
             vec![]
         } else {
             crate::time_discretization::TimeDiscretization::new(
-                &self.case.grid,
+                &self.case().grid,
                 &schedule.routing_grid,
             )?;
             bisect(&schedule.routing_grid)
@@ -363,14 +363,14 @@ impl SchedulingProblem<'_> {
         let controls = self.held_controls(schedule, &mesh)?;
         let problem = self.on_mesh(&grid, &mixing)?;
         let replay = problem.reconstruct(&controls)?;
-        let mut error = TimeIntegrationError::between(self.case, schedule, &replay, accuracy)?;
+        let mut error = TimeIntegrationError::between(self.case(), schedule, &replay, accuracy)?;
         if !mixing.is_empty() {
             // Isolate river-mixing error so it cannot cancel a hydraulic error.
             let transport = self
                 .on_mesh(&schedule.grid, &mixing)?
                 .reconstruct(&controls)?;
             let transport_error =
-                TimeIntegrationError::between(self.case, schedule, &transport, accuracy)?;
+                TimeIntegrationError::between(self.case(), schedule, &transport, accuracy)?;
             for (a, b) in error
                 .storage_difference
                 .iter_mut()

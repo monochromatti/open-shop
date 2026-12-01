@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     let case = ScheduleCase::new(system, vec![0., 1., 2.], vec![-100., 150.]);
-    let problem = SchedulingProblem::new(&case)?;
+    let mut problem = SchedulingProblem::new(&case)?;
     let schedule = problem.solve(&SolveOptions {
         time_limit: 5.,
         ..Default::default()

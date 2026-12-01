@@ -1,6 +1,6 @@
 //! Sparse assembly of local physical functions composed with affine inputs.
-//! Structure and chain-rule coefficients are prepared once. Evaluation only
-//! accumulates values and exact derivatives into existing numeric buffers.
+//! Prepare the sparse chain rule for the derivatives the solver requests.
+//! Evaluation accumulates values and derivatives into existing numeric buffers.
 
 use crate::{
     Bounds, Error, TableCurve, TurbineTable, Unit, curve::Derivatives2, river::LinearForm,
@@ -270,7 +270,11 @@ pub(crate) struct Nlp {
     final_x: Option<Vec<f64>>,
 }
 impl Nlp {
-    pub fn new(mut base: NlTnlp, equations: Vec<Equation>) -> Result<Self, Error> {
+    pub fn new(
+        mut base: NlTnlp,
+        equations: Vec<Equation>,
+        exact_hessian: bool,
+    ) -> Result<Self, Error> {
         let info = base
             .get_nlp_info()
             .ok_or_else(|| Error::Model("invalid nonlinear dimensions".into()))?;
@@ -290,7 +294,11 @@ impl Nlp {
                 nonlinear[i as usize] = true;
             }
         }
-        let nh = info.nnz_h_lag as usize;
+        let nh = if exact_hessian {
+            info.nnz_h_lag as usize
+        } else {
+            0
+        };
         let mut rows = vec![0; nh];
         let mut cols = vec![0; nh];
         if nh > 0
@@ -338,19 +346,22 @@ impl Nlp {
                 if term.function.is_linear() {
                     continue;
                 }
-                let variables: BTreeMap<_, _> = term
+                let support = term
                     .inputs
                     .iter()
-                    .flat_map(|v| v.coefficients.keys())
-                    .map(|&i| (i, ()))
-                    .collect();
-                let vars: Vec<_> = variables.keys().copied().collect();
-                for &i in &vars {
+                    .flat_map(|v| v.coefficients.keys().copied());
+                for i in support.clone() {
                     nonlinear[i] = true;
                 }
-                for (j, &a) in vars.iter().enumerate() {
-                    for &b in &vars[..=j] {
-                        coordinates.insert((a as i32, b as i32), 0);
+                if exact_hessian {
+                    let vars: Vec<_> = support
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    for (j, &a) in vars.iter().enumerate() {
+                        for &b in &vars[..=j] {
+                            coordinates.insert((a as i32, b as i32), 0);
+                        }
                     }
                 }
             }
@@ -376,15 +387,15 @@ impl Nlp {
             }
             let mut terms = Vec::new();
             for term in equation.terms {
-                let variables: BTreeMap<_, _> = term
-                    .inputs
-                    .iter()
-                    .flat_map(|v| v.coefficients.keys())
-                    .map(|&i| (i, ()))
-                    .collect();
-                let vars: Vec<_> = variables.keys().copied().collect();
                 let mut hessian = Vec::new();
-                if !term.function.is_linear() {
+                if exact_hessian && !term.function.is_linear() {
+                    let vars: Vec<_> = term
+                        .inputs
+                        .iter()
+                        .flat_map(|v| v.coefficients.keys().copied())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
                     for (j, &a) in vars.iter().enumerate() {
                         for &b in &vars[..=j] {
                             let ja = term
@@ -749,6 +760,7 @@ mod tests {
             None,
             &prepared.operating_points,
             crate::dispatch::DispatchObjective::Revenue,
+            crate::nlp::Backend::Pounce,
         )
         .unwrap()
         .problem;
@@ -900,7 +912,8 @@ mod tests {
             head: head.var_id().unwrap().index(),
             head_scale: 1.,
         };
-        let mut problem = crate::nlp::prepare(&m, vec![law.into()]).unwrap();
+        let mut problem =
+            crate::nlp::prepare(&m, vec![law.into()], crate::nlp::Backend::Pounce).unwrap();
         check_derivatives(
             &mut problem,
             &[[0.2, 2.4, 14.], [2.6, 0.4, 14.], [1.2, 2.5, 14.]],
@@ -968,7 +981,7 @@ mod tests {
             20.,
             10.,
         );
-        let mut problem = crate::nlp::prepare(&m, equations).unwrap();
+        let mut problem = crate::nlp::prepare(&m, equations, crate::nlp::Backend::Pounce).unwrap();
         check_derivatives(
             &mut problem,
             &[[0.2, 2.4, 14.], [2.6, 0.4, 14.], [1.2, 2.5, 14.]],
@@ -1013,7 +1026,7 @@ mod tests {
                 bounds: Bounds::new(0., 0.),
             })
             .collect();
-        let mut problem = crate::nlp::prepare(&m, equations).unwrap();
+        let mut problem = crate::nlp::prepare(&m, equations, crate::nlp::Backend::Pounce).unwrap();
         check_derivatives(
             &mut problem,
             &[[0.2, 2.4, 14.], [2.6, 0.4, 14.], [1.2, 2.5, 14.]],

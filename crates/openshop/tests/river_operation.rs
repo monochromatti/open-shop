@@ -210,7 +210,7 @@ fn optimized_pointwise_minima_include_history_and_flow_dependent_delay_blends() 
         let mut c = case(transport);
         c.system.rivers[0].history_release = vec![3.];
         c.system.rivers[0].operation.arrival_policy = ArrivalPolicy::Pointwise;
-        let p = SchedulingProblem::new(&c).unwrap();
+        let mut p = SchedulingProblem::new(&c).unwrap();
         let result = p
             .solve(&SolveOptions {
                 time_limit: 5.,
@@ -471,7 +471,7 @@ fn river_commitment_is_searched_and_refinement_holds_the_selected_states() {
         times: vec![0., 1.],
         values: vec![3., 0.],
     });
-    let p = SchedulingProblem::new(&c).unwrap();
+    let mut p = SchedulingProblem::new(&c).unwrap();
     let options = SolveOptions {
         time_limit: 5.,
         ..Default::default()

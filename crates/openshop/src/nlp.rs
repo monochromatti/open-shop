@@ -63,7 +63,14 @@ pub(crate) fn linear_expression<'a>(
         .fold(zero + form.constant, |sum, (&i, &a)| sum + columns[i] * a)
 }
 
-pub(crate) fn prepare(model: &Model, laws: Vec<Equation>) -> Result<Nlp, Error> {
+pub(crate) fn prepare(model: &Model, laws: Vec<Equation>, backend: Backend) -> Result<Nlp, Error> {
+    // Native Ipopt uses limited-memory curvature. For an affine input
+    // with k nonzero coefficients, exact Hessian assembly can cost O(k²).
+    let exact_hessian = match backend {
+        Backend::Ipopt => false,
+        #[cfg(test)]
+        Backend::Pounce => true,
+    };
     let variables = model.resolved_variables();
     if variables.iter().any(|v| v.domain != Domain::Real) {
         return Err(Error::Model(
@@ -159,7 +166,11 @@ pub(crate) fn prepare(model: &Model, laws: Vec<Equation>) -> Result<Nlp, Error> 
     .map_err(Error::Model)?;
     problem.con_linear = con_linear;
     problem.obj_linear = linear.coeffs.iter().map(|(v, c)| (v.index(), *c)).collect();
-    Nlp::new(NlTnlp::try_new(problem).map_err(Error::Model)?, laws)
+    Nlp::new(
+        NlTnlp::try_new(problem).map_err(Error::Model)?,
+        laws,
+        exact_hessian,
+    )
 }
 
 fn lower_residual(
@@ -341,7 +352,7 @@ mod tests {
             constraint!(m, upstream + downstream <= 4.);
             objective!(m, Min, sense * (upstream + downstream));
             let point = solve(
-                prepare(&m, vec![]).unwrap(),
+                prepare(&m, vec![], Backend::Ipopt).unwrap(),
                 &SolveOptions::default(),
                 Backend::Ipopt,
                 Termination::Optimality,
@@ -369,7 +380,7 @@ mod tests {
             constraint!(m, head + flow.square() <= 4.);
             objective!(m, Max, head + 3. * flow + 7.);
             let point = solve(
-                prepare(&m, vec![]).unwrap(),
+                prepare(&m, vec![], Backend::Ipopt).unwrap(),
                 &SolveOptions {
                     time_limit: 3.,
                     ..Default::default()
@@ -397,7 +408,7 @@ mod tests {
         constraint!(m, x * y >= 1.);
         objective!(m, Min, x + y);
         let point = solve(
-            prepare(&m, vec![]).unwrap(),
+            prepare(&m, vec![], Backend::Ipopt).unwrap(),
             &SolveOptions {
                 max_iterations: 1,
                 ..Default::default()
@@ -421,7 +432,7 @@ mod tests {
         constraint!(m, x * y >= 1.);
         objective!(m, Min, (x - 0.2).square() + (y - 0.2).square());
         let result = solve(
-            prepare(&m, vec![]).unwrap(),
+            prepare(&m, vec![], Backend::Ipopt).unwrap(),
             &SolveOptions {
                 time_limit: 3.,
                 ..Default::default()
@@ -445,7 +456,7 @@ mod tests {
         constraint!(m, pressure, q * q.abs() + h.square() <= 5.0);
         constraint!(m, conservation, 2.0 * q - h + 3.0 == 0.0);
         objective!(m, Min, q.square() * h + q.exp());
-        let mut evaluator = prepare(&m, Vec::new()).unwrap();
+        let mut evaluator = prepare(&m, Vec::new(), Backend::Pounce).unwrap();
         let info = evaluator.get_nlp_info().unwrap();
         let mut rows = vec![0; info.nnz_jac_g as usize];
         let mut cols = rows.clone();
@@ -526,7 +537,7 @@ mod tests {
                 .max(oximo::expr::Expr::constant(x.arena(), 0.))
                 .square()
         );
-        let mut evaluator = prepare(&m, Vec::new()).unwrap();
+        let mut evaluator = prepare(&m, Vec::new(), Backend::Pounce).unwrap();
         for (x, expected_value, expected_gradient) in [(0.5, 0., 0.), (2., 1., 2.), (0.25, 0., 0.)]
         {
             assert!((evaluator.eval_f(&[x], true).unwrap() - expected_value).abs() < 1e-12);
@@ -548,7 +559,7 @@ mod tests {
             constraint!(m, x + fixed <= 5.);
             objective!(m, Max, x);
             let result = solve(
-                prepare(&m, vec![]).unwrap(),
+                prepare(&m, vec![], Backend::Ipopt).unwrap(),
                 &SolveOptions {
                     time_limit: 3.,
                     ..Default::default()

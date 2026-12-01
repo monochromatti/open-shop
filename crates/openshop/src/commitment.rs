@@ -34,7 +34,7 @@ impl Proposal {
         &self,
         p: &crate::SchedulingProblem<'_>,
     ) -> Result<crate::Controls, Error> {
-        let mesh = crate::time_discretization::TimeDiscretization::new(&p.case.grid, &self.grid)?;
+        let mesh = crate::time_discretization::TimeDiscretization::new(&p.case().grid, &self.grid)?;
         let flow = mesh.means(&self.flow, 0.)?;
         let opening = mesh.means(&self.river_opening, 0.)?;
         Ok(crate::Controls {
@@ -94,8 +94,10 @@ impl Proposal {
         problem: &crate::SchedulingProblem<'_>,
         result: &Schedule,
     ) -> Result<Self, Error> {
-        let mesh =
-            crate::time_discretization::TimeDiscretization::new(&problem.case.grid, &result.grid)?;
+        let mesh = crate::time_discretization::TimeDiscretization::new(
+            &problem.case().grid,
+            &result.grid,
+        )?;
         let physical_controls = result.controls()?;
         let release = mesh.means(&result.river_release, 0.)?;
         let gate_position = problem
@@ -126,7 +128,7 @@ impl Proposal {
                     .map(|d| {
                         release[d.river]
                             .iter()
-                            .map(|&q| problem.case.system.rivers[d.river].flow_on(q))
+                            .map(|&q| problem.case().system.rivers[d.river].flow_on(q))
                             .collect()
                     })
                     .collect(),
@@ -211,7 +213,7 @@ pub(crate) fn propose(
     maximum: usize,
 ) -> Result<Vec<Proposal>, Error> {
     let (case, topology, routing, operating) = (
-        problem.case,
+        problem.case(),
         &problem.topology,
         &problem.routing,
         &problem.operating,

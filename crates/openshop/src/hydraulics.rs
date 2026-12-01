@@ -21,10 +21,10 @@ pub struct HeadGuess {
 impl HeadGuess {
     fn validate(&self, p: &SchedulingProblem<'_>) -> Result<(), Error> {
         crate::time_discretization::check_grid(&self.grid)?;
-        let system = &p.case.system;
+        let system = &p.case().system;
         let nodes = system.reservoirs.len() + system.junctions.len() + system.boundaries.len();
-        if self.grid.first() != p.case.grid.first()
-            || self.grid.last() != p.case.grid.last()
+        if self.grid.first() != p.case().grid.first()
+            || self.grid.last() != p.case().grid.last()
             || self.head.len() != nodes
             || self
                 .head
@@ -150,8 +150,8 @@ impl Controls {
     }
 
     fn validate(&self, p: &SchedulingProblem<'_>) -> Result<(), Error> {
-        let s = &p.case.system;
-        let nt = p.case.prices.len();
+        let s = &p.case().system;
+        let nt = p.case().prices.len();
         if self.commitment.len() != s.units.len()
             || self.commitment.iter().any(|r| r.len() != nt)
             || [
@@ -225,8 +225,8 @@ struct Workspace<D> {
 impl<D: DualNum<Primitive = f64> + Copy> Workspace<D> {
     fn new(p: &SchedulingProblem<'_>) -> Self {
         Self {
-            head: vec![D::from(0.); p.topology.incidence.len() + p.case.system.boundaries.len()],
-            flow: vec![D::from(0.); p.case.system.units.len()],
+            head: vec![D::from(0.); p.topology.incidence.len() + p.case().system.boundaries.len()],
+            flow: vec![D::from(0.); p.case().system.units.len()],
             columns: Vec::with_capacity(p.routing.primary_columns + p.routing.transfers.len()),
         }
     }
@@ -269,7 +269,7 @@ impl HydraulicStep<'_, '_> {
         f: &mut [D],
     ) {
         let p = self.p;
-        let (s, topology, routing) = (&p.case.system, &p.topology, &p.routing);
+        let (s, topology, routing) = (&p.case().system, &p.topology, &p.routing);
         let (nr, nj, nt) = (s.reservoirs.len(), s.junctions.len(), p.mesh.dt.len());
         let nv = self.storage_count();
         let tunnel = nv + nj;
@@ -425,7 +425,7 @@ impl HydraulicStep<'_, '_> {
     fn converged(&self, x: &[f64], f: &[f64], tolerance: f64) -> bool {
         f.iter().enumerate().all(|(i, r)| {
             let rounding = if i < self.storage_count() {
-                let v = x[i] * self.scales[i] + self.p.case.system.reservoirs[i].storage.min;
+                let v = x[i] * self.scales[i] + self.p.case().system.reservoirs[i].storage.min;
                 let v = v.abs().max(self.previous[i].abs());
                 2. * (v.next_up() - v) / self.duration
             } else {
@@ -443,7 +443,7 @@ pub(crate) fn machine_head<D: DualNum<Primitive = f64> + Copy>(
     flow: &[D],
 ) -> D {
     let topology = &p.topology;
-    let s = &p.case.system;
+    let s = &p.case().system;
     let unit = &s.units[g];
     let plant = topology.unit_plants[g];
     let spec = &s.plants[plant];
@@ -555,7 +555,7 @@ fn pressure_references(
     head: &mut [f64],
     reference: Option<&HydraulicState>,
 ) {
-    let s = &p.case.system;
+    let s = &p.case().system;
     let j = p.mesh.interval[interval];
     let nr = s.reservoirs.len();
     let nj = s.junctions.len();
@@ -627,7 +627,7 @@ pub(crate) fn hydraulic_step(
     columns: &[f64],
     reference: Option<&HydraulicState>,
 ) -> Result<HydraulicState, Error> {
-    let s = &p.case.system;
+    let s = &p.case().system;
     let j = p.mesh.interval[interval];
     let topology = &p.topology;
     let nr = if duration == 0. {
@@ -818,6 +818,19 @@ pub(crate) fn hydraulic_step(
 }
 
 impl SchedulingProblem<'_> {
+    pub(crate) fn reconstruct_on_mesh(
+        &self,
+        controls: &Controls,
+        grid: &[f64],
+        routing_grid: &[f64],
+    ) -> Result<Schedule, Error> {
+        if self.mesh.grid == grid && self.routing.mixing_grid == routing_grid {
+            self.reconstruct(controls)
+        } else {
+            self.on_mesh(grid, routing_grid)?.reconstruct(controls)
+        }
+    }
+
     /// Recover controls from a trajectory on this problem's mesh. Adjustable
     /// discharge is held, while fixed-speed pump discharge is a state.
     pub(crate) fn held_controls(
@@ -827,14 +840,14 @@ impl SchedulingProblem<'_> {
     ) -> Result<Controls, Error> {
         let controls = schedule.controls()?;
         if schedule.grid != mesh.grid
-            || schedule.operating_grid != self.case.grid
-            || schedule.unit_flow.len() != self.case.system.units.len()
+            || schedule.operating_grid != self.case().grid
+            || schedule.unit_flow.len() != self.case().system.units.len()
         {
             return Err(Error::Input(
                 "schedule and model time or unit axes differ".into(),
             ));
         }
-        for (unit, row) in self.case.system.units.iter().zip(&schedule.unit_flow) {
+        for (unit, row) in self.case().system.units.iter().zip(&schedule.unit_flow) {
             if unit.pump_characteristic.is_none()
                 && mesh.cells.iter().any(|cells| {
                     let q = row[cells.start];
@@ -855,12 +868,12 @@ impl SchedulingProblem<'_> {
     /// not clip storage, heads, capacities or controls to make a schedule feasible.
     pub fn reconstruct(&self, controls: &Controls) -> Result<Schedule, Error> {
         controls.validate(self)?;
-        let s = &self.case.system;
+        let s = &self.case().system;
         let nt = self.mesh.dt.len();
         let mut schedule = Schedule {
             grid: self.mesh.grid.clone(),
             routing_grid: self.routing.mixing_grid.clone(),
-            operating_grid: self.case.grid.clone(),
+            operating_grid: self.case().grid.clone(),
             storage: s
                 .reservoirs
                 .iter()

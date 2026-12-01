@@ -112,7 +112,7 @@ impl ReserveData {
         schedule: &crate::Schedule,
         capacity: Option<&ReserveCapacity>,
     ) -> Result<(Option<ReserveSchedule>, f64), Error> {
-        let case = problem.case;
+        let case = problem.case();
         if self.groups.is_empty() && capacity.is_none() {
             return Ok((None, 0.));
         }

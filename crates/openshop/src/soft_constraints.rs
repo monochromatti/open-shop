@@ -156,7 +156,7 @@ impl crate::SchedulingProblem<'_> {
             Some(_) => ExplicitPenalty,
         };
         let targets = self
-            .case
+            .case()
             .soft_constraints
             .iter()
             .zip(&self.soft_limits.limits)
@@ -183,13 +183,13 @@ impl crate::SchedulingProblem<'_> {
             })
             .collect();
         let mut releases = Vec::new();
-        for (r, river) in self.case.system.rivers.iter().enumerate() {
+        for (r, river) in self.case().system.rivers.iter().enumerate() {
             if river.law.is_delta() {
                 continue;
             }
             let object = Object::River(river.name.clone());
             let series_start = |attribute| {
-                self.case
+                self.case()
                     .operations
                     .iter()
                     .find(|s| s.object == object && s.attribute == attribute)
@@ -197,7 +197,7 @@ impl crate::SchedulingProblem<'_> {
             };
             let minimum_start = series_start(Attribute::MinRelease);
             let coefficient_start = series_start(Attribute::ReleasePenalty);
-            for (t, w) in self.case.grid.windows(2).enumerate() {
+            for (t, w) in self.case().grid.windows(2).enumerate() {
                 let minimum = self.operating.river_min_release[r][t];
                 let coefficient = self.operating.river_release_penalty[r][t];
                 releases.push(ReleasePenalty {
@@ -222,10 +222,10 @@ impl crate::SchedulingProblem<'_> {
             }
         }
         let mut reserves = Vec::new();
-        for (spec, group) in self.case.reserve_groups.iter().zip(&self.reserves.groups) {
+        for (spec, group) in self.case().reserve_groups.iter().zip(&self.reserves.groups) {
             let object = Object::ReserveGroup(spec.name.clone());
             let origin = |attribute, time| {
-                if self.case.operations.iter().any(|series| {
+                if self.case().operations.iter().any(|series| {
                     series.object == object
                         && series.attribute == attribute
                         && series.times[0] <= time
@@ -235,7 +235,7 @@ impl crate::SchedulingProblem<'_> {
                     GroupValue
                 }
             };
-            for (w, market) in self.case.grid.windows(2).zip(&group.market) {
+            for (w, market) in self.case().grid.windows(2).zip(&group.market) {
                 let [up, down] = market.map(|x| x.requirement);
                 let priced = spec.shortfall_cost.is_some();
                 reserves.push(ReservePenalty {

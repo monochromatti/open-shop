@@ -37,9 +37,10 @@ pub(crate) fn build_dispatch(
     start: Option<&crate::commitment::Proposal>,
     points: &crate::operating_points::OperatingPoints,
     objective: DispatchObjective,
+    backend: nlp::Backend,
 ) -> Result<Dispatch, Error> {
     let (case, topology, routing, operating) = (
-        problem.case,
+        problem.case(),
         &problem.topology,
         &problem.routing,
         &problem.operating,
@@ -1170,7 +1171,7 @@ pub(crate) fn build_dispatch(
         .map(|r| (0..nt).map(|t| qr[[r, t]].var_id().unwrap()).collect())
         .collect();
     Ok(Dispatch {
-        problem: nlp::prepare(&m, laws)?,
+        problem: nlp::prepare(&m, laws, backend)?,
         variables: DispatchVariables {
             storage,
             flow,
