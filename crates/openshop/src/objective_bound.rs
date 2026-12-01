@@ -413,14 +413,8 @@ impl SchedulingProblem<'_> {
             let law = &system.rivers[r].law;
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let capacity = operating.river_capacity[r][j];
-                let rate = withdrawal[[e, t]];
                 let bounds = if matches!(law, crate::RiverLaw::Controlled) {
-                    // The controlled outlet is linear and its opening is held
-                    // over each operating interval. Project out that opening.
-                    let first = mesh.cells[j].start;
-                    if t != first {
-                        constraint!(model, rate == withdrawal[[e, first]]);
-                    }
+                    // Only the controllable portion is withdrawn from storage.
                     let net = capacity - operating.river_inflow[r][j];
                     let gate = operating.river_gate[r][j];
                     Bounds::new(net * gate.min, net * gate.max)

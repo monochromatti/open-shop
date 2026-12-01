@@ -142,7 +142,8 @@ volumes a reservoir can reach. Linear inequalities limit the pressure drop
 along each tunnel and the power available to each unit. For measured turbines,
 affine power bounds enclose whole interpolation cells. Both passes charge
 priced targets and river operating costs. The linear pass encloses the
-reservoir levels used in priced targets. With time remaining,
+reservoir levels used in priced targets and uses actual gate limits to bound
+withdrawals at head-independent river outlets. With time remaining,
 SCIP adds the nonlinear pressure, storage, river and conversion equations and can branch on continuous variable ranges.
 Reserve activation uses the station tailwater and the same machine conversion
 laws as nominal dispatch. A flow-dependent release uses one discharge variable
@@ -403,8 +404,9 @@ allocated buffers.
 
 Nonlinear dispatch evaluates the integer proposals, and search can change earlier
 commitments. Before the first feasible schedule, dispatch can try several
-distinct assignments from one SCIP solve. Later proposals reuse the hydraulic and river grids from the best
-schedule or the most recent dispatch when no feasible schedule is available.
+distinct assignments from one SCIP solve. Later proposals reuse the hydraulic
+and river grids from the best schedule or the most recent dispatch when no
+feasible schedule is available.
 The proposal objective is **not a global bound**. POUNCE's optimizer
 is exercised in comparison tests, rather than exposed as a user option.
 
