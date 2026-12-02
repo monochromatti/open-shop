@@ -1,64 +1,51 @@
 # OpenSHOP
 
-OpenSHOP is a Rust library for nonlinear hydropower scheduling on connected
-watercourses. It chooses unit commitments, discharges and gate positions to
-maximize the value of generation and stored water under hydraulic and operating
-constraints.
+OpenSHOP is a Rust library for scheduling hydropower on connected watercourses.
+Given electricity prices, inflows, and operating limits, it chooses when units
+run, how much water to release, and where to set gates. The objective includes
+the value of generation and the water left at the end of the horizon.
 
-## Run an example
+## Quick start
 
-The Nix development shell supplies the pinned Rust toolchain, SCIP and Ipopt.
+From a checkout, run the bundled watercourse example. Nix supplies Rust, SCIP,
+and Ipopt.
 
 ```sh
-nix develop
-cargo run --release -p openshop --example reservoir
-cargo run --release -p openshop --example schedule -- crates/openshop/examples/data/tabulated_cascade.json 10
+nix develop -c cargo run --release -p openshop --example schedule
 ```
 
-The second example reads a watercourse in JSON and writes a schedule to standard
-output. Its last argument is the solve allowance in seconds. The
-[Tokke–Vinje importer](examples/tokke_vinje/README.md) prepares a larger case
-from the public watercourse dataset.
+The example writes a JSON schedule. To use your own input, add
+`-- case.json 60` for a 60-second solve allowance. For native Rust
+construction, see the [reservoir example](crates/openshop/examples/reservoir.rs).
 
-## Use the library
+In Rust, create a `SchedulingProblem` from a `ScheduleCase` and call
+`solve`. Check `schedule.validation.feasible` before using the result.
+The same problem can accept updated forecasts, advance through executed
+intervals, and be saved and restored with Serde. [Rust user guide](docs/rust.md)
 
-With a `ScheduleCase` assembled from native Rust objects or deserialized with
-Serde, prepare and solve the problem:
+## How OpenSHOP solves the problem
 
-```rust
-use openshop::{Error, Schedule, ScheduleCase, SchedulingProblem, SolveOptions};
+1. **SCIP proposes discrete decisions.** It solves a
+   mixed-integer linear model for choices such as which units run and which
+   discrete gate positions to use. The model balances water and uses linear
+   approximations for relationships such as head-dependent generation and
+   flow-dependent river travel.
+2. **Ipopt solves the nonlinear dispatch.** For each proposal, the discrete
+   choices are fixed. Ipopt adjusts continuous quantities such as discharges,
+   reservoir volumes, and hydraulic heads under the nonlinear equations for
+   tunnel pressure losses, river routing, and turbine production.
+3. **OpenSHOP checks the schedule and continues the search.** It reconstructs
+   the hydraulics independently and replays the same controls on finer time
+   grids. A schedule must meet the physical and operating limits and the
+   replay tolerances. Later SCIP proposals can change the discrete choices,
+   and OpenSHOP keeps the best verified schedule it finds.
 
-fn schedule(case: &ScheduleCase) -> Result<Schedule, Error> {
-    let mut problem = SchedulingProblem::new(case)?;
-    problem.solve(&SolveOptions {
-        time_limit: 60.0,
-        ..SolveOptions::default()
-    })
-}
-```
+For an optimality gap, call `objective_bound` separately. SCIP computes a
+numerical upper bound from a linear relaxation and can tighten it with a
+nonlinear search. The gap compares the bound with the verified schedule's
+value on the same grids. [Objective bounds](docs/rust.md#objective-bounds)
 
-Check `schedule.validation.feasible` before using the schedule. For a solve,
-this means the schedule passed the physical equations and operating restrictions
-on its grid and an independent replay on a finer grid. A time-limited solve may
-return a trial schedule that fails those checks.
-
-The [user guide](docs/rust.md) covers input objects, physical units, time grids,
-reconstruction, restarts and operating restrictions. The
-[paper](paper/paper.pdf) gives the model equations and solution methods.
-
-## Model scope
-
-OpenSHOP schedules a deterministic horizon with measured storage and turbine
-curves, generating and pumping units, pressure networks, finite gate choices,
-and river travel times and junctions. It handles operating histories, ramps,
-environmental limits, priced targets and spinning reserve capacity. SCIP proposes discrete decisions and
-Ipopt solves nonlinear dispatch. The commitment search can revise earlier
-decisions.
-
-The current solver reports feasible schedules and their objective values.
-It can also bound the remaining improvement on a stated grid using linear
-hydraulic bounds and a coupled nonlinear search. See the
-[implementation backlog](TODO.md) for the remaining work toward full replacement
-coverage.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for tests and development commands.
+[Model and methods paper](paper/paper.pdf) ·
+[Tokke–Vinje example](examples/tokke_vinje/README.md) ·
+[Contributing](CONTRIBUTING.md) ·
+[MIT license](LICENSE)
