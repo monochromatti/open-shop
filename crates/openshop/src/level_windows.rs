@@ -29,6 +29,7 @@ pub(crate) struct LevelBand {
     pub max_change: f64,
     pub floor: Bounds,
     pub points: Vec<StoragePoint>,
+    pub cells: std::ops::Range<usize>,
     pub known_levels: Vec<f64>,
 }
 #[derive(Default)]
@@ -161,6 +162,8 @@ impl LevelEquations {
                 bands.push(LevelBand {
                     reservoir: i,
                     max_change: w.max_change,
+                    cells: mesh.grid.partition_point(|&t| t < start.max(w.start_time))
+                        ..mesh.grid.partition_point(|&t| t < end.min(w.end_time)),
                     floor,
                     points,
                     known_levels,
@@ -194,6 +197,52 @@ impl LevelEquations {
                 (high - low - band.max_change).max(0.) / 100.
             })
             .fold(0., f64::max)
+    }
+
+    /// Maximum level-range residual and the extremal times of violated windows.
+    pub(crate) fn path_residual(
+        &self,
+        case: &ScheduleCase,
+        paths: &[crate::river::StoragePath],
+        events: &mut Vec<f64>,
+    ) -> f64 {
+        let mut residual = 0_f64;
+        for band in &self.bands {
+            let curve = &case.system.reservoirs[band.reservoir].level;
+            let mut low = (
+                None,
+                band.known_levels
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min),
+            );
+            let mut high = (
+                None,
+                band.known_levels
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max),
+            );
+            for cell in &paths[band.reservoir].cells[band.cells.clone()] {
+                let a = curve.trial_level(cell.minimum.1);
+                let b = curve.trial_level(cell.maximum.1);
+                if !a.is_finite() || !b.is_finite() {
+                    return f64::INFINITY;
+                }
+                if a < low.1 {
+                    low = (Some(cell.minimum.0), a);
+                }
+                if b > high.1 {
+                    high = (Some(cell.maximum.0), b);
+                }
+            }
+            let excess = (high.1 - low.1 - band.max_change).max(0.) / 100.;
+            if excess > 1e-7 {
+                events.extend([low.0, high.0].into_iter().flatten());
+            }
+            residual = residual.max(excess);
+        }
+        residual
     }
 }
 impl StoragePoint {
@@ -241,7 +290,7 @@ mod tests {
         let operating = crate::operating_data::OperatingData::new(&c, &topology).unwrap();
         let mesh =
             crate::time_discretization::TimeDiscretization::new(&c.grid, &[0., 0.5, 1.]).unwrap();
-        let routing = Routing::new(&c, &topology, &operating, &mesh, &c.routing_grid).unwrap();
+        let routing = Routing::new(&c, &topology, &operating, &mesh, c.transport_substeps).unwrap();
         let equations = LevelEquations::new(&c, &routing, &mesh).unwrap();
         assert!(equations.residual(&c, &[vec![5e5, 6e5, 5e5]], &[]) > 0.);
         assert_eq!(equations.residual(&c, &[vec![5e5, 5e5, 5e5]], &[]), 0.);

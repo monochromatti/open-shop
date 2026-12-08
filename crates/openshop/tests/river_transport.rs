@@ -90,13 +90,6 @@ fn network(cells: usize) -> ScheduleCase {
         });
     }
     let grid = vec![0., 0.5, 1.5, 3.];
-    let mut routing_grid = vec![];
-    for w in grid.windows(2) {
-        for k in 0..cells {
-            routing_grid.push(w[0] + (w[1] - w[0]) * k as f64 / cells as f64);
-        }
-    }
-    routing_grid.push(3.);
     ScheduleCase {
         system: HydroSystem {
             reservoirs: vec![Reservoir {
@@ -124,7 +117,7 @@ fn network(cells: usize) -> ScheduleCase {
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],
-        routing_grid,
+        transport_substeps: cells,
         operations,
         inflows: BTreeMap::new(),
         commitment: BTreeMap::new(),
@@ -152,7 +145,7 @@ fn minimum_arrival_can_require_a_faster_response_than_at_zero_release() {
     c.grid = vec![0., 1.];
     c.prices = vec![100.];
     c.operations.clear();
-    c.routing_grid.clear();
+    c.transport_substeps = 1;
     c.system.rivers = vec![reach(
         "Tailrace",
         "Tailrace junction",
@@ -192,8 +185,8 @@ fn minimum_arrival_can_require_a_faster_response_than_at_zero_release() {
 fn flow_dependent_split_merge_transport_conserves_every_reservoir_withdrawal() {
     let c = network(4);
     let s = solve(&c);
-    for t in 0..3 {
-        let seconds = 3600. * (c.grid[t + 1] - c.grid[t]);
+    for t in 0..s.grid.len() - 1 {
+        let seconds = 3600. * (s.grid[t + 1] - s.grid[t]);
         assert!(
             (s.river_release[1][t] - 0.3 * s.river_arrival_volume[0][t] / seconds).abs() < 1e-7
         );
@@ -229,7 +222,7 @@ fn transport_cell_refinement_converges_for_changing_flows_at_multiple_river_junc
 }
 
 #[test]
-fn finer_replay_refines_river_mixing_without_new_gate_decisions() {
+fn finer_replay_refines_transport_without_new_gate_decisions() {
     let c = network(1);
     let problem = SchedulingProblem::new(&c).unwrap();
     let controls = Controls {
@@ -262,13 +255,13 @@ fn finer_replay_refines_river_mixing_without_new_gate_decisions() {
     assert!(errors[0] > 1. && errors[3] < errors[0] * 0.1, "{errors:?}");
 }
 #[test]
-fn invalid_delay_domains_probabilities_and_meshes_are_rejected() {
+fn invalid_delay_domains_probabilities_and_subdivisions_are_rejected() {
     assert!(DelayCurve::new(0., vec![0., 1.], vec![0.9]).is_err());
     assert!(DelayCurve::new(0., vec![0., 1.], vec![1., 0.1]).is_err());
     let mut c = network(4);
-    c.routing_grid = vec![0., 3.];
+    c.transport_substeps = 0;
     assert!(SchedulingProblem::new(&c).is_err());
-    c.routing_grid.clear();
+    c.transport_substeps = 1;
     c.system.rivers[0].transport = RiverTransport::Distributed {
         curves: vec![
             DelayCurve::new(1., vec![0., 1.], vec![1.]).unwrap(),
@@ -296,7 +289,7 @@ fn commitment_optimization_with_outfalls_uses_the_nonlinear_river_responses() {
     let s = solve(&c);
     assert!(s.commitment[0].iter().all(|&on| on));
     assert!(s.unit_flow[0].iter().all(|q| (*q - 5.).abs() < 1e-5));
-    for t in 0..3 {
+    for t in 0..s.grid.len() - 1 {
         let water = s.storage[0][t + 1]
             + s.river_storage.iter().map(|r| r[t + 1]).sum::<f64>()
             + s.river_arrival_volume[3][..=t].iter().sum::<f64>();
@@ -310,7 +303,7 @@ fn global_bound_accounts_for_release_dependent_travel_time() {
     case.grid = vec![0., 1.];
     case.prices = vec![0.];
     case.operations.clear();
-    case.routing_grid.clear();
+    case.transport_substeps = 1;
     let mut pond = case.system.reservoirs[0].clone();
     pond.name = "Pond".into();
     pond.water_value = 0.01;
@@ -345,4 +338,167 @@ fn global_bound_accounts_for_release_dependent_travel_time() {
     // A uniform delay up to a quarter hour delivers seven eighths of that water.
     let maximum = 0.01 * 3600. * (7. / 8.) * 10.;
     assert!((bound.upper_bound - maximum).abs() < 1e-3, "{bound:?}");
+}
+
+/// The release is short enough that it reaches the pond and disappears
+/// before even the midpoint of an hourly step.
+fn narrow_wave() -> (ScheduleCase, Controls) {
+    let mut case = network(1);
+    case.grid = vec![0., 1.];
+    case.prices = vec![0.];
+    case.operations.clear();
+    let mut pond = case.system.reservoirs[0].clone();
+    pond.name = "Pond".into();
+    pond.storage = Bounds::new(0., 3200.);
+    pond.initial_storage = 1000.;
+    case.system.reservoirs.push(pond);
+    let mut wave = reach(
+        "Wave",
+        "Lake",
+        "Pond",
+        RiverTransport::Distributed {
+            curves: vec![DelayCurve::new(0., vec![0.35, 0.36], vec![1.]).unwrap()],
+        },
+    );
+    wave.gate = Bounds::new(0., 0.);
+    wave.history_grid = vec![-0.2, -0.1, 0.];
+    wave.history_release = vec![10., 0.];
+    let mut outlet = reach("Outlet", "Pond", "Sea", RiverTransport::Fixed { delay: 0. });
+    outlet.gate = Bounds::new(0.025, 0.025);
+    case.system.rivers = vec![wave, outlet];
+    let controls = Controls {
+        reserve_capacity: None,
+        head_guess: None,
+        commitment: vec![],
+        unit_flow: vec![],
+        tunnel_opening: vec![],
+        river_opening: vec![vec![0.], vec![0.025]],
+    };
+    (case, controls)
+}
+
+#[test]
+fn short_distributed_wave_cannot_hide_storage_or_level_violations_between_samples() {
+    let (mut case, controls) = narrow_wave();
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let coarse = problem.reconstruct(&controls).unwrap();
+    let (fine, error) = problem
+        .validate_replay(&coarse, &TimeAccuracy::default())
+        .unwrap();
+    // The peak is attained at 0.259h: 3665.8 m³, while the coarse
+    // and twice-refined hydraulic vertices are all below 3200 m³.
+    assert!(fine.storage[1].iter().all(|&v| v <= 3200.));
+    assert!(!coarse.validation.feasible && !fine.validation.feasible);
+    assert!(!error.converged());
+    let mut imported = SchedulingProblem::new(&case).unwrap();
+    assert!(
+        imported
+            .set_schedule(&coarse, &TimeAccuracy::default())
+            .is_err()
+    );
+
+    // A minimum storage limit can also fail between samples. At the leading
+    // edge of the wave the withdrawal has already lowered the pond below 600 m³.
+    case.system.reservoirs[1].storage = Bounds::new(600., 10000.);
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let coarse = problem.reconstruct(&controls).unwrap();
+    let (fine, error) = problem
+        .validate_replay(&coarse, &TimeAccuracy::default())
+        .unwrap();
+    assert!(fine.storage[1].iter().all(|&v| v >= 600.));
+    assert!(!coarse.validation.feasible && !fine.validation.feasible);
+    assert!(!error.converged());
+    case.system.reservoirs[1].storage.min = 0.;
+
+    // With ample storage the same wave can still violate a level range.
+    let pond = &mut case.system.reservoirs[1];
+    pond.storage.max = 10000.;
+    pond.level = StorageCurve::Polynomial {
+        reference_volume: 1000.,
+        elevation: 100.,
+        slope: 0.001,
+        curvature: 0.,
+    };
+    pond.operation.level_windows.push(LevelWindow {
+        start_time: 0.,
+        end_time: 1.,
+        max_change: 2.,
+    });
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let coarse = problem.reconstruct(&controls).unwrap();
+    let (fine, _) = problem
+        .validate_replay(&coarse, &TimeAccuracy::default())
+        .unwrap();
+    assert!(fine.storage[1].iter().all(|&v| v <= 3000.));
+    assert!(!coarse.validation.feasible && !fine.validation.feasible);
+
+    // The same controls become physically admissible with a wider level range.
+    case.system.reservoirs[1].operation.level_windows[0].max_change = 4.;
+    let problem = SchedulingProblem::new(&case).unwrap();
+    assert!(problem.reconstruct(&controls).unwrap().validation.feasible);
+
+    // Restart preserves the interior crest for a level window that remains open.
+    case.grid.push(2.);
+    case.prices.push(0.);
+    case.system.reservoirs[1].operation.level_windows[0].end_time = 2.;
+    case.system.rivers[1].gate.min = 0.;
+    let mut controls = controls;
+    controls.river_opening[0].push(0.);
+    controls.river_opening[1].push(0.);
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.reconstruct(&controls).unwrap();
+    assert!(schedule.validation.feasible);
+    let next = problem.restart_case(&schedule, 1.).unwrap();
+    let history = next.system.reservoirs[1]
+        .operation
+        .history
+        .as_ref()
+        .unwrap();
+    let maximum = history.storage.iter().copied().fold(0., f64::max);
+    assert!((maximum - 3665.8).abs() < 1e-6, "{maximum}");
+}
+
+#[test]
+fn active_storage_limit_on_a_short_wave_can_be_optimized() {
+    let (mut case, _) = narrow_wave();
+    let pond = &mut case.system.reservoirs[1];
+    pond.storage.max = 1000.;
+    pond.initial_storage = 500.;
+    pond.water_value = 1.;
+    pond.level = StorageCurve::Polynomial {
+        reference_volume: 500.,
+        elevation: 100.,
+        slope: 0.001,
+        curvature: 0.,
+    };
+    case.system.rivers[0].history_release[0] = 1.5;
+    case.system.rivers[1].gate = Bounds::new(0., 0.005);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem
+        .solve(&SolveOptions {
+            time_limit: 3.,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+    let (fine, error) = problem
+        .validate_replay(&schedule, &TimeAccuracy::default())
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+    // The peak is at t = 0.26 - q/150, where arrival equals
+    // withdrawal q. The active storage bound gives 936q - 12q² = 40.
+    // The optimal net increase in storage is 540 - 3600q = 386.0696 m³.
+    assert!(
+        (schedule.objective - 386.0696).abs() < 0.01,
+        "{}",
+        schedule.objective
+    );
+
+    // Persisted plans must reconstruct and pass the same time-accuracy check.
+    let restored: SchedulingProblem<'static> =
+        serde_json::from_slice(&serde_json::to_vec(&problem).unwrap()).unwrap();
+    let restored = restored.schedule().unwrap();
+    assert!(restored.validation.feasible);
+    assert!(restored.time_error.as_ref().unwrap().converged());
+    assert!((restored.objective - schedule.objective).abs() < 1e-6);
 }

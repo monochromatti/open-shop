@@ -37,7 +37,7 @@ fn case() -> ScheduleCase {
         inflows: BTreeMap::new(),
         commitment: BTreeMap::from([("Unit".into(), vec![true; 2])]),
         operations: vec![],
-        routing_grid: vec![],
+        transport_substeps: 1,
         flow_requirements: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],

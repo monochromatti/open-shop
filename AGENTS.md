@@ -52,7 +52,8 @@ read like the physical equations and numerical methods it implements.
 - Assemble topology and derivative structure once, use contiguous buffers and
   keep allocation out of repeated numerical evaluations. Keep unsafe code at
   documented native-library boundaries. Preserve the distinction between
-  control intervals, hydraulic steps and transport cells.
+  control intervals and hydraulic steps; derive transport integration intervals
+  from hydraulic steps and arrival events.
 - A terminology refactor must preserve equations, tolerances, solver settings,
   physical units and numerical behavior. Avoid combining it with algorithm changes.
 

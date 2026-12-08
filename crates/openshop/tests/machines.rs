@@ -54,7 +54,7 @@ fn pumped_case() -> ScheduleCase {
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],
-        routing_grid: vec![],
+        transport_substeps: 1,
         operations: Default::default(),
         system: HydroSystem {
             reservoirs,

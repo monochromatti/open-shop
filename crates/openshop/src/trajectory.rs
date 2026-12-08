@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct Schedule {
     /// Hydraulic time edges, hours; state and power arrays use these cells.
     pub grid: Vec<f64>,
-    /// River mixing time edges, hours; empty for exact fixed-delay routing.
-    pub routing_grid: Vec<f64>,
+    /// Transport quadrature subdivisions per hydraulic interval.
+    pub transport_substeps: usize,
     /// Original decision times, hours; controls remain held on these intervals.
     pub operating_grid: Vec<f64>,
     /// Reservoir by grid vertex, m³.
@@ -1140,7 +1140,7 @@ mod tests {
             soft_constraints: vec![],
             reserve_groups: vec![],
             flow_requirements: vec![],
-            routing_grid: vec![],
+            transport_substeps: 1,
         };
         let problem = SchedulingProblem::new(&case).unwrap();
         let physical = problem

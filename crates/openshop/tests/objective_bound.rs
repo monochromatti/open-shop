@@ -95,7 +95,7 @@ fn global_bound_encloses_the_reconstructed_tabulated_network() {
         .objective_bound(&schedule, BoundScope::Case, 3.)
         .unwrap();
     assert_eq!(bound.hydraulic_grid, schedule.grid);
-    assert_eq!(bound.routing_grid, schedule.routing_grid);
+    assert_eq!(bound.transport_substeps, schedule.transport_substeps);
     assert!((bound.feasible_value - schedule.objective).abs() < 1e-5);
     assert!(bound.absolute_gap >= 0. && bound.relative_gap.is_finite());
 }

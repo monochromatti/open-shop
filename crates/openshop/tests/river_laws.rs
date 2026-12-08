@@ -50,7 +50,7 @@ fn case(reservoirs: Vec<Reservoir>, r: River) -> ScheduleCase {
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],
-        routing_grid: vec![],
+        transport_substeps: 1,
         operations: vec![],
     }
 }

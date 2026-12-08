@@ -14,7 +14,7 @@ fn case() -> ScheduleCase {
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],
-        routing_grid: vec![],
+        transport_substeps: 1,
         operations: vec![],
         system: HydroSystem {
             reservoirs: vec![Reservoir {
@@ -215,7 +215,20 @@ fn efficiency_bounds_exclude_nonphysical_extrapolated_points_without_rejecting_t
         times: vec![0.],
         values: vec![5.],
     });
-    assert!(!solve(&c).validation.feasible);
+    // The prescribed operating point is outside the physical efficiency
+    // range. Test the restriction without a time-limited infeasible NLP.
+    let problem = SchedulingProblem::new(&c).unwrap();
+    let invalid = problem
+        .reconstruct(&Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![vec![true]],
+            unit_flow: vec![vec![5.]],
+            river_opening: vec![],
+            tunnel_opening: vec![],
+        })
+        .unwrap();
+    assert!(!invalid.validation.feasible);
     c.operations[0].values[0] = 10.;
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);

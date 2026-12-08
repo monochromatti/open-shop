@@ -14,7 +14,7 @@ behavior are checked separately.
 
 Dispatch checks pressure states at hydraulic vertices and checks equipment
 limits over the represented head range. Finer replay measures the change
-when the hydraulic and river-mixing grids are refined. These checks cannot
+when hydraulic steps and transport quadrature are refined. These checks cannot
 bound excursions of an unmodeled continuous trajectory.
 See [instantaneous equipment limits](hydraulics.md#instantaneous-equipment-limits).
 
@@ -187,12 +187,14 @@ connection assumptions, not consequences of the conservation proofs.
 Each interval release keeps the travel-response mixture selected by its own
 release rate. A convex mixture of causal probability responses remains causal
 and volume preserving. Deterministic delays preserve source pulses through
-river junctions. Distributed river junctions use a separate transport mesh, with four
-cells per control interval by default. `routing_grid` can supply a different mesh
-that retains every control boundary. Reservoir outlets retain their original
-release intervals; downstream releases follow conservation on the transport cells.
-Controls, ramps, flow costs and operating windows retain the original grid.
-This conserves volume but still approximates continuous arrival timing.
+river junctions, including in networks with distributed delays. Junctions
+integrate continuous arrivals on intervals derived from hydraulic steps and
+incoming fixed-delay events. The initial quadrature resolution is one
+subdivision per hydraulic step, with automatic refinement where necessary.
+Downstream releases follow conservation on these intervals. Controls, ramps,
+flow costs and operating windows retain the original operating grid.
+This conserves volume but still approximates continuous arrival timing when a
+dispersed arrival is passed into another reach.
 
 The mathematical identities assume response weights and branch shares sum
 exactly to one. Input checks admit tiny floating-point discrepancies in those
@@ -207,8 +209,11 @@ Flow windows integrate the piecewise-constant observation record. In particular,
 cutting an arrival interval apportions its recorded mean; it does not recover
 the instantaneous delayed-arrival signal. Rolling limits cover this entire
 record, including shifted history knots and both sides of flow changes. Level
-ranges cover the piecewise-linear storage path under the increasing level law,
-and finer replay checks its additional vertices. Historical windows require
+ranges cover the continuous storage path of the represented release waves
+under the increasing level law. For distributed arrivals the path is quadratic
+between arrival events; extrema are computed without adding pressure states.
+Head integration still uses piecewise-linear storage interpolation and is
+checked by refinement. Historical windows require
 complete supplied records; no pre-horizon value is extrapolated. These window
 identities are among the [Lean statements](../test/formal/README.md), not proofs
 of the floating-point implementation.

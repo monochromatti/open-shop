@@ -1,5 +1,5 @@
 //! Objective bounds from linear envelopes and coupled spatial search.
-//! Both models conserve water on the declared hydraulic and routing grids.
+//! Both models conserve water using the declared hydraulic grid and transport quadrature.
 
 use crate::{
     Bounds, Controls, Error, Schedule, SchedulingProblem, SolveOptions,
@@ -23,7 +23,7 @@ pub enum BoundScope {
 pub struct ObjectiveBound {
     pub scope: BoundScope,
     pub hydraulic_grid: Vec<f64>,
-    pub routing_grid: Vec<f64>,
+    pub transport_substeps: usize,
     pub feasible_value: f64,
     /// Numerical SCIP bound for the stated interval model.
     pub upper_bound: f64,
@@ -35,7 +35,7 @@ pub struct ObjectiveBound {
     pub relative_gap: f64,
 }
 
-/// A verified dispatch and an enclosing numerical bound on the same grids.
+/// A verified dispatch and an enclosing numerical bound at the same resolution.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BoundedSchedule {
     pub schedule: Schedule,
@@ -61,7 +61,7 @@ impl ObjectiveBound {
         Ok(Self {
             scope,
             hydraulic_grid: schedule.grid.clone(),
-            routing_grid: schedule.routing_grid.clone(),
+            transport_substeps: schedule.transport_substeps,
             feasible_value,
             upper_bound,
             coupled_upper_bound: relaxation.coupled_upper_bound,
@@ -163,11 +163,11 @@ impl SchedulingProblem<'_> {
                 "schedule operating grid does not match the case".into(),
             ));
         }
-        let problem = self.on_mesh(&schedule.grid, &schedule.routing_grid)?;
+        let problem = self.on_mesh(&schedule.grid, schedule.transport_substeps)?;
         let feasible = problem.reconstruct(&schedule.controls()?)?;
         if !feasible.validation.feasible || !feasible.objective.is_finite() {
             return Err(Error::Input(
-                "objective bounds require a feasible schedule on the stated grids".into(),
+                "objective bounds require a feasible schedule at the stated resolution".into(),
             ));
         }
         Ok((problem, feasible))

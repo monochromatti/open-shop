@@ -501,8 +501,8 @@ $ F_(r j) (s) = sum_ell w_(r j ell)
 
 Each reach has release intervals $[sigma_(r k),sigma_(r,k+1))$, with duration
 $Delta_(r k)^c$ and rate $hat(R)_(r k)$. Reservoir outlets and reaches with only
-local injections retain the control time grid. Other downstream reaches may
-use a finer transport grid, described below.
+local injections use hydraulic intervals. Downstream releases may change
+within these intervals when an arrival changes.
 
 Entry flow may change the travel response. For two or more nonnegative, strictly increasing reference
 flows covering zero through reach capacity, interpolate between the neighboring
@@ -589,10 +589,12 @@ A release can reach downstream within its control interval when the delay
 is zero or shorter than that interval. We check entry capacities on the
 stream, including both sides of each jump.
 
-If any reach has a distributed delay, we use a separate transport mesh that
-retains every control boundary. Let its cells have durations $epsilon_m$ in hours,
-and let $cal(M)_t$ contain the cells within control interval $t$. At a river
-node, cell arrivals $hat(A)_(s m)$ determine the outgoing cell rates:
+At each river junction, partition the hydraulic intervals at the arrival
+times of the incoming fixed-delay release boundaries. If a dispersed wave
+also enters the junction, subdivide the hydraulic intervals for integration
+of that wave. Let the resulting intervals have durations $epsilon_m$ in hours,
+and let $cal(M)_t$ contain the intervals within step $t$. Cell arrivals
+$hat(A)_(s m)$ determine the outgoing cell rates:
 
 $ hat(R)_(r m) = L_(r t) + alpha_r sum_(s -> r)
   frac(hat(A)_(s m), kappa epsilon_m), quad m in cal(M)_t, \
@@ -601,9 +603,10 @@ $ hat(R)_(r m) = L_(r t) + alpha_r sum_(s -> r)
 
 We apply @eq:transfer on this mesh for cell arrivals. Summing the cell balances
 recovers @eq:riverjunction. The cell rates are determined by conservation; they
-do not add control decisions. Source releases, reservoir states and operating
-windows retain their original grid. The default at river junctions is four transport cells per
-control interval, and an explicit mesh may be supplied.
+do not add control decisions. Fixed-delay release boundaries are preserved
+even when other reaches have distributed delays. The initial quadrature
+uses one subdivision per hydraulic step and can be refined without adding
+control decisions.
 
 Cell means alone cannot enforce the capacity of a stream. At a river node,
 we also require
@@ -620,12 +623,25 @@ that capacity violation.
 
 Equations @eq:transfer and @eq:arrival are exact for piecewise-constant
 entry flow. Averaging within transport cells still approximates continuous timing.
-We assess that error on a finer transport grid by comparing cumulative arrivals
-and water in transit, and checking operating arrival and capacity limits again.
-The check bisects each cell until the requested tolerance is met, with at most
-six bisections by default. Extending the horizon therefore retains the same
-available resolution within each control interval. This comparison estimates
-discretization error; it is not a rigorous error bound.
+We assess that error on a finer integration partition by comparing cumulative
+arrivals and water in transit, and checking operating arrival and capacity
+limits again. Within a reservoir, let $A_i(a,u)$ denote the total incoming
+river volume between times $a$ and $u$ in hydraulic step $[a,b]$.
+With the other discharges held constant and $theta=(u-a)/(b-a)$, the
+storage path satisfies
+
+$ V_i(u) = (1-theta) V_i(a) + theta V_i(b)
+    + A_i(a,u) - theta A_i(a,b). $
+
+The integral of the piecewise-affine arrival rate gives a continuous,
+piecewise-quadratic storage path. The maximum and minimum on each
+quadratic segment follow from its endpoints
+and stationary point. We use these extrema to check storage limits and
+level ranges without introducing more pressure states. Head integration uses
+linear interpolation of storage between its integration samples; the
+difference from the quadratic path provides an estimate of the interpolation
+error in head. The refinement comparison estimates discretization error;
+it is not a rigorous bound for the full hydraulic trajectory.
 A volume balance cannot detect water that arrives at the wrong time.
 
 == Water in transit, history and environmental flows
@@ -868,9 +884,10 @@ $ ell <= Z_i(V_(i t)) <= ell+D $
 at every vertex in the window, together with its historical extrema. This
 has the same feasible projection as bounding every pairwise level difference
 by $D$, with a linear rather than quadratic number of rows. Window endpoints
-inside the horizon must be vertices. The increasing level law and the
-piecewise-linear storage path place all extrema at these vertices; finer
-replay also checks its additional vertices. A range may constrain the known
+inside the horizon must be vertices. The increasing level law places the
+extrema of level at the extrema of storage. Dispatch constrains the
+represented vertices; replay also checks the interior extrema of the
+piecewise-quadratic storage path. A range may constrain the known
 prefix of a window extending past the horizon. A volume total or fixed-period
 mean requires its full period within the known past and scheduling horizon.
 Restart retains the executed history and the original window times.
@@ -1184,7 +1201,7 @@ stationary point analytically. Storage-bound and balance tolerances are capped
 by the reservoir's usable volume, so small ponds receive correspondingly small
 absolute allowances.
 
-Proposals use the input transport mesh and the same conservation equations. They freeze
+Proposals use the initial transport resolution and the same conservation equations. They freeze
 each release's delay mixture at the accepted trajectory's flow, or at the last
 recorded reach flow before any trajectory is available. An unspecified previous
 flow uses zero. The nonlinear dispatch re-evaluates the mixture at its chosen
@@ -1240,7 +1257,7 @@ $ 0<=M_(r j t)^0(s)<=kappa e overline(psi)_(r j t), quad
 
 This formulation is algebraically equivalent to the original interval transfer
 equations. The error from approximating entry discharge by cell means is still
-assessed on a finer transport grid.
+assessed at a finer transport resolution.
 
 == Reconstructing the water trajectory
 
@@ -1311,23 +1328,22 @@ $ max_t abs(V_i^"fine" (tau_t) - V_(i t)) <= epsilon_i quad forall i, \
   max_r abs(W_r^"fine" (tau_T) - W_(r T)) <= epsilon_V, \
   abs(cal(V)^"fine" - cal(V)) <= epsilon_(cal(V)) max(1, abs(cal(V))). $ <eq:replaycriteria>
 
-Distributed river mixing is refined too, including when the user supplies its
-mesh. The comparison estimates the effect of discretization for the chosen
-controls. It does not give a rigorous bound on continuous-time hydraulic error.
-
-To refine the river transport grid for the current controls, compare cumulative
-arrivals on nested meshes, using $epsilon_i$ at each receiving
-reservoir. To locate projection error, let $psi_l(q)=q theta_l(q)$ be a
-reference-weighted entry flow. In a coarse cell $K$, compare its value at the
-time-weighted mean flow $overline(q)_(r K)$ with the fine-cell values:
-
-$ eta_K = kappa sum_(r,l) sum_(j subset K) Delta tau_j
-    abs(psi_(r l)(q_(r j)) - psi_(r l)(overline(q)_(r K))). $
-
-Using Dörfler’s bulk-marking rule~@doerfler1996, mark cells whose indicators
-account for at least half the total and bisect them. Reconstruct the current controls on the selected mesh to
-start the next solve. This changes the transport approximation while retaining
-the original control times. The accepted mesh carries into revenue optimization.
+Distributed transport quadrature is refined too. The hydraulic partition
+determines the integration intervals; the number of transport subdivisions
+per hydraulic step controls the approximation of dispersed waves.
+To distinguish the two errors, repeat the reconstruction with smaller
+hydraulic steps and again with more transport subdivisions at the original
+steps. The latter comparison isolates the effect of transport projection
+from the time integration of the pressure equations. Continuous storage
+extrema and the error of the storage interpolant are checked on the
+represented waves. If a storage limit is violated inside a step, insert the
+extremum time as a hydraulic vertex. Likewise, insert the time of a large
+interpolation error in head. These local refinements resolve short waves
+without subdividing the entire planning horizon. When transport projection
+error exceeds the tolerance, refine its quadrature. Otherwise refine the
+hydraulic steps with the largest local integration errors. The accepted resolution carries into revenue optimization.
+These comparisons do not give a rigorous bound on continuous-time hydraulic
+error.
 
 Hydraulic refinement also preserves the operator's decision times. Let
 $T_0 < dots < T_J$ be those times, and let the hydraulic vertices
@@ -1341,7 +1357,7 @@ without giving its operator more opportunities to act.
 
 Generated refinements reuse existing vertices within interpolation roundoff.
 Supplied event times remain unchanged. This prevents artificial intervals when
-the hydraulic and transport meshes are combined.
+arrival events and subdivisions are combined.
 
 The equations above use one hydraulic cell per operating interval. On a finer
 mesh, apply the physical equations to each cell and evaluate operating rules
@@ -1378,7 +1394,7 @@ This head-range condition is necessary, but does not bound a trajectory that
 turns beyond both observed heads. Plant totals can also peak between observations.
 Replay includes predicted crossings of reservoir level-table knots and reservoir
 outlet-head floors, where power can peak between ordinary samples. Calculate
-crossing times from the represented quadratic storage paths and evaluate pressure
+crossing times from the storage interpolants and evaluate pressure
 at those volumes. These are additional algebraic observations, not short time
 steps. Recalculate crossings after controls change. Finer hydraulic replay
 checks additional pressure states; it does not constitute a proof of all
@@ -1397,10 +1413,6 @@ accounting for half the sum of squared indicators, using the same bulk-marking
 principle~@doerfler1996. The local indicators locate error. Acceptance still
 requires a coupled replay of the whole horizon.
 
-For an infeasible iterate, first compare transport on two successive grids.
-If that comparison fails the accuracy test, restore feasibility before refining
-transport further. Feasible iterates receive the full convergence check.
-
 For a smooth second-order approximation, uniformly halving a fixed mesh gives
 the leading-order relation
 
@@ -1412,26 +1424,19 @@ the physical states. Every returned trajectory satisfies its own conservation
 equations. At curve knots or changes in the active physical regime, the
 second-order expansion may fail; the estimate is not a rigorous error bound.
 
-Transport refinement uses the same convention. It retains the coarse transport
-mesh, so its two-mesh differences in cumulative arrivals and terminal inventory
-are also multiplied by $4/3$ before comparison with their tolerances. Otherwise
-transport can stop just short of the requested accuracy while hydraulic
-refinement continues without reducing the remaining transport error.
+For a distributed travel-time response, the projection at river junctions
+may converge only to first order. We then use the more conservative factor
+$2$ in the comparison of successive representations.
 
-Refinement changes the primary hydraulic mesh for accuracy. An operating
-violation does not prevent measuring accuracy. To repair a physical restriction
-violated in finer replay, add that replay's equations to the next nonlinear solve
-with the same control intervals. Between arrival knots, a held-flow storage path
-is quadratic. Its minimum or maximum may lie between mesh vertices. Locate these
-extrema analytically and include the time of each reservoir's largest bound
-violation among the next solve's dense-path observations. A restriction missing
-from the current trajectory's nonlinear model is added and repaired before
-discarding that trajectory or adding another hydraulic mesh. Storage observations
-use its integrated-volume expression; power observations use stationary pressure
-states. Neither advances time. After the controls change, locate the extrema
-again. This constraint-generation step draws on the treatment of path constraints
-in semi-infinite optimal control~@potschka. It does not introduce additional
-control decisions.
+An operating violation does not prevent measuring accuracy. Between arrival
+knots a held-flow storage path is quadratic, so an extremum can lie inside
+a hydraulic step. Insert the time of a violated interior extremum in the
+hydraulic mesh and solve again, retaining the original control intervals.
+After the discharges change, locate the extrema again. This is adaptive
+discretization of a path constraint, related to the treatment of
+semi-infinite optimal control~@potschka. Pressure-limit observations at
+storage-table and outlet-head crossings remain algebraic evaluations rather
+than time advances. Neither operation adds control decisions.
 
 When refinement requires a nonlinear repair, keep every physical constraint and
 guide the search toward the preceding water plan. With starting flows $q^0$ and

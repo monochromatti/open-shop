@@ -26,7 +26,7 @@ Inputs use metres, m³, m³/s, hours, MW and currency/MWh. Network incidence and
 transport are prepared for the current inputs. Physical validation checks equations and restrictions. It
 does not establish global optimality. Use
 `problem.validate_replay(&schedule, &openshop::TimeAccuracy::default())` to
-reconstruct finer hydraulic and river-mixing steps with the same controls.
+reconstruct finer hydraulic steps and transport quadrature with the same controls.
 The returned schedule checks physical feasibility; the accompanying error
 compares numerical convergence between the grids.
 

@@ -615,9 +615,10 @@ pub struct ScheduleCase {
     pub soft_constraints: Vec<crate::SoftConstraint>,
     #[serde(default)]
     pub flow_requirements: Vec<crate::FlowRequirement>,
-    /// Optional transport mesh: must retain all control vertices.
-    #[serde(default)]
-    pub routing_grid: Vec<f64>,
+    /// Initial transport quadrature subdivisions per hydraulic interval.
+    /// Further refinement is automatic; this is not an independent time grid.
+    #[serde(default = "default_transport_substeps")]
+    pub transport_substeps: usize,
     #[serde(default)]
     pub operations: Vec<crate::OperationalSeries>,
     pub system: HydroSystem,
@@ -654,6 +655,10 @@ pub(crate) struct Topology {
     pub unit_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
 }
 
+fn default_transport_substeps() -> usize {
+    1
+}
+
 impl ScheduleCase {
     /// Construct case data from a watercourse, control grid and electricity prices.
     /// Add inflows, prescribed commitments and operating restrictions through the
@@ -666,7 +671,7 @@ impl ScheduleCase {
             inflows: BTreeMap::new(),
             commitment: BTreeMap::new(),
             operations: vec![],
-            routing_grid: vec![],
+            transport_substeps: 1,
             flow_requirements: vec![],
             soft_constraints: vec![],
             reserve_groups: vec![],
@@ -698,11 +703,6 @@ impl ScheduleCase {
                 operation.arrival_window_grid.clone_from(&self.grid);
             }
         }
-        if !case.routing_grid.is_empty() {
-            case.routing_grid.extend(grid.iter().copied());
-            case.routing_grid.sort_unstable_by(f64::total_cmp);
-            case.routing_grid.dedup();
-        }
         case.grid = grid;
         Ok(case)
     }
@@ -723,16 +723,9 @@ impl ScheduleCase {
                 "finite increasing grid and one price per interval required".into(),
             ));
         }
-        if !self.routing_grid.is_empty()
-            && (self.routing_grid.len() < 2
-                || self.routing_grid.first() != self.grid.first()
-                || self.routing_grid.last() != self.grid.last()
-                || !self.routing_grid.iter().all(|v| v.is_finite())
-                || !self.routing_grid.windows(2).all(|w| w[1] > w[0])
-                || !self.grid.iter().all(|v| self.routing_grid.contains(v)))
-        {
+        if self.transport_substeps == 0 {
             return Err(Error::Input(
-                "transport mesh must be finite, increasing and retain every control vertex".into(),
+                "positive transport quadrature subdivisions required".into(),
             ));
         }
         if s.reservoirs.is_empty() {

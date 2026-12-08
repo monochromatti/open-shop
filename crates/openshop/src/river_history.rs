@@ -130,7 +130,7 @@ impl SchedulingProblem<'_> {
                 "schedule operating grid does not match the case".into(),
             ));
         }
-        let problem = self.on_mesh(&schedule.grid, &schedule.routing_grid)?;
+        let problem = self.on_mesh(&schedule.grid, schedule.transport_substeps)?;
         let physical = problem.reconstruct(&schedule.controls()?)?;
         if !physical.validation.feasible {
             return Err(Error::Input(

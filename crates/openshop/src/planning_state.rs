@@ -3,7 +3,7 @@
 use crate::{Controls, Error, Schedule, ScheduleCase, SchedulingProblem, TimeAccuracy};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,7 +18,7 @@ struct State<C, P> {
 pub(crate) struct Plan {
     pub(crate) controls: Controls,
     pub(crate) hydraulic_grid: Vec<f64>,
-    pub(crate) routing_grid: Vec<f64>,
+    pub(crate) transport_substeps: usize,
     verified_with: Option<TimeAccuracy>,
 }
 
@@ -27,7 +27,7 @@ impl Plan {
         Self {
             controls,
             hydraulic_grid: schedule.grid.clone(),
-            routing_grid: schedule.routing_grid.clone(),
+            transport_substeps: schedule.transport_substeps,
             verified_with: Some(accuracy.clone()),
         }
     }
@@ -58,7 +58,6 @@ impl Plan {
             }
         }
         self.hydraulic_grid.retain(|&t| t >= time);
-        self.routing_grid.retain(|&t| t >= time);
         self.verified_with = None;
     }
 }
@@ -66,7 +65,7 @@ impl Plan {
 fn same_control_axes(a: &ScheduleCase, b: &ScheduleCase) -> bool {
     let (x, y) = (&a.system, &b.system);
     a.grid == b.grid
-        && a.routing_grid == b.routing_grid
+        && a.transport_substeps == b.transport_substeps
         && x.units
             .iter()
             .map(|v| &v.name)
@@ -174,8 +173,11 @@ impl SchedulingProblem<'_> {
         let Some(accuracy) = &plan.verified_with else {
             return Ok(None);
         };
-        let mut physical =
-            self.reconstruct_on_mesh(&plan.controls, &plan.hydraulic_grid, &plan.routing_grid)?;
+        let mut physical = self.reconstruct_on_mesh(
+            &plan.controls,
+            &plan.hydraulic_grid,
+            plan.transport_substeps,
+        )?;
         let (fine, error) = self.validate_replay(&physical, accuracy)?;
         if !physical.validation.feasible || !fine.validation.feasible || !error.converged() {
             return Err(Error::Input(
