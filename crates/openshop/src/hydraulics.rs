@@ -957,22 +957,22 @@ impl SchedulingProblem<'_> {
         &self,
         controls: &Controls,
         grid: &[f64],
-        routing_grid: &[f64],
+        transport_substeps: usize,
     ) -> Result<Schedule, Error> {
-        self.reconstruct_on_mesh_before(controls, grid, routing_grid, Deadline::default())
+        self.reconstruct_on_mesh_before(controls, grid, transport_substeps, Deadline::default())
     }
 
     pub(crate) fn reconstruct_on_mesh_before(
         &self,
         controls: &Controls,
         grid: &[f64],
-        routing_grid: &[f64],
+        transport_substeps: usize,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
-        if self.mesh.grid == grid && self.routing.mixing_grid == routing_grid {
+        if self.mesh.grid == grid && self.routing.transport_substeps == transport_substeps {
             self.reconstruct_before(controls, deadline)
         } else {
-            self.on_mesh_before(grid, routing_grid, deadline)?
+            self.on_mesh_before(grid, transport_substeps, deadline)?
                 .reconstruct_before(controls, deadline)
         }
     }
@@ -1013,7 +1013,18 @@ impl SchedulingProblem<'_> {
     /// The returned validation reports operating violations; reconstruction does
     /// not clip storage, heads, capacities or controls to make a schedule feasible.
     pub fn reconstruct(&self, controls: &Controls) -> Result<Schedule, Error> {
-        self.reconstruct_before(controls, Deadline::default())
+        let deadline = Deadline::default();
+        let mut schedule = self.reconstruct_before(controls, deadline)?;
+        if self.routing.has_dispersion {
+            let paths = self
+                .routing
+                .storage_paths(self.case(), &self.mesh, &schedule, deadline)?;
+            let residual = self.storage_path_residual(&paths, &mut Vec::new());
+            schedule.validation.operating_limits =
+                schedule.validation.operating_limits.max(residual);
+            schedule.validation.feasible &= residual <= 1e-7;
+        }
+        Ok(schedule)
     }
 
     pub(crate) fn reconstruct_before(
@@ -1027,7 +1038,7 @@ impl SchedulingProblem<'_> {
         let nt = self.mesh.dt.len();
         let mut schedule = Schedule {
             grid: self.mesh.grid.clone(),
-            routing_grid: self.routing.mixing_grid.clone(),
+            transport_substeps: self.routing.transport_substeps,
             operating_grid: self.case().grid.clone(),
             storage: s
                 .reservoirs

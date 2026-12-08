@@ -52,9 +52,10 @@ impl TimeAccuracy {
 }
 
 /// Differences between a schedule and independently reconstructed finer steps.
-/// Storage, level and river inventory differences are maxima at common time
-/// vertices. Arrival differences compare cumulative volumes. Volumes are m³,
-/// levels metres and objective difference is in currency units.
+/// Storage and river inventory differences are maxima at common time
+/// vertices. Level differences also include the error in interpolating
+/// reservoir level between arrival events. Arrival differences compare cumulative
+/// volumes. Volumes are m³, levels metres and objective difference is in currency units.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TimeIntegrationError {
     pub storage_difference: Vec<f64>,
@@ -62,9 +63,9 @@ pub struct TimeIntegrationError {
     pub river_storage_difference: Vec<f64>,
     pub arrival_volume_difference: Vec<f64>,
     pub objective_difference: f64,
-    /// Largest normalized error estimate; at most one passes. Hydraulic step
-    /// doubling uses the second-order Richardson factor 4/3. A distributed
-    /// river mesh uses factor two, allowing first-order mixing convergence.
+    /// Largest normalized error estimate or interior storage-limit residual;
+    /// at most one passes. Hydraulic step doubling uses the second-order Richardson factor 4/3. A distributed
+    /// transport projection uses factor two, allowing first-order convergence.
     pub normalized_max: f64,
 }
 impl TimeIntegrationError {
@@ -130,7 +131,12 @@ impl TimeIntegrationError {
             error.objective_difference
                 / (accuracy.relative_objective * coarse.objective.abs().max(1.)),
         );
-        error.normalized_max *= if coarse.routing_grid.is_empty() {
+        error.normalized_max *= if case
+            .system
+            .rivers
+            .iter()
+            .all(|r| r.transport.fixed_delay().is_some())
+        {
             4. / 3.
         } else {
             2.
@@ -140,6 +146,46 @@ impl TimeIntegrationError {
     pub fn converged(&self) -> bool {
         self.normalized_max.is_finite() && self.normalized_max <= 1.
     }
+}
+
+pub(crate) struct TimeRefinement {
+    pub transport_defect: f64,
+    /// Storage extrema and head interpolation defects not resolved by the mesh.
+    pub events: Vec<f64>,
+}
+impl TimeRefinement {
+    pub fn event_grid(&self, grid: &[f64]) -> Vec<f64> {
+        let mut refined = grid.to_vec();
+        if self.events.is_empty() {
+            return refined;
+        }
+        let mut events = self.events.clone();
+        events.sort_unstable_by(f64::total_cmp);
+        let mut previous = f64::NEG_INFINITY;
+        for time in events {
+            let k = grid.partition_point(|&t| t < time);
+            if k == 0 || k == grid.len() {
+                continue;
+            }
+            let tolerance = 64. * f64::EPSILON * time.abs().max(1.);
+            if time - grid[k - 1] > tolerance
+                && grid[k] - time > tolerance
+                && time - previous > tolerance
+            {
+                refined.push(time);
+                previous = time;
+            }
+        }
+        refined.sort_unstable_by(f64::total_cmp);
+        refined.dedup();
+        refined
+    }
+}
+
+pub(crate) fn refine_transport(substeps: usize) -> Result<usize, Error> {
+    substeps
+        .checked_mul(2)
+        .ok_or_else(|| Error::Solver("transport quadrature cannot be refined further".into()))
 }
 
 pub(crate) fn bisect(grid: &[f64]) -> Vec<f64> {
@@ -200,6 +246,91 @@ pub(crate) fn bulk_refined_grid(grid: &[f64], defects: &[f64]) -> Vec<f64> {
 }
 
 impl SchedulingProblem<'_> {
+    /// Maximum normalized violation of storage and level restrictions
+    /// over the represented continuous storage path, not just mesh vertices.
+    pub(crate) fn storage_path_residual(
+        &self,
+        paths: &[crate::river::StoragePath],
+        events: &mut Vec<f64>,
+    ) -> f64 {
+        let mut excess = self.level_windows.path_residual(self.case(), paths, events);
+        for (r, path) in paths.iter().enumerate() {
+            let reservoir = &self.case().system.reservoirs[r];
+            let scale = (reservoir.storage.max - reservoir.storage.min).max(1.);
+            for (t, cell) in path.cells.iter().enumerate() {
+                let bounds = self.operating.reservoirs[r].interval_storage[self.mesh.interval[t]];
+                let lower = (bounds.min - cell.minimum.1).max(0.) / scale;
+                let upper = (cell.maximum.1 - bounds.max).max(0.) / scale;
+                excess = excess.max(lower).max(upper);
+                // A violated interior extremum is a natural new integration vertex.
+                if lower > 1e-7 {
+                    events.push(cell.minimum.0);
+                }
+                if upper > 1e-7 {
+                    events.push(cell.maximum.0);
+                }
+            }
+        }
+        excess
+    }
+
+    /// The temporal water path is quadratic between known arrival events.
+    /// Test its interpolation error and storage bounds without extra pressure
+    /// solves or any new optimization state.
+    pub(crate) fn storage_path_error(
+        &self,
+        schedule: &Schedule,
+        accuracy: &TimeAccuracy,
+        error: &mut TimeIntegrationError,
+        events: &mut Vec<f64>,
+        deadline: Deadline,
+    ) -> Result<f64, Error> {
+        let paths = self
+            .routing
+            .storage_paths(self.case(), &self.mesh, schedule, deadline)?;
+        let excess = self.storage_path_residual(&paths, events);
+        for (r, path) in paths.iter().enumerate() {
+            let reservoir = &self.case().system.reservoirs[r];
+            let slope = match &reservoir.level {
+                crate::StorageCurve::Polynomial {
+                    reference_volume,
+                    slope,
+                    curvature,
+                    ..
+                } => [reservoir.storage.min, reservoir.storage.max]
+                    .into_iter()
+                    .map(|v| (slope + 2. * curvature * (v - reference_volume)).abs())
+                    .fold(0., f64::max),
+                crate::StorageCurve::Table(c) => c
+                    .coordinates()
+                    .windows(2)
+                    .zip(c.values().windows(2))
+                    .map(|(x, y)| ((y[1] - y[0]) / (x[1] - x[0])).abs())
+                    .fold(0., f64::max),
+            };
+            // The physical volume path has just been evaluated analytically.
+            // Its linear interpolant is used for head integration only.
+            for cell in &path.cells {
+                let (time, dv) = cell.interpolation_error;
+                let dz = dv * slope;
+                if !dz.is_finite() {
+                    return Err(Error::Solver("nonfinite storage-path head error".into()));
+                }
+                if dz > accuracy.level {
+                    events.push(time);
+                }
+                error.level_difference[r] = error.level_difference[r].max(dz);
+                error.normalized_max = error.normalized_max.max(dz / accuracy.level);
+            }
+        }
+        // A bound excursion is a physical defect, even when its magnitude
+        // is small relative to the discretization tolerances.
+        error.normalized_max = error.normalized_max.max(excess / 1e-7);
+        Ok(excess)
+    }
+}
+
+impl SchedulingProblem<'_> {
     /// Two half steps start from each represented storage state. This locates
     /// local integration error without propagating earlier state errors through
     /// every later cell. Whole-horizon replay determines numerical acceptance.
@@ -210,7 +341,7 @@ impl SchedulingProblem<'_> {
         deadline: Deadline,
     ) -> Result<Vec<f64>, Error> {
         let grid = bisect(&schedule.grid);
-        let fine = self.on_mesh_before(&grid, &schedule.routing_grid, deadline)?;
+        let fine = self.on_mesh_before(&grid, schedule.transport_substeps, deadline)?;
         let controls = schedule.controls()?;
         let point = crate::commitment::Proposal::from_schedule(self, schedule)?;
         let initial = point.on_grid(&grid)?;
@@ -320,8 +451,9 @@ impl SchedulingProblem<'_> {
         Ok(defects)
     }
 
-    /// Reconstruct a schedule with twice as many hydraulic and river-mixing
-    /// cells, holding the original commitments, discharges and gate positions.
+    /// Reconstruct a schedule with bisected hydraulic cells, holding the
+    /// original commitments, discharges and gate positions. Distributed
+    /// transport quadrature is refined both with and independently of these cells.
     /// The returned schedule has independently checked physical residuals.
     /// Its feasibility and the returned error's convergence are separate checks.
     /// Neither check establishes global optimality or a continuous-time bound.
@@ -330,15 +462,18 @@ impl SchedulingProblem<'_> {
         schedule: &Schedule,
         accuracy: &TimeAccuracy,
     ) -> Result<(Schedule, TimeIntegrationError), Error> {
-        self.replay_before(schedule, accuracy, Deadline::default())
+        let (fine, error, _) = self.replay_before(schedule, accuracy, Deadline::default())?;
+        Ok((fine, error))
     }
 
+    // Preserve the separately measured transport defect and unresolved storage
+    // events to choose the next refinement without replaying again.
     pub(crate) fn replay_before(
         &self,
         schedule: &Schedule,
         accuracy: &TimeAccuracy,
         deadline: Deadline,
-    ) -> Result<(Schedule, TimeIntegrationError), Error> {
+    ) -> Result<(Schedule, TimeIntegrationError, TimeRefinement), Error> {
         accuracy.validate()?;
         deadline.check()?;
         let mesh =
@@ -352,8 +487,15 @@ impl SchedulingProblem<'_> {
                 .river_arrival_volume
                 .iter()
                 .any(|row| row.len() != mesh.dt.len() || row.iter().any(|v| !v.is_finite()))
-            || (schedule.routing_grid.is_empty()
-                && s.rivers.iter().any(|r| r.transport.fixed_delay().is_none()))
+            || schedule.tunnel_flow.len() != s.tunnels.len()
+            || schedule.river_withdrawal.len() != s.rivers.len()
+            || schedule
+                .unit_flow
+                .iter()
+                .chain(&schedule.tunnel_flow)
+                .chain(&schedule.river_withdrawal)
+                .any(|row| row.len() != mesh.dt.len() || row.iter().any(|x| !x.is_finite()))
+            || schedule.transport_substeps == 0
             || schedule
                 .storage
                 .iter()
@@ -361,7 +503,7 @@ impl SchedulingProblem<'_> {
                 .any(|row| row.len() != mesh.grid.len() || row.iter().any(|x| !x.is_finite()))
             || !schedule.objective.is_finite()
         {
-            return Err(Error::Input("replay requires finite storage, river inventory and objective on the schedule grid".into()));
+            return Err(Error::Input("replay requires finite storages, flows, river inventories and objective on the schedule grid".into()));
         }
         let grid = bisect(&schedule.grid);
         if grid == schedule.grid {
@@ -369,26 +511,49 @@ impl SchedulingProblem<'_> {
                 "hydraulic time grid cannot be refined further in floating-point arithmetic".into(),
             ));
         }
-        let mixing = if schedule.routing_grid.is_empty() {
-            vec![]
-        } else {
-            crate::time_discretization::TimeDiscretization::new(
-                &self.case().grid,
-                &schedule.routing_grid,
-            )?;
-            bisect(&schedule.routing_grid)
-        };
         let controls = self.held_controls(schedule, &mesh)?;
-        let problem = self.on_mesh_before(&grid, &mixing, deadline)?;
-        let replay = problem.reconstruct_before(&controls, deadline)?;
+        let problem = self.on_mesh_before(&grid, schedule.transport_substeps, deadline)?;
+        let mut replay = problem.reconstruct_before(&controls, deadline)?;
         let mut error = TimeIntegrationError::between(self.case(), schedule, &replay, accuracy)?;
-        if !mixing.is_empty() {
-            // Isolate river-mixing error so it cannot cancel a hydraulic error.
+        let mut refinement = TimeRefinement {
+            transport_defect: 0.,
+            events: Vec::new(),
+        };
+        if self.routing.has_dispersion {
+            let coarse = if self.mesh.grid == schedule.grid
+                && self.routing.transport_substeps == schedule.transport_substeps
+            {
+                None
+            } else {
+                Some(self.on_mesh_before(&schedule.grid, schedule.transport_substeps, deadline)?)
+            };
+            let excess = problem.storage_path_error(
+                &replay,
+                accuracy,
+                &mut error,
+                &mut refinement.events,
+                deadline,
+            )?;
+            replay.validation.operating_limits = replay.validation.operating_limits.max(excess);
+            replay.validation.feasible &= excess <= 1e-7;
+            // Isolate the quadrature error from hydraulic-state error.
             let transport = self
-                .on_mesh_before(&schedule.grid, &mixing, deadline)?
+                .on_mesh_before(
+                    &schedule.grid,
+                    refine_transport(schedule.transport_substeps)?,
+                    deadline,
+                )?
                 .reconstruct_before(&controls, deadline)?;
-            let transport_error =
+            let mut transport_error =
                 TimeIntegrationError::between(self.case(), schedule, &transport, accuracy)?;
+            coarse.as_ref().unwrap_or(self).storage_path_error(
+                schedule,
+                accuracy,
+                &mut transport_error,
+                &mut refinement.events,
+                deadline,
+            )?;
+            refinement.transport_defect = transport_error.normalized_max;
             for (a, b) in error
                 .storage_difference
                 .iter_mut()
@@ -423,7 +588,7 @@ impl SchedulingProblem<'_> {
             error.normalized_max = error.normalized_max.max(transport_error.normalized_max);
         }
         deadline.check()?;
-        Ok((replay, error))
+        Ok((replay, error, refinement))
     }
 }
 

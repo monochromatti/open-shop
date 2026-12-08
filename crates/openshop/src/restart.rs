@@ -22,8 +22,9 @@ fn state_at(
 
 impl SchedulingProblem<'_> {
     /// Continue from an interior operating boundary, using the supplied controls
-    /// on their hydraulic and river grids. The executed prefix becomes storage,
-    /// release, flow, unit and gate history. Times remain absolute.
+    /// on their hydraulic grid and at their transport resolution. The executed
+    /// prefix becomes storage, release, flow, unit and gate history.
+    /// Times remain absolute.
     ///
     /// The source controls must reconstruct a feasible schedule. An arrival
     /// averaging window or priced target cannot straddle the restart boundary.
@@ -53,9 +54,10 @@ impl SchedulingProblem<'_> {
                 "restart schedule has a different operating grid".into(),
             ));
         }
-        let problem = self.on_mesh(&schedule.grid, &schedule.routing_grid)?;
+        let problem = self.on_mesh(&schedule.grid, schedule.transport_substeps)?;
         let controls = problem.held_controls(schedule, &problem.mesh)?;
-        let physical = problem.reconstruct(&controls)?;
+        let deadline = crate::deadline::Deadline::default();
+        let physical = problem.reconstruct_before(&controls, deadline)?;
         if !physical.validation.feasible {
             return Err(Error::Input(
                 "restart controls violate physical equations or operating limits".into(),
@@ -74,16 +76,34 @@ impl SchedulingProblem<'_> {
         for row in next.commitment.values_mut() {
             row.drain(..edge);
         }
-        next.routing_grid = physical
-            .routing_grid
-            .iter()
-            .copied()
-            .filter(|t| *t >= time)
-            .collect();
+        next.transport_substeps = physical.transport_substeps;
 
         // Exact history needs the routed release series, rather than hydraulic
         // cell averages, because a delayed inflow can change inside a cell.
         let columns = problem.routing.physical_columns(&physical);
+        let storage_paths = if problem.routing.has_dispersion
+            || next.system.reservoirs.iter().any(|r| {
+                r.operation.history.is_some()
+                    || r.operation
+                        .level_windows
+                        .iter()
+                        .any(|w| w.start_time < time && w.end_time > time)
+            }) {
+            Some(
+                problem
+                    .routing
+                    .storage_paths(original, mesh, &physical, deadline)?,
+            )
+        } else {
+            None
+        };
+        if let Some(paths) = &storage_paths
+            && problem.storage_path_residual(paths, &mut Vec::new()) > 1e-7
+        {
+            return Err(Error::Input(
+                "restart controls violate interior storage or level limits".into(),
+            ));
+        }
         for (r, reservoir) in next.system.reservoirs.iter_mut().enumerate() {
             let storage = physical.storage[r][vertex];
             let bounds = problem.operating.reservoirs[r].storage[edge];
@@ -114,31 +134,19 @@ impl SchedulingProblem<'_> {
                         times: vec![mesh.grid[0]],
                         storage: vec![physical.storage[r][0]],
                     });
-                for k in 0..vertex {
-                    for (fraction, correction) in &problem.routing.storage_shape[r][k] {
-                        if *fraction == 0. {
-                            continue;
-                        }
-                        let end = if *fraction == 1. {
-                            mesh.grid[k + 1]
-                        } else {
-                            mesh.grid[k] + fraction * mesh.dt[k]
-                        };
-                        if end <= *history.times.last().unwrap() {
-                            continue;
-                        }
-                        let volume = if end == time {
-                            reservoir.initial_storage
-                        } else if *fraction == 1. {
-                            physical.storage[r][k + 1]
-                        } else {
-                            (1. - fraction) * physical.storage[r][k]
-                                + fraction * physical.storage[r][k + 1]
-                                + correction.value(&columns)
-                        };
-                        history.times.push(end);
-                        history.storage.push(volume);
+                for &(end, volume) in &storage_paths.as_ref().unwrap()[r].vertices {
+                    if end > time {
+                        break;
                     }
+                    if end <= *history.times.last().unwrap() {
+                        continue;
+                    }
+                    history.times.push(end);
+                    history.storage.push(if end == time {
+                        reservoir.initial_storage
+                    } else {
+                        volume
+                    });
                 }
             }
         }

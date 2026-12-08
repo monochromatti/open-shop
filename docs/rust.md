@@ -52,15 +52,17 @@ These finite observations do not bound every possible interior head excursion
 or interior peak of total plant power.
 
 Use `let (fine, error) = problem.validate_replay(&schedule, &TimeAccuracy::default())?`
-to reconstruct the same operating decisions with smaller hydraulic and river-mixing
-cells. Check both `fine.validation.feasible` and `error.converged()`. The first
+to reconstruct the same operating decisions with smaller hydraulic steps and
+finer transport quadrature. Check both `fine.validation.feasible` and `error.converged()`. The first
 checks physical equations and restrictions; the second compares storage, levels,
 cumulative river arrivals, water in transit and revenue between the two grids.
+Storage and level-window extrema are checked between samples as well.
 These differences estimate numerical convergence, without bounding continuous-time
 error. Both `solve` and `refine` use this comparison to check their results.
 `SolveOptions.time_accuracy` sets the comparison tolerances. When the error
-is too large, the solver refines river mixing or uses two half steps to locate
-the hydraulic intervals that need subdivision. It restores feasibility on
+is too large, the solver adds unresolved storage extrema to the hydraulic grid,
+refines transport quadrature, or uses two half steps to locate the hydraulic
+intervals that need subdivision. It restores feasibility on
 the resulting grid and checks the full trajectory again.
 When the first feasible repair gives up revenue, dispatch also checks points
 between the repaired controls and the higher-revenue starting controls. Each
@@ -69,8 +71,8 @@ recover most of the revenue when a small violation near a binding limit
 causes a large change in the initial repair.
 
 `Schedule.grid` contains hydraulic time edges; `Schedule.operating_grid` retains
-the original decision times. `Schedule.routing_grid` records the river mixing
-mesh and is empty for exact fixed-delay routing. Adjustable discharge, gate
+the original decision times. `Schedule.transport_substeps` records the transport
+quadrature resolution per hydraulic step (one for exact fixed-delay routing). Adjustable discharge, gate
 positions and commitments remain held over original intervals. Fixed-speed pump
 flows follow their characteristics on each hydraulic step. Ramps, requested
 average production, transition costs and operating targets retain their original
@@ -135,8 +137,8 @@ interval, and the time factor for converting their deviations into a cost.
 ## Objective bounds
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
-the supplied controls on the schedule's hydraulic and river grids, then uses
-SCIP to bound the objective on those same grids. SCIP first solves a linear
+the supplied controls on the schedule's hydraulic grid and transport resolution, then uses
+SCIP to bound the objective at that same resolution. SCIP first solves a linear
 relaxation with shared reservoir and junction heads. Conservation bounds the
 volumes a reservoir can reach. Linear inequalities limit the pressure drop
 along each tunnel and the power available to each unit. For measured turbines,
@@ -185,8 +187,8 @@ let mut restored: SchedulingProblem<'static> = serde_json::from_slice(&checkpoin
 let next = restored.solve(&options)?;
 ```
 
-Serialization saves the remaining inputs, history, and any saved controls and
-grids. Deserialization rebuilds the numerical problem and rechecks any
+Serialization saves the remaining inputs, history, and any saved controls,
+hydraulic grid and transport subdivision count. Deserialization rebuilds the numerical problem and rechecks any
 verified plan. Each solve starts a fresh solver session. Use
 `problem.schedule()` to get the schedule eligible for
 another advance. A solve can return an unverified trial. Check its validation
@@ -194,7 +196,7 @@ before using it. Applications can publish a checkpoint as one atomic write to
 durable storage after changing the inputs, advancing, or solving.
 
 Advance is defined at interior operating boundaries. Reconstruction on the
-schedule's hydraulic and river grids supplies the executed reservoir states,
+schedule's hydraulic grid and transport resolution supplies the executed reservoir states,
 interval releases, operating histories and pending gate closure waits. The
 continuation retains absolute
 times and accounts for water already counted by flow observations. With
@@ -227,8 +229,8 @@ nearby cubic potentials. The potential primitive is in m⁴; multiplying its cha
 by water density and gravity gives the potential-energy change in joules.
 
 The nonlinear model uses one mean-head equation per interval for each nonconstant
-polynomial or measured curve. The equation integrates every segment of the reservoir's actual
-piecewise-linear storage path, including changes caused by river arrivals.
+polynomial or measured curve. The equation integrates each segment of the reservoir's piecewise-linear
+storage interpolant, including changes caused by river arrivals.
 Its first and second derivatives are assembled locally through the affine storage
 paths. Sparse structure and chain-rule coefficients are prepared once, and numeric
 callbacks reuse their buffers.
@@ -437,7 +439,7 @@ allocated buffers.
 Nonlinear dispatch evaluates the integer proposals, and search can change earlier
 commitments. Before the first feasible schedule, dispatch can try several
 distinct assignments from one SCIP solve. Later proposals reuse the hydraulic
-and river grids from the best schedule or the most recent dispatch when no
+grid and transport resolution from the best schedule or the most recent dispatch when no
 feasible schedule is available.
 The proposal objective is **not a global bound**. POUNCE's optimizer
 is exercised in comparison tests, rather than exposed as a user option.
@@ -550,13 +552,20 @@ observation. The last reference flow is the total minus the others, preserving
 conservation algebraically. Nonlinear derivative assembly only sees the small
 piecewise-quadratic reference-flow functions.
 
-Distributed river junctions pass interval-average arrivals into downstream
-reaches on a separate transport mesh. `ScheduleCase::routing_grid` can supply
-that mesh; it must include all control vertices. The default has four cells per
-control interval. Refinement changes arrival timing at river junctions and must
-be checked for convergence; a small equation residual alone does not establish
-transport accuracy. Networks containing only fixed delays retain exact shifted
-release boundaries and require no mixing mesh.
+Each reach uses the hydraulic intervals and the shifted release boundaries of
+its incoming fixed-delay reaches. Dispersed arrivals are integrated over these
+intervals before being passed downstream as mean flows. When needed,
+`ScheduleCase::transport_substeps` subdivides each hydraulic step for transport
+quadrature (default one). This is a resolution, not a second time grid.
+Fixed delays preserve their arrival events regardless of other reaches in
+the network.
+
+Dispersed arrivals are piecewise affine in time. Integrating them gives a
+piecewise-quadratic storage path when other flows are held over a hydraulic
+step. Reconstruction checks the extrema of this path for storage bounds and
+level windows; it does not add pressure unknowns at every arrival event.
+Finer replay also estimates the head interpolation error and the error from
+averaging dispersed arrivals at junctions.
 
 `arrival_volume` and `remaining_volume` expose interval transport calculations
 in m³. Arrival fractions integrate the nonnegative pieces of the trapezoidal
@@ -624,8 +633,9 @@ of its own control boundary.
 These rows share the same release-dependent reference fluxes as water balance
 and transit inventory. They do not add separate nonlinear blending variables.
 At distributed river junctions, the statement applies to releases represented
-on the routing grid; refinement of that grid remains a separate transport
-accuracy question. `RiverTransport::arrival_rate(release, flow, time, side)`
+on the integration intervals derived from hydraulic steps and incoming arrival
+events. The effect of projecting dispersed arrivals onto interval releases
+is checked by finer quadrature. `RiverTransport::arrival_rate(release, flow, time, side)`
 evaluates the downstream rate from an individual constant release directly.
 
 ## Hydraulic operating limits
@@ -688,9 +698,10 @@ must equal the supplied initial storage.
 
 One unknown lower level bounds all surfaces in a window. The equations include
 river-arrival vertices between control times, rather than checking control
-endpoints alone. Monotonicity of the level–storage curve makes those vertices
-sufficient for the represented piecewise-linear storage path. Physical validation
-independently calculates the largest minus smallest level, including history.
+endpoints alone. Physical reconstruction also checks the interior extrema of
+the quadratic storage path for dispersed arrivals. Monotonicity of the
+level–storage curve ensures these are the extrema of level as well.
+Validation includes the historical extrema in the level range.
 A zero range therefore enforces a constant surface without changing the curve.
 
 

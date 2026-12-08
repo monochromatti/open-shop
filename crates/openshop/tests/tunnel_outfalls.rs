@@ -22,7 +22,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],
-        routing_grid: vec![],
+        transport_substeps: 1,
         operations: vec![],
         system: HydroSystem {
             reservoirs: vec![lake("Upper", 100., 5e5), lake("Lower", 50., 1e5)],

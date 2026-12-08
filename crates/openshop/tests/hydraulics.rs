@@ -48,7 +48,7 @@ fn pressure_loop() -> ScheduleCase {
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],
-        routing_grid: vec![],
+        transport_substeps: 1,
     }
 }
 
