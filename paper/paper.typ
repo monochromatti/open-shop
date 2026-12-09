@@ -1430,7 +1430,12 @@ Replay includes predicted crossings of reservoir level-table knots and reservoir
 outlet-head floors, where power can peak between ordinary samples. Calculate
 crossing times from the storage interpolants and evaluate pressure
 at those volumes. These are additional algebraic observations, not short time
-steps. Recalculate crossings after controls change. Finer hydraulic replay
+steps. In replay, the union of consecutive net-head spans over an operating
+interval is the interval from its smallest to its largest observed head.
+For held discharge, evaluate each machine's range limits once on this interval;
+for fixed-speed pumps use the head-dependent discharge characteristic.
+Plant aggregate limits are still evaluated at the individual observations.
+Recalculate crossings after controls change. Finer hydraulic replay
 checks additional pressure states; it does not constitute a proof of all
 continuous-time limits. Level-range restrictions include interior
 vertices. Transition and gate-motion costs are counted on operating decisions.
@@ -1439,19 +1444,30 @@ transport intervals.
 
 Before revenue optimization, reconstruct and resolve the starting controls.
 A nonlinear time-step failure calls for shorter cells in that pressure
-system, not a change of control. Compare increments of storage and level
-with the independently finer trajectory, and include differences in integrated
-passive discharge and machine energy. Normalize the resulting local cell
-indicators $d_(c,k)$ by the corresponding physical and objective tolerances.
+system, not a change of control. To distinguish an error introduced in one
+time cell from errors inherited from earlier cells, restart the coarse hydraulic
+step at the storage of the finer trajectory. Project its external discharges
+onto the coarse partitions by volume-preserving averaging. Compare the
+resulting endpoint storage, level and exchanged volumes with the finer solution.
+Independent interval simulations are also used for error estimation in
+direct optimal control~@hamanrao. Here the comparison includes the difference
+in integrated machine energy between the two trajectories. Normalize the
+local cell indicators $d_(c,k)$ by the corresponding physical and objective
+tolerances.
 
-For a second-order time approximation, subdivision of a cell into $n$ equal
-pieces predicts a squared error indicator $d_(c,k)^2/n^4$. Starting from
-$n=1$, double the number of pieces in the cell with the largest predicted
-error reduction per added piece. Repeat until the predicted reduction matches
-the measured convergence error, limiting the change of step size in each
-adaptation. This is a mesh allocation estimate, not a bound on the hydraulic
-solution. Acceptance still requires an independent coupled replay of the
-whole horizon.
+For a smooth second-order approximation, dividing a cell into $n$ equal
+pieces predicts a squared error indicator $d_(c,k)^2/n^4$. The predicted
+gain from adding one more piece is
+
+$ d_(c,k)^2 (n^(-4) - (n+1)^(-4)). $
+
+Allocate each additional piece to the cell with the largest gain. Since these
+gains decrease with $n$, the greedy allocation minimizes the number of pieces
+required to attain a target for this separable error model. Limit the change in
+each adaptation and recompute the indicators on the new partitions.
+The local model guides mesh selection, not acceptance. An independent coupled
+replay of the whole horizon still tests numerical convergence and physical
+feasibility.
 
 For a smooth second-order approximation, uniformly halving a fixed mesh gives
 the leading-order relation
