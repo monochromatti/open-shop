@@ -17,9 +17,9 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: leanprover/lean-action@v1
         with:
-          lake-package-directory: test/formal
+          lake-package-directory: formal
           build: true
           build-args: --wfail
       - name: Check proof axioms
-        working-directory: test/formal
+        working-directory: formal
         run: lake env lean CheckAxioms.lean

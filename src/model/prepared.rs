@@ -1,0 +1,174 @@
+//! Validated watercourse data and mesh-dependent equations.
+
+use crate::{
+    Error, ScheduleCase, ScheduleTime,
+    deadline::Deadline,
+    economics::water_value_change,
+    model::{Topology, time_layout::HydraulicLayout},
+    numerics::{LinearForm, time_grid::TimeDiscretization},
+    operation::{
+        data::OperatingData, flow_requirements::FlowEquations, gate_interlocks::GateInterlocks,
+        level_windows::LevelEquations, points::OperatingPoints, soft_constraints::SoftLimits,
+    },
+    reserves::ReserveData,
+    river::Routing,
+};
+use std::{borrow::Cow, sync::Arc};
+
+/// Inputs resolved on the operating grid. All hydraulic meshes share these data.
+pub(crate) struct PreparedCase<'a> {
+    case: Cow<'a, ScheduleCase>,
+    pub topology: Topology,
+    pub operating: OperatingData,
+    pub interlocks: GateInterlocks,
+    pub soft_limits: SoftLimits,
+    pub reserves: ReserveData,
+}
+
+/// One finite-dimensional model. No saved-plan or solver state.
+pub(crate) struct PreparedProblem<'a> {
+    pub data: Arc<PreparedCase<'a>>,
+    pub mesh: TimeDiscretization,
+    pub layout: HydraulicLayout,
+    pub routing: Routing,
+    pub observations: FlowEquations,
+    pub level_windows: LevelEquations,
+    pub operating_points: OperatingPoints,
+    pub water_value: LinearForm,
+}
+
+impl<'a> PreparedProblem<'a> {
+    pub fn new(case: &'a ScheduleCase) -> Result<Self, Error> {
+        Self::prepare(Cow::Borrowed(case))
+    }
+
+    pub fn prepare(case: Cow<'a, ScheduleCase>) -> Result<Self, Error> {
+        let topology = case.topology()?;
+        let mesh = TimeDiscretization::new(&case.grid, &case.grid)?;
+        let soft_limits = SoftLimits::new(&case, &topology)?;
+        let operating = OperatingData::new(&case, &topology)?;
+        let reserves = ReserveData::new(&case, &topology)?;
+        let layout = HydraulicLayout::common(&case, &topology, &mesh)?;
+        let substeps = case.transport_substeps;
+        let interlocks = GateInterlocks::new(&case, &topology)?;
+        Self::discretize(
+            Arc::new(PreparedCase {
+                case,
+                topology,
+                operating,
+                interlocks,
+                soft_limits,
+                reserves,
+            }),
+            mesh,
+            layout,
+            substeps,
+            Deadline::default(),
+        )
+    }
+
+    pub fn case(&self) -> &ScheduleCase {
+        &self.data.case
+    }
+
+    pub fn on_mesh(&self, grid: &[f64], transport_substeps: usize) -> Result<Self, Error> {
+        self.on_mesh_before(grid, transport_substeps, Deadline::default())
+    }
+
+    pub fn on_mesh_before(
+        &self,
+        grid: &[f64],
+        transport_substeps: usize,
+        deadline: Deadline,
+    ) -> Result<Self, Error> {
+        deadline.check()?;
+        let case = self.case();
+        let mesh = TimeDiscretization::new(&case.grid, grid)?;
+        let layout = HydraulicLayout::common(case, &self.data.topology, &mesh)?;
+        self.on_layout_before(mesh, layout, transport_substeps, deadline)
+    }
+
+    pub fn on_components_before(
+        &self,
+        grids: &[Vec<f64>],
+        transport_substeps: usize,
+        deadline: Deadline,
+    ) -> Result<Self, Error> {
+        deadline.check()?;
+        let layout = HydraulicLayout::local(self.case(), &self.data.topology, grids)?;
+        let mut observation = self.case().grid.clone();
+        for grid in grids {
+            observation.extend_from_slice(grid);
+        }
+        observation.sort_unstable_by(f64::total_cmp);
+        observation.dedup();
+        let mesh = TimeDiscretization::new(&self.case().grid, &observation)?;
+        self.on_layout_before(mesh, layout, transport_substeps, deadline)
+    }
+
+    pub fn on_time_before(
+        &self,
+        time: &ScheduleTime,
+        transport_substeps: usize,
+        deadline: Deadline,
+    ) -> Result<Self, Error> {
+        deadline.check()?;
+        let layout = HydraulicLayout::from_time(self.case(), &self.data.topology, time)?;
+        let mesh = TimeDiscretization::new(&self.case().grid, &time.observation_grid())?;
+        self.on_layout_before(mesh, layout, transport_substeps, deadline)
+    }
+
+    pub fn on_layout_before(
+        &self,
+        mesh: TimeDiscretization,
+        layout: HydraulicLayout,
+        transport_substeps: usize,
+        deadline: Deadline,
+    ) -> Result<Self, Error> {
+        Self::discretize(
+            Arc::clone(&self.data),
+            mesh,
+            layout,
+            transport_substeps,
+            deadline,
+        )
+    }
+
+    fn discretize(
+        data: Arc<PreparedCase<'a>>,
+        mesh: TimeDiscretization,
+        layout: HydraulicLayout,
+        transport_substeps: usize,
+        deadline: Deadline,
+    ) -> Result<Self, Error> {
+        let PreparedCase {
+            case,
+            topology,
+            operating,
+            ..
+        } = data.as_ref();
+        let routing = Routing::on_layout(
+            case,
+            topology,
+            operating,
+            &layout,
+            transport_substeps,
+            deadline,
+        )?;
+        deadline.check()?;
+        let observations = FlowEquations::new(case, &routing, operating, &layout)?;
+        let level_windows = LevelEquations::new(case, &routing, &layout)?;
+        let operating_points = OperatingPoints::new(case, &routing, &mesh, &layout, topology);
+        let water_value = water_value_change(case, topology, &routing, operating, &layout);
+        Ok(Self {
+            data,
+            mesh,
+            layout,
+            routing,
+            observations,
+            level_windows,
+            operating_points,
+            water_value,
+        })
+    }
+}

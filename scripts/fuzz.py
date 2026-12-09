@@ -113,7 +113,7 @@ def main():
             parser.error(f"missing executable {executable}")
     args.schedule = args.schedule.resolve()
     args.replan = args.replan.resolve() if args.replan else None
-    inputs = args.input or sorted((ROOT / "crates/openshop/examples/data").glob("*.json"))
+    inputs = args.input or sorted((ROOT / "examples/data").glob("*.json"))
     bases = [json.loads(path.read_text()) for path in inputs]
     with (args.output / "runs.jsonl").open("x") as report:
         for i in range(args.count):
