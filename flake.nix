@@ -38,18 +38,18 @@
     });
     packages = nixpkgs.lib.genAttrs systems (system: let
       r = rustFor system;
+      package = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package;
       src = r.pkgs.lib.cleanSourceWith {
         src = ./.;
         filter = path: type: r.craneLib.filterCargoSources path type
           || (r.pkgs.lib.hasSuffix ".json" path
-            && r.pkgs.lib.hasInfix "/crates/openshop/examples/data/" path);
+            && r.pkgs.lib.hasInfix "/examples/data/" path);
       };
       common = r.native // {
         inherit src;
-        pname = "openshop";
-        version = "0.9.0";
+        pname = package.name;
+        inherit (package) version;
         strictDeps = true;
-        cargoExtraArgs = "-p openshop";
       };
       cargoArtifacts = r.craneLib.buildDepsOnly (common // {
         src = r.craneLib.cleanCargoSource ./.;

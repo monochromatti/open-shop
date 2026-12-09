@@ -1,0 +1,568 @@
+# OpenSHOP user guide
+
+Storage and river inventory use m³; discharge m³/s; head and elevation metres;
+time hours; power MW; electricity prices currency/MWh. Names identify
+watercourse connections. Input collection order determines result row order.
+
+## Solve a case
+
+Construct a `ScheduleCase::new(system, grid, prices)`, add inflows and limits,
+and prepare it once.
+
+```rust,no_run
+use openshop::{ScheduleCase, SchedulingProblem, SolveOptions};
+
+fn optimize(case: &ScheduleCase) -> Result<(), openshop::Error> {
+    let mut problem = SchedulingProblem::new(case)?;
+    let schedule = problem.solve(&SolveOptions::default())?;
+    if schedule.validation.feasible {
+        println!("Objective: {}", schedule.objective);
+    }
+    Ok(())
+}
+```
+
+See the [native reservoir example](../examples/reservoir.rs)
+and [JSON watercourse example](../examples/schedule.rs). Run the
+latter with your own file and wall-clock allowance in seconds:
+
+```sh
+nix develop -c cargo run --release -p openshop --example schedule -- case.json 60
+```
+
+| Method | Purpose |
+| --- | --- |
+| `solve(&options)` | Search over discrete choices and nonlinear dispatch. Reuse compatible retained controls. |
+| `solve_from(&controls, &options)` | Start the same search from supplied controls. |
+| `refine(&controls, &options)` | Improve continuous dispatch with discrete choices fixed. Retain a better verified starting schedule. |
+| `reconstruct(&controls)` | Solve the hydraulic equations for prescribed controls, without optimization. |
+| `validate_replay(&schedule, &accuracy)` | Independently reconstruct on finer time partitions and compare integration error. |
+
+For an optimized result, require `schedule.validation.feasible`. A reconstruction
+alone checks feasibility on its own grid. When checking replay yourself, require
+both `fine.validation.feasible` and `error.converged()`. Neither establishes
+global optimality or a rigorous continuous-time error bound. `SolveOptions`
+controls time allowance, iteration limit, nonlinear tolerance and time accuracy.
+`solver_status` is the Ipopt code, not a substitute for validation.
+
+`Schedule::controls()` extracts operating decisions and head guesses. In
+`Controls`, a fixed-speed pump's discharge is a guess; its characteristic
+determines flow. Only junction entries of `HeadGuess` initialize pressure.
+Guesses choose a pressure allocation when underdetermined; they do not override
+physical equations. See the [paper](../paper/paper.pdf) for the solution method
+and [model scope](model-validity.md) for assumptions and limits.
+
+## Economic accounting
+
+`problem.objective_components(&schedule)?` recomputes energy revenue, inventory
+value and each cost from the schedule arrays and prepared operating inputs.
+Its `total()` gives the objective in the case's currency. Reconstruction and
+finer replay are separate physical checks.
+
+`energy_conversion_factor(head, efficiency)?` gives MWh per m³ at a supplied
+reference head and combined efficiency. `volume_water_value(price, factor,
+downstream_value)?` converts a reference energy value to currency per m³.
+Use zero downstream value when the conversion already covers the full path.
+
+`problem.penalty_settings()` reports active and inactive targets, hard bounds,
+the effective river release minima and penalty coefficients for each operating
+interval, and the time factor for converting their deviations into a cost.
+
+## Objective bounds
+
+`problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
+and bounds the objective on a common refinement of the supplied hydraulic
+partitions using SCIP. The time limit is for the SCIP solve.
+`BoundScope::ScheduleUnitCommitment` fixes the supplied unit states; both scopes
+enforce case prescriptions. The report gives the reconstructed value, best
+available numerical upper bound, and absolute and relative gaps.
+`coupled_upper_bound` is the nonlinear-pass bound when available.
+
+The bound applies to that finite model, not another time grid or the
+continuous-time problem. The linear commitment proposal is not a bound.
+`improve_with_bound(&schedule, scope, &options)` also attempts local dispatch
+from the global search's discrete decisions and keeps a verified improvement.
+
+## Update, continue and save a problem
+
+Reuse the same problem after input changes or execution of a schedule:
+
+```rust,ignore
+let mut problem = SchedulingProblem::new(&case)?;
+let first = problem.solve(&options)?;
+problem.advance(executed_through)?;
+problem.update(|inputs| inputs.prices = new_prices)?;
+let next = problem.solve(&options)?;
+
+let checkpoint = serde_json::to_vec(&problem)?;
+let mut restored: SchedulingProblem<'static> = serde_json::from_slice(&checkpoint)?;
+let next = restored.solve(&options)?;
+```
+
+A rejected update leaves the previous problem intact. Compatible control axes
+retain the previous start. `problem.schedule()` returns the latest verified
+schedule for the current inputs; `set_schedule` imports a plan after
+reconstruction and replay. Serde saves inputs, executed history, controls and
+time partitions, not a live solver session. Use durable application storage.
+
+Advance at an interior operating boundary. The elapsed prefix becomes storage,
+release, unit and gate history. Times remain absolute; previously counted
+observation water is retained. Interval-average arrival windows and priced target
+windows must not straddle the boundary.
+
+`case.with_grid(refined_grid)` adds decision times without moving existing
+boundaries or arrival windows. Map existing controls using
+`controls.on_grid(&old_grid, &new_grid)`. Hydraulic replay does not change
+decision times.
+
+## Time axes
+
+`Schedule.operating_grid` records the decision times. Each physical row has a
+native time partition in `Schedule.time`. Use the following accessors:
+
+| Quantity | Time edges |
+| --- | --- |
+| `storage[r]`, `head[n]` | `schedule.time.node(r)` or `.node(n)` |
+| `unit_flow[g]`, `commitment[g]` | `.unit_flow(g)` |
+| `unit_power[g]`, `unit_head[g]` | `.unit_power(g)` |
+| `plant_flow[p]`, `plant_power[p]` | `.plant(p)` |
+| `tunnel_flow[e]`, `tunnel_opening[e]` | `.tunnel(e)` |
+| `river_withdrawal[r]`, `river_opening[r]` | `.river_withdrawal(r)` |
+| `river_release[r]`, `river_arrival_volume[r]`, `river_storage[r]` | `.river_arrival(r)` |
+
+Storage and river inventory use vertices; rates, power and arrival volumes use
+cells. `Schedule.grid` is the union of hydraulic observation times, not the
+column axis of every row. `net_power(&case)` gives interval-average net power
+on the decision grid. `schedule.controls()?` extracts held commands, with
+average fixed-speed-pump discharge used only as a starting guess.
+
+Pressure-connected reservoirs, junctions, tunnels, level-difference channels
+and fixed-speed pumps share a partition. Held adjustable discharges do not
+couple instantaneous pressure equations. River feedback cycles share a
+partition, and machine energy uses the intersections of its endpoint cells.
+Automatic refinement operates on these local partitions; all water volumes
+and operating decisions remain coupled in one nonlinear optimization.
+
+## Storage curves
+
+Use `StorageCurve::Polynomial { reference_volume, elevation, slope, curvature }`
+or `StorageCurve::Table(TableCurve::new(x, y)?)`. Measured levels must be
+finite, ordered, nondecreasing and cover the allowed volume range; there is no
+fitting or smoothing.
+
+`level(volume)`, `mean_level(before, after)` and `potential(volume)` evaluate
+the relationship. The integral mean preserves storage work, including equal
+endpoint volumes and crossed table knots. Potential has units m⁴ (multiply its
+change by water density and gravity for joules). Public table lookups reject
+coordinates outside the measured range; solver trials may use end-secant
+continuation without relaxing physical bounds.
+
+## Turbine curves
+
+Use `Efficiency::constant(value)`, `Efficiency::Quadratic { ... }`, or
+`Efficiency::Table(TurbineTable::new(heads, curves, flow, options)?)`.
+`heads` are ordered net hydraulic heads in metres; each has its own original
+`TableCurve` of discharge (m³/s) against hydraulic efficiency, and a `Bounds`
+record giving its on-state discharge envelope. The curves may use different
+discharge grids. The envelope is independent of the efficiency knots and adds
+to the unit's static discharge limits.
+
+```rust,no_run
+use openshop::{Bounds, DischargeInterpolation, TableCurve, TurbineOptions, TurbineTable};
+let table = TurbineTable::new(
+    vec![80.0, 120.0],
+    vec![
+        TableCurve::new(vec![5.0, 12.0, 20.0], vec![0.82, 0.91, 0.87])?,
+        TableCurve::new(vec![5.0, 9.0, 15.0, 20.0], vec![0.83, 0.90, 0.93, 0.89])?,
+    ],
+    vec![Bounds::new(5.0, 15.0), Bounds::new(5.0, 20.0)],
+    TurbineOptions { interpolation: DischargeInterpolation::Pchip, ..Default::default() },
+)?;
+# Ok::<(), openshop::Error>(())
+```
+
+Interpolation in discharge is linear or shape-preserving cubic Hermite (PCHIP),
+(see the paper for the interpolation method). Each curve is interpolated independently; the
+result and the discharge envelope are linear in head. No new knots are fitted.
+`table.efficiency(q, h)?` and `table.flow_limits(h)?` evaluate the declared model.
+Power always uses the actual net hydraulic head, including penstock loss.
+
+By default the data must cover the complete unit operating range. Explicit
+`Extrapolation::Linear` permits end-secant continuation in head or discharge.
+Discharge continuation uses the end secants even for PCHIP. A single reference
+head requires `head_extrapolation: Extrapolation::Constant`, declaring efficiency
+and the envelope independent of head. It does not make power independent of head.
+Preparation checks that the interpolation policies define the response. The
+nonlinear model enforces the head-dependent discharge envelope and hydraulic
+efficiency between `minimum_efficiency` and one. These constraints may exclude
+part of the unit's declared head range; an infeasible head slice does not invalidate
+an otherwise usable turbine. Values are neither clipped nor silently repaired.
+
+Generating units may declare a head range that includes negative values. A
+committed unit can then idle with zero flow and power at negative head. Positive
+discharge still requires nonnegative hydraulic work, `Q H ≥ 0`, independently of
+efficiency; zero efficiency cannot permit uphill transfer. Pumps require a
+strictly positive declared lift. Public power evaluation rejects negative
+discharge and negative hydraulic work.
+
+## Plants and pumping
+
+A `Plant::new(name, source, target)` groups units with common hydraulic
+endpoints. Flow/power bounds, ramps and minimum operating times apply to the
+aggregate; the plant is on if any member is on. Supply aggregate history when
+members' historical intervals differ.
+
+`outlet_head_floor` is a minimum outlet elevation, while `tailwater_curve`
+adds head loss in metres as a function of total plant discharge. Neither
+changes the destination of the water. For distinct penstocks with a shared
+tailrace, use separate plants and a pressure junction at the outlet; model
+the shared loss once, not again in a tailwater curve.
+
+Set `unit.mode = UnitMode::Pump` for pumping; endpoints follow water motion.
+Power is a positive magnitude in both modes; the objective subtracts pumping
+consumption. `motor_efficiency` applies to pumps. `CommitmentExclusion` permits
+at most one named group to run, while allowing parallel units within that group.
+
+A variable-flow pump uses the ordinary efficiency curve. A fixed-speed pump
+uses `PumpCharacteristic::new(heads, discharge, efficiency, head_extrapolation)`;
+its discharge follows head when on. A single head requires
+`Extrapolation::Constant`. The optional `generator_efficiency_curve` maps
+electrical power to efficiency and must give strictly increasing required
+shaft power.
+
+## Unit and plant operation
+
+`UnitOperation` defaults to initially stopped, with no minimum operating
+times or ramps and zero transition costs. Set `minimum_up_time`,
+`minimum_down_time` and `initial_duration` in hours. An obligation may extend
+beyond the horizon; it is not necessary to finish every run before the end.
+
+`flow_ramp.up/down` and `power_ramp.up/down` constrain changes in interval
+means per hour, using the interval-midpoint spacing. Power ramps allow an
+additional change of minimum power at startup or shutdown. Discharge ramps
+have no such allowance. `initial_flow`, `initial_power` and
+`initial_interval_hours` specify the history; without an observation the first
+comparison has no historical reference. Stopped-unit observations must be
+zero. Historical values may exceed new operating limits. Plant restrictions
+apply to the aggregate. Transition costs charge each start/stop once.
+
+## Time-dependent operating inputs
+
+`ScheduleCase::operations` holds `OperationalSeries` records. An explicit
+`Object::Unit`, `Object::Plant`, `Object::Reservoir`, `Object::Tunnel` or
+`Object::River` reference identifies its target. `Attribute` names the physical
+quantity. Times are absolute hours, values are held until the next knot, and
+static data apply before the first knot. The control grid must include every
+operating change inside the horizon. Series may retain data outside the horizon.
+
+Bounds can tighten the static domain; they cannot extend a physical curve's
+domain. Unit/plant
+inputs include production and discharge bounds/schedules, maintenance, forced
+on/off states, costs and directional ramps. Reservoir inputs include inflows,
+storage bounds and volume/level ramps. Tunnel openings and capacities, and river
+inflows/capacities, can also vary in time. Continuous reservoir storage satisfies
+both sides of a bound change at a scheduling vertex. Level ramps use actual
+vertex levels, not interval mean levels.
+
+A rate limit is integrated over the distance between observation midpoints.
+If part of that interval is unrestricted, the comparison stays unrestricted.
+The first comparison needs a supplied historical interval average. Plant flow
+and power can inherit unit observations when their intervals match; explicit
+aggregate observations use the plant's declared interval.
+
+## Tunnel gates
+
+Tunnel positions are normalized to [0,1]. They are not actuator travel, area,
+or an inferred gate height. For signed discharge Q, the pressure loss is
+`H_source − H_target = R Q |Q|`. For an open gate, R is
+`loss_factor / opening` without a gate-loss curve, or
+`loss_factor + G(opening)` with `gate_loss_factor_curve`. The supplied curve
+adds resistance (s²/m⁵), is nonnegative and covers [0,1].
+A closed gate imposes zero flow, not equal heads.
+
+Prescribe `opening` or supply discrete `gate_positions` for selectable gates.
+Static and initial openings must be listed positions when choices are supplied.
+An `Opening` series prescribes positions after its first knot. Without discrete
+choices, prescribed positions may be continuous. `initial_opening` supplies
+the preceding position and `gate_adjustment_cost` prices absolute changes.
+Capacity bounds discharge magnitude. Tunnel laws assume submerged
+connections, not inlet/exit geometry; represent dry outlets with river laws.
+
+## Tunnel outfalls
+
+`Tunnel::new(name, source, target, capacity, loss_factor)` constructs an open
+pressure connection. Setting `discharge_river` sends its water into that reach
+while `target` remains the pressure reference. Outfall flow is nonnegative in
+the declared direction; reverse flow cannot become a negative river release.
+The source loses water once, and the receiving reservoir gains it through the
+reach's arrival response. River inventory accounts for the intervening water.
+A closed outfall tunnel still disconnects pressure. Ordinary tunnels remain
+bidirectional. Flow observations can refer to the tunnel or its downstream
+river arrivals explicitly.
+
+## Gate interlocks and closure waits
+
+`TunnelInterlock::new(name, tunnels)` bounds how many listed gates have positive
+positions. `min_open` and `max_open` apply even when flow is zero. Time-dependent
+`MinOpen` and `MaxOpen` series use `Object::TunnelInterlock(name)` and must contain
+integer counts.
+
+A `ClosureWait` names a subgroup of tunnels, protected plants, a wait in hours,
+and any `initial_remaining` wait. Closing any member requires every unit in the
+protected plants to remain stopped throughout that wait. A later reopening does
+not cancel it. Changes between two positive positions do not count as closures.
+Initial unit history must already cover the elapsed part of a pending wait.
+Several groups express different closure obligations without direction-specific
+special fields. These are operating restrictions, independent of flow direction.
+
+## Reservoir outlets and level-difference channels
+
+`River::law` selects a physical outlet: `Controlled`, `Orifice`, `Weir`,
+`Level`, or `Delta`. Ordinary outlets optimize a gate fraction held over each
+control interval. `River::gate` and time-dependent `GateMin`/`GateMax` bound
+that fraction. A weir has no gate control. Natural inflow enters after the
+reservoir withdrawal and is included in downstream routing and capacity checks.
+
+Orifices satisfy `Q = C a sqrt(max(H − crest, 0))`; weirs satisfy
+`Q = C max(H − crest, 0)^(3/2)`. Possible drying requires `allow_dry`.
+Orifice coefficients use m^(5/2)/s and weir coefficients m^(3/2)/s. A `Level` table supplies full-open
+discharge as a nonnegative, nondecreasing function of reservoir mean head.
+
+`LevelFlowCurve::new(reference_levels, curves)` defines a passive signed channel
+response. Each curve maps upstream minus downstream level to discharge and
+must be nondecreasing and contain `(0, 0)`. Curves are interpolated in either
+upstream or downstream reference level; outside that reference range the nearest
+curve applies. Channel equations extend each delta-level curve by its end
+secants, while raw `value` lookups reject delta levels outside the supplied
+domain. A channel connects two reservoirs immediately, with signed discharge,
+zero delay, and no gate, natural inflow or historical inventory.
+
+## River travel times
+
+`RiverTransport::Fixed { delay }` translates releases exactly in hours.
+`RiverTransport::Distributed { curves }` uses `DelayCurve` records with
+reference flow, ordered delay-bin edges and bin probabilities. Probabilities
+must sum to one. One curve is independent of flow; several must cover zero
+through capacity, with the response interpolated between reference flows.
+
+Shared endpoint names define river junctions; outgoing reaches divide arrivals
+by prescribed allocation fractions. River cycles require an intervening
+reservoir. Fixed delays preserve arrival events; when dispersed arrivals enter
+another reach they are integrated into constant releases on the receiving
+partition. `transport_substeps` controls the initial quadrature resolution
+(default one). Refinement estimates transport and hydraulic accuracy.
+
+`arrival_volume` and `remaining_volume` evaluate transport in m³.
+`problem.river_release_history(&schedule, "Reach")` returns represented
+releases including history; its `arrival_rate(time, side)` and
+`minimum_arrival(start, end)` evaluate arrival windows and one-sided limits.
+
+## River operation
+
+`river.operation.flow_ramp` limits changes in upstream interval-average release
+in (m³/s)/hour. The allowance is integrated between interval midpoints, including
+unequal intervals and time-dependent `FlowRampUp`/`FlowRampDown` rates. Supply
+`initial_release` and `initial_interval_hours` for a preceding observation. If
+omitted, the last historical release and its duration supply that reference;
+without either, the first ramp has no prior observation. These restrictions act
+on the total upstream release, including natural inflow and arriving water at
+river junctions. They also apply to signed level-difference channels.
+
+`flow_change_cost`, or `Attribute::FlowChangeCost`, charges the absolute change
+in successive interval-average releases. It is currency per m³/s of change,
+charged once per change. It is not multiplied by interval duration.
+
+Set `minimum_on_flow: Some(q)` when a directed reach must carry either zero
+flow or at least `q` m³/s. The model uses the binary rows
+`q_min y ≤ Q ≤ capacity y` on total interval-average release. A known previous
+release, from `initial_release` or history, must also be zero or in the on
+range. Natural inflow and routed upstream arrivals remain in conservation;
+an off state cannot erase that water. Signed level-difference channels do not
+use this directed-flow disjunction.
+
+`startup_cost` and `shutdown_cost`, including their operational series, charge
+flow-state transitions. They require a positive `minimum_on_flow`, which makes
+the two states distinct. SCIP proposes river states together with unit states
+and tunnel positions, and search can change any of them. Continuous refinement
+holds those states fixed. Independent validation checks the gap between zero
+and the on minimum before accepting a schedule.
+
+`river.operation.minimum_arrival` sets a downstream minimum in m³/s.
+`Attribute::MinArrival` supplies changes at control boundaries, including an
+explicit zero that disables the minimum. Historical releases contribute to
+arrivals in the same way as scheduled releases.
+
+`ArrivalPolicy::IntervalAverage` constrains the mean arrival over each control
+interval. Supply `arrival_window_grid` to use other observation windows; their
+edges must span the horizon but need not coincide with control boundaries.
+Each window integrates the actual represented arrival wave. It does not
+interpolate or redistribute control-interval arrival totals. A changing minimum
+is averaged over the same observation window.
+
+`ArrivalPolicy::Pointwise` enforces the instantaneous minimum throughout the
+horizon. Uniform delay bins give piecewise-linear arrival waves; constraints at
+every shifted release/delay edge suffice between knots. Fixed travel times
+preserve release jumps, so both sides are checked. The start uses its right
+limit and the end its left limit. A changing minimum uses the matching side
+of its own control boundary.
+
+For dispersed arrivals that pass through river junctions, these checks refer
+to the represented release series; replay estimates the projection error.
+
+
+`Object::River(name)` also accepts `MinRelease`, a minimum upstream release in
+m³/s averaged over a control interval. Natural inflow counts toward the minimum;
+a reservoir supplies only the remaining withdrawal. At a river junction, the
+bound applies to its interval-average outgoing release, including delayed water.
+A positive `ReleasePenalty` prices the deficit in currency per m³. Zero or
+omitted price makes `MinRelease` a hard minimum. A priced deficit is measured
+on the original operating interval, independently of the hydraulic grid.
+`Schedule.release_shortfall_volume` gives the missing volume and
+`Schedule.release_penalty_cost` gives the total charge already deducted
+from the objective.
+
+## Hydraulic operating limits
+
+`Unit::minimum_efficiency` restricts the machine's actual hydraulic efficiency;
+it does not replace low curve values with a floor. The same restriction applies
+to generating, variable-speed pumping and fixed-speed characteristics.
+
+`gross_head_min` and `gross_head_max` constrain the surface-level difference
+before machine and tunnel losses. `startup_gross_head_min` applies at an
+off-to-on transition and uses the surface levels at that control edge. Running
+limits use the represented interval mean levels. Pumping reverses the sign so
+that its gross head is a positive lift. These limits also accept time-dependent
+`GrossHeadMin`, `GrossHeadMax` and `StartupGrossHeadMin` series on units.
+
+Plant endpoints supply the default gross-head references. If an endpoint is a
+pressure junction, supply `Plant::gross_head_source` and/or `gross_head_target`
+explicitly: gross-head references must be reservoir surfaces or fixed boundaries.
+They may differ from machine head endpoints. Startup table levels are evaluated
+at the actual starting storage, without smoothing or interpolating in time.
+
+## Flow observations and water allowances
+
+`FlowRequirement::new(name)` defines a sum of unit discharges, river releases,
+river arrivals and signed tunnel flows. Add it to `ScheduleCase::flow_requirements`.
+An observation introduces no water or hydraulic node. Local `inflow` augments
+the observed rate only. River arrivals retain their control-interval average
+meaning when a window cuts an interval.
+
+`min_flow`/`max_flow` bound rates in m³/s. `min_volume`/`max_volume` bound the
+horizon's integrated water in m³, including `initial_volume` carried from an
+earlier schedule. `VolumeWindow` bounds water over its own absolute-hour window
+and counts historical water exactly once. `RollingRamp` bounds the difference
+from the preceding `hours`-long average, including both sides of a jump.
+`PeriodRamp` compares time-weighted averages of consecutive, possibly unequal
+periods. Ramp limits are differences in m³/s, rather than rates per hour.
+
+Windows crossing the horizon start require complete `history_grid`/`history_flow`
+data. History records interval rates and must end at the horizon start. Windows
+are never shortened to fit available history. Active volume windows and period
+ramps must finish within the horizon. `Object::FlowRequirement(name)` accepts
+time-dependent `FlowMin`, `FlowMax` and `Inflow` inputs.
+
+Preparation integrates interval overlaps into sparse linear equations. The same
+rows constrain commitment proposals and nonlinear dispatch. Results expose
+`observed_flow` and `observed_volume` in requirement order; the latter includes
+the previously counted water at its initial vertex.
+
+## Reservoir level ranges
+
+`ReservoirOperation::level_windows` contains `LevelWindow` records with absolute
+start/end hours and a maximum level range in metres. Window endpoints inside
+the horizon must be control vertices. A window ending after the horizon
+constrains the known prefix; a window starting earlier requires complete
+`StorageHistory` in `ReservoirOperation::history`. Historical storage is linearly
+interpolated in time before applying the level–storage curve. Its final record
+must equal the supplied initial storage.
+
+One unknown lower level bounds all surfaces in a window. The equations include
+river-arrival vertices between control times, rather than checking control
+endpoints alone. Physical reconstruction also checks the interior extrema of
+the quadratic storage path for dispersed arrivals. Monotonicity of the
+level–storage curve ensures these are the extrema of level as well.
+Validation includes the historical extrema in the level range.
+A zero range therefore enforces a constant surface without changing the curve.
+
+## Priced operating targets
+
+`ScheduleCase.soft_constraints` declares targets whose deviations have a price
+and an explicit maximum. Reservoir storage or level is assessed at one control
+vertex. Unit or plant power and discharge are averaged over a specified window
+whose endpoints must lie on the control grid. Unequal interval durations retain
+their weights. A window crossing the scheduling horizon is rejected; an
+assessment entirely outside the horizon is inactive.
+
+For a lower target `L`, the equations are `value + slack >= L` and
+`0 <= slack <= allowance`. An upper target uses `value - slack <= U`.
+These inequalities apply only to the named target. Reservoir safety bounds,
+machine operating ranges, conservation and pressure equations remain hard.
+A zero allowance gives a hard target. A positive allowance requires an explicit
+positive cost.
+
+```rust
+use openshop::{PenaltyLimit, SoftConstraint, SoftTarget};
+
+case.soft_constraints.push(SoftConstraint {
+    name: "Terminal storage".into(),
+    target: SoftTarget::Storage { reservoir: "Lake".into(), time: 24.0 },
+    lower: Some(PenaltyLimit {
+        value: 3_000_000.0, // m³
+        allowance: 20_000.0, // m³
+        cost: 0.02, // currency/m³
+    }),
+    upper: None,
+});
+```
+
+Storage costs are currency/m³, level costs currency/m, and power costs
+currency/MWh. Discharge costs are currency/m³ of missing or excess water;
+the average rate deviation is multiplied by the window duration in seconds.
+Power targets use the positive generation or pumping magnitude, matching
+`unit_power` and `plant_power`.
+
+Returned `soft_slacks` contain the minimal physical shortfalls and excesses,
+computed again from the returned schedule rather than copied from optimization
+variables. `soft_penalty_cost` is their total cost and is subtracted from
+`objective`. A permitted deviation is feasible; exceeding its allowance is not.
+
+## Spinning reserve capacity
+
+Add a `ReserveGroup` to `case.reserve_groups` with named generating units,
+upward and downward MW requirements, capacity prices and a response time in
+hours. Optional maxima cap the MW offered by the group. An omitted
+`shortfall_cost` makes both requirements hard. A positive coefficient prices
+unserved MW over the duration of the operating interval.
+
+For example, a single-unit group with a hard upward requirement can be
+attached to a case as follows.
+
+```rust
+let mut spinning = openshop::ReserveGroup::new("Spinning", vec!["Unit".into()], 0.25);
+spinning.up_requirement = 3.0;
+spinning.up_price = 25.0;
+case.reserve_groups.push(spinning);
+```
+
+The group can change requirements, prices and maxima through time series on
+`Object::ReserveGroup`. A unit's `reserve.available` flag and the
+`ReserveAvailable` series control eligibility over time. A positive activation
+duration requires per-unit `reserve.up_energy` and `reserve.down_energy` budgets
+in MWh. Allocations across groups share those budgets and the same power and
+discharge headroom. The fastest group response at a plant determines the
+available change in power and discharge over its response window.
+
+A station's upward and downward operating points use the scheduled hydraulic
+node heads, their own total discharge for shared tailwater, and the original
+unit conversion laws. The unit stays on at both points and obeys its
+operating limits. This capacity model holds scheduled node heads fixed during
+the response. It leaves activation routing and reservoir trajectories outside
+the reserve calculation.
+
+`schedule.reserves` reports allocations by group, eligible member and
+operating interval. It also contains activated discharges by unit and
+hydraulic cell, minimum unserved MW and the capacity revenue and cost.
+`Controls::reserve_capacity` prescribes allocations for reconstruction.
+Finer replay holds the allocation and recalculates the operating points at
+the replayed heads. The reserve qualification budgets persist at restart.

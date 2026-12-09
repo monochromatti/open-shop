@@ -1,6 +1,6 @@
 # Contributing
 
-Use the pinned toolchain and native solver libraries in the Nix shell.
+Run the checks from the repository root:
 
 ```sh
 nix develop
@@ -8,28 +8,34 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo nextest run -p openshop
 cargo run -p openshop --example reservoir
-cargo run -p openshop --example schedule -- crates/openshop/examples/data/tabulated_cascade.json
+cargo run -p openshop --example schedule -- examples/data/tabulated_cascade.json
 ```
 
-CI runs the Rust checks on Ubuntu and macOS. Lean checks selected mathematical
-identities separately. See the [proof project](test/formal/README.md) and run
-`nix develop .#paper -c make -C paper` to rebuild the paper.
+## Library structure
 
-Keep equations together in numerical modules. Separate input conversion and
-serialization from model preparation and repeated numerical evaluation. Document
-units, array axes and numerical tolerances at public boundaries.
+The public Rust API is re-exported from `lib.rs`. The implementation is under
+`src`:
 
-Test conservation, known solutions, invalid inputs and difficult cases through
-public operations. For solver comparisons, record the case, decision grid,
-solver version, requested allowance and actual elapsed time. Distinguish the
-time to a feasible schedule from objective improvement after that point. Keep
-experiment outputs outside the repository. The
-[optimization campaign](docs/testing.md) runs seeded stress tests and compares
-cold and warm replanning.
+| Module | Responsibility |
+| --- | --- |
+| `model` | Input data, validation, topology and prepared time partitions. |
+| `numerics` | Sparse affine forms, interpolation and time-grid arithmetic. |
+| `hydraulics`, `river` | Physical equations, implicit pressure steps and conservative transport. |
+| `operation`, `reserves` | Operating restrictions and reserve activation equations. |
+| `economics` | Water value and economic accounting. |
+| `optimization` | Discrete proposals, nonlinear dispatch and SCIP bounds; native solver adapters. |
+| `schedule` | Public planning session, solver sequencing, reconstruction, time refinement and continuation. |
 
-Run the [Tokke–Vinje importer tests](examples/tokke_vinje/README.md) when editing
-the data example. Keep upstream data external and check its redistribution
-terms before adding fixtures.
+The numerical core receives a prepared immutable model, not the planning
+session or its saved controls. Remeshing shares the operating-grid data and
+rebuilds only the mesh-dependent equations. Solver coordinates are converted
+at the optimization boundary; JSON and file access stay in the examples.
 
-Update the [user guide](docs/rust.md) when supported inputs or results change
-and the [paper](paper/paper.typ) when the mathematical model changes.
+Test equations and public behavior, not private layout. For stress testing,
+see [optimization campaigns](docs/testing.md). Keep long runs outside CI.
+The [proof project](formal/README.md) checks mathematical identities in
+Lean. Run `nix develop .#paper -c make -C paper` when changing the formulation.
+Update the [user guide](docs/guide.md) when input or result semantics change.
+
+For data import changes, run the [Tokke–Vinje tests](examples/tokke_vinje/README.md).
+Keep upstream data external and respect its redistribution terms.
