@@ -1345,15 +1345,38 @@ hydraulic steps with the largest local integration errors. The accepted resoluti
 These comparisons do not give a rigorous bound on continuous-time hydraulic
 error.
 
-Hydraulic refinement also preserves the operator's decision times. Let
-$T_0 < dots < T_J$ be those times, and let the hydraulic vertices
-$tau_0 < dots < tau_N$ include every $T_j$. If cell $k$ lies in operating
-interval $j(k)$, its commitment, adjustable discharge and gate positions use
-that interval's controls. Storage, pressure, passive flows, pump-characteristic
-flows and power are resolved on the hydraulic cells. This distinction between
-control discretization and state approximation is standard in direct optimal
-control~@sassmitsos. It lets a small forebay have a well-resolved trajectory
-without giving its operator more opportunities to act.
+Hydraulic refinement preserves the operator's decision times. Let
+$T_0 < dots < T_J$ be those times. Each connected pressure system $c$ has
+its own partition $tau_(c,0) < dots < tau_(c,N_c)$ containing every $T_j$.
+A tunnel, a level-difference channel or a fixed-speed pump couples the
+pressure unknowns at its endpoints, so they use the same partition. An
+adjustable turbine with held discharge couples the water balances and power
+but not the instantaneous pressure equations. Prescribed boundary heads do
+not couple pressure unknowns. River feedback cycles use a common partition.
+
+For a reservoir $i$ on its local cell $[a,b]$, let $N_i(t)$ denote the net
+flow excluding routed arrivals and let $A_r(a,b)$ denote the volume arriving
+from reach $r$ in this cell. Its balance is
+
+$ V_i(b)-V_i(a)=kappa integral_a^b N_i(t) dif t
+    + sum_(r in cal(I)_i) A_r(a,b), $
+
+where $cal(I)_i$ is the set of incoming reaches. The release and arrival
+integrals need not use the same partition. Each arrival volume is computed
+from the original release intervals and travel-time response in
+the river transport equations, so a change in the receiving time grid neither creates nor
+removes water. This use of interface flux integrals follows the conservation
+principle of local-time finite volumes~@faille2008. Multirate discretization
+has also been used in direct optimal control of mechanical systems~@lishkova2020.
+
+Adjustable discharge, commitment and gate settings stay on the original
+operating intervals; local cells are numerical states rather than additional
+control decisions. At a plant between two pressure systems, intersect their
+cells and evaluate machine power on each intersection $I$. Its energy in
+operating interval $j$ is $sum_(I subset [T_j,T_(j+1)]) abs(I) P_g(I)$.
+All these equations enter the same nonlinear optimization. The finer
+partition of a small forebay need not introduce pressure states throughout
+the rest of the watercourse.
 
 Generated refinements reuse existing vertices within interpolation roundoff.
 Supplied event times remain unchanged. This prevents artificial intervals when
@@ -1366,12 +1389,23 @@ on their declared windows. For example, with $cal(K)_j$ the cells of interval $j
 $ overline(P)_(g j) = frac(sum_(k in cal(K)_j) Delta tau_k P_(g k), T_(j+1)-T_j),
   quad A_(r j) = sum_(k in cal(K)_j) A_(r k). $
 
-Power schedules and scheduling ramps use these interval means. A capacity
+Here the power cells are intersections of the two endpoint partitions, and
+arrival volumes use the receiving partition (the emitting partition for
+terminal reach observations). Power schedules and scheduling
+ramps use these interval means. A capacity
 limit needs a different check: power calculated from the interval head can be
 below the limit even when instantaneous power exceeds it. At each hydraulic
 vertex, prescribe reservoir levels $Z_i(V_i)$ and solve the tunnel pressure laws,
 junction balances and unit conversion equations. Apply the unit, plant, tunnel
-and pressure bounds to these algebraic states. Each side of a control change
+and pressure bounds to these algebraic states. Affine reservoir level laws
+can be substituted directly. At an observation with prescribed endpoint
+heads, tunnel capacity follows from the monotonic pressure-loss law:
+
+$ -R C^2 <= H_a-H_b <= R C^2. $
+
+For a forward-only tunnel the lower bound is zero; a closed tunnel imposes
+no pressure relation. No separate instantaneous discharge variable is needed
+when neither endpoint is a pressure junction. Each side of a control change
 uses its own controls. These observations advance no time and contribute no
 energy to the objective.
 
@@ -1404,14 +1438,20 @@ River routing uses each reach's release time series, including its finer
 transport intervals.
 
 Before revenue optimization, reconstruct and resolve the starting controls.
-For each represented cell, integrate two half steps from its starting storage
-and executed river history. Add the first half-step's new releases before taking
-the second. Compare their endpoint with the represented full-cell endpoint.
-Scale storage and level defects by $epsilon_i$ and $epsilon_Z$; also include
-variation of the reference-weighted release flows $psi_l(q)$. Bisect cells
-accounting for half the sum of squared indicators, using the same bulk-marking
-principle~@doerfler1996. The local indicators locate error. Acceptance still
-requires a coupled replay of the whole horizon.
+A nonlinear time-step failure calls for shorter cells in that pressure
+system, not a change of control. Compare increments of storage and level
+with the independently finer trajectory, and include differences in integrated
+passive discharge and machine energy. Normalize the resulting local cell
+indicators $d_(c,k)$ by the corresponding physical and objective tolerances.
+
+For a second-order time approximation, subdivision of a cell into $n$ equal
+pieces predicts a squared error indicator $d_(c,k)^2/n^4$. Starting from
+$n=1$, double the number of pieces in the cell with the largest predicted
+error reduction per added piece. Repeat until the predicted reduction matches
+the measured convergence error, limiting the change of step size in each
+adaptation. This is a mesh allocation estimate, not a bound on the hydraulic
+solution. Acceptance still requires an independent coupled replay of the
+whole horizon.
 
 For a smooth second-order approximation, uniformly halving a fixed mesh gives
 the leading-order relation
@@ -1547,9 +1587,10 @@ the objective gap.
 Model accuracy also depends on the input curves. Finer integration can expose
 an inadequate time grid, but it cannot correct a miscalibrated efficiency or
 travel-time response. Tunnel positions absent from the declared finite set
-are excluded from the search. The objective certificate applies to this
-finite model, with its specified curves and control grid. Changing those
-assumptions requires solving a new problem.
+are excluded from the search. The optional global bound uses the common
+refinement of the local hydraulic partitions, and reconstructs the operating
+controls on that common grid. Its objective gap applies to that finite
+model, not to a different local-grid discretization or to continuous time.
 ]
 
 #block(above: 1.6em, below: 0pt, sticky: true)[

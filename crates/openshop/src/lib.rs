@@ -67,6 +67,7 @@ pub use soft_constraints::{
     PenaltyLimit, PenaltyOrigin, PenaltySettings, ReleasePenalty, ReservePenalty, SoftConstraint,
     SoftSlack, SoftTarget, TargetPenalty,
 };
+pub use time_discretization::ScheduleTime;
 pub use time_integration::{TimeAccuracy, TimeIntegrationError};
 pub use trajectory::{Schedule, Validation};
 pub use turbine::{DischargeInterpolation, Extrapolation, TurbineOptions, TurbineTable};
@@ -81,6 +82,15 @@ pub enum Error {
     Model(String),
     #[error("solver: {0}")]
     Solver(String),
+    /// An implicit hydraulic time step did not converge. The local pressure
+    /// component can be refined without changing the operating controls.
+    #[error("hydraulic time step [{start}, {end}] in component {component}: {message}")]
+    HydraulicStep {
+        component: usize,
+        start: f64,
+        end: f64,
+        message: String,
+    },
 }
 
 impl From<oximo::ModelError> for Error {

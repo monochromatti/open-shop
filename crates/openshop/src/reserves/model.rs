@@ -140,8 +140,6 @@ pub(crate) fn constrain_power<'a>(
     on: &[Vec<Expr<'a>>],
     plant_on: &[Vec<Expr<'a>>],
     nominal: &[Vec<Expr<'a>>],
-    grid: &[f64],
-    intervals: &[usize],
     zero: Expr<'a>,
 ) {
     let case = problem.case();
@@ -152,8 +150,9 @@ pub(crate) fn constrain_power<'a>(
         let plant = &case.system.plants[p];
         let object = Object::Plant(plant.name.clone());
         let rates = [Attribute::PowerRampUp, Attribute::PowerRampDown];
-        for (t, &j) in intervals.iter().enumerate() {
-            let time = grid[t] + (grid[t + 1] - grid[t]) / 2.;
+        let mesh = problem.layout.plant(p);
+        for (t, &j) in mesh.interval.iter().enumerate() {
+            let time = mesh.grid[t] + mesh.dt[t] / 2.;
             let limits = &problem.operating.plants[p][j];
             for d in 0..2 {
                 let sign = if d == 0 { 1. } else { -1. };
@@ -230,7 +229,7 @@ pub(crate) fn constrain_hydraulics<'a>(
     nominal_flow: &[Vec<Expr<'a>>],
     nominal_head: &[Vec<Expr<'a>>],
     head: &[Vec<Expr<'a>>],
-    initial: Option<&crate::commitment::Proposal>,
+    initial: Option<&crate::dispatch::DispatchInitial>,
     laws: &mut Vec<crate::constitutive::Equation>,
     zero: Expr<'a>,
 ) -> Result<(), Error> {
@@ -242,8 +241,7 @@ pub(crate) fn constrain_hydraulics<'a>(
     use std::sync::Arc;
     let case = problem.case();
     let s = &case.system;
-    let mesh = &problem.mesh;
-    let nt = mesh.dt.len();
+    let layout = &problem.layout;
     let plants: Vec<_> = problem
         .reserves
         .response_hours
@@ -255,6 +253,15 @@ pub(crate) fn constrain_hydraulics<'a>(
         .iter()
         .flat_map(|&(p, _)| problem.topology.plant_units[p].iter().copied())
         .collect();
+    let mut flow_count = 0;
+    let flow_index: Vec<_> = units
+        .iter()
+        .map(|&g| {
+            let k = flow_count;
+            flow_count += layout.plant(problem.topology.unit_plants[g]).dt.len();
+            k
+        })
+        .collect();
     let mut head_count = 0;
     let head_index: Vec<_> = units
         .iter()
@@ -262,7 +269,7 @@ pub(crate) fn constrain_hydraulics<'a>(
             let plant = &s.plants[problem.topology.unit_plants[g]];
             (plant.tailwater_curve.is_some() || s.units[g].loss_factor > 0.).then(|| {
                 let index = head_count;
-                head_count += 1;
+                head_count += layout.plant(problem.topology.unit_plants[g]).dt.len();
                 index
             })
         })
@@ -273,14 +280,14 @@ pub(crate) fn constrain_hydraulics<'a>(
         .map(|&(p, _)| {
             s.plants[p].tailwater_curve.is_some().then(|| {
                 let index = tail_count;
-                tail_count += 1;
+                tail_count += layout.plant(p).dt.len();
                 index
             })
         })
         .collect();
-    variable!(model, reserve_q[d in 0..2,g in 0..units.len(),t in 0..nt] >= 0.);
-    variable!(model, reserve_head[d in 0..2,g in 0..head_count,t in 0..nt]);
-    variable!(model, reserve_tail[d in 0..2,p in 0..tail_count,t in 0..nt]);
+    variable!(model,reserve_q[d in 0..2,k in 0..flow_count]>=0.);
+    variable!(model,reserve_head[d in 0..2,k in 0..head_count]);
+    variable!(model,reserve_tail[d in 0..2,k in 0..tail_count]);
     let machines: Vec<_> = units
         .iter()
         .map(|&g| Arc::new(s.units[g].clone()))
@@ -288,6 +295,7 @@ pub(crate) fn constrain_hydraulics<'a>(
     let rates = [Attribute::FlowRampUp, Attribute::FlowRampDown];
     let mut offset = 0;
     for (k, &(p, hours)) in plants.iter().enumerate() {
+        let mesh = layout.plant(p);
         let plant = &s.plants[p];
         let station = Object::Plant(plant.name.clone());
         let members = &problem.topology.plant_units[p];
@@ -297,23 +305,29 @@ pub(crate) fn constrain_hydraulics<'a>(
             let limits = &problem.operating.plants[p][j];
             let running = members.iter().any(|&g| controls[g][j]);
             let time = mesh.grid[t] + mesh.dt[t] / 2.;
-            let outlet = plant.outlet_head_floor.map_or(head[t][target], |floor| {
-                (head[t][target] + floor + (head[t][target] - floor).abs()) * 0.5
-            });
-            let gross = head[t][source] - outlet;
+            let outlet = plant.outlet_head_floor.map_or(
+                head[target][layout.node(target).cell_at(mesh.grid[t])],
+                |floor| {
+                    (head[target][layout.node(target).cell_at(mesh.grid[t])]
+                        + floor
+                        + (head[target][layout.node(target).cell_at(mesh.grid[t])] - floor).abs())
+                        * 0.5
+                },
+            );
+            let gross = head[source][layout.node(source).cell_at(mesh.grid[t])] - outlet;
             for d in 0..2 {
                 let sign = if d == 0 { 1. } else { -1. };
                 let mut total = zero;
                 let mut change = zero;
-                let tail = tail_index[k].map(|i| reserve_tail[[d, i, t]]);
+                let tail = tail_index[k].map(|i| reserve_tail[[d, i + t]]);
                 for (i, &g) in members.iter().enumerate() {
                     let a = offset + i;
                     let unit = &s.units[g];
                     let limits = &problem.operating.units[g][j];
                     let on = controls[g][j];
                     let scale = unit.flow.max.max(1.);
-                    let q = reserve_q[[d, a, t]];
-                    let head_variable = head_index[a].map(|i| reserve_head[[d, i, t]]);
+                    let q = reserve_q[[d, flow_index[a] + t]];
+                    let head_variable = head_index[a].map(|i| reserve_head[[d, i + t]]);
                     if !on {
                         model.fix(q, 0.)?;
                         if let Some(h) = head_variable {
@@ -327,7 +341,7 @@ pub(crate) fn constrain_hydraulics<'a>(
                     model.set_bounds(q, limits.flow.min / scale, limits.flow.max / scale)?;
                     let q0 = initial
                         .map_or((limits.flow.min + limits.flow.max) / 2., |start| {
-                            start.flow[g][t]
+                            start.flow[g][problem.layout.unit_flow(g).cell_at(mesh.grid[t])]
                         })
                         .clamp(limits.flow.min, limits.flow.max);
                     model.set_initial(q, q0 / scale)?;

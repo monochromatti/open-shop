@@ -33,17 +33,28 @@ intervals, and be saved and restored with Serde. [Rust user guide](docs/rust.md)
 2. **Ipopt solves the nonlinear dispatch.** For each proposal, the discrete
    choices are fixed. Ipopt adjusts continuous quantities such as discharges,
    reservoir volumes, and hydraulic heads under the nonlinear equations for
-   tunnel pressure losses, river routing, and turbine production.
+   tunnel pressure losses, river routing, and turbine production. Pressure
+   systems use local time steps; the same water balance couples them across
+   their different time grids.
 3. **OpenSHOP checks the schedule and continues the search.** It reconstructs
    the hydraulics independently and replays the same controls on finer time
-   grids. A schedule must meet the physical and operating limits and the
-   replay tolerances. Later SCIP proposals can change the discrete choices,
+   grids. Refinement adds steps where the hydraulics need them, without
+   shortening the operator's decision intervals. A schedule must meet the
+   physical and operating limits and the replay tolerances. Later SCIP proposals can change the discrete choices,
    and OpenSHOP keeps the best verified schedule it finds.
 
 For an optimality gap, call `objective_bound` separately. SCIP computes a
 numerical upper bound from a linear relaxation and can tighten it with a
-nonlinear search. The gap compares the bound with the verified schedule's
-value on the same grids. [Objective bounds](docs/rust.md#objective-bounds)
+nonlinear search on a common refinement of the hydraulic grids. The gap
+compares the bound with the reconstructed schedule on that common grid;
+it is not a bound for a different discretization. [Objective bounds](docs/rust.md#objective-bounds)
+
+## TODO
+
+- Investigate conservative piecewise-linear transport of dispersed arrivals
+  through successive river reaches, avoiding unnecessary averaging.
+- Improve short-budget solves so that physically admissible dispatches can be
+  reconstructed and checked before the solve allowance expires.
 
 [Model and methods paper](paper/paper.pdf) ·
 [Tokke–Vinje example](examples/tokke_vinje/README.md) ·

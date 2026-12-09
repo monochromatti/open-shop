@@ -6,8 +6,11 @@
 //! projection to constant interval releases when it enters another reach.
 
 use crate::{
-    Error, ScheduleCase, deadline::Deadline, model::Topology, river_transport::Observation,
-    time_discretization::TimeDiscretization,
+    Error, ScheduleCase,
+    deadline::Deadline,
+    model::Topology,
+    river_transport::Observation,
+    time_discretization::{HydraulicLayout, TimeDiscretization},
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -118,11 +121,47 @@ pub(crate) struct TransferEquation {
     /// The following reference flux is the remaining release.
     pub partition_end: bool,
 }
+/// Flat columns of physical discharge, in object order. Each range
+/// belongs to that object's own interval partition.
+pub(crate) struct DischargeColumns {
+    pub units: Vec<std::ops::Range<usize>>,
+    pub tunnels: Vec<std::ops::Range<usize>>,
+    pub outlets: Vec<std::ops::Range<usize>>,
+    pub len: usize,
+}
+impl DischargeColumns {
+    fn new(case: &ScheduleCase, layout: &HydraulicLayout, outlets: &[usize]) -> Self {
+        let mut next = 0;
+        let mut range = |mesh: &TimeDiscretization| {
+            let start = next;
+            next += mesh.dt.len();
+            start..next
+        };
+        let units = (0..case.system.units.len())
+            .map(|g| range(layout.unit_flow(g)))
+            .collect();
+        let tunnels = (0..case.system.tunnels.len())
+            .map(|e| range(layout.tunnel(e)))
+            .collect();
+        let outlets = outlets
+            .iter()
+            .map(|&e| range(layout.outlet(e).unwrap()))
+            .collect();
+        Self {
+            units,
+            tunnels,
+            outlets,
+            len: next,
+        }
+    }
+}
+
 pub(crate) struct Routing {
     /// Transport quadrature subdivisions per hydraulic cell (one for fixed delays).
     pub transport_substeps: usize,
     pub has_dispersion: bool,
     pub primary_columns: usize,
+    pub columns: DischargeColumns,
     /// Local released-transfer equations, in upstream-to-downstream order.
     pub transfers: Vec<TransferEquation>,
     /// Reservoir-source reach indices, in decision-variable order.
@@ -219,6 +258,33 @@ fn order_times(grid: &mut Vec<f64>) {
     grid.dedup();
 }
 
+fn quadrature_times(
+    grid: &[f64],
+    subdivisions: usize,
+    deadline: Deadline,
+) -> Result<Vec<f64>, Error> {
+    let mut quadrature = Vec::new();
+    quadrature
+        .try_reserve(
+            (grid.len() - 1)
+                .checked_mul(subdivisions)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| Error::Model("transport quadrature size overflow".into()))?,
+        )
+        .map_err(|_| Error::Model("transport quadrature exceeds available memory".into()))?;
+    for w in grid.windows(2) {
+        deadline.check()?;
+        for k in 0..subdivisions {
+            if k % 256 == 0 {
+                deadline.check()?;
+            }
+            quadrature.push(w[0] + (w[1] - w[0]) * (k as f64 / subdivisions as f64));
+        }
+    }
+    quadrature.push(*grid.last().unwrap());
+    order_times(&mut quadrature);
+    Ok(quadrature)
+}
 /// Exact volume ranges of the represented arrival waves, and the error of
 /// the linear interpolant used to integrate head. The knots/extrema also
 /// provide physical storage history for continuation.
@@ -236,6 +302,7 @@ pub(crate) struct StorageCell {
 }
 
 impl Routing {
+    #[cfg(test)]
     pub fn new(
         case: &ScheduleCase,
         topology: &Topology,
@@ -253,6 +320,7 @@ impl Routing {
         )
     }
 
+    #[cfg(test)]
     pub fn new_before(
         case: &ScheduleCase,
         topology: &Topology,
@@ -261,10 +329,28 @@ impl Routing {
         transport_substeps: usize,
         deadline: Deadline,
     ) -> Result<Self, Error> {
+        let layout = HydraulicLayout::common(case, topology, hydraulic)?;
+        Self::on_layout(
+            case,
+            topology,
+            operating,
+            &layout,
+            transport_substeps,
+            deadline,
+        )
+    }
+
+    pub fn on_layout(
+        case: &ScheduleCase,
+        topology: &Topology,
+        operating: &crate::operating_data::OperatingData,
+        layout: &HydraulicLayout,
+        transport_substeps: usize,
+        deadline: Deadline,
+    ) -> Result<Self, Error> {
         deadline.check()?;
         let s = &case.system;
-        let nt = hydraulic.dt.len();
-        let (start, end) = (hydraulic.grid[0], hydraulic.grid[nt]);
+        let (start, end) = (case.grid[0], *case.grid.last().unwrap());
         let reservoirs: HashMap<_, _> = s
             .reservoirs
             .iter()
@@ -408,7 +494,8 @@ impl Routing {
                 ));
             }
         }
-        let primary_columns = (s.units.len() + s.tunnels.len() + outlets.len()) * nt;
+        let columns = DischargeColumns::new(case, layout, &outlets);
+        let primary_columns = columns.len;
         let mut transfers = Vec::new();
         // Only dispersed waves need additional temporal samples. Fixed-delay
         // signals retain their own exact shifted boundaries.
@@ -423,25 +510,6 @@ impl Routing {
         } else {
             transport_substeps
         };
-        let mut quadrature = Vec::new();
-        quadrature
-            .try_reserve(
-                nt.checked_mul(transport_substeps)
-                    .and_then(|n| n.checked_add(1))
-                    .ok_or_else(|| Error::Model("transport quadrature size overflow".into()))?,
-            )
-            .map_err(|_| Error::Model("transport quadrature exceeds available memory".into()))?;
-        for w in hydraulic.grid.windows(2) {
-            deadline.check()?;
-            for k in 0..transport_substeps {
-                if k % 256 == 0 {
-                    deadline.check()?;
-                }
-                quadrature.push(w[0] + (w[1] - w[0]) * (k as f64 / transport_substeps as f64));
-            }
-        }
-        quadrature.push(end);
-        order_times(&mut quadrature);
         let mut transported: Vec<Option<TransportedRelease<'_>>> =
             (0..s.rivers.len()).map(|_| None).collect();
         let mut arrivals = vec![Vec::new(); s.rivers.len()];
@@ -450,7 +518,16 @@ impl Routing {
         for i in order {
             deadline.check()?;
             let river = &s.rivers[i];
-            let mut grid = hydraulic.grid.clone();
+            let base = &layout.river_emission(i).grid;
+            let quadrature = if upstream[i]
+                .iter()
+                .any(|&j| s.rivers[j].transport.fixed_delay().is_none())
+            {
+                quadrature_times(base, transport_substeps, deadline)?
+            } else {
+                Vec::new()
+            };
+            let mut grid = base.clone();
             for &j in &upstream[i] {
                 transported[j]
                     .as_ref()
@@ -463,14 +540,14 @@ impl Routing {
                 rates: Vec::new(),
             };
             for w in grid.windows(2) {
-                let t = hydraulic.grid.partition_point(|v| *v <= w[0]) - 1;
+                let j = layout.operating.cell_at(w[0]);
                 let mut q = LinearForm {
-                    constant: operating.river_inflow[i][hydraulic.interval[t]],
+                    constant: operating.river_inflow[i][j],
                     ..Default::default()
                 };
                 if let Some(k) = outlet_index[i] {
-                    q.coefficients
-                        .insert((s.units.len() + s.tunnels.len()) * nt + k * nt + t, 1.);
+                    let t = layout.outlet(i).unwrap().cell_at(w[0]);
+                    q.coefficients.insert(columns.outlets[k].start + t, 1.);
                 }
                 for &j in &upstream[i] {
                     let reach = transported[j].as_ref().unwrap();
@@ -487,13 +564,17 @@ impl Routing {
                 }
                 for (u, outfall) in topology.unit_outfalls.iter().enumerate() {
                     if *outfall == Some(i) {
-                        *q.coefficients.entry(u * nt + t).or_default() += 1.;
+                        let t = layout.unit_flow(u).cell_at(w[0]);
+                        *q.coefficients
+                            .entry(columns.units[u].start + t)
+                            .or_default() += 1.;
                     }
                 }
                 for (e, outfall) in topology.tunnel_outfalls.iter().enumerate() {
                     if *outfall == Some(i) {
+                        let t = layout.tunnel(e).cell_at(w[0]);
                         *q.coefficients
-                            .entry((s.units.len() + e) * nt + t)
+                            .entry(columns.tunnels[e].start + t)
                             .or_default() += 1.;
                     }
                 }
@@ -513,7 +594,8 @@ impl Routing {
                 (&reach.release, &reach.flux),
                 (&history[i], &reach.past_flux),
             ));
-            arrivals[i] = hydraulic
+            let receiving = layout.river_arrival(i);
+            arrivals[i] = receiving
                 .grid
                 .windows(2)
                 .map(|w| {
@@ -522,14 +604,16 @@ impl Routing {
                         .scaled(1. / (w[1] - w[0]))
                 })
                 .collect();
-            inventory[i] = hydraulic
+            inventory[i] = receiving
                 .grid
                 .iter()
                 .map(|&t| reach.observe(Observation::Transit(t)).scaled(3600.))
                 .collect();
             transported[i] = Some(reach);
         }
-        let mut reservoir_net = vec![vec![LinearForm::default(); nt]; s.reservoirs.len()];
+        let mut reservoir_net: Vec<_> = (0..s.reservoirs.len())
+            .map(|r| vec![LinearForm::default(); layout.node(r).dt.len()])
+            .collect();
         let mut storage_shape = vec![Vec::new(); s.reservoirs.len()];
         for (r, reservoir) in s.reservoirs.iter().enumerate() {
             deadline.check()?;
@@ -539,7 +623,16 @@ impl Routing {
                 .enumerate()
                 .filter_map(|(i, e)| (e.target == reservoir.name).then_some(i))
                 .collect();
+            let hydraulic = layout.node(r);
             let mut times = hydraulic.grid.clone();
+            let quadrature = if incoming
+                .iter()
+                .any(|&i| s.rivers[i].transport.fixed_delay().is_none())
+            {
+                quadrature_times(&hydraulic.grid, transport_substeps, deadline)?
+            } else {
+                Vec::new()
+            };
             for &i in &incoming {
                 for (row, arrival) in reservoir_net[r].iter_mut().zip(&arrivals[i]) {
                     row.add_scaled(arrival, 1.);
@@ -553,7 +646,7 @@ impl Routing {
                     let k = outlet_index[i].unwrap();
                     for (t, row) in reservoir_net[r].iter_mut().enumerate() {
                         *row.coefficients
-                            .entry((s.units.len() + s.tunnels.len()) * nt + k * nt + t)
+                            .entry(columns.outlets[k].start + t)
                             .or_default() -= 1.;
                     }
                 }
@@ -589,6 +682,7 @@ impl Routing {
             transport_substeps,
             has_dispersion,
             primary_columns,
+            columns,
             transfers,
             outlets,
             releases,
@@ -606,7 +700,7 @@ impl Routing {
     pub(crate) fn storage_paths(
         &self,
         case: &ScheduleCase,
-        mesh: &TimeDiscretization,
+        layout: &HydraulicLayout,
         schedule: &crate::Schedule,
         deadline: Deadline,
     ) -> Result<Vec<StoragePath>, Error> {
@@ -654,9 +748,10 @@ impl Routing {
             ));
         }
         debug_assert!(transfers.is_empty());
-        let (start, end) = (mesh.grid[0], *mesh.grid.last().unwrap());
+        let (start, end) = (case.grid[0], *case.grid.last().unwrap());
         let mut paths = Vec::new();
         for (r, reservoir) in s.reservoirs.iter().enumerate() {
+            let mesh = layout.node(r);
             deadline.check()?;
             let incoming: Vec<_> = s
                 .rivers
@@ -1033,6 +1128,253 @@ mod tests {
         let operating = crate::operating_data::OperatingData::new(case, &topology)?;
         let mesh = TimeDiscretization::new(&case.grid, &case.grid)?;
         Routing::new(case, &topology, &operating, &mesh, case.transport_substeps)
+    }
+
+    #[test]
+    fn small_regulating_basins_refine_without_refining_the_upstream_reservoir() {
+        let mut incoming = reach("Supply", "Lake", "Upper", 0.);
+        incoming.transport = crate::RiverTransport::Distributed {
+            curves: vec![
+                crate::DelayCurve::new(0., vec![0.2, 0.5, 0.9], vec![0.4, 0.6]).unwrap(),
+                crate::DelayCurve::new(100., vec![0.1, 0.3, 0.6], vec![0.7, 0.3]).unwrap(),
+            ],
+        };
+        incoming.history_grid = vec![-2., 0.];
+        incoming.history_release = vec![8.];
+        let mut outlet = reach("Outlet", "Lower", "Sea", 0.2);
+        outlet.capacity = 20.;
+        outlet.law = crate::RiverLaw::Orifice {
+            coefficient: 80_f64.sqrt(),
+            crest: 19.8,
+            allow_dry: true,
+        };
+        let mut c = case(vec![incoming, outlet]);
+        c.grid = vec![0., 1., 2., 3., 4.];
+        c.prices = vec![0.; 4];
+        let basin = |name: &str, elevation, storage| Reservoir {
+            name: name.into(),
+            storage: Bounds::new(0., 2400.),
+            initial_storage: storage,
+            operation: Default::default(),
+            water_value: 0.,
+            level: StorageCurve::Polynomial {
+                reference_volume: 0.,
+                elevation,
+                slope: 1. / 1200.,
+                curvature: 0.,
+            },
+        };
+        c.system
+            .reservoirs
+            .extend([basin("Upper", 20., 873.6), basin("Lower", 19.8, 960.)]);
+        c.system.tunnels.push(crate::Tunnel::new(
+            "Connection",
+            "Upper",
+            "Lower",
+            20.,
+            0.002,
+        ));
+        c.inflows.insert("Upper".into(), vec![0., 0.5, 0., 0.5]);
+        c.inflows.insert("Lake".into(), vec![8., 8.5, 9., 8.]);
+        let controls = crate::Controls {
+            head_guess: None,
+            reserve_capacity: None,
+            commitment: vec![],
+            unit_flow: vec![],
+            river_opening: vec![vec![0.08, 0.085, 0.09, 0.08], vec![1.; 4]],
+            tunnel_opening: vec![vec![1.; 4]],
+        };
+        let mut p = crate::SchedulingProblem::new(&c).unwrap();
+        let coarse = p
+            .reconstruct_before(&controls, Deadline::default())
+            .unwrap();
+        let resolved = p
+            .resolve_controls(
+                coarse,
+                &controls,
+                &crate::TimeAccuracy::default(),
+                Deadline::after(std::time::Instant::now(), 5.),
+            )
+            .unwrap();
+        assert!(
+            resolved.validation.feasible,
+            "{:?} {:?}",
+            resolved.validation, resolved.time_error
+        );
+        assert!(resolved.time_error.as_ref().unwrap().converged());
+        assert!(resolved.time.node(1).len() > resolved.time.node(0).len());
+        // Verify physical conservation over the entire watercourse, including
+        // both the incoming historical water and the outlet's water in transit.
+        let initial: f64 = c
+            .system
+            .reservoirs
+            .iter()
+            .map(|r| r.initial_storage)
+            .sum::<f64>()
+            + resolved.river_storage.iter().map(|row| row[0]).sum::<f64>();
+        let inflow: f64 = c.inflows.values().flatten().sum::<f64>() * 3600.;
+        let final_water: f64 = resolved
+            .storage
+            .iter()
+            .map(|row| *row.last().unwrap())
+            .sum::<f64>()
+            + resolved
+                .river_storage
+                .iter()
+                .map(|row| *row.last().unwrap())
+                .sum::<f64>()
+            + resolved.river_arrival_volume[1].iter().sum::<f64>();
+        assert!((initial + inflow - final_water).abs() < 1e-4);
+        // Persist the actual local partitions and restore them after a process
+        // restart; the executed water becomes the next case's exact history.
+        p.set_schedule(&resolved, &crate::TimeAccuracy::default())
+            .unwrap();
+        let bytes = serde_json::to_vec(&p).unwrap();
+        let mut restored: crate::SchedulingProblem<'static> =
+            serde_json::from_slice(&bytes).unwrap();
+        let saved = restored.schedule().unwrap();
+        for r in 0..c.system.reservoirs.len() {
+            let expected = resolved.time.node(r);
+            let actual = saved.time.node(r);
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-12)
+            );
+            assert!(
+                saved.storage[r]
+                    .iter()
+                    .zip(&resolved.storage[r])
+                    .all(|(a, b)| (a - b).abs() < 1e-5)
+            );
+        }
+        assert!(saved.validation.feasible && saved.time_error.as_ref().unwrap().converged());
+        let k = resolved.time.node(1).iter().position(|&t| t == 2.).unwrap();
+        let initial = resolved.storage[1][k];
+        restored.advance(2.).unwrap();
+        assert!((restored.case().system.reservoirs[1].initial_storage - initial).abs() < 1e-5);
+    }
+
+    #[test]
+    fn local_pressure_steps_conserve_water_across_unequal_river_partitions() {
+        // A regulating reservoir with a level-dependent outlet feeds a slow
+        // reservoir through two branches. Both a fixed and a flow-dependent
+        // delay contribute to its balance. The receiver does not inherit the
+        // emitter's finer pressure grid.
+        let mut a = reach("A", "Lake", "Lower", 0.25);
+        a.law = crate::RiverLaw::Orifice {
+            coefficient: 3.,
+            crest: 95.,
+            allow_dry: true,
+        };
+        a.history_grid = vec![-1., 0.];
+        a.history_release = vec![4.];
+        let mut b = reach("B", "Lake", "Lower", 0.);
+        b.transport = crate::RiverTransport::Distributed {
+            curves: vec![
+                crate::DelayCurve::new(0., vec![0.1, 0.4, 0.8], vec![0.6, 0.4]).unwrap(),
+                crate::DelayCurve::new(100., vec![0.05, 0.25, 0.65], vec![0.7, 0.3]).unwrap(),
+            ],
+        };
+        let mut c = case(vec![a, b]);
+        c.system.reservoirs[0].storage = Bounds::new(0., 1e5);
+        c.system.reservoirs[0].initial_storage = 5e4;
+        c.system.reservoirs[0].level = StorageCurve::Polynomial {
+            reference_volume: 0.,
+            elevation: 90.,
+            slope: 0.0002,
+            curvature: 0.,
+        };
+        let mut lower = c.system.reservoirs[0].clone();
+        lower.name = "Lower".into();
+        lower.storage = Bounds::new(0., 1e7);
+        lower.initial_storage = 4e6;
+        lower.level = StorageCurve::Polynomial {
+            reference_volume: 0.,
+            elevation: 25.,
+            slope: 1e-6,
+            curvature: 0.,
+        };
+        c.system.reservoirs.push(lower);
+        c.inflows.insert("Lake".into(), vec![8., 12., 9.]);
+        let p = crate::SchedulingProblem::new(&c).unwrap();
+        let controls = crate::Controls {
+            head_guess: None,
+            reserve_capacity: None,
+            commitment: vec![],
+            unit_flow: vec![],
+            tunnel_opening: vec![],
+            river_opening: vec![vec![0.8, 0.5, 0.9], vec![0.02, 0.04, 0.07]],
+        };
+        let fine = crate::time_integration::bisect(&crate::time_integration::bisect(&c.grid));
+        for grids in [
+            vec![fine.clone(), c.grid.clone()],
+            vec![c.grid.clone(), fine.clone()],
+        ] {
+            let layout = HydraulicLayout::local(&c, &p.topology, &grids).unwrap();
+            let routing = Routing::on_layout(
+                &c,
+                &p.topology,
+                &p.operating,
+                &layout,
+                2,
+                Deadline::default(),
+            )
+            .unwrap();
+            let mut local = p
+                .reconstruct_layout(&controls, &layout, &routing, Deadline::default())
+                .unwrap();
+            routing.complete_columns(&mut local.columns);
+            let receiver = layout.node(1);
+            for (k, w) in receiver.grid.windows(2).enumerate() {
+                let mut volume = 0.;
+                for (i, river) in c.system.rivers.iter().enumerate() {
+                    let source = layout.node(0);
+                    let range = routing.columns.outlets[i].clone();
+                    let series = river
+                        .history_grid
+                        .windows(2)
+                        .map(|w| (w[0], w[1]))
+                        .zip(river.history_release.iter().copied())
+                        .chain(
+                            source
+                                .grid
+                                .windows(2)
+                                .map(|w| (w[0], w[1]))
+                                .zip(local.columns[range].iter().copied()),
+                        );
+                    let expected: f64 = series
+                        .map(|(release, q)| {
+                            river
+                                .transport
+                                .arrival_volume(release, q, (w[0], w[1]))
+                                .unwrap()
+                        })
+                        .sum();
+                    assert!(
+                        (routing.arrivals[i][k].value(&local.columns) * 3600. * receiver.dt[k]
+                            - expected)
+                            .abs()
+                            < 1e-7
+                    );
+                    volume += expected;
+                }
+                assert!((local.storage[1][k + 1] - local.storage[1][k] - volume).abs() < 1e-5);
+            }
+            // Compare against a common-grid reconstruction with exactly the
+            // same emitting steps. The receiving reservoir has no outgoing
+            // law, so its operating-boundary storage is invariant to its mesh.
+            let source = layout.node(0);
+            let common = p.reconstruct_on_mesh(&controls, &source.grid, 2).unwrap();
+            for (k, &t) in receiver.vertices.iter().enumerate() {
+                assert!((local.storage[1][t] - common.storage[1][source.vertices[k]]).abs() < 1e-5);
+            }
+            for (a, b) in local.storage[0].iter().zip(&common.storage[0]) {
+                assert!((a - b).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

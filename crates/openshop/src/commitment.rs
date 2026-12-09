@@ -16,6 +16,7 @@ pub(crate) struct DiscreteControls {
 #[derive(Clone)]
 pub(crate) struct Proposal {
     pub grid: Vec<f64>,
+    pub time: crate::ScheduleTime,
     pub transport_substeps: usize,
     pub controls: DiscreteControls,
     pub storage: Vec<Vec<f64>>,
@@ -34,14 +35,31 @@ impl Proposal {
         &self,
         p: &crate::SchedulingProblem<'_>,
     ) -> Result<crate::Controls, Error> {
-        let mesh = crate::time_discretization::TimeDiscretization::new(&p.case().grid, &self.grid)?;
-        let flow = mesh.means(&self.flow, 0.)?;
-        let opening = mesh.means(&self.river_opening, 0.)?;
+        use crate::time_discretization::TimeDiscretization;
+        let target = TimeDiscretization::new(&p.case().grid, &self.grid)?;
+        let mesh = |grid: &[f64]| TimeDiscretization::new(&p.case().grid, grid);
+        let flow = self
+            .flow
+            .iter()
+            .enumerate()
+            .map(|(g, row)| mesh(self.time.unit_flow(g))?.mean_row(row, 0.))
+            .collect::<Result<Vec<_>, _>>()?;
+        let opening = self
+            .river_opening
+            .iter()
+            .enumerate()
+            .map(|(e, row)| mesh(self.time.river_withdrawal(e))?.mean_row(row, 0.))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(crate::Controls {
             reserve_capacity: self.reserve_capacity.clone(),
             head_guess: Some(crate::HeadGuess {
                 grid: self.grid.clone(),
-                head: self.head.clone(),
+                head: self
+                    .head
+                    .iter()
+                    .enumerate()
+                    .map(|(n, row)| mesh(self.time.node(n))?.project_rates(row, &target))
+                    .collect::<Result<Vec<_>, _>>()?,
             }),
             commitment: self.controls.unit_on.clone(),
             unit_flow: flow
@@ -94,12 +112,19 @@ impl Proposal {
         problem: &crate::SchedulingProblem<'_>,
         result: &Schedule,
     ) -> Result<Self, Error> {
-        let mesh = crate::time_discretization::TimeDiscretization::new(
-            &problem.case().grid,
-            &result.grid,
-        )?;
         let physical_controls = result.controls()?;
-        let release = mesh.means(&result.river_release, 0.)?;
+        let release = result
+            .river_release
+            .iter()
+            .enumerate()
+            .map(|(e, row)| {
+                crate::time_discretization::TimeDiscretization::new(
+                    &problem.case().grid,
+                    result.time.river_arrival(e),
+                )?
+                .mean_row(row, 0.)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let gate_position = problem
             .operating
             .tunnels
@@ -134,6 +159,7 @@ impl Proposal {
                     .collect(),
             },
             grid: result.grid.clone(),
+            time: result.time.clone(),
             transport_substeps: result.transport_substeps,
             storage: result.storage.clone(),
             flow: result.unit_flow.clone(),
@@ -144,64 +170,70 @@ impl Proposal {
             reserve_capacity: physical_controls.reserve_capacity,
         })
     }
-    /// Transfer a starting trajectory between nested grids. Rates use volume-
-    /// preserving means when coarsened and held values when refined; storage
-    /// uses original vertices or linear interpolation. No model data changes.
+    /// Transfer a starting trajectory onto the desired time partitions.
+    /// Rate projection preserves volume and state interpolation retains common vertices.
     pub fn on_grid(&self, grid: &[f64]) -> Result<std::borrow::Cow<'_, Self>, Error> {
-        use crate::time_discretization::TimeDiscretization;
         use std::borrow::Cow;
-        if self.grid == grid {
+        if self.grid == grid && self.time.common(grid) {
             return Ok(Cow::Borrowed(self));
         }
-        let (storage, flow, tunnel_flow, river_withdrawal, river_opening, head) =
-            if grid.len() < self.grid.len() {
-                let mesh = TimeDiscretization::new(grid, &self.grid)?;
-                (
-                    mesh.states(&self.storage)?,
-                    mesh.means(&self.flow, 0.)?,
-                    mesh.means(&self.tunnel_flow, 0.)?,
-                    mesh.means(&self.river_withdrawal, 0.)?,
-                    mesh.means(&self.river_opening, 0.)?,
-                    mesh.means(&self.head, 0.)?,
-                )
-            } else {
-                let mesh = TimeDiscretization::new(&self.grid, grid)?;
-                let storage = self
-                    .storage
-                    .iter()
-                    .map(|row| {
-                        let mut values: Vec<_> = (0..mesh.dt.len())
-                            .map(|k| {
-                                let j = mesh.interval[k];
-                                let f = (grid[k] - self.grid[j]) / mesh.duration[j];
-                                row[j] * (1. - f) + row[j + 1] * f
-                            })
-                            .collect();
-                        values.push(*row.last().unwrap());
-                        values
-                    })
-                    .collect();
-                (
-                    storage,
-                    mesh.hold(&self.flow)?,
-                    mesh.hold(&self.tunnel_flow)?,
-                    mesh.hold(&self.river_withdrawal)?,
-                    mesh.hold(&self.river_opening)?,
-                    mesh.hold(&self.head)?,
-                )
-            };
-        Ok(Cow::Owned(Self {
+        Ok(Cow::Owned(
+            self.on_time(grid, &self.time.on_common_grid(grid))?,
+        ))
+    }
+    pub fn on_time(&self, grid: &[f64], time: &crate::ScheduleTime) -> Result<Self, Error> {
+        use crate::time_discretization::TimeDiscretization;
+        let mesh = |g: &[f64]| TimeDiscretization::new(g, g);
+        let project = |row: &[f64], source: &[f64], target: &[f64]| {
+            mesh(source)?.project_rates(row, &mesh(target)?)
+        };
+        Ok(Self {
             grid: grid.to_vec(),
+            time: time.clone(),
             transport_substeps: self.transport_substeps,
             controls: self.controls.clone(),
-            storage,
-            flow,
-            tunnel_flow,
-            river_withdrawal,
-            river_opening,
-            head,
+            storage: self
+                .storage
+                .iter()
+                .enumerate()
+                .map(|(r, row)| mesh(self.time.node(r))?.project_states(row, &mesh(time.node(r))?))
+                .collect::<Result<Vec<_>, _>>()?,
+            flow: self
+                .flow
+                .iter()
+                .enumerate()
+                .map(|(g, row)| project(row, self.time.unit_flow(g), time.unit_flow(g)))
+                .collect::<Result<Vec<_>, _>>()?,
+            tunnel_flow: self
+                .tunnel_flow
+                .iter()
+                .enumerate()
+                .map(|(e, row)| project(row, self.time.tunnel(e), time.tunnel(e)))
+                .collect::<Result<Vec<_>, _>>()?,
+            river_withdrawal: self
+                .river_withdrawal
+                .iter()
+                .enumerate()
+                .map(|(e, row)| {
+                    project(row, self.time.river_withdrawal(e), time.river_withdrawal(e))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            river_opening: self
+                .river_opening
+                .iter()
+                .enumerate()
+                .map(|(e, row)| {
+                    project(row, self.time.river_withdrawal(e), time.river_withdrawal(e))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            head: self
+                .head
+                .iter()
+                .enumerate()
+                .map(|(n, row)| project(row, self.time.node(n), time.node(n)))
+                .collect::<Result<Vec<_>, _>>()?,
             reserve_capacity: self.reserve_capacity.clone(),
-        }))
+        })
     }
 }
 
@@ -223,8 +255,17 @@ pub(crate) fn propose(
     let m = Model::new("unit commitment");
     let previous_power = previous
         .map(|s| {
-            crate::time_discretization::TimeDiscretization::new(&case.grid, &s.grid)?
-                .means(&s.unit_power, 0.)
+            s.unit_power
+                .iter()
+                .enumerate()
+                .map(|(g, row)| {
+                    crate::time_discretization::TimeDiscretization::new(
+                        &case.grid,
+                        s.time.unit_power(g),
+                    )?
+                    .mean_row(row, 0.)
+                })
+                .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?;
     let previous_point = previous
@@ -848,8 +889,6 @@ pub(crate) fn propose(
             &all_on,
             &plant_states,
             &all_power,
-            &case.grid,
-            &problem.mesh.interval,
             zero(),
         );
         revenue = revenue + reserve.value;
@@ -1033,7 +1072,7 @@ pub(crate) fn propose(
         let head = crate::trajectory::hydraulic_heads(
             case,
             routing,
-            &problem.mesh,
+            &problem.layout,
             &storage,
             &columns,
             junction_head,
@@ -1043,6 +1082,7 @@ pub(crate) fn propose(
         });
         proposals.push(Proposal {
             grid: case.grid.clone(),
+            time: problem.layout.schedule_time(topology),
             transport_substeps: routing.transport_substeps,
             controls,
             storage,

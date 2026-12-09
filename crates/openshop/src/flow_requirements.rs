@@ -143,7 +143,7 @@ impl FlowEquations {
         case: &ScheduleCase,
         routing: &Routing,
         operating: &crate::operating_data::OperatingData,
-        mesh: &crate::time_discretization::TimeDiscretization,
+        layout: &crate::time_discretization::HydraulicLayout,
     ) -> Result<Self, Error> {
         let mut data = Self {
             rows: routing.arrival_limits.clone(),
@@ -152,8 +152,6 @@ impl FlowEquations {
         let s = &case.system;
         let nt = case.prices.len();
         let (start, end) = (case.grid[0], case.grid[nt]);
-        let nf = mesh.dt.len();
-        let tunnel_offset = s.units.len() * nf;
         let mut names = HashSet::new();
         // Environmental release minima constrain the control-interval average,
         // including natural inflow and routed arrivals at a river junction.
@@ -182,7 +180,7 @@ impl FlowEquations {
                     data.release_penalties.push(ReleasePenalty {
                         rate: rates[t].clone(),
                         minimum: lower,
-                        cost_per_rate: penalty * (3600. * mesh.duration[t]),
+                        cost_per_rate: penalty * (3600. * layout.operating.duration[t]),
                         scale: river.capacity.max(1.),
                     });
                 } else if lower > 0. {
@@ -296,9 +294,10 @@ impl FlowEquations {
                         ..Default::default()
                     };
                     for &u in &units {
+                        let mesh = layout.unit_flow(u);
                         for k in mesh.cells[t].clone() {
                             rate.add_scaled(
-                                &LinearForm::variable(u * nf + k, 1.),
+                                &LinearForm::variable(routing.columns.units[u].start + k, 1.),
                                 mesh.dt[k] / mesh.duration[t],
                             );
                         }
@@ -310,14 +309,16 @@ impl FlowEquations {
                         );
                     }
                     for &e in &arrivals {
+                        let mesh = layout.river_arrival(e);
                         for k in mesh.cells[t].clone() {
                             rate.add_scaled(&routing.arrivals[e][k], mesh.dt[k] / mesh.duration[t]);
                         }
                     }
                     for &e in &tunnels {
+                        let mesh = layout.tunnel(e);
                         for k in mesh.cells[t].clone() {
                             rate.add_scaled(
-                                &LinearForm::variable(tunnel_offset + e * nf + k, 1.),
+                                &LinearForm::variable(routing.columns.tunnels[e].start + k, 1.),
                                 mesh.dt[k] / mesh.duration[t],
                             );
                         }
@@ -650,7 +651,9 @@ mod tests {
             crate::time_discretization::TimeDiscretization::new(&c.grid, &[0., 0.25, 1., 2., 3.])
                 .unwrap();
         let routing = Routing::new(&c, &topology, &operating, &mesh, c.transport_substeps).unwrap();
-        let equations = FlowEquations::new(&c, &routing, &operating, &mesh).unwrap();
+        let layout =
+            crate::time_discretization::HydraulicLayout::common(&c, &topology, &mesh).unwrap();
+        let equations = FlowEquations::new(&c, &routing, &operating, &layout).unwrap();
         let values = [4., 8., 12., 20., 1., 1., 2., 2.];
         let rates: Vec<_> = equations.rates[0]
             .iter()

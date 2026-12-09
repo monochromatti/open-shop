@@ -3,7 +3,7 @@
 use crate::{Controls, Error, Schedule, ScheduleCase, SchedulingProblem, TimeAccuracy};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,7 +17,7 @@ struct State<C, P> {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
     pub(crate) controls: Controls,
-    pub(crate) hydraulic_grid: Vec<f64>,
+    pub(crate) time: crate::ScheduleTime,
     pub(crate) transport_substeps: usize,
     verified_with: Option<TimeAccuracy>,
 }
@@ -26,7 +26,7 @@ impl Plan {
     fn verified(schedule: &Schedule, controls: Controls, accuracy: &TimeAccuracy) -> Self {
         Self {
             controls,
-            hydraulic_grid: schedule.grid.clone(),
+            time: schedule.time.clone(),
             transport_substeps: schedule.transport_substeps,
             verified_with: Some(accuracy.clone()),
         }
@@ -57,7 +57,7 @@ impl Plan {
                 row.drain(..first);
             }
         }
-        self.hydraulic_grid.retain(|&t| t >= time);
+        self.time.advance(time);
         self.verified_with = None;
     }
 }
@@ -113,6 +113,9 @@ impl SchedulingProblem<'_> {
         let mut next = Self::from_owned(case)?;
         if retain_start && let Some(mut start) = self.plan.take() {
             start.verified_with = None;
+            if self.layout.components.node != next.layout.components.node {
+                start.time = next.layout.schedule_time(&next.topology);
+            }
             next.plan = Some(start);
         }
         *self = next;
@@ -173,11 +176,13 @@ impl SchedulingProblem<'_> {
         let Some(accuracy) = &plan.verified_with else {
             return Ok(None);
         };
-        let mut physical = self.reconstruct_on_mesh(
-            &plan.controls,
-            &plan.hydraulic_grid,
-            plan.transport_substeps,
-        )?;
+        let mut physical = self
+            .on_time_before(
+                &plan.time,
+                plan.transport_substeps,
+                crate::deadline::Deadline::default(),
+            )?
+            .reconstruct_before(&plan.controls, crate::deadline::Deadline::default())?;
         let (fine, error) = self.validate_replay(&physical, accuracy)?;
         if !physical.validation.feasible || !fine.validation.feasible || !error.converged() {
             return Err(Error::Input(

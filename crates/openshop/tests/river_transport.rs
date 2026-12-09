@@ -244,9 +244,12 @@ fn finer_replay_refines_transport_without_new_gate_decisions() {
             fine.controls().unwrap().river_opening,
             controls.river_opening
         );
-        let end = fine.grid.len() - 1;
-        let accounted = fine.storage[0][end]
-            + fine.river_storage.iter().map(|r| r[end]).sum::<f64>()
+        let accounted = fine.storage[0].last().unwrap()
+            + fine
+                .river_storage
+                .iter()
+                .map(|r| r.last().unwrap())
+                .sum::<f64>()
             + fine.river_arrival_volume[3].iter().sum::<f64>();
         assert!((accounted - 5e5).abs() < 1e-5);
         errors.push(error.arrival_volume_difference[3]);

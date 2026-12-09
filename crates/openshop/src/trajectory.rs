@@ -5,19 +5,21 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Schedule {
-    /// Hydraulic time edges, hours; state and power arrays use these cells.
+    /// Union of the hydraulic observation times (hours). Individual physical
+    /// rows use the native partitions recorded in `time`.
     pub grid: Vec<f64>,
+    pub time: crate::ScheduleTime,
     /// Transport quadrature subdivisions per hydraulic interval.
     pub transport_substeps: usize,
     /// Original decision times, hours; controls remain held on these intervals.
     pub operating_grid: Vec<f64>,
-    /// Reservoir by grid vertex, m³.
+    /// Reservoir by native node-grid vertex, m³.
     pub storage: Vec<Vec<f64>>,
-    /// Unit by hydraulic cell, m³/s.
+    /// Unit by native discharge cell, m³/s.
     pub unit_flow: Vec<Vec<f64>>,
-    /// Unit by hydraulic cell, MW.
+    /// Unit by plant pressure-overlap cell, MW.
     pub unit_power: Vec<Vec<f64>>,
-    /// Net working head or pumping lift, unit by hydraulic cell, m.
+    /// Net working head or pumping lift, unit by plant pressure-overlap cell, m.
     /// An idle generating unit can have negative head if its declared range permits it.
     pub unit_head: Vec<Vec<f64>>,
     pub plant_flow: Vec<Vec<f64>>,
@@ -30,11 +32,11 @@ pub struct Schedule {
     /// Reservoir outlet gate fraction, river by hydraulic cell; zero for signed channels and river junctions.
     pub river_opening: Vec<Vec<f64>>,
     pub river_release: Vec<Vec<f64>>,
-    /// Downstream arrival volume, m³, by river and hydraulic cell.
+    /// Downstream arrival volume, m³, by reach and receiving time cell.
     pub river_arrival_volume: Vec<Vec<f64>>,
-    /// Water in transit, m³, by river and grid vertex.
+    /// Water in transit, m³, by reach and receiving time vertex.
     pub river_storage: Vec<Vec<f64>>,
-    /// Node by hydraulic cell, mean head in metres.
+    /// Node by native pressure cell, mean head in metres.
     pub head: Vec<Vec<f64>>,
     pub commitment: Vec<Vec<bool>>,
     /// Named flow requirement by control interval, m³/s.
@@ -65,20 +67,29 @@ pub struct Schedule {
 impl Schedule {
     /// Production minus pumping consumption, MW, in control-interval order.
     pub fn net_power(&self, case: &ScheduleCase) -> Result<Vec<f64>, crate::Error> {
-        let mesh = crate::time_discretization::TimeDiscretization::new(&case.grid, &self.grid)?;
+        self.time.validate_schedule(self)?;
         if self.operating_grid != case.grid {
             return Err(crate::Error::Input(
                 "schedule operating grid does not match the case".into(),
             ));
         }
-        if self.unit_power.len() != case.system.units.len()
-            || self.unit_power.iter().any(|row| row.len() != mesh.dt.len())
-        {
+        if self.unit_power.len() != case.system.units.len() {
             return Err(crate::Error::Input(
                 "unit power axes do not match the case".into(),
             ));
         }
-        let power = mesh.means(&self.unit_power, 0.)?;
+        let power = self
+            .unit_power
+            .iter()
+            .enumerate()
+            .map(|(g, row)| {
+                crate::time_discretization::TimeDiscretization::new(
+                    &case.grid,
+                    self.time.unit_power(g),
+                )?
+                .mean_row(row, 0.)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok((0..case.prices.len())
             .map(|t| {
                 case.system
@@ -105,18 +116,35 @@ struct OperatingValues {
     controls: crate::Controls,
 }
 impl OperatingValues {
-    fn new(
-        mesh: &crate::time_discretization::TimeDiscretization,
-        s: &Schedule,
-    ) -> Result<Self, crate::Error> {
+    fn new<'a>(s: &'a Schedule) -> Result<Self, Error> {
+        use crate::time_discretization::TimeDiscretization;
+        let means = |rows: &[Vec<f64>],
+                     grid: &dyn Fn(usize) -> &'a [f64]|
+         -> Result<Vec<Vec<f64>>, Error> {
+            rows.iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    TimeDiscretization::new(&s.operating_grid, grid(i))?.mean_row(row, 0.)
+                })
+                .collect()
+        };
         Ok(Self {
-            storage: mesh.states(&s.storage)?,
-            unit_flow: mesh.means(&s.unit_flow, 0.)?,
-            unit_power: mesh.means(&s.unit_power, 0.)?,
-            plant_flow: mesh.means(&s.plant_flow, 0.)?,
-            plant_power: mesh.means(&s.plant_power, 0.)?,
-            river_release: mesh.means(&s.river_release, 0.)?,
-            head: mesh.means(&s.head, 0.)?,
+            storage: s
+                .storage
+                .iter()
+                .enumerate()
+                .map(|(r, row)| {
+                    TimeDiscretization::new(&s.operating_grid, s.time.node(r))?
+                        .states(std::slice::from_ref(row))
+                        .map(|mut rows| rows.remove(0))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            unit_flow: means(&s.unit_flow, &|g| s.time.unit_flow(g))?,
+            unit_power: means(&s.unit_power, &|g| s.time.unit_power(g))?,
+            plant_flow: means(&s.plant_flow, &|p| s.time.plant(p))?,
+            plant_power: means(&s.plant_power, &|p| s.time.plant(p))?,
+            river_release: means(&s.river_release, &|e| s.time.river_arrival(e))?,
+            head: means(&s.head, &|n| s.time.node(n))?,
             controls: s.controls()?,
         })
     }
@@ -137,7 +165,7 @@ pub struct Validation {
 pub(crate) fn hydraulic_heads(
     case: &ScheduleCase,
     routing: &crate::river::Routing,
-    mesh: &crate::time_discretization::TimeDiscretization,
+    layout: &crate::time_discretization::HydraulicLayout,
     storage: &[Vec<f64>],
     columns: &[f64],
     junction_head: Vec<Vec<f64>>,
@@ -165,13 +193,74 @@ pub(crate) fn hydraulic_heads(
                 .collect()
         })
         .chain(junction_head)
-        .chain(
-            case.system
-                .boundaries
-                .iter()
-                .map(|b| vec![b.head; mesh.dt.len()]),
-        )
+        .chain(case.system.boundaries.iter().enumerate().map(|(i, b)| {
+            vec![
+                b.head;
+                layout
+                    .node(case.system.reservoirs.len() + case.system.junctions.len() + i)
+                    .dt
+                    .len()
+            ]
+        }))
         .collect()
+}
+
+/// Machine quantities on intersections of the pressure cells at a plant.
+/// Adjustable discharges are held; fixed-speed discharge follows pressure.
+struct MachineTrajectories {
+    head: Vec<Vec<f64>>,
+    power: Vec<Vec<f64>>,
+    plant_flow: Vec<Vec<f64>>,
+    plant_power: Vec<Vec<f64>>,
+}
+impl MachineTrajectories {
+    fn new(
+        case: &ScheduleCase,
+        topology: &crate::model::Topology,
+        layout: &crate::time_discretization::HydraulicLayout,
+        head: &[Vec<f64>],
+        discharge: &[Vec<f64>],
+    ) -> Self {
+        let s = &case.system;
+        let mut values = Self {
+            head: vec![vec![]; s.units.len()],
+            power: vec![vec![]; s.units.len()],
+            plant_flow: vec![vec![]; s.plants.len()],
+            plant_power: vec![vec![]; s.plants.len()],
+        };
+        for (p, members) in topology.plant_units.iter().enumerate() {
+            let plant = &s.plants[p];
+            let mesh = layout.plant(p);
+            let (source, target) = topology.unit_nodes[members[0]];
+            let mut q = vec![0.; members.len()];
+            for &time in &mesh.grid[..mesh.dt.len()] {
+                for (i, &g) in members.iter().enumerate() {
+                    q[i] = discharge[g][layout.unit_flow(g).cell_at(time)];
+                }
+                let total: f64 = q.iter().sum();
+                let tail = plant
+                    .tailwater_curve
+                    .as_ref()
+                    .map_or(0., |c| c.extended_value(total));
+                let upstream = head[source][layout.node(source).cell_at(time)];
+                let downstream = head[target][layout.node(target).cell_at(time)]
+                    .max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
+                let mut plant_power = 0.;
+                for (i, &g) in members.iter().enumerate() {
+                    let u = &s.units[g];
+                    let h = (upstream - downstream - tail - u.loss_factor * q[i].powi(2))
+                        * u.mode.power_sign();
+                    let power = u.trial_power(q[i], h);
+                    values.head[g].push(h);
+                    values.power[g].push(power);
+                    plant_power += power;
+                }
+                values.plant_flow[p].push(total);
+                values.plant_power[p].push(plant_power);
+            }
+        }
+        values
+    }
 }
 
 pub(crate) fn evaluate(
@@ -182,14 +271,12 @@ pub(crate) fn evaluate(
     tolerance: f64,
 ) -> Result<Schedule, crate::Error> {
     schedule.time_error = None;
-    let mesh = &problem.mesh;
     let (case, topology, routing, operating) = (
         problem.case(),
         &problem.topology,
         &problem.routing,
         &problem.operating,
     );
-    let s = &case.system;
     let columns = routing.physical_columns(&schedule);
     schedule.observed_flow = problem
         .observations
@@ -214,8 +301,12 @@ pub(crate) fn evaluate(
     schedule.river_release = routing
         .releases
         .iter()
-        .map(|series| {
-            mesh.grid
+        .enumerate()
+        .map(|(e, series)| {
+            problem
+                .layout
+                .river_arrival(e)
+                .grid
                 .windows(2)
                 .map(|w| series.integral(w[0], w[1]).value(&columns) / (w[1] - w[0]))
                 .collect()
@@ -224,10 +315,13 @@ pub(crate) fn evaluate(
     schedule.river_arrival_volume = routing
         .arrivals
         .iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(e, row)| {
             row.iter()
                 .enumerate()
-                .map(|(t, rate)| 3600. * mesh.dt[t] * rate.value(&columns))
+                .map(|(t, rate)| {
+                    3600. * problem.layout.river_arrival(e).dt[t] * rate.value(&columns)
+                })
                 .collect()
         })
         .collect();
@@ -239,72 +333,28 @@ pub(crate) fn evaluate(
     schedule.head = hydraulic_heads(
         case,
         routing,
-        mesh,
+        &problem.layout,
         &schedule.storage,
         &columns,
         junction_head,
     );
-    schedule.plant_flow = topology
-        .plant_units
-        .iter()
-        .map(|members| {
-            (0..mesh.dt.len())
-                .map(|t| members.iter().map(|&g| schedule.unit_flow[g][t]).sum())
-                .collect()
-        })
-        .collect();
-    schedule.unit_head = s
-        .units
-        .iter()
-        .enumerate()
-        .map(|(g, u)| {
-            let (source, target) = topology.unit_nodes[g];
-            let p = topology.unit_plants[g];
-            let plant = &s.plants[p];
-            (0..mesh.dt.len())
-                .map(|t| {
-                    let outlet = schedule.head[target][t]
-                        .max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
-                    let tailwater = plant
-                        .tailwater_curve
-                        .as_ref()
-                        .map_or(0., |c| c.extended_value(schedule.plant_flow[p][t]));
-                    (schedule.head[source][t]
-                        - outlet
-                        - tailwater
-                        - u.loss_factor * schedule.unit_flow[g][t].powi(2))
-                        * u.mode.power_sign()
-                })
-                .collect()
-        })
-        .collect();
-    schedule.unit_power = s
-        .units
-        .iter()
-        .enumerate()
-        .map(|(g, u)| {
-            schedule.unit_flow[g]
-                .iter()
-                .zip(&schedule.unit_head[g])
-                .map(|(&q, &h)| u.trial_power(q, h))
-                .collect()
-        })
-        .collect();
-    schedule.plant_power = topology
-        .plant_units
-        .iter()
-        .map(|members| {
-            (0..mesh.dt.len())
-                .map(|t| members.iter().map(|&g| schedule.unit_power[g][t]).sum())
-                .collect()
-        })
-        .collect();
+    let machines = MachineTrajectories::new(
+        case,
+        topology,
+        &problem.layout,
+        &schedule.head,
+        &schedule.unit_flow,
+    );
+    schedule.unit_head = machines.head;
+    schedule.unit_power = machines.power;
+    schedule.plant_flow = machines.plant_flow;
+    schedule.plant_power = machines.plant_power;
     let (reserves, reserve_error) =
         problem
             .reserves
             .assess(problem, &schedule, reserve_capacity)?;
     schedule.reserves = reserves;
-    let values = OperatingValues::new(mesh, &schedule)?;
+    let values = OperatingValues::new(&schedule)?;
     let (slacks, penalty_cost, soft_excess) =
         problem
             .soft_limits
@@ -346,38 +396,28 @@ impl SchedulingProblem<'_> {
                 "schedule operating grid does not match the case".into(),
             ));
         }
-        let mesh = crate::time_discretization::TimeDiscretization::new(&case.grid, &schedule.grid)?;
-        for (rows, count, columns) in [
-            (
-                &schedule.storage,
-                system.reservoirs.len(),
-                schedule.grid.len(),
-            ),
-            (&schedule.unit_flow, system.units.len(), mesh.dt.len()),
-            (&schedule.unit_power, system.units.len(), mesh.dt.len()),
-            (&schedule.river_release, system.rivers.len(), mesh.dt.len()),
-            (
-                &schedule.river_storage,
-                system.rivers.len(),
-                schedule.grid.len(),
-            ),
-            (
-                &schedule.tunnel_opening,
-                system.tunnels.len(),
-                mesh.dt.len(),
-            ),
-        ] {
-            if rows.len() != count
-                || rows
-                    .iter()
-                    .any(|row| row.len() != columns || !row.iter().all(|v| v.is_finite()))
-            {
-                return Err(Error::Input(
-                    "schedule data must be finite and match the case axes".into(),
-                ));
-            }
+        schedule.time.validate_schedule(schedule)?;
+        if schedule.storage.len() != system.reservoirs.len()
+            || schedule.unit_flow.len() != system.units.len()
+            || schedule.plant_power.len() != system.plants.len()
+            || schedule.tunnel_flow.len() != system.tunnels.len()
+            || schedule.river_release.len() != system.rivers.len()
+            || schedule
+                .storage
+                .iter()
+                .chain(&schedule.unit_power)
+                .chain(&schedule.unit_flow)
+                .chain(&schedule.river_release)
+                .chain(&schedule.river_storage)
+                .chain(&schedule.tunnel_opening)
+                .flatten()
+                .any(|v| !v.is_finite())
+        {
+            return Err(Error::Input(
+                "schedule objects do not match the case".into(),
+            ));
         }
-        let values = OperatingValues::new(&mesh, schedule)?;
+        let values = OperatingValues::new(schedule)?;
         let (_, soft_penalty_cost, _) =
             self.soft_limits
                 .assess(case, &values.storage, &values.unit_power, &values.unit_flow);
@@ -477,7 +517,7 @@ fn objective_components(
             prior = Some(release);
         }
         result.transit_value += river.water_value
-            * (schedule.river_storage[r][schedule.grid.len() - 1] - schedule.river_storage[r][0]);
+            * (*schedule.river_storage[r].last().unwrap() - schedule.river_storage[r][0]);
     }
     for (r, reservoir) in case.system.reservoirs.iter().enumerate() {
         result.reservoir_value += reservoir.water_value
@@ -495,28 +535,34 @@ pub(crate) fn water_value_change(
     topology: &crate::model::Topology,
     routing: &crate::river::Routing,
     operating: &crate::operating_data::OperatingData,
-    mesh: &crate::time_discretization::TimeDiscretization,
+    layout: &crate::time_discretization::HydraulicLayout,
 ) -> crate::river::LinearForm {
     let s = &case.system;
-    let nt = mesh.dt.len();
     let mut value = crate::river::LinearForm::default();
     for (r, reservoir) in s.reservoirs.iter().enumerate() {
-        for t in 0..nt {
+        let mesh = layout.node(r);
+        for t in 0..mesh.dt.len() {
             let mut net = routing.reservoir_net[r][t].clone();
             net.constant += operating.reservoirs[r].inflow[mesh.interval[t]];
             for &(g, sign) in &topology.incidence[r] {
-                *net.coefficients.entry(g * nt + t).or_default() += sign;
+                *net.coefficients
+                    .entry(
+                        routing.columns.units[g].start + layout.unit_flow(g).cell_at(mesh.grid[t]),
+                    )
+                    .or_default() += sign;
             }
             for &(e, sign) in &topology.tunnel_incidence[r] {
                 *net.coefficients
-                    .entry((s.units.len() + e) * nt + t)
+                    .entry(
+                        routing.columns.tunnels[e].start + layout.tunnel(e).cell_at(mesh.grid[t]),
+                    )
                     .or_default() += sign;
             }
             value.add_scaled(&net, 3600. * mesh.dt[t] * reservoir.water_value);
         }
     }
     for (r, river) in s.rivers.iter().enumerate() {
-        value.add_scaled(&routing.inventory[r][nt], river.water_value);
+        value.add_scaled(routing.inventory[r].last().unwrap(), river.water_value);
         value.add_scaled(&routing.inventory[r][0], -river.water_value);
     }
     value
@@ -534,7 +580,7 @@ fn validate(
         &problem.routing,
         &problem.operating,
     );
-    let mesh = &problem.mesh;
+    let layout = &problem.layout;
     let mut result = Validation {
         feasible: true,
         ..Default::default()
@@ -574,6 +620,7 @@ fn validate(
                 .residual(case, &schedule.storage, &columns),
         );
     for (r, series) in routing.releases.iter().enumerate() {
+        let mesh = layout.river_arrival(r);
         for (k, rate) in series.rates.iter().enumerate() {
             let period = case
                 .grid
@@ -605,6 +652,7 @@ fn validate(
         }
     }
     for &e in &routing.outlets {
+        let mesh = layout.outlet(e).unwrap();
         let river = &case.system.rivers[e];
         let source = case
             .system
@@ -652,6 +700,7 @@ fn validate(
         }
     }
     for (r, reservoir) in case.system.reservoirs.iter().enumerate() {
+        let mesh = layout.node(r);
         let scale = (reservoir.storage.max - reservoir.storage.min).max(1.);
         result.operating_limits = result
             .operating_limits
@@ -703,7 +752,9 @@ fn validate(
                 + routing.reservoir_net[r][t].value(&columns)
                 + topology.incidence[r]
                     .iter()
-                    .map(|&(u, sign)| sign * schedule.unit_flow[u][t])
+                    .map(|&(u, sign)| {
+                        sign * schedule.unit_flow[u][layout.unit_flow(u).cell_at(mesh.grid[t])]
+                    })
                     .sum::<f64>()
                 + topology.tunnel_incidence[r]
                     .iter()
@@ -720,11 +771,14 @@ fn validate(
     }
     let nr = case.system.reservoirs.len();
     for (j, junction) in case.system.junctions.iter().enumerate() {
+        let node = nr + j;
+        let mesh = layout.node(node);
         for t in 0..mesh.dt.len() {
-            let node = nr + j;
             let net = topology.incidence[node]
                 .iter()
-                .map(|&(u, sign)| sign * schedule.unit_flow[u][t])
+                .map(|&(u, sign)| {
+                    sign * schedule.unit_flow[u][layout.unit_flow(u).cell_at(mesh.grid[t])]
+                })
                 .sum::<f64>()
                 + topology.tunnel_incidence[node]
                     .iter()
@@ -740,6 +794,7 @@ fn validate(
         }
     }
     for (e, tunnel) in case.system.tunnels.iter().enumerate() {
+        let mesh = layout.tunnel(e);
         for t in 0..mesh.dt.len() {
             let j = mesh.interval[t];
             let interval = &operating.tunnels[e][j];
@@ -758,7 +813,10 @@ fn validate(
                 // impose no pressure law.
                 0.
             } else {
-                ((schedule.head[a][t] - schedule.head[b][t]) - law.resistance * q * q.abs()).abs()
+                ((schedule.head[a][layout.node(a).cell_at(mesh.grid[t])]
+                    - schedule.head[b][layout.node(b).cell_at(mesh.grid[t])])
+                    - law.resistance * q * q.abs())
+                .abs()
             };
             result.pressure_balance = result.pressure_balance.max(error);
             let capacity = if law.opening == 0. {
@@ -779,6 +837,7 @@ fn validate(
         }
     }
     for (i, u) in case.system.units.iter().enumerate() {
+        let mesh = layout.plant(topology.unit_plants[i]);
         for row in &topology.unit_commitment[i] {
             result.operating_limits = result
                 .operating_limits
@@ -837,8 +896,8 @@ fn validate(
         for t in 0..mesh.dt.len() {
             let j = mesh.interval[t];
             let limits = &operating.units[i][j];
-            let on = schedule.commitment[i][t];
-            let q = schedule.unit_flow[i][t];
+            let on = values.controls.commitment[i][j];
+            let q = schedule.unit_flow[i][layout.unit_flow(i).cell_at(mesh.grid[t])];
             let p = schedule.unit_power[i][t];
             let h = schedule.unit_head[i][t];
             result.operating_limits = result.operating_limits.max(violation(
@@ -1084,6 +1143,101 @@ pub(crate) fn gate_adjustment_cost(tunnels: &[crate::Tunnel], openings: &[Vec<f6
 mod tests {
     use crate::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn adjustable_generation_integrates_head_on_both_pressure_partitions() {
+        let reservoir = |name: &str, elevation| Reservoir {
+            name: name.into(),
+            storage: Bounds::new(0., 1e6),
+            initial_storage: 5e5,
+            operation: Default::default(),
+            water_value: 0.,
+            level: StorageCurve::Polynomial {
+                reference_volume: 0.,
+                elevation,
+                slope: 1e-5,
+                curvature: 1e-12,
+            },
+        };
+        let case = ScheduleCase {
+            system: HydroSystem {
+                reservoirs: vec![reservoir("Upper", 100.), reservoir("Lower", 20.)],
+                plants: vec![Plant::new("Station", "Upper", "Lower")],
+                units: vec![Unit::new(
+                    "Unit",
+                    "Station",
+                    Bounds::new(0., 30.),
+                    Bounds::new(0., 100.),
+                    Bounds::new(0., 200.),
+                    Efficiency::constant(0.9),
+                )],
+                ..Default::default()
+            },
+            grid: vec![0., 1., 2.],
+            prices: vec![20., 100.],
+            inflows: Default::default(),
+            commitment: Default::default(),
+            operations: vec![],
+            soft_constraints: vec![],
+            reserve_groups: vec![],
+            flow_requirements: vec![],
+            transport_substeps: 1,
+        };
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let controls = Controls {
+            head_guess: None,
+            reserve_capacity: None,
+            commitment: vec![vec![true; 2]],
+            unit_flow: vec![vec![10., 18.]],
+            river_opening: vec![],
+            tunnel_opening: vec![],
+        };
+        let grids = vec![vec![0., 0.25, 1., 1.75, 2.], vec![0., 0.5, 1., 1.25, 2.]];
+        let layout =
+            crate::time_discretization::HydraulicLayout::local(&case, &problem.topology, &grids)
+                .unwrap();
+        let routing = crate::river::Routing::on_layout(
+            &case,
+            &problem.topology,
+            &problem.operating,
+            &layout,
+            1,
+            crate::deadline::Deadline::default(),
+        )
+        .unwrap();
+        let state = problem
+            .reconstruct_layout(
+                &controls,
+                &layout,
+                &routing,
+                crate::deadline::Deadline::default(),
+            )
+            .unwrap();
+        let flow = vec![state.columns[routing.columns.units[0].clone()].to_vec()];
+        let machine =
+            super::MachineTrajectories::new(&case, &problem.topology, &layout, &state.head, &flow);
+        let local = layout.plant(0).means(&machine.power, 0.).unwrap();
+        let comparison = problem
+            .reconstruct_on_mesh(&controls, &layout.plant(0).grid, 1)
+            .unwrap();
+        assert!(comparison.validation.feasible);
+        let common =
+            crate::time_discretization::TimeDiscretization::new(&case.grid, &comparison.grid)
+                .unwrap()
+                .means(&comparison.unit_power, 0.)
+                .unwrap();
+        for (a, b) in local[0].iter().zip(&common[0]) {
+            assert!((a - b).abs() < 1e-9);
+        }
+        for (r, row) in state.storage.iter().enumerate() {
+            let last = if r == 0 {
+                5e5 - 28. * 3600.
+            } else {
+                5e5 + 28. * 3600.
+            };
+            assert!((row.last().unwrap() - last).abs() < 1e-7);
+        }
+    }
 
     #[test]
     fn conserved_flux_value_matches_terminal_storage_and_historical_river_inventory() {
