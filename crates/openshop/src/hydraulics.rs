@@ -843,57 +843,127 @@ fn pressure_references(
     }
 }
 
-/// Instantaneous pressure observations at prescribed volume. Only the pressure
-/// systems needed by the observation enter Newton's equations.
-pub(crate) fn pressure_at(
-    p: &SchedulingProblem<'_>,
-    controls: &Controls,
-    interval: usize,
-    storage: &[f64],
-    groups: &[bool],
-    reference: Option<&HydraulicState>,
-) -> Result<HydraulicState, Error> {
-    let s = &p.case().system;
-    let nr = s.reservoirs.len();
-    let nj = s.junctions.len();
-    let j = p.mesh.interval[interval];
-    let mut state = HydraulicState {
-        storage: storage.to_vec(),
-        head: vec![0.; nr + nj + s.boundaries.len()],
-        tunnel_flow: vec![0.; s.tunnels.len()],
-        river_withdrawal: vec![0.; p.routing.outlets.len()],
-        unit_flow: controls.unit_flow.iter().map(|q| q[j]).collect(),
-        iterations: 0,
-    };
-    for (i, b) in s.boundaries.iter().enumerate() {
-        state.head[nr + nj + i] = b.head;
+/// Stationary pressure equations at prescribed storage. Only junction
+/// heads and fixed-speed pump flows (and the tunnels incident to junctions)
+/// need implicit equations. All other tunnel discharges follow directly
+/// from the invertible quadratic head-loss law.
+pub(crate) struct PressureSystems<'a> {
+    p: &'a SchedulingProblem<'a>,
+    domains: Vec<PressureDomain<'a>>,
+}
+
+struct PressureDomain<'a> {
+    implicit: StepDomain<'a>,
+    explicit_tunnels: Vec<usize>,
+}
+
+impl<'a> PressureSystems<'a> {
+    pub(crate) fn new(p: &'a SchedulingProblem<'a>) -> Self {
+        let s = &p.case().system;
+        let nr = s.reservoirs.len();
+        let junction = nr..nr + s.junctions.len();
+        let domains = (0..=p.layout.components.count)
+            .map(|group| {
+                let mut domain = StepDomain::local(p, &p.layout, &p.routing, group);
+                domain.mesh = &p.mesh;
+                domain.outlets.clear();
+                let mut explicit = Vec::new();
+                domain.tunnels.retain(|&e| {
+                    let (a, b) = p.topology.tunnel_nodes[e];
+                    if junction.contains(&a) || junction.contains(&b) {
+                        true
+                    } else {
+                        explicit.push(e);
+                        false
+                    }
+                });
+                PressureDomain {
+                    implicit: domain,
+                    explicit_tunnels: explicit,
+                }
+            })
+            .collect();
+        Self { p, domains }
     }
-    for (group, &active) in groups.iter().enumerate() {
-        if !active {
-            continue;
+
+    pub(crate) fn evaluate(
+        &self,
+        controls: &Controls,
+        interval: usize,
+        storage: &[f64],
+        groups: &[bool],
+        reference: Option<&HydraulicState>,
+    ) -> Result<HydraulicState, Error> {
+        let p = self.p;
+        let s = &p.case().system;
+        let nr = s.reservoirs.len();
+        let nj = s.junctions.len();
+        let j = p.mesh.interval[interval];
+        let mut state = HydraulicState {
+            storage: storage.to_vec(),
+            head: s
+                .reservoirs
+                .iter()
+                .zip(storage)
+                .map(|(r, v)| r.level.trial_level(*v))
+                .chain(std::iter::repeat_n(0., nj))
+                .chain(s.boundaries.iter().map(|b| b.head))
+                .collect(),
+            tunnel_flow: vec![0.; s.tunnels.len()],
+            river_withdrawal: vec![0.; p.routing.outlets.len()],
+            unit_flow: controls.unit_flow.iter().map(|q| q[j]).collect(),
+            iterations: 0,
+        };
+        for (group, &active) in groups.iter().enumerate() {
+            if !active {
+                continue;
+            }
+            let pressure = &self.domains[group];
+            let domain = &pressure.implicit;
+            for &e in &pressure.explicit_tunnels {
+                let opening = controls.tunnel_opening[e][j];
+                if opening > 0. {
+                    let resistance = p.operating.tunnels[e][j]
+                        .positions
+                        .iter()
+                        .find(|v| v.opening == opening)
+                        .unwrap()
+                        .resistance;
+                    let (a, b) = p.topology.tunnel_nodes[e];
+                    let dh = state.head[a] - state.head[b];
+                    // Invert R Q |Q| = Δh without clipping capacity or
+                    // direction; operating-limit residuals test those bounds.
+                    state.tunnel_flow[e] = dh.signum() * (dh.abs().sqrt() / resistance.sqrt());
+                }
+            }
+            if domain.junctions.is_empty()
+                && domain.pumps.iter().all(|&g| !controls.commitment[g][j])
+            {
+                continue;
+            }
+            let local = hydraulic_step_in_domain(
+                p,
+                controls,
+                domain,
+                interval,
+                storage,
+                0.,
+                &[],
+                reference,
+            )?;
+            for &i in &domain.junctions {
+                state.head[nr + i] = local.head[nr + i];
+            }
+            for &e in &domain.tunnels {
+                state.tunnel_flow[e] = local.tunnel_flow[e];
+            }
+            for &g in &domain.pumps {
+                state.unit_flow[g] = local.unit_flow[g];
+            }
+            state.iterations += local.iterations;
         }
-        let mut domain = StepDomain::local(p, &p.layout, &p.routing, group);
-        domain.mesh = &p.mesh;
-        // Outlet rating equations do not determine pressure at prescribed
-        // reservoir levels; they enter the water step, not this observation.
-        domain.outlets.clear();
-        let local =
-            hydraulic_step_in_domain(p, controls, &domain, interval, storage, 0., &[], reference)?;
-        for &r in &domain.reservoirs {
-            state.head[r] = local.head[r];
-        }
-        for &i in &domain.junctions {
-            state.head[nr + i] = local.head[nr + i];
-        }
-        for &e in &domain.tunnels {
-            state.tunnel_flow[e] = local.tunnel_flow[e];
-        }
-        for &g in &domain.pumps {
-            state.unit_flow[g] = local.unit_flow[g];
-        }
-        state.iterations += local.iterations;
+        Ok(state)
     }
-    Ok(state)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1144,6 +1214,122 @@ pub(crate) struct HydraulicTrajectory {
 }
 
 impl SchedulingProblem<'_> {
+    /// Local integration defect: restart each coarse cell at the independently
+    /// refined solution and hold the external release history at its projected
+    /// fine-grid value. Earlier integration errors cannot enter this test.
+    pub(crate) fn local_time_defects(
+        &self,
+        fine: &Schedule,
+        accuracy: &crate::TimeAccuracy,
+        deadline: Deadline,
+    ) -> Result<Vec<Vec<f64>>, Error> {
+        let s = &self.case().system;
+        let controls = fine.controls()?;
+        let mut defects: Vec<_> = (0..self.layout.components.count)
+            .map(|c| vec![0.; self.layout.component_mesh(c).dt.len()])
+            .collect();
+        let mut columns = Vec::new();
+        for (g, row) in fine.unit_flow.iter().enumerate() {
+            let map =
+                TimeDiscretization::new(&self.layout.unit_flow(g).grid, fine.time.unit_flow(g))?;
+            columns.extend(map.mean_row(row, 0.)?);
+        }
+        for (e, row) in fine.tunnel_flow.iter().enumerate() {
+            let map = TimeDiscretization::new(&self.layout.tunnel(e).grid, fine.time.tunnel(e))?;
+            columns.extend(map.mean_row(row, 0.)?);
+        }
+        for &e in &self.routing.outlets {
+            let map = TimeDiscretization::new(
+                &self.layout.outlet(e).unwrap().grid,
+                fine.time.river_withdrawal(e),
+            )?;
+            columns.extend(map.mean_row(&fine.river_withdrawal[e], 0.)?);
+        }
+        let mut previous: Vec<_> = s.reservoirs.iter().map(|r| r.initial_storage).collect();
+        let fine_grids = fine.time.component_grids();
+        for (group, row) in defects.iter_mut().enumerate() {
+            let domain = StepDomain::local(self, &self.layout, &self.routing, group);
+            if domain.reservoirs.is_empty()
+                && domain.junctions.is_empty()
+                && domain.tunnels.is_empty()
+            {
+                continue;
+            }
+            let mapping = TimeDiscretization::new(&domain.mesh.grid, &fine_grids[group])?;
+            for (t, &dt) in domain.mesh.dt.iter().enumerate() {
+                deadline.check()?;
+                let a = mapping.vertices[t];
+                let b = mapping.vertices[t + 1];
+                for &r in &domain.reservoirs {
+                    previous[r] = fine.storage[r][a];
+                }
+                let local = hydraulic_step_in_domain(
+                    self,
+                    &controls,
+                    &domain,
+                    t,
+                    &previous,
+                    dt * 3600.,
+                    &columns,
+                    None,
+                );
+                let state = match local {
+                    Ok(state) => state,
+                    Err(Error::Solver(_)) => {
+                        row[t] = f64::INFINITY;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let mut d: f64 = 0.;
+                for &r in &domain.reservoirs {
+                    let reservoir = &s.reservoirs[r];
+                    let limit = accuracy.absolute_storage.min(
+                        1e-3 + accuracy.relative_storage
+                            * (reservoir.storage.max - reservoir.storage.min),
+                    );
+                    let v = fine.storage[r][b];
+                    d = d.max((state.storage[r] - v).abs() / limit).max(
+                        (reservoir.level.trial_level(v)
+                            - reservoir.level.trial_level(state.storage[r]))
+                        .abs()
+                            / accuracy.level,
+                    );
+                }
+                for &e in &domain.tunnels {
+                    d = d.max(
+                        (state.tunnel_flow[e] - columns[self.routing.columns.tunnels[e].start + t])
+                            .abs()
+                            * dt
+                            * 3600.
+                            / accuracy.absolute_storage,
+                    );
+                }
+                for &g in &domain.pumps {
+                    d = d.max(
+                        (state.unit_flow[g] - columns[self.routing.columns.units[g].start + t])
+                            .abs()
+                            * dt
+                            * 3600.
+                            / accuracy.absolute_storage,
+                    );
+                }
+                for &o in &domain.outlets {
+                    let e = self.routing.outlets[o];
+                    let difference: f64 = (a..b)
+                        .map(|k| {
+                            (fine.river_withdrawal[e][k] - state.river_withdrawal[o]).abs()
+                                * mapping.dt[k]
+                        })
+                        .sum();
+                    d = d.max(difference * 3600. / accuracy.absolute_storage);
+                }
+                row[t] = d;
+            }
+        }
+        Ok(defects)
+    }
+
     /// Integrate each connected pressure system on its own cells. Directed
     /// river dependencies are solved upstream first; any river feedback has
     /// already been included in a shared implicit pressure system.
@@ -1420,7 +1606,10 @@ impl SchedulingProblem<'_> {
         let points = self
             .operating_points
             .with_level_crossings(self, &physical.storage, &columns);
-        let excess = points.residual(self, &physical)?;
+        let excess = points
+            .as_ref()
+            .unwrap_or(&self.operating_points)
+            .residual(self, &physical)?;
         physical.validation.operating_limits = physical.validation.operating_limits.max(excess);
         physical.validation.feasible &= excess <= 1e-7;
         deadline.check()?;

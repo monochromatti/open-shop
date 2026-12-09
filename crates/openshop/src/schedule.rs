@@ -743,6 +743,7 @@ impl SchedulingProblem<'_> {
                         .as_ref()
                         .map(|(fine, _, refinement)| (fine, refinement)),
                     &options.time_accuracy,
+                    deadline,
                 )?
             };
             if grids == result.time.component_grids()
@@ -836,7 +837,7 @@ impl SchedulingProblem<'_> {
         let initial = start
             .map(|s| crate::dispatch::DispatchInitial::new(self, s))
             .transpose()?;
-        let mut points = self.operating_points.clone();
+        let mut points = std::borrow::Cow::Borrowed(&self.operating_points);
         if let Some(start) = initial.as_ref() {
             let mut columns: Vec<_> = start
                 .flow
@@ -852,7 +853,9 @@ impl SchedulingProblem<'_> {
                 )
                 .collect();
             self.routing.complete_columns(&mut columns);
-            points = points.with_level_crossings(self, &start.storage, &columns);
+            if let Some(refined) = points.with_level_crossings(self, &start.storage, &columns) {
+                points = std::borrow::Cow::Owned(refined);
+            }
         }
         let mut warm = None;
         let mut last = None;
@@ -908,11 +911,10 @@ impl SchedulingProblem<'_> {
                 )
                 .collect();
             self.routing.complete_columns(&mut columns);
-            let refined = points.with_level_crossings(self, &result.storage, &columns);
-            if refined.len() <= points.len() {
+            let Some(refined) = points.with_level_crossings(self, &result.storage, &columns) else {
                 return Ok(best_trial.unwrap_or(result));
-            }
-            points = refined;
+            };
+            points = std::borrow::Cow::Owned(refined);
             warm = Some(crate::commitment::Proposal::from_schedule(self, &result)?);
             last = Some(result);
         }

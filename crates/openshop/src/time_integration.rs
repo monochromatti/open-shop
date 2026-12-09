@@ -161,6 +161,7 @@ impl TimeIntegrationError {
 }
 
 pub(crate) struct TimeRefinement {
+    pub hydraulic_defect: f64,
     pub transport_defect: f64,
     /// Storage extrema and head interpolation defects not resolved by the mesh.
     pub events: Vec<(usize, f64)>,
@@ -316,38 +317,20 @@ impl SchedulingProblem<'_> {
 
 impl SchedulingProblem<'_> {
     /// Mark the cells that contribute most to the estimated integration error.
-    /// Both trajectories satisfy the same coupled water equations. Increment
-    /// differences localize the error rather than refining every cell affected
-    /// by an earlier storage error.
+    /// Restart the coarse steps from the fine trajectory to separate local
+    /// integration error from errors propagated out of earlier steps.
     pub(crate) fn refined_components(
         &self,
         coarse: &Schedule,
         fine: &Schedule,
         accuracy: &TimeAccuracy,
+        hydraulic_defect: f64,
+        deadline: Deadline,
     ) -> Result<Vec<Vec<f64>>, Error> {
         use crate::time_discretization::TimeDiscretization;
         let grids = coarse.time.component_grids();
-        let mut defects: Vec<Vec<f64>> = grids.iter().map(|g| vec![0.; g.len() - 1]).collect();
-        for (r, reservoir) in self.case().system.reservoirs.iter().enumerate() {
-            let m = TimeDiscretization::new(coarse.time.node(r), fine.time.node(r))?;
-            let limit = accuracy.absolute_storage.min(
-                1e-3 + accuracy.relative_storage * (reservoir.storage.max - reservoir.storage.min),
-            );
-            let row = &mut defects[self.layout.component(r)];
-            for (t, v) in m.vertices.windows(2).enumerate() {
-                let a = coarse.storage[r][t];
-                let b = coarse.storage[r][t + 1];
-                let c = fine.storage[r][v[0]];
-                let d = fine.storage[r][v[1]];
-                let volume = ((b - a) - (d - c)).abs() / limit;
-                let level = ((reservoir.level.trial_level(b) - reservoir.level.trial_level(a))
-                    - (reservoir.level.trial_level(d) - reservoir.level.trial_level(c)))
-                .abs()
-                    / accuracy.level;
-                row[t] = row[t].max(volume).max(level);
-            }
-        }
-        for (g, unit) in self.case().system.units.iter().enumerate() {
+        let mut defects = self.local_time_defects(fine, accuracy, deadline)?;
+        for g in 0..self.case().system.units.len() {
             let mesh = TimeDiscretization::new(coarse.time.unit_power(g), fine.time.unit_power(g))?;
             let (a, b) = self.topology.unit_nodes[g];
             let components = [self.layout.component(a), self.layout.component(b)];
@@ -371,65 +354,6 @@ impl SchedulingProblem<'_> {
                     defects[c][k] = defects[c][k].max(defect);
                 }
             }
-            // A fixed-speed machine's discharge is not a held control. Its
-            // exchanged volume can reveal local error even at zero prices.
-            if unit.pump_characteristic.is_some() {
-                let m = TimeDiscretization::new(coarse.time.unit_flow(g), fine.time.unit_flow(g))?;
-                let c = self.layout.component(a).min(self.layout.component(b));
-                if c < grids.len() {
-                    for (t, cells) in m.cells.iter().enumerate() {
-                        let volume: f64 =
-                            cells.clone().map(|k| fine.unit_flow[g][k] * m.dt[k]).sum();
-                        let defect = (volume - coarse.unit_flow[g][t] * m.duration[t]).abs()
-                            * 3600.
-                            / accuracy.absolute_storage;
-                        defects[c][t] = defects[c][t].max(defect);
-                    }
-                }
-            }
-        }
-        for (e, &(a, b)) in self.topology.tunnel_nodes.iter().enumerate() {
-            let c = self.layout.component(a).min(self.layout.component(b));
-            if c >= grids.len() {
-                continue;
-            }
-            let m = TimeDiscretization::new(coarse.time.tunnel(e), fine.time.tunnel(e))?;
-            for (t, cells) in m.cells.iter().enumerate() {
-                let volume: f64 = cells
-                    .clone()
-                    .map(|k| fine.tunnel_flow[e][k] * m.dt[k])
-                    .sum();
-                defects[c][t] = defects[c][t].max(
-                    (volume - coarse.tunnel_flow[e][t] * m.duration[t]).abs() * 3600.
-                        / accuracy.absolute_storage,
-                );
-            }
-        }
-        // An outlet may change the timing of downstream arrivals even when
-        // the net volume of its source reservoir is nearly unchanged.
-        for &e in &self.routing.outlets {
-            let source = self
-                .case()
-                .system
-                .reservoirs
-                .iter()
-                .position(|r| r.name == self.case().system.rivers[e].source)
-                .unwrap();
-            let c = self.layout.component(source);
-            let mesh = TimeDiscretization::new(
-                coarse.time.river_withdrawal(e),
-                fine.time.river_withdrawal(e),
-            )?;
-            for (t, cells) in mesh.cells.iter().enumerate() {
-                let difference: f64 = cells
-                    .clone()
-                    .map(|k| {
-                        (fine.river_withdrawal[e][k] - coarse.river_withdrawal[e][t]).abs()
-                            * mesh.dt[k]
-                    })
-                    .sum();
-                defects[c][t] = defects[c][t].max(3600. * difference / accuracy.absolute_storage);
-            }
         }
         // Predict the reduction in the squared local error when a cell is
         // split. For the second-order hydraulic method, n equal substeps
@@ -444,36 +368,39 @@ impl SchedulingProblem<'_> {
         let mut subdivisions: Vec<_> = defects.iter().map(|row| vec![1usize; row.len()]).collect();
         let mut priorities = std::collections::BinaryHeap::new();
         let mut remaining = 0.;
+        let weight = |d: f64| {
+            if maximum.is_infinite() {
+                if d.is_infinite() { 1. } else { 0. }
+            } else {
+                (d / maximum).powi(2)
+            }
+        };
+        let reduction = |n: usize| (n as f64).powi(-4) - ((n + 1) as f64).powi(-4);
         for (c, row) in defects.iter().enumerate() {
             for (t, &d) in row.iter().enumerate() {
-                let w = if maximum.is_infinite() {
-                    if d.is_infinite() { 1. } else { 0. }
-                } else {
-                    (d / maximum).powi(2)
-                };
+                let w = weight(d);
                 if w > 0. {
                     remaining += w;
-                    priorities.push((w.to_bits(), c, t));
+                    priorities.push(((w * reduction(1)).to_bits(), c, t));
                 }
             }
         }
-        let ratio = coarse
-            .time_error
-            .as_ref()
-            .map_or(2., |e| e.normalized_max.max(2.));
+        let ratio = hydraulic_defect.max(2.);
         let target = remaining / ratio.powi(2);
         while remaining > target {
             let Some((priority, c, t)) = priorities.pop() else {
                 break;
             };
             let n = subdivisions[c][t];
-            let weight = f64::from_bits(priority) * n as f64;
-            remaining -= weight * (15. / 16.);
-            subdivisions[c][t] = 2 * n;
-            // Limit changes in a single adaptation; a subsequent independent
-            // replay recalibrates the local error estimate.
-            if n < 4 {
-                priorities.push(((weight / (32. * n as f64)).to_bits(), c, t));
+            let gain = f64::from_bits(priority);
+            remaining -= gain;
+            subdivisions[c][t] = n + 1;
+            // Diminishing marginal reductions make this greedy allocation
+            // optimal for the separable predicted error and integer cell cost.
+            // Limit a single adaptation to eight substeps before re-estimating.
+            if n + 1 < 8 {
+                let next = weight(defects[c][t]) * reduction(n + 1);
+                priorities.push((next.to_bits(), c, t));
             }
         }
         Ok(grids
@@ -501,6 +428,7 @@ impl SchedulingProblem<'_> {
         coarse: &Schedule,
         replay: Option<(&Schedule, &TimeRefinement)>,
         accuracy: &TimeAccuracy,
+        deadline: Deadline,
     ) -> Result<(Vec<Vec<f64>>, usize), Error> {
         let old = coarse.time.component_grids();
         let mut substeps = coarse.transport_substeps;
@@ -512,7 +440,13 @@ impl SchedulingProblem<'_> {
                 substeps = refine_transport(substeps)?;
                 old.clone()
             } else {
-                self.refined_components(coarse, fine, accuracy)?
+                self.refined_components(
+                    coarse,
+                    fine,
+                    accuracy,
+                    refinement.hydraulic_defect,
+                    deadline,
+                )?
             }
         } else {
             old.iter().map(|g| bisect(g)).collect()
@@ -617,8 +551,19 @@ impl SchedulingProblem<'_> {
                 schedule.validation.feasible &= fine.validation.feasible;
                 return Ok(schedule);
             }
-            let (grids, substeps) =
-                current.next_time_partitions(&schedule, Some((&fine, &refinement)), accuracy)?;
+            let (grids, substeps) = match current.next_time_partitions(
+                &schedule,
+                Some((&fine, &refinement)),
+                accuracy,
+                deadline,
+            ) {
+                Ok(partitions) => partitions,
+                Err(Error::Solver(_)) if deadline.check().is_err() => {
+                    schedule.validation.feasible = false;
+                    return Ok(schedule);
+                }
+                Err(error) => return Err(error),
+            };
             if grids == schedule.time.component_grids() && substeps == schedule.transport_substeps {
                 schedule.validation.feasible = false;
                 return Ok(schedule);
@@ -699,6 +644,7 @@ impl SchedulingProblem<'_> {
         )?;
         let mut error = TimeIntegrationError::between(self.case(), schedule, &replay, accuracy)?;
         let mut refinement = TimeRefinement {
+            hydraulic_defect: error.normalized_max,
             transport_defect: 0.,
             events: Vec::new(),
         };
@@ -729,6 +675,10 @@ impl SchedulingProblem<'_> {
                 .reconstruct_before(&controls, deadline)?;
             let mut transport_error =
                 TimeIntegrationError::between(self.case(), schedule, &transport, accuracy)?;
+            // Keep the independent transport projection difference separate
+            // from bound excursions on a storage path. Only the former can
+            // be reduced by changing transport quadrature.
+            refinement.transport_defect = transport_error.normalized_max;
             coarse.as_ref().unwrap_or(self).storage_path_error(
                 schedule,
                 accuracy,
@@ -736,7 +686,6 @@ impl SchedulingProblem<'_> {
                 &mut refinement.events,
                 deadline,
             )?;
-            refinement.transport_defect = transport_error.normalized_max;
             for (a, b) in error
                 .storage_difference
                 .iter_mut()
@@ -779,6 +728,72 @@ impl SchedulingProblem<'_> {
 mod tests {
     use super::*;
     use crate::*;
+
+    #[test]
+    fn physical_storage_violation_is_not_transport_quadrature_error() {
+        let system = HydroSystem {
+            reservoirs: vec![Reservoir {
+                name: "Lake".into(),
+                storage: Bounds::new(0., 1000.),
+                initial_storage: 900.,
+                level: StorageCurve::Polynomial {
+                    reference_volume: 0.,
+                    elevation: 100.,
+                    slope: 0.,
+                    curvature: 0.,
+                },
+                water_value: 0.,
+                operation: Default::default(),
+            }],
+            boundaries: vec![Boundary {
+                name: "Sea".into(),
+                head: 0.,
+            }],
+            rivers: vec![River {
+                name: "Reach".into(),
+                source: "Lake".into(),
+                target: "Sea".into(),
+                capacity: 10.,
+                law: RiverLaw::Controlled,
+                gate: Bounds::new(0., 0.),
+                operation: Default::default(),
+                transport: RiverTransport::Distributed {
+                    curves: vec![
+                        DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap(),
+                        DelayCurve::new(10., vec![0., 0.5], vec![1.]).unwrap(),
+                    ],
+                },
+                allocation: 1.,
+                inflow: 0.,
+                water_value: 0.,
+                history_grid: vec![],
+                history_release: vec![],
+            }],
+            ..Default::default()
+        };
+        let mut case = ScheduleCase::new(system, vec![0., 1.], vec![0.]);
+        case.inflows.insert("Lake".into(), vec![1.]);
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let controls = Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![],
+            unit_flow: vec![],
+            river_opening: vec![vec![0.]],
+            tunnel_opening: vec![],
+        };
+        let schedule = problem.reconstruct(&controls).unwrap();
+        let (fine, error, refinement) = problem
+            .replay_before(&schedule, &TimeAccuracy::default(), Deadline::default())
+            .unwrap();
+        // The rising storage is integrated exactly on both time grids;
+        // the reservoir is nevertheless overfull, and must not be accepted.
+        assert!(!schedule.validation.feasible && !fine.validation.feasible);
+        assert!(!error.converged());
+        assert!((fine.storage[0].last().unwrap() - 4500.).abs() < 1e-6);
+        assert!(refinement.hydraulic_defect < 1e-7);
+        assert!(refinement.transport_defect < 1e-7);
+    }
 
     #[test]
     fn exact_stationary_replay_and_invalid_numerical_inputs() {

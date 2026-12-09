@@ -84,6 +84,44 @@ fn prescribed_controls_reconstruct_pressure_loops_energy_and_reversed_flows() {
 }
 
 #[test]
+fn prescribed_head_tunnel_checks_peak_discharge_between_mean_steps() {
+    let mut case = pressure_loop();
+    case.system.junctions.clear();
+    case.system.plants.clear();
+    case.system.units.clear();
+    case.system.tunnels = vec![Tunnel::new("Outlet", "Lake", "Sea", 3.1, 1.)];
+    case.grid = vec![0., 1. / 60.];
+    case.prices = vec![0.];
+    let reservoir = &mut case.system.reservoirs[0];
+    reservoir.storage = Bounds::new(0., 2000.);
+    reservoir.initial_storage = 1000.;
+    reservoir.level = StorageCurve::Polynomial {
+        reference_volume: 0.,
+        elevation: 0.,
+        slope: 0.01,
+        curvature: 0.,
+    };
+    let controls = Controls {
+        reserve_capacity: None,
+        head_guess: None,
+        commitment: vec![],
+        unit_flow: vec![],
+        river_opening: vec![],
+        tunnel_opening: vec![vec![1.]],
+    };
+    let result = SchedulingProblem::new(&case)
+        .unwrap()
+        .reconstruct(&controls)
+        .unwrap();
+    // The mean discharge respects the capacity, but the initial head
+    // gives sqrt(10) m³/s. The observation must not clip that peak.
+    assert!(result.tunnel_flow[0][0] < 3.1);
+    assert!(!result.validation.feasible);
+    assert!(result.validation.operating_limits > 0.01);
+    assert!(result.validation.water_balance < 1e-7);
+}
+
+#[test]
 fn reconstruction_reports_overdraw_instead_of_clipping_storage() {
     let mut case = pressure_loop();
     case.system.reservoirs[0].storage = Bounds::new(0., 1000.);

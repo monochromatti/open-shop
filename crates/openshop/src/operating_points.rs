@@ -193,10 +193,6 @@ impl OperatingPoints {
         }
         points
     }
-    pub fn len(&self) -> usize {
-        self.points.len()
-    }
-
     /// Add times at which storage paths cross measured level knots or an
     /// outlet-head floor. These pressure observations do not advance storage.
     pub fn with_level_crossings(
@@ -204,15 +200,8 @@ impl OperatingPoints {
         p: &SchedulingProblem<'_>,
         storage: &[Vec<f64>],
         columns: &[f64],
-    ) -> Self {
+    ) -> Option<Self> {
         let mut events = vec![Vec::new(); p.mesh.dt.len()];
-        for point in &self.points {
-            for (c, &owns) in point.owners.iter().enumerate() {
-                if owns {
-                    events[point.interval].push((point.fraction, c));
-                }
-            }
-        }
         for (r, reservoir) in p.case().system.reservoirs.iter().enumerate() {
             let mut cuts = match &reservoir.level {
                 crate::StorageCurve::Table(curve) => curve.coordinates().to_vec(),
@@ -246,6 +235,9 @@ impl OperatingPoints {
                 }
                 cuts.push(lo / 2. + hi / 2.);
             }
+            if cuts.is_empty() {
+                continue;
+            }
             let grid = p.layout.node(r);
             for (t, path) in p.routing.storage_shape[r].iter().enumerate() {
                 let value = |v: &(f64, LinearForm)| {
@@ -269,6 +261,16 @@ impl OperatingPoints {
                 }
             }
         }
+        if events.iter().all(Vec::is_empty) {
+            return None;
+        }
+        for point in &self.points {
+            for (c, &owns) in point.owners.iter().enumerate() {
+                if owns {
+                    events[point.interval].push((point.fraction, c));
+                }
+            }
+        }
         let points = Self::assemble(
             p.case(),
             &p.topology,
@@ -277,10 +279,19 @@ impl OperatingPoints {
             &p.layout,
             events,
         );
-        Self {
+        if points.len() == self.points.len()
+            && points.iter().zip(&self.points).all(|(a, b)| {
+                a.interval == b.interval
+                    && (a.fraction - b.fraction).abs() <= 32. * f64::EPSILON
+                    && a.owners == b.owners
+            })
+        {
+            return None;
+        }
+        Some(Self {
             points,
             required: self.required.clone(),
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -414,6 +425,7 @@ impl OperatingPoints {
             p.routing.complete_columns(&mut columns);
             columns
         });
+        let pressure = crate::hydraulics::PressureSystems::new(p);
         for (k, point) in self.points.iter().enumerate() {
             let t = point.interval;
             let operating_t = p.mesh.interval[t];
@@ -456,14 +468,7 @@ impl OperatingPoints {
                         .collect(),
                     iterations: 0,
                 };
-                match crate::hydraulics::pressure_at(
-                    p,
-                    controls,
-                    t,
-                    &volume,
-                    &point.groups,
-                    Some(&reference),
-                ) {
+                match pressure.evaluate(controls, t, &volume, &point.groups, Some(&reference)) {
                     Ok(state) => Some(state),
                     Err(Error::Solver(_)) => None,
                     Err(error) => return Err(error),
@@ -917,8 +922,14 @@ impl OperatingPoints {
                 f64::INFINITY
             }
         };
-        let mut observed_heads = vec![vec![0.; s.units.len()]; self.points.len()];
-        for (k, point) in self.points.iter().enumerate() {
+        // With held discharge, consecutive observed head spans form a
+        // connected interval. The extrema of power, efficiency and admissible
+        // flow on their union are exactly the extrema on the full head range.
+        // For fixed-speed pumps, the characteristic determines flow from head.
+        let mut head_ranges =
+            vec![vec![(f64::INFINITY, f64::NEG_INFINITY); p.case().prices.len()]; s.units.len()];
+        let pressure = crate::hydraulics::PressureSystems::new(p);
+        for point in &self.points {
             let t = point.interval;
             let operating_t = p.mesh.interval[t];
             let volume: Vec<_> = schedule
@@ -927,13 +938,15 @@ impl OperatingPoints {
                 .enumerate()
                 .map(|(r, v)| point.volume(r, v, &columns))
                 .collect();
-            let state =
-                crate::hydraulics::pressure_at(p, &controls, t, &volume, &point.groups, None)?;
+            let state = pressure.evaluate(&controls, t, &volume, &point.groups, None)?;
             let power: Vec<_> = s
                 .units
                 .iter()
                 .enumerate()
                 .map(|(g, u)| {
+                    if !point.plants[p.topology.unit_plants[g]] {
+                        return 0.;
+                    }
                     u.trial_power(
                         state.unit_flow[g],
                         crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow),
@@ -947,9 +960,6 @@ impl OperatingPoints {
                 let on = controls.commitment[g][operating_t];
                 let limits = &p.operating.units[g][operating_t];
                 let q = state.unit_flow[g];
-                observed_heads[k][g] =
-                    crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow);
-
                 excess = excess
                     .max(violation(
                         q,
@@ -965,6 +975,9 @@ impl OperatingPoints {
                     ));
                 if on {
                     let h = crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow);
+                    let range = &mut head_ranges[g][operating_t];
+                    range.0 = range.0.min(h);
+                    range.1 = range.1.max(h);
                     excess = excess
                         .max((-q * h).max(0.) / (u.flow.max.max(1.) * 100.))
                         .max(violation(h, u.head.min, u.head.max, 100.))
@@ -1052,40 +1065,29 @@ impl OperatingPoints {
             }
         }
         for (g, u) in s.units.iter().enumerate() {
-            let plant = p.topology.unit_plants[g];
-            let indices: Vec<_> = self
-                .points
-                .iter()
-                .enumerate()
-                .filter_map(|(i, point)| point.plants[plant].then_some(i))
-                .collect();
-            for pair in indices.windows(2) {
-                let (k, l) = (pair[0], pair[1]);
-                let operating_t = p.mesh.interval[self.points[k].interval];
-                if p.mesh.interval[self.points[l].interval] != operating_t
-                    || !controls.commitment[g][operating_t]
-                {
+            let unit = Arc::new(u.clone());
+            for (operating_t, &(lo, hi)) in head_ranges[g].iter().enumerate() {
+                if lo > hi {
                     continue;
                 }
+                // All adjustable discharges are held on the operating grid.
+                // The flow argument is unused by a fixed-speed characteristic.
+                let q = controls.unit_flow[g][operating_t];
                 let limits = &p.operating.units[g][operating_t];
                 let envelope = crate::head_limits::HeadEnvelope {
-                    unit: Arc::new(u.clone()),
+                    unit: unit.clone(),
                     power: limits.power,
                     flow: limits.flow,
                 };
-                let span = envelope.range(
-                    schedule.unit_flow[g][self.points[k].rate_cell(p.layout.unit_flow(g))],
-                    observed_heads[k][g],
-                    observed_heads[l][g],
-                );
+                let span = envelope.range(q, lo, hi);
                 excess = excess
                     .max(span.efficiency.max(0.))
                     .max(span.flow.max(0.) / u.flow.max.max(1.));
                 for h in [span.at_upper, span.at_lower] {
-                    let q = u.pump_characteristic.as_ref().map_or(
-                        schedule.unit_flow[g][self.points[k].rate_cell(p.layout.unit_flow(g))],
-                        |c| c.trial_discharge(h),
-                    );
+                    let q = u
+                        .pump_characteristic
+                        .as_ref()
+                        .map_or(q, |c| c.trial_discharge(h));
                     let power = u.trial_power(q, h);
                     excess = excess.max(violation(
                         power,
