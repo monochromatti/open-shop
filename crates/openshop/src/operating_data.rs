@@ -150,6 +150,7 @@ pub(crate) struct TunnelInterval {
 }
 pub(crate) struct OperatingData {
     pub units: Vec<Vec<MachineInterval>>,
+    pub machine_domains: Vec<crate::head_limits::MachineDomain>,
     pub plants: Vec<Vec<PlantInterval>>,
     pub plant_initial_flow: Vec<Option<f64>>,
     pub plant_initial_power: Vec<Option<f64>>,
@@ -1032,6 +1033,11 @@ impl OperatingData {
         }
         Ok(Self {
             observed_flow,
+            machine_domains: system
+                .units
+                .iter()
+                .map(crate::head_limits::required_constraints)
+                .collect(),
             units,
             plants,
             plant_initial_flow,

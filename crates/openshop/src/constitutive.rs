@@ -25,6 +25,7 @@ pub(crate) struct StorageHeadEquation {
 pub(crate) enum PhysicalFunction {
     StorageMean(Arc<crate::StorageCurve>),
     Production(Arc<Unit>),
+    ShaftPower(Arc<Unit>),
     Efficiency(Arc<Unit>),
     HeadSpan(
         Arc<crate::head_limits::HeadEnvelope>,
@@ -59,6 +60,7 @@ impl PhysicalFunction {
         match self {
             Self::Efficiency(u) => crate::machine::hydraulic_efficiency(u, x[0], x[1]),
             Self::Production(u) => crate::machine::power_balance(u, x[0], x[1], x[2]),
+            Self::ShaftPower(u) => crate::machine::shaft_power(u, x[0], x[1]),
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
             Self::OutletTable(c) => crate::machine::table_value(c, x[0]) * x[1],
             _ => unreachable!("this physical function uses analytic derivatives"),
@@ -68,6 +70,7 @@ impl PhysicalFunction {
         match self {
             Self::Efficiency(_)
             | Self::Production(_)
+            | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
             | Self::OutletTable(_) => {
                 let (_, g) = gradient(|x| self.ad_value(&x), &SVector::from(x));
@@ -85,6 +88,7 @@ impl PhysicalFunction {
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
             Self::Efficiency(u) => crate::machine::hydraulic_efficiency(u, x[0], x[1]),
             Self::Production(u) => crate::machine::power_balance(u, x[0], x[1], x[2]),
+            Self::ShaftPower(u) => crate::machine::shaft_power(u, x[0], x[1]),
             Self::StorageMean(c) => c.mean_data(x[0], x[1]).value,
             Self::Table(c) => c.extended_value(x[0]),
             Self::LevelFlow(c) => c.extended_value(x[0], x[1]),
@@ -98,6 +102,7 @@ impl PhysicalFunction {
         match self {
             Self::Efficiency(_)
             | Self::Production(_)
+            | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
             | Self::OutletTable(_) => {
                 let (_, g, h) = hessian(|x| self.ad_value(&x), &SVector::from(x));
@@ -148,6 +153,7 @@ impl Equation {
         power: LinearForm,
         flow_scale: f64,
         power_scale: f64,
+        domain: crate::head_limits::MachineDomain,
     ) -> Vec<Self> {
         let mut equations = vec![Self {
             linear: LinearForm::default(),
@@ -158,15 +164,93 @@ impl Equation {
             }],
             bounds: Bounds::new(0., 0.),
         }];
-        equations.push(Self {
-            linear: LinearForm::default(),
-            terms: vec![Term {
-                function: PhysicalFunction::Efficiency(unit.clone()),
-                inputs: [flow.clone(), head.clone(), Default::default()],
-                weight: 1.,
-            }],
-            bounds: Bounds::new(unit.minimum_efficiency, 1.),
-        });
+        equations.extend(Self::machine_domain(unit, flow, head, flow_scale, domain));
+        equations
+    }
+
+    /// The instantaneous power is not an independent quantity when only its
+    /// bounds matter. For a generating unit the shaft power is bounded by
+    /// P/eta_e(P), which is increasing on the validated electrical curve.
+    /// For a pump, positive efficiency allows bounds on the work residual.
+    pub fn power_limits(
+        unit: Arc<Unit>,
+        flow: LinearForm,
+        head: LinearForm,
+        limits: &crate::operating_data::MachineInterval,
+        domain: crate::head_limits::MachineDomain,
+    ) -> Vec<Self> {
+        let (flow_scale, power_scale) = (unit.flow.max.max(1.), unit.power.max.max(1.));
+        let bounds = limits.power;
+        let flow_bounds = limits.flow;
+        let mut equations =
+            Self::machine_domain(unit.clone(), flow.clone(), head.clone(), flow_scale, domain);
+        if unit.mode == crate::UnitMode::Generate {
+            let shaft = |p: f64| {
+                p / unit
+                    .generator_efficiency_curve
+                    .as_ref()
+                    .map_or(1., |c| c.extended_value(p))
+            };
+            let limits = Bounds::new(shaft(bounds.min), shaft(bounds.max));
+            let physical = domain.shaft_power_bounds(flow_bounds, unit.head);
+            if limits.min <= physical.min && physical.max <= limits.max {
+                return equations;
+            }
+            let bounds = Bounds::new(limits.min / power_scale, limits.max / power_scale);
+            equations.push(Self {
+                linear: LinearForm::default(),
+                terms: vec![Term {
+                    function: PhysicalFunction::ShaftPower(unit),
+                    inputs: [flow, head, Default::default()],
+                    weight: 1. / power_scale,
+                }],
+                bounds,
+            });
+        } else {
+            for (power, range) in [
+                (bounds.min, Bounds::new(0., f64::INFINITY)),
+                (bounds.max, Bounds::new(f64::NEG_INFINITY, 0.)),
+            ] {
+                equations.push(Self {
+                    linear: LinearForm::default(),
+                    terms: vec![Term {
+                        function: PhysicalFunction::Production(unit.clone()),
+                        inputs: [
+                            flow.clone(),
+                            head.clone(),
+                            LinearForm {
+                                constant: power,
+                                ..Default::default()
+                            },
+                        ],
+                        weight: 1. / power_scale,
+                    }],
+                    bounds: range,
+                });
+            }
+        }
+        equations
+    }
+
+    fn machine_domain(
+        unit: Arc<Unit>,
+        flow: LinearForm,
+        head: LinearForm,
+        flow_scale: f64,
+        domain: crate::head_limits::MachineDomain,
+    ) -> Vec<Self> {
+        let mut equations = Vec::new();
+        if domain.head_span_required[2] {
+            equations.push(Self {
+                linear: LinearForm::default(),
+                terms: vec![Term {
+                    function: PhysicalFunction::Efficiency(unit.clone()),
+                    inputs: [flow.clone(), head.clone(), Default::default()],
+                    weight: 1.,
+                }],
+                bounds: Bounds::new(unit.minimum_efficiency, 1.),
+            });
+        }
         let mut flow_equation = |function, bounds| {
             equations.push(Self {
                 linear: flow.clone().scaled(-1. / flow_scale),
@@ -185,14 +269,18 @@ impl Equation {
             );
         } else if let crate::Efficiency::Table(c) = &unit.efficiency {
             let c = Arc::new(c.clone());
-            flow_equation(
-                PhysicalFunction::MinimumFlow(c.clone()),
-                Bounds::new(f64::NEG_INFINITY, 0.),
-            );
-            flow_equation(
-                PhysicalFunction::MaximumFlow(c),
-                Bounds::new(0., f64::INFINITY),
-            );
+            if domain.flow_envelope_required[0] {
+                flow_equation(
+                    PhysicalFunction::MinimumFlow(c.clone()),
+                    Bounds::new(f64::NEG_INFINITY, 0.),
+                );
+            }
+            if domain.flow_envelope_required[1] {
+                flow_equation(
+                    PhysicalFunction::MaximumFlow(c),
+                    Bounds::new(0., f64::INFINITY),
+                );
+            }
         }
         equations
     }
@@ -981,6 +1069,11 @@ mod tests {
             LinearForm::variable(power.var_id().unwrap().index(), 10.),
             20.,
             10.,
+            crate::head_limits::MachineDomain {
+                head_span_required: [true; 4],
+                flow_envelope_required: [true; 2],
+                efficiency_bounds: Bounds::new(0., 1.),
+            },
         );
         let mut problem = crate::nlp::prepare(&m, equations, crate::nlp::Backend::Pounce).unwrap();
         check_derivatives(

@@ -462,6 +462,53 @@ fn short_distributed_wave_cannot_hide_storage_or_level_violations_between_sample
 }
 
 #[test]
+fn short_arrival_wave_enforces_the_interior_machine_power_limit() {
+    let (mut case, _) = narrow_wave();
+    let pond = &mut case.system.reservoirs[1];
+    pond.storage = Bounds::new(0., 10_000.);
+    pond.initial_storage = 5_000.;
+    pond.level = StorageCurve::Polynomial {
+        reference_volume: 5_000.,
+        elevation: 100.,
+        slope: 0.01,
+        curvature: 0.,
+    };
+    case.system.rivers[1].gate = Bounds::new(0., 0.);
+    case.system
+        .plants
+        .push(Plant::new("Station", "Pond", "Sea"));
+    case.system.units.push(Unit::new(
+        "Turbine",
+        "Station",
+        Bounds::new(0.5, 2.),
+        Bounds::new(0., 1.65),
+        Bounds::new(1., 200.),
+        Efficiency::constant(0.9),
+    ));
+    case.prices = vec![100.];
+    case.commitment.insert("Turbine".into(), vec![true]);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem
+        .solve(&SolveOptions {
+            time_limit: 5.,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+    let (fine, error) = problem
+        .validate_replay(&schedule, &TimeAccuracy::default())
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+    let q = schedule.controls().unwrap().unit_flow[0][0];
+    // During the falling edge of the arrival wave, the peak is attained
+    // when arrival equals discharge, at 0.26 - q/1000 hours.
+    let peak_head = 100. + 0.01 * (3600. - 936. * q + 1.8 * q * q);
+    let peak_power = 0.00981 * 0.9 * q * peak_head;
+    assert!((peak_power - 1.65).abs() < 0.005, "{peak_power}");
+    assert!(peak_power <= 1.65 + 1e-5, "{peak_power}");
+}
+
+#[test]
 fn active_storage_limit_on_a_short_wave_can_be_optimized() {
     let (mut case, _) = narrow_wave();
     let pond = &mut case.system.reservoirs[1];
