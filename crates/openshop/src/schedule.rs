@@ -529,18 +529,31 @@ impl SchedulingProblem<'_> {
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
+        // Start optimization on a smaller mesh by merging adjacent hydraulic
+        // steps within each operating interval. Accuracy is established later
+        // by the same independent refinement used for every schedule.
         let mut mesh = start
             .filter(|p| {
                 p.time != self.layout.schedule_time(&self.topology)
                     || p.transport_substeps != self.routing.transport_substeps
             })
-            .map(|p| self.on_time_before(&p.time, p.transport_substeps, deadline))
+            .map(|p| {
+                let mut grids = p.time.component_grids();
+                for grid in &mut grids {
+                    let mesh = crate::time_discretization::TimeDiscretization::new(
+                        &self.case().grid,
+                        grid,
+                    )?;
+                    *grid = mesh.coarsened_grid();
+                }
+                self.on_components_before(&grids, p.transport_substeps, deadline)
+            })
             .transpose()?;
         let mut warm = None;
         let mut current: Option<Schedule> = None;
         let mut best: Option<Schedule> = None;
         let mut last = None;
-        let mut polished = false;
+        let mut revenue_optimized = false;
         let outcome = (|| loop {
             deadline.check()?;
             let problem = mesh.as_ref().unwrap_or(self);
@@ -569,32 +582,37 @@ impl SchedulingProblem<'_> {
                     .transpose()?;
                 let feasible = physical.as_ref().is_some_and(|s| s.validation.feasible)
                     && projected.as_ref().is_some_and(|p| p.controls == controls);
+                if !feasible {
+                    // Refinement can expose a violated bound. A subsequent
+                    // repair changes controls, so the prior revenue solve no
+                    // longer suffices for the repaired trajectory.
+                    revenue_optimized = false;
+                }
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
-                let revenue =
-                    if !feasible && !polished && projected.is_some() && budget.time_limit > 0.02 {
-                        // The water and pressure equations already have a reconstructed
-                        // start. Let revenue guide the first correction of operating
-                        // limits, retaining time for recovery and finer replay.
-                        let mut trial = budget.clone();
-                        trial.time_limit /= 2.;
-                        match problem.dispatch_with_objective(
-                            controls.clone(),
-                            projected.as_ref(),
-                            &trial,
-                            backend,
-                            DispatchObjective::Revenue,
-                            deadline,
-                        ) {
-                            Ok(result) if result.validation.feasible => Some(result),
-                            Ok(_) | Err(Error::Solver(_) | Error::HydraulicStep { .. }) => None,
-                            Err(error) => return Err(error),
-                        }
-                    } else {
-                        None
-                    };
+                let revenue = if !feasible && projected.is_some() && budget.time_limit > 0.02 {
+                    // The water and pressure equations already have a reconstructed
+                    // start. Let revenue guide the first correction of operating
+                    // limits, retaining time for recovery and finer replay.
+                    let mut trial = budget.clone();
+                    trial.time_limit /= 2.;
+                    match problem.dispatch_with_objective(
+                        controls.clone(),
+                        projected.as_ref(),
+                        &trial,
+                        backend,
+                        DispatchObjective::Revenue,
+                        deadline,
+                    ) {
+                        Ok(result) if result.validation.feasible => Some(result),
+                        Ok(_) | Err(Error::Solver(_) | Error::HydraulicStep { .. }) => None,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
                 current = if revenue.is_some() {
-                    polished = true;
+                    revenue_optimized = true;
                     revenue
                 } else if feasible {
                     physical
@@ -686,9 +704,6 @@ impl SchedulingProblem<'_> {
             let converged = replay.as_ref().is_some_and(|(_, converged, _)| *converged);
 
             if converged {
-                let improved = best.as_ref().is_none_or(|s| {
-                    result.objective > s.objective + options.tolerance * s.objective.abs().max(1.)
-                });
                 if best
                     .as_ref()
                     .is_none_or(|s| result.objective >= s.objective)
@@ -696,9 +711,7 @@ impl SchedulingProblem<'_> {
                     best = Some(result.clone());
                 }
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
-                if budget.time_limit <= 0.01
-                    || (polished && (!improved || matches!(result.solver_status, Some(0 | 1))))
-                {
+                if budget.time_limit <= 0.01 || revenue_optimized {
                     return Ok(best.take().unwrap());
                 }
                 let point = crate::commitment::Proposal::from_schedule(problem, &result)?;
@@ -719,7 +732,7 @@ impl SchedulingProblem<'_> {
                     }
                     Err(error) => return Err(error),
                 };
-                polished = true;
+                revenue_optimized = true;
                 continue;
             }
             // A finite-grid solution is not an accepted time trajectory until
@@ -757,7 +770,6 @@ impl SchedulingProblem<'_> {
             )?);
             mesh = Some(self.on_components_before(&grids, transport_substeps, deadline)?);
             last = Some(result);
-            polished = false;
         })();
         match outcome {
             Err(Error::Solver(_) | Error::HydraulicStep { .. }) if best.is_some() => {
@@ -837,7 +849,7 @@ impl SchedulingProblem<'_> {
         let initial = start
             .map(|s| crate::dispatch::DispatchInitial::new(self, s))
             .transpose()?;
-        let mut points = std::borrow::Cow::Borrowed(&self.operating_points);
+        let mut points = self.operating_points.operating_boundaries(self);
         if let Some(start) = initial.as_ref() {
             let mut columns: Vec<_> = start
                 .flow
@@ -854,7 +866,7 @@ impl SchedulingProblem<'_> {
                 .collect();
             self.routing.complete_columns(&mut columns);
             if let Some(refined) = points.with_level_crossings(self, &start.storage, &columns) {
-                points = std::borrow::Cow::Owned(refined);
+                points = refined;
             }
         }
         let mut warm = None;
@@ -897,24 +909,10 @@ impl SchedulingProblem<'_> {
             if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
                 return Ok(best_trial.unwrap_or(result));
             }
-            let mut columns: Vec<_> = result
-                .unit_flow
-                .iter()
-                .flatten()
-                .copied()
-                .chain(result.tunnel_flow.iter().flatten().copied())
-                .chain(
-                    self.routing
-                        .outlets
-                        .iter()
-                        .flat_map(|&e| result.river_withdrawal[e].iter().copied()),
-                )
-                .collect();
-            self.routing.complete_columns(&mut columns);
-            let Some(refined) = points.with_level_crossings(self, &result.storage, &columns) else {
+            let Some(refined) = points.with_violations(self, &result)? else {
                 return Ok(best_trial.unwrap_or(result));
             };
-            points = std::borrow::Cow::Owned(refined);
+            points = refined;
             warm = Some(crate::commitment::Proposal::from_schedule(self, &result)?);
             last = Some(result);
         }
@@ -1002,17 +1000,6 @@ impl SchedulingProblem<'_> {
         let (case, routing) = (self.case(), &self.routing);
         let layout = &self.layout;
         let river_mesh = |r| layout.outlet(r).unwrap_or_else(|| layout.river_base());
-        let storage = dispatch
-            .storage
-            .iter()
-            .enumerate()
-            .map(|(r, row)| {
-                let bounds = case.system.reservoirs[r].storage;
-                row.iter()
-                    .map(|i| bounds.min + (bounds.max - bounds.min) * x[i.index()])
-                    .collect()
-            })
-            .collect();
         // Project only solver-sized bound roundoff in the physical controls.
         // Independent reconstruction then checks all equations and restrictions.
         let roundoff_to_bounds = |x: f64, bounds: crate::Bounds, scale: f64| {
@@ -1022,7 +1009,7 @@ impl SchedulingProblem<'_> {
                 x
             }
         };
-        let unit_flow = dispatch
+        let unit_flow: Vec<Vec<f64>> = dispatch
             .flow
             .iter()
             .enumerate()
@@ -1043,6 +1030,88 @@ impl SchedulingProblem<'_> {
                     .collect()
             })
             .collect();
+        let reserve_capacity = dispatch
+            .reserve_capacity
+            .as_ref()
+            .map(|ids| crate::reserves::read_capacity(ids, |id| x[id.index()]));
+        let tunnel_opening: Vec<Vec<f64>> = self
+            .operating
+            .tunnels
+            .iter()
+            .enumerate()
+            .map(|(e, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(t, p)| p.positions[controls.gate_position[e][t]].opening)
+                    .collect()
+            })
+            .collect();
+        let mut river_opening = vec![vec![0.; case.prices.len()]; case.system.rivers.len()];
+        for (k, &river) in routing.outlets.iter().enumerate() {
+            river_opening[river] = river_mesh(river)
+                .cells
+                .iter()
+                .enumerate()
+                .map(|(t, cells)| {
+                    roundoff_to_bounds(
+                        x[dispatch.river_opening[k][cells.start].index()],
+                        self.operating.river_gate[river][t],
+                        1.,
+                    )
+                })
+                .collect();
+        }
+        let junction_head: Vec<Vec<f64>> = dispatch
+            .junction_head
+            .iter()
+            .map(|row| row.iter().map(|i| 100. * x[i.index()]).collect())
+            .collect();
+        let nr = case.system.reservoirs.len();
+        let nj = case.system.junctions.len();
+        let head_guess = if nj == 0 {
+            None
+        } else {
+            let mut head =
+                vec![vec![0.; self.mesh.dt.len()]; nr + nj + case.system.boundaries.len()];
+            for (j, row) in junction_head.iter().enumerate() {
+                head[nr + j] = layout.node(nr + j).project_rates(row, &self.mesh)?;
+            }
+            Some(crate::HeadGuess {
+                grid: self.mesh.grid.clone(),
+                head,
+            })
+        };
+        let physical_controls = crate::Controls {
+            head_guess,
+            reserve_capacity: reserve_capacity.clone(),
+            commitment: controls.unit_on.clone(),
+            unit_flow: unit_flow
+                .iter()
+                .enumerate()
+                .map(|(g, row)| layout.unit_flow(g).mean_row(row, 0.))
+                .collect::<Result<Vec<_>, _>>()?,
+            river_opening,
+            tunnel_opening,
+        };
+        // The hydraulic reconstruction needs controls, not the optimizer's
+        // storage/flow trajectory. Materialize the latter only when the
+        // reconstruction fails, as a point from which restoration may resume.
+        match self.reconstruct_before(&physical_controls, deadline) {
+            Ok(physical) => return Ok(physical),
+            Err(Error::Solver(_) | Error::HydraulicStep { .. } | Error::Input(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let storage = dispatch
+            .storage
+            .iter()
+            .enumerate()
+            .map(|(r, row)| {
+                let bounds = case.system.reservoirs[r].storage;
+                row.iter()
+                    .map(|i| bounds.min + (bounds.max - bounds.min) * x[i.index()])
+                    .collect()
+            })
+            .collect();
         let tunnel_flow = dispatch
             .tunnel_flow
             .iter()
@@ -1053,10 +1122,6 @@ impl SchedulingProblem<'_> {
                     .collect()
             })
             .collect();
-        let reserve_capacity = dispatch
-            .reserve_capacity
-            .as_ref()
-            .map(|ids| crate::reserves::read_capacity(ids, |id| x[id.index()]));
         let mut schedule = Schedule {
             grid: self.mesh.grid.clone(),
             time: self.layout.schedule_time(&self.topology),
@@ -1065,28 +1130,23 @@ impl SchedulingProblem<'_> {
             storage,
             unit_flow,
             tunnel_flow,
-            tunnel_opening: self
-                .operating
-                .tunnels
+            tunnel_opening: physical_controls
+                .tunnel_opening
                 .iter()
                 .enumerate()
-                .map(|(e, row)| {
-                    layout.tunnel(e).hold_row(
-                        &row.iter()
-                            .enumerate()
-                            .map(|(t, p)| p.positions[controls.gate_position[e][t]].opening)
-                            .collect::<Vec<_>>(),
-                    )
-                })
+                .map(|(e, row)| layout.tunnel(e).hold_row(row))
                 .collect::<Result<Vec<_>, _>>()?,
             gate_adjustment_cost: 0.,
             reserves: None,
             river_withdrawal: (0..case.system.rivers.len())
                 .map(|e| vec![0.; river_mesh(e).dt.len()])
                 .collect(),
-            river_opening: (0..case.system.rivers.len())
-                .map(|e| vec![0.; river_mesh(e).dt.len()])
-                .collect(),
+            river_opening: physical_controls
+                .river_opening
+                .iter()
+                .enumerate()
+                .map(|(e, row)| river_mesh(e).hold_row(row))
+                .collect::<Result<Vec<_>, _>>()?,
             observed_flow: Vec::new(),
             observed_volume: Vec::new(),
             river_release: Vec::new(),
@@ -1114,27 +1174,11 @@ impl SchedulingProblem<'_> {
             time_error: None,
         };
         for (k, &river) in routing.outlets.iter().enumerate() {
-            schedule.river_opening[river] = dispatch.river_opening[k]
-                .iter()
-                .enumerate()
-                .map(|(t, i)| {
-                    roundoff_to_bounds(
-                        x[i.index()],
-                        self.operating.river_gate[river][river_mesh(river).interval[t]],
-                        1.,
-                    )
-                })
-                .collect();
             schedule.river_withdrawal[river] = dispatch.river_withdrawal[k]
                 .iter()
                 .map(|i| dispatch.river_flow_scale[river] * x[i.index()])
                 .collect();
         }
-        let junction_head = dispatch
-            .junction_head
-            .iter()
-            .map(|row| row.iter().map(|i| 100. * x[i.index()]).collect())
-            .collect();
         let mut schedule = crate::trajectory::evaluate(
             self,
             schedule,
@@ -1142,14 +1186,8 @@ impl SchedulingProblem<'_> {
             reserve_capacity.as_ref(),
             tolerance.max(1e-7),
         )?;
-        match self.reconstruct_before(&schedule.controls()?, deadline) {
-            Ok(physical) => Ok(physical),
-            Err(Error::Solver(_) | Error::HydraulicStep { .. } | Error::Input(_)) => {
-                schedule.validation.feasible = false;
-                Ok(schedule)
-            }
-            Err(error) => Err(error),
-        }
+        schedule.validation.feasible = false;
+        Ok(schedule)
     }
 }
 
@@ -1449,6 +1487,75 @@ mod tests {
             .reconstruct(&controls)
             .unwrap();
         assert!(!invalid.validation.feasible);
+    }
+
+    #[test]
+    fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
+        let mut case = reservoir_case();
+        let reservoir = &mut case.system.reservoirs[0];
+        reservoir.storage = Bounds::new(0., 100_000.);
+        reservoir.initial_storage = 72_000.;
+        reservoir.water_value = 0.;
+        reservoir.level = StorageCurve::Polynomial {
+            reference_volume: 72_000.,
+            elevation: 120.,
+            slope: 0.001,
+            curvature: 0.,
+        };
+        let unit = &mut case.system.units[0];
+        unit.head = Bounds::new(1., 150.);
+        unit.efficiency = Efficiency::Quadratic {
+            peak: 0.95,
+            best_flow: 10.,
+            flow_curvature: 0.,
+            best_head: 80.,
+            head_curvature: 0.0001,
+        };
+        let grid = [0., 0.2, 0.55, 1.];
+        let desired: f64 = grid
+            .windows(2)
+            .map(|w| {
+                let head = 100. - 36. * (w[0] + w[1]) / 2.;
+                (w[1] - w[0]) * unit.power(10., head).unwrap()
+            })
+            .sum();
+        case.operations.push(crate::OperationalSeries {
+            object: crate::Object::Unit("Unit".into()),
+            attribute: crate::Attribute::Power,
+            times: vec![0.],
+            values: vec![desired],
+        });
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let fine = problem.on_mesh(&grid, 1).unwrap();
+        let start = fine
+            .reconstruct(&crate::Controls {
+                head_guess: None,
+                reserve_capacity: None,
+                commitment: vec![vec![true]],
+                unit_flow: vec![vec![9.]],
+                river_opening: vec![],
+                tunnel_opening: vec![],
+            })
+            .unwrap();
+        assert!(!start.validation.feasible);
+        let proposal = crate::commitment::Proposal::from_schedule(&fine, &start).unwrap();
+        let result = fine
+            .dispatch_on_points(
+                proposal.controls.clone(),
+                Some(&proposal),
+                &fine.operating_points,
+                &SolveOptions {
+                    time_limit: 3.,
+                    ..Default::default()
+                },
+                Backend::Ipopt,
+                DispatchObjective::Revenue,
+                Deadline::default(),
+            )
+            .unwrap();
+        assert!(result.validation.feasible, "{:?}", result.validation);
+        assert!((result.controls().unwrap().unit_flow[0][0] - 10.).abs() < 1e-5);
+        assert!((result.objective - desired * 100.).abs() < 1e-4);
     }
 
     #[test]

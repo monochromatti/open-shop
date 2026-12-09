@@ -23,7 +23,6 @@ pub(crate) struct OperatingPoint {
 #[derive(Clone)]
 pub(crate) struct OperatingPoints {
     points: Vec<OperatingPoint>,
-    required: Vec<[bool; 4]>,
 }
 
 impl OperatingPoint {
@@ -148,15 +147,7 @@ impl OperatingPoints {
             }
         }
         let points = Self::assemble(case, topology, routing, mesh, layout, events);
-        Self {
-            points,
-            required: case
-                .system
-                .units
-                .iter()
-                .map(crate::head_limits::required_constraints)
-                .collect(),
-        }
+        Self { points }
     }
 
     fn assemble(
@@ -193,6 +184,19 @@ impl OperatingPoints {
         }
         points
     }
+    pub fn operating_boundaries(&self, p: &SchedulingProblem<'_>) -> Self {
+        let points = self
+            .points
+            .iter()
+            .filter(|point| {
+                let t = p.mesh.interval[point.interval];
+                point.time == p.case().grid[t] || point.time == p.case().grid[t + 1]
+            })
+            .cloned()
+            .collect();
+        Self { points }
+    }
+
     /// Add times at which storage paths cross measured level knots or an
     /// outlet-head floor. These pressure observations do not advance storage.
     pub fn with_level_crossings(
@@ -261,6 +265,48 @@ impl OperatingPoints {
                 }
             }
         }
+        self.with_events(p, events)
+    }
+
+    // Add the observations at which restrictions were violated. The complete
+    // set belongs to reconstruction; the NLP only needs the enforced subset.
+    pub fn with_violations(
+        &self,
+        p: &SchedulingProblem<'_>,
+        schedule: &Schedule,
+    ) -> Result<Option<Self>, Error> {
+        let columns = observation_columns(p, schedule);
+        let crossings = p
+            .operating_points
+            .with_level_crossings(p, &schedule.storage, &columns);
+        let full = crossings.as_ref().unwrap_or(&p.operating_points);
+        let residuals = match full.residuals(p, schedule, &columns) {
+            Ok(residuals) => residuals,
+            // A failed pressure evaluation cannot identify which observations
+            // suffice. Retain every one in the next simultaneous solve.
+            Err(Error::Solver(_) | Error::HydraulicStep { .. } | Error::Input(_)) => {
+                vec![f64::INFINITY; full.points.len()]
+            }
+            Err(error) => return Err(error),
+        };
+        let mut events = vec![Vec::new(); p.mesh.dt.len()];
+        for (point, excess) in full.points.iter().zip(residuals) {
+            if excess > 1e-7 {
+                for (c, &owns) in point.owners.iter().enumerate() {
+                    if owns {
+                        events[point.interval].push((point.fraction, c));
+                    }
+                }
+            }
+        }
+        Ok(self.with_events(p, events))
+    }
+
+    fn with_events(
+        &self,
+        p: &SchedulingProblem<'_>,
+        mut events: Vec<Vec<(f64, usize)>>,
+    ) -> Option<Self> {
         if events.iter().all(Vec::is_empty) {
             return None;
         }
@@ -288,10 +334,7 @@ impl OperatingPoints {
         {
             return None;
         }
-        Some(Self {
-            points,
-            required: self.required.clone(),
-        })
+        Some(Self { points })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -308,6 +351,18 @@ impl OperatingPoints {
     ) -> Result<(), Error> {
         let s = &p.case().system;
         let (nr, nj, nu) = (s.reservoirs.len(), s.junctions.len(), s.units.len());
+        let machines: Vec<_> = s.units.iter().cloned().map(Arc::new).collect();
+        let levels: Vec<_> = s
+            .reservoirs
+            .iter()
+            .map(|r| Arc::new(r.level.clone()))
+            .collect();
+        let tailwater_curves: Vec<_> = s
+            .plants
+            .iter()
+            .map(|plant| plant.tailwater_curve.clone().map(Arc::new))
+            .collect();
+
         let mzero = storage[0][0] * 0.;
         let pumps: Vec<_> = s
             .units
@@ -377,9 +432,41 @@ impl OperatingPoints {
         variable!(m,tq_flat[k in 0..ntq]);
         let (uq, nuq) = layout_rows(pumps.len(), &pump_active);
         variable!(m,uq_flat[k in 0..nuq]);
+        // If individual limits imply the plant total, instantaneous power
+        // need not be a variable at these observations.
+        let aggregate_power: Vec<Vec<bool>> = p
+            .topology
+            .plant_units
+            .iter()
+            .enumerate()
+            .map(|(j, members)| {
+                (0..p.case().prices.len())
+                    .map(|t| {
+                        let limits = &p.operating.plants[j][t];
+                        let on = members.iter().any(|&g| controls.unit_on[g][t]);
+                        let sum_min: f64 = members
+                            .iter()
+                            .filter(|&&g| controls.unit_on[g][t])
+                            .map(|&g| p.operating.units[g][t].power.min)
+                            .sum();
+                        let sum_max: f64 = members
+                            .iter()
+                            .filter(|&&g| controls.unit_on[g][t])
+                            .map(|&g| p.operating.units[g][t].power.max)
+                            .sum();
+                        (on && limits.power.min > sum_min) || limits.power.max < sum_max
+                    })
+                    .collect()
+            })
+            .collect();
         let (uh, uses) = layout_rows(nu, &unit_active);
         variable!(m,uh_flat[k in 0..uses]);
-        variable!(m,up_flat[k in 0..uses]);
+        let (up, nup) = layout_rows(nu, &|point, g| {
+            unit_active(point, g)
+                && controls.unit_on[g][p.mesh.interval[point.interval]]
+                && aggregate_power[p.topology.unit_plants[g]][p.mesh.interval[point.interval]]
+        });
+        variable!(m,up_flat[k in 0..nup]);
         let (tw, ntw) = layout_rows(s.plants.len(), &plant_active);
         variable!(m,tw_flat[k in 0..ntw]);
         let initial_controls = start
@@ -522,9 +609,7 @@ impl OperatingPoints {
                             -1.,
                         ),
                         terms: vec![Term {
-                            function: PhysicalFunction::StorageMean(Arc::new(
-                                reservoir.level.clone(),
-                            )),
+                            function: PhysicalFunction::StorageMean(levels[r].clone()),
                             inputs: [v.clone(), v, Default::default()],
                             weight: 1. / 100.,
                         }],
@@ -685,11 +770,11 @@ impl OperatingPoints {
                 constraint!(m, net / scale == 0.);
             }
             let mut power = vec![mzero; nu];
-            for (j, plant) in s.plants.iter().enumerate() {
+            for j in 0..s.plants.len() {
                 if !plant_active(point, j) {
                     continue;
                 }
-                if let Some(curve) = &plant.tailwater_curve {
+                if let Some(curve) = &tailwater_curves[j] {
                     let q = p.topology.plant_units[j]
                         .iter()
                         .fold(mzero, |a, &g| a + unit_flow[g]);
@@ -699,7 +784,7 @@ impl OperatingPoints {
                             -1.,
                         ),
                         terms: vec![Term {
-                            function: PhysicalFunction::Table(Arc::new(curve.clone())),
+                            function: PhysicalFunction::Table(curve.clone()),
                             inputs: [
                                 nlp::linear_form(m, q)?,
                                 Default::default(),
@@ -749,11 +834,6 @@ impl OperatingPoints {
                         u.head.min / 100.,
                         u.head.max / 100.,
                     )?;
-                    m.set_bounds(
-                        up_flat[[uh[k][g].unwrap()]],
-                        limits.power.min / scale,
-                        limits.power.max / scale,
-                    )?;
                     let h0 = initial
                         .as_ref()
                         .map_or((u.head.min + u.head.max) / 2., |v| {
@@ -775,7 +855,7 @@ impl OperatingPoints {
                     } else {
                         (limits.power.min + limits.power.max) / 2.
                     };
-                    m.set_initial(up_flat[[uh[k][g].unwrap()]], p0 / scale)?;
+
                     constraint!(m, uh_flat[[uh[k][g].unwrap()]] - h / 100. == 0.);
                     if u.head.min < 0. {
                         constraint!(
@@ -783,25 +863,42 @@ impl OperatingPoints {
                             q * uh_flat[[uh[k][g].unwrap()]] / u.flow.max.max(1.) >= 0.
                         );
                     }
-                    laws.extend(Equation::production(
-                        Arc::new(u.clone()),
-                        nlp::linear_form(m, q)?,
-                        LinearForm::variable(
-                            uh_flat[[uh[k][g].unwrap()]].var_id().unwrap().index(),
-                            100.,
-                        ),
-                        LinearForm::variable(
-                            up_flat[[uh[k][g].unwrap()]].var_id().unwrap().index(),
+                    let q = nlp::linear_form(m, q)?;
+                    let h = LinearForm::variable(
+                        uh_flat[[uh[k][g].unwrap()]].var_id().unwrap().index(),
+                        100.,
+                    );
+                    let machine = machines[g].clone();
+                    if let Some(index) = up[k][g] {
+                        let power_var = up_flat[[index]];
+                        m.set_bounds(
+                            power_var,
+                            limits.power.min / scale,
+                            limits.power.max / scale,
+                        )?;
+                        m.set_initial(power_var, p0 / scale)?;
+                        laws.extend(Equation::production(
+                            machine,
+                            q,
+                            h,
+                            LinearForm::variable(power_var.var_id().unwrap().index(), scale),
+                            u.flow.max.max(1.),
                             scale,
-                        ),
-                        u.flow.max.max(1.),
-                        scale,
-                    ));
+                            p.operating.machine_domains[g],
+                        ));
+                        power[g] = (power_var * scale).into();
+                    } else {
+                        laws.extend(Equation::power_limits(
+                            machine,
+                            q,
+                            h,
+                            limits,
+                            p.operating.machine_domains[g],
+                        ));
+                    }
                 } else {
                     m.fix(uh_flat[[uh[k][g].unwrap()]], 0.)?;
-                    m.fix(up_flat[[uh[k][g].unwrap()]], 0.)?;
                 }
-                power[g] = Expr::from(up_flat[[uh[k][g].unwrap()]] * scale);
             }
             for (j, members) in p.topology.plant_units.iter().enumerate() {
                 if !plant_active(point, j) {
@@ -821,16 +918,23 @@ impl OperatingPoints {
                     .map(|&g| s.units[g].power.max)
                     .sum::<f64>()
                     .max(1.);
-                constraint!(
-                    m,
-                    total_q / qs >= if on { limits.flow.min / qs } else { 0. }
-                );
-                constraint!(m, total_q / qs <= limits.flow.max / qs);
-                constraint!(
-                    m,
-                    total_p / ps >= if on { limits.power.min / ps } else { 0. }
-                );
-                constraint!(m, total_p / ps <= limits.power.max / ps);
+                if members
+                    .iter()
+                    .any(|&g| s.units[g].pump_characteristic.is_some())
+                {
+                    constraint!(
+                        m,
+                        total_q / qs >= if on { limits.flow.min / qs } else { 0. }
+                    );
+                    constraint!(m, total_q / qs <= limits.flow.max / qs);
+                }
+                if aggregate_power[j][operating_t] {
+                    constraint!(
+                        m,
+                        total_p / ps >= if on { limits.power.min / ps } else { 0. }
+                    );
+                    constraint!(m, total_p / ps <= limits.power.max / ps);
+                }
             }
         }
         for (g, u) in s.units.iter().enumerate() {
@@ -851,7 +955,7 @@ impl OperatingPoints {
                 }
                 let limits = &p.operating.units[g][operating_t];
                 let envelope = Arc::new(crate::head_limits::HeadEnvelope {
-                    unit: Arc::new(u.clone()),
+                    unit: machines[g].clone(),
                     power: limits.power,
                     flow: limits.flow,
                 });
@@ -865,7 +969,7 @@ impl OperatingPoints {
                 .into_iter()
                 .enumerate()
                 {
-                    if !self.required[g][index] {
+                    if !p.operating.machine_domains[g].head_span_required[index] {
                         continue;
                     }
                     laws.push(Equation {
@@ -898,23 +1002,21 @@ impl OperatingPoints {
     }
 
     pub fn residual(&self, p: &SchedulingProblem<'_>, schedule: &Schedule) -> Result<f64, Error> {
+        Ok(self
+            .residuals(p, schedule, &observation_columns(p, schedule))?
+            .into_iter()
+            .fold(0., f64::max))
+    }
+
+    fn residuals(
+        &self,
+        p: &SchedulingProblem<'_>,
+        schedule: &Schedule,
+        columns: &[f64],
+    ) -> Result<Vec<f64>, Error> {
         let s = &p.case().system;
         let controls = schedule.controls()?;
-        let mut columns: Vec<_> = schedule
-            .unit_flow
-            .iter()
-            .flatten()
-            .copied()
-            .chain(schedule.tunnel_flow.iter().flatten().copied())
-            .chain(
-                p.routing
-                    .outlets
-                    .iter()
-                    .flat_map(|&e| schedule.river_withdrawal[e].iter().copied()),
-            )
-            .collect();
-        p.routing.complete_columns(&mut columns);
-        let mut excess: f64 = 0.;
+        let mut residuals = vec![0_f64; self.points.len()];
         let violation = |x: f64, lo: f64, hi: f64, scale: f64| {
             if x.is_finite() {
                 ((lo - x).max(x - hi)).max(0.) / scale
@@ -927,16 +1029,20 @@ impl OperatingPoints {
         // flow on their union are exactly the extrema on the full head range.
         // For fixed-speed pumps, the characteristic determines flow from head.
         let mut head_ranges =
-            vec![vec![(f64::INFINITY, f64::NEG_INFINITY); p.case().prices.len()]; s.units.len()];
+            vec![
+                vec![(f64::INFINITY, f64::NEG_INFINITY, 0, 0); p.case().prices.len()];
+                s.units.len()
+            ];
         let pressure = crate::hydraulics::PressureSystems::new(p);
-        for point in &self.points {
+        for (i, point) in self.points.iter().enumerate() {
+            let mut excess: f64 = 0.;
             let t = point.interval;
             let operating_t = p.mesh.interval[t];
             let volume: Vec<_> = schedule
                 .storage
                 .iter()
                 .enumerate()
-                .map(|(r, v)| point.volume(r, v, &columns))
+                .map(|(r, v)| point.volume(r, v, columns))
                 .collect();
             let state = pressure.evaluate(&controls, t, &volume, &point.groups, None)?;
             let power: Vec<_> = s
@@ -976,8 +1082,14 @@ impl OperatingPoints {
                 if on {
                     let h = crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow);
                     let range = &mut head_ranges[g][operating_t];
-                    range.0 = range.0.min(h);
-                    range.1 = range.1.max(h);
+                    if h < range.0 {
+                        range.0 = h;
+                        range.2 = i;
+                    }
+                    if h > range.1 {
+                        range.1 = h;
+                        range.3 = i;
+                    }
                     excess = excess
                         .max((-q * h).max(0.) / (u.flow.max.max(1.) * 100.))
                         .max(violation(h, u.head.min, u.head.max, 100.))
@@ -1063,10 +1175,11 @@ impl OperatingPoints {
                     100.,
                 ));
             }
+            residuals[i] = excess;
         }
         for (g, u) in s.units.iter().enumerate() {
             let unit = Arc::new(u.clone());
-            for (operating_t, &(lo, hi)) in head_ranges[g].iter().enumerate() {
+            for (operating_t, &(lo, hi, i, j)) in head_ranges[g].iter().enumerate() {
                 if lo > hi {
                     continue;
                 }
@@ -1080,8 +1193,9 @@ impl OperatingPoints {
                     flow: limits.flow,
                 };
                 let span = envelope.range(q, lo, hi);
-                excess = excess
-                    .max(span.efficiency.max(0.))
+                let mut excess = span
+                    .efficiency
+                    .max(0.)
                     .max(span.flow.max(0.) / u.flow.max.max(1.));
                 for h in [span.at_upper, span.at_lower] {
                     let q = u
@@ -1096,8 +1210,30 @@ impl OperatingPoints {
                         u.power.max.max(1.),
                     ));
                 }
+                // The interval envelope is determined by these two head
+                // extrema. Add both so its full head span is constrained.
+                residuals[i] = residuals[i].max(excess);
+                residuals[j] = residuals[j].max(excess);
             }
         }
-        Ok(excess)
+        Ok(residuals)
     }
+}
+
+fn observation_columns(p: &SchedulingProblem<'_>, schedule: &Schedule) -> Vec<f64> {
+    let mut columns: Vec<_> = schedule
+        .unit_flow
+        .iter()
+        .flatten()
+        .copied()
+        .chain(schedule.tunnel_flow.iter().flatten().copied())
+        .chain(
+            p.routing
+                .outlets
+                .iter()
+                .flat_map(|&e| schedule.river_withdrawal[e].iter().copied()),
+        )
+        .collect();
+    p.routing.complete_columns(&mut columns);
+    columns
 }

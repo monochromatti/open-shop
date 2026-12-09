@@ -1391,8 +1391,25 @@ $ overline(P)_(g j) = frac(sum_(k in cal(K)_j) Delta tau_k P_(g k), T_(j+1)-T_j)
 
 Here the power cells are intersections of the two endpoint partitions, and
 arrival volumes use the receiving partition (the emitting partition for
-terminal reach observations). Power schedules and scheduling
-ramps use these interval means. A capacity
+terminal reach observations).
+
+For a generator without a power-dependent electrical efficiency curve,
+electrical power is an explicit function of discharge and net head. If
+there are no local reserve-activation equations requiring individual cell
+powers, eliminate the latter and impose one work equation per operating
+interval:
+
+$ (T_(j+1)-T_j) overline(P)_(g j)
+  = sum_(k in cal(K)_j) Delta tau_k gamma q_(g k) h_(g k)
+     eta_g(q_(g k),h_(g k)). $
+
+This still integrates nonlinear conversion on every hydraulic cell; it
+does not replace the mean of the powers by the power at the mean head.
+The cellwise power restrictions remain inequalities on the same work
+expression. If bounds on discharge, head and efficiency already imply
+these restrictions, no additional inequalities are needed.
+
+Power schedules and scheduling ramps use the interval means. A capacity
 limit needs a different check: power calculated from the interval head can be
 below the limit even when instantaneous power exceeds it. At each hydraulic
 vertex, prescribe reservoir levels $Z_i(V_i)$ and solve the tunnel pressure laws,
@@ -1435,7 +1452,20 @@ interval is the interval from its smallest to its largest observed head.
 For held discharge, evaluate each machine's range limits once on this interval;
 for fixed-speed pumps use the head-dependent discharge characteristic.
 Plant aggregate limits are still evaluated at the individual observations.
-Recalculate crossings after controls change. Finer hydraulic replay
+In the nonlinear program, retain the instantaneous power variable only when
+an aggregate limit requires it. Otherwise the equivalent shaft-power bounds
+for generation, or the two work inequalities for pumping, suffice.
+
+Initially enforce pressure observations at operating boundaries and predicted
+level-law crossings rather than at every fine hydraulic vertex. Reconstruct
+the complete pressure trajectory after each solve. If a pointwise restriction
+is violated, add the corresponding observation; if a head-span restriction
+is violated, add the two observations attaining its extreme heads. All
+previously added observations are retained during this sequence. The
+optimization thus solves a succession of finite-dimensional
+relaxations, while acceptance tests the full observation set and the
+independently refined trajectory. Recalculate crossings after controls
+change. Finer hydraulic replay
 checks additional pressure states; it does not constitute a proof of all
 continuous-time limits. Level-range restrictions include interior
 vertices. Transition and gate-motion costs are counted on operating decisions.
@@ -1498,7 +1528,7 @@ semi-infinite optimal control~@potschka. Pressure-limit observations at
 storage-table and outlet-head crossings remain algebraic evaluations rather
 than time advances. Neither operation adds control decisions.
 
-When refinement requires a nonlinear repair, keep every physical constraint and
+When refinement requires a nonlinear repair, retain the original physical restrictions and
 guide the search toward the preceding water plan. With starting flows $q^0$ and
 $R^0$ and the common numerical discharge scale $Q_*$, use the repair objective
 
@@ -1515,8 +1545,15 @@ mesh refinement is also central to the optimal-control
 method of Banihashemi and Kaya~@banihashemi; here both phases use the same local
 nonlinear solver. We do not claim their convergence results for this nonconvex
 model. Recheck accuracy after controls change, and retain the best independently
-accepted schedule if a later solve fails or exhausts its budget. The mesh stays
-fixed during each nonlinear solve.
+accepted schedule if a later solve fails or exhausts its budget. For a
+previously refined partition, begin a new optimization by merging neighboring
+cells in pairs within each operating interval. Reconstruct on finer partitions
+as required by the error and physical feasibility tests. If the revenue-optimized
+controls remain feasible during this refinement, no further optimization
+is necessary for acceptance; a repair that changes controls resumes revenue
+optimization. This trades some local optimality for a smaller nonlinear
+program without changing the physical tolerances. The mesh stays fixed during
+each nonlinear solve.
 
 The discrete-gradient chain rule removes artificial storage-cycle work.
 For direct internal transfers, multiply each node balance by its own interval

@@ -274,6 +274,29 @@ fn optimization_respects_instantaneous_power_as_well_as_interval_average_power()
 }
 
 #[test]
+fn electrical_efficiency_does_not_hide_an_instantaneous_power_limit() {
+    let mut case = pressure_loop();
+    let unit = &mut case.system.units[0];
+    unit.power.max = 12.;
+    unit.generator_efficiency_curve =
+        Some(TableCurve::new(vec![0., 12.], vec![0.85, 0.96]).unwrap());
+    case.commitment.insert("Unit".into(), vec![true; 2]);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let result = problem
+        .solve(&SolveOptions {
+            time_limit: 5.,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    let q = result.controls().unwrap().unit_flow[0][0];
+    let initial_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
+    let peak = case.system.units[0].power(q, initial_head).unwrap();
+    assert!((peak - 12.).abs() < 1e-5, "{peak}");
+    assert!(result.unit_power[0][0] < peak - 0.1);
+}
+
+#[test]
 fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
     let mut case = pressure_loop();
     case.system.junctions.clear();

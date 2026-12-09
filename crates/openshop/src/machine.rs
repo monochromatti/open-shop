@@ -317,6 +317,11 @@ pub(crate) fn power_per_discharge_bounds(u: &Unit, flow: Bounds, head: Bounds) -
     }
 }
 
+/// Mechanical power delivered to a generator shaft (MW).
+pub(crate) fn shaft_power<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, h: D) -> D {
+    q * h * 0.00981 * hydraulic_efficiency(u, q, h)
+}
+
 /// Power and flow are positive magnitudes. Pumping adds work to the water;
 /// generation extracts work. No reciprocal efficiency occurs in this residual.
 pub(crate) fn power_balance<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, h: D, p: D) -> D {

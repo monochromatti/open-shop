@@ -23,10 +23,33 @@ pub(crate) struct HeadEnvelope {
     pub flow: Bounds,
 }
 
+/// Restrictions not implied by the declared flow and head box. Computed once
+/// from the calibration, independent of the hydraulic mesh.
+#[derive(Clone, Copy)]
+pub(crate) struct MachineDomain {
+    pub head_span_required: [bool; 4],
+    pub flow_envelope_required: [bool; 2],
+    pub efficiency_bounds: Bounds,
+}
+
+impl MachineDomain {
+    /// For generating machines shaft power is rho*g*q*h*eta. The
+    /// nonnegative work restriction allows a zero lower head bound even
+    /// when the declared head box includes negative values.
+    pub fn shaft_power_bounds(self, flow: Bounds, head: Bounds) -> Bounds {
+        let lower = [flow.min, head.min.max(0.), self.efficiency_bounds.min]
+            .into_iter()
+            .fold(0.00981_f64.next_down(), |a, b| (a * b).next_down().max(0.));
+        let upper = [flow.max, head.max.max(0.), self.efficiency_bounds.max]
+            .into_iter()
+            .fold(0.00981_f64.next_up(), |a, b| (a * b).next_up());
+        Bounds::new(lower, upper)
+    }
+}
 /// Retain only head-span inequalities not already implied by the endpoint
 /// equations and bounds. Polynomial ranges cover the complete declared box,
 /// including original calibration cells and explicit extrapolation segments.
-pub(crate) fn required_constraints(u: &Unit) -> [bool; 4] {
+pub(crate) fn required_constraints(u: &Unit) -> MachineDomain {
     let (mut emin, mut emax, mut increasing) = (f64::INFINITY, f64::NEG_INFINITY, true);
     let monotone = |values: Vec<f64>| {
         values.windows(2).all(|v| v[0] <= v[1]) || values.windows(2).all(|v| v[0] >= v[1])
@@ -148,12 +171,39 @@ pub(crate) fn required_constraints(u: &Unit) -> [bool; 4] {
     }
     let guard = 128. * f64::EPSILON * emin.abs().max(emax.abs()).max(1.);
     let efficiency_bounded = emin > u.minimum_efficiency + guard && emax < 1. - guard;
-    [
-        !increasing,
-        !increasing,
-        !efficiency_bounded,
-        !flow_monotone,
-    ]
+    // The table's discharge envelope is piecewise affine in head. Its
+    // interior knots and the declared head endpoints suffice to establish
+    // whether the ordinary discharge bounds imply either side everywhere.
+    let flow = match &u.efficiency {
+        Efficiency::Table(table) => {
+            let heads = || {
+                table
+                    .heads()
+                    .iter()
+                    .copied()
+                    .filter(|&h| u.head.min < h && h < u.head.max)
+                    .chain([u.head.min, u.head.max])
+            };
+            [
+                heads().any(|h| table.envelope_data(h, false).value > u.flow.min),
+                heads().any(|h| table.envelope_data(h, true).value < u.flow.max),
+            ]
+        }
+        _ => [false; 2],
+    };
+    MachineDomain {
+        head_span_required: [
+            !increasing,
+            !increasing,
+            !efficiency_bounded,
+            !flow_monotone && (u.pump_characteristic.is_some() || flow.iter().any(|&v| v)),
+        ],
+        flow_envelope_required: flow,
+        efficiency_bounds: Bounds::new(
+            (emin - guard).max(u.minimum_efficiency),
+            (emax + guard).min(1.),
+        ),
+    }
 }
 pub(crate) struct HeadRange<D> {
     pub upper: D,

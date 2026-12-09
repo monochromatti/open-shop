@@ -200,8 +200,27 @@ pub(crate) fn build_dispatch(
         .collect();
     variable!(m,ht_flat[k in 0..npt.iter().sum::<usize>()]);
     let ht = rows(&npt, |k| ht_flat[[k]]);
-    variable!(m,pt_flat[k in 0..npt.iter().sum::<usize>()]);
-    let pt = rows(&npt, |k| pt_flat[[k]]);
+    // Electrical power is needed at the operating resolution, except
+    // for local reserve activation or an implicit electrical conversion.
+    // Sum the shaft work directly into one mean-power equation per interval.
+    let mean_power: Vec<_> = s
+        .units
+        .iter()
+        .enumerate()
+        .map(|(g, u)| {
+            npt[g] > nc
+                && problem.reserves.groups.is_empty()
+                && u.mode == crate::UnitMode::Generate
+                && u.generator_efficiency_curve.is_none()
+        })
+        .collect();
+    let npower: Vec<_> = npt
+        .iter()
+        .zip(&mean_power)
+        .map(|(&n, &mean)| if mean { nc } else { n })
+        .collect();
+    variable!(m,pt_flat[k in 0..npower.iter().sum::<usize>()]);
+    let pt = rows(&npower, |k| pt_flat[[k]]);
     let machines: Vec<_> = s.units.iter().cloned().map(std::sync::Arc::new).collect();
     let curved_plants: Vec<_> = s
         .plants
@@ -945,6 +964,8 @@ pub(crate) fn build_dispatch(
     for (i, u) in s.units.iter().enumerate() {
         deadline.check()?;
         let mesh = layout.plant(topology.unit_plants[i]);
+        let mut energy = Vec::new();
+        let mut initial_power = 0.;
         let (source, target) = topology.unit_nodes[i];
         let mut powers = Vec::new();
         let mut flows = Vec::new();
@@ -1039,9 +1060,15 @@ pub(crate) fn build_dispatch(
                 }
             }
             let scale = u.power.max.max(1.);
+            let operating_t = mesh.interval[t];
+            let power_var = pt[i][if mean_power[i] { operating_t } else { t }];
             if on {
                 m.set_bounds(ht[i][t], u.head.min / 100., u.head.max / 100.)?;
-                m.set_bounds(pt[i][t], limits.power.min / scale, limits.power.max / scale)?;
+                m.set_bounds(
+                    power_var,
+                    limits.power.min / scale,
+                    limits.power.max / scale,
+                )?;
                 let upstream = start.map_or(initial_head[source], |p| {
                     p.head[source][layout.node(source).cell_at(mesh.grid[t])]
                 });
@@ -1077,30 +1104,72 @@ pub(crate) fn build_dispatch(
                 } else {
                     (u.power.min + u.power.max) / 2.
                 };
-                m.set_initial(pt[i][t], p0 / scale)?;
+
                 constraint!(m, ht[i][t] - net_head / 100. == 0.);
                 if u.head.min < 0. {
                     constraint!(m, flow * ht[i][t] / unit_scale[i] >= 0.);
                 }
-                laws.extend(crate::constitutive::Equation::production(
-                    machines[i].clone(),
-                    crate::river::LinearForm::variable(
-                        q[i][layout.unit_flow(i).cell_at(mesh.grid[t])]
-                            .var_id()
-                            .unwrap()
-                            .index(),
-                        unit_scale[i],
-                    ),
-                    crate::river::LinearForm::variable(ht[i][t].var_id().unwrap().index(), 100.),
-                    crate::river::LinearForm::variable(pt[i][t].var_id().unwrap().index(), scale),
+                let q_form = crate::river::LinearForm::variable(
+                    q[i][layout.unit_flow(i).cell_at(mesh.grid[t])]
+                        .var_id()
+                        .unwrap()
+                        .index(),
                     unit_scale[i],
-                    scale,
-                ));
+                );
+                let h_form =
+                    crate::river::LinearForm::variable(ht[i][t].var_id().unwrap().index(), 100.);
+                if mean_power[i] {
+                    laws.extend(crate::constitutive::Equation::power_limits(
+                        machines[i].clone(),
+                        q_form.clone(),
+                        h_form.clone(),
+                        limits,
+                        operating.machine_domains[i],
+                    ));
+                    let weight = mesh.dt[t] / mesh.duration[operating_t] / scale;
+                    energy.push(crate::constitutive::Term {
+                        function: crate::constitutive::PhysicalFunction::ShaftPower(
+                            machines[i].clone(),
+                        ),
+                        inputs: [q_form, h_form, Default::default()],
+                        weight,
+                    });
+                    initial_power += p0 * weight;
+                    if t + 1 == mesh.cells[operating_t].end {
+                        m.set_initial(
+                            power_var,
+                            initial_power.clamp(limits.power.min / scale, limits.power.max / scale),
+                        )?;
+                        laws.push(crate::constitutive::Equation {
+                            linear: crate::river::LinearForm::variable(
+                                power_var.var_id().unwrap().index(),
+                                -1.,
+                            ),
+                            terms: std::mem::take(&mut energy),
+                            bounds: crate::Bounds::new(0., 0.),
+                        });
+                        initial_power = 0.;
+                    }
+                } else {
+                    m.set_initial(power_var, p0 / scale)?;
+                    laws.extend(crate::constitutive::Equation::production(
+                        machines[i].clone(),
+                        q_form,
+                        h_form,
+                        crate::river::LinearForm::variable(
+                            power_var.var_id().unwrap().index(),
+                            scale,
+                        ),
+                        unit_scale[i],
+                        scale,
+                        operating.machine_domains[i],
+                    ));
+                }
             } else {
                 m.fix(ht[i][t], 0.)?;
-                m.fix(pt[i][t], 0.)?;
+                m.fix(power_var, 0.)?;
             }
-            let power: Expr<'_> = (pt[i][t] * scale).into();
+            let power: Expr<'_> = (power_var * scale).into();
             powers.push(power);
             flows.push(flow);
             revenue = revenue

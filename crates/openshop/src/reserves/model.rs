@@ -382,6 +382,7 @@ pub(crate) fn constrain_hydraulics<'a>(
                         linear_form(model, power)?,
                         scale,
                         unit.power.max.max(1.),
+                        problem.operating.machine_domains[g],
                     ));
                     total = total + flow;
                     change = change + delta;

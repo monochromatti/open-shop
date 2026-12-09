@@ -66,6 +66,21 @@ impl TimeDiscretization {
             duration: operating.windows(2).map(|w| w[1] - w[0]).collect(),
         })
     }
+    /// Merge pairs of neighboring numerical cells without removing any
+    /// operating boundary. Controls retain exactly their original intervals.
+    pub fn coarsened_grid(&self) -> Vec<f64> {
+        let mut grid = vec![self.grid[0]];
+        for cells in &self.cells {
+            grid.extend(
+                (cells.start + 2..cells.end)
+                    .step_by(2)
+                    .map(|i| self.grid[i]),
+            );
+            grid.push(self.grid[cells.end]);
+        }
+        grid
+    }
+
     pub fn cell_at(&self, time: f64) -> usize {
         self.grid
             .partition_point(|&t| t <= time)
