@@ -40,11 +40,12 @@ impl LevelEquations {
     pub fn new(
         case: &ScheduleCase,
         routing: &Routing,
-        mesh: &crate::time_discretization::TimeDiscretization,
+        layout: &crate::time_discretization::HydraulicLayout,
     ) -> Result<Self, Error> {
         let mut bands = Vec::new();
         let (start, end) = (case.grid[0], *case.grid.last().unwrap());
         for (i, r) in case.system.reservoirs.iter().enumerate() {
+            let mesh = layout.node(i);
             let invalid = |message: &str| Error::Input(format!("{}: {message}", r.name));
             if let Some(h) = &r.operation.history {
                 if h.times.is_empty()
@@ -204,7 +205,7 @@ impl LevelEquations {
         &self,
         case: &ScheduleCase,
         paths: &[crate::river::StoragePath],
-        events: &mut Vec<f64>,
+        events: &mut Vec<(usize, f64)>,
     ) -> f64 {
         let mut residual = 0_f64;
         for band in &self.bands {
@@ -238,7 +239,12 @@ impl LevelEquations {
             }
             let excess = (high.1 - low.1 - band.max_change).max(0.) / 100.;
             if excess > 1e-7 {
-                events.extend([low.0, high.0].into_iter().flatten());
+                events.extend(
+                    [low.0, high.0]
+                        .into_iter()
+                        .flatten()
+                        .map(|t| (band.reservoir, t)),
+                );
             }
             residual = residual.max(excess);
         }
@@ -291,7 +297,9 @@ mod tests {
         let mesh =
             crate::time_discretization::TimeDiscretization::new(&c.grid, &[0., 0.5, 1.]).unwrap();
         let routing = Routing::new(&c, &topology, &operating, &mesh, c.transport_substeps).unwrap();
-        let equations = LevelEquations::new(&c, &routing, &mesh).unwrap();
+        let layout =
+            crate::time_discretization::HydraulicLayout::common(&c, &topology, &mesh).unwrap();
+        let equations = LevelEquations::new(&c, &routing, &layout).unwrap();
         assert!(equations.residual(&c, &[vec![5e5, 6e5, 5e5]], &[]) > 0.);
         assert_eq!(equations.residual(&c, &[vec![5e5, 5e5, 5e5]], &[]), 0.);
     }

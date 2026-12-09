@@ -138,6 +138,15 @@ theorem window_partition (primitive : ℕ → ℝ) (n : ℕ) :
   | zero => simp
   | succ n ih => rw [Finset.sum_range_succ,ih]; ring
 
+/-- Two observation partitions of the same cumulative arrival primitive
+    give the same total volume if they share the initial and final values.
+    No matching interior time vertices are required. -/
+theorem nonconforming_window_partition (left right : ℕ → ℝ) (n m : ℕ)
+    (start : left 0 = right 0) (finish : left n = right m) :
+    (∑ k ∈ Finset.range n, (left (k+1)-left k)) =
+    ∑ k ∈ Finset.range m, (right (k+1)-right k) := by
+  rw [window_partition, window_partition, start, finish]
+
 /-- Anchored integral recurrences uniquely recover the explicit finite sum.
 The increments may be nonlinear reference flows evaluated at any fixed point. -/
 theorem anchored_reference_integral (primitive increment : ℕ → ℝ)

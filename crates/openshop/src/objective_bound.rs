@@ -72,9 +72,10 @@ impl ObjectiveBound {
 }
 
 impl SchedulingProblem<'_> {
-    /// Bound the objective on the supplied schedule's hydraulic and routing
-    /// grids. Reconstruct its controls on those grids to establish the feasible
-    /// value. The bound concerns the finite model and uses solver tolerances.
+    /// Bound the objective on a common refinement of the supplied schedule's
+    /// hydraulic partitions. Reconstruct its controls on that common grid to
+    /// establish the feasible value. The bound concerns this finite model,
+    /// not a different local-grid model or the continuous-time problem.
     /// The time limit in seconds applies to the SCIP solve.
     pub fn objective_bound(
         &self,
@@ -345,8 +346,6 @@ impl SchedulingProblem<'_> {
                 &all_on,
                 &plant_states,
                 &all_power,
-                &mesh.grid,
-                &mesh.interval,
                 zero,
             );
             value = value + reserve.value;

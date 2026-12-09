@@ -54,7 +54,11 @@ impl SchedulingProblem<'_> {
                 "restart schedule has a different operating grid".into(),
             ));
         }
-        let problem = self.on_mesh(&schedule.grid, schedule.transport_substeps)?;
+        let problem = self.on_time_before(
+            &schedule.time,
+            schedule.transport_substeps,
+            crate::deadline::Deadline::default(),
+        )?;
         let controls = problem.held_controls(schedule, &problem.mesh)?;
         let deadline = crate::deadline::Deadline::default();
         let physical = problem.reconstruct_before(&controls, deadline)?;
@@ -64,7 +68,6 @@ impl SchedulingProblem<'_> {
             ));
         }
         let mesh = &problem.mesh;
-        let vertex = mesh.vertices[edge];
         let previous = edge - 1;
         let duration = mesh.duration[previous];
         let mut next = original.clone();
@@ -92,7 +95,7 @@ impl SchedulingProblem<'_> {
             Some(
                 problem
                     .routing
-                    .storage_paths(original, mesh, &physical, deadline)?,
+                    .storage_paths(original, &problem.layout, &physical, deadline)?,
             )
         } else {
             None
@@ -105,7 +108,7 @@ impl SchedulingProblem<'_> {
             ));
         }
         for (r, reservoir) in next.system.reservoirs.iter_mut().enumerate() {
-            let storage = physical.storage[r][vertex];
+            let storage = physical.storage[r][problem.layout.node(r).vertices[edge]];
             let bounds = problem.operating.reservoirs[r].storage[edge];
             let bounded = storage.clamp(bounds.min, bounds.max);
             // Restart validation uses closed bounds. Normalize arithmetic
@@ -151,8 +154,23 @@ impl SchedulingProblem<'_> {
             }
         }
 
-        let unit_flow = mesh.means(&physical.unit_flow, 0.)?;
-        let unit_power = mesh.means(&physical.unit_power, 0.)?;
+        let unit_flow = physical
+            .unit_flow
+            .iter()
+            .enumerate()
+            .map(|(g, row)| problem.layout.unit_flow(g).mean_row(row, 0.))
+            .collect::<Result<Vec<_>, _>>()?;
+        let unit_power = physical
+            .unit_power
+            .iter()
+            .enumerate()
+            .map(|(g, row)| {
+                problem
+                    .layout
+                    .plant(problem.topology.unit_plants[g])
+                    .mean_row(row, 0.)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         for (g, unit) in next.system.units.iter_mut().enumerate() {
             let op = &mut unit.operation;
             (op.initial_on, op.initial_duration) = state_at(
@@ -221,7 +239,12 @@ impl SchedulingProblem<'_> {
             }
         }
 
-        let releases = mesh.means(&physical.river_release, 0.)?;
+        let releases = physical
+            .river_release
+            .iter()
+            .enumerate()
+            .map(|(e, row)| problem.layout.river_arrival(e).mean_row(row, 0.))
+            .collect::<Result<Vec<_>, _>>()?;
         for (r, river) in next.system.rivers.iter_mut().enumerate() {
             let op = &mut river.operation;
             if matches!(op.arrival_policy, crate::ArrivalPolicy::Pointwise) {

@@ -123,8 +123,21 @@ impl ReserveData {
         let nt = case.prices.len();
         let market = self.market_assessment(case, &capacity)?;
         let mut error = market.violation;
-        let mut activated = [schedule.unit_flow.clone(), schedule.unit_flow.clone()];
-        let mesh = &problem.mesh;
+        let layout = &problem.layout;
+        let flow: Vec<Vec<_>> = schedule
+            .unit_flow
+            .iter()
+            .enumerate()
+            .map(|(g, row)| {
+                let mesh = layout.plant(problem.topology.unit_plants[g]);
+                mesh.grid[..mesh.dt.len()]
+                    .iter()
+                    .map(|&time| row[layout.unit_flow(g).cell_at(time)])
+                    .collect()
+            })
+            .collect();
+        let mut activated = [flow.clone(), flow.clone()];
+        let controls = schedule.controls()?;
         let s = &case.system;
         for (d, allocation) in [&capacity.up, &capacity.down].into_iter().enumerate() {
             let mut power = vec![vec![0.; nt]; s.units.len()];
@@ -134,7 +147,7 @@ impl ReserveData {
                 for j in 0..nt {
                     for (i, &g) in group.units.iter().enumerate() {
                         let reserve = allocation[k][i][j];
-                        let on = schedule.commitment[g][mesh.cells[j].start];
+                        let on = controls.commitment[g][j];
                         let rating = s.units[g].power.max;
                         let capacity = if self.available[g][j] && on {
                             rating
@@ -158,6 +171,7 @@ impl ReserveData {
                 let Some(hours) = self.response_hours[p] else {
                     continue;
                 };
+                let mesh = layout.plant(p);
                 let plant = &s.plants[p];
                 let (source, target) = problem.topology.unit_nodes[members[0]];
                 let station = Object::Plant(plant.name.clone());
@@ -173,13 +187,13 @@ impl ReserveData {
                     let power_rates = [Attribute::PowerRampUp, Attribute::PowerRampDown];
                     let flow_rates = [Attribute::FlowRampUp, Attribute::FlowRampDown];
                     for &g in members {
-                        if !schedule.commitment[g][t] {
+                        if !controls.commitment[g][j] {
                             continue;
                         }
                         let unit = &s.units[g];
                         let limits = &problem.operating.units[g][j];
                         let object = Object::Unit(unit.name.clone());
-                        let q = schedule.unit_flow[g][t];
+                        let q = flow[g][t];
                         let r = power[g][j];
                         let p = schedule.unit_power[g][t] + sign * r;
                         let response = response_allowance(
@@ -251,9 +265,10 @@ impl ReserveData {
                     ) {
                         error = error.max((delta_power - max) / power_scale);
                     }
-                    let outlet = schedule.head[target][t]
+                    let outlet = schedule.head[target][layout.node(target).cell_at(mesh.grid[t])]
                         .max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
-                    let gross = schedule.head[source][t] - outlet;
+                    let gross =
+                        schedule.head[source][layout.node(source).cell_at(mesh.grid[t])] - outlet;
                     let point = StationResponse {
                         units: units.iter().map(|&g| &s.units[g]).collect(),
                         gross,

@@ -40,7 +40,7 @@ state can still violate an operating limit and is reported accordingly.
 
 Reconstruction reports operating violations;
 it never clips storage or discharge to hide an infeasible control schedule.
-The current reconstruction uses the case's hydraulic intervals. At hydraulic
+Reconstruction solves connected pressure systems on their own hydraulic intervals. At hydraulic
 vertices, river-arrival changes, measured storage-curve crossings and
 outlet-head floor crossings, it also
 solves stationary pressure equations and checks instantaneous machine and tunnel
@@ -60,18 +60,20 @@ Storage and level-window extrema are checked between samples as well.
 These differences estimate numerical convergence, without bounding continuous-time
 error. Both `solve` and `refine` use this comparison to check their results.
 `SolveOptions.time_accuracy` sets the comparison tolerances. When the error
-is too large, the solver adds unresolved storage extrema to the hydraulic grid,
-refines transport quadrature, or uses two half steps to locate the hydraulic
-intervals that need subdivision. It restores feasibility on
-the resulting grid and checks the full trajectory again.
+is too large, the solver adds unresolved storage extrema to the affected local
+partition, refines transport quadrature, or subdivides cells according to
+storage, head, exchange-volume and energy differences in the finer replay.
+Failed implicit steps also reduce the step size in their own pressure system.
+The solver restores feasibility and checks the coupled trajectory again.
 When the first feasible repair gives up revenue, dispatch also checks points
 between the repaired controls and the higher-revenue starting controls. Each
 point must pass hydraulic reconstruction and operating limits. This can
 recover most of the revenue when a small violation near a binding limit
 causes a large change in the initial repair.
 
-`Schedule.grid` contains hydraulic time edges; `Schedule.operating_grid` retains
-the original decision times. `Schedule.transport_substeps` records the transport
+`Schedule.time` records each physical quantity's own time edges; `Schedule.grid`
+is the union of observation times, and `Schedule.operating_grid` retains the
+original decision times. `Schedule.transport_substeps` records the transport
 quadrature resolution per hydraulic step (one for exact fixed-delay routing). Adjustable discharge, gate
 positions and commitments remain held over original intervals. Fixed-speed pump
 flows follow their characteristics on each hydraulic step. Ramps, requested
@@ -137,8 +139,9 @@ interval, and the time factor for converting their deviations into a cost.
 ## Objective bounds
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
-the supplied controls on the schedule's hydraulic grid and transport resolution, then uses
-SCIP to bound the objective at that same resolution. SCIP first solves a linear
+the supplied controls on the common refinement of the schedule's hydraulic
+partitions and its transport resolution, then uses SCIP to bound the objective
+at that common resolution. This is not a bound for the different local-grid model. SCIP first solves a linear
 relaxation with shared reservoir and junction heads. Conservation bounds the
 volumes a reservoir can reach. Linear inequalities limit the pressure drop
 along each tunnel and the power available to each unit. For measured turbines,
@@ -188,7 +191,7 @@ let next = restored.solve(&options)?;
 ```
 
 Serialization saves the remaining inputs, history, and any saved controls,
-hydraulic grid and transport subdivision count. Deserialization rebuilds the numerical problem and rechecks any
+local hydraulic partitions and transport subdivision count. Deserialization rebuilds the numerical problem and rechecks any
 verified plan. Each solve starts a fresh solver session. Use
 `problem.schedule()` to get the schedule eligible for
 another advance. A solve can return an unverified trial. Check its validation
@@ -196,7 +199,7 @@ before using it. Applications can publish a checkpoint as one atomic write to
 durable storage after changing the inputs, advancing, or solving.
 
 Advance is defined at interior operating boundaries. Reconstruction on the
-schedule's hydraulic grid and transport resolution supplies the executed reservoir states,
+schedule's local hydraulic partitions and transport resolution supplies the executed reservoir states,
 interval releases, operating histories and pending gate closure waits. The
 continuation retains absolute
 times and accounts for water already counted by flow observations. With
@@ -552,8 +555,9 @@ observation. The last reference flow is the total minus the others, preserving
 conservation algebraically. Nonlinear derivative assembly only sees the small
 piecewise-quadratic reference-flow functions.
 
-Each reach uses the hydraulic intervals and the shifted release boundaries of
-its incoming fixed-delay reaches. Dispersed arrivals are integrated over these
+Each reach uses the emitting flow partitions and the shifted release boundaries
+of its incoming fixed-delay reaches. The arrival integrals use the receiving reservoir's partition, or the
+emitting partition when there is no receiving reservoir. Dispersed arrivals are integrated over these
 intervals before being passed downstream as mean flows. When needed,
 `ScheduleCase::transport_substeps` subdivides each hydraulic step for transport
 quadrature (default one). This is a resolution, not a second time grid.
@@ -860,20 +864,33 @@ the replayed heads. The reserve qualification budgets persist at restart.
 
 ## Time axes
 
-`Schedule.grid` records hydraulic time edges; storage and river inventory use
-its vertices, and discharge, head and power arrays use its cells.
-`Schedule.operating_grid` records the original decision times.
-`net_power(&case)` returns duration-weighted net power on those operating
-intervals. `schedule.controls()?` extracts held commitments and gate settings,
-with average unit discharges as the corresponding control or fixed-speed-pump
-starting value. It rejects unit switches or gate changes inside an operating
-interval.
+`Schedule.operating_grid` records the decision times. Each physical row has a
+native time partition in `Schedule.time`. Use the following accessors:
+
+| Quantity | Time edges |
+| --- | --- |
+| `storage[r]`, `head[n]` | `schedule.time.node(r)` or `.node(n)` |
+| `unit_flow[g]`, `commitment[g]` | `.unit_flow(g)` |
+| `unit_power[g]`, `unit_head[g]` | `.unit_power(g)` |
+| `plant_flow[p]`, `plant_power[p]` | `.plant(p)` |
+| `tunnel_flow[e]`, `tunnel_opening[e]` | `.tunnel(e)` |
+| `river_withdrawal[r]`, `river_opening[r]` | `.river_withdrawal(r)` |
+| `river_release[r]`, `river_arrival_volume[r]`, `river_storage[r]` | `.river_arrival(r)` |
+
+Storage and river inventory use vertices; rates, power and arrival volumes use
+cells. `Schedule.grid` is the union of hydraulic observation times, not the
+column axis of every row. `net_power(&case)` gives interval-average net power
+on the decision grid. `schedule.controls()?` extracts held commands, with
+average fixed-speed-pump discharge used only as a starting guess.
 
 `HeadGuess` carries its own grid and node-by-interval head values. Its grid must
 span the horizon, and each value must be finite. Reconstruction takes the
 duration-weighted mean of this starting profile over each hydraulic step.
 Returned controls retain the solution's complete head profile and time grid.
 
-The current optimization and reconstruction still use the input grid for
-hydraulic steps. The separate axes and projection operators support adaptive integration.
-Automatic refinement remains to be implemented.
+Pressure-connected reservoirs, junctions, tunnels, level-difference channels
+and fixed-speed pumps share a partition. Held adjustable discharges do not
+couple instantaneous pressure equations. River feedback cycles share a
+partition, and machine energy uses the intersections of its endpoint cells.
+Automatic refinement operates on these local partitions; all water volumes
+and operating decisions remain coupled in one nonlinear optimization.

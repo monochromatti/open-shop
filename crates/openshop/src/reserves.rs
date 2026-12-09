@@ -82,7 +82,7 @@ pub struct ReserveCapacity {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReserveSchedule {
     pub capacity: ReserveCapacity,
-    /// Activated discharges in m³/s, indexed by unit and hydraulic cell.
+    /// Activated discharges in m³/s, indexed by unit and its plant's pressure-overlap cell.
     pub up_flow: Vec<Vec<f64>>,
     pub down_flow: Vec<Vec<f64>>,
     /// Minimum unserved capacity in MW, by group and operating interval.
