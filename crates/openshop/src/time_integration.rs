@@ -161,6 +161,7 @@ impl TimeIntegrationError {
 }
 
 pub(crate) struct TimeRefinement {
+    pub hydraulic_defect: f64,
     pub transport_defect: f64,
     /// Storage extrema and head interpolation defects not resolved by the mesh.
     pub events: Vec<(usize, f64)>,
@@ -323,6 +324,7 @@ impl SchedulingProblem<'_> {
         coarse: &Schedule,
         fine: &Schedule,
         accuracy: &TimeAccuracy,
+        hydraulic_defect: f64,
         deadline: Deadline,
     ) -> Result<Vec<Vec<f64>>, Error> {
         use crate::time_discretization::TimeDiscretization;
@@ -383,10 +385,7 @@ impl SchedulingProblem<'_> {
                 }
             }
         }
-        let ratio = coarse
-            .time_error
-            .as_ref()
-            .map_or(2., |e| e.normalized_max.max(2.));
+        let ratio = hydraulic_defect.max(2.);
         let target = remaining / ratio.powi(2);
         while remaining > target {
             let Some((priority, c, t)) = priorities.pop() else {
@@ -441,7 +440,13 @@ impl SchedulingProblem<'_> {
                 substeps = refine_transport(substeps)?;
                 old.clone()
             } else {
-                self.refined_components(coarse, fine, accuracy, deadline)?
+                self.refined_components(
+                    coarse,
+                    fine,
+                    accuracy,
+                    refinement.hydraulic_defect,
+                    deadline,
+                )?
             }
         } else {
             old.iter().map(|g| bisect(g)).collect()
@@ -639,6 +644,7 @@ impl SchedulingProblem<'_> {
         )?;
         let mut error = TimeIntegrationError::between(self.case(), schedule, &replay, accuracy)?;
         let mut refinement = TimeRefinement {
+            hydraulic_defect: error.normalized_max,
             transport_defect: 0.,
             events: Vec::new(),
         };
@@ -669,6 +675,10 @@ impl SchedulingProblem<'_> {
                 .reconstruct_before(&controls, deadline)?;
             let mut transport_error =
                 TimeIntegrationError::between(self.case(), schedule, &transport, accuracy)?;
+            // Keep the independent transport projection difference separate
+            // from bound excursions on a storage path. Only the former can
+            // be reduced by changing transport quadrature.
+            refinement.transport_defect = transport_error.normalized_max;
             coarse.as_ref().unwrap_or(self).storage_path_error(
                 schedule,
                 accuracy,
@@ -676,7 +686,6 @@ impl SchedulingProblem<'_> {
                 &mut refinement.events,
                 deadline,
             )?;
-            refinement.transport_defect = transport_error.normalized_max;
             for (a, b) in error
                 .storage_difference
                 .iter_mut()
@@ -719,6 +728,72 @@ impl SchedulingProblem<'_> {
 mod tests {
     use super::*;
     use crate::*;
+
+    #[test]
+    fn physical_storage_violation_is_not_transport_quadrature_error() {
+        let system = HydroSystem {
+            reservoirs: vec![Reservoir {
+                name: "Lake".into(),
+                storage: Bounds::new(0., 1000.),
+                initial_storage: 900.,
+                level: StorageCurve::Polynomial {
+                    reference_volume: 0.,
+                    elevation: 100.,
+                    slope: 0.,
+                    curvature: 0.,
+                },
+                water_value: 0.,
+                operation: Default::default(),
+            }],
+            boundaries: vec![Boundary {
+                name: "Sea".into(),
+                head: 0.,
+            }],
+            rivers: vec![River {
+                name: "Reach".into(),
+                source: "Lake".into(),
+                target: "Sea".into(),
+                capacity: 10.,
+                law: RiverLaw::Controlled,
+                gate: Bounds::new(0., 0.),
+                operation: Default::default(),
+                transport: RiverTransport::Distributed {
+                    curves: vec![
+                        DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap(),
+                        DelayCurve::new(10., vec![0., 0.5], vec![1.]).unwrap(),
+                    ],
+                },
+                allocation: 1.,
+                inflow: 0.,
+                water_value: 0.,
+                history_grid: vec![],
+                history_release: vec![],
+            }],
+            ..Default::default()
+        };
+        let mut case = ScheduleCase::new(system, vec![0., 1.], vec![0.]);
+        case.inflows.insert("Lake".into(), vec![1.]);
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let controls = Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![],
+            unit_flow: vec![],
+            river_opening: vec![vec![0.]],
+            tunnel_opening: vec![],
+        };
+        let schedule = problem.reconstruct(&controls).unwrap();
+        let (fine, error, refinement) = problem
+            .replay_before(&schedule, &TimeAccuracy::default(), Deadline::default())
+            .unwrap();
+        // The rising storage is integrated exactly on both time grids;
+        // the reservoir is nevertheless overfull, and must not be accepted.
+        assert!(!schedule.validation.feasible && !fine.validation.feasible);
+        assert!(!error.converged());
+        assert!((fine.storage[0].last().unwrap() - 4500.).abs() < 1e-6);
+        assert!(refinement.hydraulic_defect < 1e-7);
+        assert!(refinement.transport_defect < 1e-7);
+    }
 
     #[test]
     fn exact_stationary_replay_and_invalid_numerical_inputs() {

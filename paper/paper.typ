@@ -1465,9 +1465,13 @@ Allocate each additional piece to the cell with the largest gain. Since these
 gains decrease with $n$, the greedy allocation minimizes the number of pieces
 required to attain a target for this separable error model. Limit the change in
 each adaptation and recompute the indicators on the new partitions.
-The local model guides mesh selection, not acceptance. An independent coupled
-replay of the whole horizon still tests numerical convergence and physical
-feasibility.
+The local model guides mesh selection, not acceptance. Use the separately
+measured hydraulic and transport differences to select their respective
+resolutions. A violated storage bound is a physical restriction, not a
+quadrature-error estimate. Its interior extrema enter the hydraulic grid
+rather than increasing the river quadrature merely because a bound was
+violated. An independent coupled replay of the whole horizon still tests
+numerical convergence and physical feasibility.
 
 For a smooth second-order approximation, uniformly halving a fixed mesh gives
 the leading-order relation
