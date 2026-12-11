@@ -3,7 +3,11 @@
 //! The public expression interfaces avoid a text/file round trip and preserve
 //! variable ordering. Linear conservation rows bypass automatic differentiation.
 
+#[cfg(test)]
 mod native;
+pub(crate) mod piqp;
+pub(crate) mod reduce;
+pub(crate) mod sqp;
 
 use std::sync::Arc;
 #[cfg(test)]
@@ -23,7 +27,9 @@ use crate::{Error, SolveOptions, deadline::Deadline};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Backend {
+    #[cfg(test)]
     Ipopt,
+    Sqp,
     #[cfg(test)]
     Pounce,
 }
@@ -80,7 +86,9 @@ pub(crate) fn prepare_before(
     // Native Ipopt uses limited-memory curvature. For an affine input
     // with k nonzero coefficients, exact Hessian assembly can cost O(k²).
     let exact_hessian = match backend {
+        #[cfg(test)]
         Backend::Ipopt => false,
+        Backend::Sqp => true,
         #[cfg(test)]
         Backend::Pounce => true,
     };
@@ -307,7 +315,9 @@ pub(crate) fn solve(
 ) -> Result<NlpSolution, Error> {
     options.validate()?;
     match backend {
+        #[cfg(test)]
         Backend::Ipopt => native::solve(&mut problem, options, termination, physical_feasibility),
+        Backend::Sqp => sqp::solve(&mut problem, options, termination, physical_feasibility),
         #[cfg(test)]
         Backend::Pounce => {
             let mut app = pounce_rs::IpoptApplication::new();
@@ -588,5 +598,95 @@ mod tests {
                 assert!(!solved, "contradictory fixed constraint was accepted");
             }
         }
+    }
+
+    #[test]
+    fn sqp_solves_curved_active_limit_feasibility_and_contradiction_cases() {
+        // 1. Curved active limit: max head + 3 flow + 7 s.t. head + flow^2 <= 4
+        for fixed in [None, Some((0, 1.)), Some((1, 0.))] {
+            let m = Model::new("sqp curved active limit");
+            variable!(m, 0. <= flow <= 4., initial = 0.5);
+            variable!(m, 0. <= head <= 4., initial = 0.5);
+            if let Some((coordinate, value)) = fixed {
+                m.fix(if coordinate == 0 { flow } else { head }, value)
+                    .unwrap();
+            }
+            constraint!(m, head + flow.square() <= 4.);
+            objective!(m, Max, head + 3. * flow + 7.);
+            let point = solve(
+                prepare(&m, vec![], Backend::Sqp).unwrap(),
+                &SolveOptions {
+                    time_limit: 3.,
+                    ..Default::default()
+                },
+                Backend::Sqp,
+                Termination::Optimality,
+                None,
+            )
+            .unwrap();
+            let (q, h) = match fixed {
+                None => (1.5, 1.75),
+                Some((0, _)) => (1., 3.),
+                _ => (2., 0.),
+            };
+            assert!(
+                matches!(point.status, 0 | 1),
+                "sqp status {} for fixed={fixed:?}",
+                point.status
+            );
+            assert!(
+                (point.x[flow.var_id().unwrap().index()] - q).abs() < 1e-5,
+                "flow {} vs {q}",
+                point.x[flow.var_id().unwrap().index()]
+            );
+            assert!(
+                (point.x[head.var_id().unwrap().index()] - h).abs() < 1e-5,
+                "head {} vs {h}",
+                point.x[head.var_id().unwrap().index()]
+            );
+        }
+
+        // 2. Feasibility restoration from infeasible start.
+        let m = Model::new("sqp nearest feasible");
+        variable!(m, 0.1 <= x <= 10., initial = 0.2);
+        variable!(m, 0.1 <= y <= 10., initial = 0.2);
+        constraint!(m, x * y >= 1.);
+        objective!(m, Min, (x - 0.2).square() + (y - 0.2).square());
+        let result = solve(
+            prepare(&m, vec![], Backend::Sqp).unwrap(),
+            &SolveOptions {
+                time_limit: 3.,
+                ..Default::default()
+            },
+            Backend::Sqp,
+            Termination::Feasibility,
+            None,
+        )
+        .unwrap();
+        let a = result.x[x.var_id().unwrap().index()];
+        let b = result.x[y.var_id().unwrap().index()];
+        assert!(a * b >= 1. - 1e-8, "infeasible: {a} * {b} = {}", a * b);
+
+        // 3. Contradictory fixed equipment rejected.
+        let m = Model::new("sqp contradictory fixed");
+        variable!(m, 0. <= x <= 10., initial = 1.);
+        variable!(m, fixed);
+        m.fix(fixed, 3.).unwrap();
+        constraint!(m, fixed >= 3.);
+        constraint!(m, fixed <= 2.);
+        constraint!(m, x + fixed <= 5.);
+        objective!(m, Max, x);
+        let result = solve(
+            prepare(&m, vec![], Backend::Sqp).unwrap(),
+            &SolveOptions {
+                time_limit: 3.,
+                ..Default::default()
+            },
+            Backend::Sqp,
+            Termination::Optimality,
+            None,
+        )
+        .unwrap();
+        assert!(!matches!(result.status, 0 | 1 | 6));
     }
 }

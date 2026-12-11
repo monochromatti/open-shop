@@ -49,7 +49,8 @@ the feasible reservoir and tunnel trajectories during actual reserve activation.
 - Finer replay estimates discretization error by comparing two resolutions.
   Neither passing replay nor a solver success code is a proof of a
   continuous-time error bound.
-- A commitment proposal and an Ipopt stationary point are not global bounds.
+- A commitment proposal and a nonlinear dispatch stationary point are not global
+  bounds.
   The separate objective-bound calculation compares a reconstructed value with
   a numerical SCIP upper bound on a specified common finite time grid.
 

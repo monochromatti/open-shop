@@ -56,7 +56,7 @@ impl<'a> SchedulingProblem<'a> {
         let mesh = self.plan.as_ref().map(|p| (&p.time, p.transport_substeps));
         let result = self
             .problem
-            .solve_with_backend(options, Backend::Ipopt, controls, mesh)?;
+            .solve_with_backend(options, Backend::Sqp, controls, mesh)?;
         self.remember(&result, &options.time_accuracy)?;
         Ok(result)
     }
@@ -72,7 +72,7 @@ impl<'a> SchedulingProblem<'a> {
     ) -> Result<Schedule, Error> {
         let result =
             self.problem
-                .solve_with_backend(options, Backend::Ipopt, Some(controls), None)?;
+                .solve_with_backend(options, Backend::Sqp, Some(controls), None)?;
         self.remember(&result, &options.time_accuracy)?;
         Ok(result)
     }
