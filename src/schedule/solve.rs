@@ -660,16 +660,17 @@ impl PreparedProblem<'_> {
         }
         let mut warm = None;
         let mut last = None;
+        let mut best_feasible: Option<Schedule> = None;
         let mut best_trial: Option<Schedule> = None;
         loop {
             let mut budget = options.clone();
             budget.time_limit -= started.elapsed().as_secs_f64();
             if budget.time_limit <= 0. {
-                return best_trial.or(last).ok_or_else(|| Error::Solver(
+                return best_feasible.or(best_trial).or(last).ok_or_else(|| Error::Solver(
                     "nonlinear dispatch exceeded its time allowance before producing a trial point".into()));
             }
             deadline.check()?;
-            let result = self.dispatch_on_points(
+            let (result, verified) = self.dispatch_on_points(
                 controls.clone(),
                 warm.as_ref().or(start),
                 &points,
@@ -678,6 +679,13 @@ impl PreparedProblem<'_> {
                 objective,
                 deadline,
             )?;
+            if let Some(feasible) = verified
+                && best_feasible
+                    .as_ref()
+                    .is_none_or(|b| feasible.objective > b.objective)
+            {
+                best_feasible = Some(feasible);
+            }
             let tolerance = options.tolerance.max(1e-7);
             if objective == DispatchObjective::Revenue
                 && result.validation.water_balance <= tolerance
@@ -693,13 +701,16 @@ impl PreparedProblem<'_> {
                 best_trial = Some(result.clone());
             }
             if result.validation.feasible {
-                return Ok(result);
+                return Ok(match best_feasible {
+                    Some(b) if b.objective > result.objective => b,
+                    _ => result,
+                });
             }
             if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
-                return Ok(best_trial.unwrap_or(result));
+                return Ok(best_feasible.or(best_trial).unwrap_or(result));
             }
             let Some(refined) = points.with_violations(self, &result)? else {
-                return Ok(best_trial.unwrap_or(result));
+                return Ok(best_feasible.or(best_trial).unwrap_or(result));
             };
             points = refined;
             warm = Some(Proposal::from_schedule(self, &result)?);
@@ -717,7 +728,7 @@ impl PreparedProblem<'_> {
         backend: Backend,
         objective: DispatchObjective,
         deadline: Deadline,
-    ) -> Result<Schedule, Error> {
+    ) -> Result<(Schedule, Option<Schedule>), Error> {
         deadline.check()?;
         let Dispatch { problem, variables } =
             build_dispatch(self, &controls, start, points, objective, backend, deadline)?;
@@ -751,8 +762,9 @@ impl PreparedProblem<'_> {
             }
         };
         let point = nlp::solve(problem, &budget, backend, termination, Some(&mut check))?;
-        let mut schedule = match (verified, termination) {
-            (Some(s), nlp::Termination::Feasibility) => s,
+        let converged = point.status == 0 || point.status == 1;
+        let (mut schedule, fallback) = match (verified, termination) {
+            (Some(s), nlp::Termination::Feasibility) => (s, None),
             (best, _) => {
                 match variables.reconstruct(self, &controls, &point.x, options.tolerance, deadline)
                 {
@@ -760,15 +772,26 @@ impl PreparedProblem<'_> {
                         if s.validation.feasible
                             && best.as_ref().is_none_or(|b| s.objective >= b.objective) =>
                     {
-                        s
+                        (s, None)
                     }
-                    Ok(s) => best.unwrap_or(s),
-                    Err(error) => best.ok_or(error)?,
+                    // When the NLP converged to a higher-revenue point whose
+                    // violation lies outside the current operating-point set,
+                    // expose it so the outer loop can add the missing crossing
+                    // while retaining the verified iterate as a fallback.
+                    Ok(s)
+                        if converged
+                            && termination == nlp::Termination::Optimality
+                            && best.as_ref().is_some_and(|b| s.objective > b.objective) =>
+                    {
+                        (s, best)
+                    }
+                    Ok(s) => (best.unwrap_or(s), None),
+                    Err(error) => (best.ok_or(error)?, None),
                 }
             }
         };
         schedule.solver_status = Some(point.status);
         schedule.iterations = point.iterations;
-        Ok(schedule)
+        Ok((schedule, fallback))
     }
 }

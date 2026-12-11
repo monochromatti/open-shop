@@ -198,15 +198,32 @@ impl Equation {
                 return equations;
             }
             let bounds = Bounds::new(limits.min / power_scale, limits.max / power_scale);
-            equations.push(Self {
-                linear: LinearForm::default(),
-                terms: vec![Term {
-                    function: PhysicalFunction::ShaftPower(unit),
-                    inputs: [flow, head, Default::default()],
-                    weight: 1. / power_scale,
-                }],
-                bounds,
-            });
+            if bounds.min == bounds.max {
+                for range in [
+                    Bounds::new(bounds.min, f64::INFINITY),
+                    Bounds::new(f64::NEG_INFINITY, bounds.max),
+                ] {
+                    equations.push(Self {
+                        linear: LinearForm::default(),
+                        terms: vec![Term {
+                            function: PhysicalFunction::ShaftPower(unit.clone()),
+                            inputs: [flow.clone(), head.clone(), Default::default()],
+                            weight: 1. / power_scale,
+                        }],
+                        bounds: range,
+                    });
+                }
+            } else {
+                equations.push(Self {
+                    linear: LinearForm::default(),
+                    terms: vec![Term {
+                        function: PhysicalFunction::ShaftPower(unit),
+                        inputs: [flow, head, Default::default()],
+                        weight: 1. / power_scale,
+                    }],
+                    bounds,
+                });
+            }
         } else {
             for (power, range) in [
                 (bounds.min, Bounds::new(0., f64::INFINITY)),

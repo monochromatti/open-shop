@@ -203,7 +203,7 @@ impl Affine {
 
 #[derive(Default)]
 struct StepRouting<'a> {
-    transfers: Vec<(&'a crate::river::transport::ReleaseFraction, Affine)>,
+    transfers: Vec<(Option<&'a crate::river::transport::ReleaseFraction>, Affine)>,
     net: Vec<Affine>,
     path: Vec<Vec<(f64, Affine)>>,
 }
@@ -263,7 +263,7 @@ fn restrict_flow<'a>(
     unknowns: &[(usize, usize, f64)],
     dimension: usize,
     resolved: &mut std::collections::BTreeMap<usize, (usize, f64)>,
-    transfers: &mut Vec<(&'a crate::river::transport::ReleaseFraction, Affine)>,
+    transfers: &mut Vec<(Option<&'a crate::river::transport::ReleaseFraction>, Affine)>,
 ) -> Affine {
     let mut local = Affine {
         constant: form.constant,
@@ -281,22 +281,31 @@ fn restrict_flow<'a>(
             let (j, value) = if let Some(&known) = resolved.get(&i) {
                 known
             } else {
-                let transfer = &routing.transfers[i - routing.primary_columns];
-                let q = restrict_flow(
-                    &transfer.flow,
-                    routing,
-                    primary,
-                    unknowns,
-                    dimension,
-                    resolved,
-                    transfers,
-                );
-                let column = if q.coefficients.is_empty() {
-                    (usize::MAX, transfer.fraction.data(q.constant).value)
-                } else {
-                    let j = dimension + transfers.len();
-                    transfers.push((&*transfer.fraction, q));
-                    (j, 0.)
+                let column = match &routing.transfers[i - routing.primary_columns] {
+                    crate::river::TransferEquation::Linear { flow } => {
+                        let q = restrict_flow(
+                            flow, routing, primary, unknowns, dimension, resolved, transfers,
+                        );
+                        if q.coefficients.is_empty() {
+                            (usize::MAX, q.constant)
+                        } else {
+                            let j = dimension + transfers.len();
+                            transfers.push((None, q));
+                            (j, 0.)
+                        }
+                    }
+                    crate::river::TransferEquation::Fraction { flow, fraction, .. } => {
+                        let q = restrict_flow(
+                            flow, routing, primary, unknowns, dimension, resolved, transfers,
+                        );
+                        if q.coefficients.is_empty() {
+                            (usize::MAX, fraction.data(q.constant).value)
+                        } else {
+                            let j = dimension + transfers.len();
+                            transfers.push((Some(&**fraction), q));
+                            (j, 0.)
+                        }
+                    }
                 };
                 resolved.insert(i, column);
                 column
@@ -344,8 +353,14 @@ impl HydraulicStep<'_, '_> {
         w.transfers.clear();
         for (fraction, flow) in &self.routing.transfers {
             let q = flow.value(x, &w.transfers);
-            let d = fraction.data(q.re());
-            w.transfers.push((q - q.re()) * d.gradient[0] + d.value);
+            let value = match fraction {
+                Some(fraction) => {
+                    let d = fraction.data(q.re());
+                    (q - q.re()) * d.gradient[0] + d.value
+                }
+                None => q,
+            };
+            w.transfers.push(value);
         }
         for (i, &r) in domain.reservoirs.iter().enumerate() {
             let reservoir = &s.reservoirs[r];

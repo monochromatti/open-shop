@@ -339,22 +339,37 @@ pub(crate) fn propose(
     });
     let mut partition = zero();
     for (k, e) in routing.transfers.iter().enumerate() {
-        let q0 = e.flow.value(&reference_columns);
-        let d = e.fraction.data(q0);
-        reference_columns.push(d.value);
-        let input = crate::optimization::nlp::linear_expression(&e.flow, &river_columns, zero());
-        // Each reference receives a nonnegative share of the same release.
-        // The last share is eliminated in the routing equations.
-        partition = partition + rf[[k]];
-        if e.partition_end {
-            constraint!(m, partition <= input / flow_scale);
-            partition = zero();
-        }
-        for slope in [0., d.gradient[0]] {
-            let bounds = e.fraction.affine_residual_bounds(slope);
-            let residual = rf[[k]] - input * (slope / flow_scale);
-            constraint!(m, residual >= bounds.min / flow_scale);
-            constraint!(m, residual <= bounds.max / flow_scale);
+        match e {
+            crate::river::TransferEquation::Linear { flow } => {
+                reference_columns.push(flow.value(&reference_columns));
+                let input =
+                    crate::optimization::nlp::linear_expression(flow, &river_columns, zero());
+                constraint!(m, rf[[k]] == input / flow_scale);
+            }
+            crate::river::TransferEquation::Fraction {
+                flow,
+                fraction,
+                partition_end,
+            } => {
+                let q0 = flow.value(&reference_columns);
+                let d = fraction.data(q0);
+                reference_columns.push(d.value);
+                let input =
+                    crate::optimization::nlp::linear_expression(flow, &river_columns, zero());
+                // Each reference receives a nonnegative share of the same release.
+                // The last share is eliminated in the routing equations.
+                partition = partition + rf[[k]];
+                if *partition_end {
+                    constraint!(m, partition <= input / flow_scale);
+                    partition = zero();
+                }
+                for slope in [0., d.gradient[0]] {
+                    let bounds = fraction.affine_residual_bounds(slope);
+                    let residual = rf[[k]] - input * (slope / flow_scale);
+                    constraint!(m, residual >= bounds.min / flow_scale);
+                    constraint!(m, residual <= bounds.max / flow_scale);
+                }
+            }
         }
         river_columns.push((rf[[k]] * flow_scale).into());
     }

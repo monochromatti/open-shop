@@ -552,3 +552,97 @@ fn active_storage_limit_on_a_short_wave_can_be_optimized() {
     assert!(restored.time_error.as_ref().unwrap().converged());
     assert!((restored.objective - schedule.objective).abs() < 1e-6);
 }
+
+#[test]
+fn chained_flow_dependent_distributed_merge_and_fork_conserves_water_and_bounds() {
+    let mut case = network(4);
+    case.grid = vec![0., 1., 2., 3., 4.];
+    case.prices = vec![10., 40., 80., 30.];
+    case.operations.clear();
+    let mut upper_b = case.system.reservoirs[0].clone();
+    upper_b.name = "Lake B".into();
+    let mut forebay = case.system.reservoirs[0].clone();
+    forebay.name = "Forebay".into();
+    forebay.storage = Bounds::new(0., 80_000.);
+    forebay.initial_storage = 40_000.;
+    forebay.water_value = 0.01;
+    forebay.level = StorageCurve::Table(
+        TableCurve::new(vec![0., 40_000., 80_000.], vec![100., 102., 104.]).unwrap(),
+    );
+    case.system.reservoirs.push(upper_b);
+    case.system.reservoirs.push(forebay);
+
+    let dist_a = RiverTransport::Distributed {
+        curves: vec![
+            DelayCurve::new(0., vec![0., 0.5, 1.0], vec![0.4, 0.6]).unwrap(),
+            DelayCurve::new(40., vec![0., 0.25, 0.75], vec![0.6, 0.4]).unwrap(),
+        ],
+    };
+    let dist_b = RiverTransport::Distributed {
+        curves: vec![
+            DelayCurve::new(0., vec![0., 0.5, 1.0], vec![0.3, 0.7]).unwrap(),
+            DelayCurve::new(40., vec![0., 0.25, 0.75], vec![0.5, 0.5]).unwrap(),
+        ],
+    };
+    let dist_combined = RiverTransport::Distributed {
+        curves: vec![
+            DelayCurve::new(0., vec![0., 0.5, 1.0], vec![0.5, 0.5]).unwrap(),
+            DelayCurve::new(80., vec![0., 0.25, 0.5], vec![0.7, 0.3]).unwrap(),
+        ],
+    };
+
+    let mut river_a = reach("River A", "Lake", "Merge", dist_a);
+    river_a.gate = Bounds::new(0., 0.5);
+    let mut river_b = reach("River B", "Lake B", "Merge", dist_b);
+    river_b.gate = Bounds::new(0., 0.5);
+    let mut combined = reach("Combined", "Merge", "Fork", dist_combined);
+    combined.capacity = 80.;
+    let mut left = reach(
+        "Left",
+        "Fork",
+        "Forebay",
+        RiverTransport::Fixed { delay: 0.5 },
+    );
+    left.allocation = 0.6;
+    left.capacity = 48.;
+    let mut right = reach(
+        "Right",
+        "Fork",
+        "Forebay",
+        RiverTransport::Fixed { delay: 0.75 },
+    );
+    right.allocation = 0.4;
+    right.capacity = 32.;
+    let mut spill = reach(
+        "Spill",
+        "Forebay",
+        "Sea",
+        RiverTransport::Fixed { delay: 0. },
+    );
+    spill.gate = Bounds::new(0., 0.5);
+    case.system.rivers = vec![river_a, river_b, combined, left, right, spill];
+
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem
+        .solve(&SolveOptions {
+            time_limit: 10.,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+    assert!(schedule.validation.water_balance < 1e-6);
+    let (fine, error) = problem
+        .validate_replay(&schedule, &TimeAccuracy::default())
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+
+    let bound = problem
+        .objective_bound(&schedule, BoundScope::Case, 5.)
+        .unwrap();
+    assert!(
+        bound.upper_bound + 1e-3 >= schedule.objective,
+        "bound {} < objective {}",
+        bound.upper_bound,
+        schedule.objective
+    );
+}

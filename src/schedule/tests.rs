@@ -346,7 +346,7 @@ fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
         .unwrap();
     assert!(!start.validation.feasible);
     let proposal = crate::optimization::commitment::Proposal::from_schedule(&fine, &start).unwrap();
-    let result = fine
+    let (result, _) = fine
         .dispatch_on_points(
             proposal.controls.clone(),
             Some(&proposal),

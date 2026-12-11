@@ -158,8 +158,28 @@ pub(crate) fn build_dispatch(
     let npt: Vec<_> = (0..nu)
         .map(|g| layout.plant(topology.unit_plants[g]).dt.len())
         .collect();
-    variable!(m,ht_flat[k in 0..npt.iter().sum::<usize>()]);
-    let ht = rows(&npt, |k| ht_flat[[k]]);
+    let mut nht = 0;
+    let ht_idx: Vec<Vec<Option<usize>>> = (0..nu)
+        .map(|g| {
+            let mesh = layout.plant(topology.unit_plants[g]);
+            (0..mesh.dt.len())
+                .map(|t| {
+                    if commitment[g][mesh.interval[t]] {
+                        let k = nht;
+                        nht += 1;
+                        Some(k)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    variable!(m,ht_flat[k in 0..nht]);
+    let ht: Vec<Vec<_>> = ht_idx
+        .iter()
+        .map(|row| row.iter().map(|i| i.map(|k| ht_flat[[k]])).collect())
+        .collect();
     // Electrical power is needed at the operating resolution, except
     // for local reserve activation or an implicit electrical conversion.
     // Sum the shaft work directly into one mean-power equation per interval.
@@ -174,13 +194,42 @@ pub(crate) fn build_dispatch(
                 && u.generator_efficiency_curve.is_none()
         })
         .collect();
-    let npower: Vec<_> = npt
-        .iter()
-        .zip(&mean_power)
-        .map(|(&n, &mean)| if mean { nc } else { n })
+    let mut n_power_on = 0;
+    let pt_idx: Vec<Vec<Option<usize>>> = (0..nu)
+        .map(|g| {
+            if mean_power[g] {
+                (0..nc)
+                    .map(|j| {
+                        if commitment[g][j] {
+                            let k = n_power_on;
+                            n_power_on += 1;
+                            Some(k)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                let mesh = layout.plant(topology.unit_plants[g]);
+                (0..mesh.dt.len())
+                    .map(|t| {
+                        if commitment[g][mesh.interval[t]] {
+                            let k = n_power_on;
+                            n_power_on += 1;
+                            Some(k)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+        })
         .collect();
-    variable!(m,pt_flat[k in 0..npower.iter().sum::<usize>()]);
-    let pt = rows(&npower, |k| pt_flat[[k]]);
+    variable!(m,pt_flat[k in 0..n_power_on]);
+    let pt: Vec<Vec<_>> = pt_idx
+        .iter()
+        .map(|row| row.iter().map(|i| i.map(|k| pt_flat[[k]])).collect())
+        .collect();
     let machines: Vec<_> = s.units.iter().cloned().map(std::sync::Arc::new).collect();
     let curved_plants: Vec<_> = s
         .plants
@@ -223,7 +272,7 @@ pub(crate) fn build_dispatch(
         .fold(1.0, f64::max);
     let unit_scale: Vec<_> = s.units.iter().map(|u| u.flow.max.max(1.)).collect();
     let tunnel_scale: Vec<_> = s.tunnels.iter().map(|e| e.capacity.max(1.)).collect();
-    let river_scale: Vec<_> = s.rivers.iter().map(|e| e.capacity.max(1.)).collect();
+    let river_scale: Vec<_> = s.rivers.iter().map(|r| r.capacity.max(1.)).collect();
     let zero = || -> Expr<'_> { Expr::constant(v[0][0].arena(), 0.0).into() };
     let mut river_columns = Vec::new();
     for (u, row) in q.iter().enumerate() {
@@ -284,24 +333,35 @@ pub(crate) fn build_dispatch(
     });
     for (k, e) in routing.transfers.iter().enumerate() {
         deadline.check()?;
-        let q0 = e.flow.value(&reference_columns);
-        let value = e.fraction.data(q0).value;
-        reference_columns.push(value);
-        m.set_initial(rf[[k]], value / flow_scale)?;
-        let input = nlp::linear_expression(&e.flow, &river_columns, zero());
-        laws.push(Equation {
-            linear: LinearForm::variable(rf[[k]].var_id().unwrap().index(), -flow_scale),
-            terms: vec![Term {
-                function: PhysicalFunction::Transfer(e.fraction.clone()),
-                inputs: [
-                    nlp::linear_form(&m, input)?,
-                    Default::default(),
-                    Default::default(),
-                ],
-                weight: 1.,
-            }],
-            bounds: crate::Bounds::new(0., 0.),
-        });
+        match e {
+            crate::river::TransferEquation::Linear { flow } => {
+                let value = flow.value(&reference_columns);
+                reference_columns.push(value);
+                m.set_initial(rf[[k]], value / flow_scale)?;
+                let input = nlp::linear_expression(flow, &river_columns, zero());
+                constraint!(m, rf[[k]] - input / flow_scale == 0.);
+            }
+            crate::river::TransferEquation::Fraction { flow, fraction, .. } => {
+                let q0 = flow.value(&reference_columns);
+                let value = fraction.data(q0).value;
+                reference_columns.push(value);
+                m.set_initial(rf[[k]], value / flow_scale)?;
+                let input = nlp::linear_expression(flow, &river_columns, zero());
+                laws.push(Equation {
+                    linear: LinearForm::variable(rf[[k]].var_id().unwrap().index(), -flow_scale),
+                    terms: vec![Term {
+                        function: PhysicalFunction::Transfer(fraction.clone()),
+                        inputs: [
+                            nlp::linear_form(&m, input)?,
+                            Default::default(),
+                            Default::default(),
+                        ],
+                        weight: 1.,
+                    }],
+                    bounds: crate::Bounds::new(0., 0.),
+                });
+            }
+        }
         river_columns.push((rf[[k]] * flow_scale).into());
     }
     problem.observations.constrain(&m, &river_columns, zero());
@@ -351,6 +411,25 @@ pub(crate) fn build_dispatch(
             );
         }
     }
+    let nvs: usize = routing
+        .storage_step
+        .iter()
+        .flatten()
+        .map(|steps| steps.len().saturating_sub(1))
+        .sum();
+    variable!(m,0.0 <= vs_flat[k in 0..nvs] <= 1.0);
+    let mut vs_cursor = 0;
+    let mut storage_paths: Vec<Vec<Vec<(f64, Expr<'_>)>>> = vec![Vec::new(); nr];
+    let reservoir_outlets: Vec<Vec<usize>> = (0..nr)
+        .map(|r| {
+            routing
+                .outlets
+                .iter()
+                .enumerate()
+                .filter_map(|(k, &e)| (s.rivers[e].source == s.reservoirs[r].name).then_some(k))
+                .collect()
+        })
+        .collect();
     for (r, reservoir) in s.reservoirs.iter().enumerate() {
         deadline.check()?;
         let mesh = layout.node(r);
@@ -375,6 +454,7 @@ pub(crate) fn build_dispatch(
         }
         let initial = (reservoir.initial_storage - reservoir.storage.min) / range;
         m.fix(v[r][0], initial)?;
+        let mut v_guess = Vec::with_capacity(v[r].len());
         for (t, &volume) in v[r].iter().enumerate() {
             let guess = start
                 .map_or(initial, |p| {
@@ -382,6 +462,7 @@ pub(crate) fn build_dispatch(
                 })
                 .clamp(0., 1.);
             m.set_initial(volume, guess)?;
+            v_guess.push(guess);
         }
         for t in 0..nc {
             let change = (v[r][mesh.vertices[t + 1]] - v[r][mesh.vertices[t]]) * range;
@@ -392,27 +473,77 @@ pub(crate) fn build_dispatch(
                 constraint!(m, -change <= down);
             }
         }
+        storage_paths[r].reserve(nt);
         for t in 0..nt {
-            let mut net = zero() + operating.reservoirs[r].inflow[mesh.interval[t]];
+            let mut local_net = zero() + operating.reservoirs[r].inflow[mesh.interval[t]];
             for &(u, sign) in &topology.incidence[r] {
-                net =
-                    net + q[u][layout.unit_flow(u).cell_at(mesh.grid[t])] * (sign * unit_scale[u]);
+                local_net = local_net
+                    + q[u][layout.unit_flow(u).cell_at(mesh.grid[t])] * (sign * unit_scale[u]);
             }
             for &(e, sign) in &topology.tunnel_incidence[r] {
-                net = net + qt[e][t] * (sign * tunnel_scale[e]);
+                local_net = local_net + qt[e][t] * (sign * tunnel_scale[e]);
             }
-            net = net
-                + crate::optimization::nlp::linear_expression(
-                    &routing.reservoir_net[r][t],
-                    &river_columns,
-                    zero(),
+            let steps = &routing.storage_step[r][t];
+            if steps.is_empty() {
+                let net = local_net
+                    + crate::optimization::nlp::linear_expression(
+                        &routing.reservoir_net[r][t],
+                        &river_columns,
+                        zero(),
+                    );
+                let rate = (v[r][t + 1] - v[r][t]) * (range / (3600. * mesh.dt[t]));
+                constraint!(
+                    m,
+                    name = format!("water_balance[{r},{t}]"),
+                    rate - net == 0.0
                 );
-            let rate = (v[r][t + 1] - v[r][t]) * (range / (3600. * mesh.dt[t]));
-            constraint!(
-                m,
-                name = format!("water_balance[{r},{t}]"),
-                rate - net == 0.0
-            );
+                storage_paths[r].push(vec![
+                    (0., (v[r][t] * range + reservoir.storage.min).into()),
+                    (1., (v[r][t + 1] * range + reservoir.storage.min).into()),
+                ]);
+            } else {
+                for &ok in &reservoir_outlets[r] {
+                    local_net = local_net - river_columns[routing.columns.outlets[ok].start + t];
+                }
+                let ibounds = operating.reservoirs[r].interval_storage[mesh.interval[t]];
+                let lo = (ibounds.min - reservoir.storage.min) / range;
+                let hi = (ibounds.max - reservoir.storage.min) / range;
+                let k = steps.len();
+                let mut cell_vars = Vec::with_capacity(k + 1);
+                cell_vars.push(v[r][t]);
+                for j in 1..k {
+                    let sv = vs_flat[[vs_cursor]];
+                    vs_cursor += 1;
+                    m.set_bounds(sv, lo, hi)?;
+                    let (fraction, correction) = &routing.storage_shape[r][t][j];
+                    let guess = (v_guess[t] * (1. - fraction)
+                        + v_guess[t + 1] * fraction
+                        + correction.value(&reference_columns) / range)
+                        .clamp(lo, hi);
+                    m.set_initial(sv, guess)?;
+                    cell_vars.push(sv);
+                }
+                cell_vars.push(v[r][t + 1]);
+                for (j, (dt_sub, arrival_vol)) in steps.iter().enumerate() {
+                    let denom = 3600. * dt_sub;
+                    let rate = (cell_vars[j + 1] - cell_vars[j]) * (range / denom);
+                    let arrival =
+                        nlp::linear_expression(arrival_vol, &river_columns, zero()) / denom;
+                    constraint!(
+                        m,
+                        name = format!("water_balance[{r},{t},{j}]"),
+                        rate - local_net - arrival == 0.0
+                    );
+                }
+                let path = routing.storage_shape[r][t]
+                    .iter()
+                    .zip(&cell_vars)
+                    .map(|((fraction, _), &sv)| {
+                        (*fraction, (sv * range + reservoir.storage.min).into())
+                    })
+                    .collect();
+                storage_paths[r].push(path);
+            }
         }
     }
     let mut vertex_levels = vec![vec![zero(); nc + 1]; nr];
@@ -521,35 +652,8 @@ pub(crate) fn build_dispatch(
         let mesh = layout.node(r);
         let mut values: Vec<Expr<'_>> = Vec::with_capacity(mesh.dt.len());
         for t in 0..mesh.dt.len() {
-            let range = reservoir.storage.max - reservoir.storage.min;
             let c = &reservoir.level;
-            let mut vertices = Vec::new();
-            for (fraction, correction) in &routing.storage_shape[r][t] {
-                let volume = v[r][t] * (1. - fraction)
-                    + v[r][t + 1] * *fraction
-                    + crate::optimization::nlp::linear_expression(
-                        correction,
-                        &river_columns,
-                        zero(),
-                    ) / range;
-                if *fraction > 0. && *fraction < 1. {
-                    constraint!(
-                        m,
-                        volume
-                            >= (operating.reservoirs[r].interval_storage[mesh.interval[t]].min
-                                - reservoir.storage.min)
-                                / range
-                    );
-                    constraint!(
-                        m,
-                        volume
-                            <= (operating.reservoirs[r].interval_storage[mesh.interval[t]].max
-                                - reservoir.storage.min)
-                                / range
-                    );
-                }
-                vertices.push((*fraction, volume * range + reservoir.storage.min));
-            }
+            let vertices = &storage_paths[r][t];
             let level = {
                 let lo = c.trial_level(reservoir.storage.min);
                 let hi = c.trial_level(reservoir.storage.max);
@@ -646,8 +750,22 @@ pub(crate) fn build_dispatch(
     let head_at = |node: usize, time: f64| head[node][layout.node(node).cell_at(time)];
     // Reservoir outlet laws share the same interval mean heads as machines
     // and tunnels. Square-root lifts keep wet outlet derivatives finite.
-    variable!(m,root_flat[k in 0..nqr.iter().sum::<usize>()]>=0.);
-    let root = rows(&nqr, |k| root_flat[[k]]);
+    let nroot: Vec<_> = routing
+        .outlets
+        .iter()
+        .map(|&e| {
+            if matches!(
+                s.rivers[e].law,
+                crate::RiverLaw::Orifice { .. } | crate::RiverLaw::Weir { .. }
+            ) {
+                layout.outlet(e).unwrap().dt.len()
+            } else {
+                0
+            }
+        })
+        .collect();
+    variable!(m,root_flat[k in 0..nroot.iter().sum::<usize>()]>=0.);
+    let root = rows(&nroot, |k| root_flat[[k]]);
     for (k, &e) in routing.outlets.iter().enumerate() {
         deadline.check()?;
         let river = &s.rivers[e];
@@ -678,7 +796,6 @@ pub(crate) fn build_dispatch(
                                     - operating.river_inflow[e][mesh.interval[t]])
                             == 0.
                     );
-                    m.fix(root[k][t], 0.)?;
                 }
                 crate::RiverLaw::Delta { curve, reference } => {
                     let target = s
@@ -709,7 +826,6 @@ pub(crate) fn build_dispatch(
                         bounds: crate::Bounds::new(0., 0.),
                     });
                     m.fix(ga[k][t], 0.)?;
-                    m.fix(root[k][t], 0.)?;
                 }
                 crate::RiverLaw::Level { curve } => {
                     laws.push(Equation {
@@ -730,7 +846,6 @@ pub(crate) fn build_dispatch(
                         }],
                         bounds: crate::Bounds::new(0., 0.),
                     });
-                    m.fix(root[k][t], 0.)?;
                 }
                 crate::RiverLaw::Orifice {
                     coefficient,
@@ -781,7 +896,6 @@ pub(crate) fn build_dispatch(
     for (k, band) in problem.level_windows.bands.iter().enumerate() {
         let i = band.reservoir;
         let r = &s.reservoirs[i];
-        let range = r.storage.max - r.storage.min;
         m.set_bounds(
             band_floor[[k]],
             band.floor.min / 100.,
@@ -797,9 +911,13 @@ pub(crate) fn build_dispatch(
         let curve = std::sync::Arc::new(r.level.clone());
         for point in &band.points {
             let (t, fraction) = (point.interval, point.fraction);
-            let volume = ((v[i][t] * (1. - fraction) + v[i][t + 1] * fraction) * range
-                + r.storage.min)
-                + nlp::linear_expression(&point.correction, &river_columns, zero());
+            let path = &storage_paths[i][t];
+            let j = path
+                .partition_point(|v| v.0 <= fraction)
+                .saturating_sub(1)
+                .min(path.len() - 2);
+            let w = (fraction - path[j].0) / (path[j + 1].0 - path[j].0);
+            let volume = path[j].1 * (1. - w) + path[j + 1].1 * w;
             let input = nlp::linear_form(&m, volume)?;
             laws.push(Equation {
                 linear: LinearForm::variable(band_floor[[k]].var_id().unwrap().index(), -1.),
@@ -1014,9 +1132,10 @@ pub(crate) fn build_dispatch(
             }
             let scale = u.power.max.max(1.);
             let operating_t = mesh.interval[t];
-            let power_var = pt[i][if mean_power[i] { operating_t } else { t }];
-            if on {
-                m.set_bounds(ht[i][t], u.head.min / 100., u.head.max / 100.)?;
+            let power: Expr<'_> = if on {
+                let head_var = ht[i][t].unwrap();
+                let power_var = pt[i][if mean_power[i] { operating_t } else { t }].unwrap();
+                m.set_bounds(head_var, u.head.min / 100., u.head.max / 100.)?;
                 m.set_bounds(
                     power_var,
                     limits.power.min / scale,
@@ -1050,7 +1169,7 @@ pub(crate) fn build_dispatch(
                 let h0 = ((upstream - downstream - tail - u.loss_factor * q0 * q0)
                     * u.mode.power_sign())
                 .clamp(u.head.min, u.head.max);
-                m.set_initial(ht[i][t], h0 / 100.)?;
+                m.set_initial(head_var, h0 / 100.)?;
                 let guess = u.trial_power(q0, h0);
                 let p0 = if guess.is_finite() {
                     guess.clamp(limits.power.min, limits.power.max)
@@ -1058,9 +1177,9 @@ pub(crate) fn build_dispatch(
                     (u.power.min + u.power.max) / 2.
                 };
 
-                constraint!(m, ht[i][t] - net_head / 100. == 0.);
+                constraint!(m, head_var - net_head / 100. == 0.);
                 if u.head.min < 0. {
-                    constraint!(m, flow * ht[i][t] / unit_scale[i] >= 0.);
+                    constraint!(m, flow * head_var / unit_scale[i] >= 0.);
                 }
                 let q_form = LinearForm::variable(
                     q[i][layout.unit_flow(i).cell_at(mesh.grid[t])]
@@ -1069,7 +1188,7 @@ pub(crate) fn build_dispatch(
                         .index(),
                     unit_scale[i],
                 );
-                let h_form = LinearForm::variable(ht[i][t].var_id().unwrap().index(), 100.);
+                let h_form = LinearForm::variable(head_var.var_id().unwrap().index(), 100.);
                 if mean_power[i] {
                     laws.extend(Equation::power_limits(
                         machines[i].clone(),
@@ -1109,11 +1228,10 @@ pub(crate) fn build_dispatch(
                         operating.machine_domains[i],
                     ));
                 }
+                (power_var * scale).into()
             } else {
-                m.fix(ht[i][t], 0.)?;
-                m.fix(power_var, 0.)?;
-            }
-            let power: Expr<'_> = (power_var * scale).into();
+                zero()
+            };
             powers.push(power);
             flows.push(flow);
             revenue = revenue
@@ -1193,8 +1311,9 @@ pub(crate) fn build_dispatch(
         problem,
         &m,
         &volumes,
+        &storage_paths,
         &all_flow,
-        &river_columns,
+        &tailwater,
         controls,
         start,
         &mut laws,
@@ -1248,7 +1367,11 @@ pub(crate) fn build_dispatch(
         );
         let nominal_head: Vec<_> = ht
             .iter()
-            .map(|row| row.iter().map(|&h| (h * 100.).into()).collect())
+            .map(|row| {
+                row.iter()
+                    .map(|h| h.map_or_else(zero, |v| (v * 100.).into()))
+                    .collect()
+            })
             .collect();
         crate::reserves::constrain_hydraulics(
             problem,
