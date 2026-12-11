@@ -339,9 +339,10 @@ struct UnifiedQpSolution {
 /// `r^* = 0` so the solution matches the hard QP identically. Because `gamma > 0`, conflicting
 /// linearizations remain strictly convex in `r` and never stall.
 ///
-/// For large inequality sets (`m_g > 1500`), an exact working-set loop solves over near-active
-/// rows and verifies every omitted row against `G * s` so the returned KKT point is globally
-/// optimal for the full subproblem.
+/// An exact working-set loop solves over near-active and sticky-history inequality rows and
+/// verifies every omitted row against `G * s` so the returned KKT point is globally optimal for
+/// the full subproblem while keeping the PIQP sparsity pattern stable across iterations.
+#[allow(clippy::too_many_arguments)]
 fn solve_unified_qp(
     solver: &mut PiqpSolver,
     p_psd: &CscMatrix,
@@ -350,29 +351,34 @@ fn solve_unified_qp(
     gamma: f64,
     trust_radius: f64,
     cfg: PiqpConfig,
+    active: &mut Vec<bool>,
+    freeze_active: bool,
 ) -> Result<UnifiedQpSolution, Error> {
     let n_base = reduced.n_red;
     let m_a = reduced.b_red.len();
     let m_g = reduced.h_l.len();
 
-    let mut active = vec![false; m_g];
-    let margin = (0.05 * trust_radius).max(1e-3);
-    let mut n_active = 0usize;
-    for (r, is_active) in active.iter_mut().enumerate() {
-        if (reduced.h_l[r].is_finite() && reduced.h_l[r] > -margin)
-            || (reduced.h_u[r].is_finite() && reduced.h_u[r] < margin)
-        {
-            *is_active = true;
-            n_active += 1;
+    if !freeze_active || active.len() != m_g {
+        active.clear();
+        active.resize(m_g, false);
+        let margin = (0.05 * trust_radius).max(1e-3);
+        let mut n_active = 0usize;
+        for (r, is_active) in active.iter_mut().enumerate() {
+            if (reduced.h_l[r].is_finite() && reduced.h_l[r] > -margin)
+                || (reduced.h_u[r].is_finite() && reduced.h_u[r] < margin)
+            {
+                *is_active = true;
+                n_active += 1;
+            }
         }
-    }
-    if n_active >= (3 * m_g) / 4 {
-        active.fill(true);
+        if n_active >= (3 * m_g) / 4 {
+            active.fill(true);
+        }
     }
 
     let ws_tol = cfg.eps_abs.min(1e-7);
     let mut row_map = vec![usize::MAX; m_g];
-    let mut ws_rows = Vec::with_capacity(n_active.min(m_g));
+    let mut ws_rows = Vec::with_capacity(m_g.min(256));
     let mut g_s = vec![0.0; m_g];
 
     for round in 0..5 {
@@ -399,65 +405,84 @@ fn solve_unified_qp(
                 n_ineq_slacks += 1;
             }
         }
-        let n_total = n_base + 2 * m_a + n_ineq_slacks;
+        let n_slacks = 2 * m_a + n_ineq_slacks;
+        let n_total = n_base + n_slacks;
 
-        // Build augmented P (diagonal quadratic penalty on slacks; zero fill-in in KKT LDL).
-        let mut p_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_total];
-        for (col, p_col) in p_cols.iter_mut().enumerate().take(n_base) {
-            let start = p_psd.col_ptr[col] as usize;
-            let end = p_psd.col_ptr[col + 1] as usize;
-            for idx in start..end {
-                p_col.push((p_psd.row_idx[idx] as usize, p_psd.values[idx]));
-            }
-        }
         let mut c_aug = Vec::with_capacity(n_total);
         c_aug.extend_from_slice(&reduced.g_red);
 
-        // Build augmented A = [A_base, I, -I, 0].
-        let mut a_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_total];
-        for (col, a_col) in a_cols.iter_mut().enumerate().take(n_base) {
-            let start = reduced.a_mat.col_ptr[col] as usize;
-            let end = reduced.a_mat.col_ptr[col + 1] as usize;
-            for idx in start..end {
-                a_col.push((
-                    reduced.a_mat.row_idx[idx] as usize,
-                    reduced.a_mat.values[idx],
-                ));
-            }
-        }
+        // Assemble P_aug = diag(p_psd, diag(quad_slacks)) directly in flat CSC format.
+        let p_nnz_base = p_psd.values.len();
+        let mut p_col_ptr = Vec::with_capacity(n_total + 1);
+        p_col_ptr.extend_from_slice(&p_psd.col_ptr);
+        let mut p_row_idx = Vec::with_capacity(p_nnz_base + n_slacks);
+        p_row_idx.extend_from_slice(&p_psd.row_idx);
+        let mut p_values = Vec::with_capacity(p_nnz_base + n_slacks);
+        p_values.extend_from_slice(&p_psd.values);
 
-        // Build augmented G_ws = [G_ws_base, 0, S_ineq].
-        let mut g_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_total];
-        for (col, g_col) in g_cols.iter_mut().enumerate().take(n_base) {
+        // Assemble A_aug = [A_base, +I, -I, 0] directly in flat CSC format.
+        let a_nnz_base = reduced.a_mat.values.len();
+        let mut a_col_ptr = Vec::with_capacity(n_total + 1);
+        a_col_ptr.extend_from_slice(&reduced.a_mat.col_ptr);
+        let mut a_row_idx = Vec::with_capacity(a_nnz_base + 2 * m_a);
+        a_row_idx.extend_from_slice(&reduced.a_mat.row_idx);
+        let mut a_values = Vec::with_capacity(a_nnz_base + 2 * m_a);
+        a_values.extend_from_slice(&reduced.a_mat.values);
+
+        // Assemble G_aug = [G_ws_base, 0, S_ineq] directly in flat CSC format.
+        // Because `row_map` is strictly increasing on active rows, column sort order is preserved.
+        let mut g_col_ptr = Vec::with_capacity(n_total + 1);
+        let mut g_row_idx =
+            Vec::with_capacity(reduced.g_mat.values.len().min(n_ws * 8) + n_ineq_slacks);
+        let mut g_values =
+            Vec::with_capacity(reduced.g_mat.values.len().min(n_ws * 8) + n_ineq_slacks);
+        g_col_ptr.push(0);
+        for col in 0..n_base {
             let start = reduced.g_mat.col_ptr[col] as usize;
             let end = reduced.g_mat.col_ptr[col + 1] as usize;
             for idx in start..end {
                 let mapped = row_map[reduced.g_mat.row_idx[idx] as usize];
                 if mapped != usize::MAX {
-                    g_col.push((mapped, reduced.g_mat.values[idx]));
+                    g_row_idx.push(mapped as i32);
+                    g_values.push(reduced.g_mat.values[idx]);
                 }
             }
+            g_col_ptr.push(g_row_idx.len() as i32);
         }
 
+        // Equality slack columns: 2 per equality row (`+r_a^+`, `-r_a^-`).
+        let g_nnz_after_base = g_row_idx.len() as i32;
         let mut next_col = n_base;
         for row in 0..m_a {
             let w = reduced.eq_row_scales[row].clamp(1.0, 100.0);
             let lin = mu * w;
             let quad = (gamma * w).min(1e7);
 
-            let c_pos = next_col;
-            next_col += 1;
-            a_cols[c_pos].push((row, 1.0));
-            p_cols[c_pos].push((c_pos, quad));
+            // r_a^+
+            a_row_idx.push(row as i32);
+            a_values.push(1.0);
+            a_col_ptr.push(a_row_idx.len() as i32);
+            p_row_idx.push(next_col as i32);
+            p_values.push(quad);
+            p_col_ptr.push(p_row_idx.len() as i32);
+            g_col_ptr.push(g_nnz_after_base);
             c_aug.push(lin);
+            next_col += 1;
 
-            let c_neg = next_col;
-            next_col += 1;
-            a_cols[c_neg].push((row, -1.0));
-            p_cols[c_neg].push((c_neg, quad));
+            // r_a^-
+            a_row_idx.push(row as i32);
+            a_values.push(-1.0);
+            a_col_ptr.push(a_row_idx.len() as i32);
+            p_row_idx.push(next_col as i32);
+            p_values.push(quad);
+            p_col_ptr.push(p_row_idx.len() as i32);
+            g_col_ptr.push(g_nnz_after_base);
             c_aug.push(lin);
+            next_col += 1;
         }
 
+        // Inequality slack columns: 1 per finite bound side (`+r_{gl}`, `-r_{gu}`).
+        let a_nnz_after_eq = a_row_idx.len() as i32;
         let mut hl_ws = Vec::with_capacity(n_ws);
         let mut hu_ws = Vec::with_capacity(n_ws);
         for (ws_i, &orig_r) in ws_rows.iter().enumerate() {
@@ -469,25 +494,51 @@ fn solve_unified_qp(
             let lin = mu * w;
             let quad = (gamma * w).min(1e7);
             if lo.is_finite() {
-                let col = next_col;
-                next_col += 1;
-                g_cols[col].push((ws_i, 1.0));
-                p_cols[col].push((col, quad));
+                g_row_idx.push(ws_i as i32);
+                g_values.push(1.0);
+                g_col_ptr.push(g_row_idx.len() as i32);
+                p_row_idx.push(next_col as i32);
+                p_values.push(quad);
+                p_col_ptr.push(p_row_idx.len() as i32);
+                a_col_ptr.push(a_nnz_after_eq);
                 c_aug.push(lin);
+                next_col += 1;
             }
             if hi.is_finite() {
-                let col = next_col;
-                next_col += 1;
-                g_cols[col].push((ws_i, -1.0));
-                p_cols[col].push((col, quad));
+                g_row_idx.push(ws_i as i32);
+                g_values.push(-1.0);
+                g_col_ptr.push(g_row_idx.len() as i32);
+                p_row_idx.push(next_col as i32);
+                p_values.push(quad);
+                p_col_ptr.push(p_row_idx.len() as i32);
+                a_col_ptr.push(a_nnz_after_eq);
                 c_aug.push(lin);
+                next_col += 1;
             }
         }
         debug_assert_eq!(next_col, n_total);
 
-        let p_aug = CscMatrix::from_columns_keep_pattern(n_total, p_cols);
-        let a_aug = CscMatrix::from_columns(m_a, a_cols);
-        let g_aug = CscMatrix::from_columns(n_ws, g_cols);
+        let p_aug = CscMatrix {
+            nrows: n_total,
+            ncols: n_total,
+            col_ptr: p_col_ptr,
+            row_idx: p_row_idx,
+            values: p_values,
+        };
+        let a_aug = CscMatrix {
+            nrows: m_a,
+            ncols: n_total,
+            col_ptr: a_col_ptr,
+            row_idx: a_row_idx,
+            values: a_values,
+        };
+        let g_aug = CscMatrix {
+            nrows: n_ws,
+            ncols: n_total,
+            col_ptr: g_col_ptr,
+            row_idx: g_row_idx,
+            values: g_values,
+        };
 
         let mut x_l_aug = Vec::with_capacity(n_total);
         x_l_aug.extend_from_slice(&reduced.s_l);
@@ -629,6 +680,7 @@ pub(crate) fn solve<'a, 'f>(
     let mut mu = 1e2_f64;
     let mut prev_step_inf = 1.0_f64;
     let mut solver = PiqpSolver::new();
+    let mut iter_active: Vec<bool> = Vec::new();
 
     let max_iter = options.max_iterations.max(0) as usize;
     let tol = options.tolerance;
@@ -886,7 +938,7 @@ pub(crate) fn solve<'a, 'f>(
             eps_rel: qp_tol,
             eps_duality_gap_abs: qp_tol,
             eps_duality_gap_rel: qp_tol,
-            max_iter: 250,
+            max_iter: 100,
         };
 
         // 3. Reduce the linearized QP once at `x`. Keeping inequalities out of hard box bounds
@@ -937,8 +989,10 @@ pub(crate) fn solve<'a, 'f>(
         // Prepare reduced Hessian:
         // - In Feasibility mode: pure minimum-norm identity `P = I, g = 0`.
         // - In Optimality mode: preserve exact Newton curvature with a minimal diagonal floor
-        //   (`reg`), using Levenberg-Marquardt diagonal damping if a trial step is indefinite or
-        //   rejected.
+        //   (`reg`), using scaled Gershgorin convexification if a trial step is indefinite or
+        //   stalls in PIQP.
+        let mut gershgorin_used =
+            termination == Termination::Feasibility || !have_multipliers || proximal_steps_left > 0;
         let mut p_psd = if termination == Termination::Feasibility {
             reduced.g_red.fill(0.0);
             CscMatrix::from_columns_keep_pattern(
@@ -955,7 +1009,7 @@ pub(crate) fn solve<'a, 'f>(
             } else {
                 reg_diag.max(1e-4)
             };
-            if !have_multipliers || proximal_steps_left > 0 {
+            if gershgorin_used {
                 convexify_scaled_gershgorin(&reduced.p_upper, reg)
             } else {
                 clamp_min_diagonal(&reduced.p_upper, reg)
@@ -1002,15 +1056,24 @@ pub(crate) fn solve<'a, 'f>(
                 gamma,
                 trust_radius,
                 piqp_cfg,
+                &mut iter_active,
+                inner_tries > 1,
             )?;
             let qp_sol = unified.sol;
             let r_inf = unified.r_inf;
+            if qp_sol.status == PiqpStatus::MaxIterReached && !gershgorin_used {
+                reg_diag = (reg_diag * 10.0).clamp(1e-2, 1e4);
+                p_psd = convexify_scaled_gershgorin(&reduced.p_upper, reg_diag);
+                gershgorin_used = true;
+                continue;
+            }
             if !matches!(
                 qp_sol.status,
                 PiqpStatus::Solved | PiqpStatus::MaxIterReached
             ) {
                 reg_diag = (reg_diag * 10.0).clamp(1e-2, 1e4);
                 p_psd = convexify_scaled_gershgorin(&reduced.p_upper, reg_diag);
+                gershgorin_used = true;
                 trust_radius *= 0.5;
                 continue;
             }
@@ -1290,6 +1353,12 @@ pub(crate) fn solve<'a, 'f>(
                     } else {
                         convexify_scaled_gershgorin(&soc_red.p_upper, reg_diag.max(1e-4))
                     };
+                    let mut soc_active = if soc_red.h_l.len() == iter_active.len() {
+                        iter_active.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let freeze_soc = soc_active.len() == soc_red.h_l.len();
                     if let Ok(soc_u) = solve_unified_qp(
                         &mut solver,
                         &soc_p,
@@ -1298,6 +1367,8 @@ pub(crate) fn solve<'a, 'f>(
                         gamma,
                         trust_radius,
                         piqp_cfg,
+                        &mut soc_active,
+                        freeze_soc,
                     ) && soc_u.sol.status == PiqpStatus::Solved
                     {
                         let soc_s = &soc_u.sol.x[..soc_red.n_red];

@@ -130,6 +130,62 @@ impl CscMatrix {
             && self.row_idx == other.row_idx
     }
 
+    /// Copy `other.values` into `self.values` if `other`'s sparsity pattern is identical to or a
+    /// subset of `self`'s pattern (filling omitted positions with `0.0`). Returns `false` if
+    /// dimensions differ or `other` contains a structural entry absent from `self`.
+    fn scatter_from_subset(&mut self, other: &Self) -> bool {
+        if self.nrows != other.nrows || self.ncols != other.ncols {
+            return false;
+        }
+        if self.col_ptr == other.col_ptr && self.row_idx == other.row_idx {
+            self.values.copy_from_slice(&other.values);
+            return true;
+        }
+        // First pass: verify subset membership without mutating `self.values` on failure.
+        for col in 0..self.ncols {
+            let ps = self.col_ptr[col] as usize;
+            let pe = self.col_ptr[col + 1] as usize;
+            let ms = other.col_ptr[col] as usize;
+            let me = other.col_ptr[col + 1] as usize;
+            if me - ms > pe - ps {
+                return false;
+            }
+            let mut p_idx = ps;
+            for m_idx in ms..me {
+                let m_row = other.row_idx[m_idx];
+                while p_idx < pe && self.row_idx[p_idx] < m_row {
+                    p_idx += 1;
+                }
+                if p_idx == pe || self.row_idx[p_idx] != m_row {
+                    return false;
+                }
+                p_idx += 1;
+            }
+        }
+        // Second pass: scatter values in place.
+        for col in 0..self.ncols {
+            let ps = self.col_ptr[col] as usize;
+            let pe = self.col_ptr[col + 1] as usize;
+            let ms = other.col_ptr[col] as usize;
+            let me = other.col_ptr[col + 1] as usize;
+            let mut p_idx = ps;
+            for m_idx in ms..me {
+                let m_row = other.row_idx[m_idx];
+                while self.row_idx[p_idx] < m_row {
+                    self.values[p_idx] = 0.0;
+                    p_idx += 1;
+                }
+                self.values[p_idx] = other.values[m_idx];
+                p_idx += 1;
+            }
+            while p_idx < pe {
+                self.values[p_idx] = 0.0;
+                p_idx += 1;
+            }
+        }
+        true
+    }
+
     fn as_raw_mut(&mut self) -> ffi::PiqpCsc {
         ffi::PiqpCsc {
             m: self.nrows as c_int,
@@ -202,7 +258,8 @@ pub(crate) struct PiqpSolution {
 }
 
 /// Owned PIQP sparse QP workspace supporting fast numeric updates when the
-/// CSC sparsity patterns of `P`, `A`, and `G` remain unchanged.
+/// CSC sparsity patterns of `P`, `A`, and `G` match or are subsets of the
+/// workspace's factorized sparsity patterns.
 pub(crate) struct PiqpSolver {
     workspace: *mut ffi::PiqpWorkspace,
     n: usize,
@@ -211,6 +268,12 @@ pub(crate) struct PiqpSolver {
     p_pattern: CscMatrix,
     a_pattern: CscMatrix,
     g_pattern: CscMatrix,
+    c_buf: Vec<f64>,
+    b_buf: Vec<f64>,
+    hl_buf: Vec<f64>,
+    hu_buf: Vec<f64>,
+    xl_buf: Vec<f64>,
+    xu_buf: Vec<f64>,
 }
 
 impl Drop for PiqpSolver {
@@ -225,17 +288,15 @@ impl Drop for PiqpSolver {
     }
 }
 
-fn clamp_bounds(values: &[f64]) -> Vec<f64> {
-    values
-        .iter()
-        .map(|&v| {
-            if v.is_nan() {
-                0.0
-            } else {
-                v.clamp(-PIQP_INF, PIQP_INF)
-            }
-        })
-        .collect()
+fn copy_clamped_bounds(values: &[f64], dst: &mut Vec<f64>) {
+    dst.clear();
+    dst.extend(values.iter().map(|&v| {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(-PIQP_INF, PIQP_INF)
+        }
+    }));
 }
 
 fn build_settings(config: PiqpConfig) -> ffi::PiqpSettings {
@@ -267,6 +328,12 @@ impl PiqpSolver {
             p_pattern: CscMatrix::zeros(0, 0),
             a_pattern: CscMatrix::zeros(0, 0),
             g_pattern: CscMatrix::zeros(0, 0),
+            c_buf: Vec::new(),
+            b_buf: Vec::new(),
+            hl_buf: Vec::new(),
+            hu_buf: Vec::new(),
+            xl_buf: Vec::new(),
+            xu_buf: Vec::new(),
         }
     }
 
@@ -311,45 +378,43 @@ impl PiqpSolver {
             });
         }
 
-        let mut p_copy = p_mat.clone();
-        let mut c_copy = c.to_vec();
-        let mut a_copy = a_mat.clone();
-        let mut b_copy = b.to_vec();
-        let mut g_copy = g_mat.clone();
-        let mut hl_copy = clamp_bounds(h_l);
-        let mut hu_copy = clamp_bounds(h_u);
-        let mut xl_copy = clamp_bounds(x_l);
-        let mut xu_copy = clamp_bounds(x_u);
-
-        let mut raw_p = p_copy.as_raw_mut();
-        let mut raw_a = a_copy.as_raw_mut();
-        let mut raw_g = g_copy.as_raw_mut();
+        self.c_buf.clear();
+        self.c_buf.extend_from_slice(c);
+        self.b_buf.clear();
+        self.b_buf.extend_from_slice(b);
+        copy_clamped_bounds(h_l, &mut self.hl_buf);
+        copy_clamped_bounds(h_u, &mut self.hu_buf);
+        copy_clamped_bounds(x_l, &mut self.xl_buf);
+        copy_clamped_bounds(x_u, &mut self.xu_buf);
 
         let settings = build_settings(config);
         let can_update = !self.workspace.is_null()
             && self.n == n
             && self.p == p
             && self.m == m
-            && self.p_pattern.same_pattern(p_mat)
-            && self.a_pattern.same_pattern(a_mat)
-            && self.g_pattern.same_pattern(g_mat);
+            && self.p_pattern.scatter_from_subset(p_mat)
+            && self.a_pattern.scatter_from_subset(a_mat)
+            && self.g_pattern.scatter_from_subset(g_mat);
 
         if can_update {
-            // SAFETY: `self.workspace` is live and every matrix has the exact CSC sparsity
-            // pattern passed to `piqp_setup_sparse`. All slices outlive the call.
+            let mut raw_p = self.p_pattern.as_raw_mut();
+            let mut raw_a = self.a_pattern.as_raw_mut();
+            let mut raw_g = self.g_pattern.as_raw_mut();
+            // SAFETY: `self.workspace` is live and `self.{p,a,g}_pattern` retain the exact CSC
+            // sparsity patterns passed to `piqp_setup_sparse`. All buffers outlive the call.
             unsafe {
                 ffi::piqp_update_settings(self.workspace, &settings);
                 ffi::piqp_update_sparse(
                     self.workspace,
                     &mut raw_p,
-                    c_copy.as_mut_ptr(),
+                    self.c_buf.as_mut_ptr(),
                     if p > 0 {
                         &mut raw_a
                     } else {
                         std::ptr::null_mut()
                     },
                     if p > 0 {
-                        b_copy.as_mut_ptr()
+                        self.b_buf.as_mut_ptr()
                     } else {
                         std::ptr::null_mut()
                     },
@@ -359,17 +424,17 @@ impl PiqpSolver {
                         std::ptr::null_mut()
                     },
                     if m > 0 {
-                        hl_copy.as_mut_ptr()
+                        self.hl_buf.as_mut_ptr()
                     } else {
                         std::ptr::null_mut()
                     },
                     if m > 0 {
-                        hu_copy.as_mut_ptr()
+                        self.hu_buf.as_mut_ptr()
                     } else {
                         std::ptr::null_mut()
                     },
-                    xl_copy.as_mut_ptr(),
-                    xu_copy.as_mut_ptr(),
+                    self.xl_buf.as_mut_ptr(),
+                    self.xu_buf.as_mut_ptr(),
                 );
             }
         } else {
@@ -380,19 +445,25 @@ impl PiqpSolver {
                 }
                 self.workspace = std::ptr::null_mut();
             }
+            self.p_pattern = p_mat.clone();
+            self.a_pattern = a_mat.clone();
+            self.g_pattern = g_mat.clone();
+            let mut raw_p = self.p_pattern.as_raw_mut();
+            let mut raw_a = self.a_pattern.as_raw_mut();
+            let mut raw_g = self.g_pattern.as_raw_mut();
             let data = ffi::PiqpDataSparse {
                 n: n as c_int,
                 p: p as c_int,
                 m: m as c_int,
                 p_mat: &mut raw_p,
-                c: c_copy.as_mut_ptr(),
+                c: self.c_buf.as_mut_ptr(),
                 a_mat: if p > 0 {
                     &mut raw_a
                 } else {
                     std::ptr::null_mut()
                 },
                 b: if p > 0 {
-                    b_copy.as_mut_ptr()
+                    self.b_buf.as_mut_ptr()
                 } else {
                     std::ptr::null_mut()
                 },
@@ -402,17 +473,17 @@ impl PiqpSolver {
                     std::ptr::null_mut()
                 },
                 h_l: if m > 0 {
-                    hl_copy.as_mut_ptr()
+                    self.hl_buf.as_mut_ptr()
                 } else {
                     std::ptr::null_mut()
                 },
                 h_u: if m > 0 {
-                    hu_copy.as_mut_ptr()
+                    self.hu_buf.as_mut_ptr()
                 } else {
                     std::ptr::null_mut()
                 },
-                x_l: xl_copy.as_mut_ptr(),
-                x_u: xu_copy.as_mut_ptr(),
+                x_l: self.xl_buf.as_mut_ptr(),
+                x_u: self.xu_buf.as_mut_ptr(),
             };
             // SAFETY: All matrix and vector pointers in `data` are valid for the declared
             // dimensions and live for the duration of `piqp_setup_sparse` (which copies them).
@@ -425,9 +496,6 @@ impl PiqpSolver {
             self.n = n;
             self.p = p;
             self.m = m;
-            self.p_pattern = p_copy;
-            self.a_pattern = a_copy;
-            self.g_pattern = g_copy;
         }
 
         // SAFETY: `self.workspace` is initialized and exclusively owned by `self`.
@@ -699,5 +767,39 @@ mod tests {
         assert_eq!(sol2.status, PiqpStatus::Solved);
         assert!(sol2.x[0] <= 0.5 + 1e-7);
         assert!((sol2.x[0] - 2.0 * sol2.x[1] - 1.0).abs() < 1e-7);
+
+        // Test subset-pattern update (an off-diagonal entry in P becomes structurally absent).
+        let p_full = CscMatrix::from_triplets(2, 2, [(0, 0, 6.0), (0, 1, 0.5), (1, 1, 4.0)]);
+        let sol3 = solver
+            .solve_qp(
+                &p_full,
+                &c,
+                &a,
+                &b,
+                &g,
+                &h_l,
+                &h_u,
+                &x_l,
+                &x_u,
+                PiqpConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(sol3.status, PiqpStatus::Solved);
+        let sol4 = solver
+            .solve_qp(
+                &p,
+                &c,
+                &a,
+                &b,
+                &g,
+                &h_l,
+                &h_u,
+                &x_l,
+                &x_u,
+                PiqpConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(sol4.status, PiqpStatus::Solved);
+        assert!((sol4.x[0] - sol.x[0]).abs() < 1e-7 && (sol4.x[1] - sol.x[1]).abs() < 1e-7);
     }
 }
