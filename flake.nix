@@ -12,10 +12,30 @@
       pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
       toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+      piqp = pkgs.stdenv.mkDerivation {
+        pname = "piqp";
+        version = "0.8.1";
+        src = pkgs.fetchFromGitHub {
+          owner = "PREDICT-EPFL";
+          repo = "piqp";
+          rev = "bcb7c4ea4a0e5396f4f347e084fc77761f5319e6";
+          hash = "sha256-Gj9aW17me5U1zRWYA6CBY5AFLCWA380N5DWSxRbdF2Q=";
+        };
+        nativeBuildInputs = [ pkgs.cmake ];
+        buildInputs = [ pkgs.eigen ];
+        cmakeFlags = [
+          "-DBUILD_TESTS=OFF"
+          "-DBUILD_EXAMPLES=OFF"
+          "-DBUILD_C_INTERFACE=ON"
+          "-DBUILD_SHARED_LIBS=ON"
+          "-DBUILD_WITH_TEMPLATE_INSTANTIATION=OFF"
+        ];
+      };
       native = {
         nativeBuildInputs = [ pkgs.pkg-config pkgs.rustPlatform.bindgenHook ];
-        buildInputs = [ pkgs.ipopt pkgs.scipopt-scip ];
+        buildInputs = [ pkgs.ipopt pkgs.scipopt-scip piqp ];
         SCIPOPTDIR = "${pkgs.scipopt-scip}";
+        PIQP_DIR = "${piqp}";
       };
     in { inherit pkgs toolchain craneLib native; };
   in {

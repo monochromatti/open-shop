@@ -43,7 +43,9 @@ alone checks feasibility on its own grid. When checking replay yourself, require
 both `fine.validation.feasible` and `error.converged()`. Neither establishes
 global optimality or a rigorous continuous-time error bound. `SolveOptions`
 controls time allowance, iteration limit, nonlinear tolerance and time accuracy.
-`solver_status` is the Ipopt code, not a substitute for validation.
+`solver_status` is the nonlinear dispatch status code (`0` for converged,
+`1` for acceptable, negative for interrupted or failed), not a substitute for
+validation.
 
 `Schedule::controls()` extracts operating decisions and head guesses. In
 `Controls`, a fixed-speed pump's discharge is a guess; its characteristic

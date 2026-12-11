@@ -59,7 +59,7 @@ impl PreparedProblem<'_> {
             start.controls.clone(),
             Some(&start),
             &budget,
-            Backend::Ipopt,
+            Backend::Sqp,
             deadline,
         );
         let accepted = physical.validation.feasible
