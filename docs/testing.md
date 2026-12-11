@@ -35,3 +35,37 @@ replanning inputs. A new operating restriction can make the restarted case
 infeasible. The campaign saves that case with the executed reservoir and river
 history for investigation. This campaign runs separately from pull
 request CI.
+
+## Comparing solvers
+
+The [December 2026 experiments](solver-experiments.md) report the first verified
+plan, return time and objective on fixed and distributed delays and Tokke–Vinje.
+
+Build the release `schedule` example from each revision and keep the two
+executables in separate directories. Run from the upgrade checkout. The output
+directory must be new. For example, after importing the Tokke–Vinje files
+described in the [import guide](../examples/tokke_vinje/README.md), run
+
+```sh
+python3 scripts/benchmark.py /tmp/baseline/schedule /tmp/candidate/schedule \
+  --output /tmp/openshop-comparison --repeat 3 --seconds 30 \
+  --input /tmp/tokke/tokke_vinje_24h.json \
+  --input /tmp/tokke/tokke_vinje_168h.json > /tmp/comparison.jsonl
+```
+
+The script generates hourly 24, 168 and 336 hour cases from the bundled
+cascade, with two daily price harmonics and constant inflows of 9 and 6 m³/s.
+One case retains the five fixed delays. The other replaces each delay by
+a uniform distribution of the same mean. Both retain the original 1,000 m³
+forebay and release histories. These cases differ from the unpublished
+synthetic fixtures in [issue 101](https://github.com/monochromatti/open-shop/issues/101).
+The script also accepts other JSON inputs. Pass an empty `--hours` list to run
+only the supplied files.
+
+Runs alternate executable order between repetitions. Each record reports
+process wall time including preparation and JSON output. Only a successful
+exit with a feasible schedule and normalized replay error at most one
+receives an objective. The solver performs replay internally. Keep the
+schedule and log for each run to investigate failures and unexpected
+objective differences. Record the CPU, native library versions and competing
+load when comparing time-limited solves.
