@@ -8,7 +8,7 @@ pub(crate) mod trajectory;
 use crate::{
     BoundScope, BoundedSchedule, Controls, Error, ObjectiveBound, ObjectiveComponents,
     PreparedProblem, RiverReleaseHistory, Schedule, ScheduleCase, SolveOptions, TimeAccuracy,
-    TimeIntegrationError, optimization::nlp::Backend,
+    TimeIntegrationError,
 };
 use std::borrow::Cow;
 
@@ -54,9 +54,7 @@ impl<'a> SchedulingProblem<'a> {
     pub fn solve(&mut self, options: &SolveOptions) -> Result<Schedule, Error> {
         let controls = self.plan.as_ref().map(|p| &p.controls);
         let mesh = self.plan.as_ref().map(|p| (&p.time, p.transport_substeps));
-        let result = self
-            .problem
-            .solve_with_backend(options, Backend::Sqp, controls, mesh)?;
+        let result = self.problem.solve_schedule(options, controls, mesh)?;
         self.remember(&result, &options.time_accuracy)?;
         Ok(result)
     }
@@ -70,9 +68,7 @@ impl<'a> SchedulingProblem<'a> {
         controls: &crate::Controls,
         options: &SolveOptions,
     ) -> Result<Schedule, Error> {
-        let result =
-            self.problem
-                .solve_with_backend(options, Backend::Sqp, Some(controls), None)?;
+        let result = self.problem.solve_schedule(options, Some(controls), None)?;
         self.remember(&result, &options.time_accuracy)?;
         Ok(result)
     }

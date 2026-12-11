@@ -4,19 +4,12 @@ use crate::{
     PreparedProblem,
     deadline::Deadline,
     optimization::dispatch::{DispatchObjective, build_dispatch},
-    optimization::nlp::{self, Backend},
+    optimization::nlp,
 };
 use std::collections::BTreeMap;
 
 fn solve(case: &ScheduleCase, options: &SolveOptions) -> Result<Schedule, Error> {
     SchedulingProblem::new(case)?.solve(options)
-}
-fn solve_with_backend(
-    case: &ScheduleCase,
-    options: &SolveOptions,
-    backend: Backend,
-) -> Result<Schedule, Error> {
-    PreparedProblem::new(case)?.solve_with_backend(options, backend, None, None)
 }
 
 fn reservoir_case() -> ScheduleCase {
@@ -111,14 +104,12 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         None,
         &problem.operating_points,
         DispatchObjective::Revenue,
-        Backend::Ipopt,
         Deadline::default(),
     )
     .unwrap();
     let result = nlp::solve(
         dispatch.problem,
         &SolveOptions::default(),
-        Backend::Ipopt,
         nlp::Termination::Optimality,
         None,
     )
@@ -193,7 +184,6 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
             discrete,
             None,
             &SolveOptions::default(),
-            Backend::Ipopt,
             DispatchObjective::Revenue,
             Deadline::default(),
         )
@@ -355,7 +345,6 @@ fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
                 time_limit: 3.,
                 ..Default::default()
             },
-            Backend::Ipopt,
             DispatchObjective::Revenue,
             Deadline::default(),
         )
@@ -788,25 +777,18 @@ fn elapsed_time_and_discharge_ramps_are_enforced_on_unequal_intervals() {
         },
         ..Default::default()
     };
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(
-            &case,
-            &SolveOptions {
-                time_limit: 5.,
-                ..Default::default()
-            },
-            backend,
-        )
-        .unwrap();
-        assert!(result.validation.feasible, "{:?}", result.validation);
-        assert_eq!(result.commitment[0], vec![true, true, true]);
-        for (&q, expected) in result.unit_flow[0].iter().zip([6., 7.5, 10.]) {
-            assert!(
-                (q - expected).abs() < 1e-4,
-                "{backend:?}: {:?}",
-                result.unit_flow
-            );
-        }
+    let result = solve(
+        &case,
+        &SolveOptions {
+            time_limit: 5.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert_eq!(result.commitment[0], vec![true, true, true]);
+    for (&q, expected) in result.unit_flow[0].iter().zip([6., 7.5, 10.]) {
+        assert!((q - expected).abs() < 1e-4, "{:?}", result.unit_flow);
     }
 }
 
@@ -827,29 +809,18 @@ fn power_ramps_use_nonlinear_generation_and_unequal_interval_midpoints() {
         },
         ..Default::default()
     };
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(
-            &case,
-            &SolveOptions {
-                time_limit: 5.,
-                ..Default::default()
-            },
-            backend,
-        )
-        .unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        assert_eq!(result.commitment[0], vec![true; 3]);
-        for (&power, expected) in result.unit_power[0].iter().zip([6., 7.5, 10.]) {
-            assert!(
-                (power - expected).abs() < 1e-4,
-                "{backend:?}: {:?}",
-                result.unit_power
-            );
-        }
+    let result = solve(
+        &case,
+        &SolveOptions {
+            time_limit: 5.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert_eq!(result.commitment[0], vec![true; 3]);
+    for (&power, expected) in result.unit_power[0].iter().zip([6., 7.5, 10.]) {
+        assert!((power - expected).abs() < 1e-4, "{:?}", result.unit_power);
     }
 }
 
@@ -873,17 +844,11 @@ fn minimum_power_is_allowed_at_startup_and_shutdown_with_zero_normal_ramp() {
         down: Some(0.),
     };
     let minimum_power = unit.power.min;
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        assert!((result.unit_power[0][0] - minimum_power).abs() < 1e-6);
-        assert!((result.unit_flow[0][0] - 1.).abs() < 1e-6);
-        assert_eq!(result.unit_power[0][1], 0.);
-    }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!((result.unit_power[0][0] - minimum_power).abs() < 1e-6);
+    assert!((result.unit_flow[0][0] - 1.).abs() < 1e-6);
+    assert_eq!(result.unit_power[0][1], 0.);
 }
 
 #[test]
@@ -992,27 +957,21 @@ fn measured_storage_curve_optimizes_across_a_knot_with_exact_energy() {
         crate::TableCurve::new(vec![1e6, 2_950_000., 3e6, 4e6], vec![60., 99., 102., 110.])
             .unwrap(),
     );
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        assert!((result.unit_flow[0][0] - 20.).abs() < 1e-5);
-        let mean = (22000. * (98.56 + 99.) / 2. + 50000. * (99. + 102.) / 2.) / 72000.;
-        let expected = 100. * 0.00981 * 20. * 0.9 * (mean - 20.) - 72.;
-        assert!((result.head[0][0] - mean).abs() < 1e-6);
-        assert!(
-            (result.objective - expected).abs() < 0.01,
-            "{backend:?}: {} vs {expected}",
-            result.objective
-        );
-        let after = result.storage[0][1];
-        let curve = &case.system.reservoirs[0].level;
-        let potential_change = curve.potential(3e6).unwrap() - curve.potential(after).unwrap();
-        assert!((potential_change - (3e6 - after) * result.head[0][0]).abs() < 1e-5);
-    }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!((result.unit_flow[0][0] - 20.).abs() < 1e-5);
+    let mean = (22000. * (98.56 + 99.) / 2. + 50000. * (99. + 102.) / 2.) / 72000.;
+    let expected = 100. * 0.00981 * 20. * 0.9 * (mean - 20.) - 72.;
+    assert!((result.head[0][0] - mean).abs() < 1e-6);
+    assert!(
+        (result.objective - expected).abs() < 0.01,
+        "{} vs {expected}",
+        result.objective
+    );
+    let after = result.storage[0][1];
+    let curve = &case.system.reservoirs[0].level;
+    let potential_change = curve.potential(3e6).unwrap() - curve.potential(after).unwrap();
+    assert!((potential_change - (3e6 - after) * result.head[0][0]).abs() < 1e-5);
 }
 
 #[test]
@@ -1022,16 +981,10 @@ fn measured_storage_curve_handles_no_volume_change_at_a_knot() {
         crate::TableCurve::new(vec![1e6, 3e6, 4e6], vec![60., 100., 105.]).unwrap(),
     );
     case.commitment.get_mut("Unit").unwrap()[0] = false;
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        assert!((result.storage[0][1] - 3e6).abs() < 0.001);
-        assert!((result.head[0][0] - 100.).abs() < 1e-8);
-    }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!((result.storage[0][1] - 3e6).abs() < 0.001);
+    assert!((result.head[0][0] - 100.).abs() < 1e-8);
 }
 
 #[test]
@@ -1040,35 +993,27 @@ fn measured_forebay_curve_integrates_the_complete_delayed_storage_path() {
     case.system.reservoirs[1].level = StorageCurve::Table(
         crate::TableCurve::new(vec![0., 400., 600., 1000.], vec![45., 48., 51., 55.]).unwrap(),
     );
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        let middle =
-            result.storage[1][1] + 1800. * (result.unit_flow[0][0] - result.unit_flow[1][1]);
-        assert!((-0.01..=1000.01).contains(&middle));
-        let curve = &case.system.reservoirs[1].level;
-        let mean = |a: f64, b: f64| {
-            if a == b {
-                return curve.trial_level(a);
-            }
-            let (lo, hi) = (a.min(b), a.max(b));
-            let mut knots = vec![lo];
-            knots.extend([400., 600.].into_iter().filter(|&v| lo < v && v < hi));
-            knots.push(hi);
-            knots
-                .windows(2)
-                .map(|w| (w[1] - w[0]) * (curve.trial_level(w[0]) + curve.trial_level(w[1])) / 2.)
-                .sum::<f64>()
-                / (hi - lo)
-        };
-        let expected =
-            0.5 * (mean(result.storage[1][1], middle) + mean(middle, result.storage[1][2]));
-        assert!((result.head[1][1] - expected).abs() < 1e-7);
-    }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    let middle = result.storage[1][1] + 1800. * (result.unit_flow[0][0] - result.unit_flow[1][1]);
+    assert!((-0.01..=1000.01).contains(&middle));
+    let curve = &case.system.reservoirs[1].level;
+    let mean = |a: f64, b: f64| {
+        if a == b {
+            return curve.trial_level(a);
+        }
+        let (lo, hi) = (a.min(b), a.max(b));
+        let mut knots = vec![lo];
+        knots.extend([400., 600.].into_iter().filter(|&v| lo < v && v < hi));
+        knots.push(hi);
+        knots
+            .windows(2)
+            .map(|w| (w[1] - w[0]) * (curve.trial_level(w[0]) + curve.trial_level(w[1])) / 2.)
+            .sum::<f64>()
+            / (hi - lo)
+    };
+    let expected = 0.5 * (mean(result.storage[1][1], middle) + mean(middle, result.storage[1][2]));
+    assert!((result.head[1][1] - expected).abs() < 1e-7);
 }
 
 #[test]
@@ -1092,34 +1037,27 @@ fn storage_tables_must_be_monotone_and_cover_the_operating_domain() {
 fn measured_watercourse_optimizes_with_pressure_loops_river_splits_and_commitment() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(
-            &case,
-            &SolveOptions {
-                time_limit: 5.,
-                ..Default::default()
-            },
-            backend,
-        )
-        .unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        // Count every parcel once: in a reservoir or in transit through a reach.
-        for t in 0..case.prices.len() {
-            let seconds = 3600. * (case.grid[t + 1] - case.grid[t]);
-            let stored: f64 = result.storage.iter().map(|row| row[t + 1] - row[t]).sum();
-            let in_transit: f64 = result
-                .river_storage
-                .iter()
-                .map(|row| row[t + 1] - row[t])
-                .sum();
-            let natural: f64 = case.inflows.values().map(|row| row[t]).sum();
-            let exported = result.unit_flow[2][t];
-            assert!((stored + in_transit - seconds * (natural - exported)).abs() < 0.01);
-        }
+    let result = solve(
+        &case,
+        &SolveOptions {
+            time_limit: 5.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    // Count every parcel once: in a reservoir or in transit through a reach.
+    for t in 0..case.prices.len() {
+        let seconds = 3600. * (case.grid[t + 1] - case.grid[t]);
+        let stored: f64 = result.storage.iter().map(|row| row[t + 1] - row[t]).sum();
+        let in_transit: f64 = result
+            .river_storage
+            .iter()
+            .map(|row| row[t + 1] - row[t])
+            .sum();
+        let natural: f64 = case.inflows.values().map(|row| row[t]).sum();
+        let exported = result.unit_flow[2][t];
+        assert!((stored + in_transit - seconds * (natural - exported)).abs() < 0.01);
     }
 }
 
@@ -1129,39 +1067,31 @@ fn a_table_flat_over_the_operating_range_has_the_correct_constant_head() {
     case.system.reservoirs[0].level = StorageCurve::Table(
         crate::TableCurve::new(vec![0., 1e6, 4e6, 5e6], vec![50., 100., 100., 110.]).unwrap(),
     );
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(result.validation.feasible);
-        assert_eq!(result.head[0][0], 100.);
-        assert!((result.unit_flow[0][0] - 20.).abs() < 1e-5);
-        assert!((result.objective - (100. * 0.00981 * 20. * 80. * 0.9 - 72.)).abs() < 0.01);
-    }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible);
+    assert_eq!(result.head[0][0], 100.);
+    assert!((result.unit_flow[0][0] - 20.).abs() < 1e-5);
+    assert!((result.objective - (100. * 0.00981 * 20. * 80. * 0.9 - 72.)).abs() < 0.01);
 }
 
 #[test]
 fn complete_reservoir_optimization() {
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let case = reservoir_case();
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        assert!(
-            (result.unit_flow[0][0] - 20.).abs() < 1e-5,
-            "{backend:?}: {:?}",
-            result.unit_flow
-        );
-        assert!((result.storage[0][1] - 2_928_000.).abs() < 0.05);
-        let expected_power = 0.00981 * 20. * 0.9 * (40. + 20e-6 * (3e6 + 2_928_000.) / 2. - 20.);
-        let expected = 100. * expected_power + 0.001 * (2_928_000. - 3e6);
-        assert!(
-            (result.objective - expected).abs() < 0.01,
-            "{backend:?}: {} vs {expected}",
-            result.objective
-        );
-    }
+    let case = reservoir_case();
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(
+        (result.unit_flow[0][0] - 20.).abs() < 1e-5,
+        "{:?}",
+        result.unit_flow
+    );
+    assert!((result.storage[0][1] - 2_928_000.).abs() < 0.05);
+    let expected_power = 0.00981 * 20. * 0.9 * (40. + 20e-6 * (3e6 + 2_928_000.) / 2. - 20.);
+    let expected = 100. * expected_power + 0.001 * (2_928_000. - 3e6);
+    assert!(
+        (result.objective - expected).abs() < 0.01,
+        "{} vs {expected}",
+        result.objective
+    );
 }
 
 #[test]
@@ -1324,25 +1254,18 @@ fn commitment_can_turn_off_during_negative_prices() {
     case.grid = vec![0., 0.5, 1.5];
     case.prices = vec![-100., 150.];
     case.commitment.clear();
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(
-            &case,
-            &SolveOptions {
-                time_limit: 5.,
-                ..Default::default()
-            },
-            backend,
-        )
-        .unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        assert_eq!(result.commitment[0], vec![false, true]);
-        assert_eq!(result.unit_flow[0][0], 0.);
-        assert!((result.unit_flow[0][1] - 20.).abs() < 1e-5);
-    }
+    let result = solve(
+        &case,
+        &SolveOptions {
+            time_limit: 5.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert_eq!(result.commitment[0], vec![false, true]);
+    assert_eq!(result.unit_flow[0][0], 0.);
+    assert!((result.unit_flow[0][1] - 20.).abs() < 1e-5);
 }
 
 #[test]
@@ -1383,19 +1306,13 @@ fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
             gate_loss_factor_curve: None,
         },
     ];
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        assert!((result.unit_flow[0][0] - 20.).abs() < 1e-4);
-        let (a, b) = (result.tunnel_flow[0][0], result.tunnel_flow[1][0]);
-        assert!(a > 0. && b < 0.);
-        assert!((a / (-b) - 2.).abs() < 1e-6);
-        assert!((a - b - result.unit_flow[0][0]).abs() < 1e-6);
-    }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!((result.unit_flow[0][0] - 20.).abs() < 1e-4);
+    let (a, b) = (result.tunnel_flow[0][0], result.tunnel_flow[1][0]);
+    assert!(a > 0. && b < 0.);
+    assert!((a / (-b) - 2.).abs() < 1e-6);
+    assert!((a - b - result.unit_flow[0][0]).abs() < 1e-6);
 }
 
 #[test]
@@ -1478,17 +1395,11 @@ fn small_reservoir_couples_two_plants_without_small_time_steps() {
         ("Unit".into(), vec![true, true]),
         ("Downstream".into(), vec![true, true]),
     ]);
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        for (t, dt) in [1., 2.].iter().enumerate() {
-            let change = 3600. * dt * (result.unit_flow[0][t] - result.unit_flow[1][t]);
-            assert!((change - (result.storage[1][t + 1] - result.storage[1][t])).abs() < 0.005);
-        }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    for (t, dt) in [1., 2.].iter().enumerate() {
+        let change = 3600. * dt * (result.unit_flow[0][t] - result.unit_flow[1][t]);
+        assert!((change - (result.storage[1][t + 1] - result.storage[1][t])).abs() < 0.005);
     }
 }
 
@@ -1551,28 +1462,21 @@ fn delayed_forebay_case() -> ScheduleCase {
 #[test]
 fn delayed_outfall_optimization_respects_small_reservoir_between_control_times() {
     let case = delayed_forebay_case();
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        assert!((result.river_arrival_volume[0][0] - 9000.).abs() < 0.01);
-        // Within the second interval the arrival changes at hour 1.0.
-        let middle =
-            result.storage[1][1] + 1800. * (result.unit_flow[0][0] - result.unit_flow[1][1]);
-        assert!(
-            (-0.01..=1000.01).contains(&middle),
-            "{backend:?}: middle storage {middle}"
-        );
-        let mean_volume = (result.storage[1][1] + 2. * middle + result.storage[1][2]) / 4.;
-        assert!((result.head[1][1] - (45. + 0.01 * mean_volume)).abs() < 1e-8);
-        for t in 0..case.prices.len() {
-            let seconds = 3600. * (case.grid[t + 1] - case.grid[t]);
-            let change = result.river_arrival_volume[0][t] - seconds * result.unit_flow[1][t];
-            assert!((result.storage[1][t + 1] - result.storage[1][t] - change).abs() < 0.01);
-        }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!((result.river_arrival_volume[0][0] - 9000.).abs() < 0.01);
+    // Within the second interval the arrival changes at hour 1.0.
+    let middle = result.storage[1][1] + 1800. * (result.unit_flow[0][0] - result.unit_flow[1][1]);
+    assert!(
+        (-0.01..=1000.01).contains(&middle),
+        "middle storage {middle}"
+    );
+    let mean_volume = (result.storage[1][1] + 2. * middle + result.storage[1][2]) / 4.;
+    assert!((result.head[1][1] - (45. + 0.01 * mean_volume)).abs() < 1e-8);
+    for t in 0..case.prices.len() {
+        let seconds = 3600. * (case.grid[t + 1] - case.grid[t]);
+        let change = result.river_arrival_volume[0][t] - seconds * result.unit_flow[1][t];
+        assert!((result.storage[1][t + 1] - result.storage[1][t] - change).abs() < 0.01);
     }
 }
 
@@ -1630,47 +1534,44 @@ fn constant_turbine_tables_match_analytic_generation_with_changing_head_and_loss
     case.prices = vec![-100., 200., 100.];
     case.commitment.insert("Unit".into(), vec![true; 3]);
     case.system.units[0].loss_factor = 0.005;
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        case.system.units[0].efficiency = Efficiency::constant(0.9);
-        let analytic = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        let unit = &mut case.system.units[0];
-        unit.efficiency = Efficiency::Table(
-            crate::TurbineTable::new(
-                vec![unit.head.min, unit.head.max],
-                vec![
-                    crate::TableCurve::new(vec![5., 12., 20.], vec![0.9; 3]).unwrap(),
-                    crate::TableCurve::new(vec![5., 9., 15., 20.], vec![0.9; 4]).unwrap(),
-                ],
-                vec![unit.flow; 2],
-                crate::TurbineOptions {
-                    interpolation: crate::DischargeInterpolation::Pchip,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        );
-        let tabulated = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            analytic.validation.feasible && tabulated.validation.feasible,
-            "{backend:?}: {:?}",
-            tabulated.validation
-        );
-        assert!(
-            (tabulated.objective - analytic.objective).abs()
-                < 1e-8 * analytic.objective.abs().max(1.),
-            "{backend:?}: analytic {}, table {}, flows {:?} {:?}, iterations {} {}, status {:?} {:?}",
-            analytic.objective,
-            tabulated.objective,
-            analytic.unit_flow,
-            tabulated.unit_flow,
-            analytic.iterations,
-            tabulated.iterations,
-            analytic.solver_status,
-            tabulated.solver_status
-        );
-        for (&a, &b) in analytic.unit_flow[0].iter().zip(&tabulated.unit_flow[0]) {
-            assert!((a - b).abs() < 1e-5);
-        }
+    case.system.units[0].efficiency = Efficiency::constant(0.9);
+    let analytic = solve(&case, &SolveOptions::default()).unwrap();
+    let unit = &mut case.system.units[0];
+    unit.efficiency = Efficiency::Table(
+        crate::TurbineTable::new(
+            vec![unit.head.min, unit.head.max],
+            vec![
+                crate::TableCurve::new(vec![5., 12., 20.], vec![0.9; 3]).unwrap(),
+                crate::TableCurve::new(vec![5., 9., 15., 20.], vec![0.9; 4]).unwrap(),
+            ],
+            vec![unit.flow; 2],
+            crate::TurbineOptions {
+                interpolation: crate::DischargeInterpolation::Pchip,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let tabulated = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(
+        analytic.validation.feasible && tabulated.validation.feasible,
+        "{:?}",
+        tabulated.validation
+    );
+    assert!(
+        (tabulated.objective - analytic.objective).abs() < 1e-8 * analytic.objective.abs().max(1.),
+        "analytic {}, table {}, flows {:?} {:?}, iterations {} {}, status {:?} {:?}",
+        analytic.objective,
+        tabulated.objective,
+        analytic.unit_flow,
+        tabulated.unit_flow,
+        analytic.iterations,
+        tabulated.iterations,
+        analytic.solver_status,
+        tabulated.solver_status
+    );
+    for (&a, &b) in analytic.unit_flow[0].iter().zip(&tabulated.unit_flow[0]) {
+        assert!((a - b).abs() < 1e-5);
     }
 }
 
@@ -1703,22 +1604,16 @@ fn measured_turbine_envelope_and_nonlinear_power_ramp_limit_generation() {
     unit.operation.initial_on = true;
     unit.operation.initial_power = Some(5.);
     unit.operation.power_ramp.up = Some(3.);
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        assert!(
-            (result.unit_power[0][0] - 8.).abs() < 1e-5,
-            "{backend:?}: {:?}, status {:?}, iterations {}",
-            result.unit_power,
-            result.solver_status,
-            result.iterations
-        );
-        assert!((result.unit_power[0][1] - 11.).abs() < 1e-5);
-    }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(
+        (result.unit_power[0][0] - 8.).abs() < 1e-5,
+        "{:?}, status {:?}, iterations {}",
+        result.unit_power,
+        result.solver_status,
+        result.iterations
+    );
+    assert!((result.unit_power[0][1] - 11.).abs() < 1e-5);
     case.system.units[0].operation.power_ramp.up = None;
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
@@ -1739,16 +1634,10 @@ fn electrical_efficiency_balance_recovers_when_a_trial_shaft_power_has_no_root()
     case.system.units[0].power = Bounds::new(1., 10.);
     case.system.units[0].generator_efficiency_curve =
         Some(crate::TableCurve::new(vec![0., 10.], vec![0.2, 0.9]).unwrap());
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(
-            result.validation.feasible,
-            "{backend:?}: {:?}",
-            result.validation
-        );
-        assert!((result.unit_power[0][0] - 10.).abs() < 1e-5);
-        assert!((result.unit_flow[0][0] - 10. / (0.00981 * 100. * 0.9 * 0.9)).abs() < 1e-5);
-    }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!((result.unit_power[0][0] - 10.).abs() < 1e-5);
+    assert!((result.unit_flow[0][0] - 10. / (0.00981 * 100. * 0.9 * 0.9)).abs() < 1e-5);
 }
 
 #[test]
@@ -1772,15 +1661,13 @@ fn nonlinear_efficiency_can_make_partial_load_optimal() {
         head_curvature: 0.,
     };
     let expected = (0.4 + 0.148_f64.sqrt()) / 0.06;
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-        assert!(result.validation.feasible);
-        assert!(
-            (result.unit_flow[0][0] - expected).abs() < 1e-5,
-            "{backend:?}: {:?}",
-            result.unit_flow
-        );
-    }
+    let result = solve(&case, &SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible);
+    assert!(
+        (result.unit_flow[0][0] - expected).abs() < 1e-5,
+        "{:?}",
+        result.unit_flow
+    );
 }
 
 #[test]
@@ -1806,29 +1693,23 @@ fn partial_tunnel_openings_and_gate_resistance_match_hand_calculated_flows() {
         gate_adjustment_cost: 0.,
         gate_loss_factor_curve: None,
     }];
-    for backend in [Backend::Ipopt, Backend::Pounce] {
-        for tabulated in [false, true] {
-            case.system.tunnels[0].gate_loss_factor_curve = if tabulated {
-                Some(crate::TableCurve::new(vec![0., 0.25, 1.], vec![30., 15., 0.]).unwrap())
-            } else {
-                None
-            };
-            for reverse in [false, true] {
-                let tunnel = &mut case.system.tunnels[0];
-                tunnel.source = if reverse { "Sea" } else { "Lake" }.into();
-                tunnel.target = if reverse { "Lake" } else { "Sea" }.into();
-                let result = solve_with_backend(&case, &SolveOptions::default(), backend).unwrap();
-                assert!(
-                    result.validation.feasible,
-                    "{backend:?}: {:?}",
-                    result.validation
-                );
-                // No table: .25 * 100 = Q². Table: 100 = (1 + 15) Q².
-                let magnitude = if tabulated { 2.5 } else { 5. };
-                let signed = if reverse { -magnitude } else { magnitude };
-                assert!((result.tunnel_flow[0][0] - signed).abs() < 1e-6);
-                assert!((result.storage[0][1] - (3e6 - 3600. * magnitude)).abs() < 0.01);
-            }
+    for tabulated in [false, true] {
+        case.system.tunnels[0].gate_loss_factor_curve = if tabulated {
+            Some(crate::TableCurve::new(vec![0., 0.25, 1.], vec![30., 15., 0.]).unwrap())
+        } else {
+            None
+        };
+        for reverse in [false, true] {
+            let tunnel = &mut case.system.tunnels[0];
+            tunnel.source = if reverse { "Sea" } else { "Lake" }.into();
+            tunnel.target = if reverse { "Lake" } else { "Sea" }.into();
+            let result = solve(&case, &SolveOptions::default()).unwrap();
+            assert!(result.validation.feasible, "{:?}", result.validation);
+            // No table: .25 * 100 = Q². Table: 100 = (1 + 15) Q².
+            let magnitude = if tabulated { 2.5 } else { 5. };
+            let signed = if reverse { -magnitude } else { magnitude };
+            assert!((result.tunnel_flow[0][0] - signed).abs() < 1e-6);
+            assert!((result.storage[0][1] - (3e6 - 3600. * magnitude)).abs() < 0.01);
         }
     }
 }

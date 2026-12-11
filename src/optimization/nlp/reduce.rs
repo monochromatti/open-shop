@@ -88,16 +88,6 @@ enum IneqOrigin {
     ElimBound(usize),
 }
 
-/// Records how a singleton inequality row was absorbed into a reduced variable's box bound.
-#[derive(Clone, Copy, Debug)]
-struct AbsorbedBound {
-    origin: IneqOrigin,
-    /// Coefficient `alpha` in `l <= alpha * s_k <= u`.
-    coeff: f64,
-    /// True if this absorbed row is active on the box lower bound `s_l[k]`.
-    is_lower_side: bool,
-}
-
 /// Records a merged reduced inequality row (one or more original rows sharing the same
 /// normalized sparse direction).
 #[derive(Clone, Debug)]
@@ -157,10 +147,7 @@ pub(crate) struct ReducedQp {
     l_ops: Vec<(usize, usize, f64)>,
     /// Original inequality / eliminated-bound provenance for each row in `g_mat`.
     ineq_rows: Vec<MergedRow>,
-    /// Absorbed singleton bounds on `s_l[k]` and `s_u[k]` (if any).
-    absorbed_lower: Vec<Option<AbsorbedBound>>,
-    absorbed_upper: Vec<Option<AbsorbedBound>>,
-    /// True if any eliminated singleton equality or bound was contradictory before elastic slacks.
+    /// True if any eliminated constant equality or bound was contradictory before elastic slacks.
     pub detected_infeasible: bool,
 }
 
@@ -179,8 +166,8 @@ pub(crate) struct ExpandedSolution {
 }
 
 /// Reduce a local QP by fixed-variable substitution, sparse local equality elimination,
-/// and exact singleton/duplicate inequality presolve.
-pub(crate) fn reduce_qp(qp: &QpProblem<'_>, absorb_singletons: bool) -> ReducedQp {
+/// and exact duplicate/unreachable inequality presolve.
+pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
     let n = qp.n;
     let mut fixed = vec![false; n];
     let mut fixed_val = vec![0.0; n];
@@ -903,13 +890,9 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>, absorb_singletons: bool) -> ReducedQ
         ));
     }
 
-    // Presolve inequalities in two passes:
-    // Pass 1: absorb singletons into box bounds `[s_l, s_u]`.
-    // Pass 2: normalize remaining rows, prune lower/upper sides strictly unreachable inside
-    // `[s_l, s_u]` (so huge inactive physical bounds cannot blow up PIQP's barrier scaling),
-    // and merge identical normalized directions.
-    let mut absorbed_lower: Vec<Option<AbsorbedBound>> = vec![None; n_red];
-    let mut absorbed_upper: Vec<Option<AbsorbedBound>> = vec![None; n_red];
+    // Presolve inequalities: drop constant rows (flagging contradictions), normalize each row,
+    // prune lower/upper sides strictly unreachable inside `[s_l, s_u]`, and merge identical
+    // normalized directions.
     let mut non_singleton_ineqs: Vec<(IneqOrigin, SparseRow, f64, f64, f64)> =
         Vec::with_capacity(raw_ineqs.len());
 
@@ -923,44 +906,6 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>, absorb_singletons: bool) -> ReducedQ
                 detected_infeasible = true;
             }
             continue;
-        }
-        if absorb_singletons && row_red.len() == 1 {
-            let (k, alpha) = row_red[0];
-            if alpha.abs() >= 1e-12 {
-                let (imp_lo, imp_hi) = if alpha > 0.0 {
-                    (lo / alpha, hi / alpha)
-                } else {
-                    (hi / alpha, lo / alpha)
-                };
-                // Only absorb into hard box bounds when `s = 0` satisfies the row, so
-                // trust-region contraction never empties the box and violated rows stay
-                // in `g_mat` where elastic restoration can relax them.
-                if imp_lo <= 0.0 && imp_hi >= 0.0 {
-                    let new_lo = s_l[k].max(imp_lo);
-                    let new_hi = s_u[k].min(imp_hi);
-                    if new_lo <= new_hi + 1e-12 {
-                        let clamped_lo = new_lo.min(new_hi);
-                        let clamped_hi = new_hi.max(new_lo);
-                        if imp_lo > s_l[k] {
-                            s_l[k] = clamped_lo;
-                            absorbed_lower[k] = Some(AbsorbedBound {
-                                origin,
-                                coeff: alpha,
-                                is_lower_side: true,
-                            });
-                        }
-                        if imp_hi < s_u[k] {
-                            s_u[k] = clamped_hi;
-                            absorbed_upper[k] = Some(AbsorbedBound {
-                                origin,
-                                coeff: alpha,
-                                is_lower_side: false,
-                            });
-                        }
-                        continue;
-                    }
-                }
-            }
         }
         non_singleton_ineqs.push((origin, row_red, lo, hi, max_abs));
     }
@@ -1160,8 +1105,6 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>, absorb_singletons: bool) -> ReducedQ
         pivots,
         l_ops,
         ineq_rows,
-        absorbed_lower,
-        absorbed_upper,
         detected_infeasible,
     }
 }
@@ -1236,34 +1179,9 @@ impl ReducedQp {
             }
         }
 
-        // 3. Retained box multipliers (routing absorbed singleton inequalities back to their origin).
+        // 3. Retained box multipliers map directly to their original variables.
         for (k, &orig_var) in self.retained_vars.iter().enumerate() {
-            let zbl = z_bl_red[k];
-            let zbu = z_bu_red[k];
-            if zbl != 0.0 {
-                if let Some(abs) = self.absorbed_lower[k] {
-                    debug_assert!(abs.is_lower_side);
-                    let contrib = -zbl / abs.coeff;
-                    match abs.origin {
-                        IneqOrigin::Original(c) => lambda[c] += contrib,
-                        IneqOrigin::ElimBound(v) => z_box[v] += contrib,
-                    }
-                } else {
-                    z_box[orig_var] -= zbl;
-                }
-            }
-            if zbu != 0.0 {
-                if let Some(abs) = self.absorbed_upper[k] {
-                    debug_assert!(!abs.is_lower_side);
-                    let contrib = zbu / abs.coeff;
-                    match abs.origin {
-                        IneqOrigin::Original(c) => lambda[c] += contrib,
-                        IneqOrigin::ElimBound(v) => z_box[v] += contrib,
-                    }
-                } else {
-                    z_box[orig_var] += zbu;
-                }
-            }
+            z_box[orig_var] += z_bu_red[k] - z_bl_red[k];
         }
 
         // 4. Compute stationarity residual `r = grad + H d + A_rem^T lambda_rem + G_orig^T lambda_ineq + z_box`.
@@ -1455,7 +1373,7 @@ mod tests {
             trust_radius: None,
             hints: None,
         };
-        let reduced = reduce_qp(&qp, true);
+        let reduced = reduce_qp(&qp);
         assert!(!reduced.detected_infeasible);
         assert_eq!(reduced.n_red, 2, "expected only d3 and d4 to remain");
 
@@ -1661,7 +1579,7 @@ mod tests {
             trust_radius: Some(0.9),
             hints: None,
         };
-        let reduced = reduce_qp(&qp, true);
+        let reduced = reduce_qp(&qp);
         assert!(!reduced.detected_infeasible);
         assert_eq!(
             reduced.n_red, 2,
@@ -1789,7 +1707,7 @@ mod tests {
             trust_radius: Some(0.9),
             hints: Some(&hints),
         };
-        let reduced = reduce_qp(&qp, true);
+        let reduced = reduce_qp(&qp);
         assert!(!reduced.detected_infeasible);
         // Controls (0, 1) and protected interfaces (5, 12) remain; all 3 transfers and 6 substeps vanish.
         assert_eq!(reduced.retained_vars, vec![0, 1, 5, 12]);
