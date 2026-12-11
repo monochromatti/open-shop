@@ -317,7 +317,16 @@ pub(crate) fn solve(
     match backend {
         #[cfg(test)]
         Backend::Ipopt => native::solve(&mut problem, options, termination, physical_feasibility),
-        Backend::Sqp => sqp::solve(&mut problem, options, termination, physical_feasibility),
+        Backend::Sqp => {
+            let hints = problem.take_reduction_hints();
+            sqp::solve(
+                &mut problem,
+                options,
+                termination,
+                physical_feasibility,
+                hints.as_ref(),
+            )
+        }
         #[cfg(test)]
         Backend::Pounce => {
             let mut app = pounce_rs::IpoptApplication::new();

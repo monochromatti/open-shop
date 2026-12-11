@@ -372,6 +372,7 @@ pub(crate) struct Nlp {
     hessian_coordinates: Vec<(i32, i32)>,
     base_hessian_positions: Vec<usize>,
     base_hessian_values: Vec<f64>,
+    reduction_hints: Option<crate::optimization::nlp::reduce::ReductionHints>,
     #[cfg(test)]
     final_x: Option<Vec<f64>>,
 }
@@ -569,9 +570,21 @@ impl Nlp {
             hessian_coordinates: coordinates.keys().copied().collect(),
             base_hessian_positions,
             base_hessian_values: vec![0.; nh],
+            reduction_hints: None,
             #[cfg(test)]
             final_x: None,
         })
+    }
+    pub(crate) fn set_reduction_hints(
+        &mut self,
+        hints: crate::optimization::nlp::reduce::ReductionHints,
+    ) {
+        self.reduction_hints = Some(hints);
+    }
+    pub(crate) fn take_reduction_hints(
+        &mut self,
+    ) -> Option<crate::optimization::nlp::reduce::ReductionHints> {
+        self.reduction_hints.take()
     }
     #[cfg(test)]
     pub fn final_x(&self) -> Option<&[f64]> {

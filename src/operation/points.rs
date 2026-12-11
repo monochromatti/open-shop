@@ -19,11 +19,88 @@ pub(crate) struct OperatingPoint {
     owners: Vec<bool>,
     groups: Vec<bool>,
     plants: Vec<bool>,
-    storage: Vec<(usize, f64, LinearForm)>,
+    storage: Arc<[(usize, f64, LinearForm)]>,
 }
 #[derive(Clone)]
 pub(crate) struct OperatingPoints {
-    points: Vec<OperatingPoint>,
+    points: Vec<Arc<OperatingPoint>>,
+    cuts: Arc<[Vec<f64>]>,
+}
+
+fn membership_from_owners(
+    owners: &[bool],
+    layout: &crate::model::time_layout::HydraulicLayout,
+    topology: &crate::model::Topology,
+    case: &crate::ScheduleCase,
+) -> (Vec<bool>, Vec<bool>) {
+    // A machine needs its two endpoint pressure systems at an observation;
+    // no unrelated pressure system or plant is introduced by that time.
+    let mut groups = owners.to_vec();
+    let mut plants = vec![false; topology.plant_units.len()];
+    for (i, members) in topology.plant_units.iter().enumerate() {
+        let (a, b) = topology.unit_nodes[members[0]];
+        let (a, b) = (layout.component(a), layout.component(b));
+        if owners[a] || owners[b] {
+            plants[i] = true;
+            groups[a] = true;
+            groups[b] = true;
+        }
+    }
+    for (i, members) in topology.plant_units.iter().enumerate() {
+        if members
+            .iter()
+            .any(|&g| case.system.units[g].pump_characteristic.is_some())
+        {
+            let (a, b) = topology.unit_nodes[members[0]];
+            if groups[layout.component(a).min(layout.component(b))] {
+                plants[i] = true;
+            }
+        }
+    }
+    (groups, plants)
+}
+
+fn precompute_level_cuts(case: &crate::ScheduleCase) -> Arc<[Vec<f64>]> {
+    case.system
+        .reservoirs
+        .iter()
+        .map(|reservoir| {
+            let mut cuts = match &reservoir.level {
+                crate::StorageCurve::Table(curve) => curve.coordinates().to_vec(),
+                _ => Vec::new(),
+            };
+            for plant in &case.system.plants {
+                if plant.target != reservoir.name {
+                    continue;
+                }
+                let Some(floor) = plant.outlet_head_floor else {
+                    continue;
+                };
+                let (mut lo, mut hi) = (reservoir.storage.min, reservoir.storage.max);
+                if !(reservoir.level.trial_level(lo) < floor
+                    && floor < reservoir.level.trial_level(hi))
+                {
+                    continue;
+                }
+                // Monotonicity is validated at preparation. Bisection stops
+                // when no representable storage lies between its endpoints.
+                loop {
+                    let middle = lo / 2. + hi / 2.;
+                    if !(lo < middle && middle < hi) {
+                        break;
+                    }
+                    if reservoir.level.trial_level(middle) < floor {
+                        lo = middle;
+                    } else {
+                        hi = middle;
+                    }
+                }
+                cuts.push(lo / 2. + hi / 2.);
+            }
+            cuts
+        })
+        .collect::<Vec<_>>()
+        .into()
 }
 
 impl OperatingPoint {
@@ -44,7 +121,7 @@ impl OperatingPoint {
         } else {
             mesh.grid[interval] + fraction * mesh.dt[interval]
         };
-        let storage = routing
+        let storage: Arc<[(usize, f64, LinearForm)]> = routing
             .storage_shape
             .iter()
             .enumerate()
@@ -62,31 +139,9 @@ impl OperatingPoint {
                 correction.add_scaled(&path[j + 1].1, w);
                 (t, f, correction)
             })
-            .collect();
-        // A machine needs its two endpoint pressure systems at an observation;
-        // no unrelated pressure system or plant is introduced by that time.
-        let mut groups = owners.clone();
-        let mut plants = vec![false; topology.plant_units.len()];
-        for (i, members) in topology.plant_units.iter().enumerate() {
-            let (a, b) = topology.unit_nodes[members[0]];
-            let (a, b) = (layout.component(a), layout.component(b));
-            if owners[a] || owners[b] {
-                plants[i] = true;
-                groups[a] = true;
-                groups[b] = true;
-            }
-        }
-        for (i, members) in topology.plant_units.iter().enumerate() {
-            if members
-                .iter()
-                .any(|&g| case.system.units[g].pump_characteristic.is_some())
-            {
-                let (a, b) = topology.unit_nodes[members[0]];
-                if groups[layout.component(a).min(layout.component(b))] {
-                    plants[i] = true;
-                }
-            }
-        }
+            .collect::<Vec<_>>()
+            .into();
+        let (groups, plants) = membership_from_owners(&owners, layout, topology, case);
         Self {
             interval,
             fraction,
@@ -95,6 +150,24 @@ impl OperatingPoint {
             owners,
             groups,
             plants,
+        }
+    }
+    fn with_owners(
+        &self,
+        owners: Vec<bool>,
+        layout: &crate::model::time_layout::HydraulicLayout,
+        topology: &crate::model::Topology,
+        case: &crate::ScheduleCase,
+    ) -> Self {
+        let (groups, plants) = membership_from_owners(&owners, layout, topology, case);
+        Self {
+            interval: self.interval,
+            fraction: self.fraction,
+            time: self.time,
+            owners,
+            groups,
+            plants,
+            storage: Arc::clone(&self.storage),
         }
     }
     fn rate_cell(&self, mesh: &crate::numerics::time_grid::TimeDiscretization) -> usize {
@@ -148,7 +221,8 @@ impl OperatingPoints {
             }
         }
         let points = Self::assemble(case, topology, routing, mesh, layout, events);
-        Self { points }
+        let cuts = precompute_level_cuts(case);
+        Self { points, cuts }
     }
 
     fn assemble(
@@ -158,7 +232,7 @@ impl OperatingPoints {
         mesh: &crate::numerics::time_grid::TimeDiscretization,
         layout: &crate::model::time_layout::HydraulicLayout,
         mut events: Vec<Vec<(f64, usize)>>,
-    ) -> Vec<OperatingPoint> {
+    ) -> Vec<Arc<OperatingPoint>> {
         let mut points = Vec::new();
         for (t, row) in events.iter_mut().enumerate() {
             row.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -171,7 +245,7 @@ impl OperatingPoints {
                     owners[row[end].1] = true;
                     end += 1;
                 }
-                points.push(OperatingPoint::new(
+                points.push(Arc::new(OperatingPoint::new(
                     routing,
                     layout,
                     mesh,
@@ -179,7 +253,7 @@ impl OperatingPoints {
                     owners,
                     topology,
                     case,
-                ));
+                )));
                 first = end;
             }
         }
@@ -195,7 +269,10 @@ impl OperatingPoints {
             })
             .cloned()
             .collect();
-        Self { points }
+        Self {
+            points,
+            cuts: Arc::clone(&self.cuts),
+        }
     }
 
     /// Add times at which storage paths cross measured level knots or an
@@ -207,43 +284,13 @@ impl OperatingPoints {
         columns: &[f64],
     ) -> Option<Self> {
         let mut events = vec![Vec::new(); p.mesh.dt.len()];
-        for (r, reservoir) in p.case().system.reservoirs.iter().enumerate() {
-            let mut cuts = match &reservoir.level {
-                crate::StorageCurve::Table(curve) => curve.coordinates().to_vec(),
-                _ => Vec::new(),
-            };
-            for plant in &p.case().system.plants {
-                if plant.target != reservoir.name {
-                    continue;
-                }
-                let Some(floor) = plant.outlet_head_floor else {
-                    continue;
-                };
-                let (mut lo, mut hi) = (reservoir.storage.min, reservoir.storage.max);
-                if !(reservoir.level.trial_level(lo) < floor
-                    && floor < reservoir.level.trial_level(hi))
-                {
-                    continue;
-                }
-                // Monotonicity is validated at preparation. Bisection stops
-                // when no representable storage lies between its endpoints.
-                loop {
-                    let middle = lo / 2. + hi / 2.;
-                    if !(lo < middle && middle < hi) {
-                        break;
-                    }
-                    if reservoir.level.trial_level(middle) < floor {
-                        lo = middle;
-                    } else {
-                        hi = middle;
-                    }
-                }
-                cuts.push(lo / 2. + hi / 2.);
-            }
+        let mut any_event = false;
+        for (r, cuts) in self.cuts.iter().enumerate() {
             if cuts.is_empty() {
                 continue;
             }
             let grid = p.layout.node(r);
+            let comp = p.layout.component(r);
             for (t, path) in p.routing.storage_shape[r].iter().enumerate() {
                 let value = |v: &(f64, LinearForm)| {
                     storage[r][t] * (1. - v.0) + storage[r][t + 1] * v.0 + v.1.value(columns)
@@ -251,20 +298,26 @@ impl OperatingPoints {
                 for segment in path.windows(2) {
                     let a = value(&segment[0]);
                     let b = value(&segment[1]);
-                    for &knot in &cuts {
-                        if a.min(b) < knot && knot < a.max(b) {
+                    let lo = a.min(b);
+                    let hi = a.max(b);
+                    for &knot in cuts {
+                        if lo < knot && knot < hi {
                             let f = segment[0].0
                                 + (segment[1].0 - segment[0].0) * ((knot - a) / (b - a));
                             let time = grid.grid[t] + f * grid.dt[t];
                             let k = p.mesh.cell_at(time);
                             events[k].push((
                                 ((time - p.mesh.grid[k]) / p.mesh.dt[k]).clamp(0., 1.),
-                                p.layout.component(r),
+                                comp,
                             ));
+                            any_event = true;
                         }
                     }
                 }
             }
+        }
+        if !any_event {
+            return None;
         }
         self.with_events(p, events)
     }
@@ -311,31 +364,110 @@ impl OperatingPoints {
         if events.iter().all(Vec::is_empty) {
             return None;
         }
-        for point in &self.points {
-            for (c, &owns) in point.owners.iter().enumerate() {
-                if owns {
-                    events[point.interval].push((point.fraction, c));
+        let n_owners = p.layout.components.count + 1;
+        let eps = 32. * f64::EPSILON;
+        let mut merged = Vec::with_capacity(self.points.len() + 16);
+        let mut changed = false;
+        let mut cursor = 0usize;
+
+        for (t, row) in events.iter_mut().enumerate() {
+            let start = cursor;
+            while cursor < self.points.len() && self.points[cursor].interval == t {
+                cursor += 1;
+            }
+            let existing = &self.points[start..cursor];
+            if row.is_empty() {
+                merged.extend(existing.iter().cloned());
+                continue;
+            }
+            row.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            // Coalesce newly added events in interval `t` into sorted `(fraction, owners)` groups.
+            let mut groups: Vec<(f64, Vec<bool>)> = Vec::new();
+            let mut first = 0;
+            while first < row.len() {
+                let f = row[first].0;
+                let mut owners = vec![false; n_owners];
+                let mut end = first;
+                while end < row.len() && (row[end].0 - f).abs() <= eps {
+                    owners[row[end].1] = true;
+                    end += 1;
+                }
+                groups.push((f, owners));
+                first = end;
+            }
+            // Merge-walk existing immutable observations against the new event groups.
+            let (mut ei, mut gi) = (0usize, 0usize);
+            while ei < existing.len() && gi < groups.len() {
+                let ep = &existing[ei];
+                let (gf, _) = &groups[gi];
+                if (ep.fraction - *gf).abs() <= eps {
+                    let mut owners = ep.owners.clone();
+                    let mut added_owner = false;
+                    while gi < groups.len() && (ep.fraction - groups[gi].0).abs() <= eps {
+                        for (dst, &src) in owners.iter_mut().zip(&groups[gi].1) {
+                            if src && !*dst {
+                                *dst = true;
+                                added_owner = true;
+                            }
+                        }
+                        gi += 1;
+                    }
+                    if added_owner {
+                        changed = true;
+                        merged.push(Arc::new(ep.with_owners(
+                            owners,
+                            &p.layout,
+                            &p.data.topology,
+                            p.case(),
+                        )));
+                    } else {
+                        merged.push(Arc::clone(ep));
+                    }
+                    ei += 1;
+                } else if ep.fraction < *gf {
+                    merged.push(Arc::clone(ep));
+                    ei += 1;
+                } else {
+                    changed = true;
+                    let (f, owners) = std::mem::take(&mut groups[gi]);
+                    merged.push(Arc::new(OperatingPoint::new(
+                        &p.routing,
+                        &p.layout,
+                        &p.mesh,
+                        (t, f),
+                        owners,
+                        &p.data.topology,
+                        p.case(),
+                    )));
+                    gi += 1;
                 }
             }
+            while ei < existing.len() {
+                merged.push(Arc::clone(&existing[ei]));
+                ei += 1;
+            }
+            while gi < groups.len() {
+                changed = true;
+                let (f, owners) = std::mem::take(&mut groups[gi]);
+                merged.push(Arc::new(OperatingPoint::new(
+                    &p.routing,
+                    &p.layout,
+                    &p.mesh,
+                    (t, f),
+                    owners,
+                    &p.data.topology,
+                    p.case(),
+                )));
+                gi += 1;
+            }
         }
-        let points = Self::assemble(
-            p.case(),
-            &p.data.topology,
-            &p.routing,
-            &p.mesh,
-            &p.layout,
-            events,
-        );
-        if points.len() == self.points.len()
-            && points.iter().zip(&self.points).all(|(a, b)| {
-                a.interval == b.interval
-                    && (a.fraction - b.fraction).abs() <= 32. * f64::EPSILON
-                    && a.owners == b.owners
-            })
-        {
+        if !changed {
             return None;
         }
-        Some(Self { points })
+        Some(Self {
+            points: merged,
+            cuts: Arc::clone(&self.cuts),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -664,8 +796,8 @@ impl OperatingPoints {
                     initialized_hp[idx] = true;
                     m.set_bounds(hp_flat[[idx]], lo / 100., hi / 100.)?;
                     let v0 = start.map_or(reservoir.initial_storage, |v| {
-                        let (cell, f, _) = point.storage[r];
-                        v.storage[r][cell] * (1. - f) + v.storage[r][cell + 1] * f
+                        let (cell, f, _) = &point.storage[r];
+                        v.storage[r][*cell] * (1. - *f) + v.storage[r][*cell + 1] * *f
                     });
                     m.set_initial(
                         hp_flat[[idx]],
