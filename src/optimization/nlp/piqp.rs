@@ -32,6 +32,34 @@ impl CscMatrix {
         }
     }
 
+    /// Append an empty or singleton column without rebuilding existing columns.
+    pub(crate) fn append_column(&mut self, entry: Option<(usize, f64)>) {
+        if let Some((row, value)) = entry {
+            debug_assert!(row < self.nrows);
+            self.row_idx.push(row as i32);
+            self.values.push(value);
+        }
+        self.col_ptr.push(self.values.len() as i32);
+        self.ncols += 1;
+    }
+
+    /// Restrict a matrix to a sorted subset of rows. The monotone map
+    /// preserves the sorted, unique entries in each column.
+    pub(crate) fn select_rows(&self, row_map: &[usize], count: usize) -> Self {
+        let mut out = Self::zeros(count, self.ncols);
+        for col in 0..self.ncols {
+            for k in self.col_ptr[col] as usize..self.col_ptr[col + 1] as usize {
+                let row = row_map[self.row_idx[k] as usize];
+                if row != usize::MAX {
+                    out.row_idx.push(row as i32);
+                    out.values.push(self.values[k]);
+                }
+            }
+            out.col_ptr[col + 1] = out.values.len() as i32;
+        }
+        out
+    }
+
     /// Assemble a CSC matrix from `(row, col, value)` triplets, summing duplicate entries
     /// and sorting rows within each column.
     #[cfg(test)]

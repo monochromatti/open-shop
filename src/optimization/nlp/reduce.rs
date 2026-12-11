@@ -1110,6 +1110,44 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
 }
 
 impl ReducedQp {
+    /// One simplified Newton step on the eliminated equations, holding the
+    /// retained controls and interface states fixed. Reuse the factors of
+    /// the scaled Jacobian from the tangent solve, including row operations.
+    pub(crate) fn correct_trial(
+        &self,
+        trial: &mut [f64],
+        values: &[f64],
+        targets: &[f64],
+        correction: &mut [f64],
+        tol: f64,
+    ) -> bool {
+        if !self
+            .pivots
+            .iter()
+            .any(|p| (targets[p.orig_con] - values[p.orig_con]).abs() > tol)
+        {
+            return false;
+        }
+        correction.fill(0.);
+        for p in &self.pivots {
+            correction[p.pivot_var] = (targets[p.orig_con] - values[p.orig_con]) / p.row_scale;
+        }
+        for &(target, source, multiplier) in &self.l_ops {
+            correction[self.pivots[target].pivot_var] -=
+                multiplier * correction[self.pivots[source].pivot_var];
+        }
+        for p in self.pivots.iter().rev() {
+            let rest = p
+                .row_terms
+                .iter()
+                .map(|&(col, a)| a * correction[col])
+                .sum::<f64>();
+            correction[p.pivot_var] = (correction[p.pivot_var] - rest) / p.pivot_val;
+            trial[p.pivot_var] += correction[p.pivot_var];
+        }
+        true
+    }
+
     /// Expand a reduced step `s` to `d = c + T s`.
     pub(crate) fn expand_primal(&self, s: &[f64]) -> Vec<f64> {
         let mut d = self.expand_c.clone();
@@ -1712,6 +1750,21 @@ mod tests {
         // Controls (0, 1) and protected interfaces (5, 12) remain; all 3 transfers and 6 substeps vanish.
         assert_eq!(reduced.retained_vars, vec![0, 1, 5, 12]);
         assert_eq!(reduced.rem_eq_orig.len(), 1);
+
+        // Changing the residual after factorization must still solve the
+        // original scaled transfer and storage equations at fixed interfaces.
+        let targets = [0.02, -0.03, 0.04, 1., 4., 7., 2., -5., 8., 3.];
+        let mut trial = vec![0.; n];
+        let mut correction = vec![0.; n];
+        assert!(reduced.correct_trial(&mut trial, &[0.; 10], &targets, &mut correction, 1e-10));
+        for &j in &reduced.retained_vars {
+            assert_eq!(trial[j], 0.);
+        }
+        for p in &reduced.pivots {
+            let (row, entries, _) = &equalities[p.orig_con];
+            let lhs = entries.iter().map(|&(col, a)| a * trial[col]).sum::<f64>();
+            assert!((lhs - targets[*row]).abs() < 1e-12);
+        }
 
         let mut solver = PiqpSolver::new();
         let red_sol = solver

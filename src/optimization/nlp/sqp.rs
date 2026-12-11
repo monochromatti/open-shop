@@ -6,8 +6,8 @@
 //! one unified exact L1 + L2 elastic convex QP (always primal feasible, algebraically identical
 //! to the hard QP whenever constraints are consistent and the exact penalty parameter exceeds the
 //! multiplier norm, and strictly convex on constraint residuals so conflicting linearizations
-//! never stall). Steps are globalized with a Fletcher-Leyffer filter, trust region, and Maratos
-//! second-order correction using the same unified subproblem.
+//! never stall). Steps are globalized with a Fletcher-Leyffer filter, trust region, and a local
+//! Newton correction using the sparse equality factors.
 
 use crate::{
     Error, SolveOptions,
@@ -186,6 +186,17 @@ impl NlpStructure {
             }
         }
         dual_inf <= dual_tol
+    }
+
+    /// Snap only bound roundoff. Larger violations belong in the filter.
+    fn trial_step(&self, x: &[f64], d: &[f64], alpha: f64, trial: &mut [f64]) {
+        for (j, value) in trial.iter_mut().enumerate() {
+            *value = x[j] + alpha * d[j];
+            let (lo, hi) = (self.x_l[j], self.x_u[j]);
+            if lo <= hi && *value >= lo - 1e-10 && *value <= hi + 1e-10 {
+                *value = value.clamp(lo, hi);
+            }
+        }
     }
 
     fn violations(&self, x: &[f64], g: &[f64]) -> (f64, f64) {
@@ -368,7 +379,7 @@ struct UnifiedQpSolution {
 /// `r^* = 0` so the solution matches the hard QP identically. Because `gamma > 0`, conflicting
 /// linearizations remain strictly convex in `r` and never stall.
 ///
-/// For large inequality sets (`m_g > 1500`), an exact working-set loop solves over near-active
+/// An exact working-set loop solves over near-active
 /// rows and verifies every omitted row against `G * s` so the returned KKT point is globally
 /// optimal for the full subproblem.
 fn solve_unified_qp(
@@ -418,105 +429,42 @@ fn solve_unified_qp(
         }
         let n_ws = ws_rows.len();
 
-        // Count elastic slack variables: two per equality row, one per finite inequality side.
-        let mut n_ineq_slacks = 0usize;
-        for &orig_r in &ws_rows {
-            if reduced.h_l[orig_r].is_finite() {
-                n_ineq_slacks += 1;
-            }
-            if reduced.h_u[orig_r].is_finite() {
-                n_ineq_slacks += 1;
-            }
-        }
-        let n_total = n_base + 2 * m_a + n_ineq_slacks;
-
-        // Build augmented P (diagonal quadratic penalty on slacks; zero fill-in in KKT LDL).
-        let mut p_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_total];
-        for (col, p_col) in p_cols.iter_mut().enumerate().take(n_base) {
-            let start = p_psd.col_ptr[col] as usize;
-            let end = p_psd.col_ptr[col + 1] as usize;
-            for idx in start..end {
-                p_col.push((p_psd.row_idx[idx] as usize, p_psd.values[idx]));
-            }
-        }
-        let mut c_aug = Vec::with_capacity(n_total);
-        c_aug.extend_from_slice(&reduced.g_red);
-
-        // Build augmented A = [A_base, I, -I, 0].
-        let mut a_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_total];
-        for (col, a_col) in a_cols.iter_mut().enumerate().take(n_base) {
-            let start = reduced.a_mat.col_ptr[col] as usize;
-            let end = reduced.a_mat.col_ptr[col + 1] as usize;
-            for idx in start..end {
-                a_col.push((
-                    reduced.a_mat.row_idx[idx] as usize,
-                    reduced.a_mat.values[idx],
-                ));
-            }
-        }
-
-        // Build augmented G_ws = [G_ws_base, 0, S_ineq].
-        let mut g_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_total];
-        for (col, g_col) in g_cols.iter_mut().enumerate().take(n_base) {
-            let start = reduced.g_mat.col_ptr[col] as usize;
-            let end = reduced.g_mat.col_ptr[col + 1] as usize;
-            for idx in start..end {
-                let mapped = row_map[reduced.g_mat.row_idx[idx] as usize];
-                if mapped != usize::MAX {
-                    g_col.push((mapped, reduced.g_mat.values[idx]));
-                }
-            }
-        }
-
-        let mut next_col = n_base;
+        // All reduced columns are already sorted and unique. Each elastic
+        // variable adds one diagonal and one signed constraint coefficient.
+        let mut p_aug = p_psd.clone();
+        let mut a_aug = reduced.a_mat.clone();
+        let mut g_aug = reduced.g_mat.select_rows(&row_map, n_ws);
+        let mut c_aug = reduced.g_red.clone();
+        let mut add_slack = |scale: f64, equality, inequality| {
+            let w = scale.clamp(1.0, 100.0);
+            let col = c_aug.len();
+            c_aug.push(mu * w);
+            p_aug.nrows += 1;
+            p_aug.append_column(Some((col, (gamma * w).min(1e7))));
+            a_aug.append_column(equality);
+            g_aug.append_column(inequality);
+        };
         for row in 0..m_a {
-            let w = reduced.eq_row_scales[row].clamp(1.0, 100.0);
-            let lin = mu * w;
-            let quad = (gamma * w).min(1e7);
-
-            let c_pos = next_col;
-            next_col += 1;
-            a_cols[c_pos].push((row, 1.0));
-            p_cols[c_pos].push((c_pos, quad));
-            c_aug.push(lin);
-
-            let c_neg = next_col;
-            next_col += 1;
-            a_cols[c_neg].push((row, -1.0));
-            p_cols[c_neg].push((c_neg, quad));
-            c_aug.push(lin);
+            for sign in [1., -1.] {
+                add_slack(reduced.eq_row_scales[row], Some((row, sign)), None);
+            }
         }
-
         let mut hl_ws = Vec::with_capacity(n_ws);
         let mut hu_ws = Vec::with_capacity(n_ws);
-        for (ws_i, &orig_r) in ws_rows.iter().enumerate() {
-            let lo = reduced.h_l[orig_r];
-            let hi = reduced.h_u[orig_r];
+        for (row, &original) in ws_rows.iter().enumerate() {
+            let lo = reduced.h_l[original];
+            let hi = reduced.h_u[original];
             hl_ws.push(lo);
             hu_ws.push(hi);
-            let w = reduced.ineq_scales[orig_r].clamp(1.0, 100.0);
-            let lin = mu * w;
-            let quad = (gamma * w).min(1e7);
+            let scale = reduced.ineq_scales[original];
             if lo.is_finite() {
-                let col = next_col;
-                next_col += 1;
-                g_cols[col].push((ws_i, 1.0));
-                p_cols[col].push((col, quad));
-                c_aug.push(lin);
+                add_slack(scale, None, Some((row, 1.)));
             }
             if hi.is_finite() {
-                let col = next_col;
-                next_col += 1;
-                g_cols[col].push((ws_i, -1.0));
-                p_cols[col].push((col, quad));
-                c_aug.push(lin);
+                add_slack(scale, None, Some((row, -1.)));
             }
         }
-        debug_assert_eq!(next_col, n_total);
-
-        let p_aug = CscMatrix::from_columns_keep_pattern(n_total, p_cols);
-        let a_aug = CscMatrix::from_columns(m_a, a_cols);
-        let g_aug = CscMatrix::from_columns(n_ws, g_cols);
+        let n_total = c_aug.len();
 
         let mut x_l_aug = Vec::with_capacity(n_total);
         x_l_aug.extend_from_slice(&reduced.s_l);
@@ -667,6 +615,9 @@ pub(crate) fn solve<'a, 'f>(
     // Buffers for trial evaluations and sparse diagonal secant curvature on nonsmooth kinks.
     let mut x_trial = vec![0.0; n];
     let mut g_trial = vec![0.0; m];
+    let mut corrected = vec![0.; n];
+    let mut correction = vec![0.; n];
+    let mut g_corrected = vec![0.; m];
     let mut d_l = vec![0.0; n];
     let mut d_u = vec![0.0; n];
     let mut prev_x = vec![0.0; n];
@@ -1095,24 +1046,7 @@ pub(crate) fn solve<'a, 'f>(
             }
 
             // Evaluate actual nonlinear objective and constraints at `x_trial = x + d`.
-            for j in 0..n {
-                let mut xj = x[j] + d[j];
-                if structure.x_l[j] <= structure.x_u[j] {
-                    if structure.x_l[j].is_finite()
-                        && xj < structure.x_l[j]
-                        && xj >= structure.x_l[j] - 1e-10
-                    {
-                        xj = structure.x_l[j];
-                    }
-                    if structure.x_u[j].is_finite()
-                        && xj > structure.x_u[j]
-                        && xj <= structure.x_u[j] + 1e-10
-                    {
-                        xj = structure.x_u[j];
-                    }
-                }
-                x_trial[j] = xj;
-            }
+            structure.trial_step(&x, d, 1., &mut x_trial);
             let eval_ok = evaluator
                 .eval_f(&x_trial, true)
                 .filter(|v| v.is_finite())
@@ -1122,11 +1056,33 @@ pub(crate) fn solve<'a, 'f>(
                         .then_some(f_new)
                 });
 
-            let Some(f_new) = eval_ok else {
+            let Some(mut f_new) = eval_ok else {
                 trust_radius = (0.25 * s_inf).max(1e-12);
                 continue;
             };
-            let (vt_inf, vt_l1) = structure.violations(&x_trial, &g_trial);
+            let (mut vt_inf, mut vt_l1) = structure.violations(&x_trial, &g_trial);
+            // Retract the tangent step onto the local hydraulic equations.
+            // Keep the uncorrected trial if the frozen Jacobian is inaccurate.
+            corrected.copy_from_slice(&x_trial);
+            if vt_inf > tol
+                && reduced.correct_trial(
+                    &mut corrected,
+                    &g_trial,
+                    &structure.g_l,
+                    &mut correction,
+                    tol,
+                )
+                && correction.iter().all(|v| v.abs() <= d_inf)
+                && let Some(fc) = evaluator.eval_f(&corrected, true).filter(|f| f.is_finite())
+                && evaluator.eval_g(&corrected, false, &mut g_corrected)
+            {
+                let (peak, sum) = structure.violations(&corrected, &g_corrected);
+                if peak <= vt_inf && sum < vt_l1 {
+                    std::mem::swap(&mut x_trial, &mut corrected);
+                    std::mem::swap(&mut g_trial, &mut g_corrected);
+                    (vt_inf, vt_l1, f_new) = (peak, sum, fc);
+                }
+            }
 
             if vt_inf <= tol && f_new < best_feasible_f {
                 best_feasible_x = Some(x_trial.clone());
@@ -1229,127 +1185,23 @@ pub(crate) fn solve<'a, 'f>(
                 }
                 step_accepted = true;
 
-                if let Some(check) = physical_feasibility.as_deref_mut()
-                    && (v_inf <= tol
-                        || (termination == Termination::Feasibility && v_inf <= 10.0 * tol))
-                    && check(&x)
-                    && termination == Termination::Feasibility
+                let verified = (v_inf <= tol || termination == Termination::Feasibility)
+                    && physical_feasibility
+                        .as_deref_mut()
+                        .is_some_and(|check| check(&x));
+                if termination == Termination::Feasibility && (verified || v_inf <= tol) {
+                    final_status = 0;
+                } else if verified
+                    && prev_v_inf <= tol
+                    && f_type
+                    && pred_red.max(act_red) <= tol * (1. + f.abs())
+                    && s_inf < 0.5 * trust_radius
                 {
-                    final_status = 0;
-                    break;
-                }
-                if termination == Termination::Feasibility && v_inf <= tol {
-                    final_status = 0;
-                    break;
+                    // Both model and realized revenue changes are negligible.
+                    // This is a feasible checkpoint, not a stationarity claim.
+                    final_status = 1;
                 }
                 break;
-            }
-
-            // Try one Second-Order Correction (SOC) step on Maratos rejections using the same
-            // unified elastic subproblem.
-            if r_inf <= 1e-8
-                && inner_tries == 1
-                && v_inf <= 1e-2
-                && s_inf <= 0.15
-                && f_new < f
-                && vt_l1 > v_l1
-                && vt_l1 < 10.0 * v_l1.max(1e-4)
-            {
-                let mut soc_eq = Vec::with_capacity(equalities.len());
-                for &(orig_con, ref entries, _) in &equalities {
-                    let jd: f64 = entries.iter().map(|&(col, coeff)| coeff * d[col]).sum();
-                    soc_eq.push((
-                        orig_con,
-                        entries.clone(),
-                        structure.g_l[orig_con] - g_trial[orig_con] + jd,
-                    ));
-                }
-                let mut soc_ineq = Vec::with_capacity(inequalities.len());
-                for &(orig_con, ref entries, _, _) in &inequalities {
-                    let jd: f64 = entries.iter().map(|&(col, coeff)| coeff * d[col]).sum();
-                    let lo = if structure.g_l[orig_con].is_finite() {
-                        structure.g_l[orig_con] - g_trial[orig_con] + jd
-                    } else {
-                        f64::NEG_INFINITY
-                    };
-                    let hi = if structure.g_u[orig_con].is_finite() {
-                        structure.g_u[orig_con] - g_trial[orig_con] + jd
-                    } else {
-                        f64::INFINITY
-                    };
-                    soc_ineq.push((orig_con, entries.clone(), lo, hi));
-                }
-                let soc_qp = QpProblem {
-                    n,
-                    grad: &grad,
-                    hessian: &hess_triplets,
-                    equalities: &soc_eq,
-                    inequalities: &soc_ineq,
-                    d_l: &d_l,
-                    d_u: &d_u,
-                    trust_radius: Some(trust_radius),
-                    hints,
-                };
-                let soc_red = reduce_qp(&soc_qp);
-                if !soc_red.detected_infeasible && soc_red.n_red == reduced.n_red {
-                    let soc_p = if soc_red.p_upper.same_pattern(&p_psd) {
-                        p_psd.clone()
-                    } else {
-                        convexify_scaled_gershgorin(&soc_red.p_upper, reg_diag.max(1e-4))
-                    };
-                    if let Ok(soc_u) = solve_unified_qp(
-                        &mut solver,
-                        &soc_p,
-                        &soc_red,
-                        mu,
-                        gamma,
-                        trust_radius,
-                        piqp_cfg,
-                    ) && soc_u.sol.status == PiqpStatus::Solved
-                    {
-                        let soc_s = &soc_u.sol.x[..soc_red.n_red];
-                        let soc_exp = soc_red.expand_and_recover_duals(
-                            &soc_qp,
-                            m,
-                            soc_s,
-                            &soc_u.sol.y,
-                            &soc_u.sol.z_l,
-                            &soc_u.sol.z_u,
-                            &soc_u.sol.z_bl[..soc_red.n_red],
-                            &soc_u.sol.z_bu[..soc_red.n_red],
-                        );
-                        for j in 0..n {
-                            x_trial[j] = x[j] + soc_exp.d[j];
-                        }
-                        if let Some(f_soc) =
-                            evaluator.eval_f(&x_trial, true).filter(|v| v.is_finite())
-                            && evaluator.eval_g(&x_trial, false, &mut g_trial)
-                        {
-                            let (vs_inf, vs_l1) = structure.violations(&x_trial, &g_trial);
-                            if vs_inf <= tol && f_soc < best_feasible_f {
-                                best_feasible_x = Some(x_trial.clone());
-                                best_feasible_f = f_soc;
-                            }
-                            let soc_ok = filter.acceptable(vs_l1, vs_inf, f_soc)
-                                && (vs_l1 <= (1e-4_f64).max(v_l1) && f - f_soc >= 1e-4 * pred_red
-                                    || vs_l1 < (1.0 - 1e-4) * v_l1);
-                            if soc_ok {
-                                x.copy_from_slice(&x_trial);
-                                g_val.copy_from_slice(&g_trial);
-                                f = f_soc;
-                                v_inf = vs_inf;
-                                v_l1 = vs_l1;
-                                lambda = soc_exp.lambda;
-                                have_multipliers = true;
-                                prev_step_inf =
-                                    soc_exp.d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                                iterations += 1;
-                                step_accepted = true;
-                                break;
-                            }
-                        }
-                    }
-                }
             }
 
             // Backtrack along `d` (damping both `expand_c` and `T s`) before contracting `trust_radius`.
@@ -1357,24 +1209,7 @@ pub(crate) fn solve<'a, 'f>(
                 let mut alpha = 0.5;
                 let mut bt_accepted = false;
                 while alpha >= 0.015625 {
-                    for j in 0..n {
-                        let mut xj = x[j] + alpha * d[j];
-                        if structure.x_l[j] <= structure.x_u[j] {
-                            if structure.x_l[j].is_finite()
-                                && xj < structure.x_l[j]
-                                && xj >= structure.x_l[j] - 1e-10
-                            {
-                                xj = structure.x_l[j];
-                            }
-                            if structure.x_u[j].is_finite()
-                                && xj > structure.x_u[j]
-                                && xj <= structure.x_u[j] + 1e-10
-                            {
-                                xj = structure.x_u[j];
-                            }
-                        }
-                        x_trial[j] = xj;
-                    }
+                    structure.trial_step(&x, d, alpha, &mut x_trial);
                     if let Some(f_bt) = evaluator.eval_f(&x_trial, true).filter(|v| v.is_finite())
                         && evaluator.eval_g(&x_trial, false, &mut g_trial)
                     {
