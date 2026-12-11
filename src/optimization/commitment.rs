@@ -255,6 +255,9 @@ pub(crate) fn propose(
     let s = &case.system;
     let (nr, nu, nt) = (s.reservoirs.len(), s.units.len(), case.prices.len());
     let m = Model::new("unit commitment");
+    let seed_commitment = previous.is_none()
+        && excluded.is_empty()
+        && s.units.iter().any(|unit| unit.operation.initial_on);
     let previous_power = previous
         .map(|s| {
             s.unit_power
@@ -691,6 +694,12 @@ pub(crate) fn propose(
             let limits = &operating.units[g][t];
             if let Some(fixed) = case.commitment.get(&unit.name) {
                 m.fix(on[[g, t]], if fixed[t] { 1. } else { 0. })?;
+            } else if seed_commitment {
+                // Continuing the incoming status has no startup transitions.
+                // SCIP completes the remaining variables and can discard an
+                // infeasible hint without restricting the search.
+                m.set_initial(on[[g, t]], f64::from(unit.operation.initial_on))?;
+                m.set_initial(start[[g, t]], 0.)?;
             }
             let plant = &s.plants[topology.unit_plants[g]];
             let total_flow = topology.plant_units[topology.unit_plants[g]]
@@ -993,10 +1002,20 @@ pub(crate) fn propose(
             .cost(&m, &river_columns, zero(), None)?;
     revenue = revenue - river_transition_cost;
     objective!(m, Max, revenue / 1000.);
+    // A small gap suffices for the approximate proposal objective. The
+    // independent objective bound uses its own solver settings.
     let options = ScipOptions::default()
+        .mip_gap(0.01)
         .time_limit(Duration::from_secs_f64(seconds))
         .threads(1)
         .verbose(false);
+    // When testing a continuation, give SCIP time to complete the hint.
+    // Without an incumbent the full search allowance remains available.
+    let options = if seed_commitment {
+        options.real_param("limits/softtime", seconds / 4.)
+    } else {
+        options
+    };
     let result = Scip::new()
         .solve(&m, &options)
         .map_err(|e| Error::Solver(e.to_string()))?;

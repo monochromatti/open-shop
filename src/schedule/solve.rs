@@ -71,6 +71,99 @@ impl PreparedProblem<'_> {
         }
     }
 
+    /// Extrapolate measured discharges across a dispersed river network.
+    /// This is only a candidate. A steady release need not imply steady
+    /// arrivals, and even steady arrivals need not give feasible storage.
+    fn continue_releases(&self, options: &SolveOptions, deadline: Deadline) -> Option<Schedule> {
+        let case = self.case();
+        let system = &case.system;
+        let topology = &self.data.topology;
+        if !self.routing.has_dispersion || !system.units.iter().any(|u| u.operation.initial_on) {
+            return None;
+        }
+        let nt = case.prices.len();
+        let last = |e: usize| {
+            let river = &system.rivers[e];
+            (river.history_grid.last() == case.grid.first())
+                .then(|| river.history_release.last().copied())
+                .flatten()
+        };
+        let mut unit_flow = Vec::new();
+        for (g, unit) in system.units.iter().enumerate() {
+            let q = if !unit.operation.initial_on {
+                0.
+            } else if let Some(q) = unit.operation.initial_flow {
+                q
+            } else if let Some(e) = topology.unit_outfalls[g] {
+                // Only a single direct outfall identifies the machine rate.
+                let rate = self.routing.releases[e].rates.first()?;
+                let (&col, &weight) = rate.coefficients.first_key_value()?;
+                if rate.coefficients.len() != 1 || col != self.routing.columns.units[g].start {
+                    return None;
+                }
+                (last(e)? - rate.constant) / weight
+            } else {
+                // For an isolated forebay with a single machine, balance
+                // the incoming historical releases at their last rates.
+                let r = topology.unit_nodes[g].0;
+                let reservoir = system.reservoirs.get(r)?;
+                if topology.incidence[r].len() != 1
+                    || !topology.tunnel_incidence[r].is_empty()
+                    || unit.mode != crate::UnitMode::Generate
+                {
+                    return None;
+                }
+                let mut flow = case.inflow(r, 0);
+                for (e, river) in system.rivers.iter().enumerate() {
+                    if river.target == reservoir.name {
+                        flow += last(e)?;
+                    }
+                    if river.source == reservoir.name {
+                        flow -= last(e)?;
+                    }
+                }
+                flow
+            };
+            unit_flow.push(vec![q; nt]);
+        }
+        let controls = crate::Controls {
+            head_guess: None,
+            reserve_capacity: None,
+            commitment: system
+                .units
+                .iter()
+                .map(|u| vec![u.operation.initial_on; nt])
+                .collect(),
+            unit_flow,
+            river_opening: self
+                .data
+                .operating
+                .river_gate
+                .iter()
+                .map(|row| row.iter().map(|b| b.min).collect())
+                .collect(),
+            tunnel_opening: self
+                .data
+                .operating
+                .tunnels
+                .iter()
+                .map(|row| row.iter().map(|v| v.positions[0].opening).collect())
+                .collect(),
+        };
+        let mut schedule = self.reconstruct_before(&controls, deadline).ok()?;
+        if !schedule.validation.feasible {
+            return None;
+        }
+        let (fine, error, _) = self
+            .replay_before(&schedule, &options.time_accuracy, deadline)
+            .ok()?;
+        if !fine.validation.feasible || !error.converged() {
+            return None;
+        }
+        schedule.time_error = Some(error);
+        Some(schedule)
+    }
+
     pub(crate) fn solve_schedule(
         &self,
         options: &SolveOptions,
@@ -123,6 +216,8 @@ impl PreparedProblem<'_> {
         }
         let mut best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
             reference.take()
+        } else if initial.is_none() {
+            self.continue_releases(options, deadline)
         } else {
             None
         };
@@ -174,9 +269,8 @@ impl PreparedProblem<'_> {
                 // The proposed flows still initialize each nonlinear dispatch.
                 proposal = proposal.on_time(&previous.grid, &previous.time)?;
                 proposal.transport_substeps = previous.transport_substeps;
-                proposal.transport_substeps = previous.transport_substeps;
             }
-            let physical_start = if initial.is_some() && dispatched.len() == 1 {
+            let physical_start = if dispatched.len() == 1 {
                 best.as_ref()
                     .or(reference.as_ref())
                     .map(|s| Proposal::from_schedule(self, s))
@@ -772,5 +866,43 @@ impl PreparedProblem<'_> {
         schedule.solver_status = Some(point.status);
         schedule.iterations = point.iterations;
         Ok((schedule, fallback))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DelayCurve, RiverTransport, ScheduleCase};
+
+    #[test]
+    fn steady_outfall_history_balances_the_forebay_and_respects_commitment() {
+        let mut case: ScheduleCase =
+            serde_json::from_str(include_str!("../../examples/data/cascade.json")).unwrap();
+        for river in &mut case.system.rivers {
+            let RiverTransport::Fixed { delay } = river.transport else {
+                unreachable!()
+            };
+            river.transport = RiverTransport::Distributed {
+                curves: vec![DelayCurve::new(0., vec![0., 2. * delay], vec![1.]).unwrap()],
+            };
+        }
+        let options = SolveOptions::default();
+        let problem = PreparedProblem::new(&case).unwrap();
+        let schedule = problem
+            .continue_releases(&options, Deadline::default())
+            .unwrap();
+        assert!(schedule.validation.feasible);
+        assert!(schedule.time_error.unwrap().converged());
+        for (flow, expected) in schedule.unit_flow.iter().zip([10., 5., 15.]) {
+            assert!(flow.iter().all(|q| (q - expected).abs() < 1e-8));
+        }
+        case.commitment
+            .insert("A".into(), vec![false; case.prices.len()]);
+        let problem = PreparedProblem::new(&case).unwrap();
+        assert!(
+            problem
+                .continue_releases(&options, Deadline::default())
+                .is_none()
+        );
     }
 }
