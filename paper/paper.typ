@@ -1136,7 +1136,14 @@ linearization, fixed variables and sparse defining equalities (such as
 intermediate river-transport chains) are eliminated onto the remaining degrees
 of freedom, and a single always-feasible exact-penalty quadratic subproblem with
 convexified exact second derivatives is solved by sparse PIQP~@piqp, after which
-full primal steps and multipliers are recovered by back-substitution. Until a
+full primal steps and multipliers are recovered by back-substitution.
+At every linearization we increase the reduced Hessian diagonal as needed
+for strict diagonal dominance after symmetric scaling. We reject subproblem
+steps when PIQP reaches its iteration limit. For optimality we check the
+signed multiplier times the slack of its corresponding inequality bound
+alongside primal feasibility and projected stationarity. A small step can
+also end the search with a feasible point without establishing optimality.
+Until a
 feasible schedule is available, we try several distinct assignments already
 found by SCIP before solving another mixed-integer model.
 When the initial controls do not give a feasible trajectory,
