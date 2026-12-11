@@ -1129,6 +1129,20 @@ setpoints can therefore constrain the same operating interval even when the
 reference-head conversion gives a different power estimate. The proposal
 objective uses the lower of the revenue estimated at the reference conversion
 and the revenue from the bounded power variable.
+For a cold start with running units we offer SCIP the incoming unit states
+continued over the horizon as a partial solution. SCIP may complete or discard
+this suggestion. The proposal search uses a 1% relative gap. Only a search
+seeded with the incoming states has a soft time limit of one quarter of its
+allowance, effective once it has an incumbent. Neither stopping rule applies
+to the independent objective bound.
+
+For dispersed transport, a cold start can also use a constant discharge
+trajectory. We use the last measured unit flow when available. For a single
+direct outfall we can infer flow from its release history. For a forebay
+with one generator and no tunnels we instead estimate discharge from net
+inflow, assuming the latest river rates persist. These assumptions need not
+hold over the horizon. We retain this trajectory only if reconstruction
+and finer replay verify all restrictions and the time error test passes.
 
 A trust-region sequential quadratic programming solver solves the original
 nonlinear dispatch equations with those discrete choices fixed. At each
@@ -1143,8 +1157,22 @@ steps when PIQP reaches its iteration limit. For optimality we check the
 signed multiplier times the slack of its corresponding inequality bound
 alongside primal feasibility and projected stationarity. A small step can
 also end the search with a feasible point without establishing optimality.
-Until a
-feasible schedule is available, we try several distinct assignments already
+
+The local correction uses the same idea as lifted Newton methods~@lifting.
+Write $u$ for retained coordinates and $z$ for coordinates eliminated using
+the independent rows $F(z,u)=0$. The tangent step solves
+$ F_z Delta z = -F - F_u Delta u. $
+At a full trial $(hat(z),hat(u))$ we can reuse the original sparse factors
+for one more triangular solve,
+$ F_z(z,u) delta z = -F(hat(z),hat(u)). $
+This keeps the trial interfaces fixed. We consider the correction only for
+residuals above tolerance and corrections no larger in maximum norm than
+the original step. We recompute all nonlinear rows and the objective.
+The correction must reduce total violation without increasing its maximum
+before the usual filter test. This single iteration can leave a nonlinear
+residual. Independent reconstruction and finer replay remain necessary.
+
+Until a feasible schedule is available, we try several distinct assignments already
 found by SCIP before solving another mixed-integer model.
 When the initial controls do not give a feasible trajectory,
 the first solve seeks nearby flows satisfying the physical and operating
