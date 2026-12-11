@@ -11,8 +11,8 @@ use crate::{
     Error, SolveOptions,
     optimization::nlp::{
         NlpSolution, PhysicalFeasibility, Termination,
-        piqp::{CscMatrix, PiqpConfig, PiqpSolver, PiqpStatus},
-        reduce::{QpProblem, ReducedQp, reduce_qp},
+        piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus},
+        reduce::{QpProblem, ReducedQp, ReductionHints, reduce_qp},
     },
 };
 use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, StartingPoint, TNLP};
@@ -609,6 +609,412 @@ fn augment_l2_restoration(
     )
 }
 
+/// Solve the hard reduced convex QP to exact KKT optimality, using an exact working-set
+/// (lazy inequality) filter when `g_mat` has many rows (e.g., dense intra-cell storage bounds).
+///
+/// Any omitted inequality row is verified against `G * s` after solving; if every omitted row
+/// is satisfied within `cfg.eps_abs`, setting its multiplier to zero yields a KKT point of the
+/// full convex QP and is therefore globally optimal for the full QP.
+fn solve_hard_qp_exact(
+    solver: &mut PiqpSolver,
+    solver_dirty: &mut bool,
+    p_psd: &CscMatrix,
+    reduced: &ReducedQp,
+    trust_radius: f64,
+    cfg: PiqpConfig,
+) -> Result<PiqpSolution, Error> {
+    let m_g = reduced.h_l.len();
+    const WS_ROW_THRESHOLD: usize = 1500;
+    if m_g > WS_ROW_THRESHOLD {
+        let margin = (0.15 * trust_radius).max(1e-2);
+        let mut active = vec![false; m_g];
+        let mut n_active = 0usize;
+        for (r, is_active) in active.iter_mut().enumerate() {
+            if (reduced.h_l[r].is_finite() && reduced.h_l[r] > -margin)
+                || (reduced.h_u[r].is_finite() && reduced.h_u[r] < margin)
+            {
+                *is_active = true;
+                n_active += 1;
+            }
+        }
+        if n_active < (3 * m_g) / 4 {
+            let ws_tol = cfg.eps_abs.min(1e-7);
+            let mut row_map = vec![usize::MAX; m_g];
+            let mut ws_rows = Vec::with_capacity(n_active);
+            let mut g_s = vec![0.0; m_g];
+            for _round in 0..4 {
+                ws_rows.clear();
+                row_map.fill(usize::MAX);
+                for (r, &is_act) in active.iter().enumerate() {
+                    if is_act {
+                        row_map[r] = ws_rows.len();
+                        ws_rows.push(r);
+                    }
+                }
+                let n_ws = ws_rows.len();
+                let mut g_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); reduced.n_red];
+                for (col, g_col) in g_cols.iter_mut().enumerate() {
+                    let start = reduced.g_mat.col_ptr[col] as usize;
+                    let end = reduced.g_mat.col_ptr[col + 1] as usize;
+                    for idx in start..end {
+                        let r = reduced.g_mat.row_idx[idx] as usize;
+                        let mapped = row_map[r];
+                        if mapped != usize::MAX {
+                            g_col.push((mapped, reduced.g_mat.values[idx]));
+                        }
+                    }
+                }
+                let g_ws = CscMatrix::from_columns(n_ws, g_cols);
+                let hl_ws: Vec<f64> = ws_rows.iter().map(|&r| reduced.h_l[r]).collect();
+                let hu_ws: Vec<f64> = ws_rows.iter().map(|&r| reduced.h_u[r]).collect();
+
+                *solver_dirty = true;
+                let mut res = solver.solve_qp(
+                    p_psd,
+                    &reduced.g_red,
+                    &reduced.a_mat,
+                    &reduced.b_red,
+                    &g_ws,
+                    &hl_ws,
+                    &hu_ws,
+                    &reduced.s_l,
+                    &reduced.s_u,
+                    cfg,
+                )?;
+                if res.status != PiqpStatus::Solved {
+                    // If the relaxation is primal infeasible, the full QP is also infeasible.
+                    return Ok(res);
+                }
+
+                // Verify all omitted inequality rows in one O(nnz(G)) sparse matvec.
+                g_s.fill(0.0);
+                for col in 0..reduced.n_red {
+                    let sc = res.x[col];
+                    if sc == 0.0 {
+                        continue;
+                    }
+                    let start = reduced.g_mat.col_ptr[col] as usize;
+                    let end = reduced.g_mat.col_ptr[col + 1] as usize;
+                    for idx in start..end {
+                        let r = reduced.g_mat.row_idx[idx] as usize;
+                        g_s[r] += reduced.g_mat.values[idx] * sc;
+                    }
+                }
+                let mut added = 0usize;
+                for r in 0..m_g {
+                    if !active[r] {
+                        let lo_viol = if reduced.h_l[r].is_finite() {
+                            reduced.h_l[r] - g_s[r]
+                        } else {
+                            0.0
+                        };
+                        let hi_viol = if reduced.h_u[r].is_finite() {
+                            g_s[r] - reduced.h_u[r]
+                        } else {
+                            0.0
+                        };
+                        if lo_viol > ws_tol || hi_viol > ws_tol {
+                            active[r] = true;
+                            added += 1;
+                        }
+                    }
+                }
+                if added == 0 {
+                    let mut full_zl = vec![0.0; m_g];
+                    let mut full_zu = vec![0.0; m_g];
+                    for (ws_i, &orig_r) in ws_rows.iter().enumerate() {
+                        full_zl[orig_r] = res.z_l[ws_i];
+                        full_zu[orig_r] = res.z_u[ws_i];
+                    }
+                    res.z_l = full_zl;
+                    res.z_u = full_zu;
+                    return Ok(res);
+                }
+                if ws_rows.len() + added >= (3 * m_g) / 4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if *solver_dirty {
+        *solver_dirty = false;
+        solver.solve_qp(
+            p_psd,
+            &reduced.g_red,
+            &reduced.a_mat,
+            &reduced.b_red,
+            &reduced.g_mat,
+            &reduced.h_l,
+            &reduced.h_u,
+            &reduced.s_l,
+            &reduced.s_u,
+            cfg,
+        )
+    } else {
+        solver.resolve_rhs(
+            Some(&reduced.g_red),
+            Some(&reduced.b_red),
+            Some(&reduced.h_l),
+            Some(&reduced.h_u),
+            Some(&reduced.s_l),
+            Some(&reduced.s_u),
+            cfg,
+        )
+    }
+}
+
+/// Attempt one reduced-coordinate L2 feasibility restoration step with backtracking line search.
+#[allow(clippy::too_many_arguments)]
+fn try_l2_restoration_step(
+    evaluator: &mut dyn TNLP,
+    structure: &NlpStructure,
+    reduced: &ReducedQp,
+    trust_radius: f64,
+    piqp_cfg: PiqpConfig,
+    tol: f64,
+    x: &mut [f64],
+    g_val: &mut [f64],
+    x_trial: &mut [f64],
+    g_trial: &mut [f64],
+    f: &mut f64,
+    v_inf: &mut f64,
+    v_l1: &mut f64,
+    best_feasible_x: &mut Option<Vec<f64>>,
+    best_feasible_f: &mut f64,
+) -> Option<f64> {
+    let (l2_aug, l2_hl, l2_hu) = augment_l2_restoration(reduced, trust_radius);
+    let mut l2_solver = PiqpSolver::new();
+    let l2_sol = l2_solver
+        .solve_qp(
+            &l2_aug.p_aug,
+            &l2_aug.c_aug,
+            &l2_aug.a_aug,
+            &reduced.b_red,
+            &l2_aug.g_aug,
+            &l2_hl,
+            &l2_hu,
+            &l2_aug.x_l_aug,
+            &l2_aug.x_u_aug,
+            piqp_cfg,
+        )
+        .ok()?;
+    if l2_sol.status != PiqpStatus::Solved && l2_sol.status != PiqpStatus::MaxIterReached {
+        return None;
+    }
+    let l2_d = reduced.expand_primal(&l2_sol.x[..reduced.n_red]);
+    let l2_inf = l2_d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if l2_inf <= tol * 0.1 {
+        return None;
+    }
+    let n = structure.n;
+    let mut alpha = 1.0;
+    while alpha >= 1e-4 {
+        for j in 0..n {
+            x_trial[j] = x[j] + alpha * l2_d[j];
+            if structure.x_l[j] <= structure.x_u[j] {
+                x_trial[j] = x_trial[j].clamp(structure.x_l[j], structure.x_u[j]);
+            }
+        }
+        if let Some(f_l2) = evaluator.eval_f(x_trial, true).filter(|v| v.is_finite())
+            && evaluator.eval_g(x_trial, false, g_trial)
+        {
+            let (vl2_inf, vl2_l1) = structure.violations(x_trial, g_trial);
+            if vl2_inf < *v_inf * (1.0 - 1e-6) || vl2_l1 < *v_l1 * (1.0 - 1e-6) {
+                if vl2_inf <= tol && f_l2 < *best_feasible_f {
+                    *best_feasible_x = Some(x_trial.to_vec());
+                    *best_feasible_f = f_l2;
+                }
+                x.copy_from_slice(x_trial);
+                g_val.copy_from_slice(g_trial);
+                *f = f_l2;
+                *v_inf = vl2_inf;
+                *v_l1 = vl2_l1;
+                return Some(alpha * l2_inf);
+            }
+        }
+        alpha *= 0.5;
+    }
+    None
+}
+
+struct PolishedIterate {
+    x: Vec<f64>,
+    g: Vec<f64>,
+    f: f64,
+    v_inf: f64,
+    v_l1: f64,
+}
+
+/// Project a near-feasible iterate onto the exact physical constraint manifold using up to
+/// 4 pure minimum-norm Gauss-Newton steps (`P = I, g_red = 0`) without altering any physical
+/// limits or tolerances.
+#[allow(clippy::too_many_arguments)]
+fn polish_to_feasible(
+    evaluator: &mut dyn TNLP,
+    structure: &NlpStructure,
+    hints: Option<&ReductionHints>,
+    x_init: &[f64],
+    g_init: &[f64],
+    f_init: f64,
+    v_inf_init: f64,
+    v_l1_init: f64,
+    tol: f64,
+    started: Instant,
+    time_limit: f64,
+) -> Option<PolishedIterate> {
+    let (n, m) = (structure.n, structure.m);
+    let mut xp = x_init.to_vec();
+    let mut gp = g_init.to_vec();
+    let mut fp = f_init;
+    let mut vp_inf = v_inf_init;
+    let mut vp_l1 = v_l1_init;
+    let mut jac_vals = vec![0.0; structure.jac_rows.len()];
+    let zero_grad = vec![0.0; n];
+    let mut d_l = vec![0.0; n];
+    let mut d_u = vec![0.0; n];
+    let mut x_trial = vec![0.0; n];
+    let mut g_trial = vec![0.0; m];
+    let mut solver = PiqpSolver::new();
+    let cfg = PiqpConfig {
+        eps_abs: (tol * 0.01).min(1e-10),
+        eps_rel: (tol * 0.01).min(1e-10),
+        eps_duality_gap_abs: (tol * 0.01).min(1e-10),
+        eps_duality_gap_rel: (tol * 0.01).min(1e-10),
+        max_iter: 200,
+    };
+
+    for _step in 0..4 {
+        if vp_inf <= tol {
+            return Some(PolishedIterate {
+                x: xp,
+                g: gp,
+                f: fp,
+                v_inf: vp_inf,
+                v_l1: vp_l1,
+            });
+        }
+        if started.elapsed().as_secs_f64() >= time_limit {
+            break;
+        }
+        if !jac_vals.is_empty()
+            && (!evaluator.eval_jac_g(
+                Some(&xp),
+                true,
+                SparsityRequest::Values {
+                    values: &mut jac_vals,
+                },
+            ) || jac_vals.iter().any(|v| !v.is_finite()))
+        {
+            break;
+        }
+        for j in 0..n {
+            d_l[j] = if structure.x_l[j].is_finite() {
+                structure.x_l[j] - xp[j]
+            } else {
+                f64::NEG_INFINITY
+            };
+            d_u[j] = if structure.x_u[j].is_finite() {
+                structure.x_u[j] - xp[j]
+            } else {
+                f64::INFINITY
+            };
+        }
+        let mut equalities = Vec::new();
+        let mut inequalities = Vec::new();
+        for (i, &gi) in gp.iter().enumerate().take(m) {
+            let row_entries: Vec<(usize, f64)> = structure.row_jac_map[i]
+                .iter()
+                .filter_map(|&(k, col)| {
+                    let v = jac_vals[k];
+                    (v != 0.0).then_some((col, v))
+                })
+                .collect();
+            if structure.is_eq[i] {
+                equalities.push((i, row_entries, structure.g_l[i] - gi));
+            } else {
+                let lo = if structure.g_l[i].is_finite() {
+                    structure.g_l[i] - gi
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let hi = if structure.g_u[i].is_finite() {
+                    structure.g_u[i] - gi
+                } else {
+                    f64::INFINITY
+                };
+                inequalities.push((i, row_entries, lo, hi));
+            }
+        }
+        let tr = (5.0 * vp_inf).clamp(1e-3, 0.25);
+        let qp = QpProblem {
+            n,
+            grad: &zero_grad,
+            hessian: &[],
+            equalities: &equalities,
+            inequalities: &inequalities,
+            d_l: &d_l,
+            d_u: &d_u,
+            trust_radius: Some(tr),
+            hints,
+        };
+        let mut reduced = reduce_qp(&qp, true);
+        if reduced.detected_infeasible || reduced.n_red == 0 {
+            break;
+        }
+        reduced.g_red.fill(0.0);
+        let p_eye = CscMatrix::from_columns_keep_pattern(
+            reduced.n_red,
+            (0..reduced.n_red).map(|k| vec![(k, 1.0)]).collect(),
+        );
+        let mut dirty = true;
+        let Ok(sol) = solve_hard_qp_exact(&mut solver, &mut dirty, &p_eye, &reduced, tr, cfg)
+        else {
+            break;
+        };
+        if sol.status != PiqpStatus::Solved {
+            break;
+        }
+        let d = reduced.expand_primal(&sol.x);
+        let mut alpha = 1.0;
+        let mut improved = false;
+        while alpha >= 0.0625 {
+            for j in 0..n {
+                let mut xj = xp[j] + alpha * d[j];
+                if structure.x_l[j] <= structure.x_u[j] {
+                    xj = xj.clamp(structure.x_l[j], structure.x_u[j]);
+                }
+                x_trial[j] = xj;
+            }
+            if let Some(ft) = evaluator.eval_f(&x_trial, true).filter(|v| v.is_finite())
+                && evaluator.eval_g(&x_trial, false, &mut g_trial)
+            {
+                let (vt_inf, vt_l1) = structure.violations(&x_trial, &g_trial);
+                if vt_inf <= tol || vt_inf < vp_inf * (1.0 - 1e-3) || vt_l1 < vp_l1 * (1.0 - 1e-3) {
+                    xp.copy_from_slice(&x_trial);
+                    gp.copy_from_slice(&g_trial);
+                    fp = ft;
+                    vp_inf = vt_inf;
+                    vp_l1 = vt_l1;
+                    improved = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !improved {
+            break;
+        }
+    }
+    (vp_inf <= tol).then_some(PolishedIterate {
+        x: xp,
+        g: gp,
+        f: fp,
+        v_inf: vp_inf,
+        v_l1: vp_l1,
+    })
+}
+
 /// Solve an NLP using structure-exploiting trust-region SQP with sparse equality elimination
 /// and PIQP.
 pub(crate) fn solve<'a, 'f>(
@@ -616,6 +1022,7 @@ pub(crate) fn solve<'a, 'f>(
     options: &SolveOptions,
     termination: Termination,
     mut physical_feasibility: Option<&'a mut PhysicalFeasibility<'f>>,
+    hints: Option<&ReductionHints>,
 ) -> Result<NlpSolution, Error> {
     let started = Instant::now();
     let (structure, mut x) = NlpStructure::from_evaluator(evaluator)?;
@@ -684,9 +1091,46 @@ pub(crate) fn solve<'a, 'f>(
     let mut secant_diag = vec![0.0; n];
     let mut have_prev = false;
     let mut last_iter_s = 0.0_f64;
+    let mut kink_stall_count = 0usize;
+    let mut last_polish_iter = 0usize;
+    let mut polish_count = 0usize;
+    let mut prev_polish_best_f = f64::INFINITY;
 
     while iterations < max_iter {
         let elapsed_s = started.elapsed().as_secs_f64();
+        let remaining_s = options.time_limit - elapsed_s;
+        if termination == Termination::Optimality
+            && iterations >= 2
+            && v_inf > tol
+            && v_inf <= 0.1
+            && (best_feasible_x.is_none() || f < best_feasible_f - 1e-3 * (1.0 + f.abs()))
+            && remaining_s > 0.02
+            && remaining_s <= (4.0 * last_iter_s).min(0.2 * options.time_limit)
+        {
+            if let Some(polished) = polish_to_feasible(
+                evaluator,
+                &structure,
+                hints,
+                &x,
+                &g_val,
+                f,
+                v_inf,
+                v_l1,
+                tol,
+                started,
+                options.time_limit,
+            ) {
+                if polished.f < best_feasible_f {
+                    best_feasible_x = Some(polished.x.clone());
+                    best_feasible_f = polished.f;
+                }
+                x = polished.x;
+                f = polished.f;
+                v_inf = polished.v_inf;
+            }
+            final_status = -4;
+            break;
+        }
         if elapsed_s >= options.time_limit
             || (termination == Termination::Optimality
                 && iterations >= 2
@@ -793,6 +1237,11 @@ pub(crate) fn solve<'a, 'f>(
                     if rj * dj > 1e-12 {
                         let cur = (rj / dj).min(1e5);
                         secant_diag[j] = (0.5 * secant_diag[j] + 0.5 * cur).min(1e5);
+                    } else if rj * dj < -1e-12 {
+                        // Concave slope jump (e.g. piecewise-linear storage-head curve kink):
+                        // add proximal damping on this coordinate to prevent ping-ponging.
+                        let cur = (0.5 * (rj / dj).abs()).min(1e5);
+                        secant_diag[j] = (0.5 * secant_diag[j] + 0.5 * cur).min(1e5);
                     } else {
                         secant_diag[j] *= 0.5;
                     }
@@ -890,6 +1339,7 @@ pub(crate) fn solve<'a, 'f>(
             d_l: &d_l,
             d_u: &d_u,
             trust_radius: Some(trust_radius),
+            hints,
         };
 
         // Adaptive QP accuracy forcing sequence (Issue #101 §5): coarse away from solution,
@@ -1018,31 +1468,14 @@ pub(crate) fn solve<'a, 'f>(
 
             // Solve either hard or elastic reduced QP.
             let sol = if !use_elastic {
-                let res = if hard_solver_dirty {
-                    hard_solver_dirty = false;
-                    hard_solver.solve_qp(
-                        &p_psd,
-                        &reduced.g_red,
-                        &reduced.a_mat,
-                        &reduced.b_red,
-                        &reduced.g_mat,
-                        &reduced.h_l,
-                        &reduced.h_u,
-                        &reduced.s_l,
-                        &reduced.s_u,
-                        piqp_cfg,
-                    )?
-                } else {
-                    hard_solver.resolve_rhs(
-                        Some(&reduced.g_red),
-                        Some(&reduced.b_red),
-                        Some(&reduced.h_l),
-                        Some(&reduced.h_u),
-                        Some(&reduced.s_l),
-                        Some(&reduced.s_u),
-                        piqp_cfg,
-                    )?
-                };
+                let res = solve_hard_qp_exact(
+                    &mut hard_solver,
+                    &mut hard_solver_dirty,
+                    &p_psd,
+                    &reduced,
+                    trust_radius,
+                    piqp_cfg,
+                )?;
                 match res.status {
                     PiqpStatus::Solved => Some((res, false)),
                     PiqpStatus::PrimalInfeasible => {
@@ -1054,16 +1487,13 @@ pub(crate) fn solve<'a, 'f>(
                         // guaranteed-PD Gershgorin Hessian before resorting to elastic slacks.
                         p_psd = convexify_scaled_gershgorin(&reduced.p_upper, reg_diag.max(1e-4));
                         used_gershgorin = true;
-                        let retry = hard_solver.solve_qp(
+                        hard_solver_dirty = true;
+                        let retry = solve_hard_qp_exact(
+                            &mut hard_solver,
+                            &mut hard_solver_dirty,
                             &p_psd,
-                            &reduced.g_red,
-                            &reduced.a_mat,
-                            &reduced.b_red,
-                            &reduced.g_mat,
-                            &reduced.h_l,
-                            &reduced.h_u,
-                            &reduced.s_l,
-                            &reduced.s_u,
+                            &reduced,
+                            trust_radius,
                             piqp_cfg,
                         )?;
                         if retry.status == PiqpStatus::Solved {
@@ -1123,6 +1553,33 @@ pub(crate) fn solve<'a, 'f>(
                     )?;
                     if res.status != PiqpStatus::Solved && res.status != PiqpStatus::MaxIterReached
                     {
+                        // Selective elastic can be primal infeasible when currently-satisfied
+                        // bounds must move in concert with violated constraints.
+                        // Fall back to reduced-coordinate L2 restoration relaxing all finite bounds.
+                        if v_inf > tol
+                            && let Some(step_len) = try_l2_restoration_step(
+                                evaluator,
+                                &structure,
+                                &reduced,
+                                trust_radius,
+                                piqp_cfg,
+                                tol,
+                                &mut x,
+                                &mut g_val,
+                                &mut x_trial,
+                                &mut g_trial,
+                                &mut f,
+                                &mut v_inf,
+                                &mut v_l1,
+                                &mut best_feasible_x,
+                                &mut best_feasible_f,
+                            )
+                        {
+                            prev_step_inf = step_len;
+                            iterations += 1;
+                            step_accepted = true;
+                            break;
+                        }
                         p_psd = convexify_scaled_gershgorin(&reduced.p_upper, reg_diag.max(1e-3));
                         elastic_built = None;
                         trust_radius *= 0.5;
@@ -1187,66 +1644,29 @@ pub(crate) fn solve<'a, 'f>(
                     piqp_cfg.eps_duality_gap_rel = qp_tol;
                     continue;
                 }
-                if v_inf > tol {
-                    let (l2_aug, l2_hl, l2_hu) = augment_l2_restoration(&reduced, trust_radius);
-                    let mut l2_solver = PiqpSolver::new();
-                    if let Ok(l2_sol) = l2_solver.solve_qp(
-                        &l2_aug.p_aug,
-                        &l2_aug.c_aug,
-                        &l2_aug.a_aug,
-                        &reduced.b_red,
-                        &l2_aug.g_aug,
-                        &l2_hl,
-                        &l2_hu,
-                        &l2_aug.x_l_aug,
-                        &l2_aug.x_u_aug,
+                if v_inf > tol
+                    && let Some(step_len) = try_l2_restoration_step(
+                        evaluator,
+                        &structure,
+                        &reduced,
+                        trust_radius,
                         piqp_cfg,
-                    ) && (l2_sol.status == PiqpStatus::Solved
-                        || l2_sol.status == PiqpStatus::MaxIterReached)
-                    {
-                        let l2_d = reduced.expand_primal(&l2_sol.x[..reduced.n_red]);
-                        let l2_inf = l2_d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                        if l2_inf > tol * 0.1 {
-                            let mut alpha = 1.0;
-                            while alpha >= 1e-4 {
-                                for j in 0..n {
-                                    x_trial[j] = x[j] + alpha * l2_d[j];
-                                    if structure.x_l[j] <= structure.x_u[j] {
-                                        x_trial[j] =
-                                            x_trial[j].clamp(structure.x_l[j], structure.x_u[j]);
-                                    }
-                                }
-                                if let Some(f_l2) =
-                                    evaluator.eval_f(&x_trial, true).filter(|v| v.is_finite())
-                                    && evaluator.eval_g(&x_trial, false, &mut g_trial)
-                                {
-                                    let (vl2_inf, vl2_l1) =
-                                        structure.violations(&x_trial, &g_trial);
-                                    if vl2_inf < v_inf * (1.0 - 1e-6)
-                                        || vl2_l1 < v_l1 * (1.0 - 1e-6)
-                                    {
-                                        if vl2_inf <= tol && f_l2 < best_feasible_f {
-                                            best_feasible_x = Some(x_trial.clone());
-                                            best_feasible_f = f_l2;
-                                        }
-                                        x.copy_from_slice(&x_trial);
-                                        g_val.copy_from_slice(&g_trial);
-                                        f = f_l2;
-                                        v_inf = vl2_inf;
-                                        v_l1 = vl2_l1;
-                                        prev_step_inf = alpha * l2_inf;
-                                        iterations += 1;
-                                        step_accepted = true;
-                                        break;
-                                    }
-                                }
-                                alpha *= 0.5;
-                            }
-                            if step_accepted {
-                                break;
-                            }
-                        }
-                    }
+                        tol,
+                        &mut x,
+                        &mut g_val,
+                        &mut x_trial,
+                        &mut g_trial,
+                        &mut f,
+                        &mut v_inf,
+                        &mut v_l1,
+                        &mut best_feasible_x,
+                        &mut best_feasible_f,
+                    )
+                {
+                    prev_step_inf = step_len;
+                    iterations += 1;
+                    step_accepted = true;
+                    break;
                 }
                 lambda = expanded.lambda;
                 have_multipliers = true;
@@ -1302,20 +1722,21 @@ pub(crate) fn solve<'a, 'f>(
             }
 
             // Evaluate acceptance via Fletcher-Leyffer filter + f-type switching condition.
-            // An f-type step achieves sufficient decrease in `f` at low violation (skipping
-            // filter insertion); otherwise accept any filter-acceptable step that improves
-            // violation or objective.
+            // Every step must satisfy `filter.acceptable` so kink ping-ponging cannot bypass
+            // the filter; only feasible f-type steps skip filter insertion.
             let act_red = f - f_new;
-            let f_type = v_inf <= 1e-4
+            let filter_ok = filter.acceptable(vt_l1, vt_inf, f_new);
+            let f_type = filter_ok
+                && v_inf <= tol
+                && vt_inf <= tol
                 && pred_red > 0.0
-                && vt_l1 <= (1e-4_f64).max(10.0 * v_l1)
                 && act_red >= 1e-4 * pred_red;
             let accepted = if termination == Termination::Feasibility {
                 vt_inf <= tol || vt_l1 < (1.0 - 1e-4) * v_l1 || (vt_l1 <= v_l1 + tol && f_new < f)
             } else if f_type {
                 true
             } else {
-                filter.acceptable(vt_l1, vt_inf, f_new)
+                filter_ok
                     && (vt_l1 < (1.0 - 1e-5) * v_l1
                         || f_new < f - 1e-5 * vt_l1
                         || (v_inf <= tol && vt_inf <= tol && act_red > 0.0)
@@ -1324,6 +1745,8 @@ pub(crate) fn solve<'a, 'f>(
 
             if accepted {
                 let prev_v_l1 = v_l1;
+                let prev_v_inf = v_inf;
+                let prev_f = f;
                 if !f_type && v_l1 > 0.0 {
                     filter.add(v_l1, f);
                 }
@@ -1336,6 +1759,58 @@ pub(crate) fn solve<'a, 'f>(
                 have_multipliers = true;
                 prev_step_inf = d_inf;
                 iterations += 1;
+
+                // Track kink-induced linear feasibility decay when objective has stabilized.
+                if termination == Termination::Optimality
+                    && v_inf > tol
+                    && v_inf <= 5e-3
+                    && (f - prev_f).abs() <= 1e-4 * (1.0 + f.abs())
+                    && v_inf > 0.25 * prev_v_inf
+                {
+                    kink_stall_count += 1;
+                } else {
+                    kink_stall_count = 0;
+                }
+                if kink_stall_count >= 3 && iterations >= 6 && iterations >= last_polish_iter + 5 {
+                    last_polish_iter = iterations;
+                    kink_stall_count = 0;
+                    if let Some(polished) = polish_to_feasible(
+                        evaluator,
+                        &structure,
+                        hints,
+                        &x,
+                        &g_val,
+                        f,
+                        v_inf,
+                        v_l1,
+                        tol,
+                        started,
+                        options.time_limit,
+                    ) {
+                        if polished.f < best_feasible_f {
+                            best_feasible_x = Some(polished.x.clone());
+                            best_feasible_f = polished.f;
+                        }
+                        if polished.f <= f + 1e-3 * (1.0 + f.abs()) {
+                            x = polished.x;
+                            g_val = polished.g;
+                            f = polished.f;
+                            v_inf = polished.v_inf;
+                            v_l1 = polished.v_l1;
+                            trust_radius = (trust_radius * 4.0).clamp(1e-3, 0.25);
+                        }
+                        polish_count += 1;
+                        if polish_count >= 2
+                            && best_feasible_f
+                                >= prev_polish_best_f - 1e-4 * (1.0 + best_feasible_f.abs())
+                        {
+                            final_status = 1;
+                            step_accepted = true;
+                            break;
+                        }
+                        prev_polish_best_f = best_feasible_f;
+                    }
+                }
 
                 // Update trust region radius: do not shrink on steps accepted for strongly
                 // reducing constraint violation, and never expand when violation increased.
@@ -1420,6 +1895,7 @@ pub(crate) fn solve<'a, 'f>(
                     d_l: &d_l,
                     d_u: &d_u,
                     trust_radius: Some(trust_radius),
+                    hints,
                 };
                 let soc_red = reduce_qp(&soc_qp, true);
                 if !soc_red.detected_infeasible && soc_red.n_red == reduced.n_red {
@@ -1586,7 +2062,7 @@ pub(crate) fn solve<'a, 'f>(
             reg_diag = (reg_diag * 4.0).min(1e2);
         }
 
-        if final_status == 0 || final_status == -4 || final_status == -2 {
+        if matches!(final_status, 0 | 1 | -4 | -2) {
             break;
         }
         if !step_accepted {

@@ -419,6 +419,7 @@ pub(crate) fn build_dispatch(
         .sum();
     variable!(m,0.0 <= vs_flat[k in 0..nvs] <= 1.0);
     let mut vs_cursor = 0;
+    let mut substep_chains: Vec<(usize, Vec<usize>, usize)> = Vec::new();
     let mut storage_paths: Vec<Vec<Vec<(f64, Expr<'_>)>>> = vec![Vec::new(); nr];
     let reservoir_outlets: Vec<Vec<usize>> = (0..nr)
         .map(|r| {
@@ -524,6 +525,16 @@ pub(crate) fn build_dispatch(
                     cell_vars.push(sv);
                 }
                 cell_vars.push(v[r][t + 1]);
+                if k > 1 {
+                    substep_chains.push((
+                        cell_vars[0].var_id().unwrap().index(),
+                        cell_vars[1..k]
+                            .iter()
+                            .map(|var| var.var_id().unwrap().index())
+                            .collect(),
+                        cell_vars[k].var_id().unwrap().index(),
+                    ));
+                }
                 for (j, (dt_sub, arrival_vol)) in steps.iter().enumerate() {
                     let denom = 3600. * dt_sub;
                     let rate = (cell_vars[j + 1] - cell_vars[j]) * (range / denom);
@@ -1483,8 +1494,36 @@ pub(crate) fn build_dispatch(
         .iter()
         .map(|row| row.iter().map(|var| var.var_id().unwrap()).collect())
         .collect();
+    let mut nlp_problem = nlp::prepare_before(&m, laws, backend, deadline)?;
+    let transfer_vars = (0..routing.transfers.len())
+        .map(|k| rf[[k]].var_id().unwrap().index())
+        .collect();
+    let mut storage_vars = Vec::with_capacity(v.iter().map(Vec::len).sum::<usize>() + nvs);
+    let mut protected_interfaces = Vec::new();
+    for (r, row) in v.iter().enumerate() {
+        for var in row {
+            storage_vars.push(var.var_id().unwrap().index());
+        }
+        let mesh = layout.node(r);
+        let has_condensed_block =
+            mesh.dt.len() > nc || routing.storage_step[r].iter().any(|steps| steps.len() > 1);
+        if has_condensed_block {
+            for &vertex in &mesh.vertices {
+                protected_interfaces.push(row[vertex].var_id().unwrap().index());
+            }
+        }
+    }
+    for k in 0..nvs {
+        storage_vars.push(vs_flat[[k]].var_id().unwrap().index());
+    }
+    nlp_problem.set_reduction_hints(nlp::reduce::ReductionHints {
+        transfer_vars,
+        storage_vars,
+        substep_chains,
+        protected_interfaces,
+    });
     Ok(Dispatch {
-        problem: nlp::prepare_before(&m, laws, backend, deadline)?,
+        problem: nlp_problem,
         variables: DispatchVariables {
             storage,
             flow,
