@@ -71,9 +71,47 @@ impl PreparedProblem<'_> {
         }
     }
 
+    /// Estimate a withdrawal trajectory for one reservoir, ignoring other
+    /// unmeasured fluxes. If continuing the measured rate would cross a storage
+    /// bound, move linearly toward mean inflow. Midpoint sampling preserves
+    /// the ramp integral on unequal operating intervals.
+    fn withdrawal_guess(&self, source: usize, q: f64, flow: &mut [f64]) {
+        flow.fill(q);
+        let case = self.case();
+        let component = self.layout.component(source);
+        let mut lakes = case
+            .system
+            .reservoirs
+            .iter()
+            .enumerate()
+            .filter(|(r, _)| self.layout.component(*r) == component);
+        let Some((r, lake)) = lakes.next() else {
+            return;
+        };
+        if lakes.next().is_some() {
+            return;
+        }
+        let duration = case.grid[flow.len()] - case.grid[0];
+        let mean = case
+            .grid
+            .windows(2)
+            .enumerate()
+            .map(|(t, w)| case.inflow(r, t) * (w[1] - w[0]))
+            .sum::<f64>()
+            / duration;
+        if !lake
+            .storage
+            .contains(lake.initial_storage + 3600. * duration * (mean - q))
+        {
+            for (v, w) in flow.iter_mut().zip(case.grid.windows(2)) {
+                let fraction = ((w[0] - case.grid[0]) + 0.5 * (w[1] - w[0])) / duration;
+                *v += fraction * (mean - q);
+            }
+        }
+    }
+
     /// Extrapolate measured discharges across a dispersed river network.
-    /// This is only a candidate. A steady release need not imply steady
-    /// arrivals, and even steady arrivals need not give feasible storage.
+    /// Reconstruction and independent refinement must verify the entire plan.
     fn continue_releases(&self, options: &SolveOptions, deadline: Deadline) -> Option<Schedule> {
         let case = self.case();
         let system = &case.system;
@@ -82,17 +120,15 @@ impl PreparedProblem<'_> {
             return None;
         }
         let nt = case.prices.len();
-        let last = |e: usize| {
-            let river = &system.rivers[e];
-            (river.history_grid.last() == case.grid.first())
-                .then(|| river.history_release.last().copied())
-                .flatten()
-        };
-        let mut unit_flow = Vec::new();
+        let mut unit_flow = vec![vec![0.; nt]; system.units.len()];
+        let mut forebays = Vec::new();
+        let mut columns = vec![0.; self.routing.primary_columns];
         for (g, unit) in system.units.iter().enumerate() {
-            let q = if !unit.operation.initial_on {
-                0.
-            } else if let Some(q) = unit.operation.initial_flow {
+            if !unit.operation.initial_on {
+                continue;
+            }
+            let source = topology.unit_nodes[g].0;
+            let q = if let Some(q) = unit.operation.initial_flow {
                 q
             } else if let Some(e) = topology.unit_outfalls[g] {
                 // Only a single direct outfall identifies the machine rate.
@@ -101,30 +137,42 @@ impl PreparedProblem<'_> {
                 if rate.coefficients.len() != 1 || col != self.routing.columns.units[g].start {
                     return None;
                 }
-                (last(e)? - rate.constant) / weight
-            } else {
-                // For an isolated forebay with a single machine, balance
-                // the incoming historical releases at their last rates.
-                let r = topology.unit_nodes[g].0;
-                let reservoir = system.reservoirs.get(r)?;
-                if topology.incidence[r].len() != 1
-                    || !topology.tunnel_incidence[r].is_empty()
-                    || unit.mode != crate::UnitMode::Generate
-                {
+                let river = &system.rivers[e];
+                if river.history_grid.last() != case.grid.first() {
                     return None;
                 }
-                let mut flow = case.inflow(r, 0);
-                for (e, river) in system.rivers.iter().enumerate() {
-                    if river.target == reservoir.name {
-                        flow += last(e)?;
-                    }
-                    if river.source == reservoir.name {
-                        flow -= last(e)?;
-                    }
-                }
-                flow
+                (river.history_release.last()? - rate.constant) / weight
+            } else if source < system.reservoirs.len()
+                && topology.incidence[source].len() == 1
+                && topology.tunnel_incidence[source].is_empty()
+                && unit.mode == crate::UnitMode::Generate
+            {
+                forebays.push((g, source));
+                continue;
+            } else {
+                return None;
             };
-            unit_flow.push(vec![q; nt]);
+            self.withdrawal_guess(source, q, &mut unit_flow[g]);
+            for (v, &t) in columns[self.routing.columns.units[g].clone()]
+                .iter_mut()
+                .zip(&self.layout.unit_flow(g).interval)
+            {
+                *v = unit_flow[g][t];
+            }
+        }
+        // Match each isolated forebay's held discharge to the actual routed
+        // volume, including water emitted before the horizon.
+        self.routing.complete_columns(&mut columns);
+        for (g, r) in forebays {
+            let mesh = self.layout.node(r);
+            let rates: Vec<_> = self.routing.reservoir_net[r]
+                .iter()
+                .map(|rate| rate.value(&columns))
+                .collect();
+            unit_flow[g] = mesh.mean_row(&rates, 0.).ok()?;
+            for (t, q) in unit_flow[g].iter_mut().enumerate() {
+                *q += case.inflow(r, t);
+            }
         }
         let controls = crate::Controls {
             head_guess: None,
@@ -150,18 +198,15 @@ impl PreparedProblem<'_> {
                 .map(|row| row.iter().map(|v| v.positions[0].opening).collect())
                 .collect(),
         };
-        let mut schedule = self.reconstruct_before(&controls, deadline).ok()?;
+        let schedule = self.reconstruct_before(&controls, deadline).ok()?;
         if !schedule.validation.feasible {
             return None;
         }
-        let (fine, error, _) = self
-            .replay_before(&schedule, &options.time_accuracy, deadline)
-            .ok()?;
-        if !fine.validation.feasible || !error.converged() {
-            return None;
-        }
-        schedule.time_error = Some(error);
-        Some(schedule)
+        self.resolve_controls(schedule, &controls, &options.time_accuracy, deadline)
+            .ok()
+            .filter(|s| {
+                s.validation.feasible && s.time_error.as_ref().is_some_and(|e| e.converged())
+            })
     }
 
     pub(crate) fn solve_schedule(
@@ -217,7 +262,7 @@ impl PreparedProblem<'_> {
         let mut best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
             reference.take()
         } else if initial.is_none() {
-            self.continue_releases(options, deadline)
+            self.continue_releases(options, Deadline::after(started, options.time_limit * 0.5))
         } else {
             None
         };
@@ -874,8 +919,7 @@ mod tests {
     use super::*;
     use crate::{DelayCurve, RiverTransport, ScheduleCase};
 
-    #[test]
-    fn steady_outfall_history_balances_the_forebay_and_respects_commitment() {
+    fn dispersed_cascade() -> ScheduleCase {
         let mut case: ScheduleCase =
             serde_json::from_str(include_str!("../../examples/data/cascade.json")).unwrap();
         for river in &mut case.system.rivers {
@@ -886,6 +930,34 @@ mod tests {
                 curves: vec![DelayCurve::new(0., vec![0., 2. * delay], vec![1.]).unwrap()],
             };
         }
+        case
+    }
+
+    #[test]
+    fn dispersed_fortnight_respects_storage_and_finer_transport_replay() {
+        let mut case = dispersed_cascade();
+        case.grid = (0..=336).map(f64::from).collect();
+        case.prices = vec![60.; 336];
+        case.inflows.insert("Upper A".into(), vec![9.; 336]);
+        case.inflows.insert("Upper B".into(), vec![6.; 336]);
+        // Holding the old 5 m³/s outflow would add 1,209,600 m³ to B,
+        // exceeding its remaining capacity of 1,000,000 m³.
+        let problem = PreparedProblem::new(&case).unwrap();
+        let options = SolveOptions::default();
+        let schedule = problem
+            .continue_releases(&options, Deadline::default())
+            .unwrap();
+        let (fine, error) = problem
+            .validate_replay(&schedule, &options.time_accuracy)
+            .unwrap();
+        assert!(fine.validation.feasible && error.converged());
+        let terminal = *fine.storage[1].last().unwrap();
+        assert!((terminal - 3_604_800.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn steady_outfall_history_balances_the_forebay_and_respects_commitment() {
+        let mut case = dispersed_cascade();
         let options = SolveOptions::default();
         let problem = PreparedProblem::new(&case).unwrap();
         let schedule = problem

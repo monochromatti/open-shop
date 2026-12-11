@@ -1136,13 +1136,17 @@ seeded with the incoming states has a soft time limit of one quarter of its
 allowance, effective once it has an incumbent. Neither stopping rule applies
 to the independent objective bound.
 
-For dispersed transport, a cold start can also use a constant discharge
-trajectory. We use the last measured unit flow when available. For a single
-direct outfall we can infer flow from its release history. For a forebay
-with one generator and no tunnels we instead estimate discharge from net
-inflow, assuming the latest river rates persist. These assumptions need not
-hold over the horizon. We retain this trajectory only if reconstruction
-and finer replay verify all restrictions and the time error test passes.
+For dispersed transport, a cold start can also continue the last measured
+unit flow. For a single direct outfall we can infer it from the last river
+release. In a pressure component with a single reservoir, we estimate the
+terminal volume from this withdrawal and the local inflow. If the estimate
+lies outside storage bounds, we vary the withdrawal linearly toward mean
+inflow over the horizon, using interval means of this ramp. For an isolated
+forebay with one generator and no measured unit flow we instead balance its
+discharge against interval-average routed arrivals and natural inflow.
+Other units and gates can invalidate these estimates. We retain the plan
+only after reconstruction and adaptive replay verify the physical limits
+and the time error test passes.
 
 A trust-region sequential quadratic programming solver solves the original
 nonlinear dispatch equations with those discrete choices fixed. At each
