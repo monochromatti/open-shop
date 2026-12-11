@@ -67,11 +67,16 @@ impl ReleaseSeries {
     }
 }
 
-pub(crate) struct TransferEquation {
-    pub flow: LinearForm,
-    pub fraction: std::sync::Arc<transport::ReleaseFraction>,
-    /// The following reference flux is the remaining release.
-    pub partition_end: bool,
+pub(crate) enum TransferEquation {
+    /// An affine intermediate river flow (m³/s) shared across downstream reaches or transfers.
+    Linear { flow: LinearForm },
+    /// A reference-flow share of a dispersed release, in upstream-to-downstream order.
+    Fraction {
+        flow: LinearForm,
+        fraction: std::sync::Arc<transport::ReleaseFraction>,
+        /// The following reference flux is the remaining release.
+        partition_end: bool,
+    },
 }
 /// Flat columns of physical discharge, in object order. Each range
 /// belongs to that object's own interval partition.
@@ -114,7 +119,7 @@ pub(crate) struct Routing {
     pub has_dispersion: bool,
     pub primary_columns: usize,
     pub columns: DischargeColumns,
-    /// Local released-transfer equations, in upstream-to-downstream order.
+    /// Derived river-flow and released-transfer equations, in upstream-to-downstream order.
     pub transfers: Vec<TransferEquation>,
     /// Reservoir-source reach indices, in decision-variable order.
     pub outlets: Vec<usize>,
@@ -131,6 +136,9 @@ pub(crate) struct Routing {
     /// Interior storage relative to straight interpolation of interval endpoints.
     /// The correction is a volume (m³), and vanishes at both endpoints.
     pub storage_shape: Vec<Vec<Vec<(f64, LinearForm)>>>,
+    /// Sub-step duration (hours) and incoming river arrival volume (m³) between
+    /// consecutive storage-shape knots when interior arrival knots are present.
+    pub storage_step: Vec<Vec<Vec<(f64, LinearForm)>>>,
 }
 
 /// A prepared release and its reference-flow partition. All observations
@@ -147,16 +155,19 @@ impl<'a> TransportedRelease<'a> {
     fn new(
         transport: &'a crate::RiverTransport,
         history: &'a ReleaseSeries,
-        release: ReleaseSeries,
+        mut release: ReleaseSeries,
         primary_columns: usize,
         transfers: &mut Vec<TransferEquation>,
     ) -> Self {
+        let flux = reference_fluxes(transport, &mut release, primary_columns, transfers);
+        let mut past_release = history.clone();
+        let past_flux = reference_fluxes(transport, &mut past_release, primary_columns, transfers);
         Self {
             transport,
             history,
-            flux: reference_fluxes(transport, &release, primary_columns, transfers),
-            past_flux: reference_fluxes(transport, history, primary_columns, transfers),
             release,
+            flux,
+            past_flux,
         }
     }
     fn observe(&self, observation: Observation) -> LinearForm {
@@ -467,6 +478,7 @@ impl Routing {
         let mut arrivals = vec![Vec::new(); s.rivers.len()];
         let mut inventory = vec![Vec::new(); s.rivers.len()];
         let mut arrival_limits = Vec::new();
+        let mut dispersed_arrivals: HashMap<(usize, u64, u64), LinearForm> = HashMap::new();
         for i in order {
             deadline.check()?;
             let river = &s.rivers[i];
@@ -510,8 +522,20 @@ impl Routing {
                             river.allocation,
                         );
                     } else {
-                        let arrival = reach.observe(Observation::Arrival(w[0], w[1]));
-                        q.add_scaled(&arrival, river.allocation / (w[1] - w[0]));
+                        let key = (j, w[0].to_bits(), w[1].to_bits());
+                        let rate = dispersed_arrivals.entry(key).or_insert_with(|| {
+                            let mean = reach
+                                .observe(Observation::Arrival(w[0], w[1]))
+                                .scaled(1. / (w[1] - w[0]));
+                            if mean.coefficients.len() > 2 {
+                                let index = primary_columns + transfers.len();
+                                transfers.push(TransferEquation::Linear { flow: mean });
+                                LinearForm::variable(index, 1.)
+                            } else {
+                                mean
+                            }
+                        });
+                        q.add_scaled(rate, river.allocation);
                     }
                 }
                 for (u, outfall) in topology.unit_outfalls.iter().enumerate() {
@@ -567,6 +591,7 @@ impl Routing {
             .map(|r| vec![LinearForm::default(); layout.node(r).dt.len()])
             .collect();
         let mut storage_shape = vec![Vec::new(); s.reservoirs.len()];
+        let mut storage_step = vec![Vec::new(); s.reservoirs.len()];
         for (r, reservoir) in s.reservoirs.iter().enumerate() {
             deadline.check()?;
             let incoming: Vec<_> = s
@@ -608,22 +633,38 @@ impl Routing {
                 let first = times.partition_point(|&v| v <= w[0]);
                 let last = times.partition_point(|&v| v < w[1]);
                 let mut vertices = vec![(0., LinearForm::default())];
+                let mut steps = Vec::new();
                 let mut previous = w[0];
                 let mut correction = LinearForm::default();
                 for &time in &times[first..last] {
+                    let mut step_arrival = LinearForm::default();
                     for &i in &incoming {
                         let volume = transported[i]
                             .as_ref()
                             .unwrap()
                             .observe(Observation::Arrival(previous, time));
+                        step_arrival.add_scaled(&volume, 3600.);
                         correction.add_scaled(&volume, 3600.);
                         correction.add_scaled(&arrivals[i][t], -3600. * (time - previous));
                     }
+                    steps.push((time - previous, step_arrival));
                     vertices.push(((time - w[0]) / (w[1] - w[0]), correction.clone()));
                     previous = time;
                 }
+                if !steps.is_empty() {
+                    let mut step_arrival = LinearForm::default();
+                    for &i in &incoming {
+                        let volume = transported[i]
+                            .as_ref()
+                            .unwrap()
+                            .observe(Observation::Arrival(previous, w[1]));
+                        step_arrival.add_scaled(&volume, 3600.);
+                    }
+                    steps.push((w[1] - previous, step_arrival));
+                }
                 vertices.push((1., LinearForm::default()));
                 storage_shape[r].push(vertices);
+                storage_step[r].push(steps);
             }
         }
         let releases = transported
@@ -643,6 +684,7 @@ impl Routing {
             inventory,
             reservoir_net,
             storage_shape,
+            storage_step,
         })
     }
 
@@ -865,7 +907,13 @@ impl Routing {
     pub fn complete_columns(&self, columns: &mut Vec<f64>) {
         debug_assert_eq!(columns.len(), self.primary_columns);
         for e in &self.transfers {
-            columns.push(e.fraction.data(e.flow.value(columns)).value);
+            let value = match e {
+                TransferEquation::Linear { flow } => flow.value(columns),
+                TransferEquation::Fraction { flow, fraction, .. } => {
+                    fraction.data(flow.value(columns)).value
+                }
+            };
+            columns.push(value);
         }
     }
 }
@@ -897,7 +945,7 @@ fn quadratic_extremum(start: f64, middle: f64, end: f64) -> Result<Option<(f64, 
 /// grows with releases and reference curves rather than arrival/release pairs.
 fn reference_fluxes(
     transport: &crate::RiverTransport,
-    series: &ReleaseSeries,
+    series: &mut ReleaseSeries,
     primary_columns: usize,
     transfers: &mut Vec<TransferEquation>,
 ) -> Vec<Vec<LinearForm>> {
@@ -910,8 +958,16 @@ fn reference_fluxes(
     };
     series
         .rates
-        .iter()
+        .iter_mut()
         .map(|q| {
+            // Factor a multi-term release into one shared linear column before
+            // nonlinear reference partitioning so each transfer term stays scalar
+            // and the remainder flux does not re-expand upstream terms.
+            if references.len() > 1 && q.coefficients.len() > 2 {
+                let index = primary_columns + transfers.len();
+                transfers.push(TransferEquation::Linear { flow: q.clone() });
+                *q = LinearForm::variable(index, 1.);
+            }
             let mut columns = Vec::new();
             let mut remainder = q.clone();
             for j in 0..references.len() - 1 {
@@ -928,7 +984,7 @@ fn reference_fluxes(
                     }
                 } else {
                     let index = primary_columns + transfers.len();
-                    transfers.push(TransferEquation {
+                    transfers.push(TransferEquation::Fraction {
                         flow: q.clone(),
                         fraction: std::sync::Arc::new(fraction),
                         partition_end: j == references.len() - 2,

@@ -785,16 +785,59 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
     ) -> Result<(), Error> {
-        let partitions = problem
-            .routing
-            .transfers
-            .split_inclusive(|rule| rule.partition_end);
-        let count = partitions.clone().count();
-        variable!(model, release[k in 0..count]);
-        let mut column = problem.routing.primary_columns;
-        for (k, partition) in partitions.enumerate() {
-            let flow = &partition[0].flow;
-            let knots = &partition[0].fraction.references;
+        let column = problem.routing.primary_columns;
+        let transfers = &problem.routing.transfers;
+        let flow_scale = problem
+            .case()
+            .system
+            .units
+            .iter()
+            .map(|u| u.flow.max)
+            .chain(problem.case().system.tunnels.iter().map(|e| e.capacity))
+            .chain(problem.case().system.rivers.iter().map(|r| r.capacity))
+            .fold(1.0, f64::max);
+        let mut partitions = Vec::new();
+        let mut i = 0;
+        while i < transfers.len() {
+            match &transfers[i] {
+                crate::river::TransferEquation::Linear { flow } => {
+                    let upstream = linear_expression(flow, self.columns, self.zero);
+                    constraint!(
+                        model,
+                        self.columns[column + i] / flow_scale == upstream / flow_scale
+                    );
+                    i += 1;
+                }
+                crate::river::TransferEquation::Fraction { .. } => {
+                    let start = i;
+                    while i < transfers.len() {
+                        let done = matches!(
+                            &transfers[i],
+                            crate::river::TransferEquation::Fraction {
+                                partition_end: true,
+                                ..
+                            }
+                        );
+                        i += 1;
+                        if done {
+                            break;
+                        }
+                    }
+                    partitions.push((start, i));
+                }
+            }
+        }
+        variable!(model, release[k in 0..partitions.len()]);
+        for (k, &(start, end)) in partitions.iter().enumerate() {
+            let crate::river::TransferEquation::Fraction {
+                flow,
+                fraction: first_law,
+                ..
+            } = &transfers[start]
+            else {
+                unreachable!()
+            };
+            let knots = &first_law.references;
             let domain = Bounds::new(knots[0], *knots.last().unwrap());
             let scale = domain.max.max(1.);
             // The parts of a release share one flow coordinate. Its
@@ -803,16 +846,17 @@ impl<'m> Network<'_, 'm> {
             model.set_bounds(q, domain.min / scale, domain.max / scale)?;
             let upstream = linear_expression(flow, self.columns, self.zero);
             constraint!(model, q == upstream / scale);
-            for rule in partition {
-                let weights: Vec<_> = rule
-                    .fraction
-                    .coefficients
-                    .iter()
-                    .map(|&c| self.zero + c)
-                    .collect();
+            for (offset, transfer) in transfers[start..end].iter().enumerate() {
+                let crate::river::TransferEquation::Fraction { fraction: law, .. } = transfer
+                else {
+                    unreachable!()
+                };
+                let weights: Vec<_> = law.coefficients.iter().map(|&c| self.zero + c).collect();
                 let fraction = curves::linear((q * scale).into(), domain, knots, &weights);
-                equation(model, self.columns[column] / scale - q * fraction);
-                column += 1;
+                equation(
+                    model,
+                    self.columns[column + start + offset] / scale - q * fraction,
+                );
             }
         }
         Ok(())
