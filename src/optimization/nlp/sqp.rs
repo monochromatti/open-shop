@@ -148,6 +148,46 @@ impl NlpStructure {
         ))
     }
 
+    /// Test the original nonlinear rows even when the regularized QP step is tiny.
+    fn stationary_and_complementary(
+        &self,
+        x: &[f64],
+        g_val: &[f64],
+        lambda: &[f64],
+        grad: &[f64],
+        jac_vals: &[f64],
+        tol: f64,
+    ) -> bool {
+        let dual_tol = tol * (1.0 + grad.iter().map(|v| v.abs()).fold(0.0_f64, f64::max));
+        for (i, &multiplier) in lambda.iter().enumerate() {
+            if !multiplier.is_finite()
+                || (!self.is_eq[i]
+                    && !complementary(g_val[i], self.g_l[i], self.g_u[i], multiplier, dual_tol))
+            {
+                return false;
+            }
+        }
+        let mut dual_inf = 0.0_f64;
+        let mut grad_lag = grad.to_vec();
+        for (k, &val) in jac_vals.iter().enumerate() {
+            let r = self.jac_rows[k] as usize;
+            let c = self.jac_cols[k] as usize;
+            grad_lag[c] += val * lambda[r];
+        }
+        for j in 0..self.n {
+            if (self.x_u[j] - self.x_l[j]).abs() <= 1e-14 {
+                continue;
+            }
+            if !grad_lag[j].is_finite() {
+                return false;
+            }
+            if !complementary(x[j], self.x_l[j], self.x_u[j], -grad_lag[j], dual_tol) {
+                dual_inf = dual_inf.max(grad_lag[j].abs());
+            }
+        }
+        dual_inf <= dual_tol
+    }
+
     fn violations(&self, x: &[f64], g: &[f64]) -> (f64, f64) {
         let mut v_inf = 0.0_f64;
         let mut v_l1 = 0.0_f64;
@@ -232,25 +272,14 @@ fn add_diagonal(p: &CscMatrix, diag_add: &[f64]) -> CscMatrix {
     CscMatrix::from_columns_keep_pattern(n, cols)
 }
 
-/// Ensure every diagonal entry of `p` is at least `min_diag` without inflating off-diagonal
-/// coupled SPD blocks.
-fn clamp_min_diagonal(p: &CscMatrix, min_diag: f64) -> CscMatrix {
-    let n = p.ncols;
-    let mut diag = vec![0.0; n];
-    for (col, d_col) in diag.iter_mut().enumerate() {
-        let start = p.col_ptr[col] as usize;
-        let end = p.col_ptr[col + 1] as usize;
-        for idx in start..end {
-            if p.row_idx[idx] as usize == col {
-                *d_col = p.values[idx];
-            }
-        }
+/// PIQP uses upper minus lower multipliers. A nonzero multiplier must
+/// correspond to a finite bound and its product with the slack must vanish.
+fn complementary(value: f64, lower: f64, upper: f64, multiplier: f64, tolerance: f64) -> bool {
+    if multiplier == 0.0 {
+        return true;
     }
-    let diag_add: Vec<f64> = diag
-        .iter()
-        .map(|&d| if d < min_diag { min_diag - d } else { 0.0 })
-        .collect();
-    add_diagonal(p, &diag_add)
+    let bound = if multiplier > 0.0 { upper } else { lower };
+    bound.is_finite() && (multiplier * (value - bound)).abs() <= tolerance
 }
 
 /// Make an upper-triangular symmetric CSC matrix strictly positive definite using
@@ -513,7 +542,7 @@ fn solve_unified_qp(
             .copied()
             .fold(0.0_f64, |acc, v| acc.max(v.abs()));
 
-        if n_ws < m_g && matches!(res.status, PiqpStatus::Solved | PiqpStatus::MaxIterReached) {
+        if n_ws < m_g && res.status == PiqpStatus::Solved {
             g_s.fill(0.0);
             for col in 0..n_base {
                 let sc = res.x[col];
@@ -789,35 +818,16 @@ pub(crate) fn solve<'a, 'f>(
         prev_jac_vals.copy_from_slice(&jac_vals);
         have_prev = true;
 
-        // Check KKT optimality residual when feasible with current multipliers.
-        if have_multipliers && v_inf <= tol && termination == Termination::Optimality {
-            let mut dual_inf = 0.0_f64;
-            let mut grad_lag = grad.clone();
-            for (k, &val) in jac_vals.iter().enumerate() {
-                let r = structure.jac_rows[k] as usize;
-                let c = structure.jac_cols[k] as usize;
-                grad_lag[c] += val * lambda[r];
-            }
-            for j in 0..n {
-                if (structure.x_u[j] - structure.x_l[j]).abs() <= 1e-14 {
-                    continue;
-                }
-                let at_lower =
-                    structure.x_l[j].is_finite() && x[j] <= structure.x_l[j] + 10.0 * tol;
-                let at_upper =
-                    structure.x_u[j].is_finite() && x[j] >= structure.x_u[j] - 10.0 * tol;
-                let proj_g = if (at_lower && grad_lag[j] > 0.0) || (at_upper && grad_lag[j] < 0.0) {
-                    0.0
-                } else {
-                    grad_lag[j].abs()
-                };
-                dual_inf = dual_inf.max(proj_g);
-            }
-            let dual_scale = 1.0 + grad.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-            if dual_inf <= tol * dual_scale {
-                final_status = 0;
-                break;
-            }
+        let optimal = |x: &[f64], g: &[f64], lambda: &[f64]| {
+            structure.stationary_and_complementary(x, g, lambda, &grad, &jac_vals, tol)
+        };
+        if have_multipliers
+            && v_inf <= tol
+            && termination == Termination::Optimality
+            && optimal(&x, &g_val, &lambda)
+        {
+            final_status = 0;
+            break;
         }
 
         // 2. Assemble local linearized equalities, inequalities, and physical box increments.
@@ -955,11 +965,7 @@ pub(crate) fn solve<'a, 'f>(
             } else {
                 reg_diag.max(1e-4)
             };
-            if !have_multipliers || proximal_steps_left > 0 {
-                convexify_scaled_gershgorin(&reduced.p_upper, reg)
-            } else {
-                clamp_min_diagonal(&reduced.p_upper, reg)
-            }
+            convexify_scaled_gershgorin(&reduced.p_upper, reg)
         };
 
         let min_mu = if termination == Termination::Feasibility {
@@ -1005,10 +1011,7 @@ pub(crate) fn solve<'a, 'f>(
             )?;
             let qp_sol = unified.sol;
             let r_inf = unified.r_inf;
-            if !matches!(
-                qp_sol.status,
-                PiqpStatus::Solved | PiqpStatus::MaxIterReached
-            ) {
+            if qp_sol.status != PiqpStatus::Solved {
                 reg_diag = (reg_diag * 10.0).clamp(1e-2, 1e4);
                 p_psd = convexify_scaled_gershgorin(&reduced.p_upper, reg_diag);
                 trust_radius *= 0.5;
@@ -1048,15 +1051,15 @@ pub(crate) fn solve<'a, 'f>(
             let quad_term = quad_form_upper(&p_psd, s);
             let pred_red = -(lin_term + quad_term);
 
-            // Early optimal termination when feasible, exact (`r_inf ~ 0`), and interior.
+            // A small predicted improvement alone does not establish optimality.
             if r_inf <= 1e-8
                 && v_inf <= tol
                 && s_inf < 0.5 * trust_radius
                 && d_inf <= 10.0 * tol
                 && pred_red <= 1e-8 * (1.0 + f.abs())
+                && (termination == Termination::Feasibility
+                    || optimal(&x, &g_val, &expanded.lambda))
             {
-                lambda = expanded.lambda;
-                have_multipliers = true;
                 final_status = 0;
                 step_accepted = true;
                 break;
@@ -1076,10 +1079,14 @@ pub(crate) fn solve<'a, 'f>(
                     piqp_cfg.eps_duality_gap_rel = qp_tol;
                     continue;
                 }
-                lambda = expanded.lambda;
-                have_multipliers = true;
                 if v_inf <= tol {
-                    final_status = 0;
+                    final_status = if termination == Termination::Feasibility
+                        || optimal(&x, &g_val, &expanded.lambda)
+                    {
+                        0
+                    } else {
+                        1
+                    };
                     step_accepted = true;
                     break;
                 }
@@ -1465,6 +1472,25 @@ mod tests {
     use super::*;
     use crate::optimization::nlp::{prepare, solve as solve_nlp};
     use oximo::prelude::*;
+
+    #[test]
+    fn signed_multipliers_require_the_corresponding_active_bound() {
+        let tol = 1e-6;
+        assert!(complementary(1., 1., 3., -2., tol));
+        assert!(complementary(3., 1., 3., 2., tol));
+        assert!(!complementary(1., 1., 3., 2., tol));
+        assert!(!complementary(2., 1., 3., -2., tol));
+        assert!(!complementary(1., 1., f64::INFINITY, 2., tol));
+        assert!(complementary(2., 1., f64::INFINITY, 0., tol));
+    }
+
+    #[test]
+    fn positive_diagonal_does_not_imply_positive_curvature() {
+        let p = CscMatrix::from_triplets(2, 2, [(0, 0, 1.), (0, 1, 2.), (1, 1, 1.)]);
+        let direction = [1., -1.];
+        assert!(quad_form_upper(&p, &direction) < 0.);
+        assert!(quad_form_upper(&convexify_scaled_gershgorin(&p, 1e-6), &direction) > 0.);
+    }
 
     #[test]
     fn scaled_gershgorin_makes_ill_scaled_indefinite_matrix_spd_without_overdamping_spd_block() {
