@@ -55,7 +55,8 @@ pub struct Schedule {
     #[serde(default)]
     pub reserves: Option<crate::ReserveSchedule>,
     pub objective: f64,
-    /// Ipopt termination code for an optimized result; None for pure reconstruction.
+    /// Nonlinear solver termination code (`0` converged, `1` acceptable, negative on limit or failure);
+    /// `None` for pure reconstruction.
     pub solver_status: Option<i32>,
     pub iterations: usize,
     pub validation: Validation,

@@ -3,15 +3,11 @@
 //! The public expression interfaces avoid a text/file round trip and preserve
 //! variable ordering. Linear conservation rows bypass automatic differentiation.
 
-#[cfg(test)]
-mod native;
 pub(crate) mod piqp;
 pub(crate) mod reduce;
 pub(crate) mod sqp;
 
 use std::sync::Arc;
-#[cfg(test)]
-use std::{cell::RefCell, rc::Rc};
 
 use crate::optimization::constitutive::{Equation, Nlp};
 use oximo::{
@@ -20,19 +16,8 @@ use oximo::{
     expr::{ExprArena, ExprId, ExprNode, UnaryOp as OximoUnary, extract_linear, split_linear},
 };
 use pounce_nl::nl_reader::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp, UnaryOp};
-#[cfg(test)]
-use pounce_nlp::tnlp::TNLP;
 
 use crate::{Error, SolveOptions, deadline::Deadline};
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Backend {
-    #[cfg(test)]
-    Ipopt,
-    Sqp,
-    #[cfg(test)]
-    Pounce,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Termination {
@@ -72,26 +57,16 @@ pub(crate) fn linear_expression<'a>(
 }
 
 #[cfg(test)]
-pub(crate) fn prepare(model: &Model, laws: Vec<Equation>, backend: Backend) -> Result<Nlp, Error> {
-    prepare_before(model, laws, backend, Deadline::default())
+pub(crate) fn prepare(model: &Model, laws: Vec<Equation>) -> Result<Nlp, Error> {
+    prepare_before(model, laws, Deadline::default())
 }
 
 pub(crate) fn prepare_before(
     model: &Model,
     laws: Vec<Equation>,
-    backend: Backend,
     deadline: Deadline,
 ) -> Result<Nlp, Error> {
     deadline.check()?;
-    // Native Ipopt uses limited-memory curvature. For an affine input
-    // with k nonzero coefficients, exact Hessian assembly can cost O(k²).
-    let exact_hessian = match backend {
-        #[cfg(test)]
-        Backend::Ipopt => false,
-        Backend::Sqp => true,
-        #[cfg(test)]
-        Backend::Pounce => true,
-    };
     let variables = model.resolved_variables();
     if variables.iter().any(|v| v.domain != Domain::Real) {
         return Err(Error::Model(
@@ -114,7 +89,8 @@ pub(crate) fn prepare_before(
         deadline.check()?;
         let (linear, residual) = split_linear(&arena, row.lhs);
         // A redundant fixed row may otherwise introduce an inequality slack
-        // with no strict interior. Contradictory fixed rows still reach Ipopt.
+        // with no strict interior. Contradictory fixed rows still reach the
+        // nonlinear solver.
         if residual.is_empty()
             && linear
                 .coeffs
@@ -191,7 +167,7 @@ pub(crate) fn prepare_before(
     deadline.check()?;
     let base = NlTnlp::try_new(problem).map_err(Error::Model)?;
     deadline.check()?;
-    Nlp::new(base, laws, exact_hessian)
+    Nlp::new(base, laws)
 }
 
 fn lower_residual(
@@ -309,67 +285,25 @@ pub(crate) type PhysicalFeasibility<'a> = dyn FnMut(&[f64]) -> bool + 'a;
 pub(crate) fn solve(
     mut problem: Nlp,
     options: &SolveOptions,
-    backend: Backend,
     termination: Termination,
     physical_feasibility: Option<&mut PhysicalFeasibility<'_>>,
 ) -> Result<NlpSolution, Error> {
     options.validate()?;
-    match backend {
-        #[cfg(test)]
-        Backend::Ipopt => native::solve(&mut problem, options, termination, physical_feasibility),
-        Backend::Sqp => {
-            let hints = problem.take_reduction_hints();
-            sqp::solve(
-                &mut problem,
-                options,
-                termination,
-                physical_feasibility,
-                hints.as_ref(),
-            )
-        }
-        #[cfg(test)]
-        Backend::Pounce => {
-            let mut app = pounce_rs::IpoptApplication::new();
-            let opts = app.options_mut();
-            for (name, value) in [
-                ("tol", options.tolerance),
-                ("constr_viol_tol", options.tolerance),
-                ("bound_relax_factor", 0.0),
-                ("max_wall_time", options.time_limit),
-            ] {
-                opts.set_numeric_value(name, value, true, true)
-                    .map_err(|e| Error::Solver(e.to_string()))?;
-            }
-            for (name, value) in [("print_level", 0), ("max_iter", options.max_iterations)] {
-                opts.set_integer_value(name, value, true, true)
-                    .map_err(|e| Error::Solver(e.to_string()))?;
-            }
-            // Match native Ipopt's algorithm and avoid implicit NLP reformulations.
-            opts.set_string_value("mu_strategy", "monotone", true, true)
-                .map_err(|e| Error::Solver(e.to_string()))?;
-            app.initialize().map_err(|e| Error::Solver(e.to_string()))?;
-            let problem = Rc::new(RefCell::new(problem));
-            let status =
-                app.optimize_tnlp_without_presolve(Rc::clone(&problem) as Rc<RefCell<dyn TNLP>>);
-            let x = problem
-                .borrow()
-                .final_x()
-                .ok_or_else(|| Error::Solver(format!("POUNCE returned no point: {status:?}")))?
-                .to_vec();
-            Ok(NlpSolution {
-                x,
-                status: status as i32,
-                iterations: app.statistics().iteration_count.max(0) as usize,
-            })
-        }
-    }
+    let hints = problem.take_reduction_hints();
+    sqp::solve(
+        &mut problem,
+        options,
+        termination,
+        physical_feasibility,
+        hints.as_ref(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use oximo::prelude::*;
-    use pounce_nlp::tnlp::SparsityRequest;
+    use pounce_nlp::tnlp::{SparsityRequest, TNLP};
 
     #[test]
     fn intersected_affine_limits_preserve_both_boundaries() {
@@ -382,9 +316,8 @@ mod tests {
             constraint!(m, upstream + downstream <= 4.);
             objective!(m, Min, sense * (upstream + downstream));
             let point = solve(
-                prepare(&m, vec![], Backend::Ipopt).unwrap(),
+                prepare(&m, vec![]).unwrap(),
                 &SolveOptions::default(),
-                Backend::Ipopt,
                 Termination::Optimality,
                 None,
             )
@@ -410,12 +343,11 @@ mod tests {
             constraint!(m, head + flow.square() <= 4.);
             objective!(m, Max, head + 3. * flow + 7.);
             let point = solve(
-                prepare(&m, vec![], Backend::Ipopt).unwrap(),
+                prepare(&m, vec![]).unwrap(),
                 &SolveOptions {
                     time_limit: 3.,
                     ..Default::default()
                 },
-                Backend::Ipopt,
                 Termination::Optimality,
                 None,
             )
@@ -425,25 +357,25 @@ mod tests {
                 Some((0, _)) => (1., 3.),
                 _ => (2., 0.),
             };
+            assert!(matches!(point.status, 0 | 1));
             assert!((point.x[flow.var_id().unwrap().index()] - q).abs() < 1e-5);
             assert!((point.x[head.var_id().unwrap().index()] - h).abs() < 1e-5);
         }
     }
 
     #[test]
-    fn interrupted_barrier_iterations_do_not_discard_a_better_feasible_initial_point() {
+    fn interrupted_iterations_do_not_discard_a_better_feasible_initial_point() {
         let m = Model::new("feasible nonlinear start");
         variable!(m,0.1<=x<=10.,initial=1.);
         variable!(m,0.1<=y<=10.,initial=1.);
         constraint!(m, x * y >= 1.);
         objective!(m, Min, x + y);
         let point = solve(
-            prepare(&m, vec![], Backend::Ipopt).unwrap(),
+            prepare(&m, vec![]).unwrap(),
             &SolveOptions {
                 max_iterations: 1,
                 ..Default::default()
             },
-            Backend::Ipopt,
             Termination::Optimality,
             None,
         )
@@ -462,12 +394,11 @@ mod tests {
         constraint!(m, x * y >= 1.);
         objective!(m, Min, (x - 0.2).square() + (y - 0.2).square());
         let result = solve(
-            prepare(&m, vec![], Backend::Ipopt).unwrap(),
+            prepare(&m, vec![]).unwrap(),
             &SolveOptions {
                 time_limit: 3.,
                 ..Default::default()
             },
-            Backend::Ipopt,
             Termination::Feasibility,
             None,
         )
@@ -486,7 +417,7 @@ mod tests {
         constraint!(m, pressure, q * q.abs() + h.square() <= 5.0);
         constraint!(m, conservation, 2.0 * q - h + 3.0 == 0.0);
         objective!(m, Min, q.square() * h + q.exp());
-        let mut evaluator = prepare(&m, Vec::new(), Backend::Pounce).unwrap();
+        let mut evaluator = prepare(&m, Vec::new()).unwrap();
         let info = evaluator.get_nlp_info().unwrap();
         let mut rows = vec![0; info.nnz_jac_g as usize];
         let mut cols = rows.clone();
@@ -567,7 +498,7 @@ mod tests {
                 .max(oximo::expr::Expr::constant(x.arena(), 0.))
                 .square()
         );
-        let mut evaluator = prepare(&m, Vec::new(), Backend::Pounce).unwrap();
+        let mut evaluator = prepare(&m, Vec::new()).unwrap();
         for (x, expected_value, expected_gradient) in [(0.5, 0., 0.), (2., 1., 2.), (0.25, 0., 0.)]
         {
             assert!((evaluator.eval_f(&[x], true).unwrap() - expected_value).abs() < 1e-12);
@@ -589,17 +520,16 @@ mod tests {
             constraint!(m, x + fixed <= 5.);
             objective!(m, Max, x);
             let result = solve(
-                prepare(&m, vec![], Backend::Ipopt).unwrap(),
+                prepare(&m, vec![]).unwrap(),
                 &SolveOptions {
                     time_limit: 3.,
                     ..Default::default()
                 },
-                Backend::Ipopt,
                 Termination::Optimality,
                 None,
             )
             .unwrap();
-            let solved = matches!(result.status, 0 | 1 | 6);
+            let solved = matches!(result.status, 0 | 1);
             if consistent {
                 assert!(solved, "solver status {}", result.status);
                 assert!((result.x[x.var_id().unwrap().index()] - 2.).abs() < 1e-6);
@@ -607,95 +537,5 @@ mod tests {
                 assert!(!solved, "contradictory fixed constraint was accepted");
             }
         }
-    }
-
-    #[test]
-    fn sqp_solves_curved_active_limit_feasibility_and_contradiction_cases() {
-        // 1. Curved active limit: max head + 3 flow + 7 s.t. head + flow^2 <= 4
-        for fixed in [None, Some((0, 1.)), Some((1, 0.))] {
-            let m = Model::new("sqp curved active limit");
-            variable!(m, 0. <= flow <= 4., initial = 0.5);
-            variable!(m, 0. <= head <= 4., initial = 0.5);
-            if let Some((coordinate, value)) = fixed {
-                m.fix(if coordinate == 0 { flow } else { head }, value)
-                    .unwrap();
-            }
-            constraint!(m, head + flow.square() <= 4.);
-            objective!(m, Max, head + 3. * flow + 7.);
-            let point = solve(
-                prepare(&m, vec![], Backend::Sqp).unwrap(),
-                &SolveOptions {
-                    time_limit: 3.,
-                    ..Default::default()
-                },
-                Backend::Sqp,
-                Termination::Optimality,
-                None,
-            )
-            .unwrap();
-            let (q, h) = match fixed {
-                None => (1.5, 1.75),
-                Some((0, _)) => (1., 3.),
-                _ => (2., 0.),
-            };
-            assert!(
-                matches!(point.status, 0 | 1),
-                "sqp status {} for fixed={fixed:?}",
-                point.status
-            );
-            assert!(
-                (point.x[flow.var_id().unwrap().index()] - q).abs() < 1e-5,
-                "flow {} vs {q}",
-                point.x[flow.var_id().unwrap().index()]
-            );
-            assert!(
-                (point.x[head.var_id().unwrap().index()] - h).abs() < 1e-5,
-                "head {} vs {h}",
-                point.x[head.var_id().unwrap().index()]
-            );
-        }
-
-        // 2. Feasibility restoration from infeasible start.
-        let m = Model::new("sqp nearest feasible");
-        variable!(m, 0.1 <= x <= 10., initial = 0.2);
-        variable!(m, 0.1 <= y <= 10., initial = 0.2);
-        constraint!(m, x * y >= 1.);
-        objective!(m, Min, (x - 0.2).square() + (y - 0.2).square());
-        let result = solve(
-            prepare(&m, vec![], Backend::Sqp).unwrap(),
-            &SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            },
-            Backend::Sqp,
-            Termination::Feasibility,
-            None,
-        )
-        .unwrap();
-        let a = result.x[x.var_id().unwrap().index()];
-        let b = result.x[y.var_id().unwrap().index()];
-        assert!(a * b >= 1. - 1e-8, "infeasible: {a} * {b} = {}", a * b);
-
-        // 3. Contradictory fixed equipment rejected.
-        let m = Model::new("sqp contradictory fixed");
-        variable!(m, 0. <= x <= 10., initial = 1.);
-        variable!(m, fixed);
-        m.fix(fixed, 3.).unwrap();
-        constraint!(m, fixed >= 3.);
-        constraint!(m, fixed <= 2.);
-        constraint!(m, x + fixed <= 5.);
-        objective!(m, Max, x);
-        let result = solve(
-            prepare(&m, vec![], Backend::Sqp).unwrap(),
-            &SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            },
-            Backend::Sqp,
-            Termination::Optimality,
-            None,
-        )
-        .unwrap();
-        assert!(!matches!(result.status, 0 | 1 | 6));
     }
 }

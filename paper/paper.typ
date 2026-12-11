@@ -19,7 +19,8 @@
   river travel times, releases are shifted through the network without
   averaging at river junctions. Distributed delays use interval releases and track
   water still in transit. The Rust implementation uses SCIP for commitment
-  proposals and Ipopt for nonlinear dispatch. A separate integration checks
+  proposals and trust-region sequential quadratic programming with sparse PIQP
+  subproblems for nonlinear dispatch. A separate integration checks
   the controls on the optimization grid and a finer grid. Spinning reserve
   capacity is co-optimized at scheduled hydraulic heads. We derive bounds
   for the finite interval model using shared pressure bounds and algebraic
@@ -1129,9 +1130,15 @@ reference-head conversion gives a different power estimate. The proposal
 objective uses the lower of the revenue estimated at the reference conversion
 and the revenue from the bounded power variable.
 
-Ipopt~@ipopt solves the original nonlinear dispatch equations with those discrete
-choices fixed. Until a feasible schedule is available, we try several distinct
-assignments already found by SCIP before solving another mixed-integer model.
+A trust-region sequential quadratic programming solver solves the original
+nonlinear dispatch equations with those discrete choices fixed. At each
+linearization, fixed variables and sparse defining equalities (such as
+intermediate river-transport chains) are eliminated onto the remaining degrees
+of freedom, and a single always-feasible exact-penalty quadratic subproblem with
+convexified exact second derivatives is solved by sparse PIQP~@piqp, after which
+full primal steps and multipliers are recovered by back-substitution. Until a
+feasible schedule is available, we try several distinct assignments already
+found by SCIP before solving another mixed-integer model.
 When the initial controls do not give a feasible trajectory,
 the first solve seeks nearby flows satisfying the physical and operating
 constraints. During revenue optimization, we retain the best physically

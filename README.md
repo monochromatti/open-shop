@@ -8,7 +8,7 @@ the value of generation and the water left at the end of the horizon.
 ## Quick start
 
 From a checkout, run the bundled watercourse example. Nix supplies Rust, SCIP,
-PIQP, and Ipopt (used by comparison tests).
+and PIQP.
 
 ```sh
 nix develop -c cargo run --release -p openshop --example schedule
@@ -30,7 +30,7 @@ The same problem can accept updated forecasts, advance through executed
 intervals, and be saved and restored with Serde. [Rust user guide](docs/guide.md)
 
 Outside Nix, building requires Rust 1.98 or newer, PIQP (`libpiqpc`), SCIP, and
-libclang (Ipopt is only required for test comparisons).
+libclang.
 
 ## How OpenSHOP solves the problem
 
@@ -43,12 +43,12 @@ libclang (Ipopt is only required for test comparisons).
    proposal, the discrete choices are fixed. A trust-region sequential quadratic
    programming solver eliminates fixed variables and local sparse equalities
    (collapsing intermediate river-transport chains onto coarse flow variables),
-   solves the reduced convex quadratic subproblems with sparse PIQP, and
-   recovers full Karush–Kuhn–Tucker multipliers under exact sparse first and
-   second derivatives. It adjusts continuous discharges, reservoir volumes, and
-   hydraulic heads under the nonlinear equations for tunnel pressure losses,
-   river routing, and turbine production, adding fine pressure observations when
-   reconstruction exposes a violated limit.
+   solves a single always-feasible exact-penalty quadratic subproblem with
+   sparse PIQP, and recovers full Karush–Kuhn–Tucker multipliers under exact
+   sparse first and second derivatives. It adjusts continuous discharges,
+   reservoir volumes, and hydraulic heads under the nonlinear equations for
+   tunnel pressure losses, river routing, and turbine production, adding fine
+   pressure observations when reconstruction exposes a violated limit.
 3. **OpenSHOP checks the schedule and continues the search.** It reconstructs
    the hydraulics independently and replays the same controls on finer time
    grids. Refinement adds steps where the hydraulics need them, without

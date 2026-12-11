@@ -373,15 +373,9 @@ pub(crate) struct Nlp {
     base_hessian_positions: Vec<usize>,
     base_hessian_values: Vec<f64>,
     reduction_hints: Option<crate::optimization::nlp::reduce::ReductionHints>,
-    #[cfg(test)]
-    final_x: Option<Vec<f64>>,
 }
 impl Nlp {
-    pub fn new(
-        mut base: NlTnlp,
-        equations: Vec<Equation>,
-        exact_hessian: bool,
-    ) -> Result<Self, Error> {
+    pub fn new(mut base: NlTnlp, equations: Vec<Equation>) -> Result<Self, Error> {
         let info = base
             .get_nlp_info()
             .ok_or_else(|| Error::Model("invalid nonlinear dimensions".into()))?;
@@ -401,11 +395,7 @@ impl Nlp {
                 nonlinear[i as usize] = true;
             }
         }
-        let nh = if exact_hessian {
-            info.nnz_h_lag as usize
-        } else {
-            0
-        };
+        let nh = info.nnz_h_lag as usize;
         let mut rows = vec![0; nh];
         let mut cols = vec![0; nh];
         if nh > 0
@@ -460,15 +450,13 @@ impl Nlp {
                 for i in support.clone() {
                     nonlinear[i] = true;
                 }
-                if exact_hessian {
-                    let vars: Vec<_> = support
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    for (j, &a) in vars.iter().enumerate() {
-                        for &b in &vars[..=j] {
-                            coordinates.insert((a as i32, b as i32), 0);
-                        }
+                let vars: Vec<_> = support
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                for (j, &a) in vars.iter().enumerate() {
+                    for &b in &vars[..=j] {
+                        coordinates.insert((a as i32, b as i32), 0);
                     }
                 }
             }
@@ -495,7 +483,7 @@ impl Nlp {
             let mut terms = Vec::new();
             for term in equation.terms {
                 let mut hessian = Vec::new();
-                if exact_hessian && !term.function.is_linear() {
+                if !term.function.is_linear() {
                     let vars: Vec<_> = term
                         .inputs
                         .iter()
@@ -571,8 +559,6 @@ impl Nlp {
             base_hessian_positions,
             base_hessian_values: vec![0.; nh],
             reduction_hints: None,
-            #[cfg(test)]
-            final_x: None,
         })
     }
     pub(crate) fn set_reduction_hints(
@@ -585,10 +571,6 @@ impl Nlp {
         &mut self,
     ) -> Option<crate::optimization::nlp::reduce::ReductionHints> {
         self.reduction_hints.take()
-    }
-    #[cfg(test)]
-    pub fn final_x(&self) -> Option<&[f64]> {
-        self.final_x.as_deref()
     }
 }
 impl TNLP for Nlp {
@@ -805,10 +787,6 @@ impl TNLP for Nlp {
         }
     }
     fn finalize_solution(&mut self, s: Solution<'_>, data: &IpoptData, cq: &IpoptCq) {
-        #[cfg(test)]
-        {
-            self.final_x = Some(s.x.to_vec());
-        }
         let m = self.base_info.m as usize;
         self.base.finalize_solution(
             Solution {
@@ -880,7 +858,6 @@ mod tests {
             None,
             &prepared.operating_points,
             crate::optimization::dispatch::DispatchObjective::Revenue,
-            crate::optimization::nlp::Backend::Pounce,
             crate::deadline::Deadline::default(),
         )
         .unwrap()
@@ -1033,12 +1010,7 @@ mod tests {
             head: head.var_id().unwrap().index(),
             head_scale: 1.,
         };
-        let mut problem = crate::optimization::nlp::prepare(
-            &m,
-            vec![law.into()],
-            crate::optimization::nlp::Backend::Pounce,
-        )
-        .unwrap();
+        let mut problem = crate::optimization::nlp::prepare(&m, vec![law.into()]).unwrap();
         check_derivatives(
             &mut problem,
             &[[0.2, 2.4, 14.], [2.6, 0.4, 14.], [1.2, 2.5, 14.]],
@@ -1111,12 +1083,7 @@ mod tests {
                 efficiency_bounds: Bounds::new(0., 1.),
             },
         );
-        let mut problem = crate::optimization::nlp::prepare(
-            &m,
-            equations,
-            crate::optimization::nlp::Backend::Pounce,
-        )
-        .unwrap();
+        let mut problem = crate::optimization::nlp::prepare(&m, equations).unwrap();
         check_derivatives(
             &mut problem,
             &[[0.2, 2.4, 14.], [2.6, 0.4, 14.], [1.2, 2.5, 14.]],
@@ -1162,12 +1129,7 @@ mod tests {
                 bounds: Bounds::new(0., 0.),
             })
             .collect();
-        let mut problem = crate::optimization::nlp::prepare(
-            &m,
-            equations,
-            crate::optimization::nlp::Backend::Pounce,
-        )
-        .unwrap();
+        let mut problem = crate::optimization::nlp::prepare(&m, equations).unwrap();
         check_derivatives(
             &mut problem,
             &[[0.2, 2.4, 14.], [2.6, 0.4, 14.], [1.2, 2.5, 14.]],

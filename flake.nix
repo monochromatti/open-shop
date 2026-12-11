@@ -33,7 +33,7 @@
       };
       native = {
         nativeBuildInputs = [ pkgs.pkg-config pkgs.rustPlatform.bindgenHook ];
-        buildInputs = [ pkgs.ipopt pkgs.scipopt-scip piqp ];
+        buildInputs = [ pkgs.scipopt-scip piqp ];
         SCIPOPTDIR = "${pkgs.scipopt-scip}";
         PIQP_DIR = "${piqp}";
       };

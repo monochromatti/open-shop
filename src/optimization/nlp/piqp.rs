@@ -457,97 +457,6 @@ impl PiqpSolver {
         };
         Ok(solution)
     }
-
-    /// Update only the linear cost and right-hand-side/bound vectors on the active workspace
-    /// (e.g. for trust-region contraction or second-order correction steps).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resolve_rhs(
-        &mut self,
-        c: Option<&[f64]>,
-        b: Option<&[f64]>,
-        h_l: Option<&[f64]>,
-        h_u: Option<&[f64]>,
-        x_l: Option<&[f64]>,
-        x_u: Option<&[f64]>,
-        config: PiqpConfig,
-    ) -> Result<PiqpSolution, Error> {
-        if self.workspace.is_null() {
-            return Err(Error::Solver("PIQP workspace not initialized".into()));
-        }
-        if c.is_some_and(|s| s.len() != self.n)
-            || b.is_some_and(|s| s.len() != self.p)
-            || h_l.is_some_and(|s| s.len() != self.m)
-            || h_u.is_some_and(|s| s.len() != self.m)
-            || x_l.is_some_and(|s| s.len() != self.n)
-            || x_u.is_some_and(|s| s.len() != self.n)
-        {
-            return Err(Error::Solver(
-                "inconsistent PIQP RHS update dimensions".into(),
-            ));
-        }
-        let mut c_copy = c.map(|s| s.to_vec());
-        let mut b_copy = b.map(|s| s.to_vec());
-        let mut hl_copy = h_l.map(clamp_bounds);
-        let mut hu_copy = h_u.map(clamp_bounds);
-        let mut xl_copy = x_l.map(clamp_bounds);
-        let mut xu_copy = x_u.map(clamp_bounds);
-        let settings = build_settings(config);
-        // SAFETY: `self.workspace` is initialized and every optional non-null slice was verified
-        // above to match the stored `(self.n, self.p, self.m)` workspace dimensions.
-        unsafe {
-            ffi::piqp_update_settings(self.workspace, &settings);
-            ffi::piqp_update_sparse(
-                self.workspace,
-                std::ptr::null_mut(),
-                c_copy
-                    .as_mut()
-                    .map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
-                std::ptr::null_mut(),
-                b_copy
-                    .as_mut()
-                    .filter(|v| !v.is_empty())
-                    .map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
-                std::ptr::null_mut(),
-                hl_copy
-                    .as_mut()
-                    .filter(|v| !v.is_empty())
-                    .map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
-                hu_copy
-                    .as_mut()
-                    .filter(|v| !v.is_empty())
-                    .map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
-                xl_copy
-                    .as_mut()
-                    .map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
-                xu_copy
-                    .as_mut()
-                    .map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
-            );
-        }
-        // SAFETY: `self.workspace` is live and exclusively owned.
-        let status = PiqpStatus::from_raw(unsafe { ffi::piqp_solve(self.workspace) });
-        // SAFETY: Copy result slices immediately out of workspace memory.
-        let solution = unsafe {
-            let res = &*(*self.workspace).result;
-            let read_slice = |ptr: *const f64, len: usize| -> Vec<f64> {
-                if len == 0 || ptr.is_null() {
-                    vec![0.0; len]
-                } else {
-                    std::slice::from_raw_parts(ptr, len).to_vec()
-                }
-            };
-            PiqpSolution {
-                status,
-                x: read_slice(res.x, self.n),
-                y: read_slice(res.y, self.p),
-                z_l: read_slice(res.z_l, self.m),
-                z_u: read_slice(res.z_u, self.m),
-                z_bl: read_slice(res.z_bl, self.n),
-                z_bu: read_slice(res.z_bu, self.n),
-            }
-        };
-        Ok(solution)
-    }
 }
 
 mod ffi {
@@ -772,15 +681,18 @@ mod tests {
             "KKT residual: ({r0}, {r1})"
         );
 
-        // Now test allocation-free RHS update (tighten upper bound x0 <= 0.5)
+        // Now test same-pattern update fast path (tighten upper bound x0 <= 0.5)
         let sol2 = solver
-            .resolve_rhs(
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(&[0.5, f64::INFINITY]),
+            .solve_qp(
+                &p,
+                &c,
+                &a,
+                &b,
+                &g,
+                &h_l,
+                &h_u,
+                &x_l,
+                &[0.5, f64::INFINITY],
                 PiqpConfig::default(),
             )
             .unwrap();

@@ -42,7 +42,6 @@ pub(crate) fn build_dispatch(
     start: Option<&Proposal>,
     points: &OperatingPoints,
     objective: DispatchObjective,
-    backend: nlp::Backend,
     deadline: Deadline,
 ) -> Result<Dispatch, Error> {
     deadline.check()?;
@@ -1494,7 +1493,7 @@ pub(crate) fn build_dispatch(
         .iter()
         .map(|row| row.iter().map(|var| var.var_id().unwrap()).collect())
         .collect();
-    let mut nlp_problem = nlp::prepare_before(&m, laws, backend, deadline)?;
+    let mut nlp_problem = nlp::prepare_before(&m, laws, deadline)?;
     let transfer_vars = (0..routing.transfers.len())
         .map(|k| rf[[k]].var_id().unwrap().index())
         .collect();

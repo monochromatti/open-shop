@@ -5,7 +5,7 @@ use crate::{
     deadline::Deadline,
     numerics::time_grid::TimeDiscretization,
     operation::points::OperatingPoints,
-    optimization::nlp::{self, Backend},
+    optimization::nlp,
     optimization::{
         commitment::{self, DiscreteControls, Proposal},
         dispatch::{Dispatch, DispatchInitial, DispatchObjective, build_dispatch},
@@ -55,13 +55,7 @@ impl PreparedProblem<'_> {
                 physical.time_error.as_ref().is_some_and(|e| e.converged());
             return Ok(physical);
         }
-        let refined = self.dispatch(
-            start.controls.clone(),
-            Some(&start),
-            &budget,
-            Backend::Sqp,
-            deadline,
-        );
+        let refined = self.dispatch(start.controls.clone(), Some(&start), &budget, deadline);
         let accepted = physical.validation.feasible
             && physical.time_error.as_ref().is_some_and(|e| e.converged());
         match refined {
@@ -77,10 +71,9 @@ impl PreparedProblem<'_> {
         }
     }
 
-    pub(crate) fn solve_with_backend(
+    pub(crate) fn solve_schedule(
         &self,
         options: &SolveOptions,
-        backend: Backend,
         initial: Option<&crate::Controls>,
         initial_mesh: Option<(&crate::ScheduleTime, usize)>,
     ) -> Result<Schedule, Error> {
@@ -196,7 +189,6 @@ impl PreparedProblem<'_> {
                 proposal.controls.clone(),
                 physical_start.as_ref().or(Some(&proposal)),
                 &budget,
-                backend,
                 deadline,
             ) {
                 Ok(result) => result,
@@ -271,7 +263,6 @@ impl PreparedProblem<'_> {
                         },
                         None,
                         &budget,
-                        backend,
                         deadline,
                     );
                 }
@@ -293,21 +284,16 @@ impl PreparedProblem<'_> {
             let start = Proposal::from_schedule(self, &result)?;
             let mut budget = options.clone();
             budget.time_limit = remaining;
-            let refined = match self.dispatch(
-                start.controls.clone(),
-                Some(&start),
-                &budget,
-                backend,
-                deadline,
-            ) {
-                Ok(refined) => refined,
-                Err(Error::Solver(_) | Error::HydraulicStep { .. })
-                    if result.validation.feasible =>
-                {
-                    return Ok(result);
-                }
-                Err(error) => return Err(error),
-            };
+            let refined =
+                match self.dispatch(start.controls.clone(), Some(&start), &budget, deadline) {
+                    Ok(refined) => refined,
+                    Err(Error::Solver(_) | Error::HydraulicStep { .. })
+                        if result.validation.feasible =>
+                    {
+                        return Ok(result);
+                    }
+                    Err(error) => return Err(error),
+                };
             if refined.validation.feasible
                 && (!result.validation.feasible || refined.objective >= result.objective)
             {
@@ -324,7 +310,6 @@ impl PreparedProblem<'_> {
         controls: DiscreteControls,
         start: Option<&Proposal>,
         options: &SolveOptions,
-        backend: Backend,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
@@ -395,7 +380,6 @@ impl PreparedProblem<'_> {
                         controls.clone(),
                         projected.as_ref(),
                         &trial,
-                        backend,
                         DispatchObjective::Revenue,
                         deadline,
                     ) {
@@ -419,7 +403,6 @@ impl PreparedProblem<'_> {
                         controls.clone(),
                         projected.as_ref().or(initial),
                         &budget,
-                        backend,
                         DispatchObjective::FlowDistance,
                         deadline,
                     ) {
@@ -516,7 +499,6 @@ impl PreparedProblem<'_> {
                     controls.clone(),
                     Some(&point),
                     &budget,
-                    backend,
                     DispatchObjective::Revenue,
                     deadline,
                 ) {
@@ -632,7 +614,6 @@ impl PreparedProblem<'_> {
         controls: DiscreteControls,
         start: Option<&Proposal>,
         options: &SolveOptions,
-        backend: Backend,
         objective: DispatchObjective,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
@@ -675,7 +656,6 @@ impl PreparedProblem<'_> {
                 warm.as_ref().or(start),
                 &points,
                 &budget,
-                backend,
                 objective,
                 deadline,
             )?;
@@ -725,13 +705,12 @@ impl PreparedProblem<'_> {
         start: Option<&Proposal>,
         points: &OperatingPoints,
         options: &SolveOptions,
-        backend: Backend,
         objective: DispatchObjective,
         deadline: Deadline,
     ) -> Result<(Schedule, Option<Schedule>), Error> {
         deadline.check()?;
         let Dispatch { problem, variables } =
-            build_dispatch(self, &controls, start, points, objective, backend, deadline)?;
+            build_dispatch(self, &controls, start, points, objective, deadline)?;
         let mut budget = options.clone();
         budget.time_limit = options.time_limit.min(deadline.remaining());
         if budget.time_limit <= 0. {
@@ -761,7 +740,7 @@ impl PreparedProblem<'_> {
                 false
             }
         };
-        let point = nlp::solve(problem, &budget, backend, termination, Some(&mut check))?;
+        let point = nlp::solve(problem, &budget, termination, Some(&mut check))?;
         let converged = point.status == 0 || point.status == 1;
         let (mut schedule, fallback) = match (verified, termination) {
             (Some(s), nlp::Termination::Feasibility) => (s, None),
