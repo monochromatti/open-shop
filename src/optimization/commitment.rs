@@ -280,14 +280,9 @@ pub(crate) fn propose(
     let previous = previous_point.as_ref();
     variable!(m,0.0<=v[r in 0..nr,t in 0..nt+1]<=1.0);
     variable!(m,q[g in 0..nu,t in 0..nt]>=0.0);
-    variable!(m,power[g in 0..nu,t in 0..nt]>=0.0);
-    variable!(m,energy_value[g in 0..nu,t in 0..nt]);
     variable!(m,qt[e in 0..s.tunnels.len(),t in 0..nt]);
     variable!(m,qr[e in 0..routing.outlets.len(),t in 0..nt]);
-    variable!(m,0.<=ga[e in 0..routing.outlets.len(),t in 0..nt]<=1.);
     variable!(m,on[g in 0..nu,t in 0..nt],Bin);
-    variable!(m,0.0<=start[g in 0..nu,t in 0..nt]<=1.0);
-    variable!(m,0.0<=plant_on[p in 0..s.plants.len(),t in 0..nt]<=1.0);
     let zero = || -> Expr<'_> { Expr::constant(v[[0, 0]].arena(), 0.).into() };
     let flow_scale = s
         .units
@@ -307,6 +302,8 @@ pub(crate) fn propose(
             river_columns.push((qt[[e, t]] * flow_scale).into());
         }
     }
+    let outlet_col_base = (nu + s.tunnels.len()) * nt;
+    let mut qr_bounds = vec![vec![(0., 0.); nt]; routing.outlets.len()];
     for (k, &e) in routing.outlets.iter().enumerate() {
         for t in 0..nt {
             let lower = if s.rivers[e].law.is_delta() {
@@ -314,11 +311,7 @@ pub(crate) fn propose(
             } else {
                 0.
             };
-            m.set_bounds(
-                qr[[k, t]],
-                lower,
-                operating.river_capacity[e][t] / flow_scale,
-            )?;
+            qr_bounds[k][t] = (lower, operating.river_capacity[e][t] / flow_scale);
             river_columns.push(Expr::from(qr[[k, t]] * flow_scale));
         }
     }
@@ -394,11 +387,28 @@ pub(crate) fn propose(
                 .partition_point(|time| *time <= series.grid[k])
                 .saturating_sub(1)
                 .min(nt - 1);
+            let cap = operating.river_capacity[i][period];
+            if rate.coefficients.is_empty() && rate.constant <= cap + 1e-12 {
+                continue;
+            }
+            if rate.coefficients.len() == 1 {
+                let (&col, &coeff) = rate.coefficients.iter().next().unwrap();
+                if col >= outlet_col_base && col < outlet_col_base + routing.outlets.len() * nt {
+                    let ok = (col - outlet_col_base) / nt;
+                    let ot = (col - outlet_col_base) % nt;
+                    if coeff > 0. {
+                        let bound = (cap - rate.constant) / (coeff * flow_scale);
+                        qr_bounds[ok][ot].1 = qr_bounds[ok][ot].1.min(bound);
+                        continue;
+                    } else if coeff < 0. {
+                        let bound = (cap - rate.constant) / (coeff * flow_scale);
+                        qr_bounds[ok][ot].0 = qr_bounds[ok][ot].0.max(bound);
+                        continue;
+                    }
+                }
+            }
             let release = crate::optimization::nlp::linear_expression(rate, &river_columns, zero());
-            constraint!(
-                m,
-                release / flow_scale <= operating.river_capacity[i][period] / flow_scale
-            );
+            constraint!(m, release / flow_scale <= cap / flow_scale);
         }
     }
     let choices: usize = operating
@@ -419,15 +429,41 @@ pub(crate) fn propose(
         let mut on_row = Vec::new();
         let (source, target) = topology.tunnel_nodes[e];
         for (t, interval) in intervals.iter().enumerate() {
-            let weights: Vec<Expr<'_>> = if interval.positions.len() == 1 {
-                vec![zero() + 1.]
+            // Monotone storage curves enclose every interval head, including
+            // means of routed, piecewise-linear storage paths. Inverting the
+            // signed tunnel loss gives a discharge interval for each gate.
+            let (a, b) = (
+                problem.node_head_bounds(source, t),
+                problem.node_head_bounds(target, t),
+            );
+            let lower_capacity = if topology.tunnel_outfalls[e].is_some() {
+                0.
             } else {
-                let row = (index..index + interval.positions.len())
-                    .map(|j| position[[j]].into())
-                    .collect();
-                index += interval.positions.len();
-                row
+                -interval.capacity
             };
+            if interval.positions.len() == 1 {
+                let law = &interval.positions[0];
+                let (lo, hi) = if law.opening > 0. {
+                    let flows = crate::hydraulics::physics::tunnel_discharge_bounds(
+                        a,
+                        b,
+                        law.resistance,
+                        crate::Bounds::new(lower_capacity, interval.capacity),
+                    );
+                    (flows.min, flows.max)
+                } else {
+                    (0., 0.)
+                };
+                m.set_bounds(qt[[e, t]], lo / flow_scale, hi / flow_scale)?;
+                on_row.push(zero() + if law.opening > 0. { 1. } else { 0. });
+                weights_row.push(vec![zero() + 1.]);
+                opening_row.push(zero() + law.opening);
+                continue;
+            }
+            let weights: Vec<Expr<'_>> = (index..index + interval.positions.len())
+                .map(|j| position[[j]].into())
+                .collect();
+            index += interval.positions.len();
             let sum = weights.iter().fold(zero(), |sum, &w| sum + w);
             constraint!(m, sum == 1.);
             let open = interval
@@ -441,18 +477,6 @@ pub(crate) fn propose(
                 .iter()
                 .zip(&weights)
                 .fold(zero(), |sum, (p, w)| sum + *w * p.opening);
-            // Monotone storage curves enclose every interval head, including
-            // means of routed, piecewise-linear storage paths. Inverting the
-            // signed tunnel loss gives a discharge interval for each gate.
-            let (a, b) = (
-                problem.node_head_bounds(source, t),
-                problem.node_head_bounds(target, t),
-            );
-            let lower_capacity = if topology.tunnel_outfalls[e].is_some() {
-                0.
-            } else {
-                -interval.capacity
-            };
             let (mut lower, mut upper) = (zero(), zero());
             for (&selected, law) in weights.iter().zip(&interval.positions) {
                 if law.opening > 0. {
@@ -588,6 +612,34 @@ pub(crate) fn propose(
                 + (v[[r, t + 1]] * range + reservoir.storage.min - b) * d.gradient[1];
         }
     }
+    #[derive(Clone, Copy)]
+    enum OutletGate {
+        Fixed(f64),
+        Scaled { coeff: f64, lo: f64, hi: f64 },
+        Var(usize),
+    }
+    let n_ga: usize = routing
+        .outlets
+        .iter()
+        .map(|&e| {
+            if matches!(
+                s.rivers[e].law,
+                crate::RiverLaw::Delta { .. } | crate::RiverLaw::Controlled
+            ) {
+                0
+            } else {
+                (0..nt)
+                    .filter(|&t| {
+                        let gate = operating.river_gate[e][t];
+                        (gate.max - gate.min).abs() > 1e-12
+                    })
+                    .count()
+            }
+        })
+        .sum();
+    variable!(m, ga[k in 0..n_ga]);
+    let mut ga_cursor = 0;
+    let mut outlet_gates = vec![Vec::new(); routing.outlets.len()];
     for (k, &e) in routing.outlets.iter().enumerate() {
         let river = &s.rivers[e];
         let source = s
@@ -595,12 +647,13 @@ pub(crate) fn propose(
             .iter()
             .position(|r| r.name == river.source)
             .unwrap();
+        let mut gates_row = Vec::with_capacity(nt);
         for t in 0..nt {
             let gate = operating.river_gate[e][t];
-            m.set_bounds(ga[[k, t]], gate.min, gate.max)?;
+            let (mut lo, mut hi) = qr_bounds[k][t];
             let h0 = reference_head[t][source];
             let h = mean_head[t][source];
-            let flow: Expr<'_> = match &river.law {
+            let flow: Option<Expr<'_>> = match &river.law {
                 crate::RiverLaw::Delta { curve, reference } => {
                     let target = s
                         .reservoirs
@@ -614,11 +667,33 @@ pub(crate) fn propose(
                         crate::ReferenceLevel::Downstream => (other0, other),
                     };
                     let d = curve.data(h0 - other0, ref0);
-                    m.fix(ga[[k, t]], 0.)?;
-                    zero()
-                        + d.value
-                        + (h - other - (h0 - other0)) * d.gradient[0]
-                        + (href - ref0) * d.gradient[1]
+                    gates_row.push(OutletGate::Fixed(0.));
+                    Some(
+                        zero()
+                            + d.value
+                            + (h - other - (h0 - other0)) * d.gradient[0]
+                            + (href - ref0) * d.gradient[1],
+                    )
+                }
+                crate::RiverLaw::Controlled => {
+                    let coefficient = river.law.outlet_flow(
+                        h0,
+                        1.,
+                        operating.river_capacity[e][t],
+                        operating.river_inflow[e][t],
+                    )?;
+                    lo = lo.max(gate.min * coefficient / flow_scale);
+                    hi = hi.min(gate.max * coefficient / flow_scale);
+                    gates_row.push(if (gate.max - gate.min).abs() <= 1e-12 {
+                        OutletGate::Fixed(gate.min)
+                    } else {
+                        OutletGate::Scaled {
+                            coeff: coefficient,
+                            lo: gate.min,
+                            hi: gate.max,
+                        }
+                    });
+                    None
                 }
                 _ => {
                     let coefficient = river.law.outlet_flow(
@@ -640,11 +715,30 @@ pub(crate) fn propose(
                         _ => 0.,
                     };
                     let g0 = previous.map_or((gate.min + gate.max) / 2., |p| p.river_opening[e][t]);
-                    ga[[k, t]] * coefficient + (h - h0) * (slope * g0)
+                    let gate_expr: Expr<'_> = if (gate.max - gate.min).abs() <= 1e-12 {
+                        gates_row.push(OutletGate::Fixed(gate.min));
+                        zero() + gate.min
+                    } else {
+                        let idx = ga_cursor;
+                        ga_cursor += 1;
+                        m.set_bounds(ga[[idx]], gate.min, gate.max)?;
+                        gates_row.push(OutletGate::Var(idx));
+                        ga[[idx]].into()
+                    };
+                    Some(gate_expr * coefficient + (h - h0) * (slope * g0))
                 }
             };
-            constraint!(m, qr[[k, t]] - flow / flow_scale == 0.);
+            if lo <= hi {
+                m.set_bounds(qr[[k, t]], lo, hi)?;
+            } else {
+                m.set_bounds(qr[[k, t]], hi, hi)?;
+                constraint!(m, qr[[k, t]] >= lo);
+            }
+            if let Some(flow) = flow {
+                constraint!(m, qr[[k, t]] - flow / flow_scale == 0.);
+            }
         }
+        outlet_gates[k] = gates_row;
     }
     variable!(m,band_floor[k in 0..problem.level_windows.bands.len()]);
     for (k, band) in problem.level_windows.bands.iter().enumerate() {
@@ -674,26 +768,77 @@ pub(crate) fn propose(
             constraint!(m, level / 100. - band_floor[[k]] <= band.max_change / 100.);
         }
     }
-    let mut all_power = Vec::new();
-    let mut all_flow = Vec::new();
-    let mut all_on = Vec::new();
-    let mut all_starts = Vec::new();
-    let mut all_stops = Vec::new();
-    let mut revenue = zero();
+    let has_reserves = !problem.data.reserves.groups.is_empty();
+    let has_soft = !case.soft_constraints.is_empty();
+    let plant_needs_power: Vec<bool> = (0..s.plants.len())
+        .map(|p| {
+            has_reserves
+                || has_soft
+                || (0..nt).any(|t| {
+                    let pl = &operating.plants[p][t];
+                    let unit_p_max: f64 = topology.plant_units[p]
+                        .iter()
+                        .map(|&g| operating.units[g][t].power.max)
+                        .sum();
+                    let (ru, rd) = crate::operation::equations::plant_power_ramp_active(
+                        topology, operating, p, t,
+                    );
+                    pl.fixed_power.is_some()
+                        || pl.power.min > 0.
+                        || pl.power.max < unit_p_max - 1e-12
+                        || ru
+                        || rd
+                })
+        })
+        .collect();
+    let plant_needs_on: Vec<bool> = (0..s.plants.len())
+        .map(|p| {
+            has_reserves
+                || !topology.plant_commitment[p].is_empty()
+                || (0..nt).any(|t| {
+                    let pl = &operating.plants[p][t];
+                    pl.forced.is_some() || pl.flow.min > 0. || pl.power.min > 0.
+                })
+        })
+        .collect();
+    let unit_needs_power: Vec<bool> = (0..nu)
+        .map(|g| {
+            plant_needs_power[topology.unit_plants[g]]
+                || (0..nt).any(|t| {
+                    let ul = &operating.units[g][t];
+                    let (ru, rd) = crate::operation::equations::unit_power_ramp_active(
+                        &s.units[g],
+                        operating,
+                        g,
+                        t,
+                    );
+                    ul.fixed_power.is_some() || ru || rd
+                })
+        })
+        .collect();
+    struct UnitIntervalLinear {
+        coefficient: f64,
+        flow_limits: crate::Bounds,
+        power_per_discharge: crate::Bounds,
+        q_lo: f64,
+        q_hi: f64,
+        eff_coeff: f64,
+        price: f64,
+        need_p: bool,
+        need_start: bool,
+        has_power_ramp: bool,
+    }
+    let mut unit_linear = Vec::with_capacity(nu);
+    let mut n_power = 0usize;
+    let mut n_start = 0usize;
     for (g, unit) in s.units.iter().enumerate() {
         let (a, b) = topology.unit_nodes[g];
-        let mut powers = Vec::new();
-        let mut flows = Vec::new();
-        let mut states = Vec::new();
-        let mut starts = Vec::new();
-        let mut stops = Vec::new();
+        let plant_index = topology.unit_plants[g];
+        let plant = &s.plants[plant_index];
+        let mut row = Vec::with_capacity(nt);
         for t in 0..nt {
             let limits = &operating.units[g][t];
-            if let Some(fixed) = case.commitment.get(&unit.name) {
-                m.fix(on[[g, t]], if fixed[t] { 1. } else { 0. })?;
-            }
-            let plant = &s.plants[topology.unit_plants[g]];
-            let total_flow = topology.plant_units[topology.unit_plants[g]]
+            let total_flow = topology.plant_units[plant_index]
                 .iter()
                 .map(|&j| {
                     previous.map_or((s.units[j].flow.min + s.units[j].flow.max) / 2., |p| {
@@ -731,6 +876,125 @@ pub(crate) fn propose(
                         .map_or(1., |c| c.extended_value(p_ref));
                     0.00981 * head * eta * electrical
                 }
+            };
+            let (uru, urd) =
+                crate::operation::equations::unit_power_ramp_active(unit, operating, g, t);
+            let (pru, prd) = crate::operation::equations::plant_power_ramp_active(
+                topology,
+                operating,
+                plant_index,
+                t,
+            );
+            let has_power_ramp = uru || urd || pru || prd;
+            let need_start = limits.startup_cost != 0.
+                || limits.shutdown_cost != 0.
+                || limits.startup_gross_head_min.is_some()
+                || has_power_ramp;
+            if need_start {
+                n_start += 1;
+            }
+            let head_range = problem.unit_head_bounds(g, t);
+            let flow_limits = if let crate::Efficiency::Table(table) = &unit.efficiency {
+                let table_flow = table.discharge_bounds(head_range);
+                crate::Bounds::new(
+                    limits.flow.min.max(table_flow.min),
+                    limits.flow.max.min(table_flow.max),
+                )
+            } else {
+                limits.flow
+            };
+            let power_per_discharge = crate::hydraulics::machine::power_per_discharge_bounds(
+                unit,
+                limits.flow,
+                head_range,
+            );
+            let q_lo = flow_limits.min.max(
+                if power_per_discharge.max.is_finite() && power_per_discharge.max > 0. {
+                    limits.power.min / power_per_discharge.max
+                } else {
+                    0.
+                },
+            );
+            let q_hi = flow_limits.max.min(if power_per_discharge.min > 0. {
+                limits.power.max / power_per_discharge.min
+            } else {
+                f64::INFINITY
+            });
+            let eff_coeff = coefficient.min(power_per_discharge.max);
+            let price =
+                unit.mode.power_sign() * case.prices[t] * (case.grid[t + 1] - case.grid[t]) / 1000.;
+            let need_p =
+                unit_needs_power[g] || price < 0. || q_hi * eff_coeff > limits.power.max + 1e-12;
+            if need_p {
+                n_power += 1;
+            }
+            row.push(UnitIntervalLinear {
+                coefficient,
+                flow_limits,
+                power_per_discharge,
+                q_lo,
+                q_hi,
+                eff_coeff,
+                price,
+                need_p,
+                need_start,
+                has_power_ramp,
+            });
+        }
+        unit_linear.push(row);
+    }
+    variable!(m, 0. <= start[k in 0..n_start] <= 1.);
+    variable!(m, power[k in 0..n_power] >= 0.);
+    variable!(m, energy_value[k in 0..n_power]);
+    let mut start_cursor = 0;
+    let mut power_cursor = 0;
+    let mut all_power = Vec::new();
+    let mut all_flow = Vec::new();
+    let mut all_on = Vec::new();
+    let mut all_starts = Vec::new();
+    let mut all_stops = Vec::new();
+    let mut revenue = zero();
+    for (g, unit) in s.units.iter().enumerate() {
+        let p_scale = unit.power.max.max(1.);
+        let mut powers = Vec::new();
+        let mut flows = Vec::new();
+        let mut states = Vec::new();
+        let mut starts = Vec::new();
+        let mut stops = Vec::new();
+        for t in 0..nt {
+            let limits = &operating.units[g][t];
+            if let Some(fixed) = case.commitment.get(&unit.name) {
+                m.fix(on[[g, t]], if fixed[t] { 1. } else { 0. })?;
+            }
+            let info = &unit_linear[g][t];
+            let previous_on = if t == 0 {
+                zero() + if unit.operation.initial_on { 1. } else { 0. }
+            } else {
+                on[[g, t - 1]].into()
+            };
+            let (start_expr, stop_expr) = if info.need_start {
+                let start_var = start[[start_cursor]];
+                start_cursor += 1;
+                if t == 0 {
+                    constraint!(
+                        m,
+                        start_var >= on[[g, t]] - if unit.operation.initial_on { 1. } else { 0. }
+                    );
+                } else {
+                    constraint!(m, start_var >= on[[g, t]] - on[[g, t - 1]]);
+                }
+                if limits.startup_gross_head_min.is_some()
+                    || info.has_power_ramp
+                    || limits.startup_cost + limits.shutdown_cost < 0.
+                {
+                    constraint!(m, start_var <= on[[g, t]]);
+                    constraint!(m, start_var <= 1. - previous_on);
+                }
+                let start_e: Expr<'_> = start_var.into();
+                let stop_e = start_e - on[[g, t]] + previous_on;
+                (start_e, stop_e)
+            } else {
+                (zero(), zero())
             };
             if let Some(reference) = &topology.gross_heads[g] {
                 let interval_level = |node: usize| {
@@ -776,77 +1040,67 @@ pub(crate) fn propose(
                     constraint!(
                         m,
                         initial / 100.
-                            >= (lo - (lo - reference.range.min).max(0.) * (1. - start[[g, t]]))
-                                / 100.
+                            >= (lo - (lo - reference.range.min).max(0.) * (1. - start_expr)) / 100.
                     );
                 }
             }
-            let head_range = problem.unit_head_bounds(g, t);
-            let flow_limits = if let crate::Efficiency::Table(table) = &unit.efficiency {
-                let table_flow = table.discharge_bounds(head_range);
-                crate::Bounds::new(
-                    limits.flow.min.max(table_flow.min),
-                    limits.flow.max.min(table_flow.max),
-                )
-            } else {
-                limits.flow
-            };
-            let p_scale = unit.power.max.max(1.);
-            let power_per_discharge = crate::hydraulics::machine::power_per_discharge_bounds(
-                unit,
-                limits.flow,
-                head_range,
-            );
             let q_scaled = q[[g, t]];
-            let p_scaled = power[[g, t]];
-            constraint!(m, q_scaled >= on[[g, t]] * (flow_limits.min / flow_scale));
-            constraint!(m, q_scaled <= on[[g, t]] * (flow_limits.max / flow_scale));
-            constraint!(m, p_scaled >= on[[g, t]] * (limits.power.min / p_scale));
-            constraint!(m, p_scaled <= on[[g, t]] * (limits.power.max / p_scale));
-            constraint!(
-                m,
-                p_scaled >= q_scaled * (flow_scale * power_per_discharge.min / p_scale)
-            );
-            if power_per_discharge.max.is_finite() {
-                constraint!(
-                    m,
-                    p_scaled <= q_scaled * (flow_scale * power_per_discharge.max / p_scale)
-                );
-            }
-            if t == 0 {
-                constraint!(
-                    m,
-                    start[[g, t]] >= on[[g, t]] - if unit.operation.initial_on { 1. } else { 0. }
-                );
-            } else {
-                constraint!(m, start[[g, t]] >= on[[g, t]] - on[[g, t - 1]]);
-            }
-            let previous_on = if t == 0 {
-                zero() + if unit.operation.initial_on { 1. } else { 0. }
-            } else {
-                on[[g, t - 1]].into()
-            };
-            constraint!(m, start[[g, t]] <= on[[g, t]]);
-            constraint!(m, start[[g, t]] <= 1. - previous_on);
-            let stop = start[[g, t]] - on[[g, t]] + previous_on;
-            powers.push((p_scaled * p_scale).into());
-            flows.push((q[[g, t]] * flow_scale).into());
-            states.push(on[[g, t]].into());
-            starts.push(start[[g, t]].into());
-            stops.push(stop);
             // Score the lower of the reference and bounded power revenues.
             // A poor reference changes the score without ruling out a schedule.
-            let price =
-                unit.mode.power_sign() * case.prices[t] * (case.grid[t + 1] - case.grid[t]) / 1000.;
-            let energy_value = energy_value[[g, t]];
-            constraint!(
-                m,
-                energy_value <= q_scaled * (flow_scale * coefficient * price)
-            );
-            constraint!(m, energy_value <= p_scaled * (p_scale * price));
-            revenue = revenue + energy_value * 1000.
-                - start[[g, t]] * limits.startup_cost
-                - stop * limits.shutdown_cost;
+            if info.need_p {
+                if info.flow_limits.min > 0. {
+                    constraint!(
+                        m,
+                        q_scaled >= on[[g, t]] * (info.flow_limits.min / flow_scale)
+                    );
+                }
+                constraint!(
+                    m,
+                    q_scaled <= on[[g, t]] * (info.flow_limits.max / flow_scale)
+                );
+                let p_scaled = power[[power_cursor]];
+                let ev = energy_value[[power_cursor]];
+                power_cursor += 1;
+                if limits.power.min > 0. {
+                    constraint!(m, p_scaled >= on[[g, t]] * (limits.power.min / p_scale));
+                }
+                constraint!(m, p_scaled <= on[[g, t]] * (limits.power.max / p_scale));
+                constraint!(
+                    m,
+                    p_scaled >= q_scaled * (flow_scale * info.power_per_discharge.min / p_scale)
+                );
+                if info.power_per_discharge.max.is_finite() {
+                    constraint!(
+                        m,
+                        p_scaled
+                            <= q_scaled * (flow_scale * info.power_per_discharge.max / p_scale)
+                    );
+                }
+                constraint!(
+                    m,
+                    ev <= q_scaled * (flow_scale * info.coefficient * info.price)
+                );
+                constraint!(m, ev <= p_scaled * (p_scale * info.price));
+                powers.push((p_scaled * p_scale).into());
+                revenue = revenue + ev * 1000.;
+            } else {
+                if info.q_lo > 0. {
+                    constraint!(m, q_scaled >= on[[g, t]] * (info.q_lo / flow_scale));
+                }
+                constraint!(m, q_scaled <= on[[g, t]] * (info.q_hi / flow_scale));
+                powers.push(zero());
+                revenue = revenue + q_scaled * (flow_scale * info.eff_coeff * info.price * 1000.);
+            }
+            flows.push((q[[g, t]] * flow_scale).into());
+            states.push(on[[g, t]].into());
+            starts.push(start_expr);
+            stops.push(stop_expr);
+            if limits.startup_cost != 0. {
+                revenue = revenue - start_expr * limits.startup_cost;
+            }
+            if limits.shutdown_cost != 0. {
+                revenue = revenue - stop_expr * limits.shutdown_cost;
+            }
         }
         all_power.push(powers);
         all_flow.push(flows);
@@ -854,16 +1108,35 @@ pub(crate) fn propose(
         all_starts.push(starts);
         all_stops.push(stops);
     }
+    let n_plant_on: usize = topology
+        .plant_units
+        .iter()
+        .enumerate()
+        .filter(|&(p, members)| plant_needs_on[p] && members.len() > 1)
+        .count()
+        * nt;
+    variable!(m, plant_on[k in 0..n_plant_on], Bin);
+    let mut plant_on_cursor = 0;
     let mut plant_states = Vec::new();
     for (p, members) in topology.plant_units.iter().enumerate() {
-        let mut states = Vec::new();
-        for t in 0..nt {
-            let sum = members.iter().fold(zero(), |sum, &g| sum + on[[g, t]]);
-            for &g in members {
-                constraint!(m, plant_on[[p, t]] >= on[[g, t]]);
+        let mut states = Vec::with_capacity(nt);
+        if !plant_needs_on[p] {
+            states.resize(nt, zero());
+        } else if members.len() == 1 {
+            for t in 0..nt {
+                states.push(on[[members[0], t]].into());
             }
-            constraint!(m, plant_on[[p, t]] <= sum);
-            states.push(plant_on[[p, t]].into());
+        } else {
+            for t in 0..nt {
+                let plant_on_var = plant_on[[plant_on_cursor]];
+                plant_on_cursor += 1;
+                let sum = members.iter().fold(zero(), |sum, &g| sum + on[[g, t]]);
+                for &g in members {
+                    constraint!(m, plant_on_var >= on[[g, t]]);
+                }
+                constraint!(m, plant_on_var <= sum);
+                states.push(plant_on_var.into());
+            }
         }
         plant_states.push(states);
     }
@@ -950,7 +1223,9 @@ pub(crate) fn propose(
         }
         for (e, row) in gate_weights.iter().enumerate() {
             for (t, weights) in row.iter().enumerate() {
-                difference = difference + 1. - weights[commitment.gate_position[e][t]];
+                if weights.len() > 1 {
+                    difference = difference + 1. - weights[commitment.gate_position[e][t]];
+                }
             }
         }
         for (k, row) in commitment.river_on.iter().enumerate() {
@@ -993,9 +1268,14 @@ pub(crate) fn propose(
             .cost(&m, &river_columns, zero(), None)?;
     revenue = revenue - river_transition_cost;
     objective!(m, Max, revenue / 1000.);
+    // Proposals solve a linearized hydraulic approximation to seed nonlinear
+    // dispatch rather than certify a bound, so fast presolving and a 0.05%
+    // relative gap avoid spending seconds proving tiny linearized tails.
     let options = ScipOptions::default()
         .time_limit(Duration::from_secs_f64(seconds))
         .threads(1)
+        .presolving(oximo::ScipSetting::Fast)
+        .mip_gap(5e-4)
         .verbose(false);
     let result = Scip::new()
         .solve(&m, &options)
@@ -1079,8 +1359,19 @@ pub(crate) fn propose(
         }
         for (k, &r) in routing.outlets.iter().enumerate() {
             for t in 0..nt {
-                river_withdrawal[r][t] = flow_scale * value(qr[[k, t]])?;
-                river_opening[r][t] = value(ga[[k, t]])?;
+                let withdrawal = flow_scale * value(qr[[k, t]])?;
+                river_withdrawal[r][t] = withdrawal;
+                river_opening[r][t] = match outlet_gates[k][t] {
+                    OutletGate::Fixed(opening) => opening,
+                    OutletGate::Scaled { coeff, lo, hi } => {
+                        if coeff > 0. {
+                            (withdrawal / coeff).clamp(lo, hi)
+                        } else {
+                            lo
+                        }
+                    }
+                    OutletGate::Var(idx) => value(ga[[idx]])?,
+                };
             }
         }
         let junction_head = (nr..nr + s.junctions.len())

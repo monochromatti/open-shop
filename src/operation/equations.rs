@@ -13,6 +13,72 @@ pub(crate) struct OperatingExpressions<'a> {
     pub stops: Vec<Vec<Expr<'a>>>,
     pub plant_on: Vec<Vec<Expr<'a>>>,
 }
+pub(crate) fn unit_power_ramp_active(
+    unit: &crate::Unit,
+    operating: &crate::operation::data::OperatingData,
+    g: usize,
+    t: usize,
+) -> (bool, bool) {
+    let limits = &operating.units[g][t];
+    let (prior_min, prior_max) = if t == 0 {
+        let Some(p0) = unit.operation.previous_power() else {
+            return (false, false);
+        };
+        (p0, p0)
+    } else {
+        (0., operating.units[g][t - 1].power.max)
+    };
+    let up = limits
+        .power_change
+        .up
+        .is_some_and(|up| up < limits.power.max - prior_min - 1e-12);
+    let down = limits
+        .power_change
+        .down
+        .is_some_and(|down| down < prior_max - 1e-12);
+    (up, down)
+}
+
+pub(crate) fn plant_power_ramp_active(
+    topology: &Topology,
+    operating: &crate::operation::data::OperatingData,
+    p: usize,
+    t: usize,
+) -> (bool, bool) {
+    let members = &topology.plant_units[p];
+    let limits = &operating.plants[p][t];
+    let curr_max = limits.power.max.min(
+        members
+            .iter()
+            .map(|&g| operating.units[g][t].power.max)
+            .sum(),
+    );
+    let (prior_min, prior_max) = if t == 0 {
+        let Some(p0) = operating.plant_initial_power[p] else {
+            return (false, false);
+        };
+        (p0, p0)
+    } else {
+        let prev = &operating.plants[p][t - 1];
+        let prev_max = prev.power.max.min(
+            members
+                .iter()
+                .map(|&g| operating.units[g][t - 1].power.max)
+                .sum(),
+        );
+        (0., prev_max)
+    };
+    let up = limits
+        .power_change
+        .up
+        .is_some_and(|up| up < curr_max - prior_min - 1e-12);
+    let down = limits
+        .power_change
+        .down
+        .is_some_and(|down| down < prior_max - 1e-12);
+    (up, down)
+}
+
 pub(crate) fn constrain(
     m: &Model,
     case: &ScheduleCase,
@@ -51,34 +117,44 @@ pub(crate) fn constrain(
             if let Some(q) = limits.fixed_flow {
                 constraint!(m, flow[g][t] / scale_q == q / scale_q);
             }
-            let prior_q = if t == 0 {
-                u.operation.previous_flow().map(|q| zero + q)
+            let (prior_q, prior_q_min, prior_q_max) = if t == 0 {
+                match u.operation.previous_flow() {
+                    Some(q0) => (Some(zero + q0), q0, q0),
+                    None => (None, 0., 0.),
+                }
             } else {
-                Some(flow[g][t - 1])
+                (Some(flow[g][t - 1]), 0., operating.units[g][t - 1].flow.max)
             };
             if let Some(prior) = prior_q {
                 let change = (flow[g][t] - prior) / scale_q;
-                if let Some(up) = limits.flow_change.up {
+                if let Some(up) = limits.flow_change.up
+                    && up < limits.flow.max - prior_q_min - 1e-12
+                {
                     constraint!(m, change <= up / scale_q);
                 }
-                if let Some(down) = limits.flow_change.down {
+                if let Some(down) = limits.flow_change.down
+                    && down < prior_q_max - 1e-12
+                {
                     constraint!(m, -change <= down / scale_q);
                 }
             }
-            let prior_p = if t == 0 {
-                u.operation.previous_power().map(|p| zero + p)
-            } else {
-                Some(power[g][t - 1])
-            };
-            if let Some(prior) = prior_p {
+            let (ramp_up, ramp_down) = unit_power_ramp_active(u, operating, g, t);
+            if ramp_up || ramp_down {
+                let prior = if t == 0 {
+                    zero + u.operation.previous_power().unwrap()
+                } else {
+                    power[g][t - 1]
+                };
                 let change = (power[g][t] - prior) / scale_p;
-                if let Some(up) = limits.power_change.up {
+                if ramp_up {
+                    let up = limits.power_change.up.unwrap();
                     constraint!(
                         m,
                         change <= (up + starts[g][t] * limits.power.min) / scale_p
                     );
                 }
-                if let Some(down) = limits.power_change.down {
+                if ramp_down {
+                    let down = limits.power_change.down.unwrap();
                     constraint!(
                         m,
                         -change <= (down + stops[g][t] * limits.stopping_power_min) / scale_p
@@ -127,52 +203,82 @@ pub(crate) fn constrain(
             if let Some(q) = limits.fixed_flow {
                 constraint!(m, total_q[t] / scale_q == q / scale_q);
             }
-            constraint!(
-                m,
-                total_q[t] / scale_q >= plant_on[i][t] * (limits.flow.min / scale_q)
-            );
-            constraint!(
-                m,
-                total_p[t] / scale_p >= plant_on[i][t] * (limits.power.min / scale_p)
-            );
-            if let Some(hi) = Some(limits.flow.max) {
-                constraint!(m, total_q[t] / scale_q <= hi / scale_q);
+            if limits.flow.min > 0. {
+                constraint!(
+                    m,
+                    total_q[t] / scale_q >= plant_on[i][t] * (limits.flow.min / scale_q)
+                );
             }
-            if let Some(hi) = Some(limits.power.max) {
-                constraint!(m, total_p[t] / scale_p <= hi / scale_p);
+            if limits.power.min > 0. {
+                constraint!(
+                    m,
+                    total_p[t] / scale_p >= plant_on[i][t] * (limits.power.min / scale_p)
+                );
+            }
+            let unit_q_max: f64 = members
+                .iter()
+                .map(|&g| operating.units[g][t].flow.max)
+                .sum();
+            if limits.flow.max < unit_q_max - 1e-12 {
+                constraint!(m, total_q[t] / scale_q <= limits.flow.max / scale_q);
+            }
+            let unit_p_max: f64 = members
+                .iter()
+                .map(|&g| operating.units[g][t].power.max)
+                .sum();
+            if limits.power.max < unit_p_max - 1e-12 {
+                constraint!(m, total_p[t] / scale_p <= limits.power.max / scale_p);
             }
 
-            let prior_q = if t == 0 {
-                operating.plant_initial_flow[i].map(|q| zero + q)
+            let curr_q_max = limits.flow.max.min(unit_q_max);
+            let (prior_q, prior_q_min, prior_q_max) = if t == 0 {
+                match operating.plant_initial_flow[i] {
+                    Some(q0) => (Some(zero + q0), q0, q0),
+                    None => (None, 0., 0.),
+                }
             } else {
-                Some(total_q[t - 1])
+                let prev = &operating.plants[i][t - 1];
+                let prev_max = prev.flow.max.min(
+                    members
+                        .iter()
+                        .map(|&g| operating.units[g][t - 1].flow.max)
+                        .sum(),
+                );
+                (Some(total_q[t - 1]), 0., prev_max)
             };
             if let Some(prior) = prior_q {
                 let change = (total_q[t] - prior) / scale_q;
-                if let Some(up) = limits.flow_change.up {
+                if let Some(up) = limits.flow_change.up
+                    && up < curr_q_max - prior_q_min - 1e-12
+                {
                     constraint!(m, change <= up / scale_q);
                 }
-                if let Some(down) = limits.flow_change.down {
+                if let Some(down) = limits.flow_change.down
+                    && down < prior_q_max - 1e-12
+                {
                     constraint!(m, -change <= down / scale_q);
                 }
             }
-            let prior_p = if t == 0 {
-                operating.plant_initial_power[i].map(|v| zero + v)
-            } else {
-                Some(total_p[t - 1])
-            };
-            if let Some(prior) = prior_p {
+            let (ramp_up, ramp_down) = plant_power_ramp_active(topology, operating, i, t);
+            if ramp_up || ramp_down {
+                let prior = if t == 0 {
+                    zero + operating.plant_initial_power[i].unwrap()
+                } else {
+                    total_p[t - 1]
+                };
                 let change = (total_p[t] - prior) / scale_p;
-                let jump_up = members.iter().fold(zero, |sum, &g| {
-                    sum + starts[g][t] * operating.units[g][t].power.min
-                });
-                let jump_down = members.iter().fold(zero, |sum, &g| {
-                    sum + stops[g][t] * operating.units[g][t].stopping_power_min
-                });
-                if let Some(up) = limits.power_change.up {
+                if ramp_up {
+                    let up = limits.power_change.up.unwrap();
+                    let jump_up = members.iter().fold(zero, |sum, &g| {
+                        sum + starts[g][t] * operating.units[g][t].power.min
+                    });
                     constraint!(m, change <= (up + jump_up) / scale_p);
                 }
-                if let Some(down) = limits.power_change.down {
+                if ramp_down {
+                    let down = limits.power_change.down.unwrap();
+                    let jump_down = members.iter().fold(zero, |sum, &g| {
+                        sum + stops[g][t] * operating.units[g][t].stopping_power_min
+                    });
                     constraint!(m, -change <= (down + jump_down) / scale_p);
                 }
             }
