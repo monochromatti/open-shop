@@ -87,7 +87,7 @@ impl TimeDiscretization {
             .saturating_sub(1)
             .min(self.dt.len() - 1)
     }
-    pub fn mean_row<D: Copy + Add<Output = D> + Mul<f64, Output = D>>(
+    pub fn mean_row<D: Clone + Add<Output = D> + Mul<f64, Output = D>>(
         &self,
         row: &[D],
         zero: D,
@@ -102,8 +102,8 @@ impl TimeDiscretization {
             .iter()
             .enumerate()
             .map(|(j, cells)| {
-                cells.clone().fold(zero, |sum, k| {
-                    sum + row[k] * (self.dt[k] / self.duration[j])
+                cells.clone().fold(zero.clone(), |sum, k| {
+                    sum + row[k].clone() * (self.dt[k] / self.duration[j])
                 })
             })
             .collect())

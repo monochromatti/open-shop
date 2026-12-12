@@ -204,50 +204,69 @@ impl GateInterlocks {
         }
         Ok(data)
     }
-    pub fn constrain<'a>(
+    pub fn constrain<M: crate::optimization::nlp::LinearModel>(
         &self,
-        model: &oximo::Model,
-        on: &[Vec<oximo::expr::Expr<'a>>],
-        open: &[Vec<oximo::expr::Expr<'a>>],
-        zero: oximo::expr::Expr<'a>,
+        model: &mut M,
+        on: &[Vec<M::Expr>],
+        open: &[Vec<M::Expr>],
         intervals: usize,
-    ) {
-        use oximo::prelude::*;
+    ) -> Result<(), Error> {
         for rule in &self.counts {
             for (t, &(lo, hi)) in rule.bounds.iter().enumerate() {
-                let count = rule.tunnels.iter().fold(zero, |sum, &e| sum + open[e][t]);
-                constraint!(model, count >= lo as f64);
-                constraint!(model, count <= hi as f64);
+                let mut count = model.zero();
+                for &e in &rule.tunnels {
+                    model.add_scaled(&mut count, &open[e][t], 1.);
+                }
+                model.constrain_ge(count.clone(), lo as f64);
+                model.constrain_le(count, hi as f64);
             }
         }
-        variable!(model,0.<=closed[k in 0..self.closing_tunnels.len(),t in 0..intervals]<=1.);
+        let mut closed = Vec::with_capacity(self.closing_tunnels.len());
         for (k, &e) in self.closing_tunnels.iter().enumerate() {
+            let _ = k;
+            let mut row = Vec::with_capacity(intervals);
             for t in 0..intervals {
+                let (_, c) = model.add_var(0., 1., None)?;
                 let prior = if t == 0 {
-                    zero + if self.initial_open[e] { 1. } else { 0. }
+                    model.constant(if self.initial_open[e] { 1. } else { 0. })
                 } else {
-                    open[e][t - 1]
+                    open[e][t - 1].clone()
                 };
-                constraint!(model, closed[[k, t]] >= prior - open[e][t]);
-                constraint!(model, closed[[k, t]] <= prior);
-                constraint!(model, closed[[k, t]] <= 1. - open[e][t]);
+                let mut lhs = c.clone();
+                model.add_scaled(&mut lhs, &prior, -1.);
+                model.add_scaled(&mut lhs, &open[e][t], 1.);
+                model.constrain_ge(lhs, 0.);
+
+                let mut lhs = c.clone();
+                model.add_scaled(&mut lhs, &prior, -1.);
+                model.constrain_le(lhs, 0.);
+
+                let mut lhs = c.clone();
+                model.add_scaled(&mut lhs, &open[e][t], 1.);
+                model.constrain_le(lhs, 1.);
+
+                row.push(c);
             }
+            closed.push(row);
         }
         for wait in &self.waits {
             for &g in &wait.units {
                 for t in wait.initial.clone() {
-                    constraint!(model, on[g][t] == 0.);
+                    model.constrain_eq(on[g][t].clone(), 0.);
                 }
                 for &e in &wait.tunnels {
                     let k = self.closing_index[e].unwrap();
                     for (t, periods) in wait.after_closure.iter().enumerate() {
                         for p in periods.clone() {
-                            constraint!(model, on[g][p] + closed[[k, t]] <= 1.);
+                            let mut lhs = on[g][p].clone();
+                            model.add_scaled(&mut lhs, &closed[k][t], 1.);
+                            model.constrain_le(lhs, 1.);
                         }
                     }
                 }
             }
         }
+        Ok(())
     }
     pub fn residual(&self, on: &[Vec<bool>], opening: &[Vec<f64>]) -> f64 {
         let mut residual: f64 = 0.;

@@ -480,25 +480,21 @@ impl FlowEquations {
         }
         Ok(data)
     }
-    pub fn constrain<'a>(
+    pub fn constrain<M: crate::optimization::nlp::LinearModel>(
         &self,
-        model: &oximo::Model,
-        columns: &[oximo::expr::Expr<'a>],
-        zero: oximo::expr::Expr<'a>,
+        model: &mut M,
+        columns: &[M::Expr],
     ) {
-        use oximo::prelude::*;
         for row in &self.rows {
-            let expression =
-                crate::optimization::nlp::linear_expression(&row.expression, columns, zero)
-                    / row.scale;
+            let expression = model.scale(model.linear_expr(&row.expression, columns), 1. / row.scale);
             if row.bounds.min == row.bounds.max {
-                constraint!(model, expression == row.bounds.min / row.scale);
+                model.constrain_eq(expression, row.bounds.min / row.scale);
             } else {
                 if row.bounds.min.is_finite() {
-                    constraint!(model, expression >= row.bounds.min / row.scale);
+                    model.constrain_ge(expression.clone(), row.bounds.min / row.scale);
                 }
                 if row.bounds.max.is_finite() {
-                    constraint!(model, expression <= row.bounds.max / row.scale);
+                    model.constrain_le(expression, row.bounds.max / row.scale);
                 }
             }
         }
@@ -531,36 +527,52 @@ impl FlowEquations {
 
     /// On-state flow bounds and exact linear transition equations. The same
     /// rows accept binary proposal states or prescribed nonlinear states.
-    pub fn constrain_states<'a>(
+    pub fn constrain_states<M: crate::optimization::nlp::LinearModel>(
         &self,
-        model: &oximo::Model,
-        columns: &[oximo::expr::Expr<'a>],
-        on: &[Vec<oximo::expr::Expr<'a>>],
-        starts: &[Vec<oximo::expr::Expr<'a>>],
-        zero: oximo::expr::Expr<'a>,
-    ) -> oximo::expr::Expr<'a> {
-        use oximo::prelude::*;
-        let mut cost = zero;
+        model: &mut M,
+        columns: &[M::Expr],
+        on: &[Vec<M::Expr>],
+        starts: &[Vec<M::Expr>],
+    ) -> M::Expr {
+        let mut cost = model.zero();
         for (k, domain) in self.domains.iter().enumerate() {
             for t in 0..domain.rates.len() {
                 let scale = domain.capacity[t].max(domain.minimum).max(1.);
-                let q =
-                    crate::optimization::nlp::linear_expression(&domain.rates[t], columns, zero)
-                        / scale;
-                let state = on[k][t];
-                let start = starts[k][t];
+                let q = model.scale(model.linear_expr(&domain.rates[t], columns), 1. / scale);
+                let state = &on[k][t];
+                let start = &starts[k][t];
                 let prior = if t == 0 {
-                    zero + if domain.initial_on { 1. } else { 0. }
+                    model.constant(if domain.initial_on { 1. } else { 0. })
                 } else {
-                    on[k][t - 1]
+                    on[k][t - 1].clone()
                 };
-                constraint!(model, q >= state * (domain.minimum / scale));
-                constraint!(model, q <= state * (domain.capacity[t] / scale));
-                constraint!(model, start >= state - prior);
-                constraint!(model, start <= state);
-                constraint!(model, start <= 1. - prior);
-                let stop = start - state + prior;
-                cost = cost + start * domain.startup_cost[t] + stop * domain.shutdown_cost[t];
+                let mut lhs = q.clone();
+                model.add_scaled(&mut lhs, state, -(domain.minimum / scale));
+                model.constrain_ge(lhs, 0.);
+
+                let mut lhs = q;
+                model.add_scaled(&mut lhs, state, -(domain.capacity[t] / scale));
+                model.constrain_le(lhs, 0.);
+
+                let mut lhs = start.clone();
+                model.add_scaled(&mut lhs, state, -1.);
+                model.add_scaled(&mut lhs, &prior, 1.);
+                model.constrain_ge(lhs, 0.);
+
+                let mut lhs = start.clone();
+                model.add_scaled(&mut lhs, state, -1.);
+                model.constrain_le(lhs, 0.);
+
+                let mut lhs = start.clone();
+                model.add_scaled(&mut lhs, &prior, 1.);
+                model.constrain_le(lhs, 1.);
+
+                let mut stop = start.clone();
+                model.add_scaled(&mut stop, state, -1.);
+                model.add_scaled(&mut stop, &prior, 1.);
+
+                model.add_scaled(&mut cost, start, domain.startup_cost[t]);
+                model.add_scaled(&mut cost, &stop, domain.shutdown_cost[t]);
             }
         }
         cost
@@ -568,38 +580,34 @@ impl FlowEquations {
 
     /// Linear epigraphs for total variation and priced release deficits.
     /// Variation is charged once per change. Deficits are priced by volume.
-    pub fn cost<'a>(
+    pub fn cost<M: crate::optimization::nlp::LinearModel>(
         &self,
-        model: &'a oximo::Model,
-        columns: &[oximo::expr::Expr<'a>],
-        zero: oximo::expr::Expr<'a>,
+        model: &mut M,
+        columns: &[M::Expr],
         initial: Option<&[f64]>,
-    ) -> Result<oximo::expr::Expr<'a>, Error> {
-        use oximo::prelude::*;
-        variable!(model, change[k in 0..self.changes.len()] >= 0.);
-        variable!(model, deficit[k in 0..self.release_penalties.len()] >= 0.);
-        let mut cost = zero;
-        for (k, penalty) in self.release_penalties.iter().enumerate() {
-            if let Some(initial) = initial {
-                let shortfall = (penalty.minimum - penalty.rate.value(initial)).max(0.);
-                model.set_initial(deficit[[k]], shortfall / penalty.scale)?;
-            }
-            let rate = crate::optimization::nlp::linear_expression(&penalty.rate, columns, zero);
-            constraint!(
-                model,
-                rate / penalty.scale + deficit[[k]] >= penalty.minimum / penalty.scale
-            );
-            cost = cost + deficit[[k]] * (penalty.scale * penalty.cost_per_rate);
+    ) -> Result<M::Expr, Error> {
+        let mut cost = model.zero();
+        for penalty in &self.release_penalties {
+            let init = initial.map(|v| (penalty.minimum - penalty.rate.value(v)).max(0.) / penalty.scale);
+            let (_, deficit) = model.add_var(0., f64::INFINITY, init)?;
+            let mut lhs = model.scale(model.linear_expr(&penalty.rate, columns), 1. / penalty.scale);
+            model.add_scaled(&mut lhs, &deficit, 1.);
+            model.constrain_ge(lhs, penalty.minimum / penalty.scale);
+            model.add_scaled(&mut cost, &deficit, penalty.scale * penalty.cost_per_rate);
         }
-        for (k, (difference, coefficient, scale)) in self.changes.iter().enumerate() {
-            if let Some(initial) = initial {
-                model.set_initial(change[[k]], difference.value(initial).abs() / scale)?;
-            }
-            let delta =
-                crate::optimization::nlp::linear_expression(difference, columns, zero) / *scale;
-            constraint!(model, change[[k]] >= delta);
-            constraint!(model, change[[k]] >= -delta);
-            cost = cost + change[[k]] * (coefficient * scale);
+        for (difference, coefficient, scale) in &self.changes {
+            let init = initial.map(|v| difference.value(v).abs() / scale);
+            let (_, change) = model.add_var(0., f64::INFINITY, init)?;
+            let delta = model.scale(model.linear_expr(difference, columns), 1. / *scale);
+            let mut lhs1 = change.clone();
+            model.add_scaled(&mut lhs1, &delta, -1.);
+            model.constrain_ge(lhs1, 0.);
+
+            let mut lhs2 = change.clone();
+            model.add_scaled(&mut lhs2, &delta, 1.);
+            model.constrain_ge(lhs2, 0.);
+
+            model.add_scaled(&mut cost, &change, coefficient * scale);
         }
         Ok(cost)
     }

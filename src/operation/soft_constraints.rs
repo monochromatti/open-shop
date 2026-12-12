@@ -490,37 +490,57 @@ impl SoftLimits {
             .iter()
             .any(|l| matches!(l.target, Some(Target::Level(r, _)) if r == reservoir))
     }
-    pub fn constrain<'a>(
+    pub fn constrain<M: crate::optimization::nlp::LinearModel>(
         &self,
-        model: &'a oximo::Model,
-        storage: &[Vec<oximo::expr::Expr<'a>>],
-        level: &[Vec<oximo::expr::Expr<'a>>],
-        power: &[Vec<oximo::expr::Expr<'a>>],
-        flow: &[Vec<oximo::expr::Expr<'a>>],
-        zero: oximo::expr::Expr<'a>,
-    ) -> Result<oximo::expr::Expr<'a>, Error> {
-        use oximo::prelude::*;
+        model: &mut M,
+        storage: &[Vec<M::Expr>],
+        level: &[Vec<M::Expr>],
+        power: &[Vec<M::Expr>],
+        flow: &[Vec<M::Expr>],
+    ) -> Result<M::Expr, Error> {
+        let mut cost = model.zero();
         if self.limits.is_empty() {
-            return Ok(zero);
+            return Ok(cost);
         }
-        variable!(model, slack[k in 0..self.limits.len(), side in 0..2] >= 0.);
-        let mut cost = zero;
-        for (k, limit) in self.limits.iter().enumerate() {
+        for limit in &self.limits {
             for (side, bound) in [limit.lower, limit.upper].into_iter().enumerate() {
                 let allowance = if limit.target.is_some() {
                     bound.map_or(0., |b| b.allowance)
                 } else {
                     0.
                 };
-                model.set_bounds(slack[[k, side]], 0., allowance / limit.scale)?;
                 if let (Some(target), Some(bound)) = (&limit.target, bound) {
-                    let value = target.value(storage, level, power, flow, zero) / limit.scale;
+                    let (_, slack) = model.add_var(0., allowance / limit.scale, None)?;
+                    let value = match target {
+                        Target::Storage(r, k) => {
+                            model.scale(storage[*r][*k].clone(), 1. / limit.scale)
+                        }
+                        Target::Level(r, k) => model.scale(level[*r][*k].clone(), 1. / limit.scale),
+                        Target::Output {
+                            units,
+                            weights,
+                            power: is_power,
+                        } => {
+                            let rates = if *is_power { power } else { flow };
+                            let mut sum = model.zero();
+                            for &g in units {
+                                for &(t, w) in weights {
+                                    model.add_scaled(&mut sum, &rates[g][t], w / limit.scale);
+                                }
+                            }
+                            sum
+                        }
+                    };
                     if side == 0 {
-                        constraint!(model, value + slack[[k, side]] >= bound.value / limit.scale);
+                        let mut lhs = value;
+                        model.add_scaled(&mut lhs, &slack, 1.);
+                        model.constrain_ge(lhs, bound.value / limit.scale);
                     } else {
-                        constraint!(model, value - slack[[k, side]] <= bound.value / limit.scale);
+                        let mut lhs = value;
+                        model.add_scaled(&mut lhs, &slack, -1.);
+                        model.constrain_le(lhs, bound.value / limit.scale);
                     }
-                    cost = cost + slack[[k, side]] * (limit.scale * limit.factor * bound.cost);
+                    model.add_scaled(&mut cost, &slack, limit.scale * limit.factor * bound.cost);
                 }
             }
         }

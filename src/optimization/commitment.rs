@@ -366,7 +366,8 @@ pub(crate) fn propose(
         }
         river_columns.push((rf[[k]] * flow_scale).into());
     }
-    problem.observations.constrain(&m, &river_columns, zero());
+    let mut linear_model = crate::optimization::nlp::OximoLinear::new(&m, zero());
+    problem.observations.constrain(&mut linear_model, &river_columns);
     let nd = problem.observations.domains.len();
     variable!(m, river_state[k in 0..nd,t in 0..nt], Bin);
     variable!(m, 0. <= river_start[k in 0..nd,t in 0..nt] <= 1.);
@@ -376,10 +377,12 @@ pub(crate) fn propose(
     let river_starts = (0..nd)
         .map(|k| (0..nt).map(|t| Expr::from(river_start[[k, t]])).collect())
         .collect::<Vec<_>>();
-    let river_transition_cost =
-        problem
-            .observations
-            .constrain_states(&m, &river_columns, &river_on, &river_starts, zero());
+    let river_transition_cost = problem.observations.constrain_states(
+        &mut linear_model,
+        &river_columns,
+        &river_on,
+        &river_starts,
+    );
     for (i, series) in routing.releases.iter().enumerate() {
         for (k, rate) in series.rates.iter().enumerate() {
             let period = case
@@ -1143,7 +1146,7 @@ pub(crate) fn propose(
     problem
         .data
         .interlocks
-        .constrain(&m, &all_on, &gate_on, zero(), nt);
+        .constrain(&mut linear_model, &all_on, &gate_on, nt)?;
     if !case.soft_constraints.is_empty() {
         let volumes: Vec<Vec<Expr<'_>>> = s
             .reservoirs
@@ -1172,32 +1175,30 @@ pub(crate) fn propose(
             .collect();
         revenue = revenue
             - problem.data.soft_limits.constrain(
-                &m,
+                &mut linear_model,
                 &volumes,
                 &levels,
                 &all_power,
                 &all_flow,
-                zero(),
             )?;
     }
     let reserve_ids = if problem.data.reserves.groups.is_empty() {
         None
     } else {
-        let reserve = crate::reserves::allocate(problem, &m, &all_on, None, zero())?;
+        let reserve = crate::reserves::allocate(problem, &mut linear_model, &all_on, None)?;
         crate::reserves::constrain_power(
             problem,
-            &m,
+            &mut linear_model,
             &reserve,
             &all_on,
             &plant_states,
             &all_power,
-            zero(),
         );
         revenue = revenue + reserve.value;
         Some(reserve.ids())
     };
     crate::operation::equations::constrain(
-        &m,
+        &mut linear_model,
         case,
         topology,
         operating,
@@ -1265,7 +1266,7 @@ pub(crate) fn propose(
     revenue = revenue
         - problem
             .observations
-            .cost(&m, &river_columns, zero(), None)?;
+            .cost(&mut linear_model, &river_columns, None)?;
     revenue = revenue - river_transition_cost;
     objective!(m, Max, revenue / 1000.);
     // Proposals solve a linearized hydraulic approximation to seed nonlinear

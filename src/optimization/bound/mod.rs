@@ -339,24 +339,24 @@ impl PreparedProblem<'_> {
                     .collect()
             })
             .collect();
+        let mut linear_model = crate::optimization::nlp::OximoLinear::new(&model, zero);
         let reserve = if self.data.reserves.groups.is_empty() {
             None
         } else {
-            let reserve = crate::reserves::allocate(self, &model, &all_on, None, zero)?;
+            let reserve = crate::reserves::allocate(self, &mut linear_model, &all_on, None)?;
             crate::reserves::constrain_power(
                 self,
-                &model,
+                &mut linear_model,
                 &reserve,
                 &all_on,
                 &plant_states,
                 &all_power,
-                zero,
             );
             value = value + reserve.value;
             Some(reserve)
         };
         constrain(
-            &model,
+            &mut linear_model,
             case,
             topology,
             operating,
@@ -572,9 +572,9 @@ impl PreparedProblem<'_> {
                 }
             }
         }
-        self.observations.constrain(&model, &columns, zero);
+        self.observations.constrain(&mut linear_model, &columns);
         value = value + linear_expression(&self.water_value, &columns, zero);
-        value = value - self.observations.cost(&model, &columns, zero, None)?;
+        value = value - self.observations.cost(&mut linear_model, &columns, None)?;
         let storage_rows: Vec<Vec<Expr<'_>>> = (0..nr)
             .map(|r| (0..=nt).map(|t| storage[[r, t]].into()).collect())
             .collect();

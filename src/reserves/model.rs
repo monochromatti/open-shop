@@ -1,30 +1,39 @@
 //! Reserve allocation rows and the nonlinear station response equations.
 
 use super::{ReserveCapacity, response_allowance};
-use crate::PreparedProblem;
-use crate::{Attribute, Error, Object};
-use oximo::{expr::VarId, prelude::*};
+use crate::{
+    Attribute, Bounds, Error, Object, PreparedProblem,
+    numerics::{Affine, LinearForm},
+    optimization::{
+        constitutive::{Equation, NlpBuilder, PhysicalFunction, Term},
+        nlp::LinearModel,
+    },
+};
+use std::sync::Arc;
 
-pub(crate) type CapacityIds = [Vec<Vec<Vec<VarId>>>; 2];
+pub(crate) type CapacityIds<V = usize> = [Vec<Vec<Vec<V>>>; 2];
 
-pub(crate) struct ReserveVariables<'a> {
-    ids: CapacityIds,
+pub(crate) struct ReserveVariables<E, V> {
+    ids: CapacityIds<V>,
     /// Total reserve by direction, unit, operating interval.
-    total: [Vec<Vec<Expr<'a>>>; 2],
-    pub value: Expr<'a>,
+    total: [Vec<Vec<E>>; 2],
+    pub value: E,
 }
 
-impl<'a> ReserveVariables<'a> {
-    pub fn total(&self, direction: usize, unit: usize, interval: usize) -> Expr<'a> {
-        self.total[direction][unit][interval]
+impl<E: Clone, V> ReserveVariables<E, V> {
+    pub fn total(&self, direction: usize, unit: usize, interval: usize) -> E {
+        self.total[direction][unit][interval].clone()
     }
 
-    pub fn ids(self) -> CapacityIds {
+    pub fn ids(self) -> CapacityIds<V> {
         self.ids
     }
 }
 
-pub(crate) fn read_capacity(ids: &CapacityIds, value: impl Fn(VarId) -> f64) -> ReserveCapacity {
+pub(crate) fn read_capacity<V: Copy>(
+    ids: &CapacityIds<V>,
+    value: impl Fn(V) -> f64,
+) -> ReserveCapacity {
     let read = |d: usize| {
         ids[d]
             .iter()
@@ -54,75 +63,67 @@ pub(crate) fn read_capacity(ids: &CapacityIds, value: impl Fn(VarId) -> f64) -> 
 }
 
 /// Group allocation, response energy and commitment apply to both models.
-pub(crate) fn allocate<'a>(
+pub(crate) fn allocate<M: LinearModel>(
     problem: &PreparedProblem<'_>,
-    model: &'a Model,
-    on: &[Vec<Expr<'a>>],
+    model: &mut M,
+    on: &[Vec<M::Expr>],
     initial: Option<&ReserveCapacity>,
-    zero: Expr<'a>,
-) -> Result<ReserveVariables<'a>, Error> {
+) -> Result<ReserveVariables<M::Expr, M::VarId>, Error> {
     let case = problem.case();
     let data = &problem.data.reserves;
     let nc = case.prices.len();
     let nu = case.system.units.len();
     let mut ids = [Vec::new(), Vec::new()];
-    let mut total = [vec![vec![zero; nc]; nu], vec![vec![zero; nc]; nu]];
-    let mut value = zero;
-    let members: usize = data.groups.iter().map(|g| g.units.len()).sum();
-    variable!(model, capacity[d in 0..2,i in 0..members,j in 0..nc] >= 0.);
-    variable!(model, shortfall[d in 0..2,k in 0..data.groups.len(),j in 0..nc] >= 0.);
+    let zero = model.zero();
+    let mut total = [
+        vec![vec![zero.clone(); nc]; nu],
+        vec![vec![zero.clone(); nc]; nu],
+    ];
+    let mut value = zero.clone();
     for (d, ids) in ids.iter_mut().enumerate() {
-        let mut qualified = vec![vec![zero; nc]; nu];
-        let mut offset = 0;
+        let mut qualified = vec![vec![zero.clone(); nc]; nu];
         for (k, group) in data.groups.iter().enumerate() {
             let spec = &case.reserve_groups[k];
             let mut group_ids = Vec::new();
-            let mut allocated = vec![zero; nc];
+            let mut allocated = vec![zero.clone(); nc];
             for (i, &g) in group.units.iter().enumerate() {
                 let mut row = Vec::new();
                 for j in 0..nc {
-                    let r = capacity[[d, offset + i, j]];
-                    if let Some(initial) = initial {
-                        let capacity = [&initial.up, &initial.down][d][k][i][j];
-                        model.set_initial(r, capacity)?;
-                    }
+                    let init = initial.map(|cap| [&cap.up, &cap.down][d][k][i][j]);
+                    let (id, r) = model.add_var(0., f64::INFINITY, init)?;
                     let bound = case.system.units[g].power.max * f64::from(data.available[g][j]);
-                    constraint!(model, r <= on[g][j] * bound);
-                    allocated[j] = allocated[j] + r;
-                    total[d][g][j] = total[d][g][j] + r;
-                    qualified[g][j] = qualified[g][j] + r * spec.activation_hours;
-                    row.push(r.var_id().unwrap());
+                    let mut lhs = r.clone();
+                    model.add_scaled(&mut lhs, &on[g][j], -bound);
+                    model.constrain_le(lhs, 0.);
+                    model.add_scaled(&mut allocated[j], &r, 1.);
+                    model.add_scaled(&mut total[d][g][j], &r, 1.);
+                    model.add_scaled(&mut qualified[g][j], &r, spec.activation_hours);
+                    row.push(id);
                 }
                 group_ids.push(row);
             }
-            offset += group.units.len();
             ids.push(group_ids);
-            for (j, &r) in allocated.iter().enumerate() {
+            for (j, r) in allocated.iter().enumerate() {
                 let market = group.market[j][d];
-                let slack = shortfall[[d, k, j]];
                 let max_shortfall = spec.shortfall_cost.map_or(0., |_| market.requirement);
-                model.set_bounds(slack, 0., max_shortfall)?;
-                if let Some(initial) = initial {
-                    let offered: f64 = [&initial.up, &initial.down][d][k]
-                        .iter()
-                        .map(|r| r[j])
-                        .sum();
-                    model.set_initial(
-                        slack,
-                        (market.requirement - offered).clamp(0., max_shortfall),
-                    )?;
-                }
-                constraint!(model, r <= market.maximum);
-                constraint!(model, r + slack >= market.requirement);
+                let init = initial.map(|cap| {
+                    let offered: f64 = [&cap.up, &cap.down][d][k].iter().map(|r| r[j]).sum();
+                    (market.requirement - offered).clamp(0., max_shortfall)
+                });
+                let (_, slack) = model.add_var(0., max_shortfall, init)?;
+                model.constrain_le(r.clone(), market.maximum);
+                let mut lhs = r.clone();
+                model.add_scaled(&mut lhs, &slack, 1.);
+                model.constrain_ge(lhs, market.requirement);
                 let dt = case.grid[j + 1] - case.grid[j];
-                value = value + r * (market.price * dt)
-                    - slack * (spec.shortfall_cost.unwrap_or(0.) * dt);
+                model.add_scaled(&mut value, r, market.price * dt);
+                model.add_scaled(&mut value, &slack, -(spec.shortfall_cost.unwrap_or(0.) * dt));
             }
         }
         for (g, unit) in case.system.units.iter().enumerate() {
             if let Some(energy) = [unit.reserve.up_energy, unit.reserve.down_energy][d] {
-                for &used in &qualified[g] {
-                    constraint!(model, used <= energy);
+                for used in &qualified[g] {
+                    model.constrain_le(used.clone(), energy);
                 }
             }
         }
@@ -133,14 +134,13 @@ pub(crate) fn allocate<'a>(
 /// Power limits on the simultaneous station response. These rows are also
 /// valid when the hydraulic conversion equations have been relaxed.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn constrain_power<'a>(
+pub(crate) fn constrain_power<M: LinearModel>(
     problem: &PreparedProblem<'_>,
-    model: &'a Model,
-    reserve: &ReserveVariables<'a>,
-    on: &[Vec<Expr<'a>>],
-    plant_on: &[Vec<Expr<'a>>],
-    nominal: &[Vec<Expr<'a>>],
-    zero: Expr<'a>,
+    model: &mut M,
+    reserve: &ReserveVariables<M::Expr, M::VarId>,
+    on: &[Vec<M::Expr>],
+    plant_on: &[Vec<M::Expr>],
+    nominal: &[Vec<M::Expr>],
 ) {
     let case = problem.case();
     for (p, members) in problem.data.topology.plant_units.iter().enumerate() {
@@ -156,13 +156,14 @@ pub(crate) fn constrain_power<'a>(
             let limits = &problem.data.operating.plants[p][j];
             for d in 0..2 {
                 let sign = if d == 0 { 1. } else { -1. };
-                let mut total = zero;
-                let mut change = zero;
+                let mut total = model.zero();
+                let mut change = model.zero();
                 for &g in members {
                     let unit = &case.system.units[g];
                     let limits = &problem.data.operating.units[g][j];
-                    let r = reserve.total[d][g][j];
-                    let activated = nominal[g][t] + r * sign;
+                    let r = &reserve.total[d][g][j];
+                    let mut activated = nominal[g][t].clone();
+                    model.add_scaled(&mut activated, r, sign);
                     let conversion = crate::hydraulics::machine::power_per_discharge_bounds(
                         unit,
                         limits.flow,
@@ -175,8 +176,14 @@ pub(crate) fn constrain_power<'a>(
                         limits.power.max
                     };
                     let scale = unit.power.max.max(1.);
-                    constraint!(model, activated / scale >= on[g][j] * (minimum / scale));
-                    constraint!(model, activated / scale <= on[g][j] * (maximum / scale));
+                    let mut lhs_lo = model.scale(activated.clone(), 1. / scale);
+                    model.add_scaled(&mut lhs_lo, &on[g][j], -(minimum / scale));
+                    model.constrain_ge(lhs_lo, 0.);
+
+                    let mut lhs_hi = model.scale(activated.clone(), 1. / scale);
+                    model.add_scaled(&mut lhs_hi, &on[g][j], -(maximum / scale));
+                    model.constrain_le(lhs_hi, 0.);
+
                     if let Some(max) = response_allowance(
                         case,
                         &Object::Unit(unit.name.clone()),
@@ -186,21 +193,20 @@ pub(crate) fn constrain_power<'a>(
                         hours,
                         d,
                     ) {
-                        constraint!(model, r / scale <= max / scale);
+                        model.constrain_le(model.scale(r.clone(), 1. / scale), max / scale);
                     }
-                    total = total + activated;
-                    change = change + r;
+                    model.add_scaled(&mut total, &activated, 1.);
+                    model.add_scaled(&mut change, r, 1.);
                 }
                 let scale = members
                     .iter()
                     .map(|&g| case.system.units[g].power.max)
                     .sum::<f64>()
                     .max(1.);
-                constraint!(
-                    model,
-                    total / scale >= plant_on[p][j] * (limits.power.min / scale)
-                );
-                constraint!(model, total / scale <= limits.power.max / scale);
+                let mut lhs_lo = model.scale(total.clone(), 1. / scale);
+                model.add_scaled(&mut lhs_lo, &plant_on[p][j], -(limits.power.min / scale));
+                model.constrain_ge(lhs_lo, 0.);
+                model.constrain_le(model.scale(total, 1. / scale), limits.power.max / scale);
                 if let Some(max) = response_allowance(
                     case,
                     &object,
@@ -210,7 +216,7 @@ pub(crate) fn constrain_power<'a>(
                     hours,
                     d,
                 ) {
-                    constraint!(model, change / scale <= max / scale);
+                    model.constrain_le(model.scale(change, 1. / scale), max / scale);
                 }
             }
         }
@@ -220,25 +226,17 @@ pub(crate) fn constrain_power<'a>(
 /// The same measured conversion law as nominal dispatch, at the aggregate
 /// activated tailwater and the scheduled hydraulic node heads.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn constrain_hydraulics<'a>(
+pub(crate) fn constrain_hydraulics(
     problem: &PreparedProblem<'_>,
-    model: &'a Model,
-    reserve: &ReserveVariables<'a>,
+    model: &mut NlpBuilder,
+    reserve: &ReserveVariables<Affine, usize>,
     controls: &[Vec<bool>],
-    nominal_power: &[Vec<Expr<'a>>],
-    nominal_flow: &[Vec<Expr<'a>>],
-    nominal_head: &[Vec<Expr<'a>>],
-    head: &[Vec<Expr<'a>>],
+    nominal_power: &[Vec<Affine>],
+    nominal_flow: &[Vec<Affine>],
+    nominal_head: &[Vec<Affine>],
+    head: &[Vec<Affine>],
     initial: Option<&crate::optimization::dispatch::DispatchInitial>,
-    laws: &mut Vec<crate::optimization::constitutive::Equation>,
-    zero: Expr<'a>,
 ) -> Result<(), Error> {
-    use crate::{
-        Bounds,
-        optimization::constitutive::{Equation, PhysicalFunction, Term},
-        optimization::nlp::linear_form,
-    };
-    use std::sync::Arc;
     let case = problem.case();
     let s = &case.system;
     let layout = &problem.layout;
@@ -286,9 +284,26 @@ pub(crate) fn constrain_hydraulics<'a>(
             })
         })
         .collect();
-    variable!(model,reserve_q[d in 0..2,k in 0..flow_count]>=0.);
-    variable!(model,reserve_head[d in 0..2,k in 0..head_count]);
-    variable!(model,reserve_tail[d in 0..2,k in 0..tail_count]);
+    let rq_base = [
+        model.add_vars(flow_count, 0., f64::INFINITY).start,
+        model.add_vars(flow_count, 0., f64::INFINITY).start,
+    ];
+    let rh_base = [
+        model
+            .add_vars(head_count, f64::NEG_INFINITY, f64::INFINITY)
+            .start,
+        model
+            .add_vars(head_count, f64::NEG_INFINITY, f64::INFINITY)
+            .start,
+    ];
+    let rt_base = [
+        model
+            .add_vars(tail_count, f64::NEG_INFINITY, f64::INFINITY)
+            .start,
+        model
+            .add_vars(tail_count, f64::NEG_INFINITY, f64::INFINITY)
+            .start,
+    ];
     let machines: Vec<_> = units
         .iter()
         .map(|&g| Arc::new(s.units[g].clone()))
@@ -306,29 +321,21 @@ pub(crate) fn constrain_hydraulics<'a>(
             let limits = &problem.data.operating.plants[p][j];
             let running = members.iter().any(|&g| controls[g][j]);
             let time = mesh.grid[t] + mesh.dt[t] / 2.;
-            let outlet = plant.outlet_head_floor.map_or(
-                head[target][layout.node(target).cell_at(mesh.grid[t])],
-                |floor| {
-                    (head[target][layout.node(target).cell_at(mesh.grid[t])]
-                        + floor
-                        + (head[target][layout.node(target).cell_at(mesh.grid[t])] - floor).abs())
-                        * 0.5
-                },
-            );
-            let gross = head[source][layout.node(source).cell_at(mesh.grid[t])] - outlet;
+            let h_src = &head[source][layout.node(source).cell_at(mesh.grid[t])];
+            let h_tgt = &head[target][layout.node(target).cell_at(mesh.grid[t])];
             for d in 0..2 {
                 let sign = if d == 0 { 1. } else { -1. };
-                let mut total = zero;
-                let mut change = zero;
-                let tail = tail_index[k].map(|i| reserve_tail[[d, i + t]]);
+                let mut total = Affine::zero();
+                let mut change = Affine::zero();
+                let tail = tail_index[k].map(|i| rt_base[d] + i + t);
                 for (i, &g) in members.iter().enumerate() {
                     let a = offset + i;
                     let unit = &s.units[g];
                     let limits = &problem.data.operating.units[g][j];
                     let on = controls[g][j];
                     let scale = unit.flow.max.max(1.);
-                    let q = reserve_q[[d, flow_index[a] + t]];
-                    let head_variable = head_index[a].map(|i| reserve_head[[d, i + t]]);
+                    let q = rq_base[d] + flow_index[a] + t;
+                    let head_variable = head_index[a].map(|idx| rh_base[d] + idx + t);
                     if !on {
                         model.fix(q, 0.)?;
                         if let Some(h) = head_variable {
@@ -336,9 +343,12 @@ pub(crate) fn constrain_hydraulics<'a>(
                         }
                         continue;
                     }
-                    let flow: Expr<'_> = (q * scale).into();
-                    let power = nominal_power[g][t] + reserve.total[d][g][j] * sign;
-                    let delta = (flow - nominal_flow[g][t]) * sign;
+                    let flow = Affine::var(q, scale);
+                    let mut power = nominal_power[g][t].clone();
+                    power.add_scaled(&reserve.total[d][g][j], sign);
+                    let mut delta = flow.clone();
+                    delta.add_scaled(&nominal_flow[g][t], -1.);
+                    let delta = delta.scaled(sign);
                     model.set_bounds(q, limits.flow.min / scale, limits.flow.max / scale)?;
                     let q0 = initial
                         .map_or((limits.flow.min + limits.flow.max) / 2., |start| {
@@ -348,22 +358,74 @@ pub(crate) fn constrain_hydraulics<'a>(
                     model.set_initial(q, q0 / scale)?;
                     // With no discharge-dependent loss, activation has the
                     // same head as the nominal machine on these node heads.
-                    let h: Expr<'_> = if let Some(h) = head_variable {
-                        let tail = tail.map_or(zero, |v| (v * 100.).into());
-                        let net = gross - tail - flow.square() * unit.loss_factor;
-                        model.set_bounds(h, unit.head.min / 100., unit.head.max / 100.)?;
+                    let h: Affine = if let Some(h_var) = head_variable {
+                        model.set_bounds(h_var, unit.head.min / 100., unit.head.max / 100.)?;
                         model.set_initial(
-                            h,
+                            h_var,
                             (unit.head.min + (unit.head.max - unit.head.min) / 2.) / 100.,
                         )?;
-                        constraint!(model, h == net / 100.);
-                        (h * 100.).into()
+                        // h_var - (h_src - outlet - tail - loss_factor * flow^2) / 100 == 0
+                        let mut lin = Affine::var(h_var, 1.);
+                        lin.add_scaled(h_src, -1. / 100.);
+                        let mut terms = Vec::new();
+                        if let Some(floor) = plant.outlet_head_floor {
+                            lin.add_const(floor / 100.);
+                            let mut depth = h_tgt.clone();
+                            depth.add_const(-floor);
+                            terms.push(Term {
+                                function: PhysicalFunction::PositivePart,
+                                inputs: [
+                                    depth.into_linear_form(),
+                                    Default::default(),
+                                    Default::default(),
+                                ],
+                                weight: 1. / 100.,
+                            });
+                        } else {
+                            lin.add_scaled(h_tgt, 1. / 100.);
+                        }
+                        if let Some(tv) = tail {
+                            lin.add_var(tv, 1.);
+                        }
+                        if unit.loss_factor != 0. {
+                            terms.push(Term {
+                                function: PhysicalFunction::Square,
+                                inputs: [
+                                    LinearForm::variable(q, scale),
+                                    Default::default(),
+                                    Default::default(),
+                                ],
+                                weight: unit.loss_factor / 100.,
+                            });
+                        }
+                        if terms.is_empty() {
+                            model.add_eq(lin, 0.);
+                        } else {
+                            model.add_equation(Equation {
+                                linear: lin.into_linear_form(),
+                                terms,
+                                bounds: Bounds::new(0., 0.),
+                            });
+                        }
+                        Affine::var(h_var, 100.)
                     } else {
-                        nominal_head[g][t]
+                        nominal_head[g][t].clone()
                     };
-                    constraint!(model, delta / scale >= 0.);
+                    model.add_ge(delta.clone().scaled(1. / scale), 0.);
                     if unit.head.min < 0. {
-                        constraint!(model, q * h / 100. >= 0.);
+                        model.add_equation(Equation {
+                            linear: LinearForm::default(),
+                            terms: vec![Term {
+                                function: PhysicalFunction::Product,
+                                inputs: [
+                                    LinearForm::variable(q, 1.),
+                                    h.clone().into_linear_form(),
+                                    Default::default(),
+                                ],
+                                weight: 1. / 100.,
+                            }],
+                            bounds: Bounds::new(0., f64::INFINITY),
+                        });
                     }
                     if let Some(max) = response_allowance(
                         case,
@@ -374,30 +436,30 @@ pub(crate) fn constrain_hydraulics<'a>(
                         hours,
                         d,
                     ) {
-                        constraint!(model, delta / scale <= max / scale);
+                        model.add_le(delta.clone().scaled(1. / scale), max / scale);
                     }
-                    laws.extend(Equation::production(
+                    model.extend_equations(Equation::production(
                         Arc::clone(&machines[a]),
-                        linear_form(model, flow)?,
-                        linear_form(model, h)?,
-                        linear_form(model, power)?,
+                        flow.clone().into_linear_form(),
+                        h.into_linear_form(),
+                        power.into_linear_form(),
                         scale,
                         unit.power.max.max(1.),
                         problem.data.operating.machine_domains[g],
                     ));
-                    total = total + flow;
-                    change = change + delta;
+                    total.add_scaled(&flow, 1.);
+                    change.add_scaled(&delta, 1.);
                 }
                 let scale = limits
                     .flow
                     .max
                     .min(s.units.iter().map(|u| u.flow.max).sum::<f64>())
                     .max(1.);
-                constraint!(
-                    model,
-                    total / scale >= f64::from(running) * limits.flow.min / scale
+                model.add_ge(
+                    total.clone().scaled(1. / scale),
+                    f64::from(running) * limits.flow.min / scale,
                 );
-                constraint!(model, total / scale <= limits.flow.max / scale);
+                model.add_le(total.clone().scaled(1. / scale), limits.flow.max / scale);
                 if let Some(max) = response_allowance(
                     case,
                     &station,
@@ -407,17 +469,17 @@ pub(crate) fn constrain_hydraulics<'a>(
                     hours,
                     d,
                 ) {
-                    constraint!(model, change / scale <= max / scale);
+                    model.add_le(change.scaled(1. / scale), max / scale);
                 }
                 if let (Some(curve), Some(tail)) = (&tail_curve, tail) {
                     let high = *curve.values().last().unwrap();
                     model.set_bounds(tail, curve.values()[0] / 100., high / 100.)?;
-                    laws.push(Equation {
-                        linear: linear_form(model, (-tail).into())?,
+                    model.add_equation(Equation {
+                        linear: LinearForm::variable(tail, -1.),
                         terms: vec![Term {
                             function: PhysicalFunction::Table(Arc::clone(curve)),
                             inputs: [
-                                linear_form(model, total)?,
+                                total.into_linear_form(),
                                 Default::default(),
                                 Default::default(),
                             ],

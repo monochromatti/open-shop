@@ -12,12 +12,11 @@
 use crate::{
     Error, SolveOptions,
     optimization::nlp::{
-        NlpSolution, PhysicalFeasibility, Termination,
+        NlpEvaluator, NlpSolution, PhysicalFeasibility, Termination,
         piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus},
         reduce::{QpProblem, ReducedQp, ReductionHints, reduce_qp},
     },
 };
-use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, StartingPoint, TNLP};
 use std::time::Instant;
 
 const INF_BOUND: f64 = 1e19;
@@ -40,21 +39,12 @@ struct NlpStructure {
 }
 
 impl NlpStructure {
-    fn from_evaluator(evaluator: &mut dyn TNLP) -> Result<(Self, Vec<f64>), Error> {
-        let info = evaluator
-            .get_nlp_info()
-            .ok_or_else(|| Error::Model("invalid nonlinear dimensions".into()))?;
-        let (n, m) = (info.n as usize, info.m as usize);
+    fn from_evaluator(evaluator: &mut dyn NlpEvaluator) -> Result<(Self, Vec<f64>), Error> {
+        let dim = evaluator.dimensions();
+        let (n, m) = (dim.n, dim.m);
         let (mut x_l, mut x_u) = (vec![0.0; n], vec![0.0; n]);
         let (mut g_l, mut g_u) = (vec![0.0; m], vec![0.0; m]);
-        if !evaluator.get_bounds_info(BoundsInfo {
-            x_l: &mut x_l,
-            x_u: &mut x_u,
-            g_l: &mut g_l,
-            g_u: &mut g_u,
-        }) {
-            return Err(Error::Model("invalid nonlinear bounds".into()));
-        }
+        evaluator.bounds(&mut x_l, &mut x_u, &mut g_l, &mut g_u);
         // Normalize large finite sentinels (>= 1e19) to true infinities.
         for v in x_l.iter_mut().chain(g_l.iter_mut()) {
             if *v <= -INF_BOUND {
@@ -70,19 +60,8 @@ impl NlpStructure {
             .map(|i| g_l[i].is_finite() && g_u[i].is_finite() && (g_u[i] - g_l[i]).abs() <= 1e-14)
             .collect();
 
-        let (mut x0, mut zl, mut zu, mut lam) =
-            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; m]);
-        if !evaluator.get_starting_point(StartingPoint {
-            init_x: true,
-            x: &mut x0,
-            init_z: false,
-            z_l: &mut zl,
-            z_u: &mut zu,
-            init_lambda: false,
-            lambda: &mut lam,
-        }) {
-            return Err(Error::Model("invalid nonlinear start".into()));
-        }
+        let mut x0 = vec![0.0; n];
+        evaluator.starting_point(&mut x0);
         // Project initial point into finite box bounds to avoid invalid curve domains.
         for j in 0..n {
             if x_l[j] <= x_u[j] {
@@ -90,43 +69,20 @@ impl NlpStructure {
             }
         }
 
-        let nnz_jac = info.nnz_jac_g.max(0) as usize;
-        let mut jac_rows = vec![0i32; nnz_jac];
-        let mut jac_cols = vec![0i32; nnz_jac];
-        if nnz_jac > 0
-            && !evaluator.eval_jac_g(
-                None,
-                false,
-                SparsityRequest::Structure {
-                    irow: &mut jac_rows,
-                    jcol: &mut jac_cols,
-                },
-            )
-        {
-            return Err(Error::Model("failed to query Jacobian sparsity".into()));
+        let mut jac_rows = vec![0i32; dim.nnz_jac];
+        let mut jac_cols = vec![0i32; dim.nnz_jac];
+        if dim.nnz_jac > 0 {
+            evaluator.jac_structure(&mut jac_rows, &mut jac_cols);
         }
         let mut row_jac_map: Vec<Vec<(usize, usize)>> = vec![Vec::new(); m];
         for (k, (&r, &c)) in jac_rows.iter().zip(&jac_cols).enumerate() {
             row_jac_map[r as usize].push((k, c as usize));
         }
 
-        let nnz_h = info.nnz_h_lag.max(0) as usize;
-        let mut hess_rows = vec![0i32; nnz_h];
-        let mut hess_cols = vec![0i32; nnz_h];
-        if nnz_h > 0
-            && !evaluator.eval_h(
-                None,
-                false,
-                1.0,
-                None,
-                false,
-                SparsityRequest::Structure {
-                    irow: &mut hess_rows,
-                    jcol: &mut hess_cols,
-                },
-            )
-        {
-            return Err(Error::Model("failed to query Hessian sparsity".into()));
+        let mut hess_rows = vec![0i32; dim.nnz_hess];
+        let mut hess_cols = vec![0i32; dim.nnz_hess];
+        if dim.nnz_hess > 0 {
+            evaluator.hess_structure(&mut hess_rows, &mut hess_cols);
         }
 
         Ok((
@@ -624,7 +580,7 @@ fn solve_unified_qp(
 /// Solve an NLP using unified proximal-elastic trust-region SQP with sparse equality elimination
 /// and PIQP.
 pub(crate) fn solve<'a, 'f>(
-    evaluator: &'a mut dyn TNLP,
+    evaluator: &'a mut dyn NlpEvaluator,
     options: &SolveOptions,
     termination: Termination,
     mut physical_feasibility: Option<&'a mut PhysicalFeasibility<'f>>,
@@ -643,10 +599,10 @@ pub(crate) fn solve<'a, 'f>(
     let mut have_multipliers = false;
 
     let mut f = evaluator
-        .eval_f(&x, true)
+        .eval_f(&x)
         .filter(|v| v.is_finite())
         .ok_or_else(|| Error::Solver("initial objective evaluation failed".into()))?;
-    if !evaluator.eval_g(&x, false, &mut g_val) {
+    if !evaluator.eval_g(&x, &mut g_val) {
         return Err(Error::Solver("initial constraint evaluation failed".into()));
     }
     let (mut v_inf, mut v_l1) = structure.violations(&x, &g_val);
@@ -734,18 +690,12 @@ pub(crate) fn solve<'a, 'f>(
         let iter_started = Instant::now();
 
         // 1. Evaluate gradient, Jacobian, and exact Lagrangian Hessian at `x`.
-        if !evaluator.eval_grad_f(&x, true, &mut grad) || grad.iter().any(|v| !v.is_finite()) {
+        if !evaluator.eval_grad_f(&x, &mut grad) || grad.iter().any(|v| !v.is_finite()) {
             final_status = -8;
             break;
         }
         if !jac_vals.is_empty()
-            && (!evaluator.eval_jac_g(
-                Some(&x),
-                false,
-                SparsityRequest::Values {
-                    values: &mut jac_vals,
-                },
-            ) || jac_vals.iter().any(|v| !v.is_finite()))
+            && (!evaluator.eval_jac_g(&x, &mut jac_vals) || jac_vals.iter().any(|v| !v.is_finite()))
         {
             final_status = -8;
             break;
@@ -760,16 +710,8 @@ pub(crate) fn solve<'a, 'f>(
                 zeros = vec![0.0; m];
                 &zeros
             };
-            if evaluator.eval_h(
-                Some(&x),
-                false,
-                1.0,
-                Some(lam_slice),
-                true,
-                SparsityRequest::Values {
-                    values: &mut hess_vals,
-                },
-            ) && hess_vals.iter().all(|v| v.is_finite())
+            if evaluator.eval_h(&x, 1.0, lam_slice, &mut hess_vals)
+                && hess_vals.iter().all(|v| v.is_finite())
             {
                 let g_inf = grad.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
                 let hess_entry_cap = (2e5_f64).max(100.0 * (1.0 + g_inf));
@@ -955,8 +897,8 @@ pub(crate) fn solve<'a, 'f>(
             for j in 0..n {
                 x_trial[j] = x[j] + d[j];
             }
-            if let Some(f_new) = evaluator.eval_f(&x_trial, true).filter(|v| v.is_finite())
-                && evaluator.eval_g(&x_trial, false, &mut g_trial)
+            if let Some(f_new) = evaluator.eval_f(&x_trial).filter(|v| v.is_finite())
+                && evaluator.eval_g(&x_trial, &mut g_trial)
             {
                 let (vt_inf, vt_l1) = structure.violations(&x_trial, &g_trial);
                 if vt_inf < v_inf || (vt_inf <= tol && f_new < f) {
@@ -1170,11 +1112,11 @@ pub(crate) fn solve<'a, 'f>(
                 x_trial[j] = xj;
             }
             let eval_ok = evaluator
-                .eval_f(&x_trial, true)
+                .eval_f(&x_trial)
                 .filter(|v| v.is_finite())
                 .and_then(|f_new| {
                     evaluator
-                        .eval_g(&x_trial, false, &mut g_trial)
+                        .eval_g(&x_trial, &mut g_trial)
                         .then_some(f_new)
                 });
 
@@ -1386,8 +1328,8 @@ pub(crate) fn solve<'a, 'f>(
                             x_trial[j] = x[j] + soc_exp.d[j];
                         }
                         if let Some(f_soc) =
-                            evaluator.eval_f(&x_trial, true).filter(|v| v.is_finite())
-                            && evaluator.eval_g(&x_trial, false, &mut g_trial)
+                            evaluator.eval_f(&x_trial).filter(|v| v.is_finite())
+                            && evaluator.eval_g(&x_trial, &mut g_trial)
                         {
                             let (vs_inf, vs_l1) = structure.violations(&x_trial, &g_trial);
                             if vs_inf <= tol && f_soc < best_feasible_f {
@@ -1439,8 +1381,8 @@ pub(crate) fn solve<'a, 'f>(
                         }
                         x_trial[j] = xj;
                     }
-                    if let Some(f_bt) = evaluator.eval_f(&x_trial, true).filter(|v| v.is_finite())
-                        && evaluator.eval_g(&x_trial, false, &mut g_trial)
+                    if let Some(f_bt) = evaluator.eval_f(&x_trial).filter(|v| v.is_finite())
+                        && evaluator.eval_g(&x_trial, &mut g_trial)
                     {
                         let (vb_inf, vb_l1) = structure.violations(&x_trial, &g_trial);
                         if vb_inf <= tol && f_bt < best_feasible_f {
@@ -1534,8 +1476,15 @@ pub(crate) fn solve<'a, 'f>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optimization::nlp::{prepare, solve as solve_nlp};
-    use oximo::prelude::*;
+    use crate::{
+        Bounds,
+        deadline::Deadline,
+        numerics::{Affine, LinearForm},
+        optimization::{
+            constitutive::{Equation, NlpBuilder, PhysicalFunction, Term},
+            nlp::solve as solve_nlp,
+        },
+    };
 
     #[test]
     fn scaled_gershgorin_makes_ill_scaled_indefinite_matrix_spd_without_overdamping_spd_block() {
@@ -1579,25 +1528,67 @@ mod tests {
     #[test]
     fn sqp_converges_on_curved_nonlinear_equality_and_inequality() {
         // Minimize f(x, y) = (1 - x)^2 + 10 (y - x^2)^2 subject to x^2 + y^2 == 1 and x + y <= 1.2.
-        let m = Model::new("curved equality and inequality");
-        variable!(m, -2.0 <= x <= 2.0, initial = -0.5);
-        variable!(m, -2.0 <= y <= 2.0, initial = 0.8);
-        constraint!(m, x.square() + y.square() == 1.0);
-        constraint!(m, x + y <= 1.2);
-        objective!(
-            m,
-            Min,
-            (1.0 - x).square() + 10.0 * (y - x.square()).square()
-        );
-        let ix = x.var_id().unwrap().index();
-        let iy = y.var_id().unwrap().index();
+        let mut b = NlpBuilder::new();
+        let ix = b.add_var(-2.0, 2.0);
+        let iy = b.add_var(-2.0, 2.0);
+        let iz = b.add_var(-10.0, 10.0);
+        b.set_initial(ix, -0.5).unwrap();
+        b.set_initial(iy, 0.8).unwrap();
+        b.set_initial(iz, 0.55).unwrap();
+        // z - y + x^2 == 0
+        let mut z_lin = LinearForm::variable(iz, 1.0);
+        z_lin.coefficients.insert(iy, -1.0);
+        b.add_equation(Equation {
+            linear: z_lin,
+            terms: vec![Term {
+                function: PhysicalFunction::Square,
+                inputs: [
+                    LinearForm::variable(ix, 1.0),
+                    Default::default(),
+                    Default::default(),
+                ],
+                weight: 1.0,
+            }],
+            bounds: Bounds::new(0.0, 0.0),
+        });
+        // x^2 + y^2 == 1.0
+        b.add_equation(Equation {
+            linear: LinearForm::default(),
+            terms: vec![
+                Term {
+                    function: PhysicalFunction::Square,
+                    inputs: [
+                        LinearForm::variable(ix, 1.0),
+                        Default::default(),
+                        Default::default(),
+                    ],
+                    weight: 1.0,
+                },
+                Term {
+                    function: PhysicalFunction::Square,
+                    inputs: [
+                        LinearForm::variable(iy, 1.0),
+                        Default::default(),
+                        Default::default(),
+                    ],
+                    weight: 1.0,
+                },
+            ],
+            bounds: Bounds::new(1.0, 1.0),
+        });
+        // x + y <= 1.2
+        b.add_le(Affine::var(ix, 1.0) + Affine::var(iy, 1.0), 1.2);
+        // Min (1 - x)^2 + 10 z^2
+        let one_minus_x = Affine::constant(1.0) - Affine::var(ix, 1.0);
+        b.add_quadratic_objective_term(1.0, one_minus_x.clone(), one_minus_x);
+        b.add_quadratic_objective_term(10.0, Affine::var(iz, 1.0), Affine::var(iz, 1.0));
         let opts = SolveOptions {
             time_limit: 5.0,
             tolerance: 1e-8,
             ..Default::default()
         };
         let sol = solve_nlp(
-            prepare(&m, vec![]).unwrap(),
+            b.build(Deadline::default()).unwrap(),
             &opts,
             Termination::Optimality,
             None,

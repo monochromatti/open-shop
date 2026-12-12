@@ -25,7 +25,7 @@ pub(crate) struct Network<'a, 'm> {
     pub unit_on: &'a [Vec<Expr<'m>>],
     pub starts: &'a [Vec<Expr<'m>>],
     pub plant_on: &'a [Vec<Expr<'m>>],
-    pub reserve: Option<&'a ReserveVariables<'m>>,
+    pub reserve: Option<&'a ReserveVariables<Expr<'m>, oximo::expr::VarId>>,
     pub tunnel: &'a [Vec<Expr<'m>>],
     pub withdrawal: &'a [Vec<Expr<'m>>],
     pub columns: &'a [Expr<'m>],
@@ -254,13 +254,13 @@ impl<'m> Network<'_, 'm> {
             gate_on.push(on);
             openings.push(row);
         }
+        let mut linear_model = crate::optimization::nlp::OximoLinear::new(model, self.zero);
         problem.data.interlocks.constrain(
-            model,
+            &mut linear_model,
             self.unit_on,
             &gate_on,
-            self.zero,
             case.prices.len(),
-        );
+        )?;
         Ok((openings, cost))
     }
 
@@ -753,10 +753,10 @@ impl<'m> Network<'_, 'm> {
         let starts: Vec<Vec<Expr<'m>>> = (0..nr)
             .map(|k| (0..nc).map(|j| river_start[[k, j]].into()).collect())
             .collect();
-        let river_cost =
-            problem
-                .observations
-                .constrain_states(model, self.columns, &on, &starts, self.zero);
+        let mut linear_model = crate::optimization::nlp::OximoLinear::new(model, self.zero);
+        let river_cost = problem
+            .observations
+            .constrain_states(&mut linear_model, self.columns, &on, &starts);
         let volumes = s
             .reservoirs
             .iter()
@@ -770,12 +770,11 @@ impl<'m> Network<'_, 'm> {
             })
             .collect::<Vec<Vec<_>>>();
         let target_cost = problem.data.soft_limits.constrain(
-            model,
+            &mut linear_model,
             &volumes,
             target_levels,
             &mesh.means(self.power, self.zero)?,
             &mesh.means(self.flow, self.zero)?,
-            self.zero,
         )?;
         Ok(river_cost + target_cost)
     }

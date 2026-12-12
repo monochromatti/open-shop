@@ -3,12 +3,10 @@
 
 use crate::{
     Bounds, Error, PreparedProblem, Schedule,
-    numerics::LinearForm,
-    optimization::constitutive::{Equation, PhysicalFunction, Term},
-    optimization::nlp,
+    numerics::{Affine, LinearForm},
+    optimization::constitutive::{Equation, NlpBuilder, PhysicalFunction, Term},
     river::Routing,
 };
-use oximo::prelude::*;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -474,14 +472,12 @@ impl OperatingPoints {
     pub fn constrain(
         &self,
         p: &PreparedProblem<'_>,
-        m: &Model,
-        storage: &[Vec<Expr<'_>>],
-        storage_paths: &[Vec<Vec<(f64, Expr<'_>)>>],
-        flow: &[Vec<Expr<'_>>],
-        tailwater: &[Vec<Expr<'_>>],
+        m: &mut NlpBuilder,
+        storage_paths: &[Vec<Vec<(f64, Affine)>>],
+        flow: &[Vec<Affine>],
+        tailwater: &[Vec<Affine>],
         controls: &crate::optimization::commitment::DiscreteControls,
         start: Option<&crate::optimization::dispatch::DispatchInitial>,
-        laws: &mut Vec<Equation>,
     ) -> Result<(), Error> {
         let s = &p.case().system;
         let (nr, nj, nu) = (s.reservoirs.len(), s.junctions.len(), s.units.len());
@@ -508,7 +504,6 @@ impl OperatingPoints {
             })
             .collect();
 
-        let mzero = storage[0][0] * 0.;
         let pumps: Vec<_> = s
             .units
             .iter()
@@ -613,14 +608,14 @@ impl OperatingPoints {
                     .collect()
             })
             .collect();
-        variable!(m,hp_flat[k in 0..nhp]);
+        let hp_base = m.add_vars(nhp, f64::NEG_INFINITY, f64::INFINITY).start;
         let mut initialized_hp = vec![false; nhp];
         let (tq, ntq) = layout_rows(s.tunnels.len(), &|point, e| {
             tunnel_active(point, e) && lifted_tunnel(e)
         });
-        variable!(m,tq_flat[k in 0..ntq]);
+        let tq_base = m.add_vars(ntq, f64::NEG_INFINITY, f64::INFINITY).start;
         let (uq, nuq) = layout_rows(pumps.len(), &pump_active);
-        variable!(m,uq_flat[k in 0..nuq]);
+        let uq_base = m.add_vars(nuq, f64::NEG_INFINITY, f64::INFINITY).start;
         // If individual limits imply the plant total, instantaneous power
         // need not be a variable at these observations.
         let aggregate_power: Vec<Vec<bool>> = p
@@ -652,17 +647,17 @@ impl OperatingPoints {
         let (uh, uses) = layout_rows(nu, &|point, g| {
             unit_active(point, g) && controls.unit_on[g][p.mesh.interval[point.interval]]
         });
-        variable!(m,uh_flat[k in 0..uses]);
+        let uh_base = m.add_vars(uses, f64::NEG_INFINITY, f64::INFINITY).start;
         let (up, nup) = layout_rows(nu, &|point, g| {
             unit_active(point, g)
                 && controls.unit_on[g][p.mesh.interval[point.interval]]
                 && aggregate_power[p.data.topology.unit_plants[g]][p.mesh.interval[point.interval]]
         });
-        variable!(m,up_flat[k in 0..nup]);
+        let up_base = m.add_vars(nup, f64::NEG_INFINITY, f64::INFINITY).start;
         let (tw, ntw) = layout_rows(s.plants.len(), &|point, j| {
             plant_active(point, j) && tailwater_curves[j].is_some() && plant_has_pump[j]
         });
-        variable!(m,tw_flat[k in 0..ntw]);
+        let tw_base = m.add_vars(ntw, f64::NEG_INFINITY, f64::INFINITY).start;
         let initial_controls = start
             .map(|v| -> Result<crate::Controls, Error> {
                 let mut initial = v.controls.clone();
@@ -758,7 +753,7 @@ impl OperatingPoints {
             } else {
                 None
             };
-            let mut head = vec![mzero; nr + nj];
+            let mut head = vec![Affine::zero(); nr + nj];
             for (r, reservoir) in s.reservoirs.iter().enumerate() {
                 if !node_active(point, r) {
                     continue;
@@ -766,7 +761,7 @@ impl OperatingPoints {
                 let lo = reservoir.level.trial_level(reservoir.storage.min);
                 let hi = reservoir.level.trial_level(reservoir.storage.max);
                 if reservoir_vertex(point, r) == Some(0) {
-                    head[r] = mzero + reservoir.level.trial_level(reservoir.initial_storage);
+                    head[r] = Affine::constant(reservoir.level.trial_level(reservoir.initial_storage));
                     continue;
                 }
                 let (cell, f, _) = &point.storage[r];
@@ -776,7 +771,8 @@ impl OperatingPoints {
                     .saturating_sub(1)
                     .min(path.len() - 2);
                 let w = (*f - path[j].0) / (path[j + 1].0 - path[j].0);
-                let volume = path[j].1 * (1. - w) + path[j + 1].1 * w;
+                let mut volume = path[j].1.clone().scaled(1. - w);
+                volume.add_scaled(&path[j + 1].1, w);
                 if let crate::StorageCurve::Polynomial {
                     reference_volume,
                     elevation,
@@ -784,32 +780,35 @@ impl OperatingPoints {
                     curvature: 0.,
                 } = reservoir.level
                 {
-                    head[r] = mzero + elevation + (volume - reference_volume) * slope;
+                    let mut h = volume.scaled(slope);
+                    h.add_const(elevation - reference_volume * slope);
+                    head[r] = h;
                     continue;
                 }
                 if lo == hi {
-                    head[r] = mzero + lo;
+                    head[r] = Affine::constant(lo);
                     continue;
                 }
                 let idx = hp[k][r].unwrap();
+                let hp_var = hp_base + idx;
                 if !initialized_hp[idx] {
                     initialized_hp[idx] = true;
-                    m.set_bounds(hp_flat[[idx]], lo / 100., hi / 100.)?;
+                    m.set_bounds(hp_var, lo / 100., hi / 100.)?;
                     let v0 = start.map_or(reservoir.initial_storage, |v| {
                         let (cell, f, _) = &point.storage[r];
                         v.storage[r][*cell] * (1. - *f) + v.storage[r][*cell + 1] * *f
                     });
                     m.set_initial(
-                        hp_flat[[idx]],
+                        hp_var,
                         initial
                             .as_ref()
                             .map_or_else(|| reservoir.level.trial_level(v0), |v| v.head[r])
                             .clamp(lo, hi)
                             / 100.,
                     )?;
-                    let v = nlp::linear_form(m, volume)?;
-                    laws.push(Equation {
-                        linear: LinearForm::variable(hp_flat[[idx]].var_id().unwrap().index(), -1.),
+                    let v = volume.into_linear_form();
+                    m.add_equation(Equation {
+                        linear: LinearForm::variable(hp_var, -1.),
                         terms: vec![Term {
                             function: PhysicalFunction::StorageMean(levels[r].clone()),
                             inputs: [v.clone(), v, Default::default()],
@@ -818,19 +817,16 @@ impl OperatingPoints {
                         bounds: Bounds::new(0., 0.),
                     });
                 }
-                head[r] = Expr::from(hp_flat[[idx]] * 100.);
+                head[r] = Affine::var(hp_var, 100.);
             }
             for (j, junction) in s.junctions.iter().enumerate() {
                 if !node_active(point, nr + j) {
                     continue;
                 }
-                m.set_bounds(
-                    hp_flat[[hp[k][nr + j].unwrap()]],
-                    junction.head.min / 100.,
-                    junction.head.max / 100.,
-                )?;
+                let hj_var = hp_base + hp[k][nr + j].unwrap();
+                m.set_bounds(hj_var, junction.head.min / 100., junction.head.max / 100.)?;
                 m.set_initial(
-                    hp_flat[[hp[k][nr + j].unwrap()]],
+                    hj_var,
                     initial
                         .as_ref()
                         .map_or_else(
@@ -844,16 +840,17 @@ impl OperatingPoints {
                         .clamp(junction.head.min, junction.head.max)
                         / 100.,
                 )?;
-                head[nr + j] = (hp_flat[[hp[k][nr + j].unwrap()]] * 100.).into();
+                head[nr + j] = Affine::var(hj_var, 100.);
             }
-            head.extend(s.boundaries.iter().map(|b| mzero + b.head));
-            let mut unit_flow = vec![mzero; nu];
+            head.extend(s.boundaries.iter().map(|b| Affine::constant(b.head)));
+            let mut unit_flow = vec![Affine::zero(); nu];
             for (g, u) in s.units.iter().enumerate() {
                 let Some(j) = pump_index[g] else {
                     // An adjustable machine has one held flow control, shared
                     // by all pressure observations in its operating interval.
-                    unit_flow[g] =
-                        flow[g][point.rate_cell(p.layout.plant(p.data.topology.unit_plants[g]))];
+                    unit_flow[g] = flow[g]
+                        [point.rate_cell(p.layout.plant(p.data.topology.unit_plants[g]))]
+                    .clone();
                     continue;
                 };
                 if !pump_active(point, j) {
@@ -862,8 +859,9 @@ impl OperatingPoints {
                 let on = controls.unit_on[g][operating_t];
                 let limits = &p.data.operating.units[g][operating_t];
                 let scale = u.flow.max.max(1.);
+                let uq_var = uq_base + uq[k][j].unwrap();
                 m.set_bounds(
-                    uq_flat[[uq[k][j].unwrap()]],
+                    uq_var,
                     if on { limits.flow.min / scale } else { 0. },
                     if on { limits.flow.max / scale } else { 0. },
                 )?;
@@ -876,14 +874,14 @@ impl OperatingPoints {
                     |v| v.unit_flow[g],
                 );
                 m.set_initial(
-                    uq_flat[[uq[k][j].unwrap()]],
+                    uq_var,
                     if on {
                         q0.clamp(limits.flow.min, limits.flow.max) / scale
                     } else {
                         0.
                     },
                 )?;
-                unit_flow[g] = Expr::from(uq_flat[[uq[k][j].unwrap()]] * scale);
+                unit_flow[g] = Affine::var(uq_var, scale);
             }
             for (e, &(a, b)) in p.data.topology.tunnel_nodes.iter().enumerate() {
                 if !tunnel_active(point, e) {
@@ -899,12 +897,13 @@ impl OperatingPoints {
                         } else {
                             -drop
                         };
-                        let difference = (head[a] - head[b]) / 100.;
+                        let mut difference = head[a].clone().scaled(1. / 100.);
+                        difference.add_scaled(&head[b], -1. / 100.);
                         if lower.is_finite() {
-                            constraint!(m, difference >= lower / 100.);
+                            m.add_ge(difference.clone(), lower / 100.);
                         }
                         if drop.is_finite() {
-                            constraint!(m, difference <= drop / 100.);
+                            m.add_le(difference, drop / 100.);
                         }
                     }
                     continue;
@@ -915,8 +914,9 @@ impl OperatingPoints {
                 } else {
                     interval.capacity / scale
                 };
+                let tq_var = tq_base + tq[k][e].unwrap();
                 m.set_bounds(
-                    tq_flat[[tq[k][e].unwrap()]],
+                    tq_var,
                     if p.data.topology.tunnel_outfalls[e].is_some() {
                         0.
                     } else {
@@ -925,7 +925,7 @@ impl OperatingPoints {
                     cap,
                 )?;
                 m.set_initial(
-                    tq_flat[[tq[k][e].unwrap()]],
+                    tq_var,
                     initial
                         .as_ref()
                         .map_or_else(
@@ -947,50 +947,59 @@ impl OperatingPoints {
                         / scale,
                 )?;
                 if law.opening > 0. {
-                    let q = tq_flat[[tq[k][e].unwrap()]] * scale;
-                    constraint!(
-                        m,
-                        (head[a] - head[b] - q * q.abs() * law.resistance) / 100. == 0.
-                    );
+                    let mut lin = head[a].clone().scaled(1. / 100.);
+                    lin.add_scaled(&head[b], -1. / 100.);
+                    m.add_equation(Equation {
+                        linear: lin.into_linear_form(),
+                        terms: vec![Term {
+                            function: PhysicalFunction::SignedSquare,
+                            inputs: [
+                                LinearForm::variable(tq_var, scale),
+                                Default::default(),
+                                Default::default(),
+                            ],
+                            weight: -law.resistance / 100.,
+                        }],
+                        bounds: Bounds::new(0., 0.),
+                    });
                 }
             }
             for node in nr..nr + nj {
                 if !node_active(point, node) {
                     continue;
                 }
-                let mut net = mzero;
+                let mut net = Affine::zero();
                 let mut scale: f64 = 1.;
                 for &(g, sign) in &p.data.topology.incidence[node] {
-                    net = net + unit_flow[g] * sign;
+                    net.add_scaled(&unit_flow[g], sign);
                     scale = scale.max(s.units[g].flow.max);
                 }
                 for &(e, sign) in &p.data.topology.tunnel_incidence[node] {
                     let qscale = s.tunnels[e].capacity.max(1.);
-                    net = net + tq_flat[[tq[k][e].unwrap()]] * (sign * qscale);
+                    let tq_var = tq_base + tq[k][e].unwrap();
+                    net.add_var(tq_var, sign * qscale);
                     scale = scale.max(qscale);
                 }
-                constraint!(m, net / scale == 0.);
+                m.add_eq(net.scaled(1. / scale), 0.);
             }
-            let mut power = vec![mzero; nu];
-            let mut point_tw = vec![mzero; s.plants.len()];
+            let mut power = vec![Affine::zero(); nu];
+            let mut point_tw = vec![Affine::zero(); s.plants.len()];
             for j in 0..s.plants.len() {
                 if !plant_active(point, j) {
                     continue;
                 }
                 if let Some(idx) = tw[k][j] {
+                    let tw_var = tw_base + idx;
                     let curve = tailwater_curves[j].as_ref().unwrap();
-                    let q = p.data.topology.plant_units[j]
-                        .iter()
-                        .fold(mzero, |a, &g| a + unit_flow[g]);
-                    laws.push(Equation {
-                        linear: LinearForm::variable(tw_flat[[idx]].var_id().unwrap().index(), -1.),
+                    let mut q = Affine::zero();
+                    for &g in &p.data.topology.plant_units[j] {
+                        q.add_scaled(&unit_flow[g], 1.);
+                    }
+                    m.add_equation(Equation {
+                        linear: LinearForm::variable(tw_var, -1.),
                         terms: vec![Term {
                             function: PhysicalFunction::Table(curve.clone()),
-                            inputs: [
-                                nlp::linear_form(m, q)?,
-                                Default::default(),
-                                Default::default(),
-                            ],
+                            inputs: [q.into_linear_form(), Default::default(), Default::default()],
                             weight: 1. / 100.,
                         }],
                         bounds: Bounds::new(0., 0.),
@@ -1003,10 +1012,10 @@ impl OperatingPoints {
                             })
                         })
                         .sum();
-                    m.set_initial(tw_flat[[idx]], curve.extended_value(q0) / 100.)?;
-                    point_tw[j] = (tw_flat[[idx]] * 100.).into();
+                    m.set_initial(tw_var, curve.extended_value(q0) / 100.)?;
+                    point_tw[j] = Affine::var(tw_var, 100.);
                 } else if tailwater_curves[j].is_some() {
-                    point_tw[j] = tailwater[j][point.rate_cell(p.layout.plant(j))];
+                    point_tw[j] = tailwater[j][point.rate_cell(p.layout.plant(j))].clone();
                 }
             }
             for (g, u) in s.units.iter().enumerate() {
@@ -1018,13 +1027,8 @@ impl OperatingPoints {
                 let plant = p.data.topology.unit_plants[g];
                 let spec = &s.plants[plant];
                 let (a, b) = p.data.topology.unit_nodes[g];
-                let outlet = spec.outlet_head_floor.map_or(head[b], |floor| {
-                    (head[b] + floor + (head[b] - floor).abs()) * 0.5
-                });
-                let q = unit_flow[g];
-                let h = (head[a] - outlet - point_tw[plant] - q.square() * u.loss_factor)
-                    * u.mode.power_sign();
-                let uh_var = uh_flat[[uh[k][g].unwrap()]];
+                let q_aff = &unit_flow[g];
+                let uh_var = uh_base + uh[k][g].unwrap();
                 m.set_bounds(uh_var, u.head.min / 100., u.head.max / 100.)?;
                 let h0 = initial
                     .as_ref()
@@ -1048,35 +1052,85 @@ impl OperatingPoints {
                     (limits.power.min + limits.power.max) / 2.
                 };
 
-                constraint!(m, uh_var - h / 100. == 0.);
-                if u.head.min < 0. {
-                    constraint!(m, q * uh_var / u.flow.max.max(1.) >= 0.);
+                // uh_var - ((head[a] - outlet - point_tw[plant] - q^2 * loss_factor) * sign) / 100 == 0
+                let psign = u.mode.power_sign();
+                let mut lin = Affine::var(uh_var, 1.);
+                lin.add_scaled(&head[a], -psign / 100.);
+                lin.add_scaled(&point_tw[plant], psign / 100.);
+                let mut terms = Vec::new();
+                if let Some(floor) = spec.outlet_head_floor {
+                    lin.add_const(psign * floor / 100.);
+                    let mut depth = head[b].clone();
+                    depth.add_const(-floor);
+                    terms.push(Term {
+                        function: PhysicalFunction::PositivePart,
+                        inputs: [
+                            depth.into_linear_form(),
+                            Default::default(),
+                            Default::default(),
+                        ],
+                        weight: psign / 100.,
+                    });
+                } else {
+                    lin.add_scaled(&head[b], psign / 100.);
                 }
-                let q = nlp::linear_form(m, q)?;
-                let h = LinearForm::variable(uh_var.var_id().unwrap().index(), 100.);
+                let q_lf = q_aff.clone().into_linear_form();
+                if u.loss_factor != 0. {
+                    terms.push(Term {
+                        function: PhysicalFunction::Square,
+                        inputs: [q_lf.clone(), Default::default(), Default::default()],
+                        weight: psign * u.loss_factor / 100.,
+                    });
+                }
+                if terms.is_empty() {
+                    m.add_eq(lin, 0.);
+                } else {
+                    m.add_equation(Equation {
+                        linear: lin.into_linear_form(),
+                        terms,
+                        bounds: Bounds::new(0., 0.),
+                    });
+                }
+
+                if u.head.min < 0. {
+                    m.add_equation(Equation {
+                        linear: LinearForm::default(),
+                        terms: vec![Term {
+                            function: PhysicalFunction::Product,
+                            inputs: [
+                                q_lf.clone(),
+                                LinearForm::variable(uh_var, 1.),
+                                Default::default(),
+                            ],
+                            weight: 1. / u.flow.max.max(1.),
+                        }],
+                        bounds: Bounds::new(0., f64::INFINITY),
+                    });
+                }
+                let h = LinearForm::variable(uh_var, 100.);
                 let machine = machines[g].clone();
                 if let Some(index) = up[k][g] {
-                    let power_var = up_flat[[index]];
+                    let power_var = up_base + index;
                     m.set_bounds(
                         power_var,
                         limits.power.min / scale,
                         limits.power.max / scale,
                     )?;
                     m.set_initial(power_var, p0 / scale)?;
-                    laws.extend(Equation::production(
+                    m.extend_equations(Equation::production(
                         machine,
-                        q,
+                        q_lf,
                         h,
-                        LinearForm::variable(power_var.var_id().unwrap().index(), scale),
+                        LinearForm::variable(power_var, scale),
                         u.flow.max.max(1.),
                         scale,
                         p.data.operating.machine_domains[g],
                     ));
-                    power[g] = (power_var * scale).into();
+                    power[g] = Affine::var(power_var, scale);
                 } else {
-                    laws.extend(Equation::power_limits(
+                    m.extend_equations(Equation::power_limits(
                         machine,
-                        q,
+                        q_lf,
                         h,
                         limits,
                         p.data.operating.machine_domains[g],
@@ -1089,8 +1143,12 @@ impl OperatingPoints {
                 }
                 let limits = &p.data.operating.plants[j][p.mesh.interval[t]];
                 let on = members.iter().any(|&g| controls.unit_on[g][operating_t]);
-                let total_q = members.iter().fold(mzero, |v, &g| v + unit_flow[g]);
-                let total_p = members.iter().fold(mzero, |v, &g| v + power[g]);
+                let mut total_q = Affine::zero();
+                let mut total_p = Affine::zero();
+                for &g in members {
+                    total_q.add_scaled(&unit_flow[g], 1.);
+                    total_p.add_scaled(&power[g], 1.);
+                }
                 let qs = members
                     .iter()
                     .map(|&g| s.units[g].flow.max)
@@ -1105,18 +1163,18 @@ impl OperatingPoints {
                     .iter()
                     .any(|&g| s.units[g].pump_characteristic.is_some())
                 {
-                    constraint!(
-                        m,
-                        total_q / qs >= if on { limits.flow.min / qs } else { 0. }
+                    m.add_ge(
+                        total_q.clone().scaled(1. / qs),
+                        if on { limits.flow.min / qs } else { 0. },
                     );
-                    constraint!(m, total_q / qs <= limits.flow.max / qs);
+                    m.add_le(total_q.scaled(1. / qs), limits.flow.max / qs);
                 }
                 if aggregate_power[j][operating_t] {
-                    constraint!(
-                        m,
-                        total_p / ps >= if on { limits.power.min / ps } else { 0. }
+                    m.add_ge(
+                        total_p.clone().scaled(1. / ps),
+                        if on { limits.power.min / ps } else { 0. },
                     );
-                    constraint!(m, total_p / ps <= limits.power.max / ps);
+                    m.add_le(total_p.scaled(1. / ps), limits.power.max / ps);
                 }
             }
         }
@@ -1143,6 +1201,12 @@ impl OperatingPoints {
                     flow: limits.flow,
                 });
                 use crate::hydraulics::head_limits::HeadLimit::*;
+                let q_lf = flow[g]
+                    [self.points[k].rate_cell(p.layout.plant(p.data.topology.unit_plants[g]))]
+                .clone()
+                .into_linear_form();
+                let hk_var = uh_base + uh[k][g].unwrap();
+                let hl_var = uh_base + uh[l][g].unwrap();
                 for (index, (component, scale)) in [
                     (UpperPower, u.power.max.max(1.)),
                     (LowerPower, u.power.max.max(1.)),
@@ -1155,24 +1219,14 @@ impl OperatingPoints {
                     if !p.data.operating.machine_domains[g].head_span_required[index] {
                         continue;
                     }
-                    laws.push(Equation {
+                    m.add_equation(Equation {
                         linear: Default::default(),
                         terms: vec![Term {
                             function: PhysicalFunction::HeadSpan(envelope.clone(), component),
                             inputs: [
-                                nlp::linear_form(
-                                    m,
-                                    flow[g][self.points[k]
-                                        .rate_cell(p.layout.plant(p.data.topology.unit_plants[g]))],
-                                )?,
-                                LinearForm::variable(
-                                    uh_flat[[uh[k][g].unwrap()]].var_id().unwrap().index(),
-                                    100.,
-                                ),
-                                LinearForm::variable(
-                                    uh_flat[[uh[l][g].unwrap()]].var_id().unwrap().index(),
-                                    100.,
-                                ),
+                                q_lf.clone(),
+                                LinearForm::variable(hk_var, 100.),
+                                LinearForm::variable(hl_var, 100.),
                             ],
                             weight: 1. / scale,
                         }],
