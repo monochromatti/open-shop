@@ -47,10 +47,84 @@ impl<'m> Network<'_, 'm> {
         Ok(levels)
     }
 
+    /// Hydraulic-cell by node, in metres. An open tunnel limits the
+    /// absolute head difference to R times capacity squared. Propagate
+    /// these difference inequalities along paths in either direction.
+    pub(super) fn reachable_heads(
+        &self,
+        problem: &PreparedProblem<'_>,
+    ) -> Result<Vec<Vec<Bounds>>, Error> {
+        let system = &problem.case().system;
+        let topology = &problem.data.topology;
+        let count = system.reservoirs.len() + system.junctions.len() + system.boundaries.len();
+        problem
+            .mesh
+            .interval
+            .iter()
+            .enumerate()
+            .map(|(t, &j)| {
+                let mut heads: Vec<_> = (0..count)
+                    .map(|n| {
+                        if let Some(reservoir) = system.reservoirs.get(n) {
+                            let volume = self.storage_domain[n][t];
+                            Bounds::new(
+                                reservoir.level.trial_level(volume.min),
+                                reservoir.level.trial_level(volume.max),
+                            )
+                        } else {
+                            problem.node_head_bounds(n, j)
+                        }
+                    })
+                    .collect();
+                // A shortest path needs at most count - 1 edges. All drop
+                // bounds include zero, so cycles cannot tighten a path.
+                for _ in 1..count {
+                    let mut changed = false;
+                    for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
+                        let tunnel = &problem.data.operating.tunnels[e][j];
+                        if tunnel.positions.iter().any(|p| p.opening == 0.) {
+                            continue;
+                        }
+                        let resistance = tunnel
+                            .positions
+                            .iter()
+                            .map(|p| p.resistance)
+                            .fold(0., f64::max);
+                        let loss =
+                            ((resistance * tunnel.capacity).next_up() * tunnel.capacity).next_up();
+                        let drop = Bounds::new(
+                            if topology.tunnel_outfalls[e].is_some() {
+                                0.
+                            } else {
+                                -loss
+                            },
+                            loss,
+                        );
+                        for (from, to, sign) in [(a, b, -1.), (b, a, 1.)] {
+                            let limit = heads[from].add_scaled(sign, drop);
+                            let h = &mut heads[to];
+                            if limit.min > h.min || limit.max < h.max {
+                                h.min = h.min.max(limit.min);
+                                h.max = h.max.min(limit.max);
+                                h.validate("reachable head")?;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                Ok(heads)
+            })
+            .collect()
+    }
+
     pub fn constrain_envelopes(
         &self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
+        domains: &[Vec<Bounds>],
     ) -> Result<PressureVariables<'m>, Error> {
         let case = problem.case();
         let s = &case.system;
@@ -67,16 +141,8 @@ impl<'m> Network<'_, 'm> {
             .chain(s.boundaries.iter().map(|b| vec![self.zero + b.head; nt]))
             .collect();
         for n in 0..nr + s.junctions.len() {
-            for (t, &j) in mesh.interval.iter().enumerate() {
-                let b = if let Some(reservoir) = s.reservoirs.get(n) {
-                    let volume = self.storage_domain[n][t];
-                    Bounds::new(
-                        reservoir.level.trial_level(volume.min),
-                        reservoir.level.trial_level(volume.max),
-                    )
-                } else {
-                    problem.node_head_bounds(n, j)
-                };
+            for (t, row) in domains.iter().enumerate() {
+                let b = row[n];
                 model.set_bounds(head_scaled[[n, t]], b.min / HEAD_SCALE, b.max / HEAD_SCALE)?;
             }
         }
@@ -121,8 +187,8 @@ impl<'m> Network<'_, 'm> {
             let (a, b) = problem.data.topology.tunnel_nodes[e];
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let interval = &intervals[j];
-                let source = problem.node_head_bounds(a, j);
-                let target = problem.node_head_bounds(b, j);
+                let source = domains[t][a];
+                let target = domains[t][b];
                 let drop = Bounds::new(source.min - target.max, source.max - target.min);
                 let capacity = Bounds::new(
                     if problem.data.topology.tunnel_outfalls[e].is_some() {
@@ -177,7 +243,7 @@ impl<'m> Network<'_, 'm> {
                 }
             }
         }
-        let running_unit = self.constrain_power_envelopes(problem, model, &head)?;
+        let running_unit = self.constrain_power_envelopes(problem, model, &head, domains)?;
         Ok(PressureVariables {
             node: head,
             running_unit,
@@ -189,6 +255,7 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         head: &[Vec<Expr<'m>>],
+        domains: &[Vec<Bounds>],
     ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
         let s = &problem.case().system;
         let mesh = &problem.mesh;
@@ -200,7 +267,9 @@ impl<'m> Network<'_, 'm> {
             let plant = &s.plants[plant_id];
             let pscale = unit.power.max.max(1.);
             for (t, &j) in mesh.interval.iter().enumerate() {
-                let bounds = problem.unit_head_bounds(g, j);
+                let a = domains[t][source];
+                let b = domains[t][target];
+                let bounds = problem.unit_head_from_nodes(g, j, a, b);
                 let limits = &problem.data.operating.units[g][j];
                 let q = self.flow[g][t];
                 let on = self.unit_on[g][j];
@@ -217,8 +286,6 @@ impl<'m> Network<'_, 'm> {
                     continue;
                 }
 
-                let a = problem.node_head_bounds(source, j);
-                let b = problem.node_head_bounds(target, j);
                 let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
                 // For generation use the higher of the receiving head and
                 // outlet floor. For pumping the direction is reversed.
@@ -261,10 +328,7 @@ impl<'m> Network<'_, 'm> {
                 } else {
                     true_outlet.min + tail - a.max
                 };
-                constraint!(
-                    model,
-                    h <= gross + (1. - on) * ((-inactive).max(0.) / HEAD_SCALE)
-                );
+                constraint!(model, h <= gross + (1. - on) * (-inactive / HEAD_SCALE));
                 // The complementary head inequality is needed by lower
                 // power bounds, in particular when pumping consumes energy.
                 let low_outlet = if floor >= b.max {
@@ -295,10 +359,7 @@ impl<'m> Network<'_, 'm> {
                 } else {
                     true_outlet.max + tail - a.min
                 };
-                constraint!(
-                    model,
-                    h >= gross - (1. - on) * (inactive.max(0.) / HEAD_SCALE)
-                );
+                constraint!(model, h >= gross - (1. - on) * (inactive / HEAD_SCALE));
 
                 // The binary perspective of the four bilinear envelope
                 // rows vanishes with the machine's flow and head when off.

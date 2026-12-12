@@ -102,14 +102,24 @@ let result = problem.solve_with_gap(&options, 30.0, 0.01)?;
 let schedule = result.schedule;
 ```
 
-This requests a 1% case-wide gap, measured as the upper bound minus the
-verified objective divided by the larger of one and the absolute verified
-objective. The initial solve uses `options.time_limit`. The second pass
-uses `improve_with_bound` with a separate 30 second allowance and all
-case-permitted unit commitments. Model construction and numerical work
-can overrun this allowance and require substantial memory. If the gap
-cannot be established, the call returns an error and leaves the saved
-plan unchanged. A loose bound alone says little about actual lost revenue.
+This requests a 1% case-wide gap. The relative gap is
+`(upper_bound - feasible_value) / max(1, abs(feasible_value))`.
+The strict path uses the full operating grid and disables SCIP primal
+heuristics. It bypasses the reduced switching grids and local dispatch
+search used by `solve`. An existing saved schedule is reconstructed and
+checked again. With no saved schedule, SCIP must supply a solution whose
+controls pass reconstruction and finer replay. A relaxation alone may
+have no physically feasible incumbent.
+
+The second argument allows 30 seconds for SCIP. Only
+`options.time_accuracy` is used for replay. Model construction can
+add substantial time and memory. A compact linear model bounds revenue
+first. If needed and time remains, the solver adds pressure variables
+and nonlinear physics for spatial branch and bound. If it cannot
+establish the requested gap, the call returns an error and leaves the
+saved plan unchanged. The gap is numerical, subject to solver and
+floating-point tolerances, and applies only on the common hydraulic grid.
+A loose bound alone says little about actual lost revenue.
 
 ## Update, continue and save a problem
 

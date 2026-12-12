@@ -145,3 +145,20 @@ fn a_small_opening_retains_pressure_accuracy_while_storage_changes() {
     assert!((s.tunnel_flow[0][0] - expected).abs() < 1e-11);
     assert!(s.validation.pressure_balance < 1e-6);
 }
+
+#[test]
+fn closed_gate_does_not_transmit_a_head_bound() {
+    let mut c = case();
+    // The 80 m difference is impossible across the open link at this
+    // capacity. The closed position still admits the two reservoir heads.
+    let link = &mut c.system.tunnels[0];
+    link.capacity = 1.;
+    link.gate_positions = vec![0., 1.];
+    let mut problem = SchedulingProblem::new(&c).unwrap();
+    let result = problem
+        .solve_with_gap(&SolveOptions::default(), 3., 1e-5)
+        .unwrap();
+    assert_eq!(result.schedule.tunnel_opening[0], [0., 0.]);
+    assert!(result.schedule.objective.abs() < 1e-6);
+    assert!(result.bound.upper_bound.abs() < 1e-5);
+}
