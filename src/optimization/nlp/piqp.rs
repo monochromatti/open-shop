@@ -151,11 +151,36 @@ impl CscMatrix {
         self.values.len()
     }
 
-    pub(crate) fn same_pattern(&self, other: &Self) -> bool {
-        self.nrows == other.nrows
-            && self.ncols == other.ncols
-            && self.col_ptr == other.col_ptr
-            && self.row_idx == other.row_idx
+    /// Refill PIQP's original column pattern. An entry can disappear when
+    /// a derivative vanishes. A new location requires a fresh factorization.
+    /// On failure the caller replaces all three matrices before calling PIQP.
+    fn refill(&mut self, next: &Self) -> bool {
+        if self.nrows != next.nrows || self.ncols != next.ncols || self.nnz() < next.nnz() {
+            return false;
+        }
+        if self.nnz() == next.nnz() {
+            if self.col_ptr != next.col_ptr || self.row_idx != next.row_idx {
+                return false;
+            }
+            self.values.copy_from_slice(&next.values);
+            return true;
+        }
+        self.values.fill(0.);
+        for j in 0..self.ncols {
+            let mut k = self.col_ptr[j] as usize;
+            let end = self.col_ptr[j + 1] as usize;
+            for i in next.col_ptr[j] as usize..next.col_ptr[j + 1] as usize {
+                while k < end && self.row_idx[k] < next.row_idx[i] {
+                    k += 1;
+                }
+                if k == end || self.row_idx[k] != next.row_idx[i] {
+                    return false;
+                }
+                self.values[k] = next.values[i];
+                k += 1;
+            }
+        }
+        true
     }
 
     fn as_raw_mut(&mut self) -> ffi::PiqpCsc {
@@ -339,29 +364,30 @@ impl PiqpSolver {
             });
         }
 
-        let mut p_copy = p_mat.clone();
         let mut c_copy = c.to_vec();
-        let mut a_copy = a_mat.clone();
         let mut b_copy = b.to_vec();
-        let mut g_copy = g_mat.clone();
         let mut hl_copy = clamp_bounds(h_l);
         let mut hu_copy = clamp_bounds(h_u);
         let mut xl_copy = clamp_bounds(x_l);
         let mut xu_copy = clamp_bounds(x_u);
-
-        let mut raw_p = p_copy.as_raw_mut();
-        let mut raw_a = a_copy.as_raw_mut();
-        let mut raw_g = g_copy.as_raw_mut();
 
         let settings = build_settings(config);
         let can_update = !self.workspace.is_null()
             && self.n == n
             && self.p == p
             && self.m == m
-            && self.p_pattern.same_pattern(p_mat)
-            && self.a_pattern.same_pattern(a_mat)
-            && self.g_pattern.same_pattern(g_mat);
+            && self.p_pattern.refill(p_mat)
+            && self.a_pattern.refill(a_mat)
+            && self.g_pattern.refill(g_mat);
 
+        if !can_update {
+            self.p_pattern.clone_from(p_mat);
+            self.a_pattern.clone_from(a_mat);
+            self.g_pattern.clone_from(g_mat);
+        }
+        let mut raw_p = self.p_pattern.as_raw_mut();
+        let mut raw_a = self.a_pattern.as_raw_mut();
+        let mut raw_g = self.g_pattern.as_raw_mut();
         if can_update {
             // SAFETY: `self.workspace` is live and every matrix has the exact CSC sparsity
             // pattern passed to `piqp_setup_sparse`. All slices outlive the call.
@@ -453,9 +479,6 @@ impl PiqpSolver {
             self.n = n;
             self.p = p;
             self.m = m;
-            self.p_pattern = p_copy;
-            self.a_pattern = a_copy;
-            self.g_pattern = g_copy;
         }
 
         // SAFETY: `self.workspace` is initialized and exclusively owned by `self`.
@@ -656,6 +679,35 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_workspace_tracks_vanishing_and_returning_derivatives() {
+        // Project the origin onto x + a*y = 1. The y coefficient
+        // disappears at a = 0, then returns with opposite sign.
+        let p = CscMatrix::from_triplets(2, 2, [(0, 0, 1.), (1, 1, 1.)]);
+        let mut solver = PiqpSolver::new();
+        for a in [2., 0., -1.] {
+            let row = CscMatrix::from_triplets(1, 2, [(0, 0, 1.), (0, 1, a)]);
+            let sol = solver
+                .solve_qp(
+                    &p,
+                    &[0.; 2],
+                    &row,
+                    &[1.],
+                    &CscMatrix::zeros(0, 2),
+                    &[],
+                    &[],
+                    &[-10.; 2],
+                    &[10.; 2],
+                    PiqpConfig::default(),
+                )
+                .unwrap();
+            assert_eq!(sol.status, PiqpStatus::Solved);
+            let x = 1. / (1. + a * a);
+            assert!((sol.x[0] - x).abs() < 1e-7);
+            assert!((sol.x[1] - a * x).abs() < 1e-7);
+        }
+    }
 
     #[test]
     fn sparse_piqp_solves_qp_and_satisfies_kkt_stationarity_and_updates() {
