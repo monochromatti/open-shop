@@ -1136,44 +1136,12 @@ seeded with the incoming states has a soft time limit of one quarter of its
 allowance, effective once it has an incumbent. Neither stopping rule applies
 to the independent objective bound.
 
-For cold starts of at least 120 operating intervals with units and fixed
-travel times, we first try two smaller commitment models. We skip this
-step for prescribed commitments, reserve groups and discrete river states.
-The first model seeks switching opportunities at price changes. Following
-the dynamic programming approach to curve approximation~@bellman1961,
-let $w_i$ be interval duration, $p_i$ the price, and $E(j,t)$ the sum
-of $w_i (p_i - overline(p))^2$ over $j <= i < t$, with $overline(p)$
-the duration-weighted mean in that block. For $b$ blocks the minimum
-total cost satisfies
-$
- D(b,t) = min_(max(0,t-15) <= j < t) (D(b-1,j) + E(j,t)).
-$
-We set $D(0,0)=0$ and give impossible prefixes infinite cost. A backward
-scan updates the mean and centered sum of squares incrementally~@welford1962.
-We use $ceil(n/5)$ blocks for each consecutive chunk of $n <= 480$
-intervals to limit memory. The second model places boundaries every four
-intervals, independently of price. Both retain changes of operating rules
-and take duration-weighted means of prices and natural inflows. This
-preserves total inflow and the revenue of a constant power trajectory
-within each block. Variable head, start costs and constraints can still
-change the relative value of different commitments.
-
-We hold each proposed discrete state over its block and reconstruct the
-trajectory on the original operating intervals. When the lifted flows
-violate limits we first minimize departure from the proposed flows,
-then try to improve revenue. We retain only schedules that pass the
-original physical checks and finer replay. These trials share the
-initial half of the solve allowance. We then search for commitments on
-all original operating intervals using the best available schedule to
-evaluate the hydraulic linearization. All case-permitted switching
-times remain available in this model. The search is time limited and
-the linearization can still misrepresent the nonlinear feasible set.
-
-Agreement between partitions cannot bound lost revenue. For example,
-when usable storage permits only one hour of minimum generation, two
-models that both group the only two profitable hours cannot generate
-in either. They may agree at zero revenue while an hourly plan earns
-a positive amount.
+Each proposal uses the original operating intervals. Commitment is
+discrete on that grid even when hydraulic integration requires many
+steps inside one operating interval. The linearized proposal model can
+misrepresent the nonlinear feasible set. Its objective cannot establish
+an optimality gap. The separate bounded search below uses globally valid
+envelopes and independent replay for that purpose.
 
 For dispersed transport, a cold start can also continue the last measured
 unit flow. For a single direct outfall we can infer it from the last river

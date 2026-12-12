@@ -169,7 +169,13 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
     // Recover a lower bound from dispatch and close the gap spatially.
     let cold = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 4., 1e-5)
+        .solve_with_gap(
+            &SolveOptions {
+                time_limit: 4.,
+                ..Default::default()
+            },
+            1e-5,
+        )
         .unwrap();
     assert!((cold.schedule.objective - exact).abs() < 1e-4);
     assert!(cold.bound.coupled_upper_bound.is_some());
@@ -323,8 +329,8 @@ fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
     let exact = 100. * 0.00981 * 0.9 * 12. * (100. - 0.18 * 12. - 7.2 - 3.2);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions::default();
-    let cold = problem.solve_with_gap(&options, 4., 0.05).unwrap();
-    let warm = problem.solve_with_gap(&options, 4., 0.05).unwrap();
+    let cold = problem.solve_with_gap(&options, 0.05).unwrap();
+    let warm = problem.solve_with_gap(&options, 0.05).unwrap();
     for result in [&cold, &warm] {
         assert!(result.bound.upper_bound >= exact - 1e-4);
         assert!(result.schedule.objective <= exact + 1e-4);
@@ -355,7 +361,7 @@ fn parallel_penstocks_enclose_the_analytic_optimum() {
     problem
         .set_schedule(&schedule, &options.time_accuracy)
         .unwrap();
-    let result = problem.solve_with_gap(&options, 3., 1e-5).unwrap();
+    let result = problem.solve_with_gap(&options, 1e-5).unwrap();
     assert!(result.bound.upper_bound >= exact - 1e-5);
     assert!(result.bound.coupled_upper_bound.is_none());
 }
@@ -372,14 +378,26 @@ fn cold_dispatch_restores_the_minimum_head_at_a_binding_discharge() {
     // request must continue until the physical gap closes.
     let projected = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 4., 0.6)
+        .solve_with_gap(
+            &SolveOptions {
+                time_limit: 4.,
+                ..Default::default()
+            },
+            0.6,
+        )
         .unwrap();
     assert!(projected.schedule.validation.feasible);
     assert!(projected.bound.coupled_upper_bound.is_none());
     assert!(projected.schedule.objective <= exact + 1e-4);
     let result = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 4., 1e-5)
+        .solve_with_gap(
+            &SolveOptions {
+                time_limit: 4.,
+                ..Default::default()
+            },
+            1e-5,
+        )
         .unwrap();
     assert!(result.schedule.validation.feasible);
     assert!(result.schedule.time_error.as_ref().unwrap().converged());

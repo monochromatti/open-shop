@@ -156,7 +156,13 @@ fn closed_gate_does_not_transmit_a_head_bound() {
     link.gate_positions = vec![0., 1.];
     let mut problem = SchedulingProblem::new(&c).unwrap();
     let result = problem
-        .solve_with_gap(&SolveOptions::default(), 3., 1e-5)
+        .solve_with_gap(
+            &SolveOptions {
+                time_limit: 3.,
+                ..Default::default()
+            },
+            1e-5,
+        )
         .unwrap();
     assert_eq!(result.schedule.tunnel_opening[0], [0., 0.]);
     assert!(result.schedule.objective.abs() < 1e-6);

@@ -33,6 +33,7 @@ nix develop -c cargo run --release -p openshop --example schedule -- case.json 6
 | Method | Purpose |
 | --- | --- |
 | `solve(&options)` | Search over discrete choices and nonlinear dispatch. Reuse compatible retained controls. |
+| `solve_with_gap(&options, gap)` | Save only a replayed plan within a numerical case-wide objective gap. |
 | `solve_from(&controls, &options)` | Start the same search from supplied controls. |
 | `refine(&controls, &options)` | Improve continuous dispatch with discrete choices fixed. Retain a better verified starting schedule. |
 | `reconstruct(&controls)` | Solve the hydraulic equations for prescribed controls, without optimization. |
@@ -47,14 +48,11 @@ controls time allowance, iteration limit, nonlinear tolerance and time accuracy.
 `1` for acceptable, negative for interrupted or failed), not a substitute for
 validation.
 
-For long cold starts with fixed travel times, the solver may try two
-coarser schedules of unit switches. One follows price changes and one
-uses regular blocks. Both are dispatched on the original operating
-intervals and must pass finer replay. These trials share the first
-half of the solve allowance. The subsequent commitment model allows
-switching at every original operating boundary subject to the case
-restrictions. A short deadline can still leave only the initial
-schedule verified. Ordinary solves give no optimality guarantee.
+The commitment search keeps every operating interval available for
+switching. The case can impose minimum run times and other restrictions.
+An ordinary solve searches for a good feasible schedule and gives no
+optimality guarantee. Use [objective bounds](#objective-bounds) when
+the application must enforce a gap before saving a plan.
 
 `Schedule::controls()` extracts operating decisions and head guesses. In
 `Controls`, a fixed-speed pump's discharge is a guess; its characteristic
@@ -94,36 +92,42 @@ continuous-time problem. The linear commitment proposal is not a bound.
 `improve_with_bound(&schedule, scope, &options)` also attempts local dispatch
 from the global search's discrete decisions and keeps a verified improvement.
 
-To require a numerical gap before saving a plan, use the following
-instead of an ordinary solve.
+To require a numerical gap before saving a plan, give the search and
+continuous dispatch a single time allowance in seconds.
 
 ```rust,ignore
-let result = problem.solve_with_gap(&options, 30.0, 0.01)?;
+let options = openshop::SolveOptions {
+    time_limit: 30.,
+    ..Default::default()
+};
+let result = problem.solve_with_gap(&options, 0.05)?;
 let schedule = result.schedule;
 ```
 
-This requests a 1% case-wide gap. The relative gap is
-`(upper_bound - feasible_value) / max(1, abs(feasible_value))`.
-The strict path keeps every operating interval and disables SCIP primal
-heuristics. With a saved plan, it reconstructs and checks the plan again.
-From a cold start, branch and bound supplies integer decisions. If the
-compact relaxation determines all gate commands, the solver tests
-the resulting flows and, if needed, projects them onto the physical
-constraints by minimizing time-weighted squared flow changes. If the
-gap remains open, continuous dispatch optimizes revenue with those
-discrete decisions. The same physical checks apply after dispatch. An integral solution
-of the relaxation alone does not establish feasibility.
+The second argument is a fraction. A value of 0.05 requires a 5% gap or
+better, measured as `(upper_bound - feasible_value) / max(1, abs(feasible_value))`.
+The solver checks this condition after reconstruction and finer replay.
+An error leaves the saved plan unchanged. The limit is cooperative.
+Model construction, native solver calls and verification can add time.
 
-The second argument gives the search and cold dispatch a shared allowance
-of 30 seconds. It overrides `options.time_limit`. The dispatch uses the
-other solver options. Model construction and verification can add time.
-Selectable tunnel positions and variable gates with nonlinear outlet laws
-require the spatial model to determine their commands. If dispatch needs
-a finer grid, the solver must establish a bound on the same grid as the
-verified schedule. If it cannot establish the requested gap, the call
-returns an error and leaves the saved plan unchanged. The gap is numerical, subject to solver and
-floating-point tolerances, and applies only on the common hydraulic grid.
-A loose bound alone says little about actual lost revenue.
+The bounded search keeps all operating intervals and disables SCIP primal
+heuristics. It rechecks an existing plan on the common grid. From a cold
+start, branch and bound supplies integer decisions. The compact model can
+recover controlled river openings from net withdrawals. Selectable tunnel
+positions and variable gates with nonlinear outlet laws require the
+spatial model to determine their commands.
+
+If the relaxed controls fail verification, continuous dispatch first
+minimizes the time-weighted squared changes in flow subject to the physical
+constraints. If the gap remains open, it optimizes revenue with the same
+discrete decisions and checks the result again. The upper bound still covers
+all permitted commitments. A failure to find a plan within the allowance
+does not establish infeasibility.
+
+The gap is numerical and applies only to the finite common grid.
+A loose upper bound alone says little about actual lost revenue.
+The [benchmark notes](solver-experiments.md) show how to run a cold
+check and how to check a saved schedule.
 
 ## Update, continue and save a problem
 

@@ -1,0 +1,219 @@
+//! Power envelopes for exclusively supplied generating trees.
+//! Flow is in m³/s, head in metres and electrical power in MW.
+use super::{curves::Conversion, hydraulics::Network};
+use crate::{Bounds, PreparedProblem};
+use oximo::prelude::*;
+
+/// Every layer before the first machine carries the full discharge F.
+/// Hölder gives sum R_i q_i³ >= R_eq F³ within each parallel layer.
+/// A closed pipe contributes zero conductance and a lossless path
+/// makes its layer resistance zero.
+fn series_resistance(layers: &[Vec<usize>], resistance: impl Fn(usize) -> f64) -> f64 {
+    layers
+        .iter()
+        .map(|layer| {
+            let conductance: f64 = layer.iter().map(|&i| resistance(i).sqrt().recip()).sum();
+            conductance.recip().powi(2)
+        })
+        .sum()
+}
+
+/// For z in [-width,0], bound z F - R F³ above by
+/// (2 x - 3 F) loss + chord z. The chord spans the endpoint
+/// maxima over F >= 0. Rationalizing the difference avoids
+/// cancellation as the head range collapses.
+fn loss_support(resistance: f64, x: f64, width: f64) -> Option<(f64, f64)> {
+    let loss = resistance * x * x;
+    if x <= 0. || loss <= 0. || !loss.is_finite() {
+        return None;
+    }
+    let chord = if width >= 3. * loss {
+        2. * loss * x / width
+    } else {
+        let y = (x * x - width / (3. * resistance)).max(0.).sqrt();
+        (2. / 3.) * (x * x + x * y + y * y) / (x + y)
+    };
+    Some((loss, chord))
+}
+
+/// Find the generating units supplied exclusively by each tunnel.
+/// Junction conservation then gives F = sum q, even for a branching
+/// penstock. A second supply, cycle or pump invalidates this identity.
+struct Intake {
+    root: usize,
+    units: Vec<usize>,
+    layers: Vec<Vec<usize>>,
+}
+
+fn intakes(problem: &PreparedProblem<'_>) -> Vec<Intake> {
+    let topology = &problem.data.topology;
+    let system = &problem.case().system;
+    let n = system.reservoirs.len();
+    let mut result = Vec::new();
+    'root: for root in 0..system.tunnels.len() {
+        let mut units = Vec::new();
+        let mut pending = vec![(root, 0)];
+        let mut layers = Vec::<Vec<usize>>::new();
+        let mut depth = usize::MAX;
+        while let Some((e, d)) = pending.pop() {
+            if layers.len() == d {
+                layers.push(Vec::new());
+            }
+            layers[d].push(e);
+            let v = topology.tunnel_nodes[e].1;
+            if !(n..n + system.junctions.len()).contains(&v)
+                || topology.tunnel_outfalls[e].is_some()
+            {
+                continue 'root;
+            }
+            for &(g, sign) in &topology.incidence[v] {
+                if sign > 0. || system.units[g].mode != crate::UnitMode::Generate {
+                    continue 'root;
+                }
+                depth = depth.min(d);
+                units.push(g);
+            }
+            for &(other, sign) in &topology.tunnel_incidence[v] {
+                if other != e {
+                    if sign > 0. || other == root {
+                        continue 'root;
+                    }
+                    pending.push((other, d + 1));
+                }
+            }
+        }
+        if !units.is_empty() {
+            layers.truncate(depth + 1);
+            result.push(Intake {
+                root,
+                units,
+                layers,
+            });
+        }
+    }
+    result
+}
+
+impl<'m> Network<'_, 'm> {
+    pub(super) fn intake_power(
+        &self,
+        problem: &PreparedProblem<'_>,
+        model: &'m Model,
+        domains: &[Vec<Bounds>],
+        conversion: &[Vec<Option<Conversion>>],
+        cold_master: bool,
+    ) {
+        let topology = &problem.data.topology;
+        let nr = problem.case().system.reservoirs.len();
+        for Intake {
+            root: e,
+            units,
+            layers,
+        } in intakes(problem)
+        {
+            // The shared loss cuts span several pipes and repeat across
+            // tangents. In the cold master keep these rows local to a
+            // hydraulic step by using the reachable gross head ceiling.
+            // Retain the level terms on individual pipes. Subsequent
+            // bounding passes include them on the entire intake tree.
+            let use_levels = !cold_master || layers.len() == 1;
+            let source = topology.tunnel_nodes[e].0;
+            for (t, &j) in problem.mesh.interval.iter().enumerate() {
+                let tunnel = &problem.data.operating.tunnels[e][j];
+                let resistance = series_resistance(&layers, |edge| {
+                    problem.data.operating.tunnels[edge][j]
+                        .positions
+                        .iter()
+                        .filter(|p| p.opening > 0.)
+                        .map(|p| p.resistance)
+                        .fold(f64::INFINITY, f64::min)
+                });
+                if !resistance.is_finite() || resistance <= 0. {
+                    continue;
+                }
+                let slope = units
+                    .iter()
+                    .map(|&g| conversion[g][t].map_or(0., |p| p.slope))
+                    .fold(f64::INFINITY, f64::min);
+                if slope <= 0. {
+                    continue;
+                }
+                let mut excess = self.zero;
+                let mut discharge = self.zero;
+                let mut min_slack = f64::INFINITY;
+                for &g in &units {
+                    let line = conversion[g][t].unwrap();
+                    discharge = discharge + self.flow[g][t];
+                    let outlet = topology.unit_nodes[g].1;
+                    let gross = domains[t][source].max - domains[t][outlet].min;
+                    min_slack = min_slack.min(gross - line.head);
+                    excess = excess + self.power[g][t]
+                        - self.flow[g][t] * (line.peak + slope * (gross - line.head));
+                }
+                // Relative to the independent head maxima, the common
+                // gross head changes by z in [-width,0]. Bound z from
+                // above with the same affine level envelopes as spatial search.
+                let mut z = self.zero;
+                let mut width = 0.;
+                if use_levels && source < nr {
+                    let (level, error) = self.mean_level(problem, source, t);
+                    let h = domains[t][source];
+                    z = z + level + (error.max - h.max);
+                    width += h.max - h.min;
+                }
+                let outlet = topology.unit_nodes[units[0]].1;
+                if use_levels
+                    && outlet < nr
+                    && units.iter().all(|&g| topology.unit_nodes[g].1 == outlet)
+                {
+                    let (level, error) = self.mean_level(problem, outlet, t);
+                    let h = domains[t][outlet];
+                    z = z - level + (h.min - error.min);
+                    width += h.max - h.min;
+                }
+                // A finer set of supports pays off for parallel penstocks.
+                // Each support holds for every discharge, including zero.
+                let segments = if layers.len() > 1 { 8 } else { 1 };
+                for k in 1..=segments {
+                    let x = (k as f64 / segments as f64) * tunnel.capacity;
+                    let Some((loss, chord)) = loss_support(resistance, x, width) else {
+                        continue;
+                    };
+                    if 3. * loss + width <= min_slack {
+                        continue;
+                    }
+                    constraint!(
+                        model,
+                        excess + (discharge * 3. - 2. * x) * (slope * loss) <= z * (slope * chord)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_loss_supports_cover_head_and_discharge_together() {
+        let resistance = series_resistance(&[vec![0], vec![1, 2]], |i| [0.05, 0.2, 0.05][i]);
+        // At 1:2 splitting, the parallel branches have equal head loss.
+        assert!((resistance * 144. - 10.4).abs() < 1e-12);
+        for x in [0.5, 4., 12.] {
+            let threshold = 3. * resistance * x * x;
+            for width in [0., 1e-12, threshold / 2., threshold, 2. * threshold] {
+                let (loss, chord) = loss_support(resistance, x, width).unwrap();
+                for i in 0..=48 {
+                    let flow = f64::from(i) / 4.;
+                    for z in [-width, -width / 2., 0.] {
+                        let exact = flow * (z - resistance * flow * flow);
+                        let upper = (2. * x - 3. * flow) * loss + chord * z;
+                        assert!(exact <= upper + 1e-11);
+                    }
+                }
+            }
+        }
+    }
+}
