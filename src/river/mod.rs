@@ -136,9 +136,6 @@ pub(crate) struct Routing {
     /// Interior storage relative to straight interpolation of interval endpoints.
     /// The correction is a volume (m³), and vanishes at both endpoints.
     pub storage_shape: Vec<Vec<Vec<(f64, LinearForm)>>>,
-    /// Sub-step duration (hours) and incoming river arrival volume (m³) between
-    /// consecutive storage-shape knots when interior arrival knots are present.
-    pub storage_step: Vec<Vec<Vec<(f64, LinearForm)>>>,
 }
 
 /// A prepared release and its reference-flow partition. All observations
@@ -591,7 +588,6 @@ impl Routing {
             .map(|r| vec![LinearForm::default(); layout.node(r).dt.len()])
             .collect();
         let mut storage_shape = vec![Vec::new(); s.reservoirs.len()];
-        let mut storage_step = vec![Vec::new(); s.reservoirs.len()];
         for (r, reservoir) in s.reservoirs.iter().enumerate() {
             deadline.check()?;
             let incoming: Vec<_> = s
@@ -633,38 +629,22 @@ impl Routing {
                 let first = times.partition_point(|&v| v <= w[0]);
                 let last = times.partition_point(|&v| v < w[1]);
                 let mut vertices = vec![(0., LinearForm::default())];
-                let mut steps = Vec::new();
                 let mut previous = w[0];
                 let mut correction = LinearForm::default();
                 for &time in &times[first..last] {
-                    let mut step_arrival = LinearForm::default();
                     for &i in &incoming {
                         let volume = transported[i]
                             .as_ref()
                             .unwrap()
                             .observe(Observation::Arrival(previous, time));
-                        step_arrival.add_scaled(&volume, 3600.);
                         correction.add_scaled(&volume, 3600.);
                         correction.add_scaled(&arrivals[i][t], -3600. * (time - previous));
                     }
-                    steps.push((time - previous, step_arrival));
                     vertices.push(((time - w[0]) / (w[1] - w[0]), correction.clone()));
                     previous = time;
                 }
-                if !steps.is_empty() {
-                    let mut step_arrival = LinearForm::default();
-                    for &i in &incoming {
-                        let volume = transported[i]
-                            .as_ref()
-                            .unwrap()
-                            .observe(Observation::Arrival(previous, w[1]));
-                        step_arrival.add_scaled(&volume, 3600.);
-                    }
-                    steps.push((w[1] - previous, step_arrival));
-                }
                 vertices.push((1., LinearForm::default()));
                 storage_shape[r].push(vertices);
-                storage_step[r].push(steps);
             }
         }
         let releases = transported
@@ -684,7 +664,6 @@ impl Routing {
             inventory,
             reservoir_net,
             storage_shape,
-            storage_step,
         })
     }
 
