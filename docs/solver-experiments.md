@@ -659,3 +659,54 @@ to verify an incumbent. The fixed cascades and the wetter week need
 further work. These checks do not guarantee either a runtime or a global
 optimum. They compare a physical objective with a numerical bound on the
 same finite grid.
+
+### Local shared-loss supports in the cold master
+
+We profiled revision `3299680` on the 168 h Tokke–Vinje case. The root
+LP accounted for 24,518 of 28,465 simplex iterations. The entire integer
+solve took 16.34 s and the first verified plan returned at 17.95 s.
+The root iteration count motivated a change to the sparsity of the LP.
+
+* Summing water balances to express water value through terminal inventory
+  gave an equivalent objective, but the LP was still at the root after
+  43,803 iterations and 30 s. Disabling presolve on the original model
+  took 25.51 s to return a plan. Neither change was retained.
+* Replacing every shared and individual head deviation with its reachable
+  ceiling and using four shared tangents returned 5,903,718 with a 4.52%
+  gap in 7.72 s. The dry case failed to verify a schedule, and the wet
+  case missed the target with a 5.60% gap. This variant was rejected.
+* A common auxiliary head variable kept the original dual bound but
+  failed to verify a schedule within the 22 s development allowance.
+* Removing the storage columns only from the repeated multi-layer
+  supports kept the single-layer level information. The integer solve
+  took 10.18 s (21,021 root iterations, 25,072 total). The first verified
+  plan returned at 11.61 s. This is the variant used below.
+
+The cubic tangent inequality in the paper holds over all feasible
+discharges. It changes the relaxation, never the permitted switching
+times or the physical model. A saved incumbent and subsequent bounding
+passes still use all the storage terms. A falling-forebay test compares
+both numerical bounds with a known optimum for unequal parallel pipes.
+
+| Cold case | Allowance (s) | Earlier wall (s) | New wall (s) | Verified value | Upper bound | Gap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tokke–Vinje 24 h | 10 | 4.82 | 3.24 | 750,657 | 779,243 | 3.808% |
+| Tokke–Vinje 168 h | 30 | 20.39 | 12.15 | 5,939,720 | 6,162,777 | 3.755% |
+| Less inflow | 30 | 17.70 | 12.61 | 5,381,743 | 5,636,165 | 4.727% |
+| Shifted prices | 30 | 20.28 | 11.22 | 5,915,446 | 6,163,660 | 4.196% |
+| More inflow | 60 | 44.95 | 57.07 | 6,414,688 | 6,672,899 | 4.025% |
+| Fixed cascade 168 h | 15 | 15.08 | 15.09 | 435,474 | 576,932 | 32.484% |
+| Fixed cascade 336 h | 15 | 15.14 | 15.24 | — | 1,114,589 | — |
+
+The two fixed cases again failed strict acceptance. All five Tokke–Vinje
+cases passed. The wet week cost 12.12 s more and lost 0.99% in objective.
+The day lost 0.30%. The original week gained 0.57%. Changes in the master
+alter which assignment is reached first, so an earlier feasible plan
+can have a higher or lower objective.
+
+As in the preceding table, wall times include startup through return,
+and a verified plan is available to the caller only on success. Two more
+runs of the original week gave identical values and gaps in 18.93 and
+12.67 s on the example's internal clock, compared with 12.09 s in the
+table run. The slowest repeat shared CPUs with compilation and another
+benchmark. These are development measurements with variable contention.

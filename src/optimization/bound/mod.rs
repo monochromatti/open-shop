@@ -793,11 +793,6 @@ impl PreparedProblem<'_> {
                 }
             }
         }
-        network.intake_power(self, &model, &domains, &conversion);
-        let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
-        value = value - network.constrain_economics(self, &model, &target_levels)?;
-        // Gate-movement costs are nonnegative and enter with the exact gate graph.
-        objective!(model, Max, value / 1000.);
         // With fixed tunnel positions, controlled withdrawals determine
         // the remaining gate decisions by inversion of their linear law.
         let direct = operating
@@ -809,6 +804,12 @@ impl PreparedProblem<'_> {
                 matches!(system.rivers[r].law, crate::RiverLaw::Controlled)
                     || operating.river_gate[r].iter().all(|b| b.min == b.max)
             });
+        let cold_master = direct && feasible.is_none();
+        network.intake_power(self, &model, &domains, &conversion, cold_master);
+        let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
+        value = value - network.constrain_economics(self, &model, &target_levels)?;
+        // Gate-movement costs are nonnegative and enter with the exact gate graph.
+        objective!(model, Max, value / 1000.);
         let mut solver = Scip::new();
         let mut solve = |time_limit| {
             let options = ScipOptions::default()
@@ -820,7 +821,7 @@ impl PreparedProblem<'_> {
             // Depth-first branch and bound reaches integral assignments
             // without a rounding heuristic. The MIP gap only terminates
             // this stage. Physical acceptance uses the external gap.
-            let options = if direct && feasible.is_none() {
+            let options = if cold_master {
                 options
                     .real_param("limits/gap", max_relative_gap.min(1.))
                     .int_param("nodeselection/dfs/stdpriority", 10_000_000)
@@ -863,7 +864,7 @@ impl PreparedProblem<'_> {
         let mut coupled_upper_bound = None;
         let mut result = coarse;
         let mut coupled_controls = None;
-        if !(direct && feasible.is_none() && result.has_solution())
+        if !(cold_master && result.has_solution())
             && allowance.saturating_sub(started.elapsed()).as_secs_f64() > 0.01
             && upper_bound.is_none_or(|b| {
                 feasible.is_none_or(|v| (b - v) / v.abs().max(1.) > max_relative_gap)
