@@ -410,26 +410,7 @@ pub(crate) fn build_dispatch(
             );
         }
     }
-    let nvs: usize = routing
-        .storage_step
-        .iter()
-        .flatten()
-        .map(|steps| steps.len().saturating_sub(1))
-        .sum();
-    variable!(m,0.0 <= vs_flat[k in 0..nvs] <= 1.0);
-    let mut vs_cursor = 0;
-    let mut substep_chains: Vec<(usize, Vec<usize>, usize)> = Vec::new();
     let mut storage_paths: Vec<Vec<Vec<(f64, Expr<'_>)>>> = vec![Vec::new(); nr];
-    let reservoir_outlets: Vec<Vec<usize>> = (0..nr)
-        .map(|r| {
-            routing
-                .outlets
-                .iter()
-                .enumerate()
-                .filter_map(|(k, &e)| (s.rivers[e].source == s.reservoirs[r].name).then_some(k))
-                .collect()
-        })
-        .collect();
     for (r, reservoir) in s.reservoirs.iter().enumerate() {
         deadline.check()?;
         let mesh = layout.node(r);
@@ -454,7 +435,6 @@ pub(crate) fn build_dispatch(
         }
         let initial = (reservoir.initial_storage - reservoir.storage.min) / range;
         m.fix(v[r][0], initial)?;
-        let mut v_guess = Vec::with_capacity(v[r].len());
         for (t, &volume) in v[r].iter().enumerate() {
             let guess = start
                 .map_or(initial, |p| {
@@ -462,7 +442,6 @@ pub(crate) fn build_dispatch(
                 })
                 .clamp(0., 1.);
             m.set_initial(volume, guess)?;
-            v_guess.push(guess);
         }
         for t in 0..nc {
             let change = (v[r][mesh.vertices[t + 1]] - v[r][mesh.vertices[t]]) * range;
@@ -483,77 +462,37 @@ pub(crate) fn build_dispatch(
             for &(e, sign) in &topology.tunnel_incidence[r] {
                 local_net = local_net + qt[e][t] * (sign * tunnel_scale[e]);
             }
-            let steps = &routing.storage_step[r][t];
-            if steps.is_empty() {
-                let net = local_net
-                    + crate::optimization::nlp::linear_expression(
-                        &routing.reservoir_net[r][t],
-                        &river_columns,
-                        zero(),
-                    );
-                let rate = (v[r][t + 1] - v[r][t]) * (range / (3600. * mesh.dt[t]));
-                constraint!(
-                    m,
-                    name = format!("water_balance[{r},{t}]"),
-                    rate - net == 0.0
-                );
-                storage_paths[r].push(vec![
-                    (0., (v[r][t] * range + reservoir.storage.min).into()),
-                    (1., (v[r][t + 1] * range + reservoir.storage.min).into()),
-                ]);
-            } else {
-                for &ok in &reservoir_outlets[r] {
-                    local_net = local_net - river_columns[routing.columns.outlets[ok].start + t];
-                }
-                let ibounds = operating.reservoirs[r].interval_storage[mesh.interval[t]];
-                let lo = (ibounds.min - reservoir.storage.min) / range;
-                let hi = (ibounds.max - reservoir.storage.min) / range;
-                let k = steps.len();
-                let mut cell_vars = Vec::with_capacity(k + 1);
-                cell_vars.push(v[r][t]);
-                for j in 1..k {
-                    let sv = vs_flat[[vs_cursor]];
-                    vs_cursor += 1;
-                    m.set_bounds(sv, lo, hi)?;
-                    let (fraction, correction) = &routing.storage_shape[r][t][j];
-                    let guess = (v_guess[t] * (1. - fraction)
-                        + v_guess[t + 1] * fraction
-                        + correction.value(&reference_columns) / range)
-                        .clamp(lo, hi);
-                    m.set_initial(sv, guess)?;
-                    cell_vars.push(sv);
-                }
-                cell_vars.push(v[r][t + 1]);
-                if k > 1 {
-                    substep_chains.push((
-                        cell_vars[0].var_id().unwrap().index(),
-                        cell_vars[1..k]
-                            .iter()
-                            .map(|var| var.var_id().unwrap().index())
-                            .collect(),
-                        cell_vars[k].var_id().unwrap().index(),
-                    ));
-                }
-                for (j, (dt_sub, arrival_vol)) in steps.iter().enumerate() {
-                    let denom = 3600. * dt_sub;
-                    let rate = (cell_vars[j + 1] - cell_vars[j]) * (range / denom);
-                    let arrival =
-                        nlp::linear_expression(arrival_vol, &river_columns, zero()) / denom;
-                    constraint!(
-                        m,
-                        name = format!("water_balance[{r},{t},{j}]"),
-                        rate - local_net - arrival == 0.0
-                    );
-                }
-                let path = routing.storage_shape[r][t]
-                    .iter()
-                    .zip(&cell_vars)
-                    .map(|((fraction, _), &sv)| {
-                        (*fraction, (sv * range + reservoir.storage.min).into())
-                    })
-                    .collect();
-                storage_paths[r].push(path);
+            let net = local_net
+                + nlp::linear_expression(&routing.reservoir_net[r][t], &river_columns, zero());
+            let rate = (v[r][t + 1] - v[r][t]) * (range / (3600. * mesh.dt[t]));
+            constraint!(
+                m,
+                name = format!("water_balance[{r},{t}]"),
+                rate - net == 0.0
+            );
+
+            // All local rates are constant within this hydraulic cell.
+            // Only the cumulative arrival relative to its mean changes
+            // the storage path between the two endpoint states.
+            let shape = &routing.storage_shape[r][t];
+            let mut path = Vec::with_capacity(shape.len());
+            let bounds = operating.reservoirs[r].interval_storage[mesh.interval[t]];
+            for (j, (fraction, correction)) in shape.iter().enumerate() {
+                let volume = if j == 0 {
+                    v[r][t].into()
+                } else if j + 1 == shape.len() {
+                    v[r][t + 1].into()
+                } else {
+                    let volume = v[r][t] * (1. - fraction)
+                        + v[r][t + 1] * *fraction
+                        + nlp::linear_expression(correction, &river_columns, zero()) / range;
+                    constraint!(m, volume >= (bounds.min - reservoir.storage.min) / range);
+                    constraint!(m, volume <= (bounds.max - reservoir.storage.min) / range);
+                    volume
+                };
+                path.push((*fraction, volume * range + reservoir.storage.min));
             }
+            storage_paths[r].push(path);
         }
     }
     let mut vertex_levels = vec![vec![zero(); nc + 1]; nr];
@@ -1497,7 +1436,7 @@ pub(crate) fn build_dispatch(
     let transfer_vars = (0..routing.transfers.len())
         .map(|k| rf[[k]].var_id().unwrap().index())
         .collect();
-    let mut storage_vars = Vec::with_capacity(v.iter().map(Vec::len).sum::<usize>() + nvs);
+    let mut storage_vars = Vec::with_capacity(v.iter().map(Vec::len).sum::<usize>());
     let mut protected_interfaces = Vec::new();
     for (r, row) in v.iter().enumerate() {
         for var in row {
@@ -1505,20 +1444,16 @@ pub(crate) fn build_dispatch(
         }
         let mesh = layout.node(r);
         let has_condensed_block =
-            mesh.dt.len() > nc || routing.storage_step[r].iter().any(|steps| steps.len() > 1);
+            mesh.dt.len() > nc || routing.storage_shape[r].iter().any(|path| path.len() > 2);
         if has_condensed_block {
             for &vertex in &mesh.vertices {
                 protected_interfaces.push(row[vertex].var_id().unwrap().index());
             }
         }
     }
-    for k in 0..nvs {
-        storage_vars.push(vs_flat[[k]].var_id().unwrap().index());
-    }
     nlp_problem.set_reduction_hints(nlp::reduce::ReductionHints {
         transfer_vars,
         storage_vars,
-        substep_chains,
         protected_interfaces,
     });
     Ok(Dispatch {

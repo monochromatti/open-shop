@@ -47,12 +47,9 @@ pub(crate) type InequalityRow = (usize, SparseRow, f64, f64);
 pub(crate) struct ReductionHints {
     /// River-transfer output variables `rf[k]` in forward topological order.
     pub transfer_vars: Vec<usize>,
-    /// Reservoir storage variables (`v` and `vs_flat`) so transfer elimination never
+    /// Reservoir storage variables `v` so transfer elimination never
     /// mistakes a water-balance row for a transfer-defining equation.
     pub storage_vars: Vec<usize>,
-    /// Intra-cell storage sub-step chains `(start_var, vs_vars, end_var)` where
-    /// `vs_vars = [vs_1, ..., vs_{k-1}]` lie strictly inside `[start_var, end_var]`.
-    pub substep_chains: Vec<(usize, Vec<usize>, usize)>,
     /// Operating-edge storage interface variables belonging to components that actually
     /// contain condensed local hydraulic blocks (retained to prevent cross-edge fill).
     pub protected_interfaces: Vec<usize>,
@@ -499,85 +496,9 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
                 }
             }
         }
-
-        // Pass B: eliminate intra-cell storage sub-step chains `[vs_1, ..., vs_{k-1}]` in forward
-        // order inside each refined cell `[start_var, end_var]`, leaving only the cell's endpoint
-        // balance and keeping every sub-step physical storage limit as a reduced inequality.
-        for &(start_var, ref vs_vars, end_var) in &hints.substep_chains {
-            for (idx, &var) in vs_vars.iter().enumerate() {
-                if var >= n || fixed[var] || state.eliminated[var] || protected[var] {
-                    continue;
-                }
-                let next_var = if idx + 1 < vs_vars.len() {
-                    vs_vars[idx + 1]
-                } else {
-                    end_var
-                };
-                let next_live = next_var < n && !fixed[next_var] && !state.eliminated[next_var];
-                let start_live = start_var < n && !fixed[start_var] && !state.eliminated[start_var];
-                let mut best_row: Option<(usize, usize, f64, f64)> = None;
-                for &r in &state.eq_col_rows[var] {
-                    if !state.eq_active[r] {
-                        continue;
-                    }
-                    let row = &state.eq_rows[r];
-                    if row.is_empty() || row.len() > 32 {
-                        continue;
-                    }
-                    if next_live && row.binary_search_by_key(&next_var, |&(v, _)| v).is_ok() {
-                        continue;
-                    }
-                    if !next_live
-                        && start_live
-                        && row.binary_search_by_key(&start_var, |&(v, _)| v).is_err()
-                    {
-                        continue;
-                    }
-                    let Ok(pos) = row.binary_search_by_key(&var, |&(v, _)| v) else {
-                        continue;
-                    };
-                    let coeff = row[pos].1;
-                    let max_abs = row.iter().map(|&(_, c)| c.abs()).fold(0.0_f64, f64::max);
-                    let thresh = (PIVOT_REL_TOL * max_abs).max(PIVOT_ABS_TOL);
-                    if coeff.abs() < thresh {
-                        continue;
-                    }
-                    let inv_abs = 1.0 / coeff.abs();
-                    let other_max = row
-                        .iter()
-                        .filter(|&&(v, _)| v != var)
-                        .map(|&(_, c)| c.abs())
-                        .fold(0.0_f64, f64::max);
-                    let step_amp = (other_max * inv_abs * state.row_amp[r]).max(state.row_amp[r]);
-                    if step_amp > MAX_COEFF_AMP {
-                        continue;
-                    }
-                    if best_row.is_none_or(|(bl, _, _, _)| row.len() < bl) {
-                        best_row = Some((row.len(), r, coeff, step_amp));
-                    }
-                }
-                let Some((_, r, pivot_val, step_amp)) = best_row else {
-                    continue;
-                };
-                let inv_abs = 1.0 / pivot_val.abs();
-                let targets_ok = state.eq_col_rows[var].iter().all(|&tr| {
-                    if tr == r || !state.eq_active[tr] {
-                        return true;
-                    }
-                    let Ok(pos) = state.eq_rows[tr].binary_search_by_key(&var, |&(v, _)| v) else {
-                        return true;
-                    };
-                    let mult_abs = state.eq_rows[tr][pos].1.abs() * inv_abs;
-                    mult_abs <= 10.0 && mult_abs * step_amp <= MAX_COEFF_AMP
-                });
-                if targets_ok {
-                    state.commit_pivot(r, var, pivot_val, step_amp, false);
-                }
-            }
-        }
     }
 
-    // Pass C: generic sparse local equality elimination on the remaining active rows.
+    // Apply generic sparse elimination to the remaining rows.
     // Phase 0: exact non-increasing nnz (`total_net_fill <= 0`, zero or negative fill, up to len 12).
     // Phase 1: small Markowitz fill (`total_net_fill <= MAX_MARKOWITZ_FILL`).
     // Phase 2: coalescing DAG pivots (`deg < max_other_deg`) when no hints were supplied.
@@ -1731,7 +1652,6 @@ mod tests {
         let hints = ReductionHints {
             transfer_vars: vec![2, 3, 4],
             storage_vars: chain_vars.to_vec(),
-            substep_chains: vec![(5, vec![6, 7, 8, 9, 10, 11], 12)],
             protected_interfaces: vec![5, 12],
         };
         let qp = QpProblem {
