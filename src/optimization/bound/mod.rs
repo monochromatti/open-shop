@@ -97,7 +97,8 @@ impl PreparedProblem<'_> {
         let controls = feasible.controls()?;
         let fixed =
             (scope == BoundScope::ScheduleUnitCommitment).then_some(controls.commitment.as_slice());
-        let relaxation = problem.solve_relaxation(fixed, allowance, &feasible, None)?;
+        let relaxation =
+            problem.solve_relaxation(fixed, allowance, Some(feasible.objective), 0., None)?;
         ObjectiveBound::new(&feasible, scope, &relaxation)
     }
 
@@ -133,7 +134,8 @@ impl PreparedProblem<'_> {
         let mut relaxation = problem.solve_relaxation(
             fixed,
             Duration::from_secs_f64(remaining / 2.),
-            &best,
+            Some(best.objective),
+            0.,
             Some(controls.clone()),
         )?;
         let mut budget = options.clone();
@@ -162,6 +164,88 @@ impl PreparedProblem<'_> {
         })
     }
 
+    /// Start from the case-wide model, without restricting switching times
+    /// or excluding assignments based on a local dispatch failure.
+    pub(crate) fn solve_bounded_case(
+        &self,
+        saved: Option<&Schedule>,
+        accuracy: &crate::TimeAccuracy,
+        max_relative_gap: f64,
+        allowance: Duration,
+    ) -> Result<BoundedSchedule, Error> {
+        let (problem, mut incumbent) = if let Some(saved) = saved {
+            let (problem, mut schedule) = self.bound_model(saved)?;
+            let (fine, error) = problem.validate_replay(&schedule, accuracy)?;
+            if !fine.validation.feasible || !error.converged() {
+                return Err(Error::Solver(
+                    "saved schedule failed common-grid replay".into(),
+                ));
+            }
+            schedule.time_error = Some(error);
+            (problem, Some(schedule))
+        } else {
+            (
+                self.on_mesh(&self.mesh.grid, self.routing.transport_substeps)?,
+                None,
+            )
+        };
+        let case = problem.case();
+        let nt = case.prices.len();
+        let controls = match &incumbent {
+            Some(s) => s.controls()?,
+            None => Controls {
+                head_guess: None,
+                reserve_capacity: None,
+                commitment: vec![vec![false; nt]; case.system.units.len()],
+                unit_flow: vec![vec![0.; nt]; case.system.units.len()],
+                river_opening: problem
+                    .data
+                    .operating
+                    .river_gate
+                    .iter()
+                    .map(|row| row.iter().map(|b| b.min).collect())
+                    .collect(),
+                tunnel_opening: problem
+                    .data
+                    .operating
+                    .tunnels
+                    .iter()
+                    .map(|row| row.iter().map(|cell| cell.positions[0].opening).collect())
+                    .collect(),
+            },
+        };
+        let mut relaxation = problem.solve_relaxation(
+            None,
+            allowance,
+            incumbent.as_ref().map(|s| s.objective),
+            max_relative_gap,
+            Some(controls),
+        )?;
+        // A relaxation optimum need not be physically attainable. Evaluate
+        // the actual controls on the same grid used to compute the bound.
+        if let Some(controls) = relaxation.controls.take()
+            && let Ok(mut trial) = problem.reconstruct(&controls)
+            && trial.validation.feasible
+            && incumbent
+                .as_ref()
+                .is_none_or(|s| trial.objective > s.objective)
+            && let Ok((fine, error)) = problem.validate_replay(&trial, accuracy)
+            && fine.validation.feasible
+            && error.converged()
+        {
+            trial.time_error = Some(error);
+            incumbent = Some(trial);
+        }
+        let schedule = incumbent.ok_or_else(|| {
+            Error::Solver(format!(
+                "no verified incumbent for case upper bound {}",
+                relaxation.upper_bound
+            ))
+        })?;
+        let bound = ObjectiveBound::new(&schedule, BoundScope::Case, &relaxation)?;
+        Ok(BoundedSchedule { schedule, bound })
+    }
+
     fn bound_model(&self, schedule: &Schedule) -> Result<(PreparedProblem<'_>, Schedule), Error> {
         if schedule.operating_grid != self.case().grid {
             return Err(Error::Input(
@@ -182,7 +266,8 @@ impl PreparedProblem<'_> {
         &self,
         fixed_unit_commitment: Option<&[Vec<bool>]>,
         allowance: Duration,
-        feasible: &Schedule,
+        feasible: Option<f64>,
+        max_relative_gap: f64,
         controls: Option<Controls>,
     ) -> Result<Relaxation, Error> {
         let started = Instant::now();
@@ -273,40 +358,10 @@ impl PreparedProblem<'_> {
                 } else {
                     limits.flow
                 };
-                let mut per_discharge =
-                    crate::hydraulics::machine::power_per_discharge_bounds(unit, limits.flow, head);
-                if let crate::Efficiency::Table(table) = &unit.efficiency
-                    && unit.mode == crate::UnitMode::Generate
-                {
-                    let efficiency = table.efficiency_bounds(limits.flow, head);
-                    let best = efficiency.max.clamp(unit.minimum_efficiency, 1.);
-                    per_discharge.max *= best;
-                    let electrical = unit
-                        .generator_efficiency_curve
-                        .as_ref()
-                        .map_or(1., |curve| {
-                            curve.values().iter().copied().fold(1., f64::min)
-                        });
-                    per_discharge.min = (0.00981
-                        * head.min.max(0.)
-                        * efficiency.min.clamp(unit.minimum_efficiency, best)
-                        * electrical)
-                        .max(per_discharge.min);
-                }
                 constraint!(model, flow >= state * (discharge.min / flow_scale));
                 constraint!(model, flow <= state * (discharge.max / flow_scale));
                 constraint!(model, p >= state * (limits.power.min / power_scale));
                 constraint!(model, p <= state * (limits.power.max / power_scale));
-                constraint!(
-                    model,
-                    p >= flow * (per_discharge.min * flow_scale / power_scale)
-                );
-                if per_discharge.max.is_finite() {
-                    constraint!(
-                        model,
-                        p <= flow * (per_discharge.max * flow_scale / power_scale)
-                    );
-                }
                 columns.push((flow * flow_scale).into());
                 column_bounds.push(Bounds::new(0., discharge.max.max(0.)));
                 unit_flow.push((flow * flow_scale).into());
@@ -606,7 +661,47 @@ impl PreparedProblem<'_> {
             columns: &columns,
             zero,
         };
-        let pressure = network.constrain_envelopes(self, &model)?;
+        let domains = network.reachable_heads(self)?;
+        for (g, unit) in system.units.iter().enumerate() {
+            let (a, b) = topology.unit_nodes[g];
+            let power_scale = unit.power.max.max(1.);
+            for (t, &j) in mesh.interval.iter().enumerate() {
+                let limits = &operating.units[g][j];
+                let head = self.unit_head_from_nodes(g, j, domains[t][a], domains[t][b]);
+                let flow = q[[g, t]];
+                let p = power[[g, t]];
+                let mut per_discharge =
+                    crate::hydraulics::machine::power_per_discharge_bounds(unit, limits.flow, head);
+                if let crate::Efficiency::Table(table) = &unit.efficiency
+                    && unit.mode == crate::UnitMode::Generate
+                {
+                    let efficiency = table.efficiency_bounds(limits.flow, head);
+                    let best = efficiency.max.clamp(unit.minimum_efficiency, 1.);
+                    per_discharge.max *= best;
+                    let electrical = unit
+                        .generator_efficiency_curve
+                        .as_ref()
+                        .map_or(1., |curve| {
+                            curve.values().iter().copied().fold(1., f64::min)
+                        });
+                    per_discharge.min = (0.00981
+                        * head.min.max(0.)
+                        * efficiency.min.clamp(unit.minimum_efficiency, best)
+                        * electrical)
+                        .max(per_discharge.min);
+                }
+                constraint!(
+                    model,
+                    p >= flow * (per_discharge.min * flow_scale / power_scale)
+                );
+                if per_discharge.max.is_finite() {
+                    constraint!(
+                        model,
+                        p <= flow * (per_discharge.max * flow_scale / power_scale)
+                    );
+                }
+            }
+        }
         let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
         value = value - network.constrain_economics(self, &model, &target_levels)?;
         // Gate-movement costs are nonnegative and enter with the exact gate graph.
@@ -616,6 +711,7 @@ impl PreparedProblem<'_> {
             let options = ScipOptions::default()
                 .time_limit(time_limit)
                 .threads(1)
+                .heuristics(oximo::ScipSetting::Off)
                 .verbose(false);
             solver
                 .solve(&model, &options)
@@ -627,38 +723,57 @@ impl PreparedProblem<'_> {
                 .filter(|b| b.is_finite())
                 .map(|b| b + 1e-8 * b.abs().max(1.))
         };
-        let coarse = solve(allowance / 2)?;
+        // Solve the water balance and power envelopes before allocating
+        // the pressure variables and spatial nonlinear constraints. A
+        // timeout here still yields a case bound if SCIP has a dual bound.
+        let coarse = solve(allowance)?;
         let mut upper_bound = bound_of(coarse.best_bound);
         let mut coupled_upper_bound = None;
         let mut result = coarse;
         let mut coupled_controls = None;
         if allowance.saturating_sub(started.elapsed()).as_secs_f64() > 0.01
-            && upper_bound
-                .is_none_or(|b| b - feasible.objective > 1e-6 * feasible.objective.abs().max(1.))
+            && upper_bound.is_none_or(|b| {
+                feasible.is_none_or(|v| (b - v) / v.abs().max(1.) > max_relative_gap)
+            })
         {
+            let pressure = network.constrain_envelopes(self, &model, &domains)?;
             let coupled_model = network.constrain(self, &model, &pressure, &target_levels)?;
             objective!(model, Max, (value - coupled_model.cost) / 1000.);
             let remaining = allowance.saturating_sub(started.elapsed());
             if remaining.as_secs_f64() > 0.01 {
                 let coupled = solve(remaining)?;
                 coupled_upper_bound =
-                    bound_of(coupled.best_bound).filter(|&b| b >= feasible.objective);
+                    bound_of(coupled.best_bound).filter(|&b| feasible.is_none_or(|v| b >= v));
                 if let Some(b) = coupled_upper_bound {
                     upper_bound = Some(upper_bound.map_or(b, |old| old.min(b)));
                 }
                 if coupled.has_solution()
                     && coupled
                         .objective()
-                        .is_some_and(|x| x * 1000. > feasible.objective)
+                        .is_some_and(|x| feasible.is_none_or(|v| x * 1000. > v))
                 {
                     result = coupled;
-                    coupled_controls = Some(coupled_model);
+                    coupled_controls = Some((coupled_model, pressure));
                 }
             }
         }
         let upper_bound = upper_bound
             .ok_or_else(|| Error::Solver("SCIP returned no finite objective bound".into()))?;
-        let controls = if let Some(mut controls) = controls
+        // Without a saved plan the compact model supplies no decision
+        // for a selectable gate. Do not invent one to complete its solution.
+        let gates_defined = feasible.is_some()
+            || coupled_controls.is_some()
+            || (operating
+                .tunnels
+                .iter()
+                .flatten()
+                .all(|t| t.positions.len() == 1)
+                && routing
+                    .outlets
+                    .iter()
+                    .all(|&r| operating.river_gate[r].iter().all(|b| b.min == b.max)));
+        let controls = if gates_defined
+            && let Some(mut controls) = controls
             && let Some(best) = result.best()
         {
             for g in 0..system.units.len() {
@@ -682,7 +797,7 @@ impl PreparedProblem<'_> {
                     };
                 }
             }
-            if let Some(coupled) = coupled_controls {
+            if let Some((coupled, pressure)) = coupled_controls {
                 let head = pressure
                     .node
                     .iter()

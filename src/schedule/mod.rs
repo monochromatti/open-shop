@@ -52,15 +52,11 @@ impl<'a> SchedulingProblem<'a> {
     /// Optimize the current inputs, using any compatible controls retained
     /// from the last verified solve.
     pub fn solve(&mut self, options: &SolveOptions) -> Result<Schedule, Error> {
-        let result = self.candidate(options)?;
-        self.remember(&result, &options.time_accuracy)?;
-        Ok(result)
-    }
-
-    fn candidate(&self, options: &SolveOptions) -> Result<Schedule, Error> {
         let controls = self.plan.as_ref().map(|p| &p.controls);
         let mesh = self.plan.as_ref().map(|p| (&p.time, p.transport_substeps));
-        self.problem.solve_schedule(options, controls, mesh)
+        let result = self.problem.solve_schedule(options, controls, mesh)?;
+        self.remember(&result, &options.time_accuracy)?;
+        Ok(result)
     }
 
     /// Solve, then require a case-wide numerical upper bound within the
@@ -68,8 +64,9 @@ impl<'a> SchedulingProblem<'a> {
     /// The gap applies only to the returned common hydraulic grid. It is
     /// (upper bound - verified value) / max(1, |verified value|).
     ///
-    /// `options.time_limit` covers the initial search. The subsequent
-    /// bound and improvement pass has a separate allowance in seconds.
+    /// Uses the current verified schedule if present. Otherwise starts
+    /// directly from the full-grid relaxation. Only `options.time_accuracy`
+    /// is used for replay. `bound_seconds` controls the SCIP search.
     /// Large spatial models may take additional time and memory to build.
     pub fn solve_with_gap(
         &mut self,
@@ -82,16 +79,19 @@ impl<'a> SchedulingProblem<'a> {
                 "relative gap must be finite and nonnegative".into(),
             ));
         }
-        let mut budget = options.clone();
-        budget.time_limit = bound_seconds;
-        budget.validate()?;
-        let candidate = self.candidate(options)?;
-        if !candidate.validation.feasible
-            || !candidate.time_error.as_ref().is_some_and(|e| e.converged())
-        {
-            return Err(Error::Solver("no verified schedule to bound".into()));
-        }
-        let result = self.improve_with_bound(&candidate, BoundScope::Case, &budget)?;
+        options.time_accuracy.validate()?;
+        let allowance = std::time::Duration::try_from_secs_f64(bound_seconds)
+            .ok()
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| {
+                Error::Input("objective bound needs a positive finite allowance".into())
+            })?;
+        let result = self.problem.solve_bounded_case(
+            self.schedule(),
+            &options.time_accuracy,
+            max_relative_gap,
+            allowance,
+        )?;
         let gap = result.bound.relative_gap;
         if !gap.is_finite() || gap > max_relative_gap {
             return Err(Error::Solver(format!(

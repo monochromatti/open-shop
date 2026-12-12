@@ -409,3 +409,84 @@ improvement pass and rejects results outside the requested relative
 gap. The guarantee is numerical and limited to the common discrete
 model. Improving the weekly relaxation and reducing its construction
 cost remain open problems.
+
+## Case-wide bounds without heuristic commitment starts
+
+We compared alternative relaxations on the same 168 h Tokke–Vinje
+schedule valued at 5,845,087 on the common hydraulic grid. These tests
+measure *bounding* a supplied schedule. Generating that schedule took
+22.83 s in the earlier 30 s search. A tighter upper bound does not
+increase its revenue.
+
+The original 5 s experiment in the preceding section gave a 323% gap.
+Timing probes on a repeat showed that building the first linear model
+took about 0.83 s. Its presolved model had 93,007 constraints. SCIP
+spent 1.68 s presolving and did not finish the root linear program
+within the first half of the allowance. The dual bound was still
+24,719,080. Entering spatial search with less than one second remaining
+then triggered most of the memory use and elapsed time.
+
+We tested the following variants with the same initial conditions.
+Probes used the optimized development profile, SCIP 10.0.2, one solver
+thread and the same two-CPU environment, sometimes shared with builds.
+The allowance column refers to the first SCIP call except in the
+original two-pass run. Results depend on whether the root solve finishes.
+
+| Formulation | Allowance (s) | Upper bound | Relative gap |
+| --- | ---: | ---: | ---: |
+| Shared pressure variables and head propagation | 20 | 24,702,389 | 322.62% |
+| Same with continuous unit indicators | 10 | 24,702,389 | 322.62% |
+| Water balances and conversion bounds alone | 5 | 6,773,763 | 15.89% |
+| Also propagate head ranges | 5 | 6,773,408 | 15.88% |
+| Add one projected power plane per turbine cell | 5 | 6,701,105 | 14.65% |
+| All active projected planes | 5 | 20,554,265 | 251.65% |
+| All active projected planes | 14 | 6,517,092 | 11.50% |
+
+The last three variants project valid planes onto discharge by maximizing
+the head term over its reachable interval. The single plane was tightest
+at maximum discharge. Two more 5 s runs gave the same bound but first
+finished the root relaxation near the time limit. We kept the simpler
+conversion bounds. They left 20,457 constraints after presolve and
+required about 374 MB resident memory at the end of the first solve.
+The benefit came primarily from finishing the root solve. Propagating
+reachable head ranges contributed little on this week but also tightens
+the second stage without removing physically possible heads.
+
+The initial MILP can use the full SCIP allowance. If it finishes with
+time remaining and the gap is still open, spatial search can tighten
+the bound. This remains expensive. In a 30 s probe the compact MILP
+solved to 6,772,951 in about 10 s. The subsequent spatial model exceeded
+5 GB resident memory and did not improve the bound. Increasing the
+allowance can still cause large overruns during model translation.
+
+### Strict acceptance
+
+We supplied the previously replayed schedules through `set_schedule`
+and timed `solve_with_gap` after that import. The solver reconstructs
+and replays the plan on the common partition. No price segmentation,
+local commitment search or SCIP primal heuristics run in this path.
+The 20% acceptance threshold below is a test input, not a recommended
+quality target. We used a 5 s SCIP allowance in every row.
+
+| Case | Check wall time (s) | Reconstructed value | Upper bound | Numerical gap |
+| --- | ---: | ---: | ---: | ---: |
+| Tokke–Vinje 168 h | 5.82 | 5,845,087 | 6,773,408 | 15.88% |
+| More inflow | 5.69 | 6,259,183 | 7,276,582 | 16.25% |
+| Less inflow | 5.59 | 5,226,600 | 6,264,065 | 19.85% |
+| Shifted prices | 5.47 | 5,738,325 | 6,777,711 | 18.11% |
+| Tokke–Vinje 24 h | 34.53 | 743,029 | 893,772 | 20.29% |
+| Fixed cascade 168 h | 5.10 | 435,532 | 621,102 | 42.61% |
+| Fixed cascade 336 h | 5.20 | 751,911 | 1,109,287 | 47.53% |
+
+The last three checks correctly rejected the requested gap. On the day
+case a repeat had taken 5.58 s with a 20.33% gap. Whether the first
+pass finishes in time to enter the large spatial model matters.
+
+On a cold start, the strict solver found and verified the limited-water
+and spill-pulse solutions at 465.975 and 529.740 in 0.60 and 0.09 s,
+respectively. Both achieved the requested relative gap of 0.00001.
+The cold weekly case returned no verified incumbent in 5.42 s. When
+supplied the original weekly schedule, a request for 1% failed in
+5.44 s with the same 15.88% gap. The gap is an upper limit on possible
+improvement in the numerical interval model, not a measurement of lost
+revenue or a machine-checked proof.

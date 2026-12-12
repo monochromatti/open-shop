@@ -188,13 +188,26 @@ impl crate::PreparedProblem<'_> {
     }
 
     pub(crate) fn unit_head_bounds(&self, g: usize, interval: usize) -> Bounds {
+        let (a, b) = self.data.topology.unit_nodes[g];
+        self.unit_head_from_nodes(
+            g,
+            interval,
+            self.node_head_bounds(a, interval),
+            self.node_head_bounds(b, interval),
+        )
+    }
+
+    pub(crate) fn unit_head_from_nodes(
+        &self,
+        g: usize,
+        interval: usize,
+        source: Bounds,
+        outlet: Bounds,
+    ) -> Bounds {
         let s = &self.case().system;
         let unit = &s.units[g];
         let p = self.data.topology.unit_plants[g];
         let plant = &s.plants[p];
-        let (a, b) = self.data.topology.unit_nodes[g];
-        let source = self.node_head_bounds(a, interval);
-        let outlet = self.node_head_bounds(b, interval);
         let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
         let outlet = Bounds::new(outlet.min.max(floor), outlet.max.max(floor));
         let tailwater = plant

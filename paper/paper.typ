@@ -1695,13 +1695,16 @@ continuous physical time.
 == Bounding the remaining objective improvement
 
 A feasible schedule gives an achievable objective value $L$. To bound the
-remaining improvement, we first solve a linear relaxation. Each tunnel and
-turbine uses the same head variables as the reservoirs and junctions to which
-it is connected. Conservation bounds the reachable reservoir volumes. Linear
-inequalities bound storage levels, pressure losses, and power. For a measured
-turbine, the derivatives of the power surface give the slopes of candidate
-planes. The Bernstein coefficients on each interpolation cell set the
-intercept that makes each plane an upper bound on electrical power. Both solves
+remaining improvement, we first solve a mixed-integer linear relaxation.
+All original switching times remain available. We retain water balances,
+operating limits and bounds on electrical power per unit discharge.
+Conservation bounds the reachable reservoir volumes. We propagate these
+bounds through the pressure network before eliminating the head variables
+from this first relaxation. This is feasibility-based bounds tightening
+@belotti2010. For each admissible generating state, if $h <= H$ and the
+combined efficiency is at most $E$, then $P <= 0.00981 H E Q$.
+The inequality also holds when the generator is idle. The larger feasible
+set permits a different efficiency and head for every discharge. Both solves
 charge for missed targets and river operation. The linear relaxation encloses
 the reservoir levels used in priced targets over the reachable storage range.
 For a flow-dependent delay, it propagates discharge bounds downstream.
@@ -1709,7 +1712,9 @@ On each reachable discharge range, subtracting a line from the transfer law
 leaves a piecewise quadratic function. Its extrema give the intercepts of
 two lines that enclose the transferred flow. We use the secant slope and the
 derivative at each endpoint to obtain these enclosures.
-We then add the algebraic hydraulic equations. SCIP can tighten the resulting relaxations and
+If time remains and a tighter bound is needed, we introduce shared head
+variables, the linear envelopes of storage, pressure loss and turbine power,
+and the algebraic hydraulic equations. SCIP can tighten the resulting relaxations and
 branch on discrete choices or continuous variable ranges @scip. A region can
 be discarded if its bound cannot improve the current feasible value. We
 retain the smallest upper bound $U$ available across both solves.
@@ -1854,6 +1859,18 @@ We require $0 <= U-L <= epsilon max(1, abs(L))$. Failure to establish
 this inequality leaves the saved plan unchanged. This comparison applies
 to the finite model and is subject to the solver's numerical tolerances.
 
+For each hydraulic interval, start with the head ranges induced by reachable
+storage and the declared junction and boundary heads. A tunnel between
+nodes $i$ and $j$ with capacity $C$ and resistance $R$ satisfies
+$abs(h_i-h_j) <= D$ with $D = C^2 max R$ over all open positions,
+provided every allowed position is open. Skip a tunnel that can close.
+For one-way outfalls use $0 <= h_i-h_j <= D$. For any drop interval
+$[a,b]$ intersect the target range with $[L_i-b,U_i-a]$ and the source
+range with $[L_j+a,U_j+b]$. Each intersection preserves all feasible
+heads. Since every drop interval contains zero, repeating a cycle cannot
+improve a path bound. At most $n-1$ passes are needed on $n$ nodes.
+Apply the resulting ranges to the turbine head and power bounds.
+
 Water balance and equipment capacities bound the volumes that each reservoir
 can reach. For a storage segment with volumes in this domain, bound the residual
 $Z(v)-L(v)$ of an affine approximation $L$. The same residual bounds hold for
@@ -1874,7 +1891,12 @@ $ w >= q_l h_"on"+ h_l q - q_l h_l u, quad
 When $u=1$ these are the McCormick inequalities~@mccormick. For example,
 $(q-q_l)(h-h_l)>=0$ gives the first lower bound. When $u=0$, both $q$ and
 $h_"on"$ are zero. Bounds on efficiency then convert the hydraulic-work bounds
-to bounds on electrical output or consumption. An upper bound on pump power
+to bounds on electrical output or consumption. For the running head variable $h_"on"$, let $[l,r]$ enclose
+the inactive gross head $g$ at zero machine flow. Then
+$g - (1-u)r <= h_"on" <= g - (1-u)l$ holds with the corresponding
+lower and upper envelopes of $g$. Keeping signed endpoints strengthens
+the relaxation for fractional commitment.
+An upper bound on pump power
 per unit hydraulic work requires a positive lower bound on pump efficiency.
 
 For a generating unit with a measured turbine curve, let $overline(e)$ bound
