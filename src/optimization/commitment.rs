@@ -290,7 +290,7 @@ pub(crate) fn propose(
     variable!(m,0.<=ga[e in 0..routing.outlets.len(),t in 0..nt]<=1.);
     variable!(m,on[g in 0..nu,t in 0..nt],Bin);
     variable!(m,0.0<=start[g in 0..nu,t in 0..nt]<=1.0);
-    variable!(m,0.0<=plant_on[p in 0..s.plants.len(),t in 0..nt]<=1.0);
+
     let zero = || -> Expr<'_> { Expr::constant(v[[0, 0]].arena(), 0.).into() };
     let flow_scale = s
         .units
@@ -863,8 +863,16 @@ pub(crate) fn propose(
         all_starts.push(starts);
         all_stops.push(stops);
     }
+    // The on state of a one-unit plant is the unit binary itself.
+    let groups = topology.plant_units.iter().filter(|m| m.len() != 1).count();
+    variable!(m,0.0<=plant_on[p in 0..groups,t in 0..nt]<=1.0);
     let mut plant_states = Vec::new();
-    for (p, members) in topology.plant_units.iter().enumerate() {
+    let mut p = 0;
+    for members in &topology.plant_units {
+        if let [g] = members.as_slice() {
+            plant_states.push(all_on[*g].clone());
+            continue;
+        }
         let mut states = Vec::new();
         for t in 0..nt {
             let sum = members.iter().fold(zero(), |sum, &g| sum + on[[g, t]]);
@@ -875,6 +883,7 @@ pub(crate) fn propose(
             states.push(plant_on[[p, t]].into());
         }
         plant_states.push(states);
+        p += 1;
     }
     problem
         .data
