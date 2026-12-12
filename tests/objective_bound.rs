@@ -232,3 +232,88 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
     assert!(bound.coupled_upper_bound.is_some(), "{bound:?}");
     assert!(bound.absolute_gap < 1e-2, "{bound:?}");
 }
+
+#[test]
+fn parallel_penstocks_enclose_the_analytic_optimum() {
+    let curve = TableCurve::new(vec![0., 8.], vec![0.9, 0.9]).unwrap();
+    let table = TurbineTable::new(
+        vec![50., 100.],
+        vec![curve; 2],
+        vec![Bounds::new(0., 8.); 2],
+        Default::default(),
+    )
+    .unwrap();
+    let case = ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![Reservoir {
+                name: "Lake".into(),
+                storage: Bounds::new(0., 1e6),
+                initial_storage: 5e5,
+                water_value: 0.,
+                operation: Default::default(),
+                level: StorageCurve::Polynomial {
+                    reference_volume: 0.,
+                    elevation: 100.,
+                    slope: 0.,
+                    curvature: 0.,
+                },
+            }],
+            junctions: ["Fork", "A", "B"]
+                .map(|name| Junction {
+                    name: name.into(),
+                    head: Bounds::new(0., 100.),
+                })
+                .to_vec(),
+            boundaries: vec![Boundary {
+                name: "Sea".into(),
+                head: 0.,
+            }],
+            tunnels: vec![
+                Tunnel::new("Supply", "Lake", "Fork", 12., 0.05),
+                Tunnel::new("Left", "Fork", "A", 8., 0.2),
+                Tunnel::new("Right", "Fork", "B", 8., 0.05),
+            ],
+            plants: vec![
+                Plant::new("First", "A", "Sea"),
+                Plant::new("Second", "B", "Sea"),
+            ],
+            units: [("One", "First"), ("Two", "Second")]
+                .map(|(name, plant)| {
+                    Unit::new(
+                        name,
+                        plant,
+                        Bounds::new(0., 8.),
+                        Bounds::new(0., 20.),
+                        Bounds::new(50., 100.),
+                        Efficiency::Table(table.clone()),
+                    )
+                })
+                .to_vec(),
+            ..Default::default()
+        },
+        vec![0., 1.],
+        vec![100.],
+    );
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    // At fixed total discharge, branch dissipation is minimal at q_B = 2 q_A.
+    // Total power then increases up to the supply capacity of 12 m³/s.
+    let schedule = problem
+        .reconstruct(&Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![vec![true]; 2],
+            unit_flow: vec![vec![4.], vec![8.]],
+            river_opening: vec![],
+            tunnel_opening: vec![vec![1.]; 3],
+        })
+        .unwrap();
+    let exact = 100. * 0.00981 * 0.9 * 12. * (100. - 7.2 - 3.2);
+    assert!((schedule.objective - exact).abs() < 1e-4);
+    let options = SolveOptions::default();
+    problem
+        .set_schedule(&schedule, &options.time_accuracy)
+        .unwrap();
+    let result = problem.solve_with_gap(&options, 3., 1e-5).unwrap();
+    assert!(result.bound.upper_bound >= exact - 1e-5);
+    assert!(result.bound.coupled_upper_bound.is_none());
+}

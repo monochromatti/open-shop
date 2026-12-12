@@ -662,6 +662,7 @@ impl PreparedProblem<'_> {
             zero,
         };
         let domains = network.reachable_heads(self)?;
+        let mut conversion = vec![vec![None; nt]; nu];
         for (g, unit) in system.units.iter().enumerate() {
             let (a, b) = topology.unit_nodes[g];
             let power_scale = unit.power.max.max(1.);
@@ -677,7 +678,13 @@ impl PreparedProblem<'_> {
                 {
                     let efficiency = table.efficiency_bounds(limits.flow, head);
                     let best = efficiency.max.clamp(unit.minimum_efficiency, 1.);
-                    per_discharge.max *= best;
+                    let max_electrical = unit
+                        .generator_efficiency_curve
+                        .as_ref()
+                        .map_or(1., |c| c.values().iter().copied().fold(0., f64::max));
+                    let line = curves::conversion(table, limits.flow, head, max_electrical);
+                    per_discharge.max = (per_discharge.max * best).min(line.peak);
+                    conversion[g][t] = Some(line);
                     let electrical = unit
                         .generator_efficiency_curve
                         .as_ref()
@@ -702,6 +709,7 @@ impl PreparedProblem<'_> {
                 }
             }
         }
+        network.intake_power(self, &model, &domains, &conversion);
         let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
         value = value - network.constrain_economics(self, &model, &target_levels)?;
         // Gate-movement costs are nonnegative and enter with the exact gate graph.
@@ -711,8 +719,25 @@ impl PreparedProblem<'_> {
             let options = ScipOptions::default()
                 .time_limit(time_limit)
                 .threads(1)
+                .int_param("lp/scaling", 2)
                 .heuristics(oximo::ScipSetting::Off)
                 .verbose(false);
+            // SCIP's relative MIP gap uses its own primal solution. Here
+            // the verified objective already provides a lower bound. Stop
+            // when the dual bound alone meets the requested tolerance.
+            let options = if let Some(value) = feasible
+                && max_relative_gap > 0.
+            {
+                let target = value + max_relative_gap * value.abs().max(1.);
+                let limit = (target - 1e-8 * target.abs().max(1.)) / 1000.;
+                if limit.is_finite() {
+                    options.real_param("limits/dual", limit)
+                } else {
+                    options
+                }
+            } else {
+                options
+            };
             solver
                 .solve(&model, &options)
                 .map_err(|error| Error::Solver(error.to_string()))

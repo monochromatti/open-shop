@@ -120,6 +120,37 @@ impl<'m> Network<'_, 'm> {
             .collect()
     }
 
+    fn mean_level(&self, problem: &PreparedProblem<'_>, r: usize, t: usize) -> (Expr<'m>, Bounds) {
+        let reservoir = &problem.case().system.reservoirs[r];
+        let range = reservoir.storage.max - reservoir.storage.min;
+
+        let interval = self.storage_domain[r][t];
+        let path = &problem.routing.storage_shape[r][t];
+        // The affine envelope can be integrated along every storage
+        // segment without allocating a separate vertex variable.
+        let mean = path.windows(2).fold(self.zero, |sum, pair| {
+            let fraction = (pair[0].0 + pair[1].0) / 2.;
+            let weight = pair[1].0 - pair[0].0;
+            let a = linear_expression(&pair[0].1, self.columns, self.zero);
+            let b = linear_expression(&pair[1].1, self.columns, self.zero);
+            sum + (self.storage[r][t] * (1. - fraction)
+                + self.storage[r][t + 1] * fraction
+                + (a + b) / (2. * range))
+                * weight
+        });
+        let midpoint = (interval.min + interval.max) * 0.5;
+        let datum = reservoir.level.trial_level(midpoint);
+        let center = (midpoint - reservoir.storage.min) / range;
+        let slope = if interval.min < interval.max {
+            (reservoir.level.trial_level(interval.max) - reservoir.level.trial_level(interval.min))
+                / (interval.max - interval.min)
+        } else {
+            0.
+        };
+        let residual = storage_residual_bounds(&reservoir.level, interval, midpoint, datum, slope);
+        (datum + (mean - center) * (slope * range), residual)
+    }
+
     pub fn constrain_envelopes(
         &self,
         problem: &PreparedProblem<'_>,
@@ -146,38 +177,10 @@ impl<'m> Network<'_, 'm> {
                 model.set_bounds(head_scaled[[n, t]], b.min / HEAD_SCALE, b.max / HEAD_SCALE)?;
             }
         }
-        for (r, reservoir) in s.reservoirs.iter().enumerate() {
-            let range = reservoir.storage.max - reservoir.storage.min;
+        for r in 0..nr {
             for t in 0..nt {
-                let interval = self.storage_domain[r][t];
-                let path = &problem.routing.storage_shape[r][t];
-                // The affine envelope can be integrated along every storage
-                // segment without allocating a separate vertex variable.
-                let mean = path.windows(2).fold(self.zero, |sum, pair| {
-                    let fraction = (pair[0].0 + pair[1].0) / 2.;
-                    let weight = pair[1].0 - pair[0].0;
-                    let a = linear_expression(&pair[0].1, self.columns, self.zero);
-                    let b = linear_expression(&pair[1].1, self.columns, self.zero);
-                    sum + (self.storage[r][t] * (1. - fraction)
-                        + self.storage[r][t + 1] * fraction
-                        + (a + b) / (2. * range))
-                        * weight
-                });
-                let midpoint = (interval.min + interval.max) * 0.5;
-                let datum = reservoir.level.trial_level(midpoint);
-                let center = (midpoint - reservoir.storage.min) / range;
-                let slope = if interval.min < interval.max {
-                    (reservoir.level.trial_level(interval.max)
-                        - reservoir.level.trial_level(interval.min))
-                        / (interval.max - interval.min)
-                } else {
-                    0.
-                };
-                let residual =
-                    storage_residual_bounds(&reservoir.level, interval, midpoint, datum, slope);
-                let deviation = head_scaled[[r, t]]
-                    - datum / HEAD_SCALE
-                    - (mean - center) * (slope * (range / HEAD_SCALE));
+                let (level, residual) = self.mean_level(problem, r, t);
+                let deviation = head_scaled[[r, t]] - level / HEAD_SCALE;
                 constraint!(model, deviation >= residual.min / HEAD_SCALE);
                 constraint!(model, deviation <= residual.max / HEAD_SCALE);
             }
@@ -547,5 +550,170 @@ impl StorageDomains {
             cell.push(path);
         }
         Ok(Self { vertex, cell })
+    }
+}
+
+/// Find the generating units supplied exclusively by each tunnel.
+/// Junction conservation then gives F = sum q, even for a branching
+/// penstock. A second supply, cycle or pump invalidates this identity.
+struct Intake {
+    root: usize,
+    units: Vec<usize>,
+    layers: Vec<Vec<usize>>,
+}
+
+fn intakes(problem: &PreparedProblem<'_>) -> Vec<Intake> {
+    let topology = &problem.data.topology;
+    let system = &problem.case().system;
+    let n = system.reservoirs.len();
+    let mut result = Vec::new();
+    'root: for root in 0..system.tunnels.len() {
+        let mut units = Vec::new();
+        let mut pending = vec![(root, 0)];
+        let mut layers = Vec::<Vec<usize>>::new();
+        let mut depth = usize::MAX;
+        while let Some((e, d)) = pending.pop() {
+            if layers.len() == d {
+                layers.push(Vec::new());
+            }
+            layers[d].push(e);
+            let v = topology.tunnel_nodes[e].1;
+            if !(n..n + system.junctions.len()).contains(&v)
+                || topology.tunnel_outfalls[e].is_some()
+            {
+                continue 'root;
+            }
+            for &(g, sign) in &topology.incidence[v] {
+                if sign > 0. || system.units[g].mode != crate::UnitMode::Generate {
+                    continue 'root;
+                }
+                depth = depth.min(d);
+                units.push(g);
+            }
+            for &(other, sign) in &topology.tunnel_incidence[v] {
+                if other != e {
+                    if sign > 0. || other == root {
+                        continue 'root;
+                    }
+                    pending.push((other, d + 1));
+                }
+            }
+        }
+        if !units.is_empty() {
+            layers.truncate(depth + 1);
+            result.push(Intake {
+                root,
+                units,
+                layers,
+            });
+        }
+    }
+    result
+}
+
+impl<'m> Network<'_, 'm> {
+    pub(super) fn intake_power(
+        &self,
+        problem: &PreparedProblem<'_>,
+        model: &'m Model,
+        domains: &[Vec<Bounds>],
+        conversion: &[Vec<Option<super::curves::Conversion>>],
+    ) {
+        let topology = &problem.data.topology;
+        let nr = problem.case().system.reservoirs.len();
+        for Intake {
+            root: e,
+            units,
+            layers,
+        } in intakes(problem)
+        {
+            let source = topology.tunnel_nodes[e].0;
+            for (t, &j) in problem.mesh.interval.iter().enumerate() {
+                let tunnel = &problem.data.operating.tunnels[e][j];
+                // Each layer before the first machine carries the full
+                // discharge F. Hölder gives sum R_i q_i³ >= R_eq F³
+                // with R_eq = 1 / (sum 1/sqrt(R_i))² for parallel pipes.
+                let resistance: f64 = layers
+                    .iter()
+                    .map(|layer| {
+                        let conductance: f64 = layer
+                            .iter()
+                            .map(|&edge| {
+                                problem.data.operating.tunnels[edge][j]
+                                    .positions
+                                    .iter()
+                                    .filter(|p| p.opening > 0.)
+                                    .map(|p| p.resistance)
+                                    .fold(f64::INFINITY, f64::min)
+                                    .sqrt()
+                                    .recip()
+                            })
+                            .sum();
+                        conductance.recip().powi(2)
+                    })
+                    .sum();
+                if !resistance.is_finite() || resistance <= 0. {
+                    continue;
+                }
+                let slope = units
+                    .iter()
+                    .map(|&g| conversion[g][t].map_or(0., |p| p.slope))
+                    .fold(f64::INFINITY, f64::min);
+                if slope <= 0. {
+                    continue;
+                }
+                let mut excess = self.zero;
+                let mut discharge = self.zero;
+                let mut min_slack = f64::INFINITY;
+                for &g in &units {
+                    let line = conversion[g][t].unwrap();
+                    discharge = discharge + self.flow[g][t];
+                    let outlet = topology.unit_nodes[g].1;
+                    let gross = domains[t][source].max - domains[t][outlet].min;
+                    min_slack = min_slack.min(gross - line.head);
+                    excess = excess + self.power[g][t]
+                        - self.flow[g][t] * (line.peak + slope * (gross - line.head));
+                }
+                // Relative to the independent head maxima, the common
+                // gross head changes by z in [-width,0]. Bound z from
+                // above with the same affine level envelopes as spatial search.
+                let mut z = self.zero;
+                let mut width = 0.;
+                if source < nr {
+                    let (level, error) = self.mean_level(problem, source, t);
+                    let h = domains[t][source];
+                    z = z + level + (error.max - h.max);
+                    width += h.max - h.min;
+                }
+                let outlet = topology.unit_nodes[units[0]].1;
+                if outlet < nr && units.iter().all(|&g| topology.unit_nodes[g].1 == outlet) {
+                    let (level, error) = self.mean_level(problem, outlet, t);
+                    let h = domains[t][outlet];
+                    z = z - level + (h.min - error.min);
+                    width += h.max - h.min;
+                }
+                // A finer set of supports pays off for parallel penstocks.
+                // Each support holds for every discharge, including zero.
+                let segments = if layers.len() > 1 { 8 } else { 1 };
+                for k in 1..=segments {
+                    let x = (k as f64 / segments as f64) * tunnel.capacity;
+                    let loss = resistance * x * x;
+                    if 3. * loss + width <= min_slack || loss <= 0. || x <= 0. {
+                        continue;
+                    }
+                    // Upper chord of max_{F>=0} (3 R x² + z) F - R F³.
+                    let chord = if width >= 3. * loss {
+                        2. * loss * x / width
+                    } else {
+                        let y = (x * x - width / (3. * resistance)).max(0.).sqrt();
+                        (2. / 3.) * (x * x + x * y + y * y) / (x + y)
+                    };
+                    constraint!(
+                        model,
+                        excess + (discharge * 3. - 2. * x) * (slope * loss) <= z * (slope * chord)
+                    );
+                }
+            }
+        }
     }
 }

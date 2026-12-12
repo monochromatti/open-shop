@@ -251,22 +251,7 @@ pub(crate) fn power_planes(
         [1., 1., 1., 1., 1.],
     ];
     const B2: [[f64; 3]; 3] = [[1., 0., 0.], [1., 0.5, 0.], [1., 1., 1.]];
-    let partition = |domain: Bounds, knots: &mut Vec<f64>| {
-        knots.retain(|&x| domain.min < x && x < domain.max);
-        knots.sort_unstable_by(f64::total_cmp);
-        knots.dedup();
-        knots.insert(0, domain.min);
-        knots.push(domain.max);
-    };
-    let mut discharge: Vec<_> = table
-        .curves()
-        .iter()
-        .flat_map(|c| c.coordinates())
-        .copied()
-        .collect();
-    let mut heads = table.heads().to_vec();
-    partition(flow, &mut discharge);
-    partition(head, &mut heads);
+    let (discharge, heads) = knots(table, flow, head);
     let factor = 0.00981 * electrical_max;
     // Choose directions from the measured surface. The intercepts below
     // certify these slopes on the entire box, including every crossed knot.
@@ -284,31 +269,14 @@ pub(crate) fn power_planes(
     }
     planes.sort_unstable_by(|(a, b, _), (c, d, _)| a.total_cmp(c).then_with(|| b.total_cmp(d)));
     planes.dedup();
-    let coefficients = |lower: f64, width: f64, h: f64| {
-        let (i, j, w) = table.head_weights(h);
-        let column = |column| {
-            let (origin, span, c) = table.column_polynomial(column, lower + width / 2.);
-            let t = (lower - origin) / span;
-            let u = width / span;
-            [
-                ((c[3] * t + c[2]) * t + c[1]) * t + c[0],
-                ((3. * c[3] * t + 2. * c[2]) * t + c[1]) * u,
-                (c[2] + 3. * c[3] * t) * u * u,
-                c[3] * u * u * u,
-            ]
-        };
-        let a = column(i);
-        let b = column(j);
-        std::array::from_fn::<_, 4, _>(|k| a[k] + w * (b[k] - a[k]))
-    };
     for q in discharge.windows(2) {
         let width = (q[1] - q[0]) / 4.;
         for segment in 0..4 {
             let lower = q[0] + width * f64::from(segment);
             for h in heads.windows(2) {
                 let dh = h[1] - h[0];
-                let a = coefficients(lower, width, h[0]);
-                let b = coefficients(lower, width, h[1]);
+                let a = coefficients(table, lower, width, h[0]);
+                let b = coefficients(table, lower, width, h[1]);
                 let mut power = [[0.; 3]; 5];
                 for k in 0..4 {
                     let slope = b[k] - a[k];
@@ -342,4 +310,146 @@ pub(crate) fn power_planes(
         }
     }
     planes
+}
+
+fn knots(table: &TurbineTable, flow: Bounds, head: Bounds) -> (Vec<f64>, Vec<f64>) {
+    let partition = |domain: Bounds, knots: &mut Vec<f64>| {
+        knots.retain(|&x| domain.min < x && x < domain.max);
+        knots.sort_unstable_by(f64::total_cmp);
+        knots.dedup();
+        knots.insert(0, domain.min);
+        knots.push(domain.max);
+    };
+    let mut discharge: Vec<_> = table
+        .curves()
+        .iter()
+        .flat_map(|c| c.coordinates())
+        .copied()
+        .collect();
+    let mut heads = table.heads().to_vec();
+    partition(flow, &mut discharge);
+    partition(head, &mut heads);
+    (discharge, heads)
+}
+
+fn coefficients(table: &TurbineTable, lower: f64, width: f64, h: f64) -> [f64; 4] {
+    let (i, j, w) = table.head_weights(h);
+    let column = |column| {
+        let (origin, span, c) = table.column_polynomial(column, lower + width / 2.);
+        let t = (lower - origin) / span;
+        let u = width / span;
+        [
+            ((c[3] * t + c[2]) * t + c[1]) * t + c[0],
+            ((3. * c[3] * t + 2. * c[2]) * t + c[1]) * u,
+            (c[2] + 3. * c[3] * t) * u * u,
+            c[3] * u * u * u,
+        ]
+    };
+    let a = column(i);
+    let b = column(j);
+    std::array::from_fn::<_, 4, _>(|k| a[k] + w * (b[k] - a[k]))
+}
+
+/// Supporting lines for electrical power per discharge as a function
+/// of head. Both the horizontal and sloping supports pass through the
+/// highest point of the Bernstein control polygon.
+#[derive(Clone, Copy)]
+pub(super) struct Conversion {
+    pub peak: f64,
+    pub head: f64,
+    pub slope: f64,
+}
+
+pub(super) fn conversion(
+    table: &TurbineTable,
+    flow: Bounds,
+    head: Bounds,
+    electrical_max: f64,
+) -> Conversion {
+    let (discharge, heads) = knots(table, flow, head);
+    let mut points = Vec::new();
+    for pair in discharge.windows(2) {
+        // Efficiency is cubic in discharge and affine in head. Convert
+        // the cubic to Bernstein form on this common discharge cell.
+        let column = |h| {
+            let [a, b, c, d] = coefficients(table, pair[0], pair[1] - pair[0], h);
+            [a, a + b / 3., a + (2. * b + c) / 3., a + b + c + d]
+        };
+        for interval in heads.windows(2) {
+            let (l, r) = (interval[0], interval[1]);
+            let left = column(l);
+            let right = column(r);
+            for (u, v) in left.into_iter().zip(right) {
+                // Multiplication by head raises the degree to two.
+                points.extend([(l, l * u), ((l + r) / 2., (l * v + r * u) / 2.), (r, r * v)]);
+            }
+        }
+    }
+    let (head, peak) = points
+        .iter()
+        .copied()
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.total_cmp(&a.0)))
+        .unwrap();
+    let slope = points
+        .iter()
+        .filter(|(h, _)| *h < head)
+        .map(|(h, w)| (peak - w) / (head - h))
+        .reduce(f64::min)
+        .unwrap_or(0.);
+    let factor = 0.00981 * electrical_max;
+    let margin = 1e-9 * peak.abs().max(1.);
+    Conversion {
+        peak: factor * (peak + margin),
+        head,
+        slope: factor * slope,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DischargeInterpolation, Extrapolation, TurbineOptions};
+
+    #[test]
+    fn conversion_supports_cover_extrapolated_heads_and_distinct_discharge_knots() {
+        for interpolation in [
+            DischargeInterpolation::Linear,
+            DischargeInterpolation::Pchip,
+        ] {
+            let flow = Bounds::new(1., 10.);
+            let table = TurbineTable::new(
+                vec![90., 100., 110.],
+                vec![
+                    TableCurve::new(vec![1., 3., 10.], vec![0.7, 0.81, 0.77]).unwrap(),
+                    TableCurve::new(vec![1., 6., 10.], vec![0.73, 0.9, 0.81]).unwrap(),
+                    TableCurve::new(vec![1., 8., 10.], vec![0.75, 0.86, 0.8]).unwrap(),
+                ],
+                vec![flow; 3],
+                TurbineOptions {
+                    interpolation,
+                    head_extrapolation: Extrapolation::Linear,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for head in [
+                Bounds::new(75., 115.),
+                Bounds::new(93., 93.),
+                Bounds::new(87., 98.),
+            ] {
+                let line = conversion(&table, flow, head, 0.97);
+                for i in 0..=80 {
+                    let h = head.min + (head.max - head.min) * f64::from(i) / 80.;
+                    for j in 0..=90 {
+                        let q = 1. + f64::from(j) / 10.;
+                        let actual = 0.00981 * 0.97 * h * table.efficiency(q, h).unwrap();
+                        assert!(
+                            actual <= line.peak
+                                && actual <= line.peak + line.slope * (h - line.head)
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
