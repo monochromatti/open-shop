@@ -1824,3 +1824,25 @@ fn an_interrupted_solve_reports_recomputed_water_balance() {
         assert!(!result.validation.feasible);
     }
 }
+
+#[test]
+fn weekly_cold_start_preserves_a_short_price_peak_on_replay() {
+    let mut case = reservoir_case();
+    case.commitment.clear();
+    case.grid = (0..=168).map(f64::from).collect();
+    case.prices = vec![-100.; 168];
+    case.prices[81] = 150.;
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.solve(&options).unwrap();
+    let (fine, error) = problem
+        .validate_replay(&schedule, &options.time_accuracy)
+        .unwrap();
+    assert!(schedule.validation.feasible && fine.validation.feasible && error.converged());
+    assert!(fine.objective > 0.);
+    assert!(schedule.unit_flow[0][81] >= 5.);
+    assert!(schedule.unit_flow[0][80].abs() < 1e-7);
+}

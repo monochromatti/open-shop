@@ -256,3 +256,88 @@ QP factorization and replay for **each proposed assignment**, then
 measure the marginal verified objective gain from changing assignments.
 The weekly results give little reason to expect another change to
 constraint evaluation alone to shorten the overall solve.
+
+## Cold commitment on two time grids, 12 December 2026
+
+On Tokke–Vinje, a single full weekly commitment took 7.24 s. Its first
+revenue solve spent 5.03 s on 11 iterations without finding a feasible
+plan. Minimizing the change in flows restored feasibility in 0.98 s.
+Starting with that restoration on the same assignment returned the
+same 5,705,278 in 9.87 s instead of 14.91 s, including commitment.
+On the day case this change hurt revenue, so the ordinary full search
+retains the existing order.
+
+We tried regular switching grids and price segmentation on the weekly
+input. Each trial still dispatched and checked the full operating grid.
+At a 2.2 s dispatch allowance, mean widths of three, four and five
+intervals in the price fit yielded 5.694, 5.718 and 5.766 million.
+Six and eight failed to verify in that time. A regular grid of width
+four reached 5.758 million and improved to 5.802 million with a 4 s
+dispatch allowance. The chosen widths are empirical and the weekly
+input was used in development. The minimum of 120 intervals allows
+24 price blocks. Short cases keep the full model.
+
+Each reduced proposal and each dispatch may use up to a quarter of
+the original allowance, subject to the shared deadline. For lifted
+flows that need restoration, the first revenue solve also gets at most
+the elapsed cost of recovery and replay. This preserves time to test
+the other switching grid. With a 1% stopping threshold on the two
+verified objectives the original week reached 5,839,495 in 10.43 s
+but returned only after 23.97 s. At 60 s it reached 5,845,087 in
+9.44 s and a later full proposal produced only 5,766,250. We used
+2% to avoid that extra search. There is a tradeoff. On a wetter
+variant the 1% rule continued from 6,259,183 to 6,265,122 by 30 s.
+The wider threshold can forgo that improvement.
+
+### Comparison against the previous branch
+
+We repeated the cold release measurements above against `1733a0d`.
+Each entry gives seconds to first verification, seconds to return and
+objective. Some runs shared the two CPUs with builds or another solve.
+Time limits affect the numerical path, especially under contention.
+
+| Tokke–Vinje 168 h allowance | Previous | Two switching grids |
+| --- | ---: | ---: |
+| 10 s | failed in 3.28 | 1.17 / 6.14 / 5,765,918 |
+| 15 s | 8.01 / 15.29 / 4,872,503 | 1.13 / 6.86 / 5,802,256 |
+| 30 s | 13.60 / 30.38 / 5,729,571 | 1.20 / 10.14 / 5,845,087 |
+| 60 s | — | 1.16 / 14.64 / 5,845,087 |
+
+At 30 s, the new result improved the objective by 2.02% and returned
+about three times as fast. At 60 s the same objective was available
+after 8.87 s. Additional time spent trying to improve it did not pay
+off in this run.
+
+In three additional paired 10 s runs the previous binary found no
+verified schedule. The new binary first verified in 1.69, 1.85 and
+1.72 s and returned in 6.58, 6.83 and 7.15 s. Each returned 5,765,918.
+A separate finer replay of the 30 s solution gave 5,845,070 with
+normalized error 0.485 (acceptance limit 1).
+
+### Sensitivity and scaling
+
+These are synthetic variations of the same week, using one change
+at a time. Rotate the hourly price vector three entries to the left,
+or multiply every reservoir inflow series by 0.9 or 1.1. We chose
+the widths before running these variants and examined them while
+choosing the stopping rule. They are not independent historical weeks.
+
+| Case | Previous | Two switching grids |
+| --- | ---: | ---: |
+| Shifted prices, 10 s | failed in 10.45 | 3.23 / 6.94 / 5,738,325 |
+| Less inflow, 10 s | failed in 10.09 | 2.52 / 7.83 / 5,226,600 |
+| More inflow, 10 s | failed in 10.38 | 2.34 / 10.09 / 6,259,183 |
+| Shifted prices, 30 s | 13.98 / 30.50 / 5,717,816 | 2.45 / 7.88 / 5,738,325 |
+| Less inflow, 30 s | 16.10 / 30.09 / 4,285,319 | 1.71 / 8.38 / 5,226,600 |
+| More inflow, 30 s | 28.53 / 30.29 / 6,249,881 | 2.04 / 13.64 / 6,259,183 |
+| Fixed cascade 168 h, 30 s | 1.95 / 11.98 / 435,533 | 0.14 / 6.43 / 435,532 |
+| Fixed cascade 336 h, 30 s | 2.06 / 13.89 / 751,909 | 0.42 / 8.66 / 751,910 |
+| Tokke–Vinje 24 h, 30 s | 3.22 / 9.43 / 743,030 | 2.64 / 8.84 / 743,030 |
+
+All returned schedules in the new columns passed a separate finer replay.
+The weekly fixed cascade lost 0.51 objective units, less than the change
+on finer replay. The day case uses the original algorithm and indicates
+timing variation. The change does not address distributed travel times,
+warm starts, prescribed commitment, reserve groups or discrete river
+states. Testing additional historical weeks would help quantify the
+risk of early stopping when both grids miss the same opportunity.

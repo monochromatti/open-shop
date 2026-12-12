@@ -5,13 +5,20 @@ use crate::{
     deadline::Deadline,
     numerics::time_grid::TimeDiscretization,
     operation::points::OperatingPoints,
-    optimization::nlp,
     optimization::{
+        aggregation::{self, Partition},
         commitment::{self, DiscreteControls, Proposal},
         dispatch::{Dispatch, DispatchInitial, DispatchObjective, build_dispatch},
+        nlp,
     },
 };
 use std::{collections::VecDeque, time::Instant};
+
+#[derive(Clone, Copy, PartialEq)]
+enum StartMode {
+    Original,
+    Aggregated,
+}
 
 impl PreparedProblem<'_> {
     /// Improve continuous dispatch from physical controls while holding unit
@@ -55,7 +62,13 @@ impl PreparedProblem<'_> {
                 physical.time_error.as_ref().is_some_and(|e| e.converged());
             return Ok(physical);
         }
-        let refined = self.dispatch(start.controls.clone(), Some(&start), &budget, deadline);
+        let refined = self.dispatch(
+            start.controls.clone(),
+            Some(&start),
+            &budget,
+            deadline,
+            StartMode::Original,
+        );
         let accepted = physical.validation.feasible
             && physical.time_error.as_ref().is_some_and(|e| e.converged());
         match refined {
@@ -391,6 +404,67 @@ impl PreparedProblem<'_> {
         {
             best = Some(trial);
         }
+        // Test complementary time partitions before a large cold MILP.
+        // A coarse solution only selects a commitment. Every trial solves
+        // the full watercourse and has to pass finer replay.
+        if initial.is_none()
+            && best.is_none()
+            && self.case().prices.len() >= aggregation::MIN_INTERVALS
+            && !self.case().system.units.is_empty()
+            && !self.routing.has_dispersion
+            && self.case().commitment.is_empty()
+            && self.case().reserve_groups.is_empty()
+            && self.observations.domains.is_empty()
+        {
+            for grid in [Partition::Price, Partition::Regular] {
+                let remaining = deadline.remaining();
+                if remaining <= 0.01 {
+                    break;
+                }
+                let proposal_deadline =
+                    Deadline::after(Instant::now(), remaining.min(options.time_limit / 4.));
+                let Ok(Some(seed)) = aggregation::proposal(self, grid, proposal_deadline) else {
+                    continue;
+                };
+                let mut budget = options.clone();
+                budget.time_limit = deadline.remaining().min(options.time_limit / 4.);
+                if budget.time_limit <= 0.01 {
+                    break;
+                }
+                let Ok(trial) = self.dispatch(
+                    seed.controls.clone(),
+                    Some(&seed),
+                    &budget,
+                    deadline,
+                    StartMode::Aggregated,
+                ) else {
+                    continue;
+                };
+                if !trial.validation.feasible
+                    || !trial.time_error.as_ref().is_some_and(|e| e.converged())
+                {
+                    continue;
+                }
+                if let Some(incumbent) = best.take() {
+                    // Empirical stopping rule for two replayed plans. Their
+                    // spread gives no bound on the unknown optimum.
+                    const RELATIVE_SPREAD: f64 = 0.02;
+                    let difference = (trial.objective - incumbent.objective).abs();
+                    let scale = trial.objective.abs().max(incumbent.objective.abs());
+                    let winner = if trial.objective > incumbent.objective {
+                        trial
+                    } else {
+                        incumbent
+                    };
+                    if difference <= RELATIVE_SPREAD * scale {
+                        return Ok(winner);
+                    }
+                    best = Some(winner);
+                } else {
+                    best = Some(trial);
+                }
+            }
+        }
         let mut excluded = Vec::new();
         let mut proposals = VecDeque::new();
         let mut dispatched = Vec::new();
@@ -454,6 +528,7 @@ impl PreparedProblem<'_> {
                 physical_start.as_ref().or(Some(&proposal)),
                 &budget,
                 deadline,
+                StartMode::Original,
             ) {
                 Ok(result) => result,
                 Err(error @ Error::Solver(_)) => {
@@ -528,6 +603,7 @@ impl PreparedProblem<'_> {
                         None,
                         &budget,
                         deadline,
+                        StartMode::Original,
                     );
                 }
             }
@@ -548,16 +624,21 @@ impl PreparedProblem<'_> {
             let start = Proposal::from_schedule(self, &result)?;
             let mut budget = options.clone();
             budget.time_limit = remaining;
-            let refined =
-                match self.dispatch(start.controls.clone(), Some(&start), &budget, deadline) {
-                    Ok(refined) => refined,
-                    Err(Error::Solver(_) | Error::HydraulicStep { .. })
-                        if result.validation.feasible =>
-                    {
-                        return Ok(result);
-                    }
-                    Err(error) => return Err(error),
-                };
+            let refined = match self.dispatch(
+                start.controls.clone(),
+                Some(&start),
+                &budget,
+                deadline,
+                StartMode::Original,
+            ) {
+                Ok(refined) => refined,
+                Err(Error::Solver(_) | Error::HydraulicStep { .. })
+                    if result.validation.feasible =>
+                {
+                    return Ok(result);
+                }
+                Err(error) => return Err(error),
+            };
             if refined.validation.feasible
                 && (!result.validation.feasible || refined.objective >= result.objective)
             {
@@ -575,6 +656,7 @@ impl PreparedProblem<'_> {
         start: Option<&Proposal>,
         options: &SolveOptions,
         deadline: Deadline,
+        mode: StartMode,
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
         // Start optimization on a smaller mesh by merging adjacent hydraulic
@@ -599,6 +681,7 @@ impl PreparedProblem<'_> {
         let mut best: Option<Schedule> = None;
         let mut last = None;
         let mut revenue_optimized = false;
+        let mut restored_seed = false;
         let outcome = (|| loop {
             deadline.check()?;
             let problem = mesh.as_ref().unwrap_or(self);
@@ -634,7 +717,11 @@ impl PreparedProblem<'_> {
                     revenue_optimized = false;
                 }
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
-                let revenue = if !feasible && projected.is_some() && budget.time_limit > 0.02 {
+                let revenue = if mode == StartMode::Original
+                    && !feasible
+                    && projected.is_some()
+                    && budget.time_limit > 0.02
+                {
                     // The water and pressure equations already have a reconstructed
                     // start. Let revenue guide the first correction of operating
                     // limits, retaining time for recovery and finer replay.
@@ -663,6 +750,7 @@ impl PreparedProblem<'_> {
                 } else if budget.time_limit > 0.01 {
                     // Restore the water plan before optimizing revenue or
                     // interpreting integration differences as mesh error.
+                    restored_seed = mode == StartMode::Aggregated;
                     let restored = match problem.dispatch_with_objective(
                         controls.clone(),
                         projected.as_ref().or(initial),
@@ -759,6 +847,11 @@ impl PreparedProblem<'_> {
                 // Revenue solves yield checkpoints while time remains to
                 // reconstruct their controls and restore finer-grid feasibility.
                 budget.time_limit /= 2.;
+                // After lifting coarse flows, spend at most the cost of
+                // feasibility recovery again on the first revenue step.
+                if restored_seed {
+                    budget.time_limit = budget.time_limit.min(started.elapsed().as_secs_f64());
+                }
                 current = match problem.dispatch_with_objective(
                     controls.clone(),
                     Some(&point),
