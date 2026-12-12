@@ -90,3 +90,98 @@ measure recovery of feasibility. A rejected trial's
 nominal objective is excluded even when higher than a verified plan's.
 Future comparisons should separate model preparation, commitment, numerical
 factorization and replay, and report distributions across repeated runs.
+
+## Hydraulic projection, 12 December 2026
+
+We compared the verified-dispatch branch at `3e54563` with `4cbb3f2` using
+the inputs, build settings and 30 second allowance above. The first column
+repeats the earlier measurements. We added a timing probe after drawdown.
+Each cell reports seconds to first verification, seconds to return and
+the final objective. All seven new results passed a second check after
+reading the output JSON in a separate process and calling
+`SchedulingProblem::validate_replay` with default accuracy. This uses
+the library's independent integration path and shares its physical laws.
+
+| Case | Verified dispatch | Hydraulic projection | Replay normalized error |
+| --- | ---: | ---: | ---: |
+| Fixed 168 h | 2.06 / 12.70 / 435,532 | 1.95 / 12.16 / 435,533 | 0.011 |
+| Fixed 336 h | 2.00 / 12.74 / 751,910 | 2.03 / 16.20 / 751,910 | 0.008 |
+| Distributed 24 h | 0.002 / 0.273 / 40,286 | 0.002 / 5.83 / 44,975 | 0.578 |
+| Distributed 168 h | 0.013 / 30.03 / 280,595 | 0.016 / 30.13 / 356,142 | 0.283 |
+| Distributed 336 h | 0.487 / 30.11 / 569,547 | 0.162 / 30.10 / 616,404 | 0.277 |
+| Tokke–Vinje 24 h | 4.87 / 11.56 / 744,696 | 5.29 / 12.83 / 744,414 | 0.008 |
+| Tokke–Vinje 168 h | 14.20 / 30.41 / 5,730,465 | 13.27 / 30.44 / 5,730,601 | 0.703 |
+
+The distributed plans gained 11.6%, 26.9% and 8.2% respectively. The
+initial plan was unchanged. The projected plan was available at 0.81,
+3.69 and 1.08 seconds respectively. The day case subsequently gained
+less than 0.01 objective units. Both long searches used the rest of
+their allowance without a further improvement. Access to an incumbent
+inside the solver is distinct from return to the caller.
+
+### What the experiments support
+
+* On the distributed fortnight a coarse solution worth roughly 740,000
+  failed finer replay. Reducing the number of storage variables alone
+  did little for the verified objective. At the first two-subdivision
+  dispatch in a development build, substitution removed 336 of 11,087
+  variables. The reduced QP grew from 1,736 to 2,064 variables because
+  the sparsity changed. The main benefit of this substitution is a
+  shared storage formula and removal of a special elimination pass.
+* The drawdown trial increases upstream generation smoothly, then uses
+  the routed volume change to balance downstream discharge over each
+  operating interval. A full step on the day case looked feasible on
+  its starting grid and failed finer replay. Limiting the discharge
+  increment using the forebay volume and backtracking on failed replay
+  recovered a smaller, verified improvement. Changes in other flows,
+  nonpositive prices and active limits can defeat this direction.
+* The SQP correction reuses the tangent factors while the maximum
+  violation contracts by at least half. This is a simplified Newton
+  iteration with retained interfaces held fixed. It can stop short of
+  solving all hydraulic equations. The final check still integrates
+  the operating controls independently.
+* We inspected `direct-dispatch-nlp` at `9037b26`. We independently
+  implemented sparse workspace reuse when entries disappear, reduced
+  redundant plant constraints and tried fast SCIP presolving. Fast
+  presolving verified a weekly Tokke–Vinje plan in 10.48 seconds but
+  finished at 5,706,311 in 30.08 seconds. We kept the default setting.
+  The full direct evaluator and locally varying transport quadrature
+  remain open research questions.
+
+### Timing sensitivity
+
+An intermediate build with repeated corrections failed to verify weekly
+Tokke–Vinje within 30 seconds while parallel compilation was running.
+We repeated that case sequentially without compilation on the same host.
+
+| Weekly Tokke–Vinje | First verified (s) | Return (s) | Objective |
+| --- | ---: | ---: | ---: |
+| Prior upgrade | 13.43 | 30.37 | 5,730,465 |
+| Projection and SQP changes before plant simplification | 13.93 | 30.50 | 5,730,465 |
+| Complete build | 13.90 | 30.35 | 5,730,601 |
+
+The repeat shows no clear weekly speed gain. It does not identify
+the cause of the earlier failure. First verification remains sensitive
+to the time available to each discrete and continuous solve.
+
+### Shorter allowances
+
+With 10 seconds allowed, the original quarter-budget cutoff stopped
+the weekly drawdown at 2.5 seconds and left the objective at 280,595.
+In `c65b86d` the projection shares the existing half-budget for initial
+verification. The 30 second runs above had already completed projection
+within the earlier cutoff. We reran the distributed cases at 10 seconds
+and separately replayed each exported result. All passed.
+
+| Distributed horizon | First verified (s) | First projected improvement (s) | Return (s) | Objective |
+| --- | ---: | ---: | ---: | ---: |
+| 24 h | 0.002 | 0.83 | 3.21 | 44,975 |
+| 168 h | 0.013 | 4.14 | 10.06 | 356,142 |
+| 336 h | 0.132 | 0.94 | 8.72 | 616,406 |
+
+The next transport experiment should measure the cost of constructing
+and replaying the 16 subdivisions on the week and eight on the fortnight.
+Vary resolution by reach and interval, then compare with a globally
+refined replay of the same controls. For Tokke–Vinje, measure the time
+to the first feasible commitment separately from continuous restoration
+before changing the numerical evaluator.
