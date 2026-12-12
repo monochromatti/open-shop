@@ -185,3 +185,74 @@ Vary resolution by reach and interval, then compare with a globally
 refined replay of the same controls. For Tokke–Vinje, measure the time
 to the first feasible commitment separately from continuous restoration
 before changing the numerical evaluator.
+
+## Local reservoir refinement and direct pressure evaluation, 12 December 2026
+
+We started from `a1cdd85`. At a receiving reservoir, an operating interval
+with $h$ local hydraulic cells and $n$ transport subdivisions previously
+required $hn$ segments before fixed-delay events. The union of both
+partitions needs at most $h+n-1$. For each retained knot the solver
+integrates the represented arrivals using the original delay curves.
+At a river junction the downstream release still needs a separate
+approximation. We kept its existing quadrature. The convergence check
+continues to locate interior extrema analytically.
+
+The flux for each delay curve is available before observation, so we
+apply its coefficient directly and avoid allocating a second response
+blend for every release and observation pair. In a transport-only
+experiment the improved distributed week became available at 0.80 s,
+the fortnight at 0.58 s. Both schedules passed the previous build's
+denser replay. The weekly plan still used 16 subdivisions and the
+fortnight used eight.
+
+For the second experiment we evaluated the signed tunnel pressure loss,
+machine loss and tailwater floor with explicit derivatives. Applying
+this change to cell means alone gave a weekly Tokke–Vinje objective
+of 5,731,894 but the day case took 29.83 s. In the first weekly
+dispatch 7,457 of the 30,688 rows still sent through the general
+expression evaluator were nonlinear. Using the same pressure equations
+at the operating observations moved those 7,457 rows to the direct
+evaluator. This left 23,231 affine rows and 28,472 local physical
+equations. Other watercourses can still require general nonlinear
+expressions.
+
+The following results use `6e993fb`. We used 10 s for distributed
+transport and 30 s for fixed delays and Tokke–Vinje. Times include the
+same external probes used above. Some runs shared CPU with a single
+build job. All seven exported plans passed the previous build's separate
+finer replay with default accuracy.
+
+| Case | First verified (s) | First projected improvement (s) | Return (s) | Objective | Prior-grid replay error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Distributed 24 h | 0.002 | 0.13 | 2.37 | 44,975 | 0.578 |
+| Distributed 168 h | 0.020 | 0.78 | 10.03 | 356,144 | 0.283 |
+| Distributed 336 h | 0.110 | 0.54 | 8.48 | 616,406 | 0.277 |
+| Fixed 168 h | 1.95 | — | 11.98 | 435,533 | 0.011 |
+| Fixed 336 h | 2.06 | — | 13.89 | 751,909 | 0.008 |
+| Tokke–Vinje 24 h | 3.22 | — | 9.43 | 743,030 | 0.696 |
+| Tokke–Vinje 168 h | 13.60 | — | 30.38 | 5,729,571 | 0.689 |
+
+The weekly projected improvement arrived about five times sooner than
+in the previous 10 s experiment. The optimizer continued searching
+until the deadline. Differences of a few objective units across meshes
+are within the integration error. On the prior grid the projected
+weekly controls replayed at 356,141.94. Tokke–Vinje returned sooner on
+the day case at a cost of 0.19% in objective. The weekly objective
+fell 0.018% with essentially unchanged return time.
+
+### Separate linear-row evaluator
+
+We also tested storing the affine block in compressed row format and
+bypassing the general constraint evaluator entirely when there were no
+nonlinear residual expressions. The first Tokke–Vinje week reached a
+verified plan in 13.05 s and returned in 30.37 s with the same objective.
+On the day case, two additional runs in reverse order gave 8.77 and
+8.87 s with the shared pressure evaluator alone and 8.92 and 8.84 s with
+the separate linear block. The objectives matched. We discarded the
+extra path because the timing differences were small and inconsistent.
+
+The next experiment should separate time in the commitment search,
+QP factorization and replay for **each proposed assignment**, then
+measure the marginal verified objective gain from changing assignments.
+The weekly results give little reason to expect another change to
+constraint evaluation alone to shorten the overall solve.
