@@ -1063,25 +1063,42 @@ pub(crate) fn solve<'a, 'f>(
             let (mut vt_inf, mut vt_l1) = structure.violations(&x_trial, &g_trial);
             // Retract the tangent step onto the local hydraulic equations.
             // Keep the uncorrected trial if the frozen Jacobian is inaccurate.
-            corrected.copy_from_slice(&x_trial);
-            if vt_inf > tol
-                && reduced.correct_trial(
+            let mut remaining = d_inf;
+            while vt_inf > tol {
+                corrected.copy_from_slice(&x_trial);
+                if !reduced.correct_trial(
                     &mut corrected,
                     &g_trial,
                     &structure.g_l,
                     &mut correction,
                     tol,
-                )
-                && correction.iter().all(|v| v.abs() <= d_inf)
-                && let Some(fc) = evaluator.eval_f(&corrected, true).filter(|f| f.is_finite())
-                && evaluator.eval_g(&corrected, false, &mut g_corrected)
-            {
-                let (peak, sum) = structure.violations(&corrected, &g_corrected);
-                if peak <= vt_inf && sum < vt_l1 {
-                    std::mem::swap(&mut x_trial, &mut corrected);
-                    std::mem::swap(&mut g_trial, &mut g_corrected);
-                    (vt_inf, vt_l1, f_new) = (peak, sum, fc);
+                ) {
+                    break;
                 }
+                // Bound the entire path by the tangent step. Continue
+                // only while the frozen Jacobian gives geometric progress.
+                let norm = correction.iter().map(|v| v.abs()).fold(0., f64::max);
+                if norm > remaining {
+                    break;
+                }
+                let Some(fc) = evaluator.eval_f(&corrected, true).filter(|f| f.is_finite()) else {
+                    break;
+                };
+                if !evaluator.eval_g(&corrected, false, &mut g_corrected) {
+                    break;
+                }
+                let (peak, sum) = structure.violations(&corrected, &g_corrected);
+                if !(peak <= vt_inf && sum < vt_l1) {
+                    break;
+                }
+                std::mem::swap(&mut x_trial, &mut corrected);
+                std::mem::swap(&mut g_trial, &mut g_corrected);
+                let contracting = peak <= 0.5 * vt_inf;
+                (vt_inf, vt_l1, f_new) = (peak, sum, fc);
+                if !contracting {
+                    break;
+                }
+                remaining -= norm;
             }
 
             if vt_inf <= tol && f_new < best_feasible_f {
