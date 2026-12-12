@@ -15,8 +15,14 @@ in [issue 101](https://github.com/monochromatti/open-shop/issues/101)
 were unavailable. Those timings cannot be compared directly with ours.
 
 Build once and run the example directly. The last argument defaults to
-0.05. An unmet gap exits unsuccessfully. The example prints one line on
-success. Its timer includes preparation, schedule import and verification.
+0.05. An unmet gap exits unsuccessfully. When a finite bound is available, the example
+prints the objective, upper bound and gap even on a miss. A missing objective
+has no gap. In this case `controls_available` distinguishes missing commands
+from unsuccessful recovery. Times are in seconds. `elapsed` includes case
+preparation, schedule import and verification. `search` measures only the
+bounded search, `first_verified` is relative to its start, and `bounding`
+sums all relaxation calls. The first verification can precede later bound
+tightening, so these times are not additive.
 
 ```sh
 cargo build --example check_gap --example schedule

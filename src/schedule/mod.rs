@@ -1,6 +1,7 @@
 //! Stateful Rust interface to scheduling an immutable prepared watercourse.
 
 mod bounded;
+pub use bounded::{BoundedOutcome, BoundedReport, BoundedTimings};
 mod continuation;
 mod dispatch;
 pub(crate) mod refinement;
@@ -62,6 +63,34 @@ impl<'a> SchedulingProblem<'a> {
         Ok(result)
     }
 
+    /// Run the same case-wide search as `solve_with_gap` without changing the
+    /// saved plan. Inspect the verified gap even if it exceeds the target.
+    /// Invalid input and solver failures (including no finite bound) are errors.
+    pub fn bounded_report(
+        &self,
+        options: &SolveOptions,
+        max_relative_gap: f64,
+    ) -> Result<BoundedReport, Error> {
+        if !max_relative_gap.is_finite() || max_relative_gap < 0. {
+            return Err(Error::Input(
+                "relative gap must be finite and nonnegative".into(),
+            ));
+        }
+        options.validate()?;
+        let started = std::time::Instant::now();
+        let mut timings = BoundedTimings::default();
+        let outcome = self.problem.solve_bounded_case(
+            self.schedule(),
+            options,
+            max_relative_gap,
+            std::time::Duration::from_secs_f64(options.time_limit),
+            started,
+            &mut timings,
+        )?;
+        timings.elapsed = started.elapsed();
+        Ok(BoundedReport { outcome, timings })
+    }
+
     /// Solve, then require a case-wide numerical upper bound within the
     /// requested relative gap. On failure the saved plan remains unchanged.
     /// The gap applies only to the returned common hydraulic grid. It is
@@ -76,18 +105,14 @@ impl<'a> SchedulingProblem<'a> {
         options: &SolveOptions,
         max_relative_gap: f64,
     ) -> Result<BoundedSchedule, Error> {
-        if !max_relative_gap.is_finite() || max_relative_gap < 0. {
-            return Err(Error::Input(
-                "relative gap must be finite and nonnegative".into(),
-            ));
-        }
-        options.validate()?;
-        let result = self.problem.solve_bounded_case(
-            self.schedule(),
-            options,
-            max_relative_gap,
-            std::time::Duration::from_secs_f64(options.time_limit),
-        )?;
+        let result = match self.bounded_report(options, max_relative_gap)?.outcome {
+            BoundedOutcome::Verified(result) => *result,
+            BoundedOutcome::Unverified { upper_bound, .. } => {
+                return Err(Error::Solver(format!(
+                    "no verified incumbent for case upper bound {upper_bound}"
+                )));
+            }
+        };
         let gap = result.bound.relative_gap;
         if !gap.is_finite() || gap > max_relative_gap {
             return Err(Error::Solver(format!(
