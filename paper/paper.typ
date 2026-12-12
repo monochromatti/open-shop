@@ -1965,6 +1965,52 @@ For constant levels take $s=x$. Each reference flow yields a valid
 inequality over the entire continuous range. Their number affects bound
 strength and computation time. It places no restriction on dispatch.
 
+=== Recovering a trajectory from the global relaxation
+
+The division into an integer master and a continuous subproblem follows
+the structure of outer approximation~@duran1986. Here the hydraulic
+subproblem is nonconvex. We use only globally valid inequalities for
+the upper bound. A failed local solve supplies neither an infeasibility
+proof nor a cut.
+
+For a controlled river with capacity $C_j$, natural inflow $I_j$ and
+gate opening $a_j$ held over operating interval $j$, the reservoir
+withdrawal is $w_t = (C_j-I_j) a_j$ for every hydraulic step $t$ in that
+interval. Equate these withdrawals. With $C_j>I_j$, recover the command
+as $a_j=w_t/(C_j-I_j)$. At equality the withdrawal vanishes for every
+permitted command. A variable gate with a nonlinear law requires the
+coupled model to recover its opening.
+
+When the compact master determines the commands, depth-first branch and
+bound branches on a most fractional binary variable. The master's own
+relative gap can stop this search. Its integral objective need not be
+attainable in the hydraulic model. Hold the discrete decisions fixed
+during continuous dispatch and reconstruct the controls independently.
+The dual bound still ranges over all permitted commitments. If acceptance
+requires a different hydraulic partition, recompute the bound on that
+partition. Only the comparison with the replayed objective can establish
+the requested accuracy. This procedure may fail to find a feasible
+trajectory or close the gap within a finite allowance.
+
+An integral master solution or a control vector optimized on an adaptive
+hydraulic partition can violate an operating limit when reconstructed on
+the master's partition. For a cold start, first solve a continuous
+projection problem on the master grid when direct verification fails. Fix the discrete decisions, impose the hydraulic and
+operating constraints, and minimize
+
+$ sum_g sum_t Delta t (q_(g,t) - tilde(q)_(g,t))^2
++ sum_e sum_t Delta t (r_(e,t) - tilde(r)_(e,t))^2 . $
+
+The targets are reconstructed unit discharges and river release rates.
+The weights integrate squared changes over time, using the partition
+of each quantity. A common positive scale leaves the minimizers unchanged.
+If projection of the master solution already meets the requested physical
+gap, dispatch can stop. Otherwise optimize revenue with the same discrete
+decisions and apply the same verification and projection to the result.
+This projection can be local. Only a feasible trajectory passing finer
+replay enters the gap test. This allows the original master bound to be
+used without assuming objective values are identical across partitions.
+
 #block(breakable: false)[
   #bibliography("references.bib", style: "ieee", title: "References")
 ]

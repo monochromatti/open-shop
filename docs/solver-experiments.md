@@ -571,3 +571,91 @@ reported a 331% gap after 15.63 s.
 Two small cold checks with 5 s allowances returned 465.975 in 1.23 s
 and 529.740 in 0.17 s for the narrow price and spill cases respectively.
 The strict solver verifies the returned candidate after the bound search.
+
+### Cold starts from the full-grid integer relaxation
+
+Run the strict path without loading a plan. The example defaults to a
+relative gap of 0.05. The last argument changes only the requested gap.
+
+```sh
+cargo build --example check_gap
+target/debug/examples/check_gap case.json cold 30 0.05
+```
+
+On revision `5999915`, a 30 s cold check returned no verified schedule
+on either Tokke–Vinje grid. Actual wall times were 30.13 s for the day
+and 30.44 s for the week. The compact model solved for reservoir
+withdrawals but discarded its integer solution when a river gate was
+selectable. For controlled releases a positive net capacity determines
+the gate opening uniquely from the withdrawal.
+
+We tested depth-first branch and bound with most-fractional branching
+and separation disabled in the compact cold model. SCIP primal heuristics
+remained off. On the original week, an instrumented run reached an
+integral relaxation in 16.25 s after 144 nodes. Evaluating its controls
+gave 5,915,136 and violated physical limits. After nonlinear dispatch,
+reconstruction and finer replay, the objective was 5,905,952 at 36.29 s.
+The final version uses the requested gap to terminate the integer solve
+and checks the physical gap separately. No local failure removes an
+assignment from the upper bound.
+
+The formulation borrows the master/subproblem structure from
+[Duran and Grossmann](https://doi.org/10.1007/BF02592064). Their convexity
+assumptions do not hold here. The upper bound comes from global envelopes,
+independently of convergence or stationarity of the dispatch solve.
+
+#### Projection on the common grid
+
+We compared two continuous subproblems for the same integer decisions.
+One maximizes revenue on an adaptive grid. The other minimizes the
+time integral of squared changes in discharge and river release on the
+master grid. Every candidate must pass reconstruction and finer replay.
+The projection is a local nonlinear solve. We do not require or claim a
+globally nearest point.
+
+* On the day, the adaptive solution used 211 hydraulic intervals. Its
+  controls on the original 24 intervals violated an operating limit by
+  2.17e-6 in normalized units. Rebuilding the bound on the larger grid
+  reached a 3.003% gap in 22.29 s. Projecting onto the original model
+  reached 3.024% in 3.80 s, including 0.07 s for the projection itself.
+* On the wet week, an adaptive dispatch verified at 6,478,506 on a finer
+  grid. Rebuilding the global bound ran out of time at a 242% gap after
+  65.97 s. In a separate run, projection after adaptive dispatch verified
+  6,387,185 with a 4.004% gap on the original grid at 57.22 s.
+* Direct projection of the master's integer solution reached 5,905,951
+  on the original week. On the day it verified only 712,795. This explains
+  the order of operations. Check the physical gap after direct projection
+  and continue to revenue optimization when it is too large.
+* Early acceptance trades objective improvement for speed. On the dry
+  week, direct projection returned 5,377,683 within the requested gap.
+  Running revenue dispatch instead returned 5,443,375 in 60.44 s.
+
+#### Final cold checks
+
+Every row below starts with no saved controls. The last argument to
+`check_gap` was omitted, giving a 5% target. All operating intervals
+remain free unless prescribed by the input. Timings are single runs
+of the optimized development build on a shared host, with some overlap
+with compilation and tests. We measured wall time outside the process,
+including parsing, preparation and validation. The strict call releases a
+verified plan only on return. The day had an earlier verified projection
+of 712,795 at 0.48 s in an instrumented trial. On the original week the
+first verified projection already passed the target.
+
+| Case | Allowance (s) | Wall time (s) | Verified value | Upper bound | Gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tokke–Vinje 24 h | 10 | 4.82 | 752,942 | 775,711 | 3.024% |
+| Tokke–Vinje 168 h | 30 | 20.39 | 5,905,951 | 6,134,374 | 3.868% |
+| Less inflow | 30 | 17.70 | 5,377,683 | 5,608,427 | 4.291% |
+| Shifted prices | 30 | 20.28 | 5,905,247 | 6,133,341 | 3.863% |
+| More inflow | 60 | 44.95 | 6,478,511 | 6,642,900 | 2.537% |
+| Fixed cascade 168 h | 15 | 15.08 | 435,473 | 576,932 | 32.484% |
+| Fixed cascade 336 h | 15 | 15.14 | — | 1,114,589 | — |
+
+The two fixed cascades failed the acceptance test. The fortnight produced
+no verified schedule in the allowance. The wetter week remains sensitive
+to dispatch time and hydraulic refinement. A separate 30 s trial failed
+to verify an incumbent. The fixed cascades and the wetter week need
+further work. These checks do not guarantee either a runtime or a global
+optimum. They compare a physical objective with a numerical bound on the
+same finite grid.

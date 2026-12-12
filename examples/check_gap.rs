@@ -1,12 +1,12 @@
-//! Check a saved schedule against a case-wide objective bound.
+//! Solve from scratch or check a saved schedule against a case-wide objective bound.
 use openshop::{Schedule, ScheduleCase, SchedulingProblem, SolveOptions};
 use std::{env, error::Error, fs::File, time::Instant};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
-    let usage = "check_gap CASE.json SCHEDULE.json SECONDS [RELATIVE_GAP]";
+    let usage = "check_gap CASE.json (cold|SCHEDULE.json) SECONDS [RELATIVE_GAP]";
     let case: ScheduleCase = serde_json::from_reader(File::open(args.next().ok_or(usage)?)?)?;
-    let schedule: Schedule = serde_json::from_reader(File::open(args.next().ok_or(usage)?)?)?;
+    let source = args.next().ok_or(usage)?;
     let seconds = args.next().ok_or(usage)?.parse()?;
     let gap = args.next().as_deref().unwrap_or("0.05").parse()?;
     if args.next().is_some() {
@@ -15,7 +15,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&case)?;
-    problem.set_schedule(&schedule, &options.time_accuracy)?;
+    if source != "cold" {
+        let schedule: Schedule = serde_json::from_reader(File::open(source)?)?;
+        problem.set_schedule(&schedule, &options.time_accuracy)?;
+    }
     let result = problem.solve_with_gap(&options, seconds, gap)?;
     let bound = result.bound;
     println!(

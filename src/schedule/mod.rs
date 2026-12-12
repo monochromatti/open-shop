@@ -65,8 +65,8 @@ impl<'a> SchedulingProblem<'a> {
     /// (upper bound - verified value) / max(1, |verified value|).
     ///
     /// Uses the current verified schedule if present. Otherwise starts
-    /// directly from the full-grid relaxation. Only `options.time_accuracy`
-    /// is used for replay. `bound_seconds` controls the SCIP search.
+    /// directly from the full-grid relaxation. The bound allowance covers
+    /// SCIP and cold-start dispatch, overriding `options.time_limit`.
     /// Large spatial models may take additional time and memory to build.
     pub fn solve_with_gap(
         &mut self,
@@ -79,16 +79,18 @@ impl<'a> SchedulingProblem<'a> {
                 "relative gap must be finite and nonnegative".into(),
             ));
         }
-        options.time_accuracy.validate()?;
         let allowance = std::time::Duration::try_from_secs_f64(bound_seconds)
             .ok()
             .filter(|t| !t.is_zero())
             .ok_or_else(|| {
                 Error::Input("objective bound needs a positive finite allowance".into())
             })?;
+        let mut budget = options.clone();
+        budget.time_limit = bound_seconds;
+        budget.validate()?;
         let result = self.problem.solve_bounded_case(
             self.schedule(),
-            &options.time_accuracy,
+            &budget,
             max_relative_gap,
             allowance,
         )?;

@@ -100,8 +100,7 @@ fn global_bound_encloses_the_reconstructed_tabulated_network() {
     assert!(bound.absolute_gap >= 0. && bound.relative_gap.is_finite());
 }
 
-#[test]
-fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
+fn penstock_case() -> ScheduleCase {
     let unit = Unit::new(
         "Unit",
         "Plant",
@@ -110,7 +109,7 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
         Bounds::new(0., 100.),
         Efficiency::constant(0.9),
     );
-    let case = ScheduleCase::new(
+    ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
                 name: "Lake".into(),
@@ -140,7 +139,12 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
         },
         vec![0., 1.],
         vec![100.],
-    );
+    )
+}
+
+#[test]
+fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
+    let case = penstock_case();
     let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
         reserve_capacity: None,
@@ -160,6 +164,15 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
     assert!(bound.upper_bound >= exact - 1e-4, "{bound:?}");
     assert!(bound.upper_bound <= exact + 1e-2, "{bound:?}");
     assert!(bound.coupled_upper_bound.is_some());
+
+    // The integral compact optimum still ignores the penstock loss.
+    // Recover a lower bound from dispatch and close the gap spatially.
+    let cold = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve_with_gap(&SolveOptions::default(), 4., 1e-5)
+        .unwrap();
+    assert!((cold.schedule.objective - exact).abs() < 1e-4);
+    assert!(cold.bound.coupled_upper_bound.is_some());
 }
 
 #[test]
@@ -316,4 +329,36 @@ fn parallel_penstocks_enclose_the_analytic_optimum() {
     let result = problem.solve_with_gap(&options, 3., 1e-5).unwrap();
     assert!(result.bound.upper_bound >= exact - 1e-5);
     assert!(result.bound.coupled_upper_bound.is_none());
+}
+
+#[test]
+fn cold_dispatch_restores_the_minimum_head_at_a_binding_discharge() {
+    let mut case = penstock_case();
+    case.system.units[0].head.min = 90.;
+    // The compact water balance permits 10 m³/s. The head law requires
+    // 100 - 0.2 q² >= 90. Power increases throughout the feasible range.
+    let optimum = 50_f64.sqrt();
+    let exact = 100. * 0.00981 * 0.9 * optimum * 90.;
+    // Projection alone may stop short of a revenue optimum. A tighter
+    // request must continue until the physical gap closes.
+    let projected = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve_with_gap(&SolveOptions::default(), 4., 0.6)
+        .unwrap();
+    assert!(projected.schedule.validation.feasible);
+    assert!(projected.bound.coupled_upper_bound.is_none());
+    assert!(projected.schedule.objective <= exact + 1e-4);
+    let result = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve_with_gap(&SolveOptions::default(), 4., 1e-5)
+        .unwrap();
+    assert!(result.schedule.validation.feasible);
+    assert!(result.schedule.time_error.as_ref().unwrap().converged());
+    assert!(
+        (result.schedule.objective - exact).abs() < 1e-3,
+        "{} {exact} {:?}",
+        result.schedule.objective,
+        result.bound
+    );
+    assert!(result.bound.upper_bound >= exact - 1e-5);
 }
