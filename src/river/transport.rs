@@ -71,6 +71,20 @@ impl DelayCurve {
     pub fn weights(&self) -> &[f64] {
         &self.data.weights
     }
+    pub(super) fn coefficient(&self, window: Observation, s: f64, e: f64) -> f64 {
+        match window {
+            Observation::Arrival(a, b) => self.arrival_fraction(a, b, s, e),
+            Observation::Transit(time) => self.transit_fraction(time, s, e),
+            Observation::Point(time, _) => self
+                .edges()
+                .windows(2)
+                .zip(self.weights())
+                .map(|(w, &weight)| {
+                    weight * (w[1].min(time - s) - w[0].max(time - e)).max(0.) / (w[1] - w[0])
+                })
+                .sum(),
+        }
+    }
     // Sum of two uniform intervals has a trapezoidal density. Integrate its
     // nonnegative pieces directly; differences of nearly equal CDFs lose tails.
     fn arrival_fraction(&self, a: f64, b: f64, s: f64, e: f64) -> f64 {
@@ -170,18 +184,6 @@ impl RiverTransport {
         }
     }
     pub(crate) fn fraction(&self, window: Observation, s: f64, e: f64) -> ReleaseFraction {
-        let at = |c: &DelayCurve| match window {
-            Observation::Arrival(a, b) => c.arrival_fraction(a, b, s, e),
-            Observation::Transit(time) => c.transit_fraction(time, s, e),
-            Observation::Point(time, _) => c
-                .edges()
-                .windows(2)
-                .zip(c.weights())
-                .map(|(w, &weight)| {
-                    weight * (w[1].min(time - s) - w[0].max(time - e)).max(0.) / (w[1] - w[0])
-                })
-                .sum(),
-        };
         match self {
             Self::Fixed { delay } => ReleaseFraction {
                 references: vec![0.],
@@ -203,7 +205,7 @@ impl RiverTransport {
             },
             Self::Distributed { curves } => ReleaseFraction {
                 references: curves.iter().map(DelayCurve::reference_flow).collect(),
-                coefficients: curves.iter().map(at).collect(),
+                coefficients: curves.iter().map(|c| c.coefficient(window, s, e)).collect(),
             },
         }
     }

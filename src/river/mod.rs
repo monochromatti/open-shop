@@ -114,7 +114,7 @@ impl DischargeColumns {
 }
 
 pub(crate) struct Routing {
-    /// Transport quadrature subdivisions per hydraulic cell (one for fixed delays).
+    /// Transport subdivisions at junctions and per operating interval at reservoirs.
     pub transport_substeps: usize,
     pub has_dispersion: bool,
     pub primary_columns: usize,
@@ -602,7 +602,10 @@ impl Routing {
                 .iter()
                 .any(|&i| s.rivers[i].transport.fixed_delay().is_none())
             {
-                quadrature_times(&hydraulic.grid, transport_substeps, deadline)?
+                // The receiving mesh already contains local hydraulic
+                // refinements, including storage extrema. Superpose the
+                // operating quadrature instead of multiplying both grids.
+                quadrature_times(&case.grid, transport_substeps, deadline)?
             } else {
                 Vec::new()
             };
@@ -1036,15 +1039,19 @@ pub(crate) fn transport_series(
         .fold(0., f64::max);
     let first = series.grid[1..].partition_point(|&e| (e - start) + maximum < 0.);
     let last = series.grid[..series.rates.len()].partition_point(|&s| s <= end);
+    // Each flux column is already the portion assigned to its delay
+    // curve. Apply that curve directly without rebuilding the blend.
     for (w, release) in series.grid.windows(2).zip(flux).take(last).skip(first) {
-        let fraction = transport.fraction(observation, w[0], w[1]);
-        for (column, &coefficient) in release.iter().zip(&fraction.coefficients) {
-            let duration = if matches!(observation, transport::Observation::Point(_, _)) {
-                1.
-            } else {
-                w[1] - w[0]
-            };
-            total.add_scaled(column, coefficient * duration);
+        let duration = if matches!(observation, Observation::Point(_, _)) {
+            1.
+        } else {
+            w[1] - w[0]
+        };
+        for (column, curve) in release.iter().zip(curves) {
+            total.add_scaled(
+                column,
+                curve.coefficient(observation, w[0], w[1]) * duration,
+            );
         }
     }
     total
@@ -1470,6 +1477,36 @@ mod tests {
                     .map(|&(a, b, q)| transport.remaining_volume((a, b), q, time).unwrap())
                     .sum();
                 assert!((routing.inventory[2][t].value(&x) - remaining).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn dispersed_arrivals_preserve_volume_on_unequal_local_cells() {
+        let mut river = reach("Supply", "Spring", "Lake", 0.);
+        river.inflow = 10.;
+        river.transport = crate::RiverTransport::Distributed {
+            curves: vec![crate::DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
+        };
+        let c = case(vec![river]);
+        let topology = c.topology().unwrap();
+        let operating = crate::operation::data::OperatingData::new(&c, &topology).unwrap();
+        let mesh = TimeDiscretization::new(&c.grid, &[0., 0.2, 0.5, 0.9, 1.5, 2.5]).unwrap();
+        // Convolution of the step inflow with a uniform one-hour delay.
+        let volume = |t: f64| 18000. * t.min(1.).powi(2) + 36000. * (t - 1.).max(0.);
+        for n in [1, 2, 4, 8] {
+            let routing = Routing::new(&c, &topology, &operating, &mesh, n).unwrap();
+            let mut cumulative = 0.;
+            for (t, w) in mesh.grid.windows(2).enumerate() {
+                let dv = 3600. * mesh.dt[t] * routing.reservoir_net[0][t].value(&[]);
+                for (fraction, correction) in &routing.storage_shape[0][t] {
+                    let time = w[0] + fraction * mesh.dt[t];
+                    let actual = cumulative + fraction * dv + correction.value(&[]);
+                    assert!((actual - volume(time)).abs() < 1e-8);
+                }
+                cumulative += dv;
+                let transit = routing.inventory[0][t + 1].value(&[]);
+                assert!((cumulative + transit - 36000. * w[1]).abs() < 1e-8);
             }
         }
     }
