@@ -1162,12 +1162,18 @@ We hold each proposed discrete state over its block and reconstruct the
 trajectory on the original operating intervals. When the lifted flows
 violate limits we first minimize departure from the proposed flows,
 then try to improve revenue. We retain only schedules that pass the
-original physical checks and finer replay. If two verified objectives
-differ by at most 2% of the larger absolute value we return the better
-schedule. Otherwise the full commitment search can use the best verified
-start in the remaining time. Block sizes and the stopping threshold are
-empirical. Both grids may miss the same opportunity. Their agreement
-gives no optimality guarantee.
+original physical checks and finer replay. These trials share the
+initial half of the solve allowance. We then search for commitments on
+all original operating intervals using the best available schedule to
+evaluate the hydraulic linearization. All case-permitted switching
+times remain available in this model. The search is time limited and
+the linearization can still misrepresent the nonlinear feasible set.
+
+Agreement between partitions cannot bound lost revenue. For example,
+when usable storage permits only one hour of minimum generation, two
+models that both group the only two profitable hours cannot generate
+in either. They may agree at zero revenue while an hourly plan earns
+a positive amount.
 
 For dispersed transport, a cold start can also continue the last measured
 unit flow. For a single direct outfall we can infer it from the last river
@@ -1840,6 +1846,13 @@ A drying outlet uses $(H-z^"crest")_+$ for its effective depth in
 times the release, as in @eq:arrival.
 
 == Upper bounds for global optimization
+
+For a requested relative gap $epsilon >= 0$, the optional bounded
+solve requires a verified objective $L$ and a numerical upper bound $U$
+over all case-permitted commitments on the same common hydraulic grid.
+We require $0 <= U-L <= epsilon max(1, abs(L))$. Failure to establish
+this inequality leaves the saved plan unchanged. This comparison applies
+to the finite model and is subject to the solver's numerical tolerances.
 
 Water balance and equipment capacities bound the volumes that each reservoir
 can reach. For a storage segment with volumes in this domain, bound the residual

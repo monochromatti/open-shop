@@ -1846,3 +1846,116 @@ fn weekly_cold_start_preserves_a_short_price_peak_on_replay() {
     assert!(schedule.unit_flow[0][81] >= 5.);
     assert!(schedule.unit_flow[0][80].abs() < 1e-7);
 }
+
+#[test]
+fn full_grid_recovers_one_profitable_hour_when_both_partitions_miss_it() {
+    let mut case = reservoir_case();
+    case.commitment.clear();
+    case.grid = (0..=120).map(f64::from).collect();
+    case.prices = vec![-100.; 120];
+    case.prices[..2].fill(100.);
+    // Either profitable hour works, but even minimum discharge for both
+    // would require 36,000 m³. Both initial partitions group these hours.
+    let lake = &mut case.system.reservoirs[0];
+    lake.initial_storage = lake.storage.min + 19_000.;
+    lake.water_value = 0.;
+    lake.level = StorageCurve::Polynomial {
+        reference_volume: 0.,
+        elevation: 120.,
+        slope: 0.,
+        curvature: 0.,
+    };
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let result = problem.solve_with_gap(&options, 5., 1e-5).unwrap();
+    assert_eq!(result.bound.scope, BoundScope::Case);
+    assert!(result.bound.relative_gap <= 1e-5);
+    let optimum = 100. * 0.00981 * 100. * 0.9 * 19_000. / 3600.;
+    assert!((result.schedule.objective - optimum).abs() < 1e-4);
+    assert_eq!(
+        result.schedule.commitment[0][..2]
+            .iter()
+            .filter(|&&on| on)
+            .count(),
+        1
+    );
+    let (fine, error) = problem
+        .validate_replay(&result.schedule, &options.time_accuracy)
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+    assert_eq!(
+        problem.schedule().unwrap().objective,
+        result.schedule.objective
+    );
+}
+
+#[test]
+fn unmet_case_gap_does_not_install_an_uncertified_plan() {
+    let case = reservoir_case();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions::default();
+    for gap in [f64::NAN, -1., f64::INFINITY] {
+        assert!(matches!(
+            problem.solve_with_gap(&options, 2., gap),
+            Err(Error::Input(_))
+        ));
+    }
+    // The numerical safety margin on the upper bound prevents zero gap.
+    let err = problem.solve_with_gap(&options, 2., 0.).unwrap_err();
+    assert!(matches!(err, Error::Solver(message) if message.contains("case objective gap")));
+    assert!(problem.schedule().is_none());
+}
+
+#[test]
+fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
+    let mut case = reservoir_case();
+    case.commitment.clear();
+    case.grid = (0..=120).map(f64::from).collect();
+    case.prices = vec![100.; 120];
+    let lake = &mut case.system.reservoirs[0];
+    lake.storage.max = lake.storage.min + 10_000.;
+    lake.initial_storage = lake.storage.min;
+    lake.level = StorageCurve::Polynomial {
+        reference_volume: 0.,
+        elevation: 120.,
+        slope: 0.,
+        curvature: 0.,
+    };
+    lake.water_value = 0.;
+    // Storage cannot hold even one hour of minimum turbine discharge.
+    // Only the inflow hour can generate, regardless of the switching grid.
+    let mut inflow = vec![0.; 120];
+    inflow[1] = 6.;
+    case.inflows.insert("Lake".into(), inflow);
+    case.system.rivers.push(crate::River {
+        name: "Spill".into(),
+        source: "Lake".into(),
+        target: "Sea".into(),
+        capacity: 10.,
+        law: Default::default(),
+        gate: Bounds::new(0., 1.),
+        operation: Default::default(),
+        transport: crate::RiverTransport::Fixed { delay: 1. },
+        allocation: 1.,
+        inflow: 0.,
+        water_value: 0.,
+        history_grid: vec![-1., 0.],
+        history_release: vec![0.],
+    });
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let schedule = problem.solve(&options).unwrap();
+    let (fine, error) = problem
+        .validate_replay(&schedule, &options.time_accuracy)
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+    assert!((fine.objective - 529.74).abs() < 1e-4);
+    assert!(schedule.commitment[0][1]);
+    assert!(fine.river_release[0].iter().all(|q| q.abs() < 1e-6));
+}

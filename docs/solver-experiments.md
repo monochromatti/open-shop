@@ -341,3 +341,71 @@ timing variation. The change does not address distributed travel times,
 warm starts, prescribed commitment, reserve groups or discrete river
 states. Testing additional historical weeks would help quantify the
 risk of early stopping when both grids miss the same opportunity.
+
+## When both partitions miss the same switch, 12 December 2026
+
+The 2% stopping rule in `32b3da4` failed even with **zero** disagreement.
+We removed it. Both reduced models now supply feasible starting schedules
+during the first half of the time allowance. The next commitment search
+uses every original operating interval, including switches inside both
+sets of blocks. The deadline is cooperative. The full proposal can time
+out or yield a poor linearization, so this change alone cannot establish
+an optimality gap.
+
+We constructed two 120 h cases with 100 m constant head, 90% efficiency
+and 5 m³/s minimum turbine flow. At 100 currency/MWh, both have simple
+upper bounds from the total available water.
+
+* **Limited water.** Only the first two hours have a positive price.
+  There are 19,000 m³ available, enough for one hour at minimum flow
+  but less than the 36,000 m³ required for both. Both grids earned
+  zero. The full model earned 465.975 by using all water in one hour.
+* **Flat price and a spill outlet.** A single 6 m³/s inflow in the
+  second hour delivers 21,600 m³ to an initially empty 10,000 m³
+  reservoir. Storage cannot support a later hour at minimum discharge.
+  Both grids bypassed the turbine and earned zero. The full model
+  generated during the pulse, spilled nothing and earned 529.74.
+
+Both improved schedules matched the analytic optima. Separate case-wide
+numerical upper bounds were 465.975005 and 529.740008. The corresponding
+Rust tests cover the strict gap check and the ordinary solve.
+
+### Full switching search
+
+The same release timing probes and replay checker gave these results.
+First verification can refer to a poor initial solution, as in the two
+counterexamples. Timings include some overlap with builds and tests.
+
+| Case | Allowance (s) | First verified (s) | Return (s) | Objective |
+| --- | ---: | ---: | ---: | ---: |
+| Limited water | 5 | 0.017 | 0.299 | 465.975 |
+| Flat price and spill outlet | 5 | 0.020 | 0.119 | 529.74 |
+| Tokke–Vinje 168 h | 10 | 1.49 | 10.14 | 5,765,918 |
+| Tokke–Vinje 168 h | 15 | 1.49 | 15.30 | 5,802,256 |
+| Tokke–Vinje 168 h | 30 | 1.19 | 22.83 | 5,845,087 |
+| Shifted prices | 10 | 3.51 | 9.68 | 5,738,325 |
+| Less inflow | 10 | 1.77 | 10.18 | 5,226,600 |
+| More inflow | 10 | 1.53 | 9.27 | 6,259,183 |
+| Fixed cascade 168 h | 30 | 0.19 | 19.33 | 435,532 |
+| Fixed cascade 336 h | 30 | 0.34 | 16.54 | 751,911 |
+
+All schedules passed separate finer replay. On the original week the best
+objective appeared at 8.26 s. Checking a full-grid proposal increased
+return time from 10.14 to 22.83 s without improving that objective.
+Both fixed cascades also took longer. These are individual measurements.
+
+### Limits of the case-wide bound
+
+We separately ran `objective_bound` with case scope on the earlier
+5,845,087 weekly schedule. The common-grid value was 5,845,087 and
+the numerical upper bound was 24,719,080, a 323% relative gap. The
+5 s solver allowance cost 43.96 s wall time including construction,
+with resident memory observed above 5 GB. This bound cannot establish
+near-optimality for this week. Its looseness does not measure actual
+lost revenue.
+
+The optional `solve_with_gap` uses a separate case-wide bound and
+improvement pass and rejects results outside the requested relative
+gap. The guarantee is numerical and limited to the common discrete
+model. Improving the weekly relaxation and reducing its construction
+cost remain open problems.

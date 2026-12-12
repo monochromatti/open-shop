@@ -52,12 +52,57 @@ impl<'a> SchedulingProblem<'a> {
     /// Optimize the current inputs, using any compatible controls retained
     /// from the last verified solve.
     pub fn solve(&mut self, options: &SolveOptions) -> Result<Schedule, Error> {
-        let controls = self.plan.as_ref().map(|p| &p.controls);
-        let mesh = self.plan.as_ref().map(|p| (&p.time, p.transport_substeps));
-        let result = self.problem.solve_schedule(options, controls, mesh)?;
+        let result = self.candidate(options)?;
         self.remember(&result, &options.time_accuracy)?;
         Ok(result)
     }
+
+    fn candidate(&self, options: &SolveOptions) -> Result<Schedule, Error> {
+        let controls = self.plan.as_ref().map(|p| &p.controls);
+        let mesh = self.plan.as_ref().map(|p| (&p.time, p.transport_substeps));
+        self.problem.solve_schedule(options, controls, mesh)
+    }
+
+    /// Solve, then require a case-wide numerical upper bound within the
+    /// requested relative gap. On failure the saved plan remains unchanged.
+    /// The gap applies only to the returned common hydraulic grid. It is
+    /// (upper bound - verified value) / max(1, |verified value|).
+    ///
+    /// `options.time_limit` covers the initial search. The subsequent
+    /// bound and improvement pass has a separate allowance in seconds.
+    /// Large spatial models may take additional time and memory to build.
+    pub fn solve_with_gap(
+        &mut self,
+        options: &SolveOptions,
+        bound_seconds: f64,
+        max_relative_gap: f64,
+    ) -> Result<BoundedSchedule, Error> {
+        if !max_relative_gap.is_finite() || max_relative_gap < 0. {
+            return Err(Error::Input(
+                "relative gap must be finite and nonnegative".into(),
+            ));
+        }
+        let mut budget = options.clone();
+        budget.time_limit = bound_seconds;
+        budget.validate()?;
+        let candidate = self.candidate(options)?;
+        if !candidate.validation.feasible
+            || !candidate.time_error.as_ref().is_some_and(|e| e.converged())
+        {
+            return Err(Error::Solver("no verified schedule to bound".into()));
+        }
+        let result = self.improve_with_bound(&candidate, BoundScope::Case, &budget)?;
+        let gap = result.bound.relative_gap;
+        if !gap.is_finite() || gap > max_relative_gap {
+            return Err(Error::Solver(format!(
+                "case objective gap {gap} exceeds requested {max_relative_gap} (verified {}, upper bound {})",
+                result.bound.feasible_value, result.bound.upper_bound
+            )));
+        }
+        self.remember(&result.schedule, &options.time_accuracy)?;
+        Ok(result)
+    }
+
     /// Start the commitment search from physical controls on this case's grid.
     ///
     /// The controls are reconstructed with the current inputs. A schedule
