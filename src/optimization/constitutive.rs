@@ -24,6 +24,9 @@ pub(crate) struct StorageHeadEquation {
 }
 
 pub(crate) enum PhysicalFunction {
+    TunnelLoss,
+    MachineLoss,
+    OutletFloor(f64),
     StorageMean(Arc<crate::StorageCurve>),
     Production(Arc<Unit>),
     ShaftPower(Arc<Unit>),
@@ -85,6 +88,9 @@ impl PhysicalFunction {
     }
     fn value(&self, x: [f64; 3]) -> f64 {
         match self {
+            Self::TunnelLoss => x[0] * x[0].abs(),
+            Self::MachineLoss => x[0] * x[0],
+            Self::OutletFloor(floor) => x[0].max(*floor),
             Self::Transfer(c) => c.data(x[0]).value,
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
             Self::Efficiency(u) => crate::hydraulics::machine::hydraulic_efficiency(u, x[0], x[1]),
@@ -110,6 +116,21 @@ impl PhysicalFunction {
                 Derivatives {
                     gradient: std::array::from_fn(|i| g[i]),
                     hessian: std::array::from_fn(|i| std::array::from_fn(|j| h[(i, j)])),
+                }
+            }
+            Self::TunnelLoss | Self::MachineLoss | Self::OutletFloor(_) => {
+                // Symmetric derivatives at the two kinks agree with the
+                // absolute-value convention in the algebraic formulation.
+                let sign = |q: f64| if q == 0. { 0. } else { q.signum() };
+                let (first, second) = match self {
+                    Self::TunnelLoss => (2. * x[0].abs(), 2. * sign(x[0])),
+                    Self::MachineLoss => (2. * x[0], 2.),
+                    Self::OutletFloor(floor) => (0.5 * (1. + sign(x[0] - floor)), 0.),
+                    _ => unreachable!(),
+                };
+                Derivatives {
+                    gradient: [first, 0., 0.],
+                    hessian: [[second, 0., 0.], [0.; 3], [0.; 3]],
                 }
             }
             Self::Transfer(c) => c.data(x[0]).into(),
@@ -139,6 +160,15 @@ pub(crate) struct Term {
     pub inputs: [LinearForm; 3],
     pub weight: f64,
 }
+impl Term {
+    fn unary(function: PhysicalFunction, input: LinearForm, weight: f64) -> Self {
+        Self {
+            function,
+            inputs: [input, LinearForm::default(), LinearForm::default()],
+            weight,
+        }
+    }
+}
 /// lower <= linear(x) + Σ weight f(a(x),b(x)) <= upper.
 pub(crate) struct Equation {
     pub linear: LinearForm,
@@ -146,6 +176,56 @@ pub(crate) struct Equation {
     pub bounds: Bounds,
 }
 impl Equation {
+    /// Heads in metres, flow in m³/s. Scale pressure residuals by 100 m.
+    pub fn tunnel_pressure(difference: LinearForm, flow: LinearForm, resistance: f64) -> Self {
+        Self {
+            linear: difference.scaled(0.01),
+            terms: vec![Term::unary(
+                PhysicalFunction::TunnelLoss,
+                flow,
+                -resistance / 100.,
+            )],
+            bounds: Bounds::new(0., 0.),
+        }
+    }
+
+    /// The same machine head equation applies to cell means and operating
+    /// points. The outlet floor is applied before the tailwater correction.
+    pub fn machine_head(
+        unit: &Unit,
+        floor: Option<f64>,
+        head: LinearForm,
+        upstream_less_tailwater: LinearForm,
+        downstream: LinearForm,
+        flow: &LinearForm,
+    ) -> Self {
+        let sign = unit.mode.power_sign() / 100.;
+        let mut linear = head.scaled(0.01);
+        linear.add_scaled(&upstream_less_tailwater, -sign);
+        let mut terms = Vec::new();
+        if let Some(floor) = floor {
+            terms.push(Term::unary(
+                PhysicalFunction::OutletFloor(floor),
+                downstream,
+                sign,
+            ));
+        } else {
+            linear.add_scaled(&downstream, sign);
+        }
+        if unit.loss_factor != 0. {
+            terms.push(Term::unary(
+                PhysicalFunction::MachineLoss,
+                flow.clone(),
+                unit.loss_factor * sign,
+            ));
+        }
+        Self {
+            linear,
+            terms,
+            bounds: Bounds::new(0., 0.),
+        }
+    }
+
     /// Electrical work balance and the machine's additional flow restrictions.
     pub fn production(
         unit: Arc<Unit>,
@@ -804,6 +884,30 @@ impl TNLP for Nlp {
 mod tests {
     use super::*;
     use oximo::prelude::*;
+
+    #[test]
+    fn pressure_laws_handle_reverse_flow_and_outlet_contact() {
+        for (q, value, slope, curvature) in
+            [(-2., -4., 4., -2.), (0., 0., 0., 0.), (2., 4., 4., 2.)]
+        {
+            let x = [q, 0., 0.];
+            let loss = PhysicalFunction::TunnelLoss;
+            assert_eq!(loss.value(x), value);
+            assert_eq!(loss.gradient(x)[0], slope);
+            assert_eq!(loss.data(x).hessian[0][0], curvature);
+            let machine = PhysicalFunction::MachineLoss;
+            assert_eq!(machine.value(x), q * q);
+            assert_eq!(machine.gradient(x)[0], 2. * q);
+            assert_eq!(machine.data(x).hessian[0][0], 2.);
+        }
+        let outlet = PhysicalFunction::OutletFloor(12.);
+        for (level, slope) in [(11., 0.), (12., 0.5), (13., 1.)] {
+            let x = [level, 0., 0.];
+            assert_eq!(outlet.value(x), level.max(12.));
+            assert_eq!(outlet.gradient(x)[0], slope);
+            assert_eq!(outlet.data(x).hessian[0][0], 0.);
+        }
+    }
 
     fn lagrangian_gradient(
         problem: &mut dyn TNLP,

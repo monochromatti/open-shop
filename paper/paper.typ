@@ -1178,6 +1178,14 @@ signed multiplier times the slack of its corresponding inequality bound
 alongside primal feasibility and projected stationarity. A small step can
 also end the search with a feasible point without establishing optimality.
 
+For interval means and operating observations, the dispatch evaluator
+uses the same sparse chain rule for tunnel and machine heads. The signed
+tunnel loss $r q abs(q)$ has first derivative $2r abs(q)$ and second
+derivative $2r "sign"(q)$ away from zero. We use zero curvature at zero
+flow. For the larger of tail level and an outlet floor we use the
+symmetric slope $1/2$ at contact and zero curvature. These are numerical
+choices at nonsmooth points. Machine loss $k q^2$ has curvature $2k$.
+
 The local correction uses the same idea as lifted Newton methods~@lifting.
 Write $u$ for retained coordinates and $z$ for coordinates eliminated using
 the independent rows $F(z,u)=0$. The tangent step solves
@@ -1398,9 +1406,13 @@ $ max_t abs(V_i^"fine" (tau_t) - V_(i t)) <= epsilon_i quad forall i, \
   max_r abs(W_r^"fine" (tau_T) - W_(r T)) <= epsilon_V, \
   abs(cal(V)^"fine" - cal(V)) <= epsilon_(cal(V)) max(1, abs(cal(V))). $ <eq:replaycriteria>
 
-Distributed transport quadrature is refined too. The hydraulic partition
-determines the integration intervals; the number of transport subdivisions
-per hydraulic step controls the approximation of dispersed waves.
+Distributed transport quadrature is refined too. At river junctions we
+subdivide the receiving cells to represent dispersed arrivals as constant
+releases. At reservoirs we take the union of operating subdivisions,
+local hydraulic boundaries and fixed-delay events. This retains local
+refinement around a storage extremum without repeating every transport
+subdivision inside each new hydraulic cell. The cumulative arrival at
+each retained knot is integrated from the represented release series.
 To distinguish the two errors, repeat the reconstruction with smaller
 hydraulic steps and again with more transport subdivisions at the original
 steps. The latter comparison isolates the effect of transport projection

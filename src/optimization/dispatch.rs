@@ -924,14 +924,12 @@ pub(crate) fn build_dispatch(
                     ),
             )?;
             if law.opening > 0. {
-                let flow = tunnel_flow * tunnel_scale[e];
-                let pressure = (head_at(source, mesh.grid[t]) - head_at(target, mesh.grid[t]))
-                    - flow * flow.abs() * law.resistance;
-                constraint!(
-                    m,
-                    name = format!("pressure_loss[{e},{t}]"),
-                    pressure / 100. == 0.
-                );
+                let difference = head_at(source, mesh.grid[t]) - head_at(target, mesh.grid[t]);
+                laws.push(Equation::tunnel_pressure(
+                    nlp::linear_form(&m, difference)?,
+                    LinearForm::variable(tunnel_flow.var_id().unwrap().index(), tunnel_scale[e]),
+                    law.resistance,
+                ));
             }
         }
     }
@@ -1016,19 +1014,6 @@ pub(crate) fn build_dispatch(
                 (q[i][layout.unit_flow(i).cell_at(mesh.grid[t])] * unit_scale[i]).into();
             let plant = topology.unit_plants[i];
             let p = &s.plants[plant];
-            let outlet = p
-                .outlet_head_floor
-                .map_or(head_at(target, mesh.grid[t]), |floor| {
-                    (head_at(target, mesh.grid[t])
-                        + floor
-                        + (head_at(target, mesh.grid[t]) - floor).abs())
-                        * 0.5
-                });
-            let net_head = (head_at(source, mesh.grid[t])
-                - outlet
-                - tailwater[plant][t]
-                - flow.square() * u.loss_factor)
-                * u.mode.power_sign();
             if t == mesh.cells[mesh.interval[t]].start
                 && let Some(reference) = &topology.gross_heads[i]
             {
@@ -1126,7 +1111,6 @@ pub(crate) fn build_dispatch(
                     (u.power.min + u.power.max) / 2.
                 };
 
-                constraint!(m, head_var - net_head / 100. == 0.);
                 if u.head.min < 0. {
                     constraint!(m, flow * head_var / unit_scale[i] >= 0.);
                 }
@@ -1138,6 +1122,14 @@ pub(crate) fn build_dispatch(
                     unit_scale[i],
                 );
                 let h_form = LinearForm::variable(head_var.var_id().unwrap().index(), 100.);
+                laws.push(Equation::machine_head(
+                    u,
+                    p.outlet_head_floor,
+                    h_form.clone(),
+                    nlp::linear_form(&m, head_at(source, mesh.grid[t]) - tailwater[plant][t])?,
+                    nlp::linear_form(&m, head_at(target, mesh.grid[t]))?,
+                    &q_form,
+                ));
                 if mean_power[i] {
                     laws.extend(Equation::power_limits(
                         machines[i].clone(),
