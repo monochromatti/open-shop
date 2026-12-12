@@ -382,31 +382,32 @@ impl PreparedProblem<'_> {
         };
         // Verification and projected improvements share one allowance.
         // Keep the second half for commitment and nonlinear dispatch.
-        let integration_deadline = Deadline::after(started, options.time_limit * 0.5);
+        let initialization_deadline = Deadline::after(started, options.time_limit * 0.5);
         if let (Some(schedule), Some(controls)) = (reference.take(), initial) {
             reference = Some(self.resolve_controls(
                 schedule,
                 controls,
                 &options.time_accuracy,
-                integration_deadline,
+                initialization_deadline,
             )?);
         }
         let mut best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
             reference.take()
         } else if initial.is_none() {
-            self.continue_releases(options, integration_deadline)
+            self.continue_releases(options, initialization_deadline)
         } else {
             None
         };
         if self.routing.has_dispersion
             && let Some(s) = &best
-            && let Some(trial) = self.drawdown(s, options, integration_deadline)
+            && let Some(trial) = self.drawdown(s, options, initialization_deadline)
         {
             best = Some(trial);
         }
-        // Test complementary time partitions before a large cold MILP.
-        // A coarse solution only selects a commitment. Every trial solves
-        // the full watercourse and has to pass finer replay.
+        // Coarse commitments only supply incumbents. Both partitions can
+        // miss the same switch, even when their objectives agree exactly.
+        // Share the initialization deadline so the second half remains
+        // available to search over every original switching time.
         if initial.is_none()
             && best.is_none()
             && self.case().prices.len() >= aggregation::MIN_INTERVALS
@@ -417,7 +418,7 @@ impl PreparedProblem<'_> {
             && self.observations.domains.is_empty()
         {
             for grid in [Partition::Price, Partition::Regular] {
-                let remaining = deadline.remaining();
+                let remaining = initialization_deadline.remaining();
                 if remaining <= 0.01 {
                     break;
                 }
@@ -427,7 +428,9 @@ impl PreparedProblem<'_> {
                     continue;
                 };
                 let mut budget = options.clone();
-                budget.time_limit = deadline.remaining().min(options.time_limit / 4.);
+                budget.time_limit = initialization_deadline
+                    .remaining()
+                    .min(options.time_limit / 4.);
                 if budget.time_limit <= 0.01 {
                     break;
                 }
@@ -435,7 +438,7 @@ impl PreparedProblem<'_> {
                     seed.controls.clone(),
                     Some(&seed),
                     &budget,
-                    deadline,
+                    initialization_deadline,
                     StartMode::Aggregated,
                 ) else {
                     continue;
@@ -445,22 +448,7 @@ impl PreparedProblem<'_> {
                 {
                     continue;
                 }
-                if let Some(incumbent) = best.take() {
-                    // Empirical stopping rule for two replayed plans. Their
-                    // spread gives no bound on the unknown optimum.
-                    const RELATIVE_SPREAD: f64 = 0.02;
-                    let difference = (trial.objective - incumbent.objective).abs();
-                    let scale = trial.objective.abs().max(incumbent.objective.abs());
-                    let winner = if trial.objective > incumbent.objective {
-                        trial
-                    } else {
-                        incumbent
-                    };
-                    if difference <= RELATIVE_SPREAD * scale {
-                        return Ok(winner);
-                    }
-                    best = Some(winner);
-                } else {
+                if best.as_ref().is_none_or(|s| trial.objective > s.objective) {
                     best = Some(trial);
                 }
             }

@@ -50,10 +50,11 @@ validation.
 For long cold starts with fixed travel times, the solver may try two
 coarser schedules of unit switches. One follows price changes and one
 uses regular blocks. Both are dispatched on the original operating
-intervals and must pass finer replay. If their verified objectives are
-within 2% of the larger absolute objective, the search can finish early.
-Both schedules could miss a profitable switch. The 2% threshold is a
-search heuristic and gives no bound on the optimality gap.
+intervals and must pass finer replay. These trials share the first
+half of the solve allowance. The subsequent commitment model allows
+switching at every original operating boundary subject to the case
+restrictions. A short deadline can still leave only the initial
+schedule verified. Ordinary solves give no optimality guarantee.
 
 `Schedule::controls()` extracts operating decisions and head guesses. In
 `Controls`, a fixed-speed pump's discharge is a guess; its characteristic
@@ -92,6 +93,23 @@ The bound applies to that finite model, not another time grid or the
 continuous-time problem. The linear commitment proposal is not a bound.
 `improve_with_bound(&schedule, scope, &options)` also attempts local dispatch
 from the global search's discrete decisions and keeps a verified improvement.
+
+To require a numerical gap before saving a plan, use the following
+instead of an ordinary solve.
+
+```rust,ignore
+let result = problem.solve_with_gap(&options, 30.0, 0.01)?;
+let schedule = result.schedule;
+```
+
+This requests a 1% case-wide gap, measured as the upper bound minus the
+verified objective divided by the larger of one and the absolute verified
+objective. The initial solve uses `options.time_limit`. The second pass
+uses `improve_with_bound` with a separate 30 second allowance and all
+case-permitted unit commitments. Model construction and numerical work
+can overrun this allowance and require substantial memory. If the gap
+cannot be established, the call returns an error and leaves the saved
+plan unchanged. A loose bound alone says little about actual lost revenue.
 
 ## Update, continue and save a problem
 
