@@ -259,7 +259,13 @@ fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
     // No pressure model is needed, even with nonzero natural inflow.
     let result = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 3., 1e-5)
+        .solve_with_gap(
+            &SolveOptions {
+                time_limit: 3.,
+                ..Default::default()
+            },
+            1e-5,
+        )
         .unwrap();
     assert!(result.bound.coupled_upper_bound.is_none());
     let gates = &result.schedule.river_opening[0];

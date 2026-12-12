@@ -1848,14 +1848,14 @@ fn weekly_cold_start_preserves_a_short_price_peak_on_replay() {
 }
 
 #[test]
-fn full_grid_recovers_one_profitable_hour_when_both_partitions_miss_it() {
+fn full_grid_recovers_one_profitable_hour_with_limited_water() {
     let mut case = reservoir_case();
     case.commitment.clear();
     case.grid = (0..=120).map(f64::from).collect();
     case.prices = vec![-100.; 120];
     case.prices[..2].fill(100.);
     // Either profitable hour works, but even minimum discharge for both
-    // would require 36,000 m³. Both initial partitions group these hours.
+    // would require 36,000 m³.
     let lake = &mut case.system.reservoirs[0];
     lake.initial_storage = lake.storage.min + 19_000.;
     lake.water_value = 0.;
@@ -1870,7 +1870,7 @@ fn full_grid_recovers_one_profitable_hour_when_both_partitions_miss_it() {
         time_limit: 5.,
         ..Default::default()
     };
-    let result = problem.solve_with_gap(&options, 5., 1e-5).unwrap();
+    let result = problem.solve_with_gap(&options, 1e-5).unwrap();
     assert_eq!(result.bound.scope, BoundScope::Case);
     assert!(result.bound.relative_gap <= 1e-5);
     let optimum = 100. * 0.00981 * 100. * 0.9 * 19_000. / 3600.;
@@ -1896,17 +1896,43 @@ fn full_grid_recovers_one_profitable_hour_when_both_partitions_miss_it() {
 fn unmet_case_gap_does_not_install_an_uncertified_plan() {
     let case = reservoir_case();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let options = SolveOptions::default();
+    let options = SolveOptions {
+        time_limit: 2.,
+        ..Default::default()
+    };
     for gap in [f64::NAN, -1., f64::INFINITY] {
         assert!(matches!(
-            problem.solve_with_gap(&options, 2., gap),
+            problem.solve_with_gap(&options, gap),
             Err(Error::Input(_))
         ));
     }
     // The numerical safety margin on the upper bound prevents zero gap.
-    let err = problem.solve_with_gap(&options, 2., 0.).unwrap_err();
+    let err = problem.solve_with_gap(&options, 0.).unwrap_err();
     assert!(matches!(err, Error::Solver(message) if message.contains("case objective gap")));
     assert!(problem.schedule().is_none());
+
+    let accepted = problem.solve_with_gap(&options, 1e-5).unwrap();
+    let before = serde_json::to_value(&accepted.schedule).unwrap();
+    assert!(matches!(
+        problem.solve_with_gap(&options, 0.),
+        Err(Error::Solver(_))
+    ));
+    assert_eq!(
+        serde_json::to_value(problem.schedule().unwrap()).unwrap(),
+        before
+    );
+    let invalid = SolveOptions {
+        time_limit: 0.,
+        ..options
+    };
+    assert!(matches!(
+        problem.solve_with_gap(&invalid, 0.05),
+        Err(Error::Input(_))
+    ));
+    assert_eq!(
+        serde_json::to_value(problem.schedule().unwrap()).unwrap(),
+        before
+    );
 }
 
 #[test]

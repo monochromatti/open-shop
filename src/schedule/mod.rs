@@ -1,5 +1,8 @@
 //! Stateful Rust interface to scheduling an immutable prepared watercourse.
 
+mod bounded;
+mod continuation;
+mod dispatch;
 pub(crate) mod refinement;
 mod restart;
 mod state;
@@ -65,13 +68,12 @@ impl<'a> SchedulingProblem<'a> {
     /// (upper bound - verified value) / max(1, |verified value|).
     ///
     /// Uses the current verified schedule if present. Otherwise starts
-    /// directly from the full-grid relaxation. The bound allowance covers
-    /// SCIP and cold-start dispatch, overriding `options.time_limit`.
+    /// directly from the full-grid relaxation. SCIP and dispatch share
+    /// the time limit in `options`.
     /// Large spatial models may take additional time and memory to build.
     pub fn solve_with_gap(
         &mut self,
         options: &SolveOptions,
-        bound_seconds: f64,
         max_relative_gap: f64,
     ) -> Result<BoundedSchedule, Error> {
         if !max_relative_gap.is_finite() || max_relative_gap < 0. {
@@ -79,20 +81,12 @@ impl<'a> SchedulingProblem<'a> {
                 "relative gap must be finite and nonnegative".into(),
             ));
         }
-        let allowance = std::time::Duration::try_from_secs_f64(bound_seconds)
-            .ok()
-            .filter(|t| !t.is_zero())
-            .ok_or_else(|| {
-                Error::Input("objective bound needs a positive finite allowance".into())
-            })?;
-        let mut budget = options.clone();
-        budget.time_limit = bound_seconds;
-        budget.validate()?;
+        options.validate()?;
         let result = self.problem.solve_bounded_case(
             self.schedule(),
-            &budget,
+            options,
             max_relative_gap,
-            allowance,
+            std::time::Duration::from_secs_f64(options.time_limit),
         )?;
         let gap = result.bound.relative_gap;
         if !gap.is_finite() || gap > max_relative_gap {

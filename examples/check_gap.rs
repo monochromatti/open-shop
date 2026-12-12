@@ -13,13 +13,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(usage.into());
     }
     let start = Instant::now();
-    let options = SolveOptions::default();
+    let options = SolveOptions {
+        time_limit: seconds,
+        ..Default::default()
+    };
     let mut problem = SchedulingProblem::new(&case)?;
     if source != "cold" {
         let schedule: Schedule = serde_json::from_reader(File::open(source)?)?;
         problem.set_schedule(&schedule, &options.time_accuracy)?;
     }
-    let result = problem.solve_with_gap(&options, seconds, gap)?;
+    let result = problem.solve_with_gap(&options, gap)?;
     let bound = result.bound;
     println!(
         "objective={:.2} upper={:.2} gap={:.3}% elapsed={:.2}s",

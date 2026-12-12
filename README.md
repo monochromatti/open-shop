@@ -56,11 +56,12 @@ libclang.
    physical and operating limits and the replay tolerances. Later proposals
    can change the discrete choices; OpenSHOP retains the best verified schedule.
 
-For an optimality gap, call `objective_bound` separately. SCIP computes a
-numerical upper bound from a linear relaxation and can tighten it with a
-nonlinear search on a common refinement of the hydraulic grids. The gap
-compares the bound with the reconstructed schedule on that common grid;
-it is not a bound for a different discretization. [Objective bounds](docs/guide.md#objective-bounds)
+To require a numerical objective gap before saving a schedule, call
+`problem.solve_with_gap(&options, 0.05)?` for a 5% target. The solver
+compares a verified physical schedule with a case-wide upper bound on
+the same hydraulic grid. Use `objective_bound` to evaluate an existing
+schedule separately. See the [guide](docs/guide.md#objective-bounds)
+and [benchmark results](docs/solver-experiments.md).
 
 ## Further work
 

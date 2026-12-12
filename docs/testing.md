@@ -38,7 +38,7 @@ request CI.
 
 ## Comparing solvers
 
-The [December 2026 experiments](solver-experiments.md) report the first verified
+The [benchmark notes](solver-experiments.md) report the first verified
 plan, return time and objective on fixed and distributed delays and Tokke–Vinje.
 
 Build the release `schedule` example from each revision and keep the two
