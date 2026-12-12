@@ -161,7 +161,15 @@ pub(crate) fn constrain(
             } else {
                 Some(total_p[t - 1])
             };
+            // Nonnegative aggregate power and the two interval upper
+            // bounds already imply any looser ramp, even before the
+            // nonnegative allowance for starting or stopping units.
             if let Some(prior) = prior_p {
+                let previous_max = if t == 0 {
+                    operating.plant_initial_power[i].unwrap()
+                } else {
+                    operating.plants[i][t - 1].power.max
+                };
                 let change = (total_p[t] - prior) / scale_p;
                 let jump_up = members.iter().fold(zero, |sum, &g| {
                     sum + starts[g][t] * operating.units[g][t].power.min
@@ -169,10 +177,10 @@ pub(crate) fn constrain(
                 let jump_down = members.iter().fold(zero, |sum, &g| {
                     sum + stops[g][t] * operating.units[g][t].stopping_power_min
                 });
-                if let Some(up) = limits.power_change.up {
+                if let Some(up) = limits.power_change.up.filter(|&v| v < limits.power.max) {
                     constraint!(m, change <= (up + jump_up) / scale_p);
                 }
-                if let Some(down) = limits.power_change.down {
+                if let Some(down) = limits.power_change.down.filter(|&v| v < previous_max) {
                     constraint!(m, -change <= (down + jump_down) / scale_p);
                 }
             }
