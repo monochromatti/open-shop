@@ -352,7 +352,10 @@ by prescribed allocation fractions. River cycles require an intervening
 reservoir. Fixed delays preserve arrival events; when dispersed arrivals enter
 another reach they are integrated into constant releases on the receiving
 partition. `transport_substeps` controls the initial quadrature resolution
-(default one). Refinement estimates transport and hydraulic accuracy.
+(default one). At river junctions this subdivides the receiving cells.
+At reservoirs the solver combines subdivisions of the operating intervals
+with local hydraulic boundaries and fixed-delay events. Refinement estimates
+transport and hydraulic accuracy separately.
 
 `arrival_volume` and `remaining_volume` evaluate transport in m³.
 `problem.river_release_history(&schedule, "Reach")` returns represented

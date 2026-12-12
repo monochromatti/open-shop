@@ -627,7 +627,7 @@ pub struct ScheduleCase {
     pub soft_constraints: Vec<crate::SoftConstraint>,
     #[serde(default)]
     pub flow_requirements: Vec<crate::FlowRequirement>,
-    /// Initial transport quadrature subdivisions per hydraulic interval.
+    /// Initial transport subdivisions per junction cell or reservoir operating interval.
     /// Further refinement is automatic; this is not an independent time grid.
     #[serde(default = "default_transport_substeps")]
     pub transport_substeps: usize,
