@@ -94,7 +94,88 @@ fn intakes(problem: &PreparedProblem<'_>) -> Vec<Intake> {
     result
 }
 
+/// A positive draw at a junction with no injections requires at least one
+/// incoming tunnel flow. If all pipes connect to the same reservoir, its
+/// mean level bounds the junction head regardless of pipe orientation.
+/// No head ordering is assumed for an isolated junction at zero discharge.
+fn supply_reservoir(problem: &PreparedProblem<'_>, node: usize) -> Option<usize> {
+    let nr = problem.case().system.reservoirs.len();
+    if node < nr {
+        return Some(node);
+    }
+    let topology = &problem.data.topology;
+    if topology
+        .incidence
+        .get(node)?
+        .iter()
+        .any(|&(_, sign)| sign > 0.)
+    {
+        return None;
+    }
+    let pipes = &topology.tunnel_incidence[node];
+    let other_end = |e: usize| {
+        let (a, b) = topology.tunnel_nodes[e];
+        if a == node { b } else { a }
+    };
+    let source = other_end(pipes.first()?.0);
+    (source < nr
+        && pipes
+            .iter()
+            .all(|&(e, _)| topology.tunnel_outfalls[e].is_none() && other_end(e) == source))
+    .then_some(source)
+}
+
 impl<'m> Network<'_, 'm> {
+    /// Project the upper McCormick planes for discharge times reservoir
+    /// level directly into the master. No additional variables are needed.
+    pub(super) fn reservoir_power(
+        &self,
+        problem: &PreparedProblem<'_>,
+        model: &'m Model,
+        domains: &[Vec<Bounds>],
+    ) {
+        let topology = &problem.data.topology;
+        let system = &problem.case().system;
+        for (g, unit) in system.units.iter().enumerate() {
+            let crate::Efficiency::Quadratic { peak, .. } = unit.efficiency else {
+                continue;
+            };
+            let plant = &system.plants[topology.unit_plants[g]];
+            if unit.mode != crate::UnitMode::Generate
+                || unit.head.min < 0.
+                || plant.tailwater_curve.is_some()
+                || unit.generator_efficiency_curve.is_some()
+            {
+                continue;
+            }
+            let (a, b) = topology.unit_nodes[g];
+            let Some(r) = supply_reservoir(problem, a) else {
+                continue;
+            };
+            let factor = 0.00981 * peak;
+            for (t, &j) in problem.mesh.interval.iter().enumerate() {
+                let q = self.flow[g][t];
+                let p = self.power[g][t];
+                let capacity = problem.data.operating.units[g][j].flow.max;
+                let h = domains[t][r];
+                let tail = domains[t][b].min;
+                // Direct reservoir withdrawals already have this ceiling.
+                if r != a {
+                    constraint!(model, p <= q * (factor * (h.max - tail)));
+                }
+                if h.min < h.max {
+                    let (mean, error) = self.mean_level(problem, r, t);
+                    // q (H - h_min) <= capacity (H - h_min).
+                    let excess = mean + (error.max - h.min);
+                    constraint!(
+                        model,
+                        p <= (q * (h.min - tail) + excess * capacity) * factor
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn intake_power(
         &self,
         problem: &PreparedProblem<'_>,

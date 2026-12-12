@@ -147,6 +147,11 @@ impl PreparedProblem<'_> {
             });
         let cold_master = direct && feasible.is_none();
         network.intake_power(self, &model, &domains, &conversion, cold_master);
+        // Preserve the sparse integer search until a physical plan is available.
+        // The level planes couple consecutive storage vertices.
+        if feasible.is_some() {
+            network.reservoir_power(self, &model, &domains);
+        }
         let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
         value = value - network.constrain_economics(self, &model, &target_levels)?;
         // Gate-movement costs are nonnegative and enter with the exact gate graph.

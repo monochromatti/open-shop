@@ -409,3 +409,51 @@ fn cold_dispatch_restores_the_minimum_head_at_a_binding_discharge() {
     );
     assert!(result.bound.upper_bound >= exact - 1e-5);
 }
+
+#[test]
+fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
+    let mut case = penstock_case();
+    let lake = &mut case.system.reservoirs[0];
+    lake.storage.max = lake.initial_storage;
+    lake.level = StorageCurve::Polynomial {
+        reference_volume: lake.initial_storage,
+        elevation: 100.,
+        slope: 5e-4,
+        curvature: 0.,
+    };
+    // The pipes carry 2/3 and 1/3 of the draw. Their common loss is
+    // q² / 150, independent of the orientation of the second pipe.
+    case.system.tunnels = vec![
+        Tunnel::new("Supply", "Lake", "Intake", 10., 0.015),
+        Tunnel::new("Return", "Intake", "Lake", 10., 0.06),
+    ];
+    case.system.junctions[0].head.max = 120.;
+    case.system.units[0].head.max = 120.;
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem
+        .reconstruct(&Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![vec![true]],
+            unit_flow: vec![vec![10.]],
+            river_opening: vec![],
+            tunnel_opening: vec![vec![1.]; 2],
+        })
+        .unwrap();
+    // Mean reservoir level is 100 - 0.9 q. Both the physical power and
+    // its lossless envelope increase up to the 10 m³/s capacity.
+    let factor = 100. * 0.00981 * 0.9 * 10.;
+    let exact = factor * (91. - 100. / 150.);
+    assert!((schedule.objective - exact).abs() < 1e-4);
+    let options = SolveOptions {
+        time_limit: 2.,
+        ..Default::default()
+    };
+    problem
+        .set_schedule(&schedule, &options.time_accuracy)
+        .unwrap();
+    let result = problem.solve_with_gap(&options, 0.01).unwrap();
+    assert!(result.bound.upper_bound >= exact - 1e-5);
+    assert!(result.bound.upper_bound <= factor * 91. + 1e-4);
+    assert!(result.bound.coupled_upper_bound.is_none());
+}
