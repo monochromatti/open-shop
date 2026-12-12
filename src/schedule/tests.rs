@@ -1907,6 +1907,14 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
         ));
     }
     // The numerical safety margin on the upper bound prevents zero gap.
+    let report = problem.bounded_report(&options, 0.).unwrap();
+    let BoundedOutcome::Verified(candidate) = report.outcome else {
+        panic!("expected a replayed candidate outside the target");
+    };
+    assert!(candidate.bound.relative_gap > 0.);
+    assert!(candidate.schedule.validation.feasible);
+    assert!(candidate.schedule.time_error.unwrap().converged());
+    assert!(problem.schedule().is_none());
     let err = problem.solve_with_gap(&options, 0.).unwrap_err();
     assert!(matches!(err, Error::Solver(message) if message.contains("case objective gap")));
     assert!(problem.schedule().is_none());
@@ -1984,4 +1992,67 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
     assert!((fine.objective - 529.74).abs() < 1e-4);
     assert!(schedule.commitment[0][1]);
     assert!(fine.river_release[0].iter().all(|q| q.abs() < 1e-6));
+}
+
+#[test]
+fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
+    // Constant head, no terminal reward. At 19,800 m³ we can run a single
+    // hour at 5.5 m³/s, but not two hours at the minimum (5 m³/s).
+    // Include a compulsory run to exercise negative and zero optimal values.
+    for (prices, compulsory) in [
+        ([90., 120., 100.], false),
+        ([50., -30., 50.], false),
+        ([-10., -20., -30.], false),
+        ([0., 0., 0.], true),
+        ([-25., -10., -20.], true),
+    ] {
+        let mut case = reservoir_case();
+        case.grid = vec![0., 1., 2., 3.];
+        case.prices = prices.to_vec();
+        case.commitment.clear();
+        if compulsory {
+            case.commitment
+                .insert("Unit".into(), vec![true, false, false]);
+        }
+        let lake = &mut case.system.reservoirs[0];
+        lake.initial_storage = lake.storage.min + 19_800.;
+        lake.water_value = 0.;
+        lake.level = StorageCurve::Polynomial {
+            reference_volume: 0.,
+            elevation: 120.,
+            slope: 0.,
+            curvature: 0.,
+        };
+        let optimum = 0.00981
+            * 100.
+            * 0.9
+            * if compulsory {
+                5. * prices[0]
+            } else {
+                5.5 * prices.into_iter().fold(0., f64::max)
+            };
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let report = problem
+            .bounded_report(
+                &SolveOptions {
+                    time_limit: 2.,
+                    ..Default::default()
+                },
+                1e-5,
+            )
+            .unwrap();
+        let BoundedOutcome::Verified(result) = report.outcome else {
+            panic!("missing schedule for {prices:?}");
+        };
+        let bound = &result.bound;
+        assert!(
+            bound.feasible_value <= optimum + 1e-6 && optimum <= bound.upper_bound + 1e-6,
+            "{optimum} {bound:?}"
+        );
+        assert!(bound.relative_gap <= 1e-5);
+        assert_eq!(bound.hydraulic_grid, result.schedule.grid);
+        assert!(report.timings.first_verified.unwrap() <= report.timings.elapsed);
+        assert!(report.timings.bounding <= report.timings.elapsed);
+        assert!(problem.schedule().is_none());
+    }
 }

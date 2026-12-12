@@ -8,6 +8,39 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+/// Outcome of a case-wide search, independent of whether the requested gap was met.
+#[derive(Debug)]
+pub enum BoundedOutcome {
+    /// Reconstructed on the bound grid and checked by finer replay.
+    Verified(Box<BoundedSchedule>),
+    /// No feasible value to compare with this numerical upper bound.
+    /// This does not establish infeasibility.
+    Unverified {
+        upper_bound: f64,
+        hydraulic_grid: Vec<f64>,
+        transport_substeps: usize,
+        /// Whether the relaxation supplied commands for physical recovery.
+        controls_available: bool,
+    },
+}
+
+/// Wall times since entering the bounded search, excluding case preparation.
+#[derive(Debug, Default)]
+pub struct BoundedTimings {
+    /// Cumulative time constructing and solving relaxations, including tightening.
+    pub bounding: Duration,
+    /// Includes rechecking a saved schedule, when present.
+    pub first_verified: Option<Duration>,
+    pub elapsed: Duration,
+}
+
+/// A bounded search can produce a useful incumbent even outside the target.
+#[derive(Debug)]
+pub struct BoundedReport {
+    pub outcome: BoundedOutcome,
+    pub timings: BoundedTimings,
+}
+
 impl PreparedProblem<'_> {
     /// Bound the objective on a common refinement of the supplied schedule's
     /// hydraulic partitions. Reconstruct its controls on that common grid to
@@ -92,7 +125,9 @@ impl PreparedProblem<'_> {
         options: &SolveOptions,
         max_relative_gap: f64,
         allowance: Duration,
-    ) -> Result<BoundedSchedule, Error> {
+        started: Instant,
+        timings: &mut BoundedTimings,
+    ) -> Result<BoundedOutcome, Error> {
         let accuracy = &options.time_accuracy;
         let (problem, mut incumbent) = if let Some(saved) = saved {
             let (problem, mut schedule) = self.bound_model(saved)?;
@@ -103,6 +138,9 @@ impl PreparedProblem<'_> {
                 ));
             }
             schedule.time_error = Some(error);
+            timings
+                .first_verified
+                .get_or_insert_with(|| started.elapsed());
             (problem, Some(schedule))
         } else {
             (
@@ -116,6 +154,8 @@ impl PreparedProblem<'_> {
             None => Search::Cold,
         };
         let mut relaxation = problem.solve_relaxation(search, allowance, max_relative_gap)?;
+        timings.bounding += clock.elapsed();
+        let controls_available = relaxation.controls.is_some();
         let remaining = || allowance.saturating_sub(clock.elapsed());
         // Use the same projection for an integral master point and for
         // an adaptive dispatch whose active limits shifted on this grid.
@@ -142,6 +182,9 @@ impl PreparedProblem<'_> {
                     .as_ref()
                     .is_none_or(|s| trial.objective > s.objective)
             {
+                timings
+                    .first_verified
+                    .get_or_insert_with(|| started.elapsed());
                 incumbent = Some(trial);
             }
             // The integer relaxation determines the discrete decisions.
@@ -161,6 +204,9 @@ impl PreparedProblem<'_> {
                     || trial.transport_substeps != problem.routing.transport_substeps;
                 if let Some(s) = recover(&refined) {
                     if incumbent.as_ref().is_none_or(|b| s.objective > b.objective) {
+                        timings
+                            .first_verified
+                            .get_or_insert_with(|| started.elapsed());
                         incumbent = Some(s);
                     }
                 } else if changed_grid && incumbent.is_none() && remaining().as_secs_f64() > 0.01 {
@@ -171,16 +217,20 @@ impl PreparedProblem<'_> {
                         options,
                         max_relative_gap,
                         remaining(),
+                        started,
+                        timings,
                     );
                 }
             }
         }
-        let schedule = incumbent.ok_or_else(|| {
-            Error::Solver(format!(
-                "no verified incumbent for case upper bound {}",
-                relaxation.upper_bound
-            ))
-        })?;
+        let Some(schedule) = incumbent else {
+            return Ok(BoundedOutcome::Unverified {
+                upper_bound: relaxation.upper_bound,
+                hydraulic_grid: problem.mesh.grid.to_vec(),
+                transport_substeps: problem.routing.transport_substeps,
+                controls_available,
+            });
+        };
         // An integral master can still overestimate generation. With a
         // verified lower bound, resume bounding with the spatial model.
         if saved.is_none()
@@ -188,17 +238,22 @@ impl PreparedProblem<'_> {
             && remaining().as_secs_f64() > 0.01
             && relaxation.coupled_upper_bound.is_none()
         {
+            let tightening = Instant::now();
             let tighter = problem.solve_relaxation(
                 Search::Bound(&schedule, BoundScope::Case),
                 remaining(),
                 max_relative_gap,
             )?;
+            timings.bounding += tightening.elapsed();
             if tighter.upper_bound < relaxation.upper_bound {
                 relaxation = tighter;
             }
         }
         let bound = ObjectiveBound::new(&schedule, BoundScope::Case, &relaxation)?;
-        Ok(BoundedSchedule { schedule, bound })
+        Ok(BoundedOutcome::Verified(Box::new(BoundedSchedule {
+            schedule,
+            bound,
+        })))
     }
 
     fn bound_model(&self, schedule: &Schedule) -> Result<(PreparedProblem<'_>, Schedule), Error> {

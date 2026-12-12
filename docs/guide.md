@@ -33,6 +33,7 @@ nix develop -c cargo run --release -p openshop --example schedule -- case.json 6
 | Method | Purpose |
 | --- | --- |
 | `solve(&options)` | Search over discrete choices and nonlinear dispatch. Reuse compatible retained controls. |
+| `bounded_report(&options, gap)` | Inspect a case-wide search without modifying the saved plan. |
 | `solve_with_gap(&options, gap)` | Save only a replayed plan within a numerical case-wide objective gap. |
 | `solve_from(&controls, &options)` | Start the same search from supplied controls. |
 | `refine(&controls, &options)` | Improve continuous dispatch with discrete choices fixed. Retain a better verified starting schedule. |
@@ -109,6 +110,23 @@ better, measured as `(upper_bound - feasible_value) / max(1, abs(feasible_value)
 The solver checks this condition after reconstruction and finer replay.
 An error leaves the saved plan unchanged. The limit is cooperative.
 Model construction, native solver calls and verification can add time.
+
+Use `problem.bounded_report(&options, 0.05)?` to inspect the same search
+without saving anything. Match on `report.outcome`.
+
+- `BoundedOutcome::Verified(result)` includes the schedule and its case-wide
+  bound, even when `result.bound.relative_gap` exceeds the requested target.
+  Verification concerns the physical schedule. Check the gap separately.
+- `BoundedOutcome::Unverified` gives the upper bound and its hydraulic grid
+  and transport resolution. If `controls_available` is true, the relaxation
+  supplied commands but no schedule passed verification within the search.
+  Neither outcome of this flag proves infeasibility.
+
+Invalid inputs, failed solver calls and absence of a finite upper bound still
+return errors. The report times start at the search, after case preparation.
+`timings.first_verified` includes revalidation of an existing plan on a warm
+start and is absent if no plan was verified. `timings.bounding` includes
+model construction and any later bound tightening.
 
 The bounded search keeps all operating intervals and disables SCIP primal
 heuristics. It rechecks an existing plan on the common grid. From a cold
