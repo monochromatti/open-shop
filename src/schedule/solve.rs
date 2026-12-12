@@ -367,11 +367,10 @@ impl PreparedProblem<'_> {
             }),
             (None, _) => None,
         };
+        // Verification and projected improvements share one allowance.
+        // Keep the second half for commitment and nonlinear dispatch.
+        let integration_deadline = Deadline::after(started, options.time_limit * 0.5);
         if let (Some(schedule), Some(controls)) = (reference.take(), initial) {
-            // Integrate the supplied physical plan before changing its controls.
-            // Use part of the allowance for time accuracy, leaving time for
-            // commitment and continuous dispatch when the plan is not feasible.
-            let integration_deadline = Deadline::after(started, options.time_limit * 0.5);
             reference = Some(self.resolve_controls(
                 schedule,
                 controls,
@@ -382,17 +381,13 @@ impl PreparedProblem<'_> {
         let mut best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
             reference.take()
         } else if initial.is_none() {
-            self.continue_releases(options, Deadline::after(started, options.time_limit * 0.5))
+            self.continue_releases(options, integration_deadline)
         } else {
             None
         };
         if self.routing.has_dispersion
             && let Some(s) = &best
-            && let Some(trial) = self.drawdown(
-                s,
-                options,
-                Deadline::after(started, options.time_limit * 0.25),
-            )
+            && let Some(trial) = self.drawdown(s, options, integration_deadline)
         {
             best = Some(trial);
         }
