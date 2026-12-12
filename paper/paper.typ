@@ -1148,6 +1148,22 @@ Other units and gates can invalidate these estimates. We retain the plan
 only after reconstruction and adaptive replay verify the physical limits
 and the time error test passes.
 
+We also test a feasible plan by increasing the withdrawal of continuously
+running generators discharging to rivers. For a horizon of $T$ hours,
+the increment $2 d t / T$ at elapsed time $t$ has mean $d$. We sample it
+at operating midpoints, so cumulative additional withdrawal at each
+boundary is $3600 d t^2 / T$ cubic metres. In a single-reservoir pressure
+component, terminal volume above its lower bound and unit flow limits
+give an initial estimate of $d$. This estimate ignores interactions with
+other withdrawals. We evaluate the river transfers again and add the change
+in mean arrival rate to the single generator of each isolated downstream
+forebay. For unchanged lateral flows this preserves the forebay volume
+at operating boundaries. It does not preserve interior extrema. We halve the
+step if the change in added discharge over one interval would move more
+than the usable forebay volume, or if the trial fails verification.
+We retain only a verified increase in objective. This one-dimensional
+search does not establish optimality.
+
 A trust-region sequential quadratic programming solver solves the original
 nonlinear dispatch equations with those discrete choices fixed. At each
 linearization, fixed variables and sparse defining equalities (such as
@@ -1167,14 +1183,16 @@ Write $u$ for retained coordinates and $z$ for coordinates eliminated using
 the independent rows $F(z,u)=0$. The tangent step solves
 $ F_z Delta z = -F - F_u Delta u. $
 At a full trial $(hat(z),hat(u))$ we can reuse the original sparse factors
-for one more triangular solve,
+for successive triangular solves,
 $ F_z(z,u) delta z = -F(hat(z),hat(u)). $
 This keeps the trial interfaces fixed. We consider the correction only for
 residuals above tolerance and corrections no larger in maximum norm than
 the original step. We recompute all nonlinear rows and the objective.
 The correction must reduce total violation without increasing its maximum
-before the usual filter test. This single iteration can leave a nonlinear
-residual. Independent reconstruction and finer replay remain necessary.
+before the usual filter test. We repeat only if the largest violation
+at least halves, with the sum of correction norms bounded by the norm
+of the tangent step. Residuals can remain. Independent reconstruction
+and finer replay remain necessary.
 
 Until a feasible schedule is available, we try several distinct assignments already
 found by SCIP before solving another mixed-integer model.
@@ -1237,7 +1255,13 @@ $ V_i (xi) = V_(i t) + kappa (xi - tau_t) N_(i t)
   + sum_r D_(i r) A_r (tau_t, xi). $
 
 Here $A_r (a,b)$ is the volume arriving from reach $r$ during $[a,b]$, evaluated
-with the same response functions as @eq:transfer. Bounding this volume path
+with the same response functions as @eq:transfer. Substituting the endpoint
+water balance eliminates $N_(i t)$. With $alpha = (xi-tau_t)/(tau_(t+1)-tau_t)$,
+the resulting expression is
+$ (1-alpha) V_(i t) + alpha V_(i,t+1)
+ + sum_r D_(i r) (A_r(tau_t,xi) - alpha A_r(tau_t,tau_(t+1))). $
+Both models can bound this expression directly without a storage variable
+and balance equation at each interior transport knot. Bounding this volume path
 rules out some schedules whose interval endpoints conceal a dry or overflowing
 reservoir. These additional samples use the held interval rates; they do not
 certify continuous-time hydraulics. Independent refinement remains necessary.

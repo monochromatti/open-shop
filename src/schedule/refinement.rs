@@ -7,6 +7,12 @@ use crate::{Error, PreparedProblem, Schedule};
 use crate::{deadline::Deadline, numerics::time_grid::bisect};
 use serde::{Deserialize, Serialize};
 
+pub(super) enum ReplayMode {
+    Refine,
+    /// A shorter step is available when the finer water plan violates a limit.
+    Backtrack,
+}
+
 /// Accuracy of hydraulic time integration. Volumes are m³ and levels metres.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -486,10 +492,21 @@ impl PreparedProblem<'_> {
     /// it to initialize the nonlinear optimization. No control is adjusted.
     pub(crate) fn resolve_controls(
         &self,
+        schedule: Schedule,
+        controls: &crate::Controls,
+        accuracy: &TimeAccuracy,
+        deadline: Deadline,
+    ) -> Result<Schedule, Error> {
+        self.integrate_controls(schedule, controls, accuracy, deadline, ReplayMode::Refine)
+    }
+
+    pub(super) fn integrate_controls(
+        &self,
         mut schedule: Schedule,
         controls: &crate::Controls,
         accuracy: &TimeAccuracy,
         deadline: Deadline,
+        mode: ReplayMode,
     ) -> Result<Schedule, Error> {
         let mut problem = None;
         loop {
@@ -534,7 +551,7 @@ impl PreparedProblem<'_> {
                 };
             let converged = error.converged();
             schedule.time_error = Some(error);
-            if converged {
+            if converged || (matches!(mode, ReplayMode::Backtrack) && !fine.validation.feasible) {
                 schedule.validation.feasible &= fine.validation.feasible;
                 return Ok(schedule);
             }
