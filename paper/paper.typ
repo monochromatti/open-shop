@@ -1136,6 +1136,39 @@ seeded with the incoming states has a soft time limit of one quarter of its
 allowance, effective once it has an incumbent. Neither stopping rule applies
 to the independent objective bound.
 
+For cold starts of at least 120 operating intervals with units and fixed
+travel times, we first try two smaller commitment models. We skip this
+step for prescribed commitments, reserve groups and discrete river states.
+The first model seeks switching opportunities at price changes. Following
+the dynamic programming approach to curve approximation~@bellman1961,
+let $w_i$ be interval duration, $p_i$ the price, and $E(j,t)$ the sum
+of $w_i (p_i - overline(p))^2$ over $j <= i < t$, with $overline(p)$
+the duration-weighted mean in that block. For $b$ blocks the minimum
+total cost satisfies
+$
+ D(b,t) = min_(max(0,t-15) <= j < t) (D(b-1,j) + E(j,t)).
+$
+We set $D(0,0)=0$ and give impossible prefixes infinite cost. A backward
+scan updates the mean and centered sum of squares incrementally~@welford1962.
+We use $ceil(n/5)$ blocks for each consecutive chunk of $n <= 480$
+intervals to limit memory. The second model places boundaries every four
+intervals, independently of price. Both retain changes of operating rules
+and take duration-weighted means of prices and natural inflows. This
+preserves total inflow and the revenue of a constant power trajectory
+within each block. Variable head, start costs and constraints can still
+change the relative value of different commitments.
+
+We hold each proposed discrete state over its block and reconstruct the
+trajectory on the original operating intervals. When the lifted flows
+violate limits we first minimize departure from the proposed flows,
+then try to improve revenue. We retain only schedules that pass the
+original physical checks and finer replay. If two verified objectives
+differ by at most 2% of the larger absolute value we return the better
+schedule. Otherwise the full commitment search can use the best verified
+start in the remaining time. Block sizes and the stopping threshold are
+empirical. Both grids may miss the same opportunity. Their agreement
+gives no optimality guarantee.
+
 For dispersed transport, a cold start can also continue the last measured
 unit flow. For a single direct outfall we can infer it from the last river
 release. In a pressure component with a single reservoir, we estimate the

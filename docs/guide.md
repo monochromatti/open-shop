@@ -47,6 +47,14 @@ controls time allowance, iteration limit, nonlinear tolerance and time accuracy.
 `1` for acceptable, negative for interrupted or failed), not a substitute for
 validation.
 
+For long cold starts with fixed travel times, the solver may try two
+coarser schedules of unit switches. One follows price changes and one
+uses regular blocks. Both are dispatched on the original operating
+intervals and must pass finer replay. If their verified objectives are
+within 2% of the larger absolute objective, the search can finish early.
+Both schedules could miss a profitable switch. The 2% threshold is a
+search heuristic and gives no bound on the optimality gap.
+
 `Schedule::controls()` extracts operating decisions and head guesses. In
 `Controls`, a fixed-speed pump's discharge is a guess; its characteristic
 determines flow. Only junction entries of `HeadGuess` initialize pressure.
