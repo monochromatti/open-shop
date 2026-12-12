@@ -1883,6 +1883,32 @@ tightens the coefficient bound. Taking the maximum across all cells gives one
 intercept valid over the full running domain. The physical power equation
 still determines generation in the nonlinear model.
 
+=== Reservoir drawdown in the linear master
+
+Let $H$ be the mean supply reservoir level in a hydraulic step, with
+$l <= H <= u$ and affine upper enclosure $H <= hat(H)$ from the storage
+equations. Consider a generator drawing directly from that reservoir or
+through a junction connected only to that reservoir by passive pipes,
+with no other injection. For positive withdrawal at least one pipe must
+carry water into the junction. Along that pipe head cannot increase in
+the direction of flow. Thus the intake head is at most $H$, even when
+the pipes have different reference orientations. At zero discharge the
+power is zero, so no ordering of disconnected heads is necessary.
+
+Write $d$ for a lower bound on the receiving head and $0 <= q <= Q$
+for the machine discharge. With nonnegative net head, a quadratic turbine efficiency bounded
+above by its peak $eta_max$, no electrical efficiency curve and no
+tailwater correction, $P <= k q (H-d)$ where $k=0.00981 eta_max$.
+The two upper McCormick planes~@mccormick give
+
+$ P <= k q (u-d), quad P <= k ((l-d) q + Q (hat(H)-l)). $
+
+The second follows from $(Q-q)(H-l) >= 0$. It is exact for the lossless
+product at capacity when the level enclosure is tight. Substitution of
+the affine enclosure introduces no pressure variables. We add these
+rows during bounding with a verified schedule to avoid coupling storage
+vertices to additional power rows during the initial integer search.
+
 === Power limits for a shared intake
 
 Before introducing pressure variables we bound the conversion $P/q$ directly.

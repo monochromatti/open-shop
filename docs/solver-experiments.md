@@ -129,3 +129,43 @@ intake inequalities.
   [bound tightening](https://doi.org/10.1007/s10898-016-0450-4) took
   60.2 s and left the main tunnel's full 0–128 m³/s range unchanged at
   indices 12, 84 and 150. Neither approach is part of the solver.
+
+## Isolating the effect of reservoir drawdown on the bound
+
+The fixed cascade includes a pair of tunnels drawn in opposite directions
+between a reservoir and an intake. Their pressure drops cannot raise the
+intake above the reservoir when the turbines draw water. In the compact
+relaxation the flows conserve water, but a loose pressure domain can still
+allow excessive generation. The [paper](../paper/paper.pdf) derives two
+linear inequalities from the supply level and discharge capacity.
+
+To measure the bound independently of schedule quality, keep a single
+replayed schedule for each horizon. Run both versions of `check_gap` with
+the same input and plan. For example, with a [fixed cascade](testing.md#comparing-solvers)
+in `case.json` and an ordinary solve that passes replay, run
+
+```sh
+target/debug/examples/schedule case.json 30 > /tmp/plan.json
+/tmp/baseline/check_gap case.json /tmp/plan.json 5 0.05
+/tmp/candidate/check_gap case.json /tmp/plan.json 5 0.05
+```
+
+A missed target exits unsuccessfully. Record the reported gap in either
+case. These runs used the optimized development profile and previously
+saved schedules. Generating another schedule can change the comparison.
+
+| Fixed delay | Replayed value | Previous upper bound | With drawdown | Previous gap | New gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 168 h | 435,532 | 619,701 | 526,139 | 42.286% | 20.804% |
+| 336 h | 751,911 | 1,107,630 | 982,709 | 47.309% | 30.695% |
+
+Both orders gave the same rounded results in two paired runs at five
+seconds per search. The verified values did not change. The upper bounds
+still leave substantial uncertainty. These gaps cannot be compared
+directly with cold starts on a different hydraulic grid.
+
+An earlier experiment added the planes before recovering any controls.
+On the fixed week it reached an upper bound of 525,316 but supplied no
+controls in 15 seconds. We therefore retain the original cold master and
+add the level constraints only when a feasible schedule is available,
+including subsequent tightening after cold recovery.
