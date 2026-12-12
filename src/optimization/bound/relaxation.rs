@@ -618,6 +618,7 @@ impl<'m> Network<'_, 'm> {
         model: &'m Model,
         domains: &[Vec<Bounds>],
         conversion: &[Vec<Option<super::curves::Conversion>>],
+        cold_master: bool,
     ) {
         let topology = &problem.data.topology;
         let nr = problem.case().system.reservoirs.len();
@@ -627,6 +628,12 @@ impl<'m> Network<'_, 'm> {
             layers,
         } in intakes(problem)
         {
+            // The shared loss cuts span several pipes and repeat across
+            // tangents. In the cold master keep these rows local to a
+            // hydraulic step by using the reachable gross head ceiling.
+            // Retain the level terms on individual pipes. Subsequent
+            // bounding passes include them on the entire intake tree.
+            let use_levels = !cold_master || layers.len() == 1;
             let source = topology.tunnel_nodes[e].0;
             for (t, &j) in problem.mesh.interval.iter().enumerate() {
                 let tunnel = &problem.data.operating.tunnels[e][j];
@@ -679,14 +686,17 @@ impl<'m> Network<'_, 'm> {
                 // above with the same affine level envelopes as spatial search.
                 let mut z = self.zero;
                 let mut width = 0.;
-                if source < nr {
+                if use_levels && source < nr {
                     let (level, error) = self.mean_level(problem, source, t);
                     let h = domains[t][source];
                     z = z + level + (error.max - h.max);
                     width += h.max - h.min;
                 }
                 let outlet = topology.unit_nodes[units[0]].1;
-                if outlet < nr && units.iter().all(|&g| topology.unit_nodes[g].1 == outlet) {
+                if use_levels
+                    && outlet < nr
+                    && units.iter().all(|&g| topology.unit_nodes[g].1 == outlet)
+                {
                     let (level, error) = self.mean_level(problem, outlet, t);
                     let h = domains[t][outlet];
                     z = z - level + (h.min - error.min);

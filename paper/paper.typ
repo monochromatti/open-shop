@@ -1965,6 +1965,27 @@ For constant levels take $s=x$. Each reference flow yields a valid
 inequality over the entire continuous range. Their number affects bound
 strength and computation time. It places no restriction on dispatch.
 
+=== Separating shared loss from intertemporal storage
+
+The storage equations link successive hydraulic steps. When a tree has
+several pipe layers before the first withdrawal, including $hat(z)$ in
+each aggregate support repeats both endpoint storage columns and any
+transport corrections across all those rows. For the first cold integer
+solve with recoverable gates, project the shared loss inequality onto
+discharge and power using $z <= 0$. Since $F >= 0$ and $b >= 0$,
+
+$ b(z F - R F^3) <= -b R F^3 <= b R (2 x^3 - 3 x^2 F). $
+
+The last inequality is the tangent upper bound for a concave cubic.
+The resulting rows are local to one step. Reachable head ceilings still
+depend on time. Retain the reservoir level terms for single-layer
+intakes, which have just one support, and keep all water balances,
+transport and commitment equations. This relaxation only enlarges the
+master's feasible set. It can weaken its dual bound. Each later bounding
+pass uses the full level-dependent supports. The projected master can
+therefore finish the search only with a verified trajectory and an
+adequate upper bound on the same grid.
+
 === Recovering a trajectory from the global relaxation
 
 The division into an integer master and a continuous subproblem follows

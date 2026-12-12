@@ -246,8 +246,7 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
     assert!(bound.absolute_gap < 1e-2, "{bound:?}");
 }
 
-#[test]
-fn parallel_penstocks_enclose_the_analytic_optimum() {
+fn parallel_case() -> ScheduleCase {
     let curve = TableCurve::new(vec![0., 8.], vec![0.9, 0.9]).unwrap();
     let table = TurbineTable::new(
         vec![50., 100.],
@@ -256,7 +255,7 @@ fn parallel_penstocks_enclose_the_analytic_optimum() {
         Default::default(),
     )
     .unwrap();
-    let case = ScheduleCase::new(
+    ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
                 name: "Lake".into(),
@@ -306,7 +305,37 @@ fn parallel_penstocks_enclose_the_analytic_optimum() {
         },
         vec![0., 1.],
         vec![100.],
-    );
+    )
+}
+
+#[test]
+fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
+    let mut case = parallel_case();
+    case.system.reservoirs[0].storage.max = 5e5;
+    case.system.reservoirs[0].level = StorageCurve::Polynomial {
+        reference_volume: 5e5,
+        elevation: 100.,
+        slope: 1e-4,
+        curvature: 0.,
+    };
+    // The mean forebay drops by 0.18 F metres. Even including this
+    // term the optimum is at the supply limit with a 1:2 flow split.
+    let exact = 100. * 0.00981 * 0.9 * 12. * (100. - 0.18 * 12. - 7.2 - 3.2);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions::default();
+    let cold = problem.solve_with_gap(&options, 4., 0.05).unwrap();
+    let warm = problem.solve_with_gap(&options, 4., 0.05).unwrap();
+    for result in [&cold, &warm] {
+        assert!(result.bound.upper_bound >= exact - 1e-4);
+        assert!(result.schedule.objective <= exact + 1e-4);
+        assert!(result.schedule.validation.feasible);
+    }
+    assert!(warm.bound.upper_bound < cold.bound.upper_bound);
+}
+
+#[test]
+fn parallel_penstocks_enclose_the_analytic_optimum() {
+    let case = parallel_case();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     // At fixed total discharge, branch dissipation is minimal at q_B = 2 q_A.
     // Total power then increases up to the supply capacity of 12 m³/s.
