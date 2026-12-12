@@ -508,9 +508,8 @@ fn short_arrival_wave_enforces_the_interior_machine_power_limit() {
     assert!(peak_power <= 1.65 + 1e-5, "{peak_power}");
 }
 
-#[test]
-fn active_storage_limit_on_a_short_wave_can_be_optimized() {
-    let (mut case, _) = narrow_wave();
+fn limited_pond_wave() -> (ScheduleCase, Controls) {
+    let (mut case, controls) = narrow_wave();
     let pond = &mut case.system.reservoirs[1];
     pond.storage.max = 1000.;
     pond.initial_storage = 500.;
@@ -523,6 +522,40 @@ fn active_storage_limit_on_a_short_wave_can_be_optimized() {
     };
     case.system.rivers[0].history_release[0] = 1.5;
     case.system.rivers[1].gate = Bounds::new(0., 0.005);
+    (case, controls)
+}
+
+#[test]
+fn refinement_repairs_a_distributed_peak_hidden_between_endpoints() {
+    let (case, mut controls) = limited_pond_wave();
+    controls.river_opening[1][0] = 0.0005;
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let initial = problem.reconstruct(&controls).unwrap();
+    assert!(initial.storage[1].iter().all(|v| (0. ..=1000.).contains(v)));
+    assert!(!initial.validation.feasible);
+    let options = SolveOptions {
+        time_limit: 3.,
+        ..Default::default()
+    };
+    let result = problem.refine(&controls, &options).unwrap();
+    let (fine, error) = problem
+        .validate_replay(&result, &options.time_accuracy)
+        .unwrap();
+    assert!(
+        result.validation.feasible && fine.validation.feasible && error.converged(),
+        "{:?}",
+        result.validation
+    );
+    assert!(
+        (result.objective - 386.0696).abs() < 0.01,
+        "{}",
+        result.objective
+    );
+}
+
+#[test]
+fn active_storage_limit_on_a_short_wave_can_be_optimized() {
+    let (case, _) = limited_pond_wave();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .solve(&SolveOptions {

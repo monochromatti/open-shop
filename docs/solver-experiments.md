@@ -169,3 +169,36 @@ On the fixed week it reached an upper bound of 525,316 but supplied no
 controls in 15 seconds. We therefore retain the original cold master and
 add the level constraints only when a feasible schedule is available,
 including subsequent tightening after cold recovery.
+
+## When refinement cannot fix a storage violation
+
+A dispersed arrival can fill a small forebay beyond its limit between two
+valid endpoint readings. The original fixed-control replay in `refine`
+kept inserting hydraulic vertices at extrema of the *same* water plan.
+On the distributed week a trace grew from 169 to 52,985 reporting vertices
+while the normalized operating-limit residual stayed at 7.398. The first
+nonlinear dispatch inherited 52,250 vertices after coarsening.
+
+Return to dispatch when finer replay finds a violation. Dispatch can
+change the flows and still uses independent replay for acceptance.
+This changes neither the feasible set nor the relaxation. Giving transport
+subdivision priority over all hydraulic events was also tried. It reached
+16 transport subdivisions on the week without recovering a plan in 15 s.
+We retained the original refinement order.
+
+For the distributed cases from [the comparison script](testing.md#comparing-solvers),
+run `check_gap CASE.json cold 15 0.05` in separate processes. The table
+compares the tree at `32fe59d` with early return using Rust 1.98.1 and
+SCIP 10.0.2 on a two-CPU Linux worker. Both used the optimized development
+profile, with line tables omitted for the baseline. Elapsed time includes
+process startup. Peak resident memory is from Linux `wait4`.
+
+| Hours | Previous time (s) | Early return (s) | Previous peak (MiB) | Early return (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| 168 | 21.48 | 15.28 | 756 | 122 |
+| 168, reversed order | 21.00 | 15.15 | 756 | 108 |
+| 336 | 18.02 | 7.13 | 619 | 120 |
+
+Both versions supplied integer controls. Neither obtained a verified
+schedule. The weekly and fortnight upper bounds were unchanged at
+691,853 and 1,237,550 respectively. The allowance remains cooperative.
