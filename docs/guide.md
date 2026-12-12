@@ -104,20 +104,24 @@ let schedule = result.schedule;
 
 This requests a 1% case-wide gap. The relative gap is
 `(upper_bound - feasible_value) / max(1, abs(feasible_value))`.
-The strict path uses the full operating grid and disables SCIP primal
-heuristics. It bypasses the reduced switching grids and local dispatch
-search used by `solve`. An existing saved schedule is reconstructed and
-checked again. With no saved schedule, SCIP must supply a solution whose
-controls pass reconstruction and finer replay. A relaxation alone may
-have no physically feasible incumbent.
+The strict path keeps every operating interval and disables SCIP primal
+heuristics. With a saved plan, it reconstructs and checks the plan again.
+From a cold start, branch and bound supplies integer decisions. If the
+compact relaxation determines all gate commands, the solver tests
+the resulting flows and, if needed, projects them onto the physical
+constraints by minimizing time-weighted squared flow changes. If the
+gap remains open, continuous dispatch optimizes revenue with those
+discrete decisions. The same physical checks apply after dispatch. An integral solution
+of the relaxation alone does not establish feasibility.
 
-The second argument allows 30 seconds for SCIP. Only
-`options.time_accuracy` is used for replay. Model construction can
-add substantial time and memory. A compact linear model bounds revenue
-first. If needed and time remains, the solver adds pressure variables
-and nonlinear physics for spatial branch and bound. If it cannot
-establish the requested gap, the call returns an error and leaves the
-saved plan unchanged. The gap is numerical, subject to solver and
+The second argument gives the search and cold dispatch a shared allowance
+of 30 seconds. It overrides `options.time_limit`. The dispatch uses the
+other solver options. Model construction and verification can add time.
+Selectable tunnel positions and variable gates with nonlinear outlet laws
+require the spatial model to determine their commands. If dispatch needs
+a finer grid, the solver must establish a bound on the same grid as the
+verified schedule. If it cannot establish the requested gap, the call
+returns an error and leaves the saved plan unchanged. The gap is numerical, subject to solver and
 floating-point tolerances, and applies only on the common hydraulic grid.
 A loose bound alone says little about actual lost revenue.
 

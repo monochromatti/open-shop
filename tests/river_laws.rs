@@ -254,6 +254,17 @@ fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
     assert!((s.river_release[0][1] - 5.).abs() < 1e-5);
     assert!((s.river_withdrawal[0][0] - 1.).abs() < 1e-5);
     assert!((s.river_withdrawal[0][1] - 4.).abs() < 1e-5);
+
+    // The compact relaxation determines the gate from net withdrawal.
+    // No pressure model is needed, even with nonzero natural inflow.
+    let result = SchedulingProblem::new(&c)
+        .unwrap()
+        .solve_with_gap(&SolveOptions::default(), 3., 1e-5)
+        .unwrap();
+    assert!(result.bound.coupled_upper_bound.is_none());
+    let gates = &result.schedule.river_opening[0];
+    assert!((gates[0] - 1. / 99.).abs() < 1e-6);
+    assert!((gates[1] - 4. / 99.).abs() < 1e-6);
 }
 #[test]
 fn priced_release_deficits_trade_missing_volume_against_stored_water() {

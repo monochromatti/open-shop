@@ -169,10 +169,11 @@ impl PreparedProblem<'_> {
     pub(crate) fn solve_bounded_case(
         &self,
         saved: Option<&Schedule>,
-        accuracy: &crate::TimeAccuracy,
+        options: &SolveOptions,
         max_relative_gap: f64,
         allowance: Duration,
     ) -> Result<BoundedSchedule, Error> {
+        let accuracy = &options.time_accuracy;
         let (problem, mut incumbent) = if let Some(saved) = saved {
             let (problem, mut schedule) = self.bound_model(saved)?;
             let (fine, error) = problem.validate_replay(&schedule, accuracy)?;
@@ -214,6 +215,7 @@ impl PreparedProblem<'_> {
                     .collect(),
             },
         };
+        let clock = Instant::now();
         let mut relaxation = problem.solve_relaxation(
             None,
             allowance,
@@ -221,20 +223,79 @@ impl PreparedProblem<'_> {
             max_relative_gap,
             Some(controls),
         )?;
-        // A relaxation optimum need not be physically attainable. Evaluate
-        // the actual controls on the same grid used to compute the bound.
-        if let Some(controls) = relaxation.controls.take()
-            && let Ok(mut trial) = problem.reconstruct(&controls)
-            && trial.validation.feasible
-            && incumbent
-                .as_ref()
-                .is_none_or(|s| trial.objective > s.objective)
-            && let Ok((fine, error)) = problem.validate_replay(&trial, accuracy)
-            && fine.validation.feasible
-            && error.converged()
-        {
+        // Only the objective of a reconstructed and independently replayed
+        // trajectory may be compared with this grid's global upper bound.
+        let verify = |controls: &Controls| -> Option<Schedule> {
+            let mut trial = problem.reconstruct(controls).ok()?;
+            if !trial.validation.feasible {
+                return None;
+            }
+            let (fine, error) = problem.validate_replay(&trial, accuracy).ok()?;
+            if !fine.validation.feasible || !error.converged() {
+                return None;
+            }
             trial.time_error = Some(error);
-            incumbent = Some(trial);
+            Some(trial)
+        };
+        let remaining = || allowance.saturating_sub(clock.elapsed());
+        // Use the same projection for an integral master point and for
+        // an adaptive dispatch whose active limits shifted on this grid.
+        // Projection is local. Only replay can accept the resulting flows.
+        let recover = |controls: &Controls| {
+            verify(controls).or_else(|| {
+                let time_limit = remaining().as_secs_f64();
+                if saved.is_some() || time_limit <= 0.01 {
+                    return None;
+                }
+                let budget = SolveOptions {
+                    time_limit,
+                    ..options.clone()
+                };
+                let projected = problem.project_flows(controls, &budget).ok()?;
+                verify(&projected.controls().ok()?)
+            })
+        };
+        let meets_target = |s: &Schedule| {
+            relaxation.upper_bound - s.objective <= max_relative_gap * s.objective.abs().max(1.)
+        };
+        if let Some(controls) = relaxation.controls.take() {
+            if let Some(trial) = recover(&controls)
+                && incumbent
+                    .as_ref()
+                    .is_none_or(|s| trial.objective > s.objective)
+            {
+                incumbent = Some(trial);
+            }
+            // The integer relaxation determines the discrete decisions.
+            // Optimize continuous controls within that assignment, keeping
+            // the dual bound over all assignments. A failed local solve
+            // never justifies excluding the assignment.
+            let mut budget = options.clone();
+            budget.time_limit = remaining().as_secs_f64();
+            if saved.is_none()
+                && !incumbent.as_ref().is_some_and(meets_target)
+                && budget.time_limit > 0.01
+                && let Ok(trial) = problem.refine(&controls, &budget)
+                && trial.validation.feasible
+                && let Ok(refined) = trial.controls()
+            {
+                let changed_grid = trial.grid != problem.mesh.grid
+                    || trial.transport_substeps != problem.routing.transport_substeps;
+                if let Some(s) = recover(&refined) {
+                    if incumbent.as_ref().is_none_or(|b| s.objective > b.objective) {
+                        incumbent = Some(s);
+                    }
+                } else if changed_grid && incumbent.is_none() && remaining().as_secs_f64() > 0.01 {
+                    // Discard the old dual. Supplying the adaptive trajectory
+                    // selects the saved-plan path, without another dispatch.
+                    return self.solve_bounded_case(
+                        Some(&trial),
+                        options,
+                        max_relative_gap,
+                        remaining(),
+                    );
+                }
+            }
         }
         let schedule = incumbent.ok_or_else(|| {
             Error::Solver(format!(
@@ -242,6 +303,24 @@ impl PreparedProblem<'_> {
                 relaxation.upper_bound
             ))
         })?;
+        // An integral master can still overestimate generation. With a
+        // verified lower bound, resume bounding with the spatial model.
+        if saved.is_none()
+            && !meets_target(&schedule)
+            && remaining().as_secs_f64() > 0.01
+            && relaxation.coupled_upper_bound.is_none()
+        {
+            let tighter = problem.solve_relaxation(
+                None,
+                remaining(),
+                Some(schedule.objective),
+                max_relative_gap,
+                None,
+            )?;
+            if tighter.upper_bound < relaxation.upper_bound {
+                relaxation = tighter;
+            }
+        }
         let bound = ObjectiveBound::new(&schedule, BoundScope::Case, &relaxation)?;
         Ok(BoundedSchedule { schedule, bound })
     }
@@ -475,6 +554,11 @@ impl PreparedProblem<'_> {
                     // Only the controllable portion is withdrawn from storage.
                     let net = capacity - operating.river_inflow[r][j];
                     let gate = operating.river_gate[r][j];
+                    // A single gate command is held across hydraulic steps.
+                    let first = mesh.cells[j].start;
+                    if t != first {
+                        constraint!(model, withdrawal[[e, t]] == withdrawal[[e, first]]);
+                    }
                     Bounds::new(net * gate.min, net * gate.max)
                 } else {
                     Bounds::new(if law.is_delta() { -capacity } else { 0. }, capacity)
@@ -714,6 +798,17 @@ impl PreparedProblem<'_> {
         value = value - network.constrain_economics(self, &model, &target_levels)?;
         // Gate-movement costs are nonnegative and enter with the exact gate graph.
         objective!(model, Max, value / 1000.);
+        // With fixed tunnel positions, controlled withdrawals determine
+        // the remaining gate decisions by inversion of their linear law.
+        let direct = operating
+            .tunnels
+            .iter()
+            .flatten()
+            .all(|t| t.positions.len() == 1)
+            && routing.outlets.iter().all(|&r| {
+                matches!(system.rivers[r].law, crate::RiverLaw::Controlled)
+                    || operating.river_gate[r].iter().all(|b| b.min == b.max)
+            });
         let mut solver = Scip::new();
         let mut solve = |time_limit| {
             let options = ScipOptions::default()
@@ -722,6 +817,18 @@ impl PreparedProblem<'_> {
                 .int_param("lp/scaling", 2)
                 .heuristics(oximo::ScipSetting::Off)
                 .verbose(false);
+            // Depth-first branch and bound reaches integral assignments
+            // without a rounding heuristic. The MIP gap only terminates
+            // this stage. Physical acceptance uses the external gap.
+            let options = if direct && feasible.is_none() {
+                options
+                    .real_param("limits/gap", max_relative_gap.min(1.))
+                    .int_param("nodeselection/dfs/stdpriority", 10_000_000)
+                    .int_param("branching/mostinf/priority", 10_000_000)
+                    .separating(oximo::ScipSetting::Off)
+            } else {
+                options
+            };
             // SCIP's relative MIP gap uses its own primal solution. Here
             // the verified objective already provides a lower bound. Stop
             // when the dual bound alone meets the requested tolerance.
@@ -756,7 +863,8 @@ impl PreparedProblem<'_> {
         let mut coupled_upper_bound = None;
         let mut result = coarse;
         let mut coupled_controls = None;
-        if allowance.saturating_sub(started.elapsed()).as_secs_f64() > 0.01
+        if !(direct && feasible.is_none() && result.has_solution())
+            && allowance.saturating_sub(started.elapsed()).as_secs_f64() > 0.01
             && upper_bound.is_none_or(|b| {
                 feasible.is_none_or(|v| (b - v) / v.abs().max(1.) > max_relative_gap)
             })
@@ -784,19 +892,7 @@ impl PreparedProblem<'_> {
         }
         let upper_bound = upper_bound
             .ok_or_else(|| Error::Solver("SCIP returned no finite objective bound".into()))?;
-        // Without a saved plan the compact model supplies no decision
-        // for a selectable gate. Do not invent one to complete its solution.
-        let gates_defined = feasible.is_some()
-            || coupled_controls.is_some()
-            || (operating
-                .tunnels
-                .iter()
-                .flatten()
-                .all(|t| t.positions.len() == 1)
-                && routing
-                    .outlets
-                    .iter()
-                    .all(|&r| operating.river_gate[r].iter().all(|b| b.min == b.max)));
+        let gates_defined = feasible.is_some() || coupled_controls.is_some() || direct;
         let controls = if gates_defined
             && let Some(mut controls) = controls
             && let Some(best) = result.best()
@@ -820,6 +916,27 @@ impl PreparedProblem<'_> {
                     } else {
                         0.
                     };
+                }
+            }
+            if coupled_controls.is_none() {
+                for (k, &r) in routing.outlets.iter().enumerate() {
+                    if !matches!(system.rivers[r].law, crate::RiverLaw::Controlled) {
+                        continue;
+                    }
+                    for j in 0..nc {
+                        let net = operating.river_capacity[r][j] - operating.river_inflow[r][j];
+                        if net > 0. {
+                            let gate = operating.river_gate[r][j];
+                            let t = mesh.cells[j].start;
+                            let q = best
+                                .value(withdrawal[[k, t]].var_id().unwrap())
+                                .ok_or_else(|| {
+                                    Error::Solver("missing controlled withdrawal".into())
+                                })?;
+                            controls.river_opening[r][j] =
+                                (q * flow_scale / net).clamp(gate.min, gate.max);
+                        }
+                    }
                 }
             }
             if let Some((coupled, pressure)) = coupled_controls {

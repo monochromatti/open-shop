@@ -84,6 +84,25 @@ impl PreparedProblem<'_> {
         }
     }
 
+    /// Minimize the time-integrated squared displacement of water flows
+    /// subject to this grid's equations and the given discrete controls.
+    pub(crate) fn project_flows(
+        &self,
+        controls: &crate::Controls,
+        options: &SolveOptions,
+    ) -> Result<Schedule, Error> {
+        let deadline = Deadline::after(Instant::now(), options.time_limit);
+        let target = self.reconstruct_before(controls, deadline)?;
+        let point = Proposal::from_schedule(self, &target)?;
+        self.dispatch_with_objective(
+            point.controls.clone(),
+            Some(&point),
+            options,
+            DispatchObjective::FlowDistance,
+            deadline,
+        )
+    }
+
     fn single_reservoir(&self, source: usize) -> Option<usize> {
         let component = self.layout.component(source);
         let mut lakes = (0..self.case().system.reservoirs.len())
