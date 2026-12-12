@@ -947,11 +947,14 @@ impl OperatingPoints {
                         / scale,
                 )?;
                 if law.opening > 0. {
-                    let q = tq_flat[[tq[k][e].unwrap()]] * scale;
-                    constraint!(
-                        m,
-                        (head[a] - head[b] - q * q.abs() * law.resistance) / 100. == 0.
-                    );
+                    laws.push(Equation::tunnel_pressure(
+                        nlp::linear_form(m, head[a] - head[b])?,
+                        LinearForm::variable(
+                            tq_flat[[tq[k][e].unwrap()]].var_id().unwrap().index(),
+                            scale,
+                        ),
+                        law.resistance,
+                    ));
                 }
             }
             for node in nr..nr + nj {
@@ -1018,12 +1021,7 @@ impl OperatingPoints {
                 let plant = p.data.topology.unit_plants[g];
                 let spec = &s.plants[plant];
                 let (a, b) = p.data.topology.unit_nodes[g];
-                let outlet = spec.outlet_head_floor.map_or(head[b], |floor| {
-                    (head[b] + floor + (head[b] - floor).abs()) * 0.5
-                });
                 let q = unit_flow[g];
-                let h = (head[a] - outlet - point_tw[plant] - q.square() * u.loss_factor)
-                    * u.mode.power_sign();
                 let uh_var = uh_flat[[uh[k][g].unwrap()]];
                 m.set_bounds(uh_var, u.head.min / 100., u.head.max / 100.)?;
                 let h0 = initial
@@ -1048,12 +1046,19 @@ impl OperatingPoints {
                     (limits.power.min + limits.power.max) / 2.
                 };
 
-                constraint!(m, uh_var - h / 100. == 0.);
                 if u.head.min < 0. {
                     constraint!(m, q * uh_var / u.flow.max.max(1.) >= 0.);
                 }
                 let q = nlp::linear_form(m, q)?;
                 let h = LinearForm::variable(uh_var.var_id().unwrap().index(), 100.);
+                laws.push(Equation::machine_head(
+                    u,
+                    spec.outlet_head_floor,
+                    h.clone(),
+                    nlp::linear_form(m, head[a] - point_tw[plant])?,
+                    nlp::linear_form(m, head[b])?,
+                    &q,
+                ));
                 let machine = machines[g].clone();
                 if let Some(index) = up[k][g] {
                     let power_var = up_flat[[index]];
