@@ -490,3 +490,84 @@ supplied the original weekly schedule, a request for 1% failed in
 5.44 s with the same 15.88% gap. The gap is an upper limit on possible
 improvement in the numerical interval model, not a measurement of lost
 revenue or a machine-checked proof.
+
+### Shared intake losses on the full grid
+
+For a quick repeat with a saved schedule, build once and run the example
+directly. The last argument defaults to 0.05. This example leaves the
+library tolerances unchanged. It exits unsuccessfully if the requested
+gap cannot be verified. Its timer includes problem preparation and import.
+
+```sh
+cargo build --example check_gap
+target/debug/examples/check_gap case.json schedule.json 30 0.05
+```
+
+We used the same 168 h Tokke–Vinje schedule as above. The earlier search
+first verified a schedule at 1.19 s and returned at 22.83 s. The following
+measurements start after import and include reconstruction and finer replay.
+The verified objective is 5,845,087.42. At 5% the upper bound must be at
+most 6,137,341.79. These experiments measure the cost of bounding a saved
+plan. They do not measure time to find that plan from scratch.
+
+An independent continuous relaxation in HiGHS gave 6,773,728. Replacing
+separate maxima for interpolated efficiency columns with a same-discharge
+estimate gave about 6,454,198. Charging for the common Tokke tunnel loss
+brought this to about 6,235,490. These exploratory estimates served only
+to locate the largest terms. The implemented inequalities use Bernstein
+bounds on entire polynomial cells, including extrapolation, as derived
+in the paper.
+
+We also tested [optimization-based bound tightening](https://doi.org/10.1007/s10898-016-0450-4). We restricted the
+relaxation to objectives at least as good as the verified plan and reused
+the LP basis for 18 minimizations and maximizations. At indices 12, 84 and
+150 the main tunnel retained its entire 0–128 m³/s range and Vinjevatn
+retained its entire storage range. Bandak narrowed to 0.676–0.843,
+0.403–0.981 and 0.660–1.000 of its storage range. The 60.2 s cost made
+this a poor first step for the weekly check. No auxiliary LPs were added
+to the solver.
+
+| Weekly SCIP experiment | Wall time (s) | Upper bound | Gap |
+| --- | ---: | ---: | ---: |
+| Earlier relaxation | 5.82 | 6,773,408 | 15.88% |
+| Conversion and four single-tunnel loss supports, fixed gross head ceiling | 5.55 | 6,195,632 | 6.00% |
+| Parallel losses and variable levels, eight supports using tunnel flows | 47.65 | 6,134,371 | 4.949% |
+| Same, summed unit flows and LP scaling mode 2, six supports | 22.35 | 6,136,660 | 4.988% |
+| Summed unit flows and LP scaling mode 2, eight supports | 21.42 | 6,134,371 | 4.949% |
+
+We kept eight equally spaced supports for multi-layer intakes and one
+at capacity for a single layer. A separate continuous HiGHS solve of
+the eight-support formulation also gave 6,134,371 to the nearest unit.
+SCIP can stop at the requested dual bound using the replayed objective,
+even if its internal primal bound is weak. The application checks the
+returned gap again. These are single development-build runs on a shared
+machine, with some compilation overlap. The numerical upper bounds apply
+to the common hydraulic grid, with separate finer replay of the schedule.
+
+The standalone example reported 19.58 s on a repeat of the original
+week. The following times include executable startup and JSON parsing,
+measured outside the process so rejected runs use the same clock.
+Weekly Tokke–Vinje cases received 30 s of SCIP time. Shorter checks
+and the fixed cascades received 5 s. Every row used the 5% target.
+
+| Saved schedule | Wall time (s) | Verified value | Upper bound | Gap |
+| --- | ---: | ---: | ---: | ---: |
+| Tokke–Vinje 168 h | 19.90 | 5,845,087 | 6,134,371 | 4.949% |
+| More inflow | 30.97 | 6,259,183 | 6,642,900 | 6.130% |
+| Less inflow | 30.97 | 5,226,600 | 5,608,379 | 7.305% |
+| Shifted prices | 31.10 | 5,738,325 | 6,133,341 | 6.884% |
+| Tokke–Vinje 24 h | 5.14 | 743,029 | 775,594 | 4.383% |
+| Fixed cascade 168 h | 5.16 | 435,532 | 619,701 | 42.286% |
+| Fixed cascade 336 h | 5.31 | 751,911 | 1,107,630 | 47.309% |
+
+The day and original week passed. The other five were rejected. The
+weekly sensitivity runs had a larger allowance than in the earlier
+table. Their changes therefore include the effect of additional time.
+The fixed cascades still have very loose bounds. Short allowances can
+expire before SCIP finishes the initial LP, leaving only a weak dual
+bound. For example, the earlier eight-support tunnel-flow formulation
+reported a 331% gap after 15.63 s.
+
+Two small cold checks with 5 s allowances returned 465.975 in 1.23 s
+and 529.740 in 0.17 s for the narrow price and spill cases respectively.
+The strict solver verifies the returned candidate after the bound search.

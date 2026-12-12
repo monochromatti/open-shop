@@ -1915,6 +1915,56 @@ tightens the coefficient bound. Taking the maximum across all cells gives one
 intercept valid over the full running domain. The physical power equation
 still determines generation in the nonlinear model.
 
+=== Power limits for a shared intake
+
+Before introducing pressure variables we bound the conversion $P/q$ directly.
+Use the union of all discharge knots and split the head range at table
+columns. For each cubic Bernstein ordinate in discharge, let $u,v$ be
+the ordinates of turbine efficiency at the head endpoints $l,r$.
+Multiplication by head gives the quadratic control points
+
+$ (l,l u), quad ((l+r)/2,(l v+r u)/2), quad (r,r v). $
+
+Scale the second coordinates by the gravity and unit conversion factor
+and the maximum electrical efficiency. The convex hull contains the
+conversion graph, including the extrapolated cells. Let $k$ be the highest
+ordinate and $h_star$ the smallest head at that height. For every point
+$(h,y)$ with $h<h_star$ impose $b <= (k-y)/(h_star-h)$. Then for any common
+nonnegative slope satisfying these inequalities for all machines,
+
+$ P_g <= q_g (k_g + b (h_g - h_(star,g))). $
+
+This includes zero discharge by continuity. Also retain the horizontal
+bound $P_g <= k_g q_g$.
+
+Consider a tunnel supplying a tree of junctions with only generating units
+as withdrawals. Conservation gives $F=sum_g q_g$ through every layer of
+pipes up to the first withdrawal. In a layer with resistances $R_i$ and
+discharges $F_i$, Hölder's inequality gives
+
+$ sum_i R_i F_i^3 >= F^3 (sum_i 1/sqrt(R_i))^(-2). $
+
+Use the least resistance among open gate positions, taking zero resistance
+by a limit. Sum these equivalent resistances over layers to obtain $R$.
+Other losses are nonnegative. Let $G_g$ be the largest possible source head
+minus the smallest outlet head for unit $g$. Common deviations of the
+source and outlet reservoir levels reduce this difference by $-z$, where
+$-w <= z <= 0$. The affine mean level bounds give $z <= hat(z)$.
+Summing the conversion bounds and counting each pipe loss once per unit of
+water through it gives
+
+$ sum_g (P_g - q_g (k_g + b (G_g - h_(star,g)))) <= b (z F - R F^3). $
+
+For any reference flow $x>=0$ and $R>0$, the maximum over $F>=0$ of
+$(3 R x^2 + z)F - R F^3$ is
+$phi(z) = 2 R max(0,x^2 + z/(3 R))^(3/2)$.
+This function is convex and increasing. Its chord of slope $s$ over
+$[-w,0]$ gives the linear upper bound
+$z F - R F^3 <= 2 R x^3 + s hat(z) - 3 R x^2 F$.
+For constant levels take $s=x$. Each reference flow yields a valid
+inequality over the entire continuous range. Their number affects bound
+strength and computation time. It places no restriction on dispatch.
+
 #block(breakable: false)[
   #bibliography("references.bib", style: "ieee", title: "References")
 ]
