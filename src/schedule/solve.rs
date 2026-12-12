@@ -71,6 +71,24 @@ impl PreparedProblem<'_> {
         }
     }
 
+    fn single_reservoir(&self, source: usize) -> Option<usize> {
+        let component = self.layout.component(source);
+        let mut lakes = (0..self.case().system.reservoirs.len())
+            .filter(|&r| self.layout.component(r) == component);
+        let lake = lakes.next()?;
+        lakes.next().is_none().then_some(lake)
+    }
+
+    fn isolated_forebay(&self, g: usize) -> bool {
+        let topology = &self.data.topology;
+        let source = topology.unit_nodes[g].0;
+        let system = &self.case().system;
+        source < system.reservoirs.len()
+            && topology.incidence[source].len() == 1
+            && topology.tunnel_incidence[source].is_empty()
+            && system.units[g].mode == crate::UnitMode::Generate
+    }
+
     /// Estimate a withdrawal trajectory for one reservoir, ignoring other
     /// unmeasured fluxes. If continuing the measured rate would cross a storage
     /// bound, move linearly toward mean inflow. Midpoint sampling preserves
@@ -78,19 +96,10 @@ impl PreparedProblem<'_> {
     fn withdrawal_guess(&self, source: usize, q: f64, flow: &mut [f64]) {
         flow.fill(q);
         let case = self.case();
-        let component = self.layout.component(source);
-        let mut lakes = case
-            .system
-            .reservoirs
-            .iter()
-            .enumerate()
-            .filter(|(r, _)| self.layout.component(*r) == component);
-        let Some((r, lake)) = lakes.next() else {
+        let Some(r) = self.single_reservoir(source) else {
             return;
         };
-        if lakes.next().is_some() {
-            return;
-        }
+        let lake = &case.system.reservoirs[r];
         let duration = case.grid[flow.len()] - case.grid[0];
         let mean = case
             .grid
@@ -142,11 +151,7 @@ impl PreparedProblem<'_> {
                     return None;
                 }
                 (river.history_release.last()? - rate.constant) / weight
-            } else if source < system.reservoirs.len()
-                && topology.incidence[source].len() == 1
-                && topology.tunnel_incidence[source].is_empty()
-                && unit.mode == crate::UnitMode::Generate
-            {
+            } else if self.isolated_forebay(g) {
                 forebays.push((g, source));
                 continue;
             } else {
@@ -209,6 +214,121 @@ impl PreparedProblem<'_> {
             })
     }
 
+    /// Search a smooth drawdown direction. A unit mean increment has
+    /// cumulative volume 3600 * elapsed² / duration at operating boundaries.
+    fn drawdown(
+        &self,
+        base: &Schedule,
+        options: &SolveOptions,
+        deadline: Deadline,
+    ) -> Option<Schedule> {
+        let p = self
+            .on_time_before(&base.time, base.transport_substeps, deadline)
+            .ok()?;
+        let case = self.case();
+        let topo = &self.data.topology;
+        let nt = case.prices.len();
+        let duration = case.grid[nt] - case.grid[0];
+        let shape: Vec<_> = case
+            .grid
+            .windows(2)
+            .map(|w| ((w[0] - case.grid[0]) + (w[1] - case.grid[0])) / duration)
+            .collect();
+        let from = base.controls().ok()?;
+        let mut changes = Vec::new();
+        let mut forebays = Vec::new();
+        for (g, unit) in case.system.units.iter().enumerate() {
+            if unit.mode != crate::UnitMode::Generate || !from.commitment[g].iter().all(|&on| on) {
+                continue;
+            }
+            let source = topo.unit_nodes[g].0;
+            if topo.unit_outfalls[g].is_none() {
+                if self.isolated_forebay(g) {
+                    forebays.push((g, source));
+                }
+                continue;
+            }
+            let Some(r) = self.single_reservoir(source) else {
+                continue;
+            };
+            let mut mean = (base.storage[r].last()?
+                - p.data.operating.reservoirs[r].storage[nt].min)
+                / (3600. * duration);
+            for (t, &s) in shape.iter().enumerate() {
+                mean = mean.min((p.data.operating.units[g][t].flow.max - from.unit_flow[g][t]) / s);
+            }
+            if mean > 0. {
+                changes.push((g, mean));
+            }
+        }
+        if changes.is_empty() {
+            return None;
+        }
+
+        let mut controls = from.clone();
+        let mut step = 1.;
+        let original = p.routing.physical_columns(base);
+        'trial: while step >= 1e-3 {
+            deadline.check().ok()?;
+            let mut columns = original[..p.routing.primary_columns].to_vec();
+            for &(g, mean) in &changes {
+                for (t, &s) in shape.iter().enumerate() {
+                    controls.unit_flow[g][t] = from.unit_flow[g][t] + s * mean * step;
+                }
+                for (q, &t) in columns[p.routing.columns.units[g].clone()]
+                    .iter_mut()
+                    .zip(&p.layout.unit_flow(g).interval)
+                {
+                    *q = controls.unit_flow[g][t];
+                }
+            }
+            // Eliminate the forebay balance in operating coordinates. Match
+            // integrated arrival changes, leaving the original net storage
+            // change intact for fixed lateral flows.
+            p.routing.complete_columns(&mut columns);
+            for &(g, r) in &forebays {
+                let rates: Vec<_> = p.routing.reservoir_net[r]
+                    .iter()
+                    .map(|rate| rate.value(&columns) - rate.value(&original))
+                    .collect();
+                let delta = p.layout.node(r).mean_row(&rates, 0.).ok()?;
+                // Limit the change in the added discharge to one forebay
+                // volume per interval before investing in finer integration.
+                let mut prior = 0.;
+                for (t, d) in delta.into_iter().enumerate() {
+                    let bounds = p.data.operating.reservoirs[r].interval_storage[t];
+                    let seconds = 3600. * (case.grid[t + 1] - case.grid[t]);
+                    if (d - prior).abs() * seconds > bounds.max - bounds.min {
+                        step *= 0.5;
+                        continue 'trial;
+                    }
+                    prior = d;
+                    controls.unit_flow[g][t] = from.unit_flow[g][t] + d;
+                }
+            }
+            // Reject a physical excursion before spending the trial budget
+            // refining a fixed, inadmissible control trajectory.
+            if let Ok(s) = p.reconstruct_before(&controls, deadline)
+                && s.validation.feasible
+                && s.objective > base.objective
+                && let Ok(s) = p.integrate_controls(
+                    s,
+                    &controls,
+                    &options.time_accuracy,
+                    deadline,
+                    super::refinement::ReplayMode::Backtrack,
+                )
+                && s.validation.feasible
+                && s.objective > base.objective
+                && s.time_error.as_ref().is_some_and(|e| e.converged())
+            {
+                return Some(s);
+            }
+            step *= 0.5;
+        }
+        None
+    }
+
     pub(crate) fn solve_schedule(
         &self,
         options: &SolveOptions,
@@ -266,6 +386,16 @@ impl PreparedProblem<'_> {
         } else {
             None
         };
+        if self.routing.has_dispersion
+            && let Some(s) = &best
+            && let Some(trial) = self.drawdown(
+                s,
+                options,
+                Deadline::after(started, options.time_limit * 0.25),
+            )
+        {
+            best = Some(trial);
+        }
         let mut excluded = Vec::new();
         let mut proposals = VecDeque::new();
         let mut dispatched = Vec::new();
@@ -953,6 +1083,24 @@ mod tests {
         assert!(fine.validation.feasible && error.converged());
         let terminal = *fine.storage[1].last().unwrap();
         assert!((terminal - 3_604_800.).abs() < 1e-3);
+
+        let improved = problem
+            .drawdown(&schedule, &options, Deadline::default())
+            .unwrap();
+        let (fine, error) = problem
+            .validate_replay(&improved, &options.time_accuracy)
+            .unwrap();
+        assert!(fine.validation.feasible && error.converged());
+        assert!(fine.objective > schedule.objective);
+        assert_eq!(
+            schedule.controls().unwrap().commitment,
+            improved.controls().unwrap().commitment
+        );
+        assert!(
+            problem
+                .drawdown(&schedule, &options, Deadline::after(Instant::now(), 0.))
+                .is_none()
+        );
     }
 
     #[test]
