@@ -1416,7 +1416,9 @@ $ max_t abs(V_i^"fine" (tau_t) - V_(i t)) <= epsilon_i quad forall i, \
 Distributed transport quadrature is refined too. At river junctions we
 subdivide the receiving cells to represent dispersed arrivals as constant
 releases. At reservoirs we take the union of operating subdivisions,
-local hydraulic boundaries and fixed-delay events. This retains local
+local hydraulic boundaries and fixed-delay events. When dispersed arrivals
+enter a reservoir, use at least two subdivisions per operating interval
+there. This retains local
 refinement around a storage extremum without repeating every transport
 subdivision inside each new hydraulic cell. The cumulative arrival at
 each retained knot is integrated from the represented release series.
@@ -1913,6 +1915,18 @@ The original volume constraints still enforce the joint flow restrictions.
 For example, with two half-hour arrivals at rates $q_1$ and $q_2$ in
 cubic metres per second, $D = 900 (q_1 - q_2)$ cubic metres. A drop
 from five to zero requires at least 4500 cubic metres of usable storage.
+
+For an affine arrival rate with endpoint values $q_0$ and $q_1$ over
+$T$ seconds, let $x$ be fractional time. If all local rates are held,
+integration gives the difference from the chord as
+
+$ V(x) - (1-x)V(0) - x V(1) = T/2 (q_0 - q_1) x(1-x). $
+
+Its magnitude is largest at the midpoint. This motivates retaining the
+midpoint observation on the coarsest operating grid. A linear fall from
+five to zero over an hour needs at least 2250 cubic metres. The volume
+itself may attain its extremum elsewhere, and arrivals can change slope
+within the interval. Reconstruction still checks all represented extrema.
 
 === Reservoir drawdown in the linear master
 

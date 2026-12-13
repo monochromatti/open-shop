@@ -605,7 +605,11 @@ impl Routing {
                 // The receiving mesh already contains local hydraulic
                 // refinements, including storage extrema. Superpose the
                 // operating quadrature instead of multiplying both grids.
-                quadrature_times(&case.grid, transport_substeps, deadline)?
+                // An affine arrival rate gives quadratic storage. Its largest
+                // deviation from the endpoint chord is at the midpoint, so
+                // retain that observation even on the initial one-cell grid.
+                // Replay still checks all knots and actual storage extrema.
+                quadrature_times(&case.grid, transport_substeps.max(2), deadline)?
             } else {
                 Vec::new()
             };
