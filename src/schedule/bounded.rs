@@ -240,7 +240,7 @@ impl PreparedProblem<'_> {
         {
             let tightening = Instant::now();
             let tighter = problem.solve_relaxation(
-                Search::Bound(&schedule, BoundScope::Case),
+                Search::Tighten(&schedule, relaxation.upper_bound),
                 remaining(),
                 max_relative_gap,
             )?;

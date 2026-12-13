@@ -17,6 +17,8 @@ pub(crate) enum Search<'a> {
     Cold,
     Improve(&'a Schedule, BoundScope),
     Bound(&'a Schedule, BoundScope),
+    /// Optional second pass on the same case grid, with its existing upper bound.
+    Tighten(&'a Schedule, f64),
 }
 
 pub(crate) fn relative_gap(upper: f64, value: f64) -> f64 {

@@ -122,8 +122,11 @@ without saving anything. Match on `report.outcome`.
   supplied commands but no schedule passed verification within the search.
   Neither outcome of this flag proves infeasibility.
 
-Invalid inputs, failed solver calls and absence of a finite upper bound still
-return errors. The report times start at the search, after case preparation.
+If an optional tightening pass times out before finding a finite dual bound,
+the search retains its earlier upper bound on the same grid. A change in
+hydraulic grid or transport resolution always requires a fresh bound.
+Invalid inputs, failed solver calls and absence of any finite upper bound
+still return errors. The report times start at the search, after case preparation.
 `timings.first_verified` includes revalidation of an existing plan on a warm
 start and is absent if no plan was verified. `timings.bounding` includes
 model construction and any later bound tightening.
