@@ -1,10 +1,7 @@
 use super::*;
 use crate::{Boundary, Bounds, Efficiency, HydroSystem, Plant, Reservoir, StorageCurve, Unit};
 use crate::{
-    PreparedProblem,
-    deadline::Deadline,
-    optimization::dispatch::{DispatchObjective, build_dispatch},
-    optimization::nlp,
+    PreparedProblem, deadline::Deadline, optimization::dispatch::build_dispatch, optimization::nlp,
 };
 use std::collections::BTreeMap;
 
@@ -56,6 +53,54 @@ fn reservoir_case() -> ScheduleCase {
 }
 
 #[test]
+fn infeasible_start_is_reallocated_to_the_more_valuable_hour() {
+    let mut case = reservoir_case();
+    case.grid = vec![0., 1., 2.];
+    case.commitment.insert("Unit".into(), vec![true; 2]);
+    let lake = &mut case.system.reservoirs[0];
+    lake.level = StorageCurve::Polynomial {
+        reference_volume: 0.,
+        elevation: 100.,
+        slope: 0.,
+        curvature: 0.,
+    };
+    lake.initial_storage = lake.storage.min + 25. * 3600.;
+    lake.water_value = 0.;
+    let controls = crate::Controls {
+        reserve_capacity: None,
+        head_guess: None,
+        commitment: vec![vec![true; 2]],
+        unit_flow: vec![vec![20.; 2]],
+        river_opening: vec![],
+        tunnel_opening: vec![],
+    };
+    // Both hours must run. The minimum in the cheaper hour leaves just
+    // enough water for full output in the more valuable hour.
+    for peak in 0..2 {
+        case.prices = vec![10.; 2];
+        case.prices[peak] = 100.;
+        let problem = PreparedProblem::new(&case).unwrap();
+        assert!(!problem.reconstruct(&controls).unwrap().validation.feasible);
+        let options = SolveOptions {
+            time_limit: 3.,
+            ..Default::default()
+        };
+        let plan = problem.refine(&controls, &options).unwrap();
+        let expected = 0.00981 * 0.9 * 80. * (100. * 20. + 10. * 5.);
+        assert!(
+            (plan.objective - expected).abs() < 1e-3,
+            "{}",
+            plan.objective
+        );
+        assert_eq!(plan.commitment, controls.commitment);
+        let (fine, error) = problem
+            .validate_replay(&plan, &options.time_accuracy)
+            .unwrap();
+        assert!(plan.validation.feasible && fine.validation.feasible && error.converged());
+    }
+}
+
+#[test]
 fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
     let mut case = reservoir_case();
     let mut lower = case.system.reservoirs[0].clone();
@@ -103,7 +148,6 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         &discrete,
         None,
         &problem.operating_points,
-        DispatchObjective::Revenue,
         Deadline::default(),
     )
     .unwrap();
@@ -180,11 +224,11 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         .on_components_before(&[vec![0., 1.], fine], 1, Deadline::default())
         .unwrap();
     let local = reserve_problem
-        .dispatch_with_objective(
+        .dispatch_on_grid(
             discrete,
             None,
             &SolveOptions::default(),
-            DispatchObjective::Revenue,
+            nlp::Termination::Optimality,
             Deadline::default(),
         )
         .unwrap();
@@ -345,7 +389,7 @@ fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
                 time_limit: 3.,
                 ..Default::default()
             },
-            DispatchObjective::Revenue,
+            nlp::Termination::Optimality,
             Deadline::default(),
         )
         .unwrap();

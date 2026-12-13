@@ -6,7 +6,7 @@ use crate::{
     operation::points::OperatingPoints,
     optimization::{
         commitment::{DiscreteControls, Proposal},
-        dispatch::{Dispatch, DispatchInitial, DispatchObjective, build_dispatch},
+        dispatch::{Dispatch, DispatchInitial, build_dispatch},
         nlp,
     },
 };
@@ -21,6 +21,15 @@ impl PreparedProblem<'_> {
         &self,
         controls: &crate::Controls,
         options: &SolveOptions,
+    ) -> Result<Schedule, Error> {
+        self.refine_until(controls, options, &|_| false)
+    }
+
+    pub(super) fn refine_until(
+        &self,
+        controls: &crate::Controls,
+        options: &SolveOptions,
+        stop: &dyn Fn(&Schedule) -> bool,
     ) -> Result<Schedule, Error> {
         options.validate()?;
         let started = Instant::now();
@@ -42,13 +51,17 @@ impl PreparedProblem<'_> {
         };
         // If replay exposes a limit violation, let dispatch change the flows.
         // Repeatedly subdividing a fixed water plan cannot repair an excursion.
-        let mut physical = self.integrate_controls(
-            physical,
-            controls,
-            &options.time_accuracy,
-            Deadline::after(started, options.time_limit * 0.5),
-            super::refinement::ReplayMode::UntilViolation,
-        )?;
+        let mut physical = if physical.validation.feasible {
+            self.integrate_controls(
+                physical,
+                controls,
+                &options.time_accuracy,
+                Deadline::after(started, options.time_limit * 0.5),
+                super::refinement::ReplayMode::UntilViolation,
+            )?
+        } else {
+            physical
+        };
         let start = Proposal::from_schedule(self, &physical)?;
         let mut budget = options.clone();
         budget.time_limit -= started.elapsed().as_secs_f64();
@@ -57,7 +70,13 @@ impl PreparedProblem<'_> {
                 physical.time_error.as_ref().is_some_and(|e| e.converged());
             return Ok(physical);
         }
-        let refined = self.dispatch(start.controls.clone(), Some(&start), &budget, deadline);
+        let refined = self.dispatch_until(
+            start.controls.clone(),
+            Some(&start),
+            &budget,
+            deadline,
+            stop,
+        );
         let accepted = physical.validation.feasible
             && physical.time_error.as_ref().is_some_and(|e| e.converged());
         match refined {
@@ -73,31 +92,23 @@ impl PreparedProblem<'_> {
         }
     }
 
-    /// Minimize the time-integrated squared displacement of water flows
-    /// subject to this grid's equations and the given discrete controls.
-    pub(crate) fn project_flows(
-        &self,
-        controls: &crate::Controls,
-        options: &SolveOptions,
-    ) -> Result<Schedule, Error> {
-        let deadline = Deadline::after(Instant::now(), options.time_limit);
-        let target = self.reconstruct_before(controls, deadline)?;
-        let point = Proposal::from_schedule(self, &target)?;
-        self.dispatch_with_objective(
-            point.controls.clone(),
-            Some(&point),
-            options,
-            DispatchObjective::FlowDistance,
-            deadline,
-        )
-    }
-
     pub(super) fn dispatch(
         &self,
         controls: DiscreteControls,
         start: Option<&Proposal>,
         options: &SolveOptions,
         deadline: Deadline,
+    ) -> Result<Schedule, Error> {
+        self.dispatch_until(controls, start, options, deadline, &|_| false)
+    }
+
+    fn dispatch_until(
+        &self,
+        controls: DiscreteControls,
+        start: Option<&Proposal>,
+        options: &SolveOptions,
+        deadline: Deadline,
+        stop: &dyn Fn(&Schedule) -> bool,
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
         // Start optimization on a smaller mesh by merging adjacent hydraulic
@@ -157,64 +168,16 @@ impl PreparedProblem<'_> {
                     revenue_optimized = false;
                 }
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
-                let revenue = if !feasible && projected.is_some() && budget.time_limit > 0.02 {
-                    // The water and pressure equations already have a reconstructed
-                    // start. Let revenue guide the first correction of operating
-                    // limits, retaining time for recovery and finer replay.
-                    let mut trial = budget.clone();
-                    trial.time_limit /= 2.;
-                    match problem.dispatch_with_objective(
-                        controls.clone(),
-                        projected.as_ref(),
-                        &trial,
-                        DispatchObjective::Revenue,
-                        deadline,
-                    ) {
-                        Ok(result) if result.validation.feasible => Some(result),
-                        Ok(_) | Err(Error::Solver(_) | Error::HydraulicStep { .. }) => None,
-                        Err(error) => return Err(error),
-                    }
-                } else {
-                    None
-                };
-                budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
-                current = if revenue.is_some() {
-                    revenue_optimized = true;
-                    revenue
-                } else if feasible {
+                current = if feasible || budget.time_limit <= 0.01 {
                     physical
-                } else if budget.time_limit > 0.01 {
-                    // Restore the water plan before optimizing revenue or
-                    // interpreting integration differences as mesh error.
-                    let restored = match problem.dispatch_with_objective(
+                } else {
+                    Some(problem.dispatch_on_grid(
                         controls.clone(),
                         projected.as_ref().or(initial),
                         &budget,
-                        DispatchObjective::FlowDistance,
+                        nlp::Termination::Feasibility,
                         deadline,
-                    ) {
-                        Ok(restored) => restored,
-                        Err(Error::Solver(_) | Error::HydraulicStep { .. }) if best.is_some() => {
-                            return Ok(best.take().unwrap());
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let remaining = options.time_limit - started.elapsed().as_secs_f64();
-                    let restored = match physical.as_ref() {
-                        Some(target)
-                            if restored.validation.feasible
-                                && restored.objective < target.objective
-                                && remaining > 0.01 =>
-                        {
-                            problem.restore_on_segment(
-                                restored, target, &controls, remaining, deadline,
-                            )?
-                        }
-                        _ => restored,
-                    };
-                    Some(restored)
-                } else {
-                    physical
+                    )?)
                 };
             }
             let Some(mut result) = current.take() else {
@@ -275,18 +238,18 @@ impl PreparedProblem<'_> {
                     best = Some(result.clone());
                 }
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
-                if budget.time_limit <= 0.01 || revenue_optimized {
+                if budget.time_limit <= 0.01 || revenue_optimized || stop(&result) {
                     return Ok(best.take().unwrap());
                 }
                 let point = Proposal::from_schedule(problem, &result)?;
                 // Revenue solves yield checkpoints while time remains to
                 // reconstruct their controls and restore finer-grid feasibility.
                 budget.time_limit /= 2.;
-                current = match problem.dispatch_with_objective(
+                current = match problem.dispatch_on_grid(
                     controls.clone(),
                     Some(&point),
                     &budget,
-                    DispatchObjective::Revenue,
+                    nlp::Termination::Optimality,
                     deadline,
                 ) {
                     Ok(s) => Some(s),
@@ -340,68 +303,12 @@ impl PreparedProblem<'_> {
         }
     }
 
-    /// Continue a feasible water plan toward the starting controls. Phase I
-    /// stops at its first feasible point, so its barriers can move controls
-    /// much farther than necessary. This search keeps the better feasible
-    /// endpoint and checks the original hydraulic equations at every trial.
-    fn restore_on_segment(
-        &self,
-        mut best: Schedule,
-        target: &Schedule,
-        choices: &DiscreteControls,
-        seconds: f64,
-        deadline: Deadline,
-    ) -> Result<Schedule, Error> {
-        let started = Instant::now();
-        let from = best.controls()?;
-        let to = target.controls()?;
-        if from.commitment != to.commitment || from.tunnel_opening != to.tunnel_opening {
-            return Ok(best);
-        }
-        let mut controls = to.clone();
-        let mut bracket = (0., 1.);
-        while bracket.1 - bracket.0 > 1e-3
-            && started.elapsed().as_secs_f64() < seconds
-            && deadline.check().is_ok()
-        {
-            let step = (bracket.0 + bracket.1) * 0.5;
-            for (trial, base, target) in [
-                (&mut controls.unit_flow, &from.unit_flow, &to.unit_flow),
-                (
-                    &mut controls.river_opening,
-                    &from.river_opening,
-                    &to.river_opening,
-                ),
-            ] {
-                for ((row, a), b) in trial.iter_mut().zip(base).zip(target) {
-                    for ((v, &a), &b) in row.iter_mut().zip(a).zip(b) {
-                        *v = (1. - step) * a + step * b;
-                    }
-                }
-            }
-            match self.reconstruct_before(&controls, deadline) {
-                Ok(s)
-                    if s.validation.feasible
-                        && Proposal::from_schedule(self, &s)?.controls == *choices =>
-                {
-                    bracket.0 = step;
-                    if s.objective > best.objective {
-                        best = s;
-                    }
-                }
-                Ok(_) | Err(Error::Solver(_) | Error::HydraulicStep { .. }) => bracket.1 = step,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(best)
-    }
-
-    pub(super) fn dispatch_with_objective(
+    pub(super) fn dispatch_on_grid(
         &self,
         controls: DiscreteControls,
         start: Option<&Proposal>,
         options: &SolveOptions,
-        objective: DispatchObjective,
+        termination: nlp::Termination,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
@@ -443,7 +350,7 @@ impl PreparedProblem<'_> {
                 warm.as_ref().or(start),
                 &points,
                 &budget,
-                objective,
+                termination,
                 deadline,
             )?;
             if let Some(feasible) = verified
@@ -454,7 +361,7 @@ impl PreparedProblem<'_> {
                 best_feasible = Some(feasible);
             }
             let tolerance = options.tolerance.max(1e-7);
-            if objective == DispatchObjective::Revenue
+            if termination == nlp::Termination::Optimality
                 && result.validation.water_balance <= tolerance
                 && result.validation.pressure_balance <= 100. * tolerance
                 && result.objective.is_finite()
@@ -492,21 +399,17 @@ impl PreparedProblem<'_> {
         start: Option<&Proposal>,
         points: &OperatingPoints,
         options: &SolveOptions,
-        objective: DispatchObjective,
+        termination: nlp::Termination,
         deadline: Deadline,
     ) -> Result<(Schedule, Option<Schedule>), Error> {
         deadline.check()?;
         let Dispatch { problem, variables } =
-            build_dispatch(self, &controls, start, points, objective, deadline)?;
+            build_dispatch(self, &controls, start, points, deadline)?;
         let mut budget = options.clone();
         budget.time_limit = options.time_limit.min(deadline.remaining());
         if budget.time_limit <= 0. {
             return Err(Error::Solver("solve time allowance expired".into()));
         }
-        let termination = match objective {
-            DispatchObjective::Revenue => nlp::Termination::Optimality,
-            DispatchObjective::FlowDistance => nlp::Termination::Feasibility,
-        };
         let mut verified: Option<Schedule> = None;
         let mut check = |x: &[f64]| {
             if let Ok(schedule) =

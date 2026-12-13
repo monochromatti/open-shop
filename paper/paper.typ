@@ -1178,7 +1178,7 @@ intermediate river-transport chains) are eliminated onto the remaining degrees
 of freedom, and a single always-feasible exact-penalty quadratic subproblem with
 convexified exact second derivatives is solved by sparse PIQP~@piqp, after which
 full primal steps and multipliers are recovered by back-substitution.
-At every linearization we increase the reduced Hessian diagonal as needed
+For economic steps we increase the reduced Hessian diagonal as needed
 for strict diagonal dominance after symmetric scaling. We reject subproblem
 steps when PIQP reaches its iteration limit. For optimality we check the
 signed multiplier times the slack of its corresponding inequality bound
@@ -1617,19 +1617,24 @@ semi-infinite optimal control~@potschka. Pressure-limit observations at
 storage-table and outlet-head crossings remain algebraic evaluations rather
 than time advances. Neither operation adds control decisions.
 
-When refinement requires a nonlinear repair, retain the original physical restrictions and
-guide the search toward the preceding water plan. With starting flows $q^0$ and
-$R^0$ and the common numerical discharge scale $Q_*$, use the repair objective
+The dispatch model always represents the same physical constraints and
+economic objective. From an infeasible start we first seek a feasible
+trajectory. In the reduced SQP subproblem, replace the economic quadratic
+model by $1/2 norm(d)^2$ in the remaining step coordinates $d$, retaining
+the elastic penalties and linearized constraints. This is a normal step
+toward feasibility. Eliminated variables are recovered from the same
+linearized equations. The step metric does not measure the distance between
+two complete water plans. Both normal and economic steps use a filter on constraint violation
+and negative revenue~@fletcher_leyffer. This allows a trial to improve one
+quantity while temporarily worsening the other. For instance, a step
+across a knot of a tabulated storage curve may first increase the sum of
+violations before the new local derivatives become available. The filter
+governs iterates only. The original physical limits govern acceptance of
+a schedule.
 
-$ sum_k Delta tau_k (sum_g ((q_(g k)-q^0_(g k))/Q_*)^2
-  + sum_r ((R_(r k)-R^0_(r k))/Q_*)^2). $
-
-This objective prefers small flow changes, rather than arbitrary feasible water
-allocations. It changes no operating limit. Without a starting trajectory, use
-a constant objective. Stop repair at the first feasible iterate; we do not claim
-to find its closest feasible point. Resume revenue optimization from an
-independently accepted trajectory. The flow-distance objective is absent from
-revenue and reported schedule values. Coordinating feasibility restoration and
+Check the resulting controls by reconstruction and finer replay. After a
+verified checkpoint, continue with revenue derivatives unless the requested
+gap has already been met on the bound grid. Coordinating feasibility restoration and
 mesh refinement is also central to the optimal-control
 method of Banihashemi and Kaya~@banihashemi; here both phases use the same local
 nonlinear solver. We do not claim their convergence results for this nonconvex
@@ -2033,24 +2038,15 @@ partition. Only the comparison with the replayed objective can establish
 the requested accuracy. This procedure may fail to find a feasible
 trajectory or close the gap within a finite allowance.
 
-An integral master solution or a control vector optimized on an adaptive
-hydraulic partition can violate an operating limit when reconstructed on
-the master's partition. For a cold start, first solve a continuous
-projection problem on the master grid when direct verification fails. Fix the discrete decisions, impose the hydraulic and
-operating constraints, and minimize
-
-$ sum_g sum_t Delta t (q_(g,t) - tilde(q)_(g,t))^2
-+ sum_e sum_t Delta t (r_(e,t) - tilde(r)_(e,t))^2 . $
-
-The targets are reconstructed unit discharges and river release rates.
-The weights integrate squared changes over time, using the partition
-of each quantity. A common positive scale leaves the minimizers unchanged.
-If projection of the master solution already meets the requested physical
-gap, dispatch can stop. Otherwise optimize revenue with the same discrete
-decisions and apply the same verification and projection to the result.
-This projection can be local. Only a feasible trajectory passing finer
-replay enters the gap test. This allows the original master bound to be
-used without assuming objective values are identical across partitions.
+An integral master solution can violate an operating limit when its
+hydraulic states are reconstructed. For a cold start, a candidate that
+does not already pass verification at the requested gap initializes the
+same continuous dispatch described above. Hold the discrete decisions
+fixed. Reconstruct the resulting controls on the master grid and check
+them by finer replay before comparing their value to the master bound.
+If only a different partition passes verification and no incumbent exists,
+a new bound is required on that partition. A failed local solve supplies
+no evidence that the assignment is infeasible.
 
 #block(breakable: false)[
   #bibliography("references.bib", style: "ieee", title: "References")

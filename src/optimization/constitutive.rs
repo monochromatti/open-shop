@@ -961,7 +961,6 @@ mod tests {
             &controls,
             None,
             &prepared.operating_points,
-            crate::optimization::dispatch::DispatchObjective::Revenue,
             crate::deadline::Deadline::default(),
         )
         .unwrap()

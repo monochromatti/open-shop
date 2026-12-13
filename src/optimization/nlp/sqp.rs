@@ -1113,7 +1113,7 @@ pub(crate) fn solve<'a, 'f>(
                 && vt_inf <= tol
                 && pred_red > 0.0
                 && act_red >= 1e-4 * pred_red;
-            let accepted = if termination == Termination::Feasibility || proximal_steps_left > 0 {
+            let accepted = if proximal_steps_left > 0 {
                 vt_inf <= tol || vt_l1 < (1.0 - 1e-4) * v_l1 || (vt_l1 <= v_l1 + tol && f_new < f)
             } else if f_type {
                 true
@@ -1235,15 +1235,14 @@ pub(crate) fn solve<'a, 'f>(
                             best_feasible_x = Some(x_trial.clone());
                             best_feasible_f = f_bt;
                         }
-                        let bt_ok =
-                            if termination == Termination::Feasibility || proximal_steps_left > 0 {
-                                vb_inf <= tol || vb_l1 < (1.0 - 1e-4) * v_l1
-                            } else {
-                                filter.acceptable(vb_l1, vb_inf, f_bt)
-                                    && (vb_l1 < (1.0 - 1e-4) * v_l1
-                                        || (vb_l1 <= (1e-4_f64).max(v_l1)
-                                            && f - f_bt >= 1e-4 * alpha * pred_red))
-                            };
+                        let bt_ok = if proximal_steps_left > 0 {
+                            vb_inf <= tol || vb_l1 < (1.0 - 1e-4) * v_l1
+                        } else {
+                            filter.acceptable(vb_l1, vb_inf, f_bt)
+                                && (vb_l1 < (1.0 - 1e-4) * v_l1
+                                    || (vb_l1 <= (1e-4_f64).max(v_l1)
+                                        && f - f_bt >= 1e-4 * alpha * pred_red))
+                        };
                         if bt_ok {
                             if vb_l1 > 0.0 && v_l1 > 0.0 {
                                 filter.add(v_l1, f);

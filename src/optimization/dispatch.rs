@@ -17,12 +17,6 @@ pub(crate) struct Dispatch {
     pub variables: DispatchVariables,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DispatchObjective {
-    Revenue,
-    FlowDistance,
-}
-
 /// Views into a batch of variables, with one contiguous interval range per object.
 fn rows<T: Copy>(lengths: &[usize], mut element: impl FnMut(usize) -> T) -> Vec<Vec<T>> {
     let mut first = 0;
@@ -41,7 +35,6 @@ pub(crate) fn build_dispatch(
     controls: &DiscreteControls,
     start: Option<&Proposal>,
     points: &OperatingPoints,
-    objective: DispatchObjective,
     deadline: Deadline,
 ) -> Result<Dispatch, Error> {
     deadline.check()?;
@@ -1365,45 +1358,7 @@ pub(crate) fn build_dispatch(
         })
         .collect();
     revenue = revenue - crate::economics::gate_adjustment_cost(&s.tunnels, &openings);
-    match objective {
-        DispatchObjective::Revenue => {
-            objective!(m, Max, revenue / 1000.);
-        }
-        DispatchObjective::FlowDistance => {
-            // The closest water plan is measured in one common discharge unit.
-            // A spillway's large capacity must not make spilling inexpensive.
-            let mut distance = zero();
-            for (g, u) in s.units.iter().enumerate() {
-                let mesh = layout.unit_flow(g);
-                for (t, &duration) in mesh.dt.iter().enumerate() {
-                    let target = start.map_or_else(
-                        || {
-                            if controls.unit_on[g][mesh.interval[t]] {
-                                (u.flow.min + u.flow.max) / 2.
-                            } else {
-                                0.
-                            }
-                        },
-                        |p| p.flow[g][t],
-                    );
-                    let change = (river_columns[routing.columns.units[g].start + t] - target) / 50.;
-                    distance = distance + change.square() * duration;
-                }
-            }
-            for (e, series) in routing.releases.iter().enumerate() {
-                let mesh = layout.outlet(e).unwrap_or_else(|| layout.river_base());
-                for (t, w) in mesh.grid.windows(2).enumerate() {
-                    let duration = mesh.dt[t];
-                    let rate = series.integral(w[0], w[1]).scaled(1. / duration);
-                    let target = rate.value(&reference_columns);
-                    let change =
-                        (nlp::linear_expression(&rate, &river_columns, zero()) - target) / 50.;
-                    distance = distance + change.square() * duration;
-                }
-            }
-            objective!(m, Min, distance);
-        }
-    }
+    objective!(m, Max, revenue / 1000.);
     let storage = v
         .iter()
         .map(|row| row.iter().map(|var| var.var_id().unwrap()).collect())
