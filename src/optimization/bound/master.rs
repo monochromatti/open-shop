@@ -539,7 +539,14 @@ impl<'m> Master<'m> {
                     .partition_point(|&t0| t0 <= release.grid[t])
                     .saturating_sub(1)
                     .min(nc - 1);
-                let limit = operating.river_capacity[r][interval] / flow_scale;
+                // Many transport cells carry convex combinations of bounded
+                // upstream releases. Omit only rows implied by their domains.
+                let capacity = operating.river_capacity[r][interval];
+                let domain = rate.bounds(column_bounds);
+                if domain.max <= capacity && (!signed || domain.min >= -capacity) {
+                    continue;
+                }
+                let limit = capacity / flow_scale;
                 let rate = linear_expression(rate, columns, zero) / flow_scale;
                 constraint!(model, rate <= limit);
                 if signed {

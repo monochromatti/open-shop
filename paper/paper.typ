@@ -1344,6 +1344,34 @@ This formulation is algebraically equivalent to the original interval transfer
 equations. The error from approximating entry discharge by cell means is still
 assessed at a finer transport resolution.
 
+=== Eliminating affine junction flows
+
+Collect physical release variables in $q$. For a dispersed incoming reach,
+write the vector of mean arrivals over the receiving cells as $b+A q$,
+where $b$ contains the contribution of known history. If the next reach
+applies an affine map $y=c+B r$ to those rates $r$, substitution gives
+
+$ y = (c+B b) + (B A) q. $
+
+The river graph between reservoirs is acyclic. Applying this identity in
+upstream order removes the intermediate equalities and their variables.
+The sparse coefficient maps sum all contributions from a given source.
+For a held turbine discharge the source is its operating interval, even
+when a finer hydraulic grid subdivides the interval. A pump whose flow
+depends on pressure retains its separate hydraulic rates. Flow-dependent
+delay partitions keep shared transfer columns to avoid repeating nonlinear
+expressions. Substitution preserves the chosen quadrature. Long chains
+can increase the number of coefficients in a single observation.
+
+For a release $r=b+sum_j a_j q_j$ with $l_j <= q_j <= u_j$, the interval
+with endpoints
+
+$ b+sum_j min(a_j l_j, a_j u_j), quad b+sum_j max(a_j l_j, a_j u_j) $
+
+contains every attainable value. If this interval lies within the capacity
+limits, the corresponding rows are redundant in the bounding model.
+For signed flows both limits must hold.
+
 == Reconstructing the water trajectory
 
 An independent integration holds the selected unit discharges and openings

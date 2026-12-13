@@ -270,3 +270,37 @@ arrival law. Neither relaxed feasible point establishes a verified plan.
 The one-hour test `delayed_arrival_forces_generation_only_when_the_forebay_is_too_small`
 isolates the decision under a uniform delay and checks the optimal value
 against the analytical solution on both sides of the shutdown threshold.
+
+## Affine transport on the common grid
+
+Generate the distributed cases with the [comparison script](testing.md#comparing-solvers).
+Save a plan with `schedule CASE.json 15 > plan.json` and run
+`check_gap CASE.json plan.json 15 0.05` in separate processes on each
+build. Use the same plan for a pair. The measurements below used plans
+from `4982c53` with 671 common hydraulic vertices. The week had 16
+transport subdivisions and the fortnight had eight. Both used the
+optimized development profile on a two-CPU Linux worker. Peak resident
+memory is from Linux `wait4`. Compilation shared the worker during this
+series, so the memory and model sizes are more informative than timing.
+
+| Hours | Replayed objective | Previous peak (MiB) | New peak (MiB) | Previous gap | New gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 168 | 356,140.49 | 1,159 | 227 | 226.00% | 225.84% |
+| 336 | 616,403.16 | 523 | 235 | 277.54% | 277.44% |
+
+The weekly model introduced 29,909 linear transfers. In instrumented
+runs, substituting these through junctions reduced the number of variables
+after SCIP presolve from 32,736 to 6,646. Reusing held turbine flows and
+removing redundant capacity constraints left 6,644. Construction before
+SCIP took 1.23, 0.37 and 0.09 seconds respectively, excluding routing
+preparation and independent replay. SCIP still failed to finish the first
+LP within the 15 second allowance. Dropping interior storage observations
+in an experimental relaxation and switching to fast presolve also left
+weak bounds at 12 seconds. Neither change is included.
+
+Direct substitution can produce longer rows in deep river chains. In
+particular, expanding shared expressions downstream of flow-dependent
+delay curves increased the existing nonlinear fork and merge test from
+0.26 to 15.33 seconds. Keep the shared columns for those expressions.
+The analytical three-unit test checks a binding and a redundant downstream
+capacity at one, eight and 32 transport subdivisions.

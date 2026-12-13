@@ -524,7 +524,12 @@ impl Routing {
                             let mean = reach
                                 .observe(Observation::Arrival(w[0], w[1]))
                                 .scaled(1. / (w[1] - w[0]));
-                            if mean.coefficients.len() > 2 {
+                            // Compose affine transport directly in physical flows.
+                            // Beyond a flow-dependent partition, keep shared
+                            // expressions sparse for the nonlinear equations.
+                            let uses_transfer =
+                                mean.coefficients.range(primary_columns..).next().is_some();
+                            if uses_transfer && mean.coefficients.len() > 2 {
                                 let index = primary_columns + transfers.len();
                                 transfers.push(TransferEquation::Linear { flow: mean });
                                 LinearForm::variable(index, 1.)
@@ -537,7 +542,14 @@ impl Routing {
                 }
                 for (u, outfall) in topology.unit_outfalls.iter().enumerate() {
                     if *outfall == Some(i) {
-                        let t = layout.unit_flow(u).cell_at(w[0]);
+                        // A held discharge has one source column per control
+                        // interval. Fixed-speed pumps instead follow local head.
+                        let mesh = layout.unit_flow(u);
+                        let t = if s.units[u].pump_characteristic.is_some() {
+                            mesh.cell_at(w[0])
+                        } else {
+                            mesh.cells[j].start
+                        };
                         *q.coefficients
                             .entry(columns.units[u].start + t)
                             .or_default() += 1.;
