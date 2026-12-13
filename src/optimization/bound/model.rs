@@ -159,10 +159,18 @@ impl PreparedProblem<'_> {
         objective!(model, Max, value / OBJECTIVE_SCALE);
         // Cold search needs integral controls. With a verified objective,
         // a continuous dual alone may already establish the requested gap.
-        let early = feasible.and_then(|value| {
-            objective_upper_bound(super::dual::upper_bound(&model, &generation.implied_upper))
-                .filter(|&b| b >= value)
-        });
+        let mut early = match search {
+            Search::Tighten(_, prior) => Some(prior),
+            _ => None,
+        };
+        if let Some(value) = feasible
+            && started.elapsed() < allowance
+            && let Some(bound) =
+                objective_upper_bound(super::dual::upper_bound(&model, &generation.implied_upper))
+            && bound >= value
+        {
+            early = Some(early.map_or(bound, |prior| prior.min(bound)));
+        }
         let remaining = if feasible.is_some() {
             allowance.saturating_sub(started.elapsed())
         } else {
@@ -191,11 +199,6 @@ impl PreparedProblem<'_> {
         let mut upper_bound = objective_upper_bound(coarse.best_bound);
         if let Some(bound) = early {
             upper_bound = Some(upper_bound.map_or(bound, |old| old.min(bound)));
-        }
-        if coarse.termination == TerminationStatus::TimeLimit
-            && let Search::Tighten(_, prior) = search
-        {
-            upper_bound = Some(upper_bound.map_or(prior, |old| old.min(prior)));
         }
         let mut coupled_upper_bound = None;
         let mut result = coarse;
