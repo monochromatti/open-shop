@@ -1982,6 +1982,40 @@ the affine enclosure introduces no pressure variables. We add these
 rows during bounding with a verified schedule to avoid coupling storage
 vertices to additional power rows during the initial integer search.
 
+=== Energy available from drawdown
+
+The stepwise planes can value the same stored water at a high level on
+successive steps. A single additional inequality per supply reservoir
+couples those steps. Let $S$ be the usable storage range in cubic metres,
+$x_t in [0,1]$ the stored fraction above minimum volume at vertex $t$,
+and $bar(x)_t=(x_t+x_(t+1))/2$. Use the whole storage range to enclose
+the level by $a+b x$ with $b>0$. The line is the endpoint secant shifted
+up by the maximum residual, evaluated at the knots or polynomial extrema.
+
+Consider a reservoir with prescribed net inflow $I_t$ and storage affine
+within each hydraulic step. Exclude injected unit flows and require that
+each connected pipe leads to an exclusively supplied junction as above.
+Summing the water balances cancels internal pipe flows. Write $Q_t$ for
+total withdrawal in cubic metres per second and $tau_t$ for step length
+in hours. Multiplying the resulting balance by $bar(x)_t$ gives
+
+$ tau_t Q_t bar(x)_t = tau_t I_t bar(x)_t
+    + S/7200 (x_t^2 - x_(t+1)^2). $
+
+For any subset $G$ of the eligible generators above, sum their power
+inequalities and use $sum_(g in G) q_(g t) <= Q_t$. The interior squares
+cancel. Dropping the nonpositive terminal term yields
+
+$ sum_t tau_t sum_(g in G)
+    (P_(g t)/k_g - (a-d_(g t)) q_(g t))
+  <= b (S/7200 x_0^2 + sum_t tau_t I_t bar(x)_t). $
+
+The initial fraction is fixed, so this is a linear inequality with no
+additional unknowns. It applies for arbitrary prices and step lengths.
+For an affine level curve, zero inflow, complete drawdown and lossless
+conversion at peak efficiency with exact receiving heads, equality holds
+when all withdrawals pass through the included generators.
+
 === Power limits for a shared intake
 
 Before introducing pressure variables we bound the conversion $P/q$ directly.

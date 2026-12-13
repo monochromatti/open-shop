@@ -125,7 +125,70 @@ fn supply_reservoir(problem: &PreparedProblem<'_>, node: usize) -> Option<usize>
     .then_some(source)
 }
 
+/// A global level ceiling H <= base + rise*x, where x is the stored
+/// fraction. Only the part above base consumes the drawdown budget.
+struct Drawdown<'m> {
+    base: f64,
+    remaining: Expr<'m>,
+}
+
 impl<'m> Network<'_, 'm> {
+    /// Bound the integral of withdrawal times stored fraction. Local
+    /// inflow is prescribed. After summing over the reservoir and its
+    /// exclusively supplied junctions, internal tunnel flows cancel.
+    fn drawdown(&self, problem: &PreparedProblem<'_>, r: usize) -> Option<Drawdown<'m>> {
+        let topology = &problem.data.topology;
+        if topology.incidence[r].iter().any(|&(_, sign)| sign > 0.) {
+            return None;
+        }
+        for &(e, _) in &topology.tunnel_incidence[r] {
+            let (a, b) = topology.tunnel_nodes[e];
+            let other = if a == r { b } else { a };
+            if topology.tunnel_outfalls[e].is_some() || supply_reservoir(problem, other) != Some(r)
+            {
+                return None;
+            }
+        }
+        let lake = &problem.case().system.reservoirs[r];
+        let volume = lake.storage;
+        let span = volume.max - volume.min;
+        let lo = lake.level.trial_level(volume.min);
+        let rise = lake.level.trial_level(volume.max) - lo;
+        if rise <= 0. {
+            return None;
+        }
+        let error = super::relaxation::storage_residual_bounds(
+            &lake.level,
+            volume,
+            volume.min,
+            lo,
+            rise / span,
+        );
+        let initial = (lake.initial_storage - volume.min) / span;
+        // dt*q*mean(x) = dt*inflow*mean(x) + span*(x0²-x1²)/7200.
+        // Interior squares telescope and the terminal square is nonnegative.
+        let mut remaining = self.zero + span * initial.powi(2) / 7200.;
+        for (t, &j) in problem.mesh.interval.iter().enumerate() {
+            let river = &problem.routing.reservoir_net[r][t];
+            if !river.coefficients.is_empty()
+                || problem.routing.storage_shape[r][t]
+                    .iter()
+                    .any(|(_, correction)| {
+                        correction.constant != 0. || !correction.coefficients.is_empty()
+                    })
+            {
+                return None;
+            }
+            let inflow = problem.data.operating.reservoirs[r].inflow[j] + river.constant;
+            let mean = (self.storage[r][t] + self.storage[r][t + 1]) * 0.5;
+            remaining = remaining + mean * (inflow * problem.mesh.dt[t]);
+        }
+        Some(Drawdown {
+            base: lo + error.max,
+            remaining: remaining * rise,
+        })
+    }
+
     /// Project the upper McCormick planes for discharge times reservoir
     /// level directly into the master. No additional variables are needed.
     pub(super) fn reservoir_power(
@@ -136,6 +199,7 @@ impl<'m> Network<'_, 'm> {
     ) {
         let topology = &problem.data.topology;
         let system = &problem.case().system;
+        let mut budgets = std::collections::BTreeMap::new();
         for (g, unit) in system.units.iter().enumerate() {
             let crate::Efficiency::Quadratic { peak, .. } = unit.efficiency else {
                 continue;
@@ -153,12 +217,21 @@ impl<'m> Network<'_, 'm> {
                 continue;
             };
             let factor = 0.00981 * peak;
+            let budget = budgets
+                .entry(r)
+                .or_insert_with(|| self.drawdown(problem, r));
             for (t, &j) in problem.mesh.interval.iter().enumerate() {
                 let q = self.flow[g][t];
                 let p = self.power[g][t];
                 let capacity = problem.data.operating.units[g][j].flow.max;
                 let h = domains[t][r];
                 let tail = domains[t][b].min;
+                if let Some(budget) = budget {
+                    // Each eligible unit uses at most q*mean(x). Other
+                    // withdrawals are nonnegative and can be omitted.
+                    let use_above_base = p / factor - q * (budget.base - tail);
+                    budget.remaining = budget.remaining - use_above_base * problem.mesh.dt[t];
+                }
                 // Direct reservoir withdrawals already have this ceiling.
                 if r != a {
                     constraint!(model, p <= q * (factor * (h.max - tail)));
@@ -173,6 +246,12 @@ impl<'m> Network<'_, 'm> {
                     );
                 }
             }
+        }
+        for budget in budgets.into_values().flatten() {
+            constraint!(
+                model,
+                budget.remaining / super::hydraulics::HEAD_SCALE >= 0.
+            );
         }
     }
 

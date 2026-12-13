@@ -457,3 +457,48 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
     assert!(result.bound.upper_bound <= factor * 91. + 1e-4);
     assert!(result.bound.coupled_upper_bound.is_none());
 }
+
+#[test]
+fn stored_energy_bounds_partial_load_over_unequal_steps() {
+    let mut case = penstock_case();
+    case.grid = vec![0., 0.5, 2.];
+    case.prices = vec![100.; 2];
+    case.system.junctions.clear();
+    case.system.tunnels.clear();
+    case.system.plants[0].source = "Lake".into();
+    let lake = &mut case.system.reservoirs[0];
+    lake.storage = Bounds::new(0., 36_000.);
+    lake.initial_storage = lake.storage.max;
+    lake.level = StorageCurve::Polynomial {
+        reference_volume: 0.,
+        elevation: 64.,
+        slope: 0.001,
+        curvature: 0.,
+    };
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem
+        .reconstruct(&Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![vec![true; 2]],
+            unit_flow: vec![vec![5.; 2]],
+            river_opening: vec![],
+            tunnel_opening: vec![],
+        })
+        .unwrap();
+    // All water passes the turbine. Integral H(V) dV = 36,000 * 82,
+    // regardless of how discharge is split between the two steps.
+    let exact = 100. * 0.00981 * 0.9 * (36_000. / 3600.) * 82.;
+    assert!((schedule.objective - exact).abs() < 1e-5);
+    let options = SolveOptions {
+        time_limit: 2.,
+        ..Default::default()
+    };
+    problem
+        .set_schedule(&schedule, &options.time_accuracy)
+        .unwrap();
+    let result = problem.solve_with_gap(&options, 1e-5).unwrap();
+    assert!(result.bound.upper_bound >= exact - 1e-5);
+    assert!(result.bound.upper_bound <= exact + 1e-3);
+    assert!(result.bound.coupled_upper_bound.is_none());
+}

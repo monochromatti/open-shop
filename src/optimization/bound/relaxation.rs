@@ -414,7 +414,7 @@ impl<'m> Network<'_, 'm> {
     }
 }
 
-fn storage_residual_bounds(
+pub(super) fn storage_residual_bounds(
     curve: &StorageCurve,
     domain: Bounds,
     center: f64,
