@@ -248,7 +248,10 @@ impl<'m> Network<'_, 'm> {
             }
         }
         for budget in budgets.into_values().flatten() {
-            constraint!(model, budget.remaining >= 0.);
+            constraint!(
+                model,
+                budget.remaining / super::hydraulics::HEAD_SCALE >= 0.
+            );
         }
     }
 
