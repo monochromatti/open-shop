@@ -157,6 +157,34 @@ impl PreparedProblem<'_> {
         value = value - network.constrain_economics(self, &model, &target_levels)?;
         // Gate-movement costs are nonnegative and enter with the exact gate graph.
         objective!(model, Max, value / OBJECTIVE_SCALE);
+        // Cold search needs integral controls. With a verified objective,
+        // a continuous dual alone may already establish the requested gap.
+        let mut early = match search {
+            Search::Tighten(_, prior) => Some(prior),
+            _ => None,
+        };
+        if let Some(value) = feasible
+            && started.elapsed() < allowance
+            && let Some(bound) =
+                objective_upper_bound(super::dual::upper_bound(&model, &generation.implied_upper))
+            && bound >= value
+        {
+            early = Some(early.map_or(bound, |prior| prior.min(bound)));
+        }
+        let remaining = if feasible.is_some() {
+            allowance.saturating_sub(started.elapsed())
+        } else {
+            allowance
+        };
+        if let (Some(upper_bound), Some(value)) = (early, feasible)
+            && (remaining.is_zero() || relative_gap(upper_bound, value) <= max_relative_gap)
+        {
+            return Ok(Relaxation {
+                upper_bound,
+                controls: None,
+                coupled_upper_bound: None,
+            });
+        }
         let mut solver = Scip::new();
         let mut solve = |time_limit| {
             let options = solver_options(time_limit, cold_master, feasible, max_relative_gap);
@@ -166,16 +194,11 @@ impl PreparedProblem<'_> {
         };
         // Solve the water balance and power envelopes before allocating
         // the pressure variables and spatial nonlinear constraints. A
-        // timeout here still yields a case bound if SCIP has a dual bound.
-        let coarse = solve(allowance)?;
+        // timeout can leave the continuous bound as the tightest one.
+        let coarse = solve(remaining)?;
         let mut upper_bound = objective_upper_bound(coarse.best_bound);
-        // A fresh presolve may exhaust its allowance before solving any LP.
-        // Only this optional pass has a prior dual on the identical grid.
-        if coarse.termination == TerminationStatus::TimeLimit
-            && upper_bound.is_none()
-            && let Search::Tighten(_, prior) = search
-        {
-            upper_bound = Some(prior);
+        if let Some(bound) = early {
+            upper_bound = Some(upper_bound.map_or(bound, |old| old.min(bound)));
         }
         let mut coupled_upper_bound = None;
         let mut result = coarse;

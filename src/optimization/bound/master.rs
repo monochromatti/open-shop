@@ -32,6 +32,7 @@ pub(super) struct Master<'m> {
 /// Continuous quantities use hydraulic steps. Commitment and operating
 /// expressions are indexed by the input schedule's operating intervals.
 pub(super) struct Generation<'m> {
+    pub implied_upper: Vec<(usize, f64)>,
     pub value: Expr<'m>,
     pub power: Vec<Vec<Expr<'m>>>,
     pub flow: Vec<Vec<Expr<'m>>>,
@@ -110,6 +111,7 @@ impl<'m> Master<'m> {
         let nt = mesh.dt.len();
         let mut value = zero;
 
+        let mut implied_upper = Vec::new();
         let mut all_power = Vec::new();
         let mut all_flow = Vec::new();
         let mut all_on = Vec::new();
@@ -164,10 +166,16 @@ impl<'m> Master<'m> {
                 } else {
                     limits.flow
                 };
+                // The same commitment rows imply a finite box for dual pricing.
+                // Keep redundant bounds out of the integer solver's presolve.
+                let max_flow = discharge.max / flow_scale;
+                let max_power = limits.power.max / power_scale;
+                implied_upper.push((flow.var_id().unwrap().index(), max_flow.max(0.)));
+                implied_upper.push((p.var_id().unwrap().index(), max_power.max(0.)));
                 constraint!(model, flow >= state * (discharge.min / flow_scale));
-                constraint!(model, flow <= state * (discharge.max / flow_scale));
+                constraint!(model, flow <= state * max_flow);
                 constraint!(model, p >= state * (limits.power.min / power_scale));
-                constraint!(model, p <= state * (limits.power.max / power_scale));
+                constraint!(model, p <= state * max_power);
                 columns.push((flow * flow_scale).into());
                 column_bounds.push(Bounds::new(0., discharge.max.max(0.)));
                 unit_flow.push((flow * flow_scale).into());
@@ -226,6 +234,7 @@ impl<'m> Master<'m> {
         };
         constrain(model, case, topology, operating, &operating_rows);
         Ok(Generation {
+            implied_upper,
             value,
             flow: all_flow,
             power: all_power,

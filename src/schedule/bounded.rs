@@ -46,7 +46,7 @@ impl PreparedProblem<'_> {
     /// hydraulic partitions. Reconstruct its controls on that common grid to
     /// establish the feasible value. The bound concerns this finite model,
     /// not a different local-grid model or the continuous-time problem.
-    /// The time limit in seconds applies to the SCIP solve.
+    /// The bounding allowance in seconds covers the linear and spatial solves.
     pub fn objective_bound(
         &self,
         schedule: &Schedule,

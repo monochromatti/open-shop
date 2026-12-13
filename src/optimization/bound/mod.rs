@@ -2,6 +2,7 @@
 //! Both models conserve water using the declared hydraulic grid and transport quadrature.
 
 mod curves;
+mod dual;
 mod hydraulics;
 mod intake;
 mod master;
@@ -40,7 +41,7 @@ pub struct ObjectiveBound {
     pub hydraulic_grid: Vec<f64>,
     pub transport_substeps: usize,
     pub feasible_value: f64,
-    /// Numerical SCIP bound for the stated interval model.
+    /// Numerical upper bound for the stated interval model.
     pub upper_bound: f64,
     /// Bound from the coupled nonlinear model, when the solver returned one.
     #[serde(default)]
