@@ -157,27 +157,13 @@ impl PreparedProblem<'_> {
         timings.bounding += clock.elapsed();
         let controls_available = relaxation.controls.is_some();
         let remaining = || allowance.saturating_sub(clock.elapsed());
-        // Use the same projection for an integral master point and for
-        // an adaptive dispatch whose active limits shifted on this grid.
-        // Projection is local. Only replay can accept the resulting flows.
-        let recover = |controls: &Controls| {
-            problem.verified_dispatch(controls, accuracy).or_else(|| {
-                let time_limit = remaining().as_secs_f64();
-                if saved.is_some() || time_limit <= 0.01 {
-                    return None;
-                }
-                let budget = SolveOptions {
-                    time_limit,
-                    ..options.clone()
-                };
-                let projected = problem.project_flows(controls, &budget).ok()?;
-                problem.verified_dispatch(&projected.controls().ok()?, accuracy)
-            })
+        let meets_target = |s: &Schedule| {
+            s.grid == problem.mesh.grid
+                && s.transport_substeps == problem.routing.transport_substeps
+                && relative_gap(relaxation.upper_bound, s.objective) <= max_relative_gap
         };
-        let meets_target =
-            |s: &Schedule| relative_gap(relaxation.upper_bound, s.objective) <= max_relative_gap;
         if let Some(controls) = relaxation.controls.take() {
-            if let Some(trial) = recover(&controls)
+            if let Some(trial) = problem.verified_dispatch(&controls, accuracy)
                 && incumbent
                     .as_ref()
                     .is_none_or(|s| trial.objective > s.objective)
@@ -196,13 +182,13 @@ impl PreparedProblem<'_> {
             if saved.is_none()
                 && !incumbent.as_ref().is_some_and(meets_target)
                 && budget.time_limit > 0.01
-                && let Ok(trial) = problem.refine(&controls, &budget)
+                && let Ok(trial) = problem.refine_until(&controls, &budget, &meets_target)
                 && trial.validation.feasible
                 && let Ok(refined) = trial.controls()
             {
                 let changed_grid = trial.grid != problem.mesh.grid
                     || trial.transport_substeps != problem.routing.transport_substeps;
-                if let Some(s) = recover(&refined) {
+                if let Some(s) = problem.verified_dispatch(&refined, accuracy) {
                     if incumbent.as_ref().is_none_or(|b| s.objective > b.objective) {
                         timings
                             .first_verified
