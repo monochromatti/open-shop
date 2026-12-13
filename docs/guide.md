@@ -82,7 +82,12 @@ interval, and the time factor for converting their deviations into a cost.
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
 and bounds the objective on a common refinement of the supplied hydraulic
-partitions using SCIP. The time limit is for the SCIP solve.
+partitions. With a verified plan and finite variable bounds, PIQP first
+prices the continuous relaxation of the linear master. OpenSHOP recomputes
+an upper bound from those row prices, including the contribution from
+any residual in the dual equations. SCIP can tighten this bound within
+the remaining allowance. The fractional solution never supplies controls.
+Model construction and individual solver calls can overrun the allowance.
 `BoundScope::ScheduleUnitCommitment` fixes the supplied unit states; both scopes
 enforce case prescriptions. The report gives the reconstructed value, best
 available numerical upper bound, and absolute and relative gaps.

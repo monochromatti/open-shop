@@ -2053,6 +2053,35 @@ pass uses the full level-dependent supports. The projected master can
 therefore finish the search only with a verified trajectory and an
 adequate upper bound on the same grid.
 
+=== Pricing the continuous master before branching
+
+Given a verified trajectory, we can compare its value with a bound
+before the integer solver completes its root linear program. Let the
+scaled affine objective be $c_0 + c^T x$, the variable box be $X$, and
+the row constraints be $A x + a in B$, where $B$ is a product of
+intervals. Unit flow and power have finite upper bounds even before
+conditioning them on commitment. Write
+$h_D(v) = sup_(d in D) v^T d$. For every row price vector $y$,
+$ c_0 + c^T x
+  = c_0 + y^T (A x + a) - y^T a + (c - A^T y)^T x
+  <= c_0 + h_B(y) - y^T a + h_X(c - A^T y). $
+This is weak Lagrangian duality. It holds for every admissible integer
+assignment. Each interval contributes its upper endpoint for a positive
+price and its lower endpoint for a negative price, multiplied by that
+price. A zero price contributes zero even on an unbounded interval.
+
+We obtain prices from sparse PIQP~@piqp applied to the continuous
+relaxation with zero quadratic term. We evaluate the inequality on
+the original affine rows with outward rounding, enclosing the reduced
+costs before maximizing over each variable interval. This charges for
+stationarity error even at an incomplete iterate. We skip this calculation
+when the variable box is unbounded or an affine representation is
+unavailable, and discard nonfinite results. The enclosure concerns the
+represented linear coefficients. The hydraulic envelopes and subsequent
+SCIP bounds still carry their own numerical tolerances. Only a verified
+trajectory supplies the lower bound. If the gap remains open, the
+integer and spatial searches can tighten the upper bound further.
+
 === Recovering a trajectory from the global relaxation
 
 The division into an integer master and a continuous subproblem follows
