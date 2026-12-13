@@ -2056,3 +2056,40 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
         assert!(problem.schedule().is_none());
     }
 }
+
+#[test]
+fn interrupted_tightening_keeps_the_existing_case_bound() {
+    use crate::optimization::bound::Search;
+    use std::time::Duration;
+    let case = reservoir_case();
+    let mut session = SchedulingProblem::new(&case).unwrap();
+    let result = session
+        .solve_with_gap(&SolveOptions::default(), 1e-5)
+        .unwrap();
+    let bound = result.bound;
+    let problem = session
+        .problem
+        .on_mesh(&bound.hydraulic_grid, bound.transport_substeps)
+        .unwrap();
+    let schedule = &result.schedule;
+    // A zero native time allowance stops SCIP before the root LP.
+    let interrupted = problem
+        .solve_relaxation(
+            Search::Tighten(schedule, bound.upper_bound),
+            Duration::ZERO,
+            0.,
+        )
+        .unwrap();
+    assert_eq!(interrupted.upper_bound, bound.upper_bound);
+    assert!(interrupted.coupled_upper_bound.is_none());
+    assert!(interrupted.controls.is_none());
+    // A first pass has no prior dual, even with a verified primal schedule.
+    assert!(matches!(
+        problem.solve_relaxation(
+            Search::Bound(schedule, BoundScope::Case),
+            Duration::ZERO,
+            0.,
+        ),
+        Err(Error::Solver(_))
+    ));
+}

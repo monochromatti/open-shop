@@ -68,6 +68,7 @@ impl PreparedProblem<'_> {
     ) -> Result<Relaxation, Error> {
         let (feasible, scope) = match search {
             Search::Cold => (None, BoundScope::Case),
+            Search::Tighten(plan, _) => (Some(plan.objective), BoundScope::Case),
             Search::Improve(plan, scope) | Search::Bound(plan, scope) => {
                 (Some(plan.objective), scope)
             }
@@ -168,6 +169,14 @@ impl PreparedProblem<'_> {
         // timeout here still yields a case bound if SCIP has a dual bound.
         let coarse = solve(allowance)?;
         let mut upper_bound = objective_upper_bound(coarse.best_bound);
+        // A fresh presolve may exhaust its allowance before solving any LP.
+        // Only this optional pass has a prior dual on the identical grid.
+        if coarse.termination == TerminationStatus::TimeLimit
+            && upper_bound.is_none()
+            && let Search::Tighten(_, prior) = search
+        {
+            upper_bound = Some(prior);
+        }
         let mut coupled_upper_bound = None;
         let mut result = coarse;
         let mut coupled_controls = None;

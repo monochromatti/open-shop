@@ -584,7 +584,7 @@ impl<'m> Master<'m> {
         let nc = problem.case().prices.len();
         let mut controls = match search {
             Search::Improve(schedule, _) => schedule.controls()?,
-            Search::Bound(..) => return Ok(None),
+            Search::Bound(..) | Search::Tighten(..) => return Ok(None),
             Search::Cold => Controls {
                 head_guess: None,
                 reserve_capacity: None,
