@@ -679,3 +679,61 @@ fn chained_flow_dependent_distributed_merge_and_fork_conserves_water_and_bounds(
         schedule.objective
     );
 }
+
+#[test]
+fn dispersed_turbine_outfall_respects_a_shared_downstream_capacity() {
+    let mut case = network(1);
+    case.grid = vec![0., 1.];
+    case.prices = vec![100.];
+    case.operations.clear();
+    let mut plant = Plant::new("Station", "Lake", "Sea");
+    plant.discharge_river = Some("Tailrace".into());
+    case.system.plants.push(plant);
+    for name in ["A", "B", "C"] {
+        case.system.units.push(Unit::new(
+            name,
+            "Station",
+            Bounds::new(1., 10.),
+            Bounds::new(0., 10.),
+            Bounds::new(90., 110.),
+            Efficiency::constant(0.9),
+        ));
+        case.commitment.insert(name.into(), vec![true]);
+    }
+    let mut tailrace = reach(
+        "Tailrace",
+        "Outfall",
+        "Join",
+        RiverTransport::Distributed {
+            curves: vec![DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
+        },
+    );
+    tailrace.history_grid = vec![-1., 0.];
+    let mut outlet = reach("Outlet", "Join", "Sea", RiverTransport::Fixed { delay: 0. });
+    for (capacity, optimum) in [(15., 15.), (40., 30.)] {
+        // Arrival ramps from the historical rate to total generation flow.
+        // Any increase above a binding limit violates even the first cell mean.
+        tailrace.history_release = vec![optimum];
+        outlet.capacity = capacity;
+        case.system.rivers = vec![tailrace.clone(), outlet.clone()];
+        for cells in [1, 8, 32] {
+            case.transport_substeps = cells;
+            let mut problem = SchedulingProblem::new(&case).unwrap();
+            let options = SolveOptions {
+                time_limit: 3.,
+                ..Default::default()
+            };
+            let result = problem.solve_with_gap(&options, 1e-5).unwrap();
+            let exact = 100. * 0.00981 * 0.9 * 100. * optimum;
+            assert!((result.schedule.objective - exact).abs() < 1e-4);
+            assert!(result.bound.upper_bound >= exact - 1e-5);
+            let (fine, error) = problem
+                .validate_replay(&result.schedule, &options.time_accuracy)
+                .unwrap();
+            assert!(fine.validation.feasible && error.converged());
+            assert!(
+                (fine.river_arrival_volume[1].iter().sum::<f64>() - 3600. * optimum).abs() < 1e-3
+            );
+        }
+    }
+}
