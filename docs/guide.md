@@ -419,7 +419,11 @@ another reach they are integrated into constant releases on the receiving
 partition. `transport_substeps` controls the initial quadrature resolution
 (default one). At river junctions this subdivides the receiving cells.
 At reservoirs the solver combines subdivisions of the operating intervals
-with local hydraulic boundaries and fixed-delay events. Refinement estimates
+with local hydraulic boundaries and fixed-delay events. For a reservoir
+receiving dispersed arrivals the solver uses at least two subdivisions per
+operating interval. This lets the optimizer see storage changes at mid-interval
+even at the default setting. It also affects interpolation of reservoir levels.
+The additional observation leaves the control times unchanged. Refinement estimates
 transport and hydraulic accuracy separately.
 
 `arrival_volume` and `remaining_volume` evaluate transport in m³.

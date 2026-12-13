@@ -236,3 +236,37 @@ commitment decisions left 1,461. In the paired prototype comparison at
 0.37 seconds. The table uses a repeat of the projection on top of `13832c1`.
 The solver spent the remaining allowance tightening bounds. Neither fixed
 case reached 5%. The distributed cases still had no verified schedule.
+
+## Can the distributed forebay accept the proposed commitments?
+
+Run `check_gap CASE.json cold 15 0.05` on the weekly and fortnight distributed
+cases from [the comparison script](testing.md#comparing-solvers). At
+`359a2ae` both masters shut down A and B in hour one. The downstream
+machine has one constant discharge for that hour. This single hour proves
+the incompatibility without relying on the nonlinear solver.
+
+With hourly junction projection, the pre-horizon releases of 10 and 5 m³/s
+give mean arrivals of 2.5 and 10/3 m³/s. The next reach mixes one quarter
+of the previous 15 m³/s with three quarters of their sum. Its mean arrival
+is 8.125 m³/s. The two final reaches split that rate 60/40 and spread it
+over one and 2.5 hours. The total rate entering the forebay at time
+`t` hours is therefore `15 − 5.225 t` during hour one.
+
+Integration gives `V(½) = (V(0) + V(1))/2 + 2351.25` in m³. The unknown
+downstream discharge cancels. With 500 m³ initially and 1,000 m³ capacity,
+even allowing the same excursion on both sides requires at least
+`(250 + 2351.25 − 1000)/1.5 = 1067.5` m³ of slack.
+
+For a separate numerical check, fix each commitment and allow the full
+running discharge interval in each hour. Minimize nonnegative slack on
+both storage bounds at every forebay vertex, imposing only the affine
+routed water balance and the initial volume. Dropping power, upstream
+storage and pressure restrictions makes this a necessary-condition test.
+HiGHS found zero slack on both hourly grids and 1,067.5 m³ on both first
+refinements (508 and 1,228 cells). With a midpoint observation the new
+assignments passed those two linear tests. Finer transport changes the
+arrival law. Neither relaxed feasible point establishes a verified plan.
+
+The one-hour test `delayed_arrival_forces_generation_only_when_the_forebay_is_too_small`
+isolates the decision under a uniform delay and checks the optimal value
+against the analytical solution on both sides of the shutdown threshold.

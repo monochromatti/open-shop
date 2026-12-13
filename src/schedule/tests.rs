@@ -1523,24 +1523,38 @@ fn delayed_arrival_forces_generation_only_when_the_forebay_is_too_small() {
     // History supplies 5 m³/s in the first half-hour. With the upper unit
     // off, the second half is dry. An empty forebay needs at least 4500 m³
     // to pass this wave at constant discharge. Equality permits shutdown.
-    for (capacity, upstream, downstream) in [(1000., 5., 17000. / 3600.), (4500., 0., 2.5)] {
-        let forebay = &mut case.system.reservoirs[1];
-        forebay.initial_storage = 0.;
-        forebay.storage.max = capacity;
-        let mut problem = SchedulingProblem::new(&case).unwrap();
-        let options = SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        };
-        let result = problem.solve_with_gap(&options, 1e-5).unwrap();
-        let exact = -100. * 0.00981 * 0.9 * (40. * upstream + 30. * downstream);
-        assert_eq!(result.schedule.commitment[0][0], upstream > 0.);
-        assert!((result.schedule.objective - exact).abs() < 1e-4);
-        assert!(result.bound.upper_bound >= exact - 1e-5);
-        let (fine, error) = problem
-            .validate_replay(&result.schedule, &options.time_accuracy)
-            .unwrap();
-        assert!(fine.validation.feasible && error.converged());
+    // Uniform travel times on [0,1] instead give a linear arrival ramp.
+    // With shutdown the volume is 9000 t (1-t), peaking at 2250 m³.
+    for (transport, threshold) in [
+        (crate::RiverTransport::Fixed { delay: 0.5 }, 4500.),
+        (
+            crate::RiverTransport::Distributed {
+                curves: vec![crate::DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
+            },
+            2250.,
+        ),
+    ] {
+        case.system.rivers[0].transport = transport;
+        for (capacity, upstream, downstream) in [(1000., 5., 17000. / 3600.), (threshold, 0., 2.5)]
+        {
+            let forebay = &mut case.system.reservoirs[1];
+            forebay.initial_storage = 0.;
+            forebay.storage.max = capacity;
+            let mut problem = SchedulingProblem::new(&case).unwrap();
+            let options = SolveOptions {
+                time_limit: 3.,
+                ..Default::default()
+            };
+            let result = problem.solve_with_gap(&options, 1e-5).unwrap();
+            let exact = -100. * 0.00981 * 0.9 * (40. * upstream + 30. * downstream);
+            assert_eq!(result.schedule.commitment[0][0], upstream > 0.);
+            assert!((result.schedule.objective - exact).abs() < 1e-4);
+            assert!(result.bound.upper_bound >= exact - 1e-5);
+            let (fine, error) = problem
+                .validate_replay(&result.schedule, &options.time_accuracy)
+                .unwrap();
+            assert!(fine.validation.feasible && error.converged());
+        }
     }
 }
 
