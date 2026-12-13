@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub(super) enum ReplayMode {
     Refine,
-    /// A shorter step is available when the finer water plan violates a limit.
-    Backtrack,
+    /// Return to the caller to change controls when finer replay violates a limit.
+    UntilViolation,
 }
 
 /// Accuracy of hydraulic time integration. Volumes are m³ and levels metres.
@@ -551,7 +551,9 @@ impl PreparedProblem<'_> {
                 };
             let converged = error.converged();
             schedule.time_error = Some(error);
-            if converged || (matches!(mode, ReplayMode::Backtrack) && !fine.validation.feasible) {
+            if converged
+                || (matches!(mode, ReplayMode::UntilViolation) && !fine.validation.feasible)
+            {
                 schedule.validation.feasible &= fine.validation.feasible;
                 return Ok(schedule);
             }

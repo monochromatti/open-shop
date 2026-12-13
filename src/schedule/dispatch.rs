@@ -40,11 +40,14 @@ impl PreparedProblem<'_> {
             }
             Err(error) => return Err(error),
         };
-        let mut physical = self.resolve_controls(
+        // If replay exposes a limit violation, let dispatch change the flows.
+        // Repeatedly subdividing a fixed water plan cannot repair an excursion.
+        let mut physical = self.integrate_controls(
             physical,
             controls,
             &options.time_accuracy,
             Deadline::after(started, options.time_limit * 0.5),
+            super::refinement::ReplayMode::UntilViolation,
         )?;
         let start = Proposal::from_schedule(self, &physical)?;
         let mut budget = options.clone();

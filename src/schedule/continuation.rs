@@ -253,7 +253,7 @@ impl PreparedProblem<'_> {
                     &controls,
                     &options.time_accuracy,
                     deadline,
-                    super::refinement::ReplayMode::Backtrack,
+                    super::refinement::ReplayMode::UntilViolation,
                 )
                 && s.validation.feasible
                 && s.objective > base.objective
