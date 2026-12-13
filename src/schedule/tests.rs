@@ -1460,6 +1460,47 @@ fn delayed_forebay_case() -> ScheduleCase {
 }
 
 #[test]
+fn delayed_arrival_forces_generation_only_when_the_forebay_is_too_small() {
+    let mut case = delayed_forebay_case();
+    case.grid = vec![0., 1.];
+    case.prices = vec![-100.];
+    case.commitment.clear();
+    case.system.units[1].flow.min = 2.5;
+    case.system.units[1].power.min = 0.;
+    for (lake, elevation) in case.system.reservoirs.iter_mut().zip([100., 50.]) {
+        lake.water_value = 0.;
+        lake.level = StorageCurve::Polynomial {
+            reference_volume: 0.,
+            elevation,
+            slope: 0.,
+            curvature: 0.,
+        };
+    }
+    // History supplies 5 m³/s in the first half-hour. With the upper unit
+    // off, the second half is dry. An empty forebay needs at least 4500 m³
+    // to pass this wave at constant discharge. Equality permits shutdown.
+    for (capacity, upstream, downstream) in [(1000., 5., 17000. / 3600.), (4500., 0., 2.5)] {
+        let forebay = &mut case.system.reservoirs[1];
+        forebay.initial_storage = 0.;
+        forebay.storage.max = capacity;
+        let mut problem = SchedulingProblem::new(&case).unwrap();
+        let options = SolveOptions {
+            time_limit: 3.,
+            ..Default::default()
+        };
+        let result = problem.solve_with_gap(&options, 1e-5).unwrap();
+        let exact = -100. * 0.00981 * 0.9 * (40. * upstream + 30. * downstream);
+        assert_eq!(result.schedule.commitment[0][0], upstream > 0.);
+        assert!((result.schedule.objective - exact).abs() < 1e-4);
+        assert!(result.bound.upper_bound >= exact - 1e-5);
+        let (fine, error) = problem
+            .validate_replay(&result.schedule, &options.time_accuracy)
+            .unwrap();
+        assert!(fine.validation.feasible && error.converged());
+    }
+}
+
+#[test]
 fn delayed_outfall_optimization_respects_small_reservoir_between_control_times() {
     let case = delayed_forebay_case();
     let result = solve(&case, &SolveOptions::default()).unwrap();

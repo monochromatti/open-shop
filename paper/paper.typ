@@ -1883,6 +1883,32 @@ tightens the coefficient bound. Taking the maximum across all cells gives one
 intercept valid over the full running domain. The physical power equation
 still determines generation in the nonlinear model.
 
+=== Storage changes from delayed arrivals
+
+A small forebay may rule out a switch even when the endpoint volumes alone
+allow it. Take three consecutive routing vertices $a < b < c$ in one
+hydraulic step. Write $theta = (b-a)/(c-a)$ and let $R$ be the reservoir's
+physical storage range. The middle volume and the chord joining the outer
+volumes both lie in the same storage interval. Hence
+
+$ -R <= D = V_b - (1-theta) V_a - theta V_c <= R. $
+
+This difference annihilates every affine function of time, including
+the interpolation of the hydraulic endpoint volumes. Applying it to the
+routing corrections alone gives $D = d_0 + sum_k w_k q_k$. For a machine
+with commitment $u_k$, discharge lies in $[L_k u_k, U_k u_k]$. For other
+flows use their unconditional bounds and set $u_k = 1$. A necessary
+condition for the attainable interval to intersect $[-R,R]$ is
+
+$ d_0 + sum_k min(w_k L_k, w_k U_k) u_k <= R, quad
+  d_0 + sum_k max(w_k L_k, w_k U_k) u_k >= -R. $
+
+These redundant inequalities expose implications to integer presolve.
+The original volume constraints still enforce the joint flow restrictions.
+For example, with two half-hour arrivals at rates $q_1$ and $q_2$ in
+cubic metres per second, $D = 900 (q_1 - q_2)$ cubic metres. A drop
+from five to zero requires at least 4500 cubic metres of usable storage.
+
 === Reservoir drawdown in the linear master
 
 Let $H$ be the mean supply reservoir level in a hydraulic step, with

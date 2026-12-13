@@ -202,3 +202,37 @@ process startup. Peak resident memory is from Linux `wait4`.
 Both versions supplied integer controls. Neither obtained a verified
 schedule. The weekly and fortnight upper bounds were unchanged at
 691,853 and 1,237,550 respectively. The allowance remains cooperative.
+
+## How much water does a switch require?
+
+A delayed change in turbine discharge can fill a small downstream reservoir
+between two hourly observations. Subtracting the chord through two outer
+storage observations gives a bound on the middle observation that depends
+only on routed flow. The paper derives the resulting commitment inequalities
+in “Storage changes from delayed arrivals”.
+
+Run `check_gap CASE.json cold 15 0.05` on the fixed cascade from
+[the comparison script](testing.md#comparing-solvers). These are individual
+Linux runs with SCIP 10.0.2, Rust 1.98.1 and the optimized development
+profile without application debug symbols. Times are seconds from the
+start of search to the first physically verified schedule. Objectives
+and bounds are the final values, rounded to whole currency units.
+
+| Hours | Added inequalities | First verified (s) | Objective | Upper bound | Gap |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 168 | None | 10.97 | 435,474 | 528,015 | 21.25% |
+| 168 | Flow | 0.33 | 435,532 | 486,228 | 11.64% |
+| 168 | Commitment | 0.17 | 435,532 | 463,277 | 6.37% |
+| 336 | None | — | — | — | — |
+| 336 | Flow | 0.84 | 751,909 | 858,040 | 14.12% |
+| 336 | Commitment | 0.47 | 751,910 | 858,040 | 14.12% |
+
+The original fortnight run did not supply controls within the allowance.
+For the week, the first SCIP model went from 334 binary variables after
+presolve to two with either formulation. Enforcing the chord bound directly
+on flows left 1,793 rows. Projecting the discharge intervals onto the
+commitment decisions left 1,461. In the paired prototype comparison at
+`caec5b4`, the projection first verified the week and fortnight in 0.19 and
+0.37 seconds. The table uses a repeat of the projection on top of `13832c1`.
+The solver spent the remaining allowance tightening bounds. Neither fixed
+case reached 5%. The distributed cases still had no verified schedule.
