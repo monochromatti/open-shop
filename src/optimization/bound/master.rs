@@ -394,6 +394,56 @@ impl<'m> Master<'m> {
         Ok(())
     }
 
+    /// Project the change in arrival rate onto unit commitments. The original
+    /// volume constraints remain in force for the actual flow decisions.
+    fn constrain_storage_swings(
+        &self,
+        problem: &PreparedProblem<'_>,
+        model: &'m Model,
+        path: &[(f64, crate::numerics::LinearForm)],
+        capacity: f64,
+    ) {
+        let mesh = &problem.mesh;
+        let nt = mesh.dt.len();
+        let units = &problem.data.operating.units;
+        for [(a, left), (b, middle), (c, right)] in path.array_windows() {
+            // Subtract the chord through the outer volumes. This cancels
+            // all held local rates and both hydraulic endpoint variables.
+            let fraction = (b - a) / (c - a);
+            let mut deviation = middle.clone();
+            deviation.add_scaled(left, fraction - 1.);
+            deviation.add_scaled(right, -fraction);
+            let domain = deviation.bounds(&self.column_bounds);
+            if domain.min >= -capacity && domain.max <= capacity {
+                continue;
+            }
+
+            // Enclose the deviation conditional on which machines run.
+            // Unit columns are first, with one row per common hydraulic step.
+            let mut lower = self.zero + deviation.constant;
+            let mut upper = lower;
+            for (&k, &weight) in &deviation.coefficients {
+                let (active, flow) = if let Some(unit) = units.get(k / nt) {
+                    let j = mesh.interval[k % nt];
+                    (self.zero + self.on[[k / nt, j]], unit[j].flow)
+                } else {
+                    (self.zero + 1., self.column_bounds[k])
+                };
+                let lo = weight * flow.min;
+                let hi = weight * flow.max;
+                lower = lower + active * lo.min(hi);
+                upper = upper + active * lo.max(hi);
+            }
+            // The conditional interval must intersect [-capacity, capacity].
+            if domain.max > capacity {
+                constraint!(model, lower / capacity <= 1.);
+            }
+            if domain.min < -capacity {
+                constraint!(model, upper / capacity >= -1.);
+            }
+        }
+    }
+
     pub fn water_balance(
         &self,
         problem: &PreparedProblem<'_>,
@@ -461,6 +511,12 @@ impl<'m> Master<'m> {
                     constraint!(model, change == net + (river + inflow) / flow_scale);
                     let volume = &system.reservoirs[node].storage;
                     let bounds = operating.reservoirs[node].interval_storage[mesh.interval[t]];
+                    self.constrain_storage_swings(
+                        problem,
+                        model,
+                        &routing.storage_shape[node][t],
+                        range,
+                    );
                     for (fraction, correction) in &routing.storage_shape[node][t] {
                         if *fraction > 0. && *fraction < 1. {
                             let state = storage[[node, t]] * (1. - fraction)
