@@ -59,17 +59,12 @@ impl PreparedProblem<'_> {
         }
         let mut best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
             reference.take()
-        } else if initial.is_none() {
-            self.continue_releases(options, initialization_deadline)
+        } else if initial.is_none() && self.can_plan_water() {
+            self.water_incumbent(options, started, &mut super::BoundedTimings::default())
+                .map(|(_, schedule)| schedule)
         } else {
             None
         };
-        if self.routing.has_dispersion
-            && let Some(s) = &best
-            && let Some(trial) = self.drawdown(s, options, initialization_deadline)
-        {
-            best = Some(trial);
-        }
         let mut excluded = Vec::new();
         let mut proposals = VecDeque::new();
         let mut dispatched = Vec::new();

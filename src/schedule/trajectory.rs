@@ -6,6 +6,9 @@ use crate::{
     numerics::time_grid::TimeDiscretization,
 };
 
+/// Water balance is checked as a discharge residual in m³/s.
+pub(super) const RECONSTRUCTION_TOLERANCE: f64 = 1e-7;
+
 /// Original-window quantities used by operating equations. Nonlinear physical
 /// laws are evaluated on hydraulic cells, before these averages are taken.
 struct OperatingValues {
@@ -465,6 +468,9 @@ fn validate(
             });
         }
     }
+    result.operating_limits = result
+        .operating_limits
+        .max(routing.paths.operating_residual(case, operating, &columns));
     for &e in &routing.outlets {
         let mesh = layout.outlet(e).unwrap();
         let river = &case.system.rivers[e];
@@ -1008,18 +1014,7 @@ impl PreparedProblem<'_> {
     /// The returned validation reports operating violations; reconstruction does
     /// not clip storage, heads, capacities or controls to make a schedule feasible.
     pub fn reconstruct(&self, controls: &Controls) -> Result<Schedule, Error> {
-        let deadline = Deadline::default();
-        let mut schedule = self.reconstruct_before(controls, deadline)?;
-        if self.routing.has_dispersion {
-            let paths =
-                self.routing
-                    .storage_paths(self.case(), &self.layout, &schedule, deadline)?;
-            let residual = self.storage_path_residual(&paths, &mut Vec::new());
-            schedule.validation.operating_limits =
-                schedule.validation.operating_limits.max(residual);
-            schedule.validation.feasible &= residual <= 1e-7;
-        }
-        Ok(schedule)
+        self.reconstruct_before(controls, Deadline::default())
     }
 
     pub(crate) fn reconstruct_before(
@@ -1110,17 +1105,29 @@ impl PreparedProblem<'_> {
             schedule,
             junctions,
             controls.reserve_capacity.as_ref(),
-            1e-7,
+            RECONSTRUCTION_TOLERANCE,
         )?;
         deadline.check()?;
         self.routing.complete_columns(&mut columns);
+        let paths = if self.routing.has_dispersion {
+            self.routing
+                .storage_paths(&self.layout, &physical, deadline)?
+        } else {
+            vec![]
+        };
+        let path_excess = if paths.is_empty() {
+            0.
+        } else {
+            self.storage_path_residual(&paths, &mut Vec::new())
+        };
         let points = self
             .operating_points
-            .with_level_crossings(self, &physical.storage, &columns);
+            .with_trajectory(self, &physical, &columns, &paths);
         let excess = points
             .as_ref()
             .unwrap_or(&self.operating_points)
-            .residual(self, &physical)?;
+            .residual(self, &physical)?
+            .max(path_excess);
         physical.validation.operating_limits = physical.validation.operating_limits.max(excess);
         physical.validation.feasible &= excess <= 1e-7;
         deadline.check()?;
@@ -1278,6 +1285,7 @@ mod tests {
                     water_value: 0.003,
                     history_grid: vec![-1., 0.],
                     history_release: vec![6.],
+                    history_bernstein: vec![],
                     law: RiverLaw::Controlled,
                     gate: Bounds::new(0., 1.),
                 }],

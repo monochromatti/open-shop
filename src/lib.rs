@@ -43,6 +43,7 @@ pub use river::history::{MinimumArrival, RiverReleaseHistory};
 pub use river::laws::{LevelFlowCurve, ReferenceLevel, RiverLaw};
 pub use river::operation::{ArrivalPolicy, RiverOperation};
 pub use river::transport::{DelayCurve, RiverTransport, TimeSide};
+pub use river::wave::RiverWave;
 pub use schedule::refinement::{TimeAccuracy, TimeIntegrationError};
 pub use schedule::solution::{Controls, HeadGuess, Schedule, Validation};
 pub use schedule::{BoundedOutcome, BoundedReport, BoundedTimings, SchedulingProblem};

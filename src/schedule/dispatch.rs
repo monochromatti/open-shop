@@ -383,7 +383,7 @@ impl PreparedProblem<'_> {
             if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
                 return Ok(best_feasible.or(best_trial).unwrap_or(result));
             }
-            let Some(refined) = points.with_violations(self, &result)? else {
+            let Some(refined) = points.with_violations(self, &result, deadline)? else {
                 return Ok(best_feasible.or(best_trial).unwrap_or(result));
             };
             points = refined;

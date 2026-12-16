@@ -686,6 +686,7 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
         water_value: 0.,
         history_grid: vec![],
         history_release: vec![],
+        history_bernstein: vec![],
     });
     let controls = crate::Controls {
         reserve_capacity: None,
@@ -1490,6 +1491,7 @@ fn delayed_forebay_case() -> ScheduleCase {
         water_value: 0.,
         history_grid: Vec::new(),
         history_release: Vec::new(),
+        history_bernstein: vec![],
     };
     river.history_grid = vec![-1., 0.];
     river.history_release = vec![5.];
@@ -2077,6 +2079,7 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
         water_value: 0.,
         history_grid: vec![-1., 0.],
         history_release: vec![0.],
+        history_bernstein: vec![],
     });
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions {
@@ -2157,6 +2160,31 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
 }
 
 #[test]
+fn expired_bounded_search_does_not_restart_the_clock_for_a_saved_plan() {
+    use std::time::{Duration, Instant};
+    let case = reservoir_case();
+    let mut session = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions {
+        time_limit: 2.,
+        ..Default::default()
+    };
+    let result = session.solve_with_gap(&options, 1e-5).unwrap();
+    let mut timings = super::BoundedTimings::default();
+    let expired = Instant::now() - Duration::from_secs(3);
+    assert!(matches!(
+        session.problem.solve_bounded_case(
+            Some(&result.schedule), &options, 1e-5, expired, &mut timings,
+        ),
+        Err(Error::Solver(message)) if message.contains("time allowance expired")
+    ));
+    assert_eq!(timings.bounding, Duration::ZERO);
+    assert_eq!(
+        session.schedule().unwrap().objective,
+        result.schedule.objective
+    );
+}
+
+#[test]
 fn interrupted_tightening_keeps_the_existing_case_bound() {
     use crate::optimization::bound::Search;
     use std::time::Duration;
@@ -2171,7 +2199,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         .on_mesh(&bound.hydraulic_grid, bound.transport_substeps)
         .unwrap();
     let schedule = &result.schedule;
-    // A zero native time allowance stops SCIP before the root LP.
+    // An expired allowance must not discard a prior same-grid bound.
     let interrupted = problem
         .solve_relaxation(
             Search::Tighten(schedule, bound.upper_bound),

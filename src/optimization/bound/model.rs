@@ -60,12 +60,81 @@ fn solver_options(
 }
 
 impl PreparedProblem<'_> {
+    /// A water-plan search on a restricted control partition, not an objective
+    /// bound. Only independent hydraulic reconstruction can accept its commands.
+    pub(crate) fn water_candidate(
+        &self,
+        cuts: &[usize],
+        warm: Option<&crate::Controls>,
+        allowance: f64,
+    ) -> Result<Option<crate::Controls>, Error> {
+        let started = Instant::now();
+        let deadline = crate::deadline::Deadline::after(started, allowance);
+        deadline.check()?;
+        let model = Model::new("affine river water plan");
+        let mut master = Master::new(self, &model);
+        let generation = master.commitment(self, &model, None)?;
+        master.routing(self, &model)?;
+        master.water_balance(self, &model, false)?;
+        master.candidate_controls(self, &model, cuts, warm)?;
+        self.observations
+            .constrain(&model, &master.columns, master.zero);
+        self.routing
+            .paths
+            .storage_control_points(&self.layout, deadline, |r, t, f, c| {
+                let domain = self.case().system.reservoirs[r].storage;
+                let scale = domain.max - domain.min;
+                let bounds =
+                    self.data.operating.reservoirs[r].interval_storage[self.mesh.interval[t]];
+                let storage = master.storage[[r, t]] * (1. - f)
+                    + master.storage[[r, t + 1]] * f
+                    + linear_expression(c, &master.columns, master.zero) / scale;
+                constraint!(model, storage >= (bounds.min - domain.min) / scale);
+                constraint!(model, storage <= (bounds.max - domain.min) / scale);
+            })?;
+        let mut value = linear_expression(&self.water_value, &master.columns, master.zero);
+        for (g, unit) in self.case().system.units.iter().enumerate() {
+            for (t, &j) in self.mesh.interval.iter().enumerate() {
+                let flow = self.data.operating.units[g][j].flow;
+                let q = (flow.min + flow.max) * 0.5;
+                if q <= 0. {
+                    continue;
+                }
+                let head = self.unit_head_bounds(g, j);
+                let nominal_conversion = unit.trial_power(q, (head.min + head.max) * 0.5) / q;
+                value = value
+                    + generation.flow[g][t]
+                        * (nominal_conversion
+                            * unit.mode.power_sign()
+                            * self.case().prices[j]
+                            * self.mesh.dt[t]);
+            }
+        }
+        objective!(model, Max, value / OBJECTIVE_SCALE);
+        deadline.check()?;
+        let remaining = allowance - started.elapsed().as_secs_f64();
+        if remaining <= 0. {
+            return Ok(None);
+        }
+        let options = ScipOptions::default()
+            .threads(1)
+            .verbose(false)
+            .mip_gap(0.05)
+            .real_param("numerics/feastol", 1e-9)
+            .time_limit(Duration::from_secs_f64(remaining));
+        let output = Scip::new()
+            .solve(&model, &options)
+            .map_err(|e| Error::Solver(e.to_string()))?;
+        master.controls(self, Search::Cold, &output, generation.reserve, None)
+    }
+
     pub(crate) fn solve_relaxation(
         &self,
         search: Search<'_>,
         allowance: Duration,
         max_relative_gap: f64,
     ) -> Result<Relaxation, Error> {
+        let started = Instant::now();
         let (feasible, scope) = match search {
             Search::Cold => (None, BoundScope::Case),
             Search::Tighten(plan, _) => (Some(plan.objective), BoundScope::Case),
@@ -82,7 +151,6 @@ impl PreparedProblem<'_> {
             _ => None,
         };
         let fixed_unit_commitment = fixed.as_deref();
-        let started = Instant::now();
         let mesh = &self.mesh;
         let system = &self.case().system;
         let operating = &self.data.operating;
@@ -93,7 +161,7 @@ impl PreparedProblem<'_> {
         let mut master = Master::new(self, &model);
         let generation = master.commitment(self, &model, fixed_unit_commitment)?;
         master.routing(self, &model)?;
-        let storage_domains = master.water_balance(self, &model)?;
+        let storage_domains = master.water_balance(self, &model, true)?;
         let mut value = generation.value;
         let zero = master.zero;
         let flow_scale = master.flow_scale;
@@ -171,11 +239,7 @@ impl PreparedProblem<'_> {
         {
             early = Some(early.map_or(bound, |prior| prior.min(bound)));
         }
-        let remaining = if feasible.is_some() {
-            allowance.saturating_sub(started.elapsed())
-        } else {
-            allowance
-        };
+        let remaining = allowance.saturating_sub(started.elapsed());
         if let (Some(upper_bound), Some(value)) = (early, feasible)
             && (remaining.is_zero() || relative_gap(upper_bound, value) <= max_relative_gap)
         {
@@ -184,6 +248,11 @@ impl PreparedProblem<'_> {
                 controls: None,
                 coupled_upper_bound: None,
             });
+        }
+        if remaining.is_zero() {
+            return Err(Error::Solver(
+                "time allowance expired before finding a finite objective bound".into(),
+            ));
         }
         let mut solver = Scip::new();
         let mut solve = |time_limit| {

@@ -403,6 +403,42 @@ impl<'m> Master<'m> {
         Ok(())
     }
 
+    /// Tie only outfall commands, and only within the current candidate blocks.
+    pub(super) fn candidate_controls(
+        &self,
+        problem: &PreparedProblem<'_>,
+        model: &Model,
+        cuts: &[usize],
+        warm: Option<&Controls>,
+    ) -> Result<(), Error> {
+        let nc = problem.mesh.cells.len();
+        for (g, outfall) in problem.data.topology.unit_outfalls.iter().enumerate() {
+            if outfall.is_some() {
+                for w in cuts.windows(2) {
+                    let first = w[0];
+                    for j in first + 1..w[1] {
+                        constraint!(model, self.on[[g, j]] == self.on[[g, first]]);
+                        constraint!(
+                            model,
+                            self.q[[g, problem.mesh.cells[j].start]]
+                                == self.q[[g, problem.mesh.cells[first].start]]
+                        );
+                    }
+                }
+            }
+            if let Some(warm) = warm {
+                for j in 0..nc {
+                    model.set_initial(self.on[[g, j]], f64::from(warm.commitment[g][j]))?;
+                    for t in problem.mesh.cells[j].clone() {
+                        model
+                            .set_initial(self.q[[g, t]], warm.unit_flow[g][j] / self.flow_scale)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Project the change in arrival rate onto unit commitments. The original
     /// volume constraints remain in force for the actual flow decisions.
     fn constrain_storage_swings(
@@ -457,6 +493,7 @@ impl<'m> Master<'m> {
         &self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
+        sample_interior_storage: bool,
     ) -> Result<relaxation::StorageDomains, Error> {
         let Self {
             storage,
@@ -518,6 +555,10 @@ impl<'m> Master<'m> {
                     let change = (storage[[node, t + 1]] - storage[[node, t]])
                         * (range / (3600. * mesh.dt[t]) / flow_scale);
                     constraint!(model, change == net + (river + inflow) / flow_scale);
+                    if !sample_interior_storage {
+                        // The candidate model supplies whole-path inequalities instead.
+                        continue;
+                    }
                     let volume = &system.reservoirs[node].storage;
                     let bounds = operating.reservoirs[node].interval_storage[mesh.interval[t]];
                     self.constrain_storage_swings(

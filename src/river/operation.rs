@@ -1,18 +1,14 @@
 //! Environmental arrival requirements on the represented release waves.
 //!
-//! Uniform delay bins produce piecewise-linear arrival rates. Their minima
-//! occur at shifted release edges and delay-bin edges; fixed delays also
-//! require both sides of a jump. The equations reuse the transport's reference
-//! fluxes, rather than introducing new water or independent mixing weights.
+//! The compiled rows observe the wave at fixed times. The final pointwise
+//! check also evaluates any stationary points between those observations.
 
 use crate::{
-    Bounds, Error, ScheduleCase,
+    Bounds, Error, RiverWave, ScheduleCase, TimeSide,
     numerics::LinearForm,
-    operation::data::OperatingData,
-    operation::flow_requirements::FlowRow,
-    river::transport::{Observation, TimeSide},
-    river::{ReleaseSeries, transport_series},
+    operation::{data::OperatingData, flow_requirements::FlowRow},
 };
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -134,22 +130,13 @@ pub(crate) fn arrival_limits(
     case: &ScheduleCase,
     operating: &OperatingData,
     river: usize,
-    release: (&ReleaseSeries, &[Vec<LinearForm>]),
-    history: (&ReleaseSeries, &[Vec<LinearForm>]),
+    wave: &RiverWave,
 ) -> Vec<FlowRow> {
     let r = &case.system.rivers[river];
     let minimum = &operating.river_min_arrival[river];
     if minimum.iter().all(|q| *q == 0.) {
         return vec![];
     }
-    let observed = |observation| {
-        let mut value = transport_series(&r.transport, release.0, release.1, observation);
-        value.add_scaled(
-            &transport_series(&r.transport, history.0, history.1, observation),
-            1.,
-        );
-        value
-    };
     let nt = case.prices.len();
     let (start, end) = (case.grid[0], case.grid[nt]);
     let mut rows = vec![];
@@ -179,32 +166,20 @@ pub(crate) fn arrival_limits(
                     })
                     .sum();
                 add(
-                    observed(Observation::Arrival(w[0], w[1])).scaled(1. / (w[1] - w[0])),
+                    wave.integral(w[0], w[1]).scaled(1. / (w[1] - w[0])),
                     required,
                 );
             }
         }
         ArrivalPolicy::Pointwise => {
-            let delays = match &r.transport {
-                crate::RiverTransport::Fixed { delay } => vec![*delay],
-                crate::RiverTransport::Distributed { curves } => curves
-                    .iter()
-                    .flat_map(|c| c.edges().iter().copied())
-                    .collect(),
-            };
-            // Include control edges even when no arrival changes there: an
-            // environmental minimum itself can change at that time.
             let mut knots = case.grid.clone();
-            for &t in release.0.grid.iter().chain(&history.0.grid) {
-                for &delay in &delays {
-                    let time = t + delay;
-                    if start <= time && time <= end {
-                        knots.push(time);
-                    }
-                }
-            }
-            knots.sort_by(f64::total_cmp);
-            knots.dedup();
+            knots.extend(
+                wave.knots()
+                    .iter()
+                    .copied()
+                    .filter(|t| start < *t && *t < end),
+            );
+            super::order_times(&mut knots);
             for time in knots {
                 for side in [TimeSide::Left, TimeSide::Right] {
                     if (time == start && matches!(side, TimeSide::Left))
@@ -220,7 +195,7 @@ pub(crate) fn arrival_limits(
                         })
                         .saturating_sub(1)
                         .min(nt - 1);
-                    add(observed(Observation::Point(time, side)), minimum[t]);
+                    add(wave.form_at(time, side), minimum[t]);
                 }
             }
         }

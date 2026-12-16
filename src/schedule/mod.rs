@@ -2,7 +2,6 @@
 
 mod bounded;
 pub use bounded::{BoundedOutcome, BoundedReport, BoundedTimings};
-mod continuation;
 mod dispatch;
 pub(crate) mod refinement;
 mod restart;
@@ -83,7 +82,6 @@ impl<'a> SchedulingProblem<'a> {
             self.schedule(),
             options,
             max_relative_gap,
-            std::time::Duration::from_secs_f64(options.time_limit),
             started,
             &mut timings,
         )?;
@@ -96,10 +94,10 @@ impl<'a> SchedulingProblem<'a> {
     /// The gap applies only to the returned common hydraulic grid. It is
     /// (upper bound - verified value) / max(1, |verified value|).
     ///
-    /// Uses the current verified schedule if present. Otherwise starts
-    /// directly from the full-grid relaxation. SCIP and dispatch share
-    /// the time limit in `options`.
-    /// Large spatial models may take additional time and memory to build.
+    /// Uses the current verified schedule if present. On affine outfall
+    /// networks, a cold search first tries water plans with blocks of shared
+    /// commands. Reconstruction, replay, bounding and dispatch share the
+    /// cooperative time limit in `options`.
     pub fn solve_with_gap(
         &mut self,
         options: &SolveOptions,

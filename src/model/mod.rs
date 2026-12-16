@@ -608,6 +608,10 @@ pub struct River {
     pub history_grid: Vec<f64>,
     #[serde(default)]
     pub history_release: Vec<f64>,
+    /// Optional polynomial rates on the historical intervals, in the
+    /// Bernstein basis. When supplied, `history_release` contains their means.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_bernstein: Vec<Vec<f64>>,
 }
 
 fn gate_range() -> Bounds {
@@ -627,8 +631,9 @@ pub struct ScheduleCase {
     pub soft_constraints: Vec<crate::SoftConstraint>,
     #[serde(default)]
     pub flow_requirements: Vec<crate::FlowRequirement>,
-    /// Initial transport subdivisions per junction cell or reservoir operating interval.
-    /// Further refinement is automatic; this is not an independent time grid.
+    /// Initial subdivisions per operating interval where a flow-dependent
+    /// reach needs held release rates. The solver refines this projection
+    /// independently of the hydraulic grid.
     #[serde(default = "default_transport_substeps")]
     pub transport_substeps: usize,
     #[serde(default)]

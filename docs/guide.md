@@ -113,8 +113,9 @@ let schedule = result.schedule;
 The second argument is a fraction. A value of 0.05 requires a 5% gap or
 better, measured as `(upper_bound - feasible_value) / max(1, abs(feasible_value))`.
 The solver checks this condition after reconstruction and finer replay.
-An error leaves the saved plan unchanged. The limit is cooperative.
-Model construction, native solver calls and verification can add time.
+An error leaves the saved plan unchanged. Common-grid reconstruction, finer
+replay, model construction and the solver share one allowance. The limit is
+cooperative: model translation and native solver calls may finish after it.
 
 Use `problem.bounded_report(&options, 0.05)?` to inspect the same search
 without saving anything. Match on `report.outcome`.
@@ -134,21 +135,26 @@ Invalid inputs, failed solver calls and absence of any finite upper bound
 still return errors. The report times start at the search, after case preparation.
 `timings.first_verified` includes revalidation of an existing plan on a warm
 start and is absent if no plan was verified. `timings.bounding` includes
-model construction and any later bound tightening.
+model construction and any later bound tightening. `water_planning` measures
+candidate construction and local replay for affine outfall networks.
+`reconstruction` and `replay` measure common-grid preparation and verification,
+and `dispatch` measures adaptive continuous recovery including its own checks.
 
-The bounded search keeps all operating intervals and disables SCIP primal
-heuristics. It rechecks an existing plan on the common grid. From a cold
-start, branch and bound supplies integer decisions. The compact model can
-recover controlled river openings from net withdrawals. Selectable tunnel
-positions and variable gates with nonlinear outlet laws require the
-spatial model to determine their commands.
+The case-wide bound keeps all operating intervals. It rechecks an existing
+plan on the common grid. For affine outfall networks the cold search first
+looks for water plans with blocks of shared outfall commands. The solver chooses
+these commands without historical targets, then releases the shared-command
+constraints as time permits. Only plans that pass reconstruction and finer
+replay can be used with a bound. Without a verified water plan, branch and
+bound can still supply initial decisions. The compact model can recover
+controlled river openings from net withdrawals.
+Selectable tunnel positions and variable gates with nonlinear outlet laws
+require the spatial model to determine their commands.
 
-If the relaxed controls fail verification, continuous dispatch first
-minimizes the time-weighted squared changes in flow subject to the physical
-constraints. If the gap remains open, it optimizes revenue with the same
-discrete decisions and checks the result again. The upper bound still covers
-all permitted commitments. A failure to find a plan within the allowance
-does not establish infeasibility.
+If the relaxed controls fail verification and time remains, continuous
+dispatch can restore feasibility and then optimize revenue with those discrete
+decisions. The upper bound still covers all permitted commitments. A failure
+to find a plan within the allowance does not establish infeasibility.
 
 The gap is numerical and applies only to the finite common grid.
 A loose upper bound alone says little about actual lost revenue.
@@ -419,22 +425,37 @@ through capacity, with the response interpolated between reference flows.
 
 Shared endpoint names define river junctions; outgoing reaches divide arrivals
 by prescribed allocation fractions. River cycles require an intervening
-reservoir. Fixed delays preserve arrival events; when dispersed arrivals enter
-another reach they are integrated into constant releases on the receiving
-partition. `transport_substeps` controls the initial quadrature resolution
-(default one). At river junctions this subdivides the receiving cells.
-At reservoirs the solver combines subdivisions of the operating intervals
-with local hydraulic boundaries and fixed-delay events. For a reservoir
-receiving dispersed arrivals the solver uses at least two subdivisions per
-operating interval. This lets the optimizer see storage changes at mid-interval
-even at the default setting. It also affects interpolation of reservoir levels.
-The additional observation leaves the control times unchanged. Refinement estimates
-transport and hydraulic accuracy separately.
+reservoir. Junctions add and split arrival waves without averaging. Fixed
+and flow-independent delays carry those waves through the next reach. A
+flow-dependent reach projects a varying inlet wave to held rates before
+applying its nonlinear release blend; it preserves jumps and integrates each
+cell's volume. `transport_substeps` is the initial number of subdivisions per
+operating interval for that local projection. It has no effect elsewhere.
+Hydraulic replay refines time steps and, only where projection is used, the
+transport subdivisions. River knots and storage extrema can be observed
+without adding a pressure state or changing a control interval.
 
 `arrival_volume` and `remaining_volume` evaluate transport in m³.
 `problem.river_release_history(&schedule, "Reach")` returns represented
 releases including history; its `arrival_rate(time, side)` and
 `minimum_arrival(start, end)` evaluate arrival windows and one-sided limits.
+
+For a separate calculation without averaging at river junctions, construct
+held releases with `RiverWave::from_releases`. Route the result through each
+reach with `routed(&transport)`, and merge or split waves with weighted
+`RiverWave::sum`. Query `rate(time, side)` in m³/s or `volume(start, end)` in
+m³. `window` can separate known releases before the horizon from computed
+arrivals after it. This API supports fixed delays and distributed travel
+with one flow-independent curve; it rejects flow-dependent curves. It
+computes transport only: it does not check plant or river operating limits.
+
+For known history, `history_grid` and `history_release` supply the times and
+held rates. Restart may also store `history_bernstein`: one row of polynomial
+rate coefficients (m³/s) per historical interval, with all rows of the same
+length. In that record `history_release` contains the interval means; routing
+uses the full recorded polynomial. A flow-dependent reach keeps held release
+history, because its blend was already evaluated on held cells. This preserves
+water in transit across a restart without re-averaging upstream waves.
 
 ## River operation
 
@@ -479,14 +500,11 @@ interpolate or redistribute control-interval arrival totals. A changing minimum
 is averaged over the same observation window.
 
 `ArrivalPolicy::Pointwise` enforces the instantaneous minimum throughout the
-horizon. Uniform delay bins give piecewise-linear arrival waves; constraints at
-every shifted release/delay edge suffice between knots. Fixed travel times
-preserve release jumps, so both sides are checked. The start uses its right
-limit and the end its left limit. A changing minimum uses the matching side
-of its own control boundary.
-
-For dispersed arrivals that pass through river junctions, these checks refer
-to the represented release series; replay estimates the projection error.
+horizon. The wave is checked at its knots and stationary points between
+knots, including both sides of a jump. The start uses its right limit and
+the end its left limit. A changing minimum uses the matching side of its
+own control boundary. Release capacities also inspect the inlet wave before
+any local projection.
 
 
 `Object::River(name)` also accepts `MinRelease`, a minimum upstream release in
