@@ -71,6 +71,7 @@ impl<'a> PreparedProblem<'a> {
         &self.data.case
     }
 
+    #[cfg(test)]
     pub fn on_mesh(&self, grid: &[f64], transport_substeps: usize) -> Result<Self, Error> {
         self.on_mesh_before(grid, transport_substeps, Deadline::default())
     }

@@ -166,6 +166,7 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
         gate: Bounds::new(0., 1.),
         history_grid: vec![-0.5, -0.25, 0.],
         history_release: vec![1., 0.],
+        history_bernstein: vec![],
     });
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);

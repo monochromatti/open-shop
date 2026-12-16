@@ -1245,7 +1245,7 @@ pub(crate) fn build_dispatch(
         problem,
         &m,
         &volumes,
-        &storage_paths,
+        &river_columns,
         &all_flow,
         &tailwater,
         controls,

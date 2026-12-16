@@ -29,8 +29,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .first_verified
         .map_or_else(|| "none".into(), |t| format!("{:.3}s", t.as_secs_f64()));
     let timing = format!(
-        "first_verified={first} bounding={:.3}s search={:.3}s elapsed={elapsed:.3}s",
+        "first_verified={first} bounding={:.3}s water_planning={:.3}s reconstruction={:.3}s replay={:.3}s dispatch={:.3}s search={:.3}s elapsed={elapsed:.3}s",
         report.timings.bounding.as_secs_f64(),
+        report.timings.water_planning.as_secs_f64(),
+        report.timings.reconstruction.as_secs_f64(),
+        report.timings.replay.as_secs_f64(),
+        report.timings.dispatch.as_secs_f64(),
         report.timings.elapsed.as_secs_f64()
     );
     match report.outcome {

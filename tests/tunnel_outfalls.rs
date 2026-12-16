@@ -45,6 +45,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 gate: Bounds::new(0., 1.),
                 history_grid: vec![],
                 history_release: vec![],
+                history_bernstein: vec![],
             }],
             ..Default::default()
         },

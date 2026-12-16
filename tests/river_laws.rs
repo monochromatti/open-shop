@@ -30,6 +30,7 @@ fn river(source: &str, target: &str, law: RiverLaw) -> River {
         water_value: 0.,
         history_grid: vec![],
         history_release: vec![],
+        history_bernstein: vec![],
     }
 }
 fn case(reservoirs: Vec<Reservoir>, r: River) -> ScheduleCase {

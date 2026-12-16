@@ -80,6 +80,7 @@ impl TimeIntegrationError {
         coarse: &Schedule,
         fine: &Schedule,
         accuracy: &TimeAccuracy,
+        projected_transport: bool,
     ) -> Result<Self, Error> {
         use crate::numerics::time_grid::TimeDiscretization;
         let s = &case.system;
@@ -149,18 +150,30 @@ impl TimeIntegrationError {
             error.objective_difference
                 / (accuracy.relative_objective * coarse.objective.abs().max(1.)),
         );
-        error.normalized_max *= if case
-            .system
-            .rivers
-            .iter()
-            .all(|r| r.transport.fixed_delay().is_some())
-        {
-            4. / 3.
-        } else {
-            2.
-        };
+        error.normalized_max *= if projected_transport { 2. } else { 4. / 3. };
         Ok(error)
     }
+    fn include(&mut self, other: Self) {
+        for (out, values) in [
+            (&mut self.storage_difference, other.storage_difference),
+            (&mut self.level_difference, other.level_difference),
+            (
+                &mut self.river_storage_difference,
+                other.river_storage_difference,
+            ),
+            (
+                &mut self.arrival_volume_difference,
+                other.arrival_volume_difference,
+            ),
+        ] {
+            for (a, b) in out.iter_mut().zip(values) {
+                *a = a.max(b);
+            }
+        }
+        self.objective_difference = self.objective_difference.max(other.objective_difference);
+        self.normalized_max = self.normalized_max.max(other.normalized_max);
+    }
+
     pub fn converged(&self) -> bool {
         self.normalized_max.is_finite() && self.normalized_max <= 1.
     }
@@ -177,6 +190,7 @@ impl TimeRefinement {
         &self,
         layout: &crate::model::time_layout::HydraulicLayout,
         grids: &[Vec<f64>],
+        minimum_spacing: f64,
     ) -> Vec<Vec<f64>> {
         grids
             .iter()
@@ -188,11 +202,12 @@ impl TimeRefinement {
                         .iter()
                         .filter_map(|&(r, t)| (layout.component(r) == c).then_some(t))
                         .collect(),
+                    minimum_spacing,
                 )
             })
             .collect()
     }
-    fn event_grid(&self, grid: &[f64], mut events: Vec<f64>) -> Vec<f64> {
+    fn event_grid(&self, grid: &[f64], mut events: Vec<f64>, minimum_spacing: f64) -> Vec<f64> {
         let mut refined = grid.to_vec();
         events.sort_unstable_by(f64::total_cmp);
         let mut previous = f64::NEG_INFINITY;
@@ -201,7 +216,7 @@ impl TimeRefinement {
             if k == 0 || k == grid.len() {
                 continue;
             }
-            let tolerance = 64. * f64::EPSILON * time.abs().max(1.);
+            let tolerance = (64. * f64::EPSILON * time.abs().max(1.)).max(minimum_spacing);
             if time - grid[k - 1] > tolerance
                 && grid[k] - time > tolerance
                 && time - previous > tolerance
@@ -265,7 +280,7 @@ impl PreparedProblem<'_> {
     ) -> Result<f64, Error> {
         let paths = self
             .routing
-            .storage_paths(self.case(), &self.layout, schedule, deadline)?;
+            .storage_paths(&self.layout, schedule, deadline)?;
         let excess = self.storage_path_residual(&paths, events);
         for (r, path) in paths.iter().enumerate() {
             let reservoir = &self.case().system.reservoirs[r];
@@ -426,7 +441,19 @@ impl PreparedProblem<'_> {
         let old = coarse.time.component_grids();
         let mut substeps = coarse.transport_substeps;
         let mut grids = if let Some((fine, refinement)) = replay {
-            let events = refinement.event_grids(&self.layout, &old);
+            let minimum_spacing = {
+                // Two rounded endpoint volumes enter ΔV/(3600·Δt).
+                // Allow for both roundoff terms and a replay bisection.
+                let volume = self
+                    .case()
+                    .system
+                    .reservoirs
+                    .iter()
+                    .map(|r| r.storage.max.abs().max(r.storage.min.abs()))
+                    .fold(0., f64::max);
+                4. * f64::EPSILON * volume / (3600. * super::trajectory::RECONSTRUCTION_TOLERANCE)
+            };
+            let events = refinement.event_grids(&self.layout, &old, minimum_spacing);
             if events != old {
                 events
             } else if refinement.transport_defect > 1. {
@@ -642,18 +669,48 @@ impl PreparedProblem<'_> {
         let grids = schedule.time.component_grids();
         let fine_grids: Vec<_> = grids.iter().map(|g| bisect(g)).collect();
         let controls = self.held_controls(schedule, &mesh)?;
-        let (problem, mut replay) = self.reconstruct_refining(
+        let (mut problem, mut replay) = self.reconstruct_refining(
             &controls,
             fine_grids,
             schedule.transport_substeps,
             deadline,
         )?;
-        let mut error = TimeIntegrationError::between(self.case(), schedule, &replay, accuracy)?;
+        let mut error = TimeIntegrationError::between(
+            self.case(),
+            schedule,
+            &replay,
+            accuracy,
+            self.routing.has_projection,
+        )?;
         let mut refinement = TimeRefinement {
             hydraulic_defect: error.normalized_max,
             transport_defect: 0.,
             events: Vec::new(),
         };
+        if self.routing.has_projection {
+            // First compare hydraulic partitions at the original projection.
+            // Then compare projections on the finer hydraulic partition. The
+            // returned trajectory, not just the error estimate, uses both.
+            let (transport, transported) = self.reconstruct_refining(
+                &controls,
+                replay.time.component_grids(),
+                refine_transport(schedule.transport_substeps)?,
+                deadline,
+            )?;
+            let defect =
+                TimeIntegrationError::between(self.case(), &replay, &transported, accuracy, true)?;
+            refinement.transport_defect = defect.normalized_max;
+            error.include(defect);
+            error.include(TimeIntegrationError::between(
+                self.case(),
+                schedule,
+                &transported,
+                accuracy,
+                true,
+            )?);
+            problem = transport;
+            replay = transported;
+        }
         if self.routing.has_dispersion {
             let coarse = if self.layout.schedule_time(&self.data.topology) == schedule.time
                 && self.routing.transport_substeps == schedule.transport_substeps
@@ -671,59 +728,13 @@ impl PreparedProblem<'_> {
             )?;
             replay.validation.operating_limits = replay.validation.operating_limits.max(excess);
             replay.validation.feasible &= excess <= 1e-7;
-            // Isolate the quadrature error from hydraulic-state error.
-            let transport = self
-                .on_time_before(
-                    &schedule.time,
-                    refine_transport(schedule.transport_substeps)?,
-                    deadline,
-                )?
-                .reconstruct_before(&controls, deadline)?;
-            let mut transport_error =
-                TimeIntegrationError::between(self.case(), schedule, &transport, accuracy)?;
-            // Keep the independent transport projection difference separate
-            // from bound excursions on a storage path. Only the former can
-            // be reduced by changing transport quadrature.
-            refinement.transport_defect = transport_error.normalized_max;
             coarse.as_ref().unwrap_or(self).storage_path_error(
                 schedule,
                 accuracy,
-                &mut transport_error,
+                &mut error,
                 &mut refinement.events,
                 deadline,
             )?;
-            for (a, b) in error
-                .storage_difference
-                .iter_mut()
-                .zip(transport_error.storage_difference)
-            {
-                *a = a.max(b);
-            }
-            for (a, b) in error
-                .level_difference
-                .iter_mut()
-                .zip(transport_error.level_difference)
-            {
-                *a = a.max(b);
-            }
-            for (a, b) in error
-                .river_storage_difference
-                .iter_mut()
-                .zip(transport_error.river_storage_difference)
-            {
-                *a = a.max(b);
-            }
-            for (a, b) in error
-                .arrival_volume_difference
-                .iter_mut()
-                .zip(transport_error.arrival_volume_difference)
-            {
-                *a = a.max(b);
-            }
-            error.objective_difference = error
-                .objective_difference
-                .max(transport_error.objective_difference);
-            error.normalized_max = error.normalized_max.max(transport_error.normalized_max);
         }
         deadline.check()?;
         Ok((replay, error, refinement))
@@ -774,6 +785,7 @@ mod tests {
                 water_value: 0.,
                 history_grid: vec![],
                 history_release: vec![],
+                history_bernstein: vec![],
             }],
             ..Default::default()
         };

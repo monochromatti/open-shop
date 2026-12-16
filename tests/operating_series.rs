@@ -228,6 +228,7 @@ fn river_inflows_follow_their_original_release_intervals() {
         water_value: 0.,
         history_grid: vec![],
         history_release: vec![],
+        history_bernstein: vec![],
     });
     c.operations = vec![
         series(

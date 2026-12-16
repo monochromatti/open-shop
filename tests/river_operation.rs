@@ -32,6 +32,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 water_value: 0.,
                 history_grid: vec![-2., 0.],
                 history_release: vec![0.],
+                history_bernstein: vec![],
                 law: RiverLaw::Controlled,
                 gate: Bounds::new(0., 1.),
                 operation: RiverOperation {

@@ -129,14 +129,14 @@ impl OperatingPoint {
                 let grid = layout.node(r);
                 let t = grid.cell_at(time);
                 let f = ((time - grid.grid[t]) / grid.dt[t]).clamp(0., 1.);
-                let path = &row[t];
-                let j = path
-                    .partition_point(|v| v.0 <= f)
-                    .saturating_sub(1)
-                    .min(path.len() - 2);
-                let w = (f - path[j].0) / (path[j + 1].0 - path[j].0);
-                let mut correction = path[j].1.clone().scaled(1. - w);
-                correction.add_scaled(&path[j + 1].1, w);
+                let correction = match row[t].binary_search_by(|(x, _)| x.total_cmp(&f)) {
+                    Ok(j) => row[t][j].1.clone(),
+                    Err(_) => {
+                        routing
+                            .paths
+                            .storage_correction(r, grid.grid[t], grid.grid[t + 1], time)
+                    }
+                };
                 (t, f, correction)
             })
             .collect::<Vec<_>>()
@@ -322,17 +322,56 @@ impl OperatingPoints {
         self.with_events(p, events)
     }
 
+    /// Pressure observations at the extrema of the reconstructed water path.
+    /// Moving an observation does not insert a hydraulic vertex or change
+    /// the transport grid.
+    pub fn with_trajectory(
+        &self,
+        p: &PreparedProblem<'_>,
+        schedule: &Schedule,
+        columns: &[f64],
+        paths: &[crate::river::StoragePath],
+    ) -> Option<Self> {
+        let crossings = self.with_level_crossings(p, &schedule.storage, columns);
+        if paths.is_empty() {
+            return crossings;
+        }
+        let mut events = vec![Vec::new(); p.mesh.dt.len()];
+        for (r, path) in paths.iter().enumerate() {
+            let grid = &p.layout.node(r).grid;
+            for (cell, w) in path.cells.iter().zip(grid.windows(2)) {
+                for time in [cell.minimum.0, cell.maximum.0] {
+                    if w[0] < time && time < w[1] {
+                        let t = p.mesh.cell_at(time);
+                        events[t].push((
+                            ((time - p.mesh.grid[t]) / p.mesh.dt[t]).clamp(0., 1.),
+                            p.layout.component(r),
+                        ));
+                    }
+                }
+            }
+        }
+        let full = crossings.as_ref().unwrap_or(self);
+        full.with_events(p, events).or(crossings)
+    }
+
     // Add the observations at which restrictions were violated. The complete
     // set belongs to reconstruction; the NLP only needs the enforced subset.
     pub fn with_violations(
         &self,
         p: &PreparedProblem<'_>,
         schedule: &Schedule,
+        deadline: crate::deadline::Deadline,
     ) -> Result<Option<Self>, Error> {
         let columns = observation_columns(p, schedule);
+        let paths = if p.routing.has_dispersion {
+            p.routing.storage_paths(&p.layout, schedule, deadline)?
+        } else {
+            vec![]
+        };
         let crossings = p
             .operating_points
-            .with_level_crossings(p, &schedule.storage, &columns);
+            .with_trajectory(p, schedule, &columns, &paths);
         let full = crossings.as_ref().unwrap_or(&p.operating_points);
         let residuals = match full.residuals(p, schedule, &columns) {
             Ok(residuals) => residuals,
@@ -476,7 +515,7 @@ impl OperatingPoints {
         p: &PreparedProblem<'_>,
         m: &Model,
         storage: &[Vec<Expr<'_>>],
-        storage_paths: &[Vec<Vec<(f64, Expr<'_>)>>],
+        river_columns: &[Expr<'_>],
         flow: &[Vec<Expr<'_>>],
         tailwater: &[Vec<Expr<'_>>],
         controls: &crate::optimization::commitment::DiscreteControls,
@@ -769,14 +808,10 @@ impl OperatingPoints {
                     head[r] = mzero + reservoir.level.trial_level(reservoir.initial_storage);
                     continue;
                 }
-                let (cell, f, _) = &point.storage[r];
-                let path = &storage_paths[r][*cell];
-                let j = path
-                    .partition_point(|v| v.0 <= *f)
-                    .saturating_sub(1)
-                    .min(path.len() - 2);
-                let w = (*f - path[j].0) / (path[j + 1].0 - path[j].0);
-                let volume = path[j].1 * (1. - w) + path[j + 1].1 * w;
+                let (cell, f, correction) = &point.storage[r];
+                let volume = storage[r][*cell] * (1. - *f)
+                    + storage[r][*cell + 1] * *f
+                    + nlp::linear_expression(correction, river_columns, mzero);
                 if let crate::StorageCurve::Polynomial {
                     reference_volume,
                     elevation,

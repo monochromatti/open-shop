@@ -1,0 +1,592 @@
+//! Affine river chains. The operating grid holds the commands; river knots
+//! do not insert hydraulic states or create new control decisions.
+
+use super::{DischargeColumns, ReleaseSeries, Routing, StorageCell, StoragePath, order_times};
+use crate::{
+    Error, RiverTransport, RiverWave, Schedule, ScheduleCase,
+    deadline::Deadline,
+    model::{Topology, time_layout::HydraulicLayout},
+    numerics::LinearForm,
+    operation::data::OperatingData,
+};
+
+pub(crate) struct RiverPaths {
+    /// Emissions including recorded history.
+    pub(super) release: Vec<RiverWave>,
+    pub(super) arrival: Vec<RiverWave>,
+    /// Inlet wave before a flow-dependent response projects it to held rates.
+    inlet: Vec<Option<RiverWave>>,
+    reservoir: Vec<Option<RiverWave>>,
+    pub(crate) longest_delay: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build(
+    case: &ScheduleCase,
+    topology: &Topology,
+    operating: &OperatingData,
+    layout: &HydraulicLayout,
+    columns: DischargeColumns,
+    outlets: Vec<usize>,
+    outlet_index: &[Option<usize>],
+    upstream: &[Vec<usize>],
+    order: &[usize],
+    transport_substeps: usize,
+    deadline: Deadline,
+) -> Result<Routing, Error> {
+    let system = &case.system;
+    let start = case.grid[0];
+    let end = *case.grid.last().unwrap();
+    let n = system.rivers.len();
+    let mut routed: Vec<Option<RiverWave>> = vec![None; n];
+    let mut waves: Vec<Option<RiverWave>> = vec![None; n];
+    let mut inlet = vec![None; n];
+    let mut releases = vec![
+        ReleaseSeries {
+            grid: vec![],
+            rates: vec![]
+        };
+        n
+    ];
+    let mut arrivals = vec![vec![]; n];
+    let mut inventory = vec![vec![]; n];
+    let mut arrival_limits = vec![];
+    let mut transfers = vec![];
+    let mut has_projection = false;
+    let mut delay = vec![0_f64; n];
+    for &i in order {
+        deadline.check()?;
+        let reach = &system.rivers[i];
+        let duration = match &reach.transport {
+            RiverTransport::Fixed { delay } => *delay,
+            RiverTransport::Distributed { curves } => curves
+                .iter()
+                .map(|curve| *curve.edges().last().unwrap())
+                .fold(0., f64::max),
+        };
+        delay[i] = duration + upstream[i].iter().map(|&j| delay[j]).fold(0., f64::max);
+        let base = &layout.river_emission(i).grid;
+        let local = RiverWave::from_affine_releases(
+            base,
+            base.windows(2).map(|w| {
+                let t = layout.operating.cell_at(w[0]);
+                let mut q = LinearForm {
+                    constant: operating.river_inflow[i][t],
+                    ..Default::default()
+                };
+                if let Some(k) = outlet_index[i] {
+                    q.coefficients.insert(
+                        columns.outlets[k].start + layout.outlet(i).unwrap().cell_at(w[0]),
+                        1.,
+                    );
+                }
+                for (g, &outfall) in topology.unit_outfalls.iter().enumerate() {
+                    if outfall == Some(i) {
+                        let mesh = layout.unit_flow(g);
+                        let cell = if system.units[g].pump_characteristic.is_some() {
+                            mesh.cell_at(w[0])
+                        } else {
+                            mesh.cells[t].start
+                        };
+                        q.coefficients.insert(columns.units[g].start + cell, 1.);
+                    }
+                }
+                for (e, &outfall) in topology.tunnel_outfalls.iter().enumerate() {
+                    if outfall == Some(i) {
+                        q.coefficients.insert(
+                            columns.tunnels[e].start + layout.tunnel(e).cell_at(w[0]),
+                            1.,
+                        );
+                    }
+                }
+                q
+            }),
+        )?;
+        let inputs: Vec<_> = std::iter::once((1., &local))
+            .chain(
+                upstream[i]
+                    .iter()
+                    .map(|&j| (reach.allocation, routed[j].as_ref().unwrap())),
+            )
+            .collect();
+        let mut current = RiverWave::sum(&inputs)?.window(start, end)?;
+        let dependent =
+            matches!(&reach.transport, RiverTransport::Distributed { curves } if curves.len() > 1);
+        if dependent && current.varies_within_intervals() {
+            // The reference blend is nonlinear in instantaneous discharge.
+            // Hold it only here; other reaches carry the resulting wave.
+            let mut grid = super::quadrature_times(&case.grid, transport_substeps, deadline)?;
+            grid.extend(current.jumps());
+            order_times(&mut grid);
+            let held = RiverWave::from_affine_releases(
+                &grid,
+                grid.windows(2)
+                    .map(|w| current.integral(w[0], w[1]).scaled(1. / (w[1] - w[0]))),
+            )?;
+            inlet[i] = Some(current);
+            current = held;
+            has_projection = true;
+        }
+        // Each reach's recorded emissions take precedence before the horizon.
+        let history = RiverWave::history(reach)?;
+        let emitted = match &history {
+            Some(history) => RiverWave::sum(&[(1., history), (1., &current)])?,
+            None => current,
+        };
+        let (emitted, arrival, transit) = route(
+            emitted,
+            &reach.transport,
+            &layout.river_arrival(i).grid,
+            columns.len,
+            &mut transfers,
+            deadline,
+        )?;
+        let mesh = layout.river_arrival(i);
+        arrivals[i] = mesh
+            .grid
+            .windows(2)
+            .map(|w| arrival.integral(w[0], w[1]).scaled(1. / (w[1] - w[0])))
+            .collect();
+        inventory[i] = transit;
+        // Include the whole operating and reporting grids so release means
+        // can be used in interval accounting. They never drive another reach.
+        let mut grid = base.clone();
+        grid.extend_from_slice(&mesh.grid);
+        grid.extend_from_slice(interior_knots(&emitted, start, end));
+        order_times(&mut grid);
+        releases[i] = ReleaseSeries {
+            rates: grid
+                .windows(2)
+                .map(|w| emitted.integral(w[0], w[1]).scaled(1. / (w[1] - w[0])))
+                .collect(),
+            grid,
+        };
+        arrival_limits.extend(super::operation::arrival_limits(
+            case, operating, i, &arrival,
+        ));
+        waves[i] = Some(emitted);
+        routed[i] = Some(arrival);
+    }
+    let mut reservoir = Vec::new();
+    let mut reservoir_net = Vec::new();
+    let mut storage_shape = Vec::new();
+    for (r, lake) in system.reservoirs.iter().enumerate() {
+        deadline.check()?;
+        let inputs: Vec<_> = system
+            .rivers
+            .iter()
+            .enumerate()
+            .filter(|(_, reach)| reach.target == lake.name)
+            .map(|(i, _)| routed[i].as_ref().map(|wave| (1., wave)).unwrap())
+            .collect();
+        let wave = (!inputs.is_empty())
+            .then(|| RiverWave::sum(&inputs))
+            .transpose()?;
+        let mut net = Vec::new();
+        let mut path = Vec::new();
+        let varying = wave
+            .as_ref()
+            .is_some_and(RiverWave::varies_within_intervals);
+        for (t, w) in layout.node(r).grid.windows(2).enumerate() {
+            deadline.check()?;
+            let [a, b] = [w[0], w[1]];
+            let mean = wave.as_ref().map_or_else(LinearForm::default, |wave| {
+                wave.integral(a, b).scaled(1. / (b - a))
+            });
+            let mut observations = vec![(0., LinearForm::default())];
+            if let Some(wave) = &wave {
+                let mut left = a;
+                for right in interior_knots(wave, a, b).iter().copied().chain([b]) {
+                    for time in [left + 0.5 * (right - left), right]
+                        .into_iter()
+                        .skip(usize::from(!varying))
+                    {
+                        let f = (time - a) / (b - a);
+                        if observations.last().unwrap().0 < f && f < 1. {
+                            observations.push((f, correction(wave, &mean, a, time)));
+                        }
+                    }
+                    left = right;
+                }
+            }
+            observations.push((1., LinearForm::default()));
+            path.push(observations);
+            let mut rate = mean;
+            for &i in &outlets {
+                if system.rivers[i].source == lake.name {
+                    let k = outlet_index[i].unwrap();
+                    rate.add_scaled(&LinearForm::variable(columns.outlets[k].start + t, 1.), -1.);
+                }
+            }
+            net.push(rate);
+        }
+        reservoir.push(wave);
+        reservoir_net.push(net);
+        storage_shape.push(path);
+    }
+    let paths = RiverPaths {
+        release: waves.into_iter().map(Option::unwrap).collect(),
+        arrival: routed.into_iter().map(Option::unwrap).collect(),
+        inlet,
+        reservoir,
+        longest_delay: delay.into_iter().fold(0., f64::max),
+    };
+    let has_dispersion = system
+        .rivers
+        .iter()
+        .any(|r| r.transport.fixed_delay().is_none())
+        || paths.arrival.iter().any(RiverWave::varies_within_intervals);
+    Ok(Routing {
+        transport_substeps: if has_projection {
+            transport_substeps
+        } else {
+            1
+        },
+        has_projection,
+        has_dispersion,
+        primary_columns: columns.len,
+        columns,
+        transfers,
+        outlets,
+        releases,
+        arrivals,
+        arrival_limits,
+        inventory,
+        reservoir_net,
+        storage_shape,
+        paths,
+    })
+}
+
+// A nonlinear reference blend is lifted once per held interval. Each
+// tagged flux then follows an ordinary flow-independent wave.
+fn route(
+    emitted: RiverWave,
+    law: &RiverTransport,
+    observations: &[f64],
+    primary: usize,
+    transfers: &mut Vec<super::TransferEquation>,
+    deadline: Deadline,
+) -> Result<(RiverWave, RiverWave, Vec<LinearForm>), Error> {
+    if let RiverTransport::Distributed { curves } = law
+        && curves.len() > 1
+    {
+        let grid = emitted.knots().to_vec();
+        let mut series = ReleaseSeries {
+            rates: grid
+                .windows(2)
+                .map(|w| emitted.integral(w[0], w[1]).scaled(1. / (w[1] - w[0])))
+                .collect(),
+            grid,
+        };
+        let flux = super::reference_fluxes(law, &mut series, primary, transfers);
+        let mut transit = vec![LinearForm::default(); observations.len()];
+        let mut arrivals = Vec::new();
+        for (k, curve) in curves.iter().enumerate() {
+            deadline.check()?;
+            let kernel = RiverTransport::Distributed {
+                curves: vec![curve.clone()],
+            };
+            let wave = RiverWave::from_affine_releases(
+                &series.grid,
+                flux.iter().map(|row| row[k].clone()),
+            )?;
+            arrivals.push(wave.routed(&kernel)?);
+            for (v, &t) in transit.iter_mut().zip(observations) {
+                v.add_scaled(&wave.inventory(t, &kernel), 1.);
+            }
+        }
+        let release = RiverWave::from_affine_releases(&series.grid, series.rates)?;
+        let arrival = RiverWave::sum(&arrivals.iter().map(|w| (1., w)).collect::<Vec<_>>())?;
+        Ok((release, arrival, transit))
+    } else {
+        let arrival = emitted.routed(law)?;
+        let transit = observations
+            .iter()
+            .map(|&t| emitted.inventory(t, law))
+            .collect();
+        Ok((emitted, arrival, transit))
+    }
+}
+
+pub(super) fn interior_knots(wave: &RiverWave, a: f64, b: f64) -> &[f64] {
+    let grid = wave.knots();
+    &grid[grid.partition_point(|&x| x <= a)..grid.partition_point(|&x| x < b)]
+}
+
+fn correction(wave: &RiverWave, mean: &LinearForm, start: f64, time: f64) -> LinearForm {
+    let mut volume = wave.integral(start, time);
+    volume.add_scaled(mean, start - time);
+    volume.scaled(3600.)
+}
+
+impl RiverPaths {
+    /// Storage relative to the chord between hydraulic endpoint volumes.
+    pub(crate) fn storage_correction(&self, r: usize, a: f64, b: f64, time: f64) -> LinearForm {
+        self.reservoir[r]
+            .as_ref()
+            .map_or_else(LinearForm::default, |wave| {
+                if time == a || time == b {
+                    return LinearForm::default();
+                }
+                let mean = wave.integral(a, b).scaled(1. / (b - a));
+                correction(wave, &mean, a, time)
+            })
+    }
+
+    /// Rows relative to the hydraulic endpoint chord. Bounding each Bernstein
+    /// coefficient bounds the entire storage curve; these are candidate rows
+    /// only, not necessary constraints for bounding the original objective.
+    pub(crate) fn storage_control_points(
+        &self,
+        layout: &HydraulicLayout,
+        deadline: Deadline,
+        mut add: impl FnMut(usize, usize, f64, &LinearForm),
+    ) -> Result<(), Error> {
+        for (r, wave) in self.reservoir.iter().enumerate() {
+            let Some(wave) = wave else {
+                continue;
+            };
+            for (t, w) in layout.node(r).grid.windows(2).enumerate() {
+                deadline.check()?;
+                let [a, b] = [w[0], w[1]];
+                let mean = wave.integral(a, b).scaled(1. / (b - a));
+                let mut left = a;
+                for right in interior_knots(wave, a, b).iter().copied().chain([b]) {
+                    let rates = wave.coefficients_on(left, right);
+                    let n = rates.len();
+                    let dt = (right - left) * 3600. / n as f64;
+                    let mut volume = correction(wave, &mean, a, left);
+                    for (i, rate) in rates.iter().enumerate() {
+                        volume.add_scaled(rate, dt);
+                        volume.add_scaled(&mean, -dt);
+                        let f = (left - a + (right - left) * (i + 1) as f64 / n as f64) / (b - a);
+                        if f < 1. {
+                            add(r, t, f, &volume);
+                        }
+                    }
+                    left = right;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn storage_paths(
+        &self,
+        layout: &HydraulicLayout,
+        routing: &Routing,
+        schedule: &Schedule,
+        columns: &[f64],
+        deadline: Deadline,
+    ) -> Result<Vec<StoragePath>, Error> {
+        let mut paths = Vec::new();
+        for (r, wave) in self.reservoir.iter().enumerate() {
+            let grid = &layout.node(r).grid;
+            let storage = &schedule.storage[r];
+            let mut path = StoragePath {
+                cells: vec![],
+                vertices: vec![(grid[0], storage[0])],
+            };
+            for (t, w) in grid.windows(2).enumerate() {
+                deadline.check()?;
+                let [a, b] = [w[0], w[1]];
+                let mean = wave
+                    .as_ref()
+                    .map_or(0., |w| w.integral(a, b).value(columns) / (b - a));
+                let mut cell = StorageCell {
+                    minimum: (a, storage[t]),
+                    maximum: (a, storage[t]),
+                    interpolation_error: (a, 0.),
+                };
+                let mut left = a;
+                let volume = |f: f64, c: &LinearForm| {
+                    (1. - f) * storage[t] + f * storage[t + 1] + c.value(columns)
+                };
+                for pair in routing.storage_shape[r][t].windows(2) {
+                    let right = if pair[1].0 == 1. {
+                        b
+                    } else {
+                        a + pair[1].0 * (b - a)
+                    };
+                    if right <= left {
+                        continue;
+                    }
+                    let va = volume(pair[0].0, &pair[0].1);
+                    let vb = volume(pair[1].0, &pair[1].1);
+                    // The sample times are reconstructed from cell fractions.
+                    // Split again at true knots so rounding cannot move a
+                    // polynomial evaluation to the wrong side of a jump.
+                    let knots = wave
+                        .as_ref()
+                        .map_or(&[][..], |w| interior_knots(w, left, right));
+                    let mut l = left;
+                    let mut initial = va;
+                    for h in knots.iter().copied().chain([right]) {
+                        let rate = wave.as_ref().map_or_else(
+                            || vec![LinearForm::default()],
+                            |w| w.coefficients_on(l, h),
+                        );
+                        let n = rate.len();
+                        let mut values = vec![initial];
+                        for q in rate {
+                            let delta = (h - l) / n as f64
+                                * ((storage[t + 1] - storage[t]) / (b - a)
+                                    + 3600. * (q.value(columns) - mean));
+                            values.push(values.last().unwrap() + delta);
+                        }
+                        if h == right {
+                            *values.last_mut().unwrap() = vb;
+                        }
+                        if values.iter().any(|v| !v.is_finite()) {
+                            return Err(Error::Solver("nonfinite exact storage path".into()));
+                        }
+                        for (x, v) in extrema(&values) {
+                            let time = l + x * (h - l);
+                            if v < cell.minimum.1 {
+                                cell.minimum = (time, v);
+                            }
+                            if v > cell.maximum.1 {
+                                cell.maximum = (time, v);
+                            }
+                            if time > path.vertices.last().unwrap().0 {
+                                path.vertices.push((time, v));
+                            }
+                        }
+                        initial = *values.last().unwrap();
+                        for (j, v) in values.iter_mut().enumerate() {
+                            let f = (l - left + (h - l) * j as f64 / n as f64) / (right - left);
+                            *v -= (1. - f) * va + f * vb;
+                        }
+                        for (x, error) in extrema(&values) {
+                            if error.abs() > cell.interpolation_error.1 {
+                                cell.interpolation_error = (l + x * (h - l), error.abs());
+                            }
+                        }
+                        l = h;
+                    }
+                    left = right;
+                }
+                path.cells.push(cell);
+            }
+            paths.push(path);
+        }
+        Ok(paths)
+    }
+
+    pub(crate) fn operating_residual(
+        &self,
+        case: &ScheduleCase,
+        operating: &OperatingData,
+        columns: &[f64],
+    ) -> f64 {
+        let mut residual: f64 = 0.;
+        let mut check = |wave: &RiverWave, a, b, lower, upper, scale| {
+            let mut left = a;
+            for right in interior_knots(wave, a, b).iter().copied().chain([b]) {
+                let coeff: Vec<_> = wave
+                    .coefficients_on(left, right)
+                    .iter()
+                    .map(|q| q.value(columns))
+                    .collect();
+                if coeff.iter().any(|x| !x.is_finite()) {
+                    residual = f64::INFINITY;
+                    return;
+                }
+                if coeff.iter().any(|&q| q < lower || q > upper) {
+                    for (_, q) in extrema(&coeff) {
+                        residual = residual.max((lower - q).max(q - upper) / scale);
+                    }
+                }
+                left = right;
+            }
+        };
+        for (r, river) in case.system.rivers.iter().enumerate() {
+            let scale = river.capacity.max(1.);
+            for (t, w) in case.grid.windows(2).enumerate() {
+                let cap = operating.river_capacity[r][t];
+                let lower = if river.law.is_delta() { -cap } else { 0. };
+                check(
+                    self.inlet[r].as_ref().unwrap_or(&self.release[r]),
+                    w[0],
+                    w[1],
+                    lower,
+                    cap,
+                    scale,
+                );
+                let minimum = operating.river_min_arrival[r][t];
+                if minimum > 0.
+                    && matches!(
+                        river.operation.arrival_policy,
+                        crate::ArrivalPolicy::Pointwise
+                    )
+                {
+                    check(&self.arrival[r], w[0], w[1], minimum, f64::INFINITY, scale);
+                }
+            }
+        }
+        residual
+    }
+}
+
+fn derivative(coefficients: &[f64]) -> Vec<f64> {
+    // Positive degree factor is unnecessary for the roots.
+    coefficients.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+fn value(coefficients: &[f64], x: f64) -> f64 {
+    let mut row = coefficients.to_vec();
+    for n in (1..row.len()).rev() {
+        for j in 0..n {
+            row[j] = (1. - x) * row[j] + x * row[j + 1];
+        }
+    }
+    row[0]
+}
+
+// Isolate roots on the monotone intervals between derivative roots. A
+// polynomial with no sign change in its Bernstein coefficients needs no search.
+fn roots(coefficients: &[f64]) -> Vec<f64> {
+    if coefficients.len() < 2
+        || coefficients.iter().all(|&x| x >= 0.)
+        || coefficients.iter().all(|&x| x <= 0.)
+    {
+        return vec![];
+    }
+    let mut limits = vec![0.];
+    limits.extend(roots(&derivative(coefficients)));
+    limits.push(1.);
+    let mut result = Vec::new();
+    for w in limits.windows(2) {
+        let [mut a, mut b] = [w[0], w[1]];
+        let (lower, upper) = (value(coefficients, a), value(coefficients, b));
+        if a > 0. && lower == 0. {
+            result.push(a);
+        }
+        if lower != 0. && upper != 0. && lower.is_sign_negative() != upper.is_sign_negative() {
+            while b - a > 4. * f64::EPSILON {
+                let mid = a + 0.5 * (b - a);
+                let d = value(coefficients, mid);
+                if d == 0. {
+                    a = mid;
+                    b = mid;
+                    break;
+                }
+                if d.is_sign_negative() == lower.is_sign_negative() {
+                    a = mid;
+                } else {
+                    b = mid;
+                }
+            }
+            result.push(a + 0.5 * (b - a));
+        }
+    }
+    result
+}
+
+pub(super) fn extrema(coefficients: &[f64]) -> impl Iterator<Item = (f64, f64)> + '_ {
+    std::iter::once(0.)
+        .chain(roots(&derivative(coefficients)))
+        .chain([1.])
+        .map(|x| (x, value(coefficients, x)))
+}

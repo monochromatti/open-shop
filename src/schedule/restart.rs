@@ -95,7 +95,7 @@ impl PreparedProblem<'_> {
             Some(
                 problem
                     .routing
-                    .storage_paths(original, &problem.layout, &physical, deadline)?,
+                    .storage_paths(&problem.layout, &physical, deadline)?,
             )
         } else {
             None
@@ -267,23 +267,9 @@ impl PreparedProblem<'_> {
             if river.law.is_delta() {
                 continue;
             }
-            let series = &problem.routing.releases[r];
-            let start = series.grid[0];
-            if river.history_grid.is_empty() {
-                river.history_grid.push(start);
-            } else if river.history_grid.last() != Some(&start) {
-                river.history_grid.push(start);
-                river.history_release.push(0.);
-            }
-            for (t, interval) in series.grid.windows(2).enumerate() {
-                if interval[0] >= time {
-                    break;
-                }
-                river.history_grid.push(interval[1].min(time));
-                river
-                    .history_release
-                    .push(series.rates[t].value(&columns).max(0.));
-            }
+            problem
+                .routing
+                .record_release_history(r, time, &columns, river)?;
         }
 
         for (i, rule) in next.flow_requirements.iter_mut().enumerate() {

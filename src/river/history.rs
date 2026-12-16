@@ -1,13 +1,13 @@
 //! Exact queries for the releases represented by a hydraulic schedule.
 
-use crate::{Error, PreparedProblem, RiverTransport, Schedule, TimeSide};
+use crate::{Error, PreparedProblem, RiverWave, Schedule, TimeSide};
 
-/// Historical and scheduled releases and their travel-time law.
+/// Historical and scheduled releases and their routed arrival wave.
 #[derive(Clone, Debug)]
 pub struct RiverReleaseHistory {
     grid: Vec<f64>,
     release: Vec<f64>,
-    transport: RiverTransport,
+    arrival: RiverWave,
 }
 
 /// Minimum downstream arrival within an observation window.
@@ -25,80 +25,55 @@ impl RiverReleaseHistory {
         &self.grid
     }
 
-    /// Release in m³/s between consecutive boundaries.
+    /// Mean release in m³/s between consecutive boundaries. The downstream
+    /// queries retain the full wave, not just these means.
     pub fn release(&self) -> &[f64] {
         &self.release
     }
 
     /// Downstream arrival in m³/s, using the selected limit at a jump.
     pub fn arrival_rate(&self, time: f64, side: TimeSide) -> Result<f64, Error> {
-        if !time.is_finite() {
-            return Err(Error::Input("finite arrival time required".into()));
-        }
-        if let RiverTransport::Fixed { delay } = self.transport {
-            let index = self.grid.partition_point(|&t| match side {
-                TimeSide::Left => t + delay < time,
-                TimeSide::Right => t + delay <= time,
-            });
-            return Ok(index
-                .checked_sub(1)
-                .and_then(|i| self.release.get(i))
-                .copied()
-                .unwrap_or(0.));
-        }
-        self.grid
-            .windows(2)
-            .zip(&self.release)
-            .try_fold(0., |sum, (w, &q)| {
-                Ok(sum + self.transport.arrival_rate((w[0], w[1]), q, time, side)?)
-            })
+        self.arrival.rate(time, side)
     }
 
-    /// Check the endpoints and response knots of the piecewise-affine arrival
-    /// wave. Use inward limits at the window endpoints and both limits inside.
+    /// Check all arrival extrema, including both one-sided limits at jumps.
     pub fn minimum_arrival(&self, start: f64, end: f64) -> Result<MinimumArrival, Error> {
-        if !start.is_finite() || !end.is_finite() || start >= end {
+        if !start.is_finite() || !end.is_finite() || start >= end || !(end - start).is_finite() {
             return Err(Error::Input(
                 "ordered finite arrival window required".into(),
             ));
         }
-        let delays = match &self.transport {
-            RiverTransport::Fixed { delay } => vec![*delay],
-            RiverTransport::Distributed { curves } => curves
-                .iter()
-                .flat_map(|curve| curve.edges().iter().copied())
-                .collect(),
-        };
-        let mut times = vec![start, end];
-        for &edge in &self.grid {
-            times.extend(
-                delays
-                    .iter()
-                    .map(|&delay| edge + delay)
-                    .filter(|&t| start < t && t < end),
-            );
-        }
-        times.sort_unstable_by(f64::total_cmp);
-        times.dedup();
         let mut minimum = MinimumArrival {
             time: start,
             side: TimeSide::Right,
             rate: f64::INFINITY,
         };
-        for time in times {
-            let sides: &[TimeSide] = if time == start {
-                &[TimeSide::Right]
-            } else if time == end {
-                &[TimeSide::Left]
-            } else {
-                &[TimeSide::Left, TimeSide::Right]
-            };
-            for &side in sides {
-                let rate = self.arrival_rate(time, side)?;
+        let mut a = start;
+        for b in super::paths::interior_knots(&self.arrival, start, end)
+            .iter()
+            .copied()
+            .chain([end])
+        {
+            let coefficients: Vec<_> = self
+                .arrival
+                .coefficients_on(a, b)
+                .iter()
+                .map(|q| q.constant)
+                .collect();
+            for (x, rate) in super::paths::extrema(&coefficients) {
                 if rate < minimum.rate {
-                    minimum = MinimumArrival { time, side, rate };
+                    minimum = MinimumArrival {
+                        time: a + x * (b - a),
+                        side: if x == 1. {
+                            TimeSide::Left
+                        } else {
+                            TimeSide::Right
+                        },
+                        rate,
+                    };
                 }
             }
+            a = b;
         }
         Ok(minimum)
     }
@@ -106,7 +81,6 @@ impl RiverReleaseHistory {
 
 impl PreparedProblem<'_> {
     /// Reconstruct a directed river's releases, including its supplied history.
-    /// The result retains release knots inside hydraulic cells.
     pub fn river_release_history(
         &self,
         schedule: &Schedule,
@@ -142,21 +116,17 @@ impl PreparedProblem<'_> {
             ));
         }
         let columns = problem.routing.physical_columns(&physical);
-        let series = &problem.routing.releases[r];
-        let mut grid = reach.history_grid.clone();
-        let mut release = reach.history_release.clone();
-        if let Some(&end) = grid.last()
-            && end < series.grid[0]
-        {
-            grid.push(series.grid[0]);
-            release.push(0.);
-        }
-        grid.extend(series.grid.iter().skip(usize::from(!grid.is_empty())));
-        release.extend(series.rates.iter().map(|q| q.value(&columns).max(0.)));
+        let wave = &problem.routing.paths.release[r];
+        let grid = wave.knots().to_vec();
+        let release = grid
+            .windows(2)
+            .map(|w| wave.integral(w[0], w[1]).value(&columns) / (w[1] - w[0]))
+            .collect();
+        let arrival = problem.routing.paths.arrival[r].values(&columns)?;
         Ok(RiverReleaseHistory {
             grid,
             release,
-            transport: reach.transport.clone(),
+            arrival,
         })
     }
 }

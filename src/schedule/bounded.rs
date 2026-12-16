@@ -4,6 +4,7 @@
 use crate::{
     BoundScope, BoundedSchedule, Controls, Error, ObjectiveBound, PreparedProblem, Schedule,
     SolveOptions, TimeAccuracy,
+    deadline::Deadline,
     optimization::bound::{Search, relative_gap},
 };
 use std::time::{Duration, Instant};
@@ -29,6 +30,14 @@ pub enum BoundedOutcome {
 pub struct BoundedTimings {
     /// Cumulative time constructing and solving relaxations, including tightening.
     pub bounding: Duration,
+    /// Candidate water planning and local replay with unaveraged transport.
+    pub water_planning: Duration,
+    /// Preparing the common grid and reconstructing physical operating states on it.
+    pub reconstruction: Duration,
+    /// Independent finer replay of candidates on the common grid.
+    pub replay: Duration,
+    /// Adaptive continuous recovery, including its own reconstruction and replay.
+    pub dispatch: Duration,
     /// Includes rechecking a saved schedule, when present.
     pub first_verified: Option<Duration>,
     pub elapsed: Duration,
@@ -59,7 +68,7 @@ impl PreparedProblem<'_> {
             .ok_or_else(|| {
                 Error::Input("objective bound needs a positive finite allowance".into())
             })?;
-        let (problem, feasible) = self.bound_model(schedule)?;
+        let (problem, feasible) = self.bound_model(schedule, Deadline::default())?;
         let relaxation =
             problem.solve_relaxation(Search::Bound(&feasible, scope), allowance, 0.)?;
         ObjectiveBound::new(&feasible, scope, &relaxation)
@@ -77,14 +86,10 @@ impl PreparedProblem<'_> {
     ) -> Result<BoundedSchedule, Error> {
         options.validate()?;
         let started = Instant::now();
-        let (problem, mut best) = self.bound_model(incumbent)?;
-        let (fine, error) = problem.validate_replay(&best, &options.time_accuracy)?;
-        if !fine.validation.feasible || !error.converged() {
-            return Err(Error::Input(
-                "bounded improvement needs a schedule that passes finer replay".into(),
-            ));
-        }
-        best.time_error = Some(error);
+        let deadline = Deadline::after(started, options.time_limit);
+        let mut timings = BoundedTimings::default();
+        let (problem, mut best) =
+            self.verify_bound_model(incumbent, &options.time_accuracy, deadline, &mut timings)?;
         let remaining = options.time_limit - started.elapsed().as_secs_f64();
         if remaining <= 0.01 {
             return Err(Error::Solver(
@@ -103,7 +108,8 @@ impl PreparedProblem<'_> {
             && let Ok(trial) = problem.refine(&controls, &budget)
             && trial.validation.feasible
             && let Ok(controls) = trial.controls()
-            && let Some(mut physical) = problem.verified_dispatch(&controls, &options.time_accuracy)
+            && let Some(mut physical) =
+                problem.verified_dispatch(&controls, &options.time_accuracy, deadline, &mut timings)
             && physical.objective > best.objective
         {
             physical.solver_status = trial.solver_status;
@@ -124,46 +130,51 @@ impl PreparedProblem<'_> {
         saved: Option<&Schedule>,
         options: &SolveOptions,
         max_relative_gap: f64,
-        allowance: Duration,
         started: Instant,
         timings: &mut BoundedTimings,
     ) -> Result<BoundedOutcome, Error> {
+        let deadline = Deadline::after(started, options.time_limit);
+        let allowance = Duration::from_secs_f64(options.time_limit);
+        let remaining = || allowance.saturating_sub(started.elapsed());
         let accuracy = &options.time_accuracy;
-        let (problem, mut incumbent) = if let Some(saved) = saved {
-            let (problem, mut schedule) = self.bound_model(saved)?;
-            let (fine, error) = problem.validate_replay(&schedule, accuracy)?;
-            if !fine.validation.feasible || !error.converged() {
-                return Err(Error::Solver(
-                    "saved schedule failed common-grid replay".into(),
-                ));
-            }
-            schedule.time_error = Some(error);
+        let initial = if let Some(saved) = saved {
+            Some(self.verify_bound_model(saved, accuracy, deadline, timings)?)
+        } else if self.can_plan_water() {
+            self.water_incumbent(options, started, timings)
+        } else {
+            None
+        };
+        let (problem, mut incumbent) = if let Some((problem, schedule)) = initial {
+            (problem, Some(schedule))
+        } else {
+            let clock = Instant::now();
+            let problem =
+                self.on_mesh_before(&self.mesh.grid, self.routing.transport_substeps, deadline)?;
+            timings.reconstruction += clock.elapsed();
+            (problem, None)
+        };
+        if incumbent.is_some() {
             timings
                 .first_verified
                 .get_or_insert_with(|| started.elapsed());
-            (problem, Some(schedule))
-        } else {
-            (
-                self.on_mesh(&self.mesh.grid, self.routing.transport_substeps)?,
-                None,
-            )
-        };
+        }
         let clock = Instant::now();
         let search = match &incumbent {
             Some(plan) => Search::Improve(plan, BoundScope::Case),
             None => Search::Cold,
         };
-        let mut relaxation = problem.solve_relaxation(search, allowance, max_relative_gap)?;
+        let cold = incumbent.is_none();
+        let relaxation = problem.solve_relaxation(search, remaining(), max_relative_gap);
         timings.bounding += clock.elapsed();
+        let mut relaxation = relaxation?;
         let controls_available = relaxation.controls.is_some();
-        let remaining = || allowance.saturating_sub(clock.elapsed());
         let meets_target = |s: &Schedule| {
             s.grid == problem.mesh.grid
                 && s.transport_substeps == problem.routing.transport_substeps
                 && relative_gap(relaxation.upper_bound, s.objective) <= max_relative_gap
         };
         if let Some(controls) = relaxation.controls.take() {
-            if let Some(trial) = problem.verified_dispatch(&controls, accuracy)
+            if let Some(trial) = problem.verified_dispatch(&controls, accuracy, deadline, timings)
                 && incumbent
                     .as_ref()
                     .is_none_or(|s| trial.objective > s.objective)
@@ -179,16 +190,24 @@ impl PreparedProblem<'_> {
             // never justifies excluding the assignment.
             let mut budget = options.clone();
             budget.time_limit = remaining().as_secs_f64();
-            if saved.is_none()
+            let trial = if saved.is_none()
                 && !incumbent.as_ref().is_some_and(meets_target)
                 && budget.time_limit > 0.01
-                && let Ok(trial) = problem.refine_until(&controls, &budget, &meets_target)
+            {
+                let clock = Instant::now();
+                let trial = problem.refine_until(&controls, &budget, &meets_target);
+                timings.dispatch += clock.elapsed();
+                trial.ok()
+            } else {
+                None
+            };
+            if let Some(trial) = trial
                 && trial.validation.feasible
                 && let Ok(refined) = trial.controls()
             {
                 let changed_grid = trial.grid != problem.mesh.grid
                     || trial.transport_substeps != problem.routing.transport_substeps;
-                if let Some(s) = problem.verified_dispatch(&refined, accuracy) {
+                if let Some(s) = problem.verified_dispatch(&refined, accuracy, deadline, timings) {
                     if incumbent.as_ref().is_none_or(|b| s.objective > b.objective) {
                         timings
                             .first_verified
@@ -196,16 +215,19 @@ impl PreparedProblem<'_> {
                         incumbent = Some(s);
                     }
                 } else if changed_grid && incumbent.is_none() && remaining().as_secs_f64() > 0.01 {
-                    // Discard the old dual. Supplying the adaptive trajectory
-                    // selects the saved-plan path, without another dispatch.
-                    return self.solve_bounded_case(
+                    // Try a fresh bound on the adaptive plan's common grid.
+                    // Keep the old dual on its own grid if that search fails.
+                    match self.solve_bounded_case(
                         Some(&trial),
                         options,
                         max_relative_gap,
-                        remaining(),
                         started,
                         timings,
-                    );
+                    ) {
+                        Ok(outcome) => return Ok(outcome),
+                        Err(Error::Input(_) | Error::Solver(_) | Error::HydraulicStep { .. }) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }
@@ -219,7 +241,7 @@ impl PreparedProblem<'_> {
         };
         // An integral master can still overestimate generation. With a
         // verified lower bound, resume bounding with the spatial model.
-        if saved.is_none()
+        if cold
             && !meets_target(&schedule)
             && remaining().as_secs_f64() > 0.01
             && relaxation.coupled_upper_bound.is_none()
@@ -242,14 +264,139 @@ impl PreparedProblem<'_> {
         })))
     }
 
-    fn bound_model(&self, schedule: &Schedule) -> Result<(PreparedProblem<'_>, Schedule), Error> {
+    pub(super) fn can_plan_water(&self) -> bool {
+        self.routing.has_dispersion
+            && self.routing.transfers.is_empty()
+            && self.data.topology.unit_outfalls.iter().any(Option::is_some)
+            && self
+                .data
+                .operating
+                .tunnels
+                .iter()
+                .flatten()
+                .all(|v| v.positions.len() == 1)
+            && self.routing.outlets.iter().all(|&r| {
+                matches!(
+                    self.case().system.rivers[r].law,
+                    crate::RiverLaw::Controlled
+                ) || self.data.operating.river_gate[r]
+                    .iter()
+                    .all(|b| b.min == b.max)
+            })
+    }
+
+    /// Progressively release equalities between adjacent outfall commands.
+    /// Neither the partition nor an unsuccessful solve restricts the bound.
+    pub(super) fn water_incumbent(
+        &self,
+        options: &SolveOptions,
+        started: Instant,
+        timings: &mut BoundedTimings,
+    ) -> Option<(PreparedProblem<'_>, Schedule)> {
+        let recovery_seconds = options.time_limit * 0.5;
+        let recovery = Deadline::after(started, recovery_seconds);
+        let problem = self.on_mesh_before(&self.mesh.grid, 1, recovery).ok()?;
+        let n = self.case().prices.len();
+        let grid = &self.case().grid;
+        let span = problem.routing.paths.longest_delay;
+        let mut required = Vec::new();
+        for row in self.case().commitment.values() {
+            for (j, state) in row.windows(2).enumerate() {
+                if state[0] == state[1] {
+                    continue;
+                }
+                let t = grid[j + 1];
+                let a = grid.partition_point(|&s| s < t - span);
+                let b = grid.partition_point(|&s| s <= t + span);
+                required.extend(a..b);
+            }
+        }
+        let mut best: Option<(PreparedProblem<'_>, Schedule)> = None;
+        let mut warm = None;
+        let levels: Vec<_> = [1, 2, 8, 32]
+            .into_iter()
+            .filter(|&p| p < n)
+            .chain([n])
+            .collect();
+        for (i, &parts) in levels.iter().enumerate() {
+            let left = recovery_seconds - started.elapsed().as_secs_f64();
+            if left <= 0.01 {
+                break;
+            }
+            let now = Instant::now();
+            // Give the first coarse plan room to finish, but keep time for
+            // another partition and independent replay.
+            let slice = if i + 1 == levels.len() {
+                left
+            } else {
+                left * 0.5
+            };
+            // Finish checking the first water plan before spending more on
+            // larger partitions. Once there is an incumbent, cap each
+            // optional improvement's replay as well as its integer solve.
+            let trial = if best.is_none() {
+                recovery
+            } else {
+                Deadline::after(now, slice)
+            };
+            let mut cuts: Vec<_> = (0..=parts)
+                .map(|k| k * n / parts)
+                .chain(required.iter().copied())
+                .collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            let candidate = problem
+                .water_candidate(&cuts, warm.as_ref(), slice * 0.5)
+                .ok()
+                .flatten()
+                .and_then(|controls| {
+                    let result = problem.reconstruct_before(&controls, trial).ok()?;
+                    if !result.validation.feasible {
+                        return None;
+                    }
+                    problem
+                        .integrate_controls(
+                            result,
+                            &controls,
+                            &options.time_accuracy,
+                            trial,
+                            super::refinement::ReplayMode::UntilViolation,
+                        )
+                        .ok()
+                });
+            timings.water_planning += now.elapsed();
+            if let Some(schedule) = candidate.filter(|s| {
+                s.validation.feasible && s.time_error.as_ref().is_some_and(|e| e.converged())
+            }) && let Ok((p, verified)) =
+                self.verify_bound_model(&schedule, &options.time_accuracy, trial, timings)
+            {
+                timings
+                    .first_verified
+                    .get_or_insert_with(|| started.elapsed());
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, old)| verified.objective > old.objective)
+                {
+                    warm = verified.controls().ok();
+                    best = Some((p, verified));
+                }
+            }
+        }
+        best
+    }
+
+    fn bound_model(
+        &self,
+        schedule: &Schedule,
+        deadline: Deadline,
+    ) -> Result<(PreparedProblem<'_>, Schedule), Error> {
         if schedule.operating_grid != self.case().grid {
             return Err(Error::Input(
                 "schedule operating grid does not match the case".into(),
             ));
         }
-        let problem = self.on_mesh(&schedule.grid, schedule.transport_substeps)?;
-        let feasible = problem.reconstruct(&schedule.controls()?)?;
+        let problem = self.on_mesh_before(&schedule.grid, schedule.transport_substeps, deadline)?;
+        let feasible = problem.reconstruct_before(&schedule.controls()?, deadline)?;
         if !feasible.validation.feasible || !feasible.objective.is_finite() {
             return Err(Error::Input(
                 "objective bounds require a feasible schedule at the stated resolution".into(),
@@ -258,17 +405,54 @@ impl PreparedProblem<'_> {
         Ok((problem, feasible))
     }
 
+    fn verify_bound_model(
+        &self,
+        plan: &Schedule,
+        accuracy: &TimeAccuracy,
+        deadline: Deadline,
+        timings: &mut BoundedTimings,
+    ) -> Result<(PreparedProblem<'_>, Schedule), Error> {
+        let clock = Instant::now();
+        let model = self.bound_model(plan, deadline);
+        timings.reconstruction += clock.elapsed();
+        let (problem, schedule) = model?;
+        let verified = problem.verify_replay(schedule, accuracy, deadline, timings)?;
+        Ok((problem, verified))
+    }
+
     /// Accept only controls that pass reconstruction and independent step doubling.
-    fn verified_dispatch(&self, controls: &Controls, accuracy: &TimeAccuracy) -> Option<Schedule> {
-        let mut trial = self.reconstruct(controls).ok()?;
+    fn verified_dispatch(
+        &self,
+        controls: &Controls,
+        accuracy: &TimeAccuracy,
+        deadline: Deadline,
+        timings: &mut BoundedTimings,
+    ) -> Option<Schedule> {
+        let clock = Instant::now();
+        let trial = self.reconstruct_before(controls, deadline);
+        timings.reconstruction += clock.elapsed();
+        let trial = trial.ok()?;
         if !trial.validation.feasible {
             return None;
         }
-        let (fine, error) = self.validate_replay(&trial, accuracy).ok()?;
+        self.verify_replay(trial, accuracy, deadline, timings).ok()
+    }
+
+    fn verify_replay(
+        &self,
+        mut schedule: Schedule,
+        accuracy: &TimeAccuracy,
+        deadline: Deadline,
+        timings: &mut BoundedTimings,
+    ) -> Result<Schedule, Error> {
+        let clock = Instant::now();
+        let replay = self.replay_before(&schedule, accuracy, deadline);
+        timings.replay += clock.elapsed();
+        let (fine, error, _) = replay?;
         if !fine.validation.feasible || !error.converged() {
-            return None;
+            return Err(Error::Input("schedule failed common-grid replay".into()));
         }
-        trial.time_error = Some(error);
-        Some(trial)
+        schedule.time_error = Some(error);
+        Ok(schedule)
     }
 }
