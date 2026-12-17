@@ -9,6 +9,8 @@ mod master;
 mod model;
 mod relaxation;
 
+pub(crate) use relaxation::StorageDomains;
+
 use crate::{Controls, Error, Schedule};
 use serde::{Deserialize, Serialize};
 
