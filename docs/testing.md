@@ -62,6 +62,34 @@ synthetic fixtures in [issue 101](https://github.com/monochromatti/open-shop/iss
 The script also accepts other JSON inputs. Pass an empty `--hours` list to run
 only the supplied files.
 
+`--fixtures` adds the synthetic parity cases in `examples/data/parity`: a
+submerged two-reservoir cascade with different terminal water values, a wet
+reservoir outlet into a reach with a uniform 0–2 h travel time and 6 h of
+pre-horizon release, and a reversible pump/turbine pair with a listed-position
+side gate. `tests/parity_fixtures.rs` solves them and checks, from the schedule
+arrays alone, the horizon water balance of every reservoir and reach (including
+transit inventory) and the signed objective: delivered energy less pumping
+consumption, plus stored and in-transit water value. It also checks that a
+transfer changes stored value by the difference of the two water values, and
+that removing or misrouting a release fails the water check.
+
+Every record carries an `outcome`. A `schedule` binary gives
+`expired_unverified` (no schedule), `replay_failure` (a returned schedule that
+fails validation or replay error at most one) or `verified`. With `--gap G`
+the binaries are run as `check_gap CASE cold SECONDS G` and report the upper
+bound, relative gap and time to first verified schedule, with outcome
+`verified_on_target`, `verified_outside_gap` or `expired_unverified`. For
+example
+
+```sh
+python3 scripts/benchmark.py target/release/examples/check_gap \
+  --output /tmp/parity --fixtures --hours 24 168 336 --seconds 60 --gap 0.01
+```
+
+Compare economics between engines only after both schedules pass the same
+physical checks. `python3 -m unittest scripts/test_benchmark.py` tests the
+outcome classes.
+
 Runs alternate executable order between repetitions. Each record reports
 process wall time including preparation and JSON output. Only a successful
 exit with a feasible schedule and normalized replay error at most one

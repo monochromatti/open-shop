@@ -1,0 +1,32 @@
+"""Outcome classification of scripts/benchmark.py; run with python3 -m unittest."""
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from benchmark import classify, parse_bounded  # noqa: E402
+
+
+class Outcomes(unittest.TestCase):
+    def test_schedule_runs(self):
+        self.assertEqual(classify({}), "expired_unverified")
+        good = {"validation": {"feasible": True}, "time_error": {"normalized_max": 0.5}}
+        self.assertEqual(classify(good), "verified")
+        coarse = {"validation": {"feasible": True}, "time_error": {"normalized_max": 3}}
+        self.assertEqual(classify(coarse), "replay_failure")
+        self.assertEqual(classify({"validation": {"feasible": False}}), "replay_failure")
+
+    def test_bounded_runs(self):
+        line = "objective=100.00 upper=100.50 gap=0.500% first_verified=1.250s bounding=1s elapsed=3s"
+        on = parse_bounded(line, 0.01)
+        self.assertEqual(on["outcome"], "verified_on_target")
+        self.assertAlmostEqual(on["relative_gap"], 0.005)
+        self.assertEqual(on["first_verified_seconds"], 1.25)
+        self.assertEqual(parse_bounded(line, 0.001)["outcome"], "verified_outside_gap")
+        none = "objective=none upper=120.00 gap=none controls_available=false first_verified=none"
+        self.assertEqual(parse_bounded(none, 0.01)["outcome"], "expired_unverified")
+
+
+if __name__ == "__main__":
+    unittest.main()
