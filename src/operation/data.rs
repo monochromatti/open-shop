@@ -160,11 +160,46 @@ impl TunnelPosition {
     }
     /// Discharge range of this open state over bounded end heads: the union
     /// over its resistance extremes, since flow decreases with resistance.
-    pub fn discharge_bounds(&self, source: Bounds, target: Bounds, capacity: Bounds) -> Bounds {
-        let [a, b] = [self.resistance, self.resistance_max].map(|r| {
-            crate::hydraulics::physics::tunnel_discharge_bounds(source, target, r, capacity)
-        });
-        Bounds::new(a.min.min(b.min), a.max.max(b.max))
+    /// Mouths raise each end to `max(H, z)` and cap inflow by the inlet weir.
+    pub fn discharge_bounds(
+        &self,
+        tunnel: &crate::Tunnel,
+        source: Bounds,
+        target: Bounds,
+        capacity: Bounds,
+    ) -> Bounds {
+        let end = |h: Bounds, mouth: Option<crate::TunnelMouth>| {
+            mouth.map_or(h, |m| {
+                Bounds::new(h.min.max(m.elevation), h.max.max(m.elevation))
+            })
+        };
+        // Inlet weir flow C [H − z]₊^{3/2} at one head; unlimited without a mouth.
+        let weir = |h: f64, mouth: Option<crate::TunnelMouth>| {
+            mouth.map_or(f64::INFINITY, |m| {
+                m.weir_coefficient * (h - m.elevation).max(0.).powf(1.5)
+            })
+        };
+        let (es, et) = (
+            end(source, tunnel.source_mouth),
+            end(target, tunnel.target_mouth),
+        );
+        let [a, b] = [self.resistance, self.resistance_max]
+            .map(|r| crate::hydraulics::physics::tunnel_discharge_bounds(es, et, r, capacity));
+        // Q = clamp(friction flow, −W_b, W_a) is nondecreasing in every argument.
+        let clamp = |q: f64, low: f64, high: f64| q.max(low).min(high);
+        let (sm, tm) = (tunnel.source_mouth, tunnel.target_mouth);
+        Bounds::new(
+            clamp(
+                a.min.min(b.min),
+                -weir(target.max, tm),
+                weir(source.min, sm),
+            ),
+            clamp(
+                a.max.max(b.max),
+                -weir(target.min, tm),
+                weir(source.max, sm),
+            ),
+        )
     }
 }
 

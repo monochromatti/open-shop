@@ -27,6 +27,33 @@ pub(crate) const HEAD_SCALE: f64 = 100.;
 // Applied after scaling, on nonlinear equalities only.
 const EQUATION_RADIUS: f64 = 1e-9;
 
+/// The driving head of `physics::mouth_drive` in exact positive-part form:
+/// `max(H, z) = z + [H − z]₊`, and `clamp(Δ, −R W_b², R W_a²)` with
+/// `R W² = R C² [H − z]₊³`. `resistance` is the expression `R`.
+fn mouth_drop<'m>(
+    tunnel: &crate::Tunnel,
+    resistance: Expr<'m>,
+    ha: Expr<'m>,
+    hb: Expr<'m>,
+    zero: Expr<'m>,
+) -> Expr<'m> {
+    let end = |h: Expr<'m>, mouth: Option<crate::TunnelMouth>| {
+        mouth.map_or(h, |m| zero + m.elevation + positive(h - m.elevation))
+    };
+    let mut drive = end(ha, tunnel.source_mouth) - end(hb, tunnel.target_mouth);
+    if let Some(m) = tunnel.source_mouth {
+        let depth = positive(ha - m.elevation);
+        let high = resistance * depth * depth * depth * m.weir_coefficient.powi(2);
+        drive = drive - positive(drive - high);
+    }
+    if let Some(m) = tunnel.target_mouth {
+        let depth = positive(hb - m.elevation);
+        let low = -(resistance * depth * depth * depth * m.weir_coefficient.powi(2));
+        drive = drive + positive(low - drive);
+    }
+    drive
+}
+
 fn equation(model: &Model, residual: Expr<'_>) {
     constraint!(model, -EQUATION_RADIUS <= residual <= EQUATION_RADIUS);
 }
@@ -346,7 +373,8 @@ impl<'m> Network<'_, 'm> {
                     let q = self.tunnel[e][t] / scale;
                     constraint!(model, q <= open * (interval.capacity / scale));
                     constraint!(model, -q <= open * (interval.capacity / scale));
-                    let drop = (head[a][t] - head[b][t]) / HEAD_SCALE;
+                    let drop = mouth_drop(tunnel, resistance, head[a][t], head[b][t], self.zero)
+                        / HEAD_SCALE;
                     let signed_square = q * q.abs();
                     equation(
                         model,

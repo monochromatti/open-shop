@@ -634,10 +634,14 @@ fn validate(
                 // impose no pressure law.
                 0.
             } else {
-                ((schedule.head[a][layout.node(a).cell_at(mesh.grid[t])]
-                    - schedule.head[b][layout.node(b).cell_at(mesh.grid[t])])
-                    - crate::operation::data::gate_resistance(tunnel, opening) * q * q.abs())
-                .abs()
+                let r = crate::operation::data::gate_resistance(tunnel, opening);
+                let drive = crate::hydraulics::physics::mouth_drive(
+                    tunnel,
+                    r,
+                    schedule.head[a][layout.node(a).cell_at(mesh.grid[t])],
+                    schedule.head[b][layout.node(b).cell_at(mesh.grid[t])],
+                );
+                (drive - r * q * q.abs()).abs()
             };
             result.pressure_balance = result.pressure_balance.max(error);
             let capacity = if law.opening == 0. {

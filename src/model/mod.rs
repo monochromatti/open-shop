@@ -253,6 +253,24 @@ pub struct Tunnel {
     /// Additional signed-flow resistance as a function of gate position.
     #[serde(default)]
     pub gate_loss_factor_curve: Option<crate::TableCurve>,
+    /// Mouth at the source end; without it the end is always submerged.
+    #[serde(default)]
+    pub source_mouth: Option<TunnelMouth>,
+    /// Mouth at the target end; without it the end is always submerged.
+    #[serde(default)]
+    pub target_mouth: Option<TunnelMouth>,
+}
+
+/// A tunnel mouth at `elevation` (m). Below its water level the mouth is
+/// submerged; above, a receiving mouth discharges freely at `elevation` and a
+/// supplying mouth draws through an inlet weir, `|Q| ≤ C [H − elevation]₊^{3/2}`
+/// with `weir_coefficient` C in m^{3/2}/s (for a rectangular crest of width W,
+/// C ≈ 1.7 W).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelMouth {
+    pub elevation: f64,
+    pub weir_coefficient: f64,
 }
 
 impl Tunnel {
@@ -276,6 +294,8 @@ impl Tunnel {
             gate_adjustment_cost: 0.,
             gate_loss_factor_curve: None,
             discharge_river: None,
+            source_mouth: None,
+            target_mouth: None,
         }
     }
 }

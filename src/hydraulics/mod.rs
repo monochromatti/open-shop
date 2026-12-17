@@ -429,7 +429,8 @@ impl HydraulicStep<'_, '_> {
             let (a, b) = topology.tunnel_nodes[e];
             let q = x[tunnel + k] * self.scales[tunnel + k];
             f[tunnel + k] = if let Some(r) = self.resistance[k] {
-                (w.head[a] - w.head[b] - q * q.abs() * r) / self.rows[tunnel + k]
+                let drive = physics::mouth_drive(&s.tunnels[e], r, w.head[a], w.head[b]);
+                (drive - q * q.abs() * r) / self.rows[tunnel + k]
             } else {
                 q / self.rows[tunnel + k]
             };
@@ -780,7 +781,12 @@ impl<'a> PressureSystems<'a> {
                     let resistance =
                         crate::operation::data::gate_resistance(&s.tunnels[e], opening);
                     let (a, b) = p.data.topology.tunnel_nodes[e];
-                    let dh = state.head[a] - state.head[b];
+                    let dh = physics::mouth_drive(
+                        &s.tunnels[e],
+                        resistance,
+                        state.head[a],
+                        state.head[b],
+                    );
                     // Invert R Q |Q| = Δh without clipping capacity or
                     // direction; operating-limit residuals test those bounds.
                     state.tunnel_flow[e] = dh.signum() * (dh.abs().sqrt() / resistance.sqrt());
@@ -917,7 +923,7 @@ fn hydraulic_step_in_domain(
         let (a, b) = topology.tunnel_nodes[e];
         let scale = s.tunnels[e].capacity.max(1.);
         let q = resistance[k].map_or(0., |r| {
-            let dh = head[a] - head[b];
+            let dh = physics::mouth_drive(&s.tunnels[e], r, head[a], head[b]);
             // An ideal link takes its flow from conservation; start at rest.
             let physical = if r > 0. {
                 dh.signum() * (dh.abs() / r).sqrt()

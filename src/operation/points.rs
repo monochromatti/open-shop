@@ -928,7 +928,10 @@ impl OperatingPoints {
                 let interval = &p.data.operating.tunnels[e][operating_t];
                 let law = &interval.positions[controls.gate_position[e][operating_t]];
                 if !lifted_tunnel(e) {
-                    if law.opening > 0. {
+                    // A mouth can free the end heads from the friction drop.
+                    let mouths =
+                        s.tunnels[e].source_mouth.is_some() || s.tunnels[e].target_mouth.is_some();
+                    if law.opening > 0. && !mouths {
                         let drop = law.resistance_max * interval.capacity.powi(2);
                         let lower = if p.data.topology.tunnel_outfalls[e].is_some() {
                             0.
@@ -992,6 +995,16 @@ impl OperatingPoints {
                         flow,
                         nlp::linear_form(m, opening)?,
                         Arc::new(s.tunnels[e].clone()),
+                    ));
+                } else if law.opening > 0.
+                    && (s.tunnels[e].source_mouth.is_some() || s.tunnels[e].target_mouth.is_some())
+                {
+                    laws.push(Equation::mouth_pressure(
+                        nlp::linear_form(m, head[a])?,
+                        nlp::linear_form(m, head[b])?,
+                        flow,
+                        Arc::new(s.tunnels[e].clone()),
+                        law.resistance,
                     ));
                 } else if law.opening > 0. {
                     laws.push(Equation::tunnel_pressure(

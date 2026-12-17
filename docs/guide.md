@@ -400,8 +400,23 @@ a closed gate has zero flow and no pressure equation; it is never represented
 by a small positive opening. An `Opening` series may prescribe `0` (when
 listed) or a position in the range. Reconstruction and replay use the chosen
 position's resistance; interlocks count any positive position as open.
-Capacity bounds discharge magnitude. Tunnel laws assume submerged
-connections, not inlet/exit geometry; represent dry outlets with river laws.
+Capacity bounds discharge magnitude. Without mouths, tunnel ends are always
+submerged.
+
+`source_mouth` and `target_mouth` take a `TunnelMouth { elevation,
+weir_coefficient }` (SHOP's `start_height`/`end_height` and inlet weir). Each end
+acts at `max(H, elevation)`: a receiving mouth above its water discharges freely
+at its elevation, so a dry receiving mouth does not block a forward outfall.
+Inflow through a supplying mouth is limited by its inlet weir,
+`|Q| ≤ C [H − elevation]₊^{3/2}` (C in m^{3/2}/s, about 1.7 × crest width), so a
+dry supplying mouth withdraws nothing and the link moves continuously between
+friction-limited and inlet-limited flow. Together,
+`R Q|Q| = clamp(E_a − E_b, −R W_b², R W_a²)`. Flow only leaves the higher,
+wetter end; there is no uphill transfer. Either end can supply, so reverse flow
+uses the target mouth's weir. Mouths need positive friction and a fixed or
+listed gate. The law applies in dispatch, reconstruction and replay on the
+hydraulic partition, so a crossing inside a decision interval is resolved
+there.
 
 ## Tunnel outfalls
 

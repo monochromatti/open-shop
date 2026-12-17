@@ -264,6 +264,16 @@ flow range over the resistance extremes
 $[min_b K_e (b), max_b K_e (b)]$, and the global model keeps $b$ and
 $r=K_e (b)$ with the exact link $r b=R_e$ or $r=R_e+G_e (b)$.
 
+Tunnel mouths at elevations $z_v, z_w$ make the ends act at
+$E=max(H, z)$, and a supplying mouth with inlet coefficient $C$ admits at most
+$W=C[H-z]_+^(3/2)$. An open tunnel with mouths then satisfies
+
+$ K_e Q abs(Q) = "clamp"(E_v - E_w, -K_e W_w^2, K_e W_v^2). $ <eq:mouths>
+
+The right side is continuous in both heads, zero for a dry supplying mouth,
+and equal to @eq:tunnel when both ends are submerged and the weirs do not bind.
+The global model writes the maxima and the clamp with exact positive parts.
+
 A closed gate permits a head difference while stopping flow:
 
 $ b_(e t) = 0 ==> Q_(e t) = 0, quad

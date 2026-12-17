@@ -372,6 +372,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 for (&selected, law) in weights.iter().zip(&interval.positions) {
                     if law.opening > 0. {
                         let flows = law.discharge_bounds(
+                            &problem.case().system.tunnels[e],
                             heads.0,
                             heads.1,
                             Bounds::new(lower_capacity, interval.capacity),

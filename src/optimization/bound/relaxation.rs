@@ -82,7 +82,12 @@ impl<'m> Network<'_, 'm> {
                     let mut changed = false;
                     for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
                         let tunnel = &problem.data.operating.tunnels[e][j];
-                        if tunnel.positions.iter().any(|p| p.opening == 0.) {
+                        // A mouth can free an end head from the friction drop.
+                        let spec = &problem.case().system.tunnels[e];
+                        if tunnel.positions.iter().any(|p| p.opening == 0.)
+                            || spec.source_mouth.is_some()
+                            || spec.target_mouth.is_some()
+                        {
                             continue;
                         }
                         let resistance = tunnel
@@ -193,6 +198,11 @@ impl<'m> Network<'_, 'm> {
 
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
             let (a, b) = problem.data.topology.tunnel_nodes[e];
+            let spec = &problem.case().system.tunnels[e];
+            // The drop envelopes below assume submerged ends.
+            if spec.source_mouth.is_some() || spec.target_mouth.is_some() {
+                continue;
+            }
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let interval = &intervals[j];
                 let source = domains[t][a];
@@ -211,7 +221,12 @@ impl<'m> Network<'_, 'm> {
                     .iter()
                     .map(|gate| {
                         if gate.opening > 0. {
-                            gate.discharge_bounds(source, target, capacity)
+                            gate.discharge_bounds(
+                                &problem.case().system.tunnels[e],
+                                source,
+                                target,
+                                capacity,
+                            )
                         } else {
                             Bounds::new(0., 0.)
                         }

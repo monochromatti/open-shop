@@ -44,6 +44,8 @@ pub(crate) enum PhysicalFunction {
     TunnelLoss,
     /// Signed gate loss `R(b) q |q|` of flow `q` and open gate position `b`.
     GateLoss(Arc<crate::Tunnel>),
+    /// Pressure residual `D(H_a, H_b) − R q|q|` of a tunnel with mouths.
+    MouthLaw(Arc<crate::Tunnel>, f64),
     /// Machine loss `q²`.
     MachineLoss,
     /// Outlet level `max(h, floor)`.
@@ -100,6 +102,11 @@ impl PhysicalFunction {
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
             Self::OutletTable(c) => crate::hydraulics::machine::table_value(c, x[0]) * x[1],
+            Self::MouthLaw(t, r) => {
+                let q = x[2];
+                let magnitude = if q.re() < 0. { -q } else { q };
+                crate::hydraulics::physics::mouth_drive(t, *r, x[0], x[1]) - q * magnitude * *r
+            }
             _ => unreachable!("this physical function uses analytic derivatives"),
         }
     }
@@ -109,7 +116,8 @@ impl PhysicalFunction {
             | Self::Production(_)
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
-            | Self::OutletTable(_) => {
+            | Self::OutletTable(_)
+            | Self::MouthLaw(_, _) => {
                 let (_, g) = gradient(|x| self.ad_value(&x), &SVector::from(x));
                 std::array::from_fn(|i| g[i])
             }
@@ -124,6 +132,9 @@ impl PhysicalFunction {
             Self::TunnelLoss => x[0] * x[0].abs(),
             Self::GateLoss(t) => {
                 crate::operation::data::gate_resistance(t, x[1]) * x[0] * x[0].abs()
+            }
+            Self::MouthLaw(t, r) => {
+                crate::hydraulics::physics::mouth_drive(t, *r, x[0], x[1]) - r * x[2] * x[2].abs()
             }
             Self::MachineLoss => x[0] * x[0],
             Self::OutletFloor(floor) => x[0].max(*floor),
@@ -147,7 +158,8 @@ impl PhysicalFunction {
             | Self::Production(_)
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
-            | Self::OutletTable(_) => {
+            | Self::OutletTable(_)
+            | Self::MouthLaw(_, _) => {
                 let (_, g, h) = hessian(|x| self.ad_value(&x), &SVector::from(x));
                 Derivatives {
                     gradient: std::array::from_fn(|i| g[i]),
@@ -248,6 +260,25 @@ impl Equation {
                 function: PhysicalFunction::GateLoss(tunnel),
                 inputs: [flow, opening, LinearForm::default()],
                 weight: -1. / 100.,
+            }],
+            bounds: Bounds::new(0., 0.),
+        }
+    }
+
+    /// `D(H_a, H_b) = R Q|Q|` for a tunnel with wet/dry mouths.
+    pub fn mouth_pressure(
+        source: LinearForm,
+        target: LinearForm,
+        flow: LinearForm,
+        tunnel: Arc<crate::Tunnel>,
+        resistance: f64,
+    ) -> Self {
+        Self {
+            linear: LinearForm::default(),
+            terms: vec![Term {
+                function: PhysicalFunction::MouthLaw(tunnel, resistance),
+                inputs: [source, target, flow],
+                weight: 1. / 100.,
             }],
             bounds: Bounds::new(0., 0.),
         }

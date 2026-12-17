@@ -1337,6 +1337,8 @@ fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
             initial_opening: None,
             gate_adjustment_cost: 0.,
             gate_loss_factor_curve: None,
+            source_mouth: None,
+            target_mouth: None,
         },
         Tunnel {
             name: "Parallel".into(),
@@ -1351,6 +1353,8 @@ fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
             initial_opening: None,
             gate_adjustment_cost: 0.,
             gate_loss_factor_curve: None,
+            source_mouth: None,
+            target_mouth: None,
         },
     ];
     let result = solve(&case, &SolveOptions::default()).unwrap();
@@ -1796,6 +1800,8 @@ fn partial_tunnel_openings_and_gate_resistance_match_hand_calculated_flows() {
         initial_opening: None,
         gate_adjustment_cost: 0.,
         gate_loss_factor_curve: None,
+        source_mouth: None,
+        target_mouth: None,
     }];
     for tabulated in [false, true] {
         case.system.tunnels[0].gate_loss_factor_curve = if tabulated {
@@ -1841,6 +1847,8 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
         initial_opening: None,
         gate_adjustment_cost: 0.,
         gate_loss_factor_curve: None,
+        source_mouth: None,
+        target_mouth: None,
     }];
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let mut result = problem.solve(&SolveOptions::default()).unwrap();
@@ -1871,6 +1879,8 @@ fn closed_gates_ignore_the_pressure_law_even_with_zero_added_resistance() {
         initial_opening: None,
         gate_adjustment_cost: 0.,
         gate_loss_factor_curve: Some(crate::TableCurve::new(vec![0., 1.], vec![0., 0.]).unwrap()),
+        source_mouth: None,
+        target_mouth: None,
     }];
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible);
@@ -1906,6 +1916,8 @@ fn a_closed_tunnel_disconnects_pressure_without_equating_heads() {
         initial_opening: None,
         gate_adjustment_cost: 0.,
         gate_loss_factor_curve: None,
+        source_mouth: None,
+        target_mouth: None,
     });
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible);

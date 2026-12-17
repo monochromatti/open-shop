@@ -311,7 +311,12 @@ impl<'m> Master<'m> {
                         if gate.opening == 0. {
                             Bounds::new(0., 0.)
                         } else {
-                            gate.discharge_bounds(source, target, capacity)
+                            gate.discharge_bounds(
+                                &problem.case().system.tunnels[e],
+                                source,
+                                target,
+                                capacity,
+                            )
                         }
                     })
                     .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |a, b| {

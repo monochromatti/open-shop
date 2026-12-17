@@ -416,6 +416,19 @@ impl ScheduleCase {
                     tunnel.name
                 )));
             }
+            let mouths = [tunnel.source_mouth, tunnel.target_mouth];
+            if mouths.iter().flatten().any(|m| {
+                !m.elevation.is_finite()
+                    || !m.weir_coefficient.is_finite()
+                    || m.weir_coefficient <= 0.
+            }) || (mouths.iter().any(Option::is_some)
+                && (tunnel.loss_factor == 0. || tunnel.continuous_opening.is_some()))
+            {
+                return Err(Error::Input(format!(
+                    "{}: tunnel mouths need a finite elevation, a positive weir coefficient, positive friction and a fixed or listed gate",
+                    tunnel.name
+                )));
+            }
             if let Some(range) = tunnel.continuous_opening {
                 let admits = |b: f64| {
                     (b == 0. && tunnel.gate_positions == [0.]) || (range.min <= b && b <= range.max)
