@@ -25,6 +25,17 @@ use crate::{
 };
 use std::{collections::VecDeque, time::Instant};
 
+// Shares of the solve allowance `T`.
+/// Warm start and initial plan finish by `T / 2`.
+const INITIALIZATION_SHARE: f64 = 0.5;
+/// Each proposal MILP and each nonlinear dispatch gets at most `T / 4`.
+const STEP_SHARE: f64 = 0.25;
+/// SQP iteration limit of one dispatch inside the search.
+const DISPATCH_ITERATIONS: i32 = 200;
+/// Proposals taken from one SCIP solution pool before any dispatch is
+/// feasible; afterwards one per MILP.
+const FIRST_PROPOSALS: usize = 4;
+
 /// How the discrete search ended. Returned once per solve, so size is irrelevant.
 #[allow(clippy::large_enum_variant)]
 enum SearchEnd {
@@ -56,7 +67,8 @@ impl PreparedProblem<'_> {
         let mut reference = self.warm_start(initial, initial_mesh, deadline)?;
         // Verification and projected improvements share one allowance.
         // Keep the second half for commitment and nonlinear dispatch.
-        let initialization_deadline = Deadline::after(started, options.time_limit * 0.5);
+        let initialization_deadline =
+            Deadline::after(started, options.time_limit * INITIALIZATION_SHARE);
         if let (Some(schedule), Some(controls)) = (reference.take(), initial) {
             reference = Some(self.resolve_controls(
                 schedule,
@@ -165,12 +177,12 @@ impl PreparedProblem<'_> {
             if proposals.is_empty() {
                 // Before the first feasible dispatch, try assignments already
                 // found by SCIP before spending time on another MILP.
-                let maximum = if best.is_none() { 4 } else { 1 };
+                let maximum = if best.is_none() { FIRST_PROPOSALS } else { 1 };
                 proposals = match proposal::propose(
                     self,
                     best.as_ref().or(reference),
                     &excluded,
-                    remaining.min(options.time_limit / 4.),
+                    remaining.min(options.time_limit * STEP_SHARE),
                     maximum,
                     !dispatched.is_empty(),
                 ) {
@@ -191,12 +203,12 @@ impl PreparedProblem<'_> {
             }
             dispatched.push(proposal.controls.clone());
             let mut budget = options.clone();
-            budget.time_limit =
-                (options.time_limit - started.elapsed().as_secs_f64()).min(options.time_limit / 4.);
+            budget.time_limit = (options.time_limit - started.elapsed().as_secs_f64())
+                .min(options.time_limit * STEP_SHARE);
             if budget.time_limit <= 0. {
                 break;
             }
-            budget.max_iterations = options.max_iterations.min(200);
+            budget.max_iterations = options.max_iterations.min(DISPATCH_ITERATIONS);
             if let Some(previous) = best.as_ref().or(last.as_ref()).or(reference)
                 && (proposal.grid != previous.grid
                     || proposal.transport_substeps != previous.transport_substeps)
