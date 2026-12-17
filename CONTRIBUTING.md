@@ -28,13 +28,17 @@ The public Rust API is re-exported from `lib.rs`. The implementation is under
 | `schedule` | Public planning session, solver sequencing, reconstruction, time refinement and continuation. |
 
 Each optimization model states its variables, objective and constraint
-families in its module header: the proposal MILP in
-`optimization/proposal/model.rs`, the bounding master in
-`optimization/bound/master.rs` and the nonlinear dispatch in
-`optimization/dispatch.rs`. The builder declares the variables, then calls
-one method per family in the order of the header. Rows shared by the integer
-models live in `optimization/commitment.rs`. To add a restriction, write its
-equation in the header and add a method next to the related family.
+families in its module header. Both integer models start from the linear
+master in `optimization/master.rs` (storage, flows, routing, water balance,
+commitment, reserves and operating rows). The proposal in
+`optimization/proposal/model.rs` adds discrete gate and river choices and
+linearizations at a reference; the bound in `optimization/bound` adds
+envelopes and, for spatial search, the coupled hydraulics. The nonlinear
+dispatch in `optimization/dispatch.rs` states the exact laws. A builder
+declares variables, then calls one method per family in the order of the
+header. To add a restriction to both integer models, add it to the master;
+otherwise write its equation in the model's header and add a method next to
+the related family.
 
 The numerical core receives a prepared immutable model, not the planning
 session or its saved controls. Remeshing shares the operating-grid data and

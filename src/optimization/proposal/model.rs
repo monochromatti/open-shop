@@ -1,56 +1,40 @@
 //! Mixed-integer linear model that proposes discrete controls.
 //!
-//! Indices: reservoirs `r`, junctions `n`, units `g`, plants `p`, tunnels `e`,
-//! river outlets `k`, transfers `f`, operating intervals `t = 0..T` on the
-//! input price grid. Water is conserved exactly. Heads, outlet laws and energy
-//! conversion are linearized at a reference trajectory `x₀` (the previous
-//! schedule, or the initial state). The objective is an estimate, not a bound.
+//! The model is the linear master (`optimization::master`: storage, flows,
+//! routing, water balance, commitment, reserves and operating rows) on the
+//! operating grid, plus the discrete choices and linearizations a proposal
+//! needs. Heads, outlet laws and energy conversion are linearized at a
+//! reference trajectory `x₀` (the previous schedule, or the initial state).
+//! The objective is an estimate, not a bound.
 //!
 //! ```text
-//! Variables (stored scaled; q̄ = flow_scale, P̄_g = max(P_g, 1))
-//!   V[r,t] ∈ [0,1]    storage as a fraction of usable volume     t = 0..=T
-//!   q[g,t] ≥ 0        unit discharge / q̄
-//!   P[g,t] ≥ 0        electrical power / P̄_g
+//! Variables added to the master (indices as there, t = j on this grid)
 //!   E[g,t]            energy revenue estimate / 1000
-//!   Q[e,t]            tunnel flow / q̄
-//!   R[k,t]            outlet withdrawal / q̄
 //!   α[k,t] ∈ [0,1]    outlet gate opening
-//!   F[f] ≥ 0          routed transfer / q̄
-//!   z[g,t] ∈ {0,1}    unit on;   y[g,t] ∈ [0,1] unit start
 //!   w[e,t,i] ∈ {0,1}  tunnel gate position i
 //!   s[d,t] ∈ {0,1}    river operating state
 //!
-//! maximize  Σ 1000 E − startup and shutdown costs − gate movement
-//!           + water value − observation, soft-limit and transition costs
-//! subject to
-//!   transfer        F within the affine enclosure of each delay fraction at x₀
-//!   release         routed release ≤ river capacity
+//! maximize  Σ 1000 E − startup and shutdown costs + reserve value
+//!           − gate movement + water value − observation, soft-limit
+//!           and transition costs
+//! subject to the master rows, and
 //!   gate position   Σ_i w[e,t,i] = 1,   Σ_i w q_min(i) ≤ Q[e,t] ≤ Σ_i w q_max(i)
-//!   water balance   ΔV_r (V[r,t+1] − V[r,t]) / (3600 Δt) = inflow + incident flows + arrivals
-//!   storage path    V_min ≤ interior transport-knot storage ≤ V_max
-//!   junction        Σ incident flows = 0
 //!   outlet law      R = α F(h₀) + F'(h₀) α₀ (h − h₀)       (level-curve laws: Δh form)
 //!   level band      floor ≤ level/100 ≤ floor + Δ
 //!   gross head      big-M on (1 − z) and (1 − y) around operating head limits
-//!   capacity        z q_min ≤ q ≤ z q_max,   z P_min ≤ P ≤ z P_max
 //!   conversion      a q ≤ P ≤ b q   (power per discharge over the head range)
-//!   startup         y ≥ z_t − z_{t−1},   y ≤ z_t,   y ≤ 1 − z_{t−1}
 //!   energy value    E ≤ price κ(x₀) q,   E ≤ price P
-//!   plant on        z_g ≤ u_p ≤ Σ_g z_g
 //!   no-good cut     Σ_{x̄=1} (1 − x) + Σ_{x̄=0} x ≥ 1   for every excluded assignment
 //!   gate movement   m ≥ |opening_t − opening_{t−1}|
 //! ```
 //!
-//! Interlocks, soft limits, reserves and operating restrictions add the rows
-//! of their own modules. Rows are added in the order above.
+//! Interlocks and soft limits add the rows of their own modules.
 
 use super::{DiscreteControls, Proposal};
 use crate::{
     Bounds, Error, PreparedProblem, ReferenceLevel, RiverLaw, UnitMode,
     hydraulics::{machine, physics},
-    operation::equations::{OperatingExpressions, constrain as constrain_operation},
-    optimization::{commitment, nlp::linear_expression},
-    river::TransferEquation,
+    optimization::{master::Master, nlp::linear_expression},
 };
 use oximo::{expr::VarId, prelude::*};
 
@@ -114,110 +98,74 @@ impl<'m> ProposalModel<'m> {
         seed_commitment: bool,
     ) -> Result<Self, Error> {
         let s = &problem.case().system;
-        let routing = &problem.routing;
-        let (nr, nu, nt) = (
-            s.reservoirs.len(),
-            s.units.len(),
-            problem.case().prices.len(),
-        );
-        let no = routing.outlets.len();
-        variable!(m, 0.0 <= storage[r in 0..nr, t in 0..nt + 1] <= 1.0);
-        variable!(m, flow[g in 0..nu, t in 0..nt] >= 0.0);
-        variable!(m, power[g in 0..nu, t in 0..nt] >= 0.0);
-        variable!(m, energy_value[g in 0..nu, t in 0..nt]);
-        variable!(m, tunnel[e in 0..s.tunnels.len(), t in 0..nt]);
-        variable!(m, withdrawal[k in 0..no, t in 0..nt]);
+        let nt = problem.case().prices.len();
+        if problem.mesh.dt.len() != nt {
+            return Err(Error::Model(
+                "proposals are built on the operating grid".into(),
+            ));
+        }
+        let mut master = Master::new(problem, m);
+        let generation = master.commitment(problem, m, None)?;
+        master.routing(problem, m)?;
+        master.water_balance(problem, m, true)?;
+        let no = problem.routing.outlets.len();
+        variable!(m, energy_value[g in 0..s.units.len(), t in 0..nt]);
         variable!(m, 0. <= opening[k in 0..no, t in 0..nt] <= 1.);
-        variable!(m, on[g in 0..nu, t in 0..nt], Bin);
-        variable!(m, 0.0 <= start[g in 0..nu, t in 0..nt] <= 1.0);
         let f = Formulation {
             m,
             problem,
             previous: reference.point.as_ref(),
-            zero: Expr::constant(storage[[0, 0]].arena(), 0.).into(),
-            flow_scale: commitment::flow_scale(s),
+            zero: master.zero,
+            flow_scale: master.flow_scale,
             nt,
         };
-
-        let mut columns = f.primary_columns(&flow, &tunnel, &withdrawal)?;
-        let reference_columns = f.transfers(&mut columns);
-        problem.observations.constrain(m, &columns, f.zero);
+        let columns = &master.columns;
+        problem.observations.constrain(m, columns, f.zero);
         let nd = problem.observations.domains.len();
         variable!(m, river_state[d in 0..nd, t in 0..nt], Bin);
         variable!(m, 0. <= river_start[d in 0..nd, t in 0..nt] <= 1.);
         let river_transition_cost = problem.observations.constrain_states(
             m,
-            &columns,
+            columns,
             &expressions(&river_state, nd, nt),
             &expressions(&river_start, nd, nt),
             f.zero,
         );
-        f.release_capacity(&columns);
-        let (gates, position) = f.gate_positions(&tunnel)?;
-        f.water_balance(&storage, &flow, &tunnel, &columns)?;
-        f.junction_balance(&flow, &tunnel);
-        let levels = f.mean_levels(&storage);
-        f.outlet_laws(&withdrawal, &opening, &levels)?;
-        f.level_bands(&storage, &columns, &reference_columns)?;
-        let (mut units, unit_revenue) = f.units(
-            reference,
-            &storage,
-            &levels,
-            [&flow, &power, &energy_value, &on, &start],
-            seed_commitment,
-        )?;
-        units.plant_on = f.plant_states(&on, &units.on);
+        let (gates, position) = f.gate_positions(&master.tunnel)?;
+        let levels = f.mean_levels(&master.storage);
+        f.outlet_laws(&master.withdrawal, &opening, &levels)?;
+        f.level_bands(&master.storage, columns)?;
+        let estimate = f.units(reference, &master, &levels, &energy_value, seed_commitment)?;
+        let units = &generation.operating;
         problem
             .data
             .interlocks
             .constrain(m, &units.on, &gates.open, f.zero, nt);
-        let mut revenue = unit_revenue - f.soft_limits(&storage, &units)?;
-        let reserve = if problem.data.reserves.groups.is_empty() {
-            None
-        } else {
-            let reserve = crate::reserves::allocate(problem, m, &units.on, None, f.zero)?;
-            crate::reserves::constrain_power(
-                problem,
-                m,
-                &reserve,
-                &units.on,
-                &units.plant_on,
-                &units.power,
-                f.zero,
-            );
-            revenue = revenue + reserve.value;
-            Some(reserve.ids())
-        };
-        constrain_operation(
-            m,
-            problem.case(),
-            &problem.data.topology,
-            &problem.data.operating,
-            &units,
-        );
+        let mut revenue = estimate + generation.value
+            - f.soft_limits(&master.storage, &generation.power, &generation.flow)?;
         for assignment in excluded {
-            f.exclude(assignment, &on, &gates.weights, &river_state);
+            f.exclude(assignment, &master.on, &gates.weights, &river_state);
         }
         if let Some(point) = &reference.point {
-            f.hint(&point.controls, &on, &position, &river_state)?;
+            f.hint(&point.controls, &master.on, &position, &river_state)?;
         }
         revenue = revenue - f.gate_movement(&gates.opening);
-        revenue = revenue + linear_expression(&problem.water_value, &columns, f.zero);
-        revenue = revenue - problem.observations.cost(m, &columns, f.zero, None)?;
+        revenue = revenue + linear_expression(&problem.water_value, columns, f.zero);
+        revenue = revenue - problem.observations.cost(m, columns, f.zero, None)?;
         revenue = revenue - river_transition_cost;
         objective!(m, Max, revenue / 1000.);
         Ok(Self {
             flow_scale: f.flow_scale,
             nt,
-            storage,
-            flow,
-            tunnel,
-            withdrawal,
+            storage: master.storage,
+            flow: master.flow,
+            tunnel: master.tunnel,
+            withdrawal: master.withdrawal,
             opening,
-            on,
+            on: master.on,
             position,
             river_state,
-            reserve,
+            reserve: generation.reserve.map(|reserve| reserve.ids()),
         })
     }
 
@@ -347,87 +295,6 @@ impl<'m> ProposalModel<'m> {
 }
 
 impl<'a, 'm> Formulation<'a, 'm> {
-    /// Routing columns `x` in m³/s: unit flows, tunnel flows, outlet withdrawals.
-    /// Transfers append their columns in [`Self::transfers`].
-    fn primary_columns(
-        &self,
-        flow: &Matrix<'m>,
-        tunnel: &Matrix<'m>,
-        withdrawal: &Matrix<'m>,
-    ) -> Result<Vec<Expr<'m>>, Error> {
-        let (s, routing, operating) = self.data();
-        let (nt, scale) = (self.nt, self.flow_scale);
-        let mut columns = Vec::new();
-        for g in 0..s.units.len() {
-            for t in 0..nt {
-                columns.push((flow[[g, t]] * scale).into());
-            }
-        }
-        for e in 0..s.tunnels.len() {
-            for t in 0..nt {
-                columns.push((tunnel[[e, t]] * scale).into());
-            }
-        }
-        for (k, &e) in routing.outlets.iter().enumerate() {
-            for t in 0..nt {
-                let capacity = operating.river_capacity[e][t];
-                let lower = if s.rivers[e].law.is_delta() {
-                    -capacity / scale
-                } else {
-                    0.
-                };
-                self.m
-                    .set_bounds(withdrawal[[k, t]], lower, capacity / scale)?;
-                columns.push((withdrawal[[k, t]] * scale).into());
-            }
-        }
-        Ok(columns)
-    }
-
-    /// Each routed share `F[f]` stays within the affine enclosure of its
-    /// delay fraction around the reference flow. The shares of one release
-    /// sum to at most the release; conservation eliminates the last share.
-    /// Returns the reference value of every column, transfers included.
-    fn transfers(&self, columns: &mut Vec<Expr<'m>>) -> Vec<f64> {
-        let (m, zero, scale) = (self.m, self.zero, self.flow_scale);
-        let routing = &self.problem.routing;
-        variable!(m, transfer[f in 0..routing.transfers.len()] >= 0.);
-        let mut reference = self.reference_columns();
-        let mut partition = zero;
-        for (f, equation) in routing.transfers.iter().enumerate() {
-            let share = transfer[[f]];
-            match equation {
-                TransferEquation::Linear { flow } => {
-                    reference.push(flow.value(&reference));
-                    let release = linear_expression(flow, columns, zero);
-                    constraint!(m, share == release / scale);
-                }
-                TransferEquation::Fraction {
-                    flow,
-                    fraction,
-                    partition_end,
-                } => {
-                    let d = fraction.data(flow.value(&reference));
-                    reference.push(d.value);
-                    let release = linear_expression(flow, columns, zero);
-                    partition = partition + share;
-                    if *partition_end {
-                        constraint!(m, partition <= release / scale);
-                        partition = zero;
-                    }
-                    for slope in [0., d.gradient[0]] {
-                        let bounds = fraction.affine_residual_bounds(slope);
-                        let residual = share - release * (slope / scale);
-                        constraint!(m, residual >= bounds.min / scale);
-                        constraint!(m, residual <= bounds.max / scale);
-                    }
-                }
-            }
-            columns.push((share * scale).into());
-        }
-        reference
-    }
-
     /// Reference values of the routing columns; zero without a previous schedule.
     fn reference_columns(&self) -> Vec<f64> {
         let routing = &self.problem.routing;
@@ -435,23 +302,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
             .map_or(vec![0.; routing.primary_columns], |p| {
                 routing.primary_column_values(&p.flow, &p.tunnel_flow, &p.river_withdrawal)
             })
-    }
-
-    /// Every routed release within the river capacity of its interval.
-    fn release_capacity(&self, columns: &[Expr<'m>]) {
-        let (m, zero, scale) = (self.m, self.zero, self.flow_scale);
-        let (case, operating) = (self.problem.case(), &self.problem.data.operating);
-        for (i, series) in self.problem.routing.releases.iter().enumerate() {
-            for (k, rate) in series.rates.iter().enumerate() {
-                let t = case
-                    .grid
-                    .partition_point(|time| *time <= series.grid[k])
-                    .saturating_sub(1)
-                    .min(self.nt - 1);
-                let release = linear_expression(rate, columns, zero);
-                constraint!(m, release / scale <= operating.river_capacity[i][t] / scale);
-            }
-        }
     }
 
     /// One gate position per tunnel and interval, and the tunnel flow range it
@@ -542,87 +392,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
             gates.opening.push(opening_row);
         }
         Ok((gates, position))
-    }
-
-    /// Reservoir storage bounds, volume-change limits, the water balance on
-    /// each interval and storage bounds at interior transport knots.
-    fn water_balance(
-        &self,
-        storage: &Matrix<'m>,
-        flow: &Matrix<'m>,
-        tunnel: &Matrix<'m>,
-        columns: &[Expr<'m>],
-    ) -> Result<(), Error> {
-        let (m, zero, scale) = (self.m, self.zero, self.flow_scale);
-        let (s, routing, operating) = self.data();
-        let (grid, topology) = (&self.problem.case().grid, &self.problem.data.topology);
-        for (r, reservoir) in s.reservoirs.iter().enumerate() {
-            let limits = &operating.reservoirs[r];
-            let base = reservoir.storage.min;
-            let range = reservoir.storage.max - base;
-            for (t, bounds) in limits.storage.iter().enumerate() {
-                m.set_bounds(
-                    storage[[r, t]],
-                    (bounds.min - base) / range,
-                    (bounds.max - base) / range,
-                )?;
-            }
-            m.fix(storage[[r, 0]], (reservoir.initial_storage - base) / range)?;
-            for t in 0..self.nt {
-                let change = (storage[[r, t + 1]] - storage[[r, t]]) * range;
-                if let Some(up) = limits.volume_change[t].up {
-                    constraint!(m, change <= up);
-                }
-                if let Some(down) = limits.volume_change[t].down {
-                    constraint!(m, -change <= down);
-                }
-                let mut net = zero + limits.inflow[t];
-                for &(g, sign) in &topology.incidence[r] {
-                    net = net + flow[[g, t]] * (sign * scale);
-                }
-                for &(e, sign) in &topology.tunnel_incidence[r] {
-                    net = net + tunnel[[e, t]] * (sign * scale);
-                }
-                net = net + linear_expression(&routing.reservoir_net[r][t], columns, zero);
-                let seconds = 3600. * (grid[t + 1] - grid[t]);
-                constraint!(
-                    m,
-                    (storage[[r, t + 1]] - storage[[r, t]]) * (range / seconds) / scale
-                        - net / scale
-                        == 0.
-                );
-                let interval = limits.interval_storage[t];
-                for (fraction, correction) in &routing.storage_shape[r][t] {
-                    if *fraction > 0. && *fraction < 1. {
-                        let volume = storage[[r, t]] * (1. - fraction)
-                            + storage[[r, t + 1]] * *fraction
-                            + linear_expression(correction, columns, zero) / range;
-                        constraint!(m, volume >= (interval.min - base) / range);
-                        constraint!(m, volume <= (interval.max - base) / range);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Junctions store no water: incident unit and tunnel flows sum to zero.
-    fn junction_balance(&self, flow: &Matrix<'m>, tunnel: &Matrix<'m>) {
-        let (m, zero) = (self.m, self.zero);
-        let s = &self.problem.case().system;
-        let topology = &self.problem.data.topology;
-        for n in s.reservoirs.len()..s.reservoirs.len() + s.junctions.len() {
-            for t in 0..self.nt {
-                let mut net = zero;
-                for &(g, sign) in &topology.incidence[n] {
-                    net = net + flow[[g, t]] * sign;
-                }
-                for &(e, sign) in &topology.tunnel_incidence[n] {
-                    net = net + tunnel[[e, t]] * sign;
-                }
-                constraint!(m, net == 0.);
-            }
-        }
     }
 
     /// Interval-mean reservoir level, linearized in the two storage endpoints
@@ -719,15 +488,14 @@ impl<'a, 'm> Formulation<'a, 'm> {
 
     /// Level-band windows: every sampled level lies within `max_change` above
     /// a common floor, in hectometres. Levels are linearized at the reference.
-    fn level_bands(
-        &self,
-        storage: &Matrix<'m>,
-        columns: &[Expr<'m>],
-        reference_columns: &[f64],
-    ) -> Result<(), Error> {
+    fn level_bands(&self, storage: &Matrix<'m>, columns: &[Expr<'m>]) -> Result<(), Error> {
         let (m, zero) = (self.m, self.zero);
         let s = &self.problem.case().system;
         let bands = &self.problem.level_windows.bands;
+        let mut reference_columns = self.reference_columns();
+        self.problem
+            .routing
+            .complete_columns(&mut reference_columns);
         variable!(m, band_floor[b in 0..bands.len()]);
         for (b, band) in bands.iter().enumerate() {
             let i = band.reservoir;
@@ -746,7 +514,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     + linear_expression(&point.correction, columns, zero);
                 let v0 = self.previous.map_or(r.initial_storage, |p| {
                     p.storage[i][t] * (1. - fraction) + p.storage[i][t + 1] * fraction
-                }) + point.correction.value(reference_columns);
+                }) + point.correction.value(&reference_columns);
                 let d = r.level.mean_data(v0, v0);
                 let level = (volume - v0) * (d.gradient[0] + d.gradient[1]) + d.value;
                 constraint!(m, level / 100. - band_floor[[b]] >= 0.);
@@ -756,18 +524,17 @@ impl<'a, 'm> Formulation<'a, 'm> {
         Ok(())
     }
 
-    /// Commitment, capacity, conversion, startup and energy-value rows of
-    /// every unit and interval. Variables are `[q, P, E, z, y]`. Returns the
-    /// unit quantities in physical units, without plant states, and the
-    /// estimated revenue net of startup and shutdown costs.
+    /// Gross-head, conversion and energy-value rows of every unit and
+    /// interval, and the incoming-state seed. Returns the revenue estimate
+    /// `Σ 1000 E`.
     fn units(
         &self,
         reference: &Reference,
-        storage: &Matrix<'m>,
+        master: &Master<'m>,
         levels: &Levels<'m>,
-        [flow, power, energy_value, on, start]: [&Matrix<'m>; 5],
+        energy_value: &Matrix<'m>,
         seed_commitment: bool,
-    ) -> Result<(OperatingExpressions<'m>, Expr<'m>), Error> {
+    ) -> Result<Expr<'m>, Error> {
         let (m, zero, scale) = (self.m, self.zero, self.flow_scale);
         let (problem, case) = (self.problem, self.problem.case());
         let (s, topology, operating) = (
@@ -775,33 +542,21 @@ impl<'a, 'm> Formulation<'a, 'm> {
             &problem.data.topology,
             &problem.data.operating,
         );
+        let (storage, on, start) = (&master.storage, &master.on, &master.start);
         let nr = s.reservoirs.len();
         let initial = problem.initial_heads();
-        let mut units = OperatingExpressions {
-            power: vec![],
-            flow: vec![],
-            on: vec![],
-            starts: vec![],
-            stops: vec![],
-            plant_on: vec![],
-        };
         let mut revenue = zero;
         for (g, unit) in s.units.iter().enumerate() {
             let (a, b) = topology.unit_nodes[g];
-            let (mut powers, mut flows, mut states, mut starts, mut stops) =
-                (vec![], vec![], vec![], vec![], vec![]);
             for t in 0..self.nt {
                 let limits = &operating.units[g][t];
-                if let Some(fixed) = case.commitment.get(&unit.name) {
-                    m.fix(on[[g, t]], if fixed[t] { 1. } else { 0. })?;
-                } else if seed_commitment {
+                if seed_commitment && !case.commitment.contains_key(&unit.name) {
                     // Continuing the incoming status has no startup transitions.
                     // SCIP completes the remaining variables and can discard an
                     // infeasible hint without restricting the search.
                     m.set_initial(on[[g, t]], f64::from(unit.operation.initial_on))?;
                     m.set_initial(start[[g, t]], 0.)?;
                 }
-
                 // Linearized conversion κ(x₀) in MW per m³/s at the reference.
                 let plant = &s.plants[topology.unit_plants[g]];
                 let total_flow = topology.plant_units[topology.unit_plants[g]]
@@ -895,15 +650,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 }
 
                 let power_scale = unit.power.max.max(1.);
-                let (q, p) = (flow[[g, t]], power[[g, t]]);
-                commitment::capacity(
-                    m,
-                    on[[g, t]],
-                    [q, p],
-                    problem.unit_discharge_bounds(g, t),
-                    limits.power,
-                    [scale, power_scale],
-                );
+                let (q, p) = (master.flow[[g, t]], master.power[[g, t]]);
                 let per_discharge = machine::power_per_discharge_bounds(
                     unit,
                     limits.flow,
@@ -913,17 +660,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 if per_discharge.max.is_finite() {
                     constraint!(m, p <= q * (scale * per_discharge.max / power_scale));
                 }
-                let previous_on = if t == 0 {
-                    zero + f64::from(unit.operation.initial_on)
-                } else {
-                    on[[g, t - 1]].into()
-                };
-                let stop = commitment::transition(m, on[[g, t]], previous_on, start[[g, t]]);
-                powers.push((p * power_scale).into());
-                flows.push((q * scale).into());
-                states.push(on[[g, t]].into());
-                starts.push(start[[g, t]].into());
-                stops.push(stop);
 
                 // Score the lower of the reference and bounded power revenues.
                 // A poor reference changes the score without ruling out a schedule.
@@ -933,53 +669,18 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let estimate = energy_value[[g, t]];
                 constraint!(m, estimate <= q * (scale * conversion * price));
                 constraint!(m, estimate <= p * (power_scale * price));
-                revenue = revenue + estimate * 1000.
-                    - start[[g, t]] * limits.startup_cost
-                    - stop * limits.shutdown_cost;
+                revenue = revenue + estimate * 1000.;
             }
-            units.power.push(powers);
-            units.flow.push(flows);
-            units.on.push(states);
-            units.starts.push(starts);
-            units.stops.push(stops);
         }
-        Ok((units, revenue))
-    }
-
-    /// Plant on state `u_p` with `z_g ≤ u_p ≤ Σ_g z_g`. A one-unit plant uses
-    /// its unit binary.
-    fn plant_states(&self, on: &Matrix<'m>, unit_on: &Rows<'m>) -> Rows<'m> {
-        let (m, zero) = (self.m, self.zero);
-        let plants = &self.problem.data.topology.plant_units;
-        let groups = plants.iter().filter(|units| units.len() != 1).count();
-        variable!(m, 0.0 <= plant_on[p in 0..groups, t in 0..self.nt] <= 1.0);
-        let mut states = Vec::new();
-        let mut p = 0;
-        for members in plants {
-            if let [g] = members.as_slice() {
-                states.push(unit_on[*g].clone());
-                continue;
-            }
-            let mut row = Vec::new();
-            for t in 0..self.nt {
-                let sum = members.iter().fold(zero, |sum, &g| sum + on[[g, t]]);
-                for &g in members {
-                    constraint!(m, plant_on[[p, t]] >= on[[g, t]]);
-                }
-                constraint!(m, plant_on[[p, t]] <= sum);
-                row.push(plant_on[[p, t]].into());
-            }
-            states.push(row);
-            p += 1;
-        }
-        states
+        Ok(revenue)
     }
 
     /// Soft-limit penalty on storage, linearized level, power and flow.
     fn soft_limits(
         &self,
         storage: &Matrix<'m>,
-        units: &OperatingExpressions<'m>,
+        power: &Rows<'m>,
+        flow: &Rows<'m>,
     ) -> Result<Expr<'m>, Error> {
         let case = self.problem.case();
         if case.soft_constraints.is_empty() {
@@ -1011,14 +712,10 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .collect()
             })
             .collect();
-        self.problem.data.soft_limits.constrain(
-            self.m,
-            &volumes,
-            &levels,
-            &units.power,
-            &units.flow,
-            self.zero,
-        )
+        self.problem
+            .data
+            .soft_limits
+            .constrain(self.m, &volumes, &levels, power, flow, self.zero)
     }
 
     /// No-good cut: the Hamming distance to an excluded assignment is at least one.

@@ -328,16 +328,9 @@ impl ReleaseFraction {
         }
     }
 
-    /// Range of the transported flux minus slope × release over the reference
-    /// domain. Each interval is quadratic, with extrema at its endpoints
-    /// or the stationary point.
-    pub(crate) fn affine_residual_bounds(&self, slope: f64) -> crate::Bounds {
-        self.affine_residual_bounds_on(
-            slope,
-            crate::Bounds::new(self.references[0], *self.references.last().unwrap()),
-        )
-    }
-
+    /// Range of the transported flux minus slope × release over `domain`.
+    /// Each interval is quadratic, with extrema at its endpoints or the
+    /// stationary point.
     pub(crate) fn affine_residual_bounds_on(
         &self,
         slope: f64,
