@@ -1107,12 +1107,34 @@ impl<'a, 'f> Sqp<'a, 'f> {
     fn determined_step(&mut self, reduced: &ReducedQp) -> Option<SolverStatus> {
         let tol = self.tolerance;
         let d = reduced.expand_primal(&[]);
-        let d_inf = d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         let it = &mut self.iterate;
         let trial = &mut self.trial;
-        for ((value, &xj), &dj) in trial.x.iter_mut().zip(&it.x).zip(&d) {
-            *value = xj + dj;
+        // Halve the Newton step of the determined system until it reduces
+        // the violation; the full step is tried first.
+        let mut alpha = 1.;
+        for _ in 0..30 {
+            for ((value, &xj), &dj) in trial.x.iter_mut().zip(&it.x).zip(&d) {
+                *value = xj + alpha * dj;
+            }
+            let Some(f_new) = self
+                .evaluator
+                .eval_f(&trial.x, true)
+                .filter(|v| v.is_finite())
+            else {
+                alpha *= 0.5;
+                continue;
+            };
+            if !self.evaluator.eval_g(&trial.x, false, &mut trial.g) {
+                alpha *= 0.5;
+                continue;
+            }
+            let (vt_inf, _) = self.structure.violations(&trial.x, &trial.g);
+            if vt_inf < it.v_inf || (vt_inf <= tol && f_new < it.f) {
+                break;
+            }
+            alpha *= 0.5;
         }
+        let d_inf = alpha * d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         if let Some(f_new) = self
             .evaluator
             .eval_f(&trial.x, true)

@@ -622,11 +622,8 @@ fn validate(
         for t in 0..mesh.dt.len() {
             let j = mesh.interval[t];
             let interval = &operating.tunnels[e][j];
-            let Some(law) = interval
-                .positions
-                .iter()
-                .find(|p| p.opening == schedule.tunnel_opening[e][t])
-            else {
+            let opening = schedule.tunnel_opening[e][t];
+            let Some(law) = interval.position_of(opening).map(|i| interval.positions[i]) else {
                 result.operating_limits = f64::INFINITY;
                 continue;
             };
@@ -639,7 +636,7 @@ fn validate(
             } else {
                 ((schedule.head[a][layout.node(a).cell_at(mesh.grid[t])]
                     - schedule.head[b][layout.node(b).cell_at(mesh.grid[t])])
-                    - law.resistance * q * q.abs())
+                    - crate::operation::data::gate_resistance(tunnel, opening) * q * q.abs())
                 .abs()
             };
             result.pressure_balance = result.pressure_balance.max(error);

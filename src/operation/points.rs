@@ -519,6 +519,7 @@ impl OperatingPoints {
         flow: &[Vec<Expr<'_>>],
         tailwater: &[Vec<Expr<'_>>],
         controls: &crate::optimization::proposal::DiscreteControls,
+        gate: &[Vec<Option<Expr<'_>>>],
         start: Option<&crate::optimization::dispatch::DispatchInitial>,
         laws: &mut Vec<Equation>,
     ) -> Result<(), Error> {
@@ -718,7 +719,11 @@ impl OperatingPoints {
                     .map(|(e, row)| {
                         row.iter()
                             .enumerate()
-                            .map(|(t, v)| v.positions[controls.gate_position[e][t]].opening)
+                            .map(|(t, v)| {
+                                let law = &v.positions[controls.gate_position[e][t]];
+                                let a = initial.tunnel_opening[e][t];
+                                if law.contains(a) { a } else { law.opening }
+                            })
                             .collect()
                     })
                     .collect();
@@ -924,7 +929,7 @@ impl OperatingPoints {
                 let law = &interval.positions[controls.gate_position[e][operating_t]];
                 if !lifted_tunnel(e) {
                     if law.opening > 0. {
-                        let drop = law.resistance * interval.capacity.powi(2);
+                        let drop = law.resistance_max * interval.capacity.powi(2);
                         let lower = if p.data.topology.tunnel_outfalls[e].is_some() {
                             0.
                         } else {
@@ -977,13 +982,21 @@ impl OperatingPoints {
                         )
                         / scale,
                 )?;
-                if law.opening > 0. {
+                let flow = LinearForm::variable(
+                    tq_flat[[tq[k][e].unwrap()]].var_id().unwrap().index(),
+                    scale,
+                );
+                if let Some(opening) = gate[e][operating_t] {
+                    laws.push(Equation::gate_pressure(
+                        nlp::linear_form(m, head[a] - head[b])?,
+                        flow,
+                        nlp::linear_form(m, opening)?,
+                        Arc::new(s.tunnels[e].clone()),
+                    ));
+                } else if law.opening > 0. {
                     laws.push(Equation::tunnel_pressure(
                         nlp::linear_form(m, head[a] - head[b])?,
-                        LinearForm::variable(
-                            tq_flat[[tq[k][e].unwrap()]].var_id().unwrap().index(),
-                            scale,
-                        ),
+                        flow,
                         law.resistance,
                     ));
                 }

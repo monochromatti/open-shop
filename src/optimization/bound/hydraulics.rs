@@ -267,6 +267,18 @@ impl<'m> Network<'_, 'm> {
             .map(|interval| interval.positions.len())
             .sum();
         variable!(model, gate_choice[k in 0..count], Bin);
+        let continuous: usize = problem
+            .data
+            .operating
+            .tunnels
+            .iter()
+            .flatten()
+            .flat_map(|interval| &interval.positions)
+            .filter(|p| p.continuous())
+            .count();
+        variable!(model, gate_b[k in 0..continuous]);
+        variable!(model, gate_r[k in 0..continuous]);
+        let next_continuous = std::cell::Cell::new(0);
         let mut gate_on = Vec::new();
         let mut openings = Vec::new();
         let mut next = 0;
@@ -277,15 +289,36 @@ impl<'m> Network<'_, 'm> {
             let mut on = Vec::new();
             let mut row = Vec::new();
             let mut previous = self.zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
+            // A continuous open range has position b and resistance r with
+            // the exact link R(b) = r: L / b = r, or L + G(b) = r.
+            let gate_law = |gate: &crate::operation::data::TunnelPosition| -> Result<(Expr<'m>, Expr<'m>), Error> {
+                if !gate.continuous() {
+                    return Ok((self.zero + gate.opening, self.zero + gate.resistance));
+                }
+                let k = next_continuous.replace(next_continuous.get() + 1);
+                let (b, r) = (gate_b[[k]], gate_r[[k]]);
+                model.set_bounds(b, gate.range.min, gate.range.max)?;
+                model.set_bounds(r, gate.resistance, gate.resistance_max)?;
+                match &tunnel.gate_loss_factor_curve {
+                    None => equation(model, (r * b - tunnel.loss_factor).into()),
+                    Some(curve) => equation(
+                        model,
+                        r - tunnel.loss_factor
+                            - curves::table(b.into(), gate.range, curve, self.zero),
+                    ),
+                }
+                Ok((b.into(), r.into()))
+            };
             for (j, interval) in intervals.iter().enumerate() {
                 let mut open = self.zero;
                 let mut resistance = self.zero;
                 let mut opening = self.zero;
                 if let [gate] = interval.positions.as_slice() {
-                    opening = opening + gate.opening;
+                    let (b, r) = gate_law(gate)?;
+                    opening = opening + b;
                     if gate.opening > 0. {
                         open = open + 1.;
-                        resistance = resistance + gate.resistance;
+                        resistance = resistance + r;
                     }
                 } else {
                     let mut total = self.zero;
@@ -293,10 +326,11 @@ impl<'m> Network<'_, 'm> {
                         let w = gate_choice[[next]];
                         next += 1;
                         total = total + w;
-                        opening = opening + w * gate.opening;
+                        let (b, r) = gate_law(gate)?;
+                        opening = opening + w * b;
                         if gate.opening > 0. {
                             open = open + w;
-                            resistance = resistance + w * gate.resistance;
+                            resistance = resistance + w * r;
                         }
                     }
                     constraint!(model, total == 1.);

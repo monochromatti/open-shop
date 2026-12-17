@@ -138,11 +138,7 @@ impl Proposal {
             .map(|(e, row)| {
                 row.iter()
                     .enumerate()
-                    .map(|(t, v)| {
-                        v.positions
-                            .iter()
-                            .position(|p| p.opening == physical_controls.tunnel_opening[e][t])
-                    })
+                    .map(|(t, v)| v.position_of(physical_controls.tunnel_opening[e][t]))
                     .collect::<Option<Vec<_>>>()
             })
             .collect::<Option<Vec<_>>>()

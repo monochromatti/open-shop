@@ -313,11 +313,7 @@ impl Controls {
         }
         for (e, row) in self.tunnel_opening.iter().enumerate() {
             for (t, a) in row.iter().enumerate() {
-                if !p.data.operating.tunnels[e][t]
-                    .positions
-                    .iter()
-                    .any(|v| v.opening == *a)
-                {
+                if p.data.operating.tunnels[e][t].position_of(*a).is_none() {
                     return Err(Error::Input(
                         "tunnel opening is not an allowed position in this interval".into(),
                     ));

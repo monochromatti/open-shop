@@ -256,6 +256,14 @@ requires $H_v<H_w$. In either direction, friction dissipates energy with a
 loss proportional to $Q^2$. Flows through branches and loops follow from
 these head equations and the junction balances.
 
+A continuous gate chooses $b_(e t) in [underline(b)_e, overline(b)_e]$ with
+$underline(b)_e>0$ when open, or $b_(e t)=0$ exactly if closure is listed. The
+open position enters @eq:tunnel directly, so dispatch solves
+$H_v-H_w=K_e (b) Q abs(Q)$ with $b$ as a variable. A linear proposal uses the
+flow range over the resistance extremes
+$[min_b K_e (b), max_b K_e (b)]$, and the global model keeps $b$ and
+$r=K_e (b)$ with the exact link $r b=R_e$ or $r=R_e+G_e (b)$.
+
 A closed gate permits a head difference while stopping flow:
 
 $ b_(e t) = 0 ==> Q_(e t) = 0, quad

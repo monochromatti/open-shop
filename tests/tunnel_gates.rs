@@ -168,3 +168,133 @@ fn closed_gate_does_not_transmit_a_head_bound() {
     assert!(result.schedule.objective.abs() < 1e-6);
     assert!(result.bound.upper_bound.abs() < 1e-5);
 }
+
+/// Upper (100 m) and Lower (20 m) joined by a continuous gate on [0.2, 1]
+/// that may also close exactly. Its observed flow is fixed by a requirement.
+fn continuous(curve: Option<TableCurve>, flow: Vec<f64>) -> ScheduleCase {
+    let mut c = case();
+    let e = &mut c.system.tunnels[0];
+    e.gate_positions = vec![0.];
+    e.continuous_opening = Some(Bounds::new(0.2, 1.));
+    e.gate_adjustment_cost = 0.;
+    if let Some(curve) = curve {
+        e.loss_factor = 1.;
+        e.gate_loss_factor_curve = Some(curve);
+    }
+    c.system.reservoirs[1].water_value = 0.;
+    c.system.reservoirs[0].water_value = 0.01;
+    let mut gauge = FlowRequirement::new("Gauge");
+    gauge.tunnels = vec!["Link".into()];
+    c.flow_requirements = vec![gauge];
+    for attribute in [Attribute::FlowMin, Attribute::FlowMax] {
+        c.operations.push(OperationalSeries {
+            object: Object::FlowRequirement("Gauge".into()),
+            attribute,
+            times: vec![0., 1.],
+            values: flow.clone(),
+        });
+    }
+    c
+}
+
+fn solve_and_replay(c: &ScheduleCase) -> Schedule {
+    let s = solve(c);
+    let (fine, error) = SchedulingProblem::new(c)
+        .unwrap()
+        .validate_replay(&s, &TimeAccuracy::default())
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+    s
+}
+
+#[test]
+fn a_continuous_gate_finds_an_interior_opening_for_a_required_flow() {
+    // 80 m = (5 / b) Q², so Q = 4 √b: 3 m³/s needs b = 9/16. The ends of
+    // the range give 1.79 and 4 m³/s.
+    let s = solve_and_replay(&continuous(None, vec![3., 3.]));
+    for t in 0..2 {
+        assert!(
+            (s.tunnel_opening[0][t] - 0.5625).abs() < 1e-6,
+            "{:?}",
+            s.tunnel_opening
+        );
+        assert!((s.tunnel_flow[0][t] - 3.).abs() < 1e-6);
+    }
+    // The coupled bound with b and r = 5 / b encloses the schedule.
+    let bounded = SchedulingProblem::new(&continuous(None, vec![3., 3.]))
+        .unwrap()
+        .solve_with_gap(
+            &SolveOptions {
+                time_limit: 10.,
+                ..Default::default()
+            },
+            1e-4,
+        )
+        .unwrap();
+    assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
+    assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs().max(1.));
+    // With R = 1 + G(b): 80 / 9 = 1 + 10 − 20 (b − 0.5) at b = 0.60556.
+    let curve = TableCurve::new(vec![0., 0.5, 1.], vec![100., 10., 0.]).unwrap();
+    let s = solve_and_replay(&continuous(Some(curve), vec![3., 3.]));
+    let b = 0.5 + (10. - (80. / 9. - 1.)) / 20.;
+    for t in 0..2 {
+        assert!(
+            (s.tunnel_opening[0][t] - b).abs() < 1e-6,
+            "{:?}",
+            s.tunnel_opening
+        );
+    }
+}
+
+#[test]
+fn a_closed_continuous_gate_stops_flow_and_can_reopen_at_an_interior_position() {
+    // No flow is wanted first: only exact closure gives it, since the open
+    // range passes at least 1.79 m³/s. Then 3 m³/s reopens the gate.
+    let mut c = continuous(None, vec![0., 3.]);
+    c.system.tunnels[0].gate_adjustment_cost = 10.;
+    let s = solve_and_replay(&c);
+    assert_eq!(s.tunnel_opening[0][0], 0.);
+    assert_eq!(s.tunnel_flow[0][0], 0.);
+    assert!((s.tunnel_opening[0][1] - 0.5625).abs() < 1e-6);
+    // The initial opening is 0: one change of 0.5625 at 10 per unit position.
+    assert!((s.gate_adjustment_cost - 5.625).abs() < 1e-5);
+    // A closed gate under 80 m of head difference stays dry in reconstruction.
+    let mut controls = s.controls().unwrap();
+    controls.tunnel_opening[0] = vec![0., 0.];
+    let r = SchedulingProblem::new(&c)
+        .unwrap()
+        .reconstruct(&controls)
+        .unwrap();
+    assert!(r.tunnel_flow[0].iter().all(|q| *q == 0.));
+    // An opening outside every admitted state is rejected.
+    controls.tunnel_opening[0] = vec![0.1, 0.5];
+    assert!(
+        SchedulingProblem::new(&c)
+            .unwrap()
+            .reconstruct(&controls)
+            .is_err()
+    );
+}
+
+#[test]
+fn continuous_gate_inputs_are_validated() {
+    let mut c = continuous(None, vec![3., 3.]);
+    c.system.tunnels[0].continuous_opening = Some(Bounds::new(0., 1.));
+    assert!(SchedulingProblem::new(&c).is_err());
+    let mut c = continuous(None, vec![3., 3.]);
+    c.system.tunnels[0].gate_positions = vec![0., 0.5];
+    assert!(SchedulingProblem::new(&c).is_err());
+    // A prescribed opening in the range is held, also in the continuous mode.
+    let mut c = continuous(None, vec![0., 100.]);
+    c.operations.retain(|o| o.attribute != Attribute::FlowMax);
+    c.operations[0].values = vec![0., 0.];
+    c.operations.push(OperationalSeries {
+        object: Object::Tunnel("Link".into()),
+        attribute: Attribute::Opening,
+        times: vec![0.],
+        values: vec![0.25],
+    });
+    let s = solve(&c);
+    assert!(s.tunnel_opening[0].iter().all(|b| *b == 0.25));
+    assert!(s.tunnel_flow[0].iter().all(|q| (q - 2.).abs() < 1e-6));
+}

@@ -140,10 +140,48 @@ pub(crate) struct ReservoirData {
     pub volume_change: Vec<ChangeLimit>,
     pub level_change: Vec<ChangeLimit>,
 }
+/// One selectable gate state. A fixed position has `range = [opening,
+/// opening]`. A continuous open range has `opening = range.max` as reference
+/// and `resistance` is the least resistance over the range.
 #[derive(Clone, Copy)]
 pub(crate) struct TunnelPosition {
     pub opening: f64,
     pub resistance: f64,
+    pub range: Bounds,
+    /// Largest resistance over `range`.
+    pub resistance_max: f64,
+}
+impl TunnelPosition {
+    pub fn continuous(&self) -> bool {
+        self.range.min < self.range.max
+    }
+    pub fn contains(&self, opening: f64) -> bool {
+        self.range.min <= opening && opening <= self.range.max
+    }
+    /// Discharge range of this open state over bounded end heads: the union
+    /// over its resistance extremes, since flow decreases with resistance.
+    pub fn discharge_bounds(&self, source: Bounds, target: Bounds, capacity: Bounds) -> Bounds {
+        let [a, b] = [self.resistance, self.resistance_max].map(|r| {
+            crate::hydraulics::physics::tunnel_discharge_bounds(source, target, r, capacity)
+        });
+        Bounds::new(a.min.min(b.min), a.max.max(b.max))
+    }
+}
+
+/// Resistance `R(b)` of an open gate, s²/m⁵: `loss_factor / b` without a
+/// gate-loss curve, else `loss_factor + G(b)`.
+pub(crate) fn gate_resistance(tunnel: &crate::Tunnel, opening: f64) -> f64 {
+    match &tunnel.gate_loss_factor_curve {
+        Some(c) => tunnel.loss_factor + c.extended_value(opening),
+        None => tunnel.loss_factor / opening,
+    }
+}
+
+impl TunnelInterval {
+    /// The selectable position that admits `opening`, if any.
+    pub fn position_of(&self, opening: f64) -> Option<usize> {
+        self.positions.iter().position(|p| p.contains(opening))
+    }
 }
 pub(crate) struct TunnelInterval {
     pub capacity: f64,
@@ -350,8 +388,13 @@ impl OperatingData {
                 && s.attribute == Opening
             {
                 let e = system.tunnels.iter().find(|e| &e.name == name).unwrap();
-                if !e.gate_positions.is_empty()
-                    && s.values.iter().any(|v| !e.gate_positions.contains(v))
+                let admitted = |v: &f64| {
+                    e.gate_positions.contains(v)
+                        || e.continuous_opening
+                            .is_some_and(|r| r.min <= *v && *v <= r.max)
+                };
+                if (!e.gate_positions.is_empty() || e.continuous_opening.is_some())
+                    && !s.values.iter().all(admitted)
                 {
                     return Err(Error::Input(format!(
                         "{name}: opening schedule must select declared gate positions"
@@ -832,21 +875,24 @@ impl OperatingData {
                         tunnel.name
                     )));
                 }
-                let permitted = if tunnel.gate_positions.is_empty() {
-                    vec![value(m, Opening, time, Some(tunnel.opening), false).unwrap()]
-                } else if let Some(opening) = value(m, Opening, time, None, false) {
-                    vec![opening]
-                } else {
-                    tunnel.gate_positions.clone()
-                };
+                let prescribed = value(m, Opening, time, None, false);
+                let permitted =
+                    if tunnel.gate_positions.is_empty() && tunnel.continuous_opening.is_none() {
+                        vec![value(m, Opening, time, Some(tunnel.opening), false).unwrap()]
+                    } else if let Some(opening) = prescribed {
+                        vec![opening]
+                    } else {
+                        tunnel.gate_positions.clone()
+                    };
                 let mut positions = Vec::new();
                 for opening in permitted {
                     let resistance = if opening == 0. {
                         tunnel.loss_factor
-                    } else if let Some(c) = &tunnel.gate_loss_factor_curve {
-                        tunnel.loss_factor + c.value(opening)?
                     } else {
-                        tunnel.loss_factor / opening
+                        if let Some(c) = &tunnel.gate_loss_factor_curve {
+                            c.value(opening)?;
+                        }
+                        gate_resistance(tunnel, opening)
                     };
                     if !resistance.is_finite() {
                         return Err(Error::Input(format!(
@@ -857,6 +903,27 @@ impl OperatingData {
                     positions.push(TunnelPosition {
                         opening,
                         resistance,
+                        range: Bounds::new(opening, opening),
+                        resistance_max: resistance,
+                    });
+                }
+                if let (Some(range), None) = (tunnel.continuous_opening, prescribed) {
+                    // Extremes of R over the range: its ends and interior knots.
+                    let (lo, hi) = tunnel
+                        .gate_loss_factor_curve
+                        .iter()
+                        .flat_map(|c| c.coordinates().iter().copied())
+                        .filter(|&b| range.min < b && b < range.max)
+                        .chain([range.min, range.max])
+                        .map(|b| gate_resistance(tunnel, b))
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
+                            (lo.min(r), hi.max(r))
+                        });
+                    positions.push(TunnelPosition {
+                        opening: range.max,
+                        resistance: lo,
+                        range,
+                        resistance_max: hi,
                     });
                 }
                 intervals.push(TunnelInterval {

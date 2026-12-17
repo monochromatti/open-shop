@@ -777,12 +777,8 @@ impl<'a> PressureSystems<'a> {
             for &e in &pressure.explicit_tunnels {
                 let opening = controls.tunnel_opening[e][j];
                 if opening > 0. {
-                    let resistance = p.data.operating.tunnels[e][j]
-                        .positions
-                        .iter()
-                        .find(|v| v.opening == opening)
-                        .unwrap()
-                        .resistance;
+                    let resistance =
+                        crate::operation::data::gate_resistance(&s.tunnels[e], opening);
                     let (a, b) = p.data.topology.tunnel_nodes[e];
                     let dh = state.head[a] - state.head[b];
                     // Invert R Q |Q| = Δh without clipping capacity or
@@ -881,16 +877,8 @@ fn hydraulic_step_in_domain(
         .tunnels
         .iter()
         .map(|&e| {
-            let row = &p.data.operating.tunnels[e];
             let a = controls.tunnel_opening[e][j];
-            (a > 0.).then(|| {
-                row[j]
-                    .positions
-                    .iter()
-                    .find(|v| v.opening == a)
-                    .unwrap()
-                    .resistance
-            })
+            (a > 0.).then(|| crate::operation::data::gate_resistance(&s.tunnels[e], a))
         })
         .collect();
     let mut x = Vec::new();

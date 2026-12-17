@@ -311,12 +311,7 @@ impl<'m> Master<'m> {
                         if gate.opening == 0. {
                             Bounds::new(0., 0.)
                         } else {
-                            crate::hydraulics::physics::tunnel_discharge_bounds(
-                                source,
-                                target,
-                                gate.resistance,
-                                capacity,
-                            )
+                            gate.discharge_bounds(source, target, capacity)
                         }
                     })
                     .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |a, b| {

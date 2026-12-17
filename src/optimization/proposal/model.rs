@@ -33,7 +33,7 @@
 use super::{DiscreteControls, Proposal};
 use crate::{
     Bounds, Error, PreparedProblem, ReferenceLevel, RiverLaw, UnitMode,
-    hydraulics::{machine, physics},
+    hydraulics::machine,
     optimization::{master::Master, nlp::linear_expression},
 };
 use oximo::{expr::VarId, prelude::*};
@@ -371,10 +371,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let (mut lower, mut upper) = (zero, zero);
                 for (&selected, law) in weights.iter().zip(&interval.positions) {
                     if law.opening > 0. {
-                        let flows = physics::tunnel_discharge_bounds(
+                        let flows = law.discharge_bounds(
                             heads.0,
                             heads.1,
-                            law.resistance,
                             Bounds::new(lower_capacity, interval.capacity),
                         );
                         lower = lower + selected * (flows.min / scale);

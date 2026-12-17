@@ -10,6 +10,8 @@ pub(crate) struct DispatchVariables {
     pub tunnel_flow: Vec<Vec<VarId>>,
     pub river_withdrawal: Vec<Vec<VarId>>,
     pub river_opening: Vec<Vec<VarId>>,
+    /// Continuous tunnel gate positions by control interval.
+    pub tunnel_opening: Vec<Vec<Option<VarId>>>,
     pub junction_head: Vec<Vec<VarId>>,
     pub unit_flow_scale: Vec<f64>,
     pub tunnel_flow_scale: Vec<f64>,
@@ -103,7 +105,12 @@ impl DispatchVariables {
             .map(|(e, row)| {
                 row.iter()
                     .enumerate()
-                    .map(|(t, p)| p.positions[controls.gate_position[e][t]].opening)
+                    .map(|(t, p)| {
+                        let law = &p.positions[controls.gate_position[e][t]];
+                        self.tunnel_opening[e][t].map_or(law.opening, |b| {
+                            x[b.index()].clamp(law.range.min, law.range.max)
+                        })
+                    })
                     .collect()
             })
             .collect();

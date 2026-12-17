@@ -88,6 +88,9 @@ struct Variables<'m> {
     junction_head: Vec<Vec<Var<'m>>>,
     withdrawal: Vec<Vec<Var<'m>>>,
     opening: Vec<Vec<Var<'m>>>,
+    /// Open position of a continuous tunnel gate, per control interval, when
+    /// the selected state is the continuous open range.
+    gate: Vec<Vec<Option<Var<'m>>>>,
     /// Mean level of reservoirs with a curved storage table, by `curve_index`.
     mean_level: Vec<Vec<Var<'m>>>,
     /// Net head of running units on the plant partition.
@@ -191,6 +194,7 @@ pub(crate) fn build_dispatch(
         &units.flow,
         &tailwater,
         controls,
+        &f.gate_positions(),
         f.start,
         &mut f.laws,
     )?;
@@ -241,7 +245,7 @@ pub(crate) fn build_dispatch(
             f.start.map(|_| reference_columns.as_slice()),
         )?;
     revenue = revenue - river_transition_cost;
-    revenue = revenue - f.gate_adjustment_cost();
+    revenue = revenue - f.gate_adjustment_cost()?;
     objective!(m, Max, revenue / 1000.);
     f.finish(transfer, reserve_capacity)
 }
@@ -404,6 +408,7 @@ impl<'m> Variables<'m> {
             junction_head: rows(&nhj, |k| hj_flat[[k]]),
             withdrawal: rows(&nqr, |k| qr_flat[[k]]),
             opening,
+            gate: vec![],
             mean_level: rows(&nhm, |k| hm_flat[[k]]),
             unit_head: select(&ht_idx, &ht_flat),
             power: select(&pt_idx, &pt_flat),
@@ -1057,6 +1062,47 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let (layout, topology) = (&problem.layout, &problem.data.topology);
         let initial_head = problem.initial_heads();
         let head_at = |node: usize, time: f64| head[node][layout.node(node).cell_at(time)];
+        let tunnels: Vec<_> = problem
+            .case()
+            .system
+            .tunnels
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect();
+        // One open position per control interval for a continuous gate.
+        let selected = |e: usize, j: usize| {
+            &problem.data.operating.tunnels[e][j].positions[self.controls.gate_position[e][j]]
+        };
+        let count = (0..tunnels.len())
+            .flat_map(|e| (0..self.nc).map(move |j| (e, j)))
+            .filter(|&(e, j)| selected(e, j).continuous())
+            .count();
+        variable!(m, gate_flat[k in 0..count]);
+        let mut next = 0;
+        let mut gate = Vec::new();
+        for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
+            let mut row = Vec::new();
+            for j in 0..intervals.len() {
+                let law = selected(e, j);
+                if !law.continuous() {
+                    row.push(None);
+                    continue;
+                }
+                let b = gate_flat[[next]];
+                next += 1;
+                m.set_bounds(b, law.range.min, law.range.max)?;
+                let guess = self
+                    .start
+                    .map(|p| p.controls.tunnel_opening[e][j])
+                    .filter(|&v| law.contains(v))
+                    .unwrap_or(law.range.max);
+                m.set_initial(b, guess)?;
+                row.push(Some(b));
+            }
+            gate.push(row);
+        }
+        self.x.gate = gate;
         for (e, row) in self.x.tunnel.iter().enumerate() {
             let mesh = layout.tunnel(e);
             let scale = self.scale.tunnel[e];
@@ -1086,7 +1132,15 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .start
                     .map_or(guess / scale, |p| p.tunnel_flow[e][t] / scale);
                 m.set_initial(tunnel_flow, guess.clamp(lower, capacity))?;
-                if law.opening > 0. {
+                if let Some(b) = self.x.gate[e][j] {
+                    let difference = head_at(source, mesh.grid[t]) - head_at(target, mesh.grid[t]);
+                    self.laws.push(Equation::gate_pressure(
+                        nlp::linear_form(m, difference)?,
+                        LinearForm::variable(var_index(tunnel_flow), scale),
+                        LinearForm::variable(var_index(b), 1.),
+                        tunnels[e].clone(),
+                    ));
+                } else if law.opening > 0. {
                     let difference = head_at(source, mesh.grid[t]) - head_at(target, mesh.grid[t]);
                     self.laws.push(Equation::tunnel_pressure(
                         nlp::linear_form(m, difference)?,
@@ -1466,6 +1520,15 @@ impl<'a, 'm> Formulation<'a, 'm> {
     }
 
     /// Fixed tunnel gate open indicators.
+    /// Continuous gate positions as expressions, per tunnel and control interval.
+    fn gate_positions(&self) -> Vec<Vec<Option<Expr<'m>>>> {
+        self.x
+            .gate
+            .iter()
+            .map(|row| row.iter().map(|b| b.map(Expr::from)).collect())
+            .collect()
+    }
+
     fn gate_states(&self) -> Rows<'m> {
         let positions = &self.controls.gate_position;
         self.problem
@@ -1553,22 +1616,41 @@ impl<'a, 'm> Formulation<'a, 'm> {
     }
 
     /// Cost of moving tunnel gates between the fixed positions.
-    fn gate_adjustment_cost(&self) -> f64 {
-        let openings: Vec<Vec<f64>> = self
-            .problem
-            .data
-            .operating
-            .tunnels
+    /// `Σ c |b_j − b_{j−1}|` with epigraph variables where a continuous gate
+    /// position is a decision; fixed positions contribute constants.
+    fn gate_adjustment_cost(&self) -> Result<Expr<'m>, Error> {
+        let m = self.m;
+        let tunnels = &self.problem.case().system.tunnels;
+        let count = tunnels
             .iter()
-            .enumerate()
-            .map(|(e, row)| {
-                row.iter()
-                    .enumerate()
-                    .map(|(j, p)| p.positions[self.controls.gate_position[e][j]].opening)
-                    .collect()
-            })
-            .collect();
-        crate::economics::gate_adjustment_cost(&self.problem.case().system.tunnels, &openings)
+            .filter(|t| t.gate_adjustment_cost > 0.)
+            .count()
+            * self.nc;
+        variable!(m, gate_change[k in 0..count] >= 0.);
+        let mut next = 0;
+        let mut cost = self.zero;
+        for (e, tunnel) in tunnels.iter().enumerate() {
+            if tunnel.gate_adjustment_cost == 0. {
+                continue;
+            }
+            let mut previous: Expr<'m> =
+                self.zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
+            for (j, interval) in self.problem.data.operating.tunnels[e].iter().enumerate() {
+                let opening: Expr<'m> = match self.x.gate[e][j] {
+                    Some(b) => b.into(),
+                    None => {
+                        self.zero + interval.positions[self.controls.gate_position[e][j]].opening
+                    }
+                };
+                let change = gate_change[[next]];
+                next += 1;
+                constraint!(m, change >= opening - previous);
+                constraint!(m, change >= previous - opening);
+                cost = cost + change * tunnel.gate_adjustment_cost;
+                previous = opening;
+            }
+        }
+        Ok(cost)
     }
 
     /// Translate the model and laws to the NLP, with reduction hints for
@@ -1623,6 +1705,11 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 junction_head,
                 river_withdrawal,
                 river_opening: ids(&x.opening),
+                tunnel_opening: x
+                    .gate
+                    .iter()
+                    .map(|row| row.iter().map(|b| b.map(|b| b.var_id().unwrap())).collect())
+                    .collect(),
                 unit_flow_scale: self.scale.unit,
                 tunnel_flow_scale: self.scale.tunnel,
                 river_flow_scale: self.scale.river,

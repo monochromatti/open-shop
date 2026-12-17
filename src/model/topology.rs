@@ -416,6 +416,24 @@ impl ScheduleCase {
                     tunnel.name
                 )));
             }
+            if let Some(range) = tunnel.continuous_opening {
+                let admits = |b: f64| {
+                    (b == 0. && tunnel.gate_positions == [0.]) || (range.min <= b && b <= range.max)
+                };
+                if !(range.min.is_finite() && range.max.is_finite())
+                    || range.min <= 0.
+                    || range.max > 1.
+                    || range.min >= range.max
+                    || !(tunnel.gate_positions.is_empty() || tunnel.gate_positions == [0.])
+                    || !admits(tunnel.opening)
+                    || !admits(tunnel.initial_opening.unwrap_or(tunnel.opening))
+                {
+                    return Err(Error::Input(format!(
+                        "{}: a continuous gate needs 0 < min < max <= 1, at most the closed position 0 listed, and static/initial openings it admits",
+                        tunnel.name
+                    )));
+                }
+            }
             if let Some(curve) = &tunnel.gate_loss_factor_curve
                 && (curve.coordinates()[0] > 0.
                     || *curve.coordinates().last().unwrap() < 1.

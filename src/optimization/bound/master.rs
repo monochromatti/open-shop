@@ -235,7 +235,7 @@ impl<'m> Master<'m> {
                     controls.tunnel_opening[e][j] = operating.tunnels[e][j]
                         .positions
                         .iter()
-                        .map(|gate| gate.opening)
+                        .map(|gate| value.clamp(gate.range.min, gate.range.max))
                         .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
                         .unwrap();
                 }

@@ -42,6 +42,8 @@ pub(crate) struct StorageHeadEquation {
 pub(crate) enum PhysicalFunction {
     /// Signed tunnel loss `q |q|` of flow `q`.
     TunnelLoss,
+    /// Signed gate loss `R(b) q |q|` of flow `q` and open gate position `b`.
+    GateLoss(Arc<crate::Tunnel>),
     /// Machine loss `q²`.
     MachineLoss,
     /// Outlet level `max(h, floor)`.
@@ -120,6 +122,9 @@ impl PhysicalFunction {
     fn value(&self, x: [f64; 3]) -> f64 {
         match self {
             Self::TunnelLoss => x[0] * x[0].abs(),
+            Self::GateLoss(t) => {
+                crate::operation::data::gate_resistance(t, x[1]) * x[0] * x[0].abs()
+            }
             Self::MachineLoss => x[0] * x[0],
             Self::OutletFloor(floor) => x[0].max(*floor),
             Self::Transfer(c) => c.data(x[0]).value,
@@ -162,6 +167,28 @@ impl PhysicalFunction {
                 Derivatives {
                     gradient: [first, 0., 0.],
                     hessian: [[second, 0., 0.], [0.; 3], [0.; 3]],
+                }
+            }
+            Self::GateLoss(t) => {
+                // R(b) is L / b, or L + G(b) with piecewise-linear G.
+                let (q, b) = (x[0], x[1]);
+                let r = crate::operation::data::gate_resistance(t, b);
+                let (dr, ddr) = match &t.gate_loss_factor_curve {
+                    None => (-t.loss_factor / (b * b), 2. * t.loss_factor / (b * b * b)),
+                    Some(c) => {
+                        let k = c.coordinates();
+                        let i = k
+                            .partition_point(|v| *v <= b)
+                            .saturating_sub(1)
+                            .min(k.len() - 2);
+                        ((c.values()[i + 1] - c.values()[i]) / (k[i + 1] - k[i]), 0.)
+                    }
+                };
+                let sign = if q == 0. { 0. } else { q.signum() };
+                let (s, ds, dds) = (q * q.abs(), 2. * q.abs(), 2. * sign);
+                Derivatives {
+                    gradient: [r * ds, dr * s, 0.],
+                    hessian: [[r * dds, dr * ds, 0.], [dr * ds, ddr * s, 0.], [0.; 3]],
                 }
             }
             Self::Transfer(c) => c.data(x[0]).into(),
@@ -208,6 +235,24 @@ pub(crate) struct Equation {
 }
 impl Equation {
     /// Heads in metres, flow in m³/s. Scale pressure residuals by 100 m.
+    /// `H_a − H_b = R(b) Q|Q|` with a continuous open gate position `b`.
+    pub fn gate_pressure(
+        difference: LinearForm,
+        flow: LinearForm,
+        opening: LinearForm,
+        tunnel: Arc<crate::Tunnel>,
+    ) -> Self {
+        Self {
+            linear: difference.scaled(0.01),
+            terms: vec![Term {
+                function: PhysicalFunction::GateLoss(tunnel),
+                inputs: [flow, opening, LinearForm::default()],
+                weight: -1. / 100.,
+            }],
+            bounds: Bounds::new(0., 0.),
+        }
+    }
+
     pub fn tunnel_pressure(difference: LinearForm, flow: LinearForm, resistance: f64) -> Self {
         Self {
             linear: difference.scaled(0.01),
@@ -950,6 +995,37 @@ mod tests {
             assert_eq!(outlet.value(x), level.max(12.));
             assert_eq!(outlet.gradient(x)[0], slope);
             assert_eq!(outlet.data(x).hessian[0][0], 0.);
+        }
+    }
+
+    #[test]
+    fn gate_loss_derivatives_match_differences_in_flow_and_position() {
+        let mut plain = crate::Tunnel::new("Gate", "A", "B", 10., 5.);
+        let mut curved = plain.clone();
+        curved.loss_factor = 1.;
+        curved.gate_loss_factor_curve =
+            Some(TableCurve::new(vec![0., 0.5, 1.], vec![100., 10., 0.]).unwrap());
+        plain.continuous_opening = Some(Bounds::new(0.2, 1.));
+        for tunnel in [plain, curved] {
+            let f = PhysicalFunction::GateLoss(Arc::new(tunnel));
+            for x in [[3., 0.6, 0.], [-2., 0.3, 0.], [1.5, 0.8, 0.]] {
+                let d = f.data(x);
+                for j in 0..2 {
+                    let h = 1e-6;
+                    let (mut l, mut r) = (x, x);
+                    l[j] -= h;
+                    r[j] += h;
+                    let fd = (f.value(r) - f.value(l)) / (2. * h);
+                    assert!(
+                        (fd - d.gradient[j]).abs() < 1e-5 * fd.abs().max(1.),
+                        "{x:?} {j}"
+                    );
+                    for i in 0..2 {
+                        let fd = (f.data(r).gradient[i] - f.data(l).gradient[i]) / (2. * h);
+                        assert!((fd - d.hessian[i][j]).abs() < 1e-4 * fd.abs().max(1.));
+                    }
+                }
+            }
         }
     }
 

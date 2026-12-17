@@ -152,6 +152,7 @@ fn observations_retain_signed_tunnel_flow() {
         opening: 1.,
         discharge_river: None,
         gate_positions: vec![],
+        continuous_opening: None,
         initial_opening: None,
         gate_adjustment_cost: 0.,
         gate_loss_factor_curve: None,

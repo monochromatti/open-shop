@@ -241,6 +241,11 @@ pub struct Tunnel {
     pub opening: f64,
     #[serde(default)]
     pub gate_positions: Vec<f64>,
+    /// Continuously adjustable open range `[min, max]` with `min > 0`, chosen
+    /// per control interval and held over hydraulic steps. `gate_positions`
+    /// may then list only `0`, which permits exact closure.
+    #[serde(default)]
+    pub continuous_opening: Option<Bounds>,
     #[serde(default)]
     pub initial_opening: Option<f64>,
     #[serde(default)]
@@ -266,6 +271,7 @@ impl Tunnel {
             loss_factor,
             opening: 1.,
             gate_positions: vec![],
+            continuous_opening: None,
             initial_opening: None,
             gate_adjustment_cost: 0.,
             gate_loss_factor_curve: None,

@@ -390,6 +390,16 @@ Static and initial openings must be listed positions when choices are supplied.
 An `Opening` series prescribes positions after its first knot. Without discrete
 choices, prescribed positions may be continuous. `initial_opening` supplies
 the preceding position and `gate_adjustment_cost` prices absolute changes.
+
+`continuous_opening: Some(Bounds::new(min, max))`, with `0 < min < max ≤ 1`,
+makes the open position a continuous decision on `[min, max]` per control
+interval, held over hydraulic steps (SHOP's `continuous_gate`). The position
+is the same normalized opening that enters `loss_factor / opening` or the
+gate-loss curve. Set `gate_positions: vec![0.]` to also permit exact closure:
+a closed gate has zero flow and no pressure equation; it is never represented
+by a small positive opening. An `Opening` series may prescribe `0` (when
+listed) or a position in the range. Reconstruction and replay use the chosen
+position's resistance; interlocks count any positive position as open.
 Capacity bounds discharge magnitude. Tunnel laws assume submerged
 connections, not inlet/exit geometry; represent dry outlets with river laws.
 
