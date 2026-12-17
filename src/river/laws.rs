@@ -31,6 +31,10 @@ pub enum RiverLaw {
     Level {
         curve: TableCurve,
     },
+    /// Upstream level ratings tabulated at several gate heights.
+    GatedLevel {
+        rating: GateRating,
+    },
     Delta {
         curve: LevelFlowCurve,
         #[serde(default)]
@@ -172,6 +176,171 @@ impl LevelFlowCurve {
         }
     }
 }
+/// A family of outlet ratings `Q = R(H, z)`: discharge in m³/s at upstream
+/// level `H` (m) for each tabulated gate height `z` (m). The gate setting
+/// `a ∈ [0, 1]` maps to `z = Z(a)` by the piecewise-linear `setting_heights`.
+/// Between rated heights the discharge is linear in `z`; at a rated height it
+/// is that rating. Each rating has its own level knots, and a closed gate keeps
+/// whatever discharge its rating gives (for example overflow above the gate).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "GateRatingData", into = "GateRatingData")]
+pub struct GateRating {
+    data: GateRatingData,
+    /// The same law in gate-setting coordinates: one exact rating per
+    /// breakpoint of `R(H, Z(a))` in `a`; linear in `a` between them.
+    columns: LevelFlowCurve,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GateRatingData {
+    setting_heights: TableCurve,
+    gate_heights: Vec<f64>,
+    ratings: Vec<TableCurve>,
+}
+impl From<GateRating> for GateRatingData {
+    fn from(r: GateRating) -> Self {
+        r.data
+    }
+}
+impl TryFrom<GateRatingData> for GateRating {
+    type Error = Error;
+    fn try_from(d: GateRatingData) -> Result<Self, Error> {
+        Self::new(d.setting_heights, d.gate_heights, d.ratings)
+    }
+}
+impl GateRating {
+    /// `setting_heights` maps gate setting on `[0, 1]` to a strictly increasing
+    /// gate height within the rated heights; `ratings[i]` maps upstream level to
+    /// nonnegative, nondecreasing discharge at `gate_heights[i]`.
+    pub fn new(
+        setting_heights: TableCurve,
+        gate_heights: Vec<f64>,
+        ratings: Vec<TableCurve>,
+    ) -> Result<Self, Error> {
+        let (a, z) = (setting_heights.coordinates(), setting_heights.values());
+        if gate_heights.len() < 2
+            || gate_heights.len() != ratings.len()
+            || !gate_heights.iter().all(|v| v.is_finite())
+            || !gate_heights.windows(2).all(|w| w[1] > w[0])
+            || ratings.iter().any(|c| {
+                c.values().iter().any(|&q| q < 0.) || c.values().windows(2).any(|w| w[1] < w[0])
+            })
+        {
+            return Err(Error::Input(
+                "gate ratings need ordered finite heights and nonnegative, nondecreasing level ratings"
+                    .into(),
+            ));
+        }
+        if a[0] > 0.
+            || a[a.len() - 1] < 1.
+            || !z.windows(2).all(|w| w[1] > w[0])
+            || z[0] < gate_heights[0]
+            || z[z.len() - 1] > gate_heights[gate_heights.len() - 1]
+        {
+            return Err(Error::Input(
+                "gate setting heights must cover settings [0, 1], increase strictly and stay within the rated heights"
+                    .into(),
+            ));
+        }
+        // Breakpoints in setting: the curve's own knots and each rated height.
+        let mut points: Vec<(f64, TableCurve)> = a
+            .iter()
+            .map(|&s| {
+                Ok((
+                    s,
+                    Self::height_rating(&gate_heights, &ratings, z_at(a, z, s))?,
+                ))
+            })
+            .collect::<Result<_, Error>>()?;
+        for (height, rating) in gate_heights.iter().zip(&ratings) {
+            if let Some(k) = (0..a.len() - 1).find(|&k| z[k] < *height && *height < z[k + 1]) {
+                let s = a[k] + (height - z[k]) / (z[k + 1] - z[k]) * (a[k + 1] - a[k]);
+                points.push((s, rating.clone()));
+            }
+        }
+        points.sort_by(|x, y| x.0.total_cmp(&y.0));
+        points.dedup_by(|x, y| x.0 <= y.0);
+        let (settings, columns) = points.into_iter().unzip();
+        Ok(Self {
+            data: GateRatingData {
+                setting_heights,
+                gate_heights,
+                ratings,
+            },
+            columns: LevelFlowCurve {
+                data: LevelFlowData {
+                    reference_levels: settings,
+                    curves: columns,
+                },
+            },
+        })
+    }
+    /// The rating at gate height `z`: linear between the neighbouring rated
+    /// heights on the union of their level knots, within both level domains.
+    fn height_rating(heights: &[f64], ratings: &[TableCurve], z: f64) -> Result<TableCurve, Error> {
+        let j = heights
+            .partition_point(|v| *v <= z)
+            .saturating_sub(1)
+            .min(heights.len() - 2);
+        let w = (z - heights[j]) / (heights[j + 1] - heights[j]);
+        let (left, right) = (&ratings[j], &ratings[j + 1]);
+        if w == 0. {
+            return Ok(left.clone());
+        }
+        if w == 1. {
+            return Ok(right.clone());
+        }
+        let lo = left.coordinates()[0].max(right.coordinates()[0]);
+        let hi = (*left.coordinates().last().unwrap()).min(*right.coordinates().last().unwrap());
+        let mut x: Vec<f64> = [lo, hi]
+            .into_iter()
+            .chain(left.coordinates().iter().copied())
+            .chain(right.coordinates().iter().copied())
+            .filter(|&v| lo <= v && v <= hi)
+            .collect();
+        x.sort_by(f64::total_cmp);
+        x.dedup();
+        let y = x
+            .iter()
+            .map(|&h| left.extended_value(h) * (1. - w) + right.extended_value(h) * w)
+            .collect();
+        TableCurve::new(x, y)
+            .map_err(|_| Error::Input("gate ratings need overlapping level domains".into()))
+    }
+    pub fn setting_heights(&self) -> &TableCurve {
+        &self.data.setting_heights
+    }
+    pub fn gate_heights(&self) -> &[f64] {
+        &self.data.gate_heights
+    }
+    pub fn ratings(&self) -> &[TableCurve] {
+        &self.data.ratings
+    }
+    /// Gate height in m at a setting in `[0, 1]`.
+    pub fn height(&self, setting: f64) -> Result<f64, Error> {
+        if !(0. ..=1.).contains(&setting) {
+            return Err(Error::Input("gate setting outside [0, 1]".into()));
+        }
+        self.data.setting_heights.value(setting)
+    }
+    /// Discharge in m³/s; rejects settings outside `[0, 1]` and levels outside
+    /// the rating domains.
+    pub fn value(&self, level: f64, setting: f64) -> Result<f64, Error> {
+        self.height(setting)?;
+        self.columns.value(level, setting)
+    }
+    /// The law as ratings of upstream level indexed by gate setting.
+    pub(crate) fn columns(&self) -> &LevelFlowCurve {
+        &self.columns
+    }
+}
+fn z_at(a: &[f64], z: &[f64], s: f64) -> f64 {
+    let k = a
+        .partition_point(|v| *v <= s)
+        .saturating_sub(1)
+        .min(a.len() - 2);
+    z[k] + (s - a[k]) * (z[k + 1] - z[k]) / (a[k + 1] - a[k])
+}
 impl RiverLaw {
     /// Outlet withdrawal in m³/s; delta channels use `LevelFlowCurve` instead.
     pub fn outlet_flow(
@@ -200,6 +369,7 @@ impl RiverLaw {
                 coefficient, crest, ..
             } => coefficient * (head - crest).max(0.).powf(1.5),
             Self::Level { curve } => opening * curve.value(head)?,
+            Self::GatedLevel { rating } => rating.value(head, opening)?,
             Self::Delta { .. } => {
                 return Err(Error::Input(
                     "a signed channel has no gate-controlled outlet".into(),
@@ -225,6 +395,7 @@ impl RiverLaw {
                 coefficient, crest, ..
             } => coefficient * (head - crest).max(0.).powf(1.5),
             Self::Level { curve } => opening * curve.extended_value(head),
+            Self::GatedLevel { rating } => rating.columns.extended_value(head, opening),
             Self::Delta { .. } => f64::NAN,
         }
     }
@@ -297,6 +468,17 @@ impl RiverLaw {
                     return Err(bad(
                         "outlet curve must be nonnegative, nondecreasing and cover reservoir levels",
                     ));
+                }
+            }
+            Self::GatedLevel { rating } => {
+                let r = source.ok_or_else(|| bad("a gate rating requires a reservoir source"))?;
+                let levels = [r.storage.min, r.storage.max].map(|v| r.level.trial_level(v));
+                if rating
+                    .ratings()
+                    .iter()
+                    .any(|c| levels.iter().any(|&h| c.value(h).is_err()))
+                {
+                    return Err(bad("every gate rating must cover the reservoir levels"));
                 }
             }
         }

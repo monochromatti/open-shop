@@ -410,6 +410,27 @@ Orifices satisfy `Q = C a sqrt(max(H − crest, 0))`; weirs satisfy
 Orifice coefficients use m^(5/2)/s and weir coefficients m^(3/2)/s. A `Level` table supplies full-open
 discharge as a nonnegative, nondecreasing function of reservoir mean head.
 
+`GatedLevel` takes a `GateRating::new(setting_heights, gate_heights, ratings)`:
+a family of upstream-level ratings `Q = R(H, z)` (m → m³/s), one per gate height
+`z` in metres, as in SHOP's gate-indexed `up_level_flow_curve`. The optimized or
+prescribed gate fraction is the setting `a`; `setting_heights` maps it to
+`z = Z(a)` (SHOP's `gate_opening_curve`). `Z` must cover settings `[0, 1]`,
+increase strictly and stay within the rated heights. Each rating has its own
+level knots, must be nonnegative and nondecreasing, and must cover the source
+reservoir levels. Discharge is linear in `z` between neighbouring rated heights
+and equals the supplied rating at a rated height. A closed gate is not a zero
+multiplier: its rating, for example an overflow above the gate, still applies.
+The dispatch, reconstruction, replay and bound all use the same law. `Level`
+remains the cheaper choice when discharge is proportional to the opening.
+
+```json
+"law": {"kind": "gated_level", "rating": {
+  "setting_heights": {"x": [0, 1], "y": [0, 2]},
+  "gate_heights": [0, 2],
+  "ratings": [{"x": [100, 110], "y": [0, 80]}, {"x": [100, 106, 110], "y": [2, 10, 30]}]
+}}
+```
+
 `LevelFlowCurve::new(reference_levels, curves)` defines a passive signed channel
 response. Each curve maps upstream minus downstream level to discharge and
 must be nondecreasing and contain `(0, 0)`. Curves are interpolated in either

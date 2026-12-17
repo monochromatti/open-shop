@@ -619,6 +619,16 @@ impl<'m> Network<'_, 'm> {
                         (gate * net).into()
                     }
                     RiverLaw::Level { curve } => curves::table(h, domain, curve, self.zero) * gate,
+                    RiverLaw::GatedLevel { rating } => {
+                        let columns = rating.columns();
+                        let setting = problem.data.operating.river_gate[r][j];
+                        curves::interpolate_columns(
+                            self.zero + gate,
+                            setting,
+                            columns.reference_levels(),
+                            |c| curves::table(h, domain, &columns.curves()[c], self.zero),
+                        )
+                    }
                     RiverLaw::Delta { curve, reference } => {
                         let target = s
                             .reservoirs

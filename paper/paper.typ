@@ -434,12 +434,22 @@ $ d_(r t) = cases(
     (C_(r t) - n_(r t)) a_(r t) & "controlled outlet",
     c_r a_(r t) sqrt(ell_(r t)) & "orifice",
     c_r ell_(r t)^(3/2) & "uncontrolled weir",
-    a_(r t) D_r (H_("source"(r),t)) & "supplied discharge curve".
+    a_(r t) D_r (H_("source"(r),t)) & "supplied discharge curve",
+    D_r (H_("source"(r),t), Z_r (a_(r t))) & "gate-indexed ratings".
   ) $ <eq:outlets>
 
 $ell$ is the head above the outlet crest, $H_"source"-z_r^"crest"$.
 It must be nonnegative unless dry operation is allowed, in which case we use
 $[H_"source"-z_r^"crest"]_+$, with $[x]_+=max(x,0)$.
+Gate-indexed ratings tabulate $D_r(dot, z_i)$ at gate heights
+$z_1<dots.c<z_m$ (m), each piecewise linear in level with its own knots.
+Between rated heights, $D_r(H, z)=(1-w)D_r(H, z_i)+w D_r(H, z_(i+1))$ with
+$w=(z-z_i)/(z_(i+1)-z_i)$, and the strictly increasing piecewise-linear
+$Z_r$ maps the setting $a in [0,1]$ into $[z_1, z_m]$. The composite is thus
+piecewise linear in $a$ between the knots of $Z_r$ and the settings
+$Z_r^(-1)(z_i)$; each such breakpoint carries an exact level rating, and the
+equations interpolate these columns in $a$. The closed setting keeps its own
+rating, which need not vanish.
 The coefficient $c_r$ or curve $D_r$ is supplied. An uncontrolled weir has
 $a=1$, also when its law is given as a table. Other openings satisfy their
 bounds in $[0,1]$. Ordinary reaches obey $n_(r t)<=R_(r t)<=C_(r t)$.

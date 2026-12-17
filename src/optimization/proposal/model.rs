@@ -455,6 +455,15 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             + (h - other - (h0 - other0)) * d.gradient[0]
                             + (level - level0) * d.gradient[1]
                     }
+                    RiverLaw::GatedLevel { rating } => {
+                        let opening0 = self
+                            .previous
+                            .map_or((gate.min + gate.max) / 2., |p| p.river_opening[e][t]);
+                        let d = rating.columns().data(h0, opening0);
+                        zero + d.value
+                            + (h - h0) * d.gradient[0]
+                            + (opening[[k, t]] - opening0) * d.gradient[1]
+                    }
                     law => {
                         let full = law.outlet_flow(
                             h0,

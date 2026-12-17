@@ -450,6 +450,9 @@ impl HydraulicStep<'_, '_> {
                         - p.data.operating.river_inflow[e][j]),
                 ),
                 crate::RiverLaw::Level { curve } => machine::table_value(curve, h) * g,
+                crate::RiverLaw::GatedLevel { rating } => {
+                    rating.columns().extended_value(h, D::from(g))
+                }
                 crate::RiverLaw::Delta { curve, reference } => {
                     let target = s
                         .reservoirs

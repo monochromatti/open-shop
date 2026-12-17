@@ -947,6 +947,16 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         ));
                         m.fix(opening, 0.)?;
                     }
+                    RiverLaw::GatedLevel { rating } => {
+                        self.laws.push(outflow_law(
+                            PhysicalFunction::LevelFlow(Arc::new(rating.columns().clone())),
+                            [
+                                nlp::linear_form(m, h)?,
+                                nlp::linear_form(m, opening.into())?,
+                                Default::default(),
+                            ],
+                        ));
+                    }
                     RiverLaw::Level { curve } => {
                         self.laws.push(outflow_law(
                             PhysicalFunction::OutletTable(Arc::new(curve.clone())),
