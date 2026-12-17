@@ -586,7 +586,7 @@ fn newton(step: &HydraulicStep<'_, '_>, x: &mut [f64]) -> Result<usize, Error> {
                 let threshold = f64::EPSILON * n as f64 * svd.singular_values.amax();
                 svd.solve(&rhs, threshold).ok()
             })
-            .ok_or_else(|| Error::Solver("singular hydraulic Jacobian".into()))?;
+            .ok_or_else(|| Error::Numerical("singular hydraulic Jacobian".into()))?;
         let merit: f64 = f.iter().map(|r| r * r).sum();
         let mut alpha = 1.;
         let mut accepted = false;
@@ -616,7 +616,7 @@ fn newton(step: &HydraulicStep<'_, '_>, x: &mut [f64]) -> Result<usize, Error> {
         .zip(&step.rows)
         .map(|(f, scale)| (f * scale).abs())
         .fold(0., f64::max);
-    Err(Error::Solver(format!(
+    Err(Error::Numerical(format!(
         "hydraulic reconstruction did not converge in interval {} (maximum equation residual {residual})",
         step.interval
     )))
@@ -1127,7 +1127,7 @@ impl PreparedProblem<'_> {
                 );
                 let state = match local {
                     Ok(state) => state,
-                    Err(Error::Solver(_) | Error::TimeLimit) => {
+                    Err(error) if error.failed_attempt() => {
                         row[t] = f64::INFINITY;
                         continue;
                     }
@@ -1241,7 +1241,7 @@ impl PreparedProblem<'_> {
                     reference.as_ref(),
                 )
                 .map_err(|error| match error {
-                    Error::Solver(message) if !domain.reservoirs.is_empty() => {
+                    Error::Numerical(message) if !domain.reservoirs.is_empty() => {
                         Error::HydraulicStep {
                             component: group,
                             start: domain.mesh.grid[t],

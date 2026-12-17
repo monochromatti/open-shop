@@ -798,9 +798,11 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let f = evaluator
             .eval_f(&x, true)
             .filter(|v| v.is_finite())
-            .ok_or_else(|| Error::Solver("initial objective evaluation failed".into()))?;
+            .ok_or_else(|| Error::Numerical("initial objective evaluation failed".into()))?;
         if !evaluator.eval_g(&x, false, &mut g) {
-            return Err(Error::Solver("initial constraint evaluation failed".into()));
+            return Err(Error::Numerical(
+                "initial constraint evaluation failed".into(),
+            ));
         }
         let (v_inf, v_l1) = structure.violations(&x, &g);
         let jac_len = structure.jac_rows.len();

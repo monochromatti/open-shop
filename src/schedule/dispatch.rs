@@ -87,9 +87,7 @@ impl PreparedProblem<'_> {
             {
                 Ok(physical)
             }
-            Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. }) if accepted => {
-                Ok(physical)
-            }
+            Err(error) if error.failed_replay() && accepted => Ok(physical),
             result => result,
         }
     }
@@ -143,18 +141,15 @@ impl PreparedProblem<'_> {
             let restoring = current.is_none();
             if restoring {
                 if budget.time_limit <= 0.01 {
-                    return best.take().or(last.take()).ok_or_else(|| Error::Solver("dispatch time allowance expired before a physical trajectory was available".into()));
+                    return best.take().or(last.take()).ok_or(Error::TimeLimit);
                 }
                 let initial = warm.as_ref().or(start);
                 let physical = if let Some(point) = initial {
                     match problem.reconstruct_before(&point.physical_controls(problem)?, deadline) {
                         Ok(s) => Some(s),
-                        Err(
-                            Error::Input(_)
-                            | Error::Solver(_)
-                            | Error::TimeLimit
-                            | Error::HydraulicStep { .. },
-                        ) => None,
+                        Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => {
+                            None
+                        }
                         Err(error) => return Err(error),
                     }
                 } else {
@@ -223,11 +218,13 @@ impl PreparedProblem<'_> {
                     rejected_component = Some(component);
                     None
                 }
-                Err(Error::Solver(_) | Error::TimeLimit) => None,
+                Err(error) if error.failed_attempt() => None,
                 Err(Error::Input(_)) => {
                     // This trajectory came from the optimizer. A point outside
                     // the domain of replay leaves the verified plan available.
-                    return Err(Error::Solver("nonlinear iterate cannot be replayed".into()));
+                    return Err(Error::NoSolution(
+                        "nonlinear iterate cannot be replayed".into(),
+                    ));
                 }
                 Err(error) => return Err(error),
             };
@@ -256,7 +253,7 @@ impl PreparedProblem<'_> {
                     deadline,
                 ) {
                     Ok(s) => Some(s),
-                    Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. }) => {
+                    Err(error) if error.failed_replay() => {
                         return Ok(best.take().unwrap());
                     }
                     Err(error) => return Err(error),
@@ -299,11 +296,7 @@ impl PreparedProblem<'_> {
             last = Some(result);
         })();
         match outcome {
-            Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. })
-                if best.is_some() =>
-            {
-                Ok(best.unwrap())
-            }
+            Err(error) if error.failed_replay() && best.is_some() => Ok(best.unwrap()),
             outcome => outcome,
         }
     }
@@ -346,8 +339,10 @@ impl PreparedProblem<'_> {
             let mut budget = options.clone();
             budget.time_limit -= started.elapsed().as_secs_f64();
             if budget.time_limit <= 0. {
-                return best_feasible.or(best_trial).or(last).ok_or_else(|| Error::Solver(
-                    "nonlinear dispatch exceeded its time allowance before producing a trial point".into()));
+                return best_feasible
+                    .or(best_trial)
+                    .or(last)
+                    .ok_or(Error::TimeLimit);
             }
             deadline.check()?;
             let (result, verified) = self.dispatch_on_points(

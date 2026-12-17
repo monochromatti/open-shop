@@ -51,14 +51,38 @@ pub use schedule::{BoundedOutcome, BoundedReport, BoundedTimings, SchedulingProb
 
 use serde::{Deserialize, Serialize};
 
+/// Why a call failed. `Input` and `Model` indicate invalid data or an
+/// inconsistent formulation; the others report how a solve ended.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The case or options are invalid.
     #[error("invalid input: {0}")]
     Input(String),
+    /// The prepared optimization model is inconsistent.
     #[error("nonlinear model: {0}")]
     Model(String),
+    /// An external solver library (SCIP, PIQP) failed or returned an
+    /// inconsistent result.
     #[error("solver: {0}")]
     Solver(String),
+    /// A function, derivative or factorization was singular or not finite,
+    /// or a local Newton iteration did not converge.
+    #[error("numerical failure: {0}")]
+    Numerical(String),
+    /// A search ended without a candidate that passed verification.
+    #[error("no solution: {0}")]
+    NoSolution(String),
+    /// A verified schedule was found, but its bound is not tight enough.
+    /// The gap is `(upper_bound - verified) / max(1, |verified|)`.
+    #[error(
+        "case objective gap {gap} exceeds requested {requested} (verified {verified}, upper bound {upper_bound})"
+    )]
+    GapNotReached {
+        gap: f64,
+        requested: f64,
+        verified: f64,
+        upper_bound: f64,
+    },
     /// The time allowance in `SolveOptions` ran out before a result was found.
     #[error("solve time allowance expired")]
     TimeLimit,
@@ -71,6 +95,24 @@ pub enum Error {
         end: f64,
         message: String,
     },
+}
+
+impl Error {
+    /// A failed attempt that a search may recover from by trying other
+    /// controls, a finer grid or a previous schedule. Invalid input, model
+    /// errors and hydraulic step failures are not included.
+    pub(crate) fn failed_attempt(&self) -> bool {
+        matches!(
+            self,
+            Self::Solver(_) | Self::Numerical(_) | Self::NoSolution(_) | Self::TimeLimit
+        )
+    }
+
+    /// A failed attempt, or a hydraulic step that did not converge on the
+    /// current grid.
+    pub(crate) fn failed_replay(&self) -> bool {
+        self.failed_attempt() || matches!(self, Self::HydraulicStep { .. })
+    }
 }
 
 impl From<oximo::ModelError> for Error {
