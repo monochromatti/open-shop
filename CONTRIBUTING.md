@@ -27,6 +27,15 @@ The public Rust API is re-exported from `lib.rs`. The implementation is under
 | `optimization/bound` | Master equations, hydraulic envelopes, spatial refinement and SCIP solution extraction. |
 | `schedule` | Public planning session, solver sequencing, reconstruction, time refinement and continuation. |
 
+Each optimization model states its variables, objective and constraint
+families in its module header: the proposal MILP in
+`optimization/proposal/model.rs`, the bounding master in
+`optimization/bound/master.rs` and the nonlinear dispatch in
+`optimization/dispatch.rs`. The builder declares the variables, then calls
+one method per family in the order of the header. Rows shared by the integer
+models live in `optimization/commitment.rs`. To add a restriction, write its
+equation in the header and add a method next to the related family.
+
 The numerical core receives a prepared immutable model, not the planning
 session or its saved controls. Remeshing shares the operating-grid data and
 rebuilds only the mesh-dependent equations. Solver coordinates are converted
