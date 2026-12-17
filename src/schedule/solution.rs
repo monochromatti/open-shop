@@ -55,9 +55,8 @@ pub struct Schedule {
     #[serde(default)]
     pub reserves: Option<crate::ReserveSchedule>,
     pub objective: f64,
-    /// Nonlinear solver termination code (`0` converged, `1` acceptable, negative on limit or failure);
-    /// `None` for pure reconstruction.
-    pub solver_status: Option<i32>,
+    /// How the nonlinear dispatch stopped; `None` for pure reconstruction.
+    pub solver_status: Option<crate::SolverStatus>,
     pub iterations: usize,
     pub validation: Validation,
     /// Independent finer-grid differences for an optimized schedule. None means

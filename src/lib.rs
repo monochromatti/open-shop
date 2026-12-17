@@ -38,6 +38,7 @@ pub use operation::soft_constraints::{
 };
 pub use operation::{PlantOperation, RampRates, UnitOperation};
 pub use optimization::bound::{BoundScope, BoundedSchedule, ObjectiveBound};
+pub use optimization::nlp::SolverStatus;
 pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};
 pub use river::history::{MinimumArrival, RiverReleaseHistory};
 pub use river::laws::{LevelFlowCurve, ReferenceLevel, RiverLaw};

@@ -431,7 +431,7 @@ impl PreparedProblem<'_> {
             }
         };
         let point = nlp::solve(problem, &budget, termination, Some(&mut check))?;
-        let converged = point.status == 0 || point.status == 1;
+        let converged = point.status.converged();
         let (mut schedule, fallback) = match (verified, termination) {
             (Some(s), nlp::Termination::Feasibility) => (s, None),
             (best, _) => {

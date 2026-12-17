@@ -166,7 +166,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
     let discharge = result.x[variables.flow[0][0].index()] * variables.unit_flow_scale[0];
     assert!(
         (discharge - 20.).abs() < 1e-3,
-        "discharge={discharge}, status={}",
+        "discharge={discharge}, status={:?}",
         result.status
     );
     let controls = crate::Controls {

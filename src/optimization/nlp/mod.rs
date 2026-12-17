@@ -18,6 +18,7 @@ use oximo::{
 use pounce_nl::nl_reader::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp, UnaryOp};
 
 use crate::{Error, SolveOptions, deadline::Deadline};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Termination {
@@ -27,8 +28,36 @@ pub(crate) enum Termination {
 
 pub(crate) struct NlpSolution {
     pub x: Vec<f64>,
-    pub status: i32,
+    pub status: SolverStatus,
     pub iterations: usize,
+}
+
+/// How the nonlinear dispatch solver stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolverStatus {
+    /// Feasible, and the first-order optimality (KKT) conditions hold to
+    /// the tolerance.
+    Optimal,
+    /// Feasible, but stationarity is not established: the step, or both the
+    /// predicted and realized objective changes, became negligible.
+    Acceptable,
+    /// The iteration limit was reached.
+    IterationLimit,
+    /// Stopped at an infeasible point where no step reduces the violation.
+    /// This does not prove that the problem is infeasible.
+    LocalInfeasibility,
+    /// The time allowance ran out.
+    TimeLimit,
+    /// A function or derivative evaluation failed or was not finite.
+    EvaluationError,
+}
+
+impl SolverStatus {
+    /// The returned point is feasible and the solver stopped by its own tests.
+    pub fn converged(self) -> bool {
+        matches!(self, Self::Optimal | Self::Acceptable)
+    }
 }
 
 /// Extract affine physical inputs for a local constitutive equation.
@@ -357,7 +386,7 @@ mod tests {
                 Some((0, _)) => (1., 3.),
                 _ => (2., 0.),
             };
-            assert!(matches!(point.status, 0 | 1));
+            assert!(point.status.converged());
             assert!((point.x[flow.var_id().unwrap().index()] - q).abs() < 1e-5);
             assert!((point.x[head.var_id().unwrap().index()] - h).abs() < 1e-5);
         }
@@ -529,9 +558,9 @@ mod tests {
                 None,
             )
             .unwrap();
-            let solved = matches!(result.status, 0 | 1);
+            let solved = result.status.converged();
             if consistent {
-                assert!(solved, "solver status {}", result.status);
+                assert!(solved, "solver status {:?}", result.status);
                 assert!((result.x[x.var_id().unwrap().index()] - 2.).abs() < 1e-6);
             } else {
                 assert!(!solved, "contradictory fixed constraint was accepted");
