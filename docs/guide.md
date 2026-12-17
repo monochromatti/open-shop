@@ -744,5 +744,6 @@ the reserve calculation.
 operating interval. It also contains activated discharges by unit and
 hydraulic cell, minimum unserved MW and the capacity revenue and cost.
 `Controls::reserve_capacity` prescribes allocations for reconstruction.
+[Reserve products](reserves.md) maps FCR-N, FCR-D, aFRR and mFRR onto groups.
 Finer replay holds the allocation and recalculates the operating points at
 the replayed heads. The reserve qualification budgets persist at restart.
