@@ -1,6 +1,19 @@
-//! Sparse assembly of local physical functions composed with affine inputs.
-//! Prepare the sparse chain rule for the derivatives the solver requests.
-//! Evaluation accumulates values and derivatives into existing numeric buffers.
+//! Physical laws as constraints with exact sparse derivatives.
+//!
+//! Each [`Equation`] is a row
+//!
+//! ```text
+//!   l ≤ aᵀx + Σₖ wₖ fₖ(Aₖ x + bₖ) ≤ u
+//! ```
+//!
+//! where each local function `fₖ: ℝ³ → ℝ` (a [`PhysicalFunction`]) takes up to
+//! three affine inputs `zₖ = Aₖ x + bₖ` (for example flow, head and power).
+//! By the chain rule the row gradient is `a + Σ wₖ Aₖᵀ ∇f(zₖ)` and the
+//! Hessian is `Σ wₖ Aₖᵀ ∇²f(zₖ) Aₖ`. [`Nlp::new`] prepares the sparse
+//! positions and the constant products of `Aₖ` once; evaluation only
+//! computes `∇f` and `∇²f` at the inputs and accumulates them into the
+//! solver's buffers. The laws extend an algebraic model translated from
+//! oximo, whose rows come first.
 
 use crate::{
     Bounds, Error, TableCurve, TurbineTable, Unit, numerics::LinearForm,
@@ -15,6 +28,8 @@ use pounce_nlp::tnlp::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Mean reservoir level over a hydraulic step whose storage path is
+/// piecewise linear between `vertices`: `head / scale = Σ Δτ · mean level`.
 pub(crate) struct StorageHeadEquation {
     pub curve: Arc<crate::StorageCurve>,
     /// Fractional time and affine physical volume (m³), including both endpoints.
@@ -23,24 +38,40 @@ pub(crate) struct StorageHeadEquation {
     pub head_scale: f64,
 }
 
+/// Local functions `f(z₀, z₁, z₂)` of up to three affine inputs.
 pub(crate) enum PhysicalFunction {
+    /// Signed tunnel loss `q |q|` of flow `q`.
     TunnelLoss,
+    /// Machine loss `q²`.
     MachineLoss,
+    /// Outlet level `max(h, floor)`.
     OutletFloor(f64),
+    /// Mean level over a linear storage path between volumes `(v₀, v₁)`.
     StorageMean(Arc<crate::StorageCurve>),
+    /// Electrical work balance of flow, net head and power.
     Production(Arc<Unit>),
+    /// Shaft power of flow and net head.
     ShaftPower(Arc<Unit>),
+    /// Hydraulic efficiency of flow and net head.
     Efficiency(Arc<Unit>),
+    /// One limit of the admissible head span.
     HeadSpan(
         Arc<crate::hydraulics::head_limits::HeadEnvelope>,
         crate::hydraulics::head_limits::HeadLimit,
     ),
+    /// Flow routed to one delay response, as a function of the release.
     Transfer(Arc<crate::river::transport::ReleaseFraction>),
+    /// Piecewise-linear table of one input.
     Table(Arc<TableCurve>),
+    /// Outlet flow of a level difference and reference level.
     LevelFlow(Arc<crate::LevelFlowCurve>),
+    /// Full-opening outlet table of the level, times the gate opening.
     OutletTable(Arc<TableCurve>),
+    /// Fixed-speed pump discharge as a function of head.
     Characteristic(Arc<crate::PumpCharacteristic>),
+    /// Smallest tabulated turbine discharge at a head.
     MinimumFlow(Arc<TurbineTable>),
+    /// Largest tabulated turbine discharge at a head.
     MaximumFlow(Arc<TurbineTable>),
 }
 struct Derivatives {
@@ -169,7 +200,7 @@ impl Term {
         }
     }
 }
-/// lower <= linear(x) + Σ weight f(a(x),b(x)) <= upper.
+/// `bounds.min ≤ linear(x) + Σ weight · f(inputs(x)) ≤ bounds.max`.
 pub(crate) struct Equation {
     pub linear: LinearForm,
     pub terms: Vec<Term>,
@@ -549,82 +580,15 @@ impl Nlp {
             .zip(&cols)
             .map(|(&r, &c)| coordinates[&(r.max(c), r.min(c))])
             .collect();
-        let mut compiled = Vec::new();
-        let mut jacobian_size = info.nnz_jac_g as usize;
-        for equation in equations {
-            let mut columns: BTreeMap<_, usize> = std::iter::once(&equation.linear)
-                .chain(equation.terms.iter().flat_map(|t| t.inputs.iter()))
-                .flat_map(|v| v.coefficients.keys())
-                .map(|&i| (i, 0))
-                .collect();
-            for (k, pos) in columns.values_mut().enumerate() {
-                *pos = k;
-            }
-            let mut terms = Vec::new();
-            for term in equation.terms {
-                let mut hessian = Vec::new();
-                if !term.function.is_linear() {
-                    let vars: Vec<_> = term
-                        .inputs
-                        .iter()
-                        .flat_map(|v| v.coefficients.keys().copied())
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    for (j, &a) in vars.iter().enumerate() {
-                        for &b in &vars[..=j] {
-                            let ja = term
-                                .inputs
-                                .each_ref()
-                                .map(|v| v.coefficients.get(&a).copied().unwrap_or(0.));
-                            let jb = term
-                                .inputs
-                                .each_ref()
-                                .map(|v| v.coefficients.get(&b).copied().unwrap_or(0.));
-                            let mut weights = [0.; 6];
-                            let mut k = 0;
-                            for u in 0..3 {
-                                for v in 0..=u {
-                                    weights[k] = term.weight
-                                        * if u == v {
-                                            ja[u] * jb[u]
-                                        } else {
-                                            ja[u] * jb[v] + ja[v] * jb[u]
-                                        };
-                                    k += 1;
-                                }
-                            }
-                            hessian.push((coordinates[&(a as i32, b as i32)], weights));
-                        }
-                    }
-                }
-                terms.push(PreparedTerm {
-                    jacobian: term.inputs.each_ref().map(|v| {
-                        v.coefficients
-                            .iter()
-                            .map(|(&i, &a)| (columns[&i], term.weight * a))
-                            .collect()
-                    }),
-                    function: term.function,
-                    inputs: term.inputs.map(LinearFunction::from),
-                    weight: term.weight,
-                    hessian,
-                });
-            }
-            jacobian_size += columns.len();
-            compiled.push(PreparedEquation {
-                linear_jacobian: equation
-                    .linear
-                    .coefficients
-                    .iter()
-                    .map(|(&i, &a)| (columns[&i], a))
-                    .collect(),
-                linear: equation.linear.into(),
-                bounds: equation.bounds,
-                jacobian_columns: columns.keys().copied().collect(),
-                terms,
-            });
-        }
+        let compiled: Vec<_> = equations
+            .into_iter()
+            .map(|equation| prepare_equation(equation, &coordinates))
+            .collect();
+        let jacobian_size = info.nnz_jac_g as usize
+            + compiled
+                .iter()
+                .map(|e| e.jacobian_columns.len())
+                .sum::<usize>();
         Ok(Self {
             base,
             base_info: info,
@@ -653,6 +617,86 @@ impl Nlp {
         self.reduction_hints.take()
     }
 }
+/// Prepare one equation: its Jacobian columns, the scaled input gradients
+/// `w Aₖᵀ` and, for each Hessian position `(a, b)`, the six weights that
+/// multiply the lower triangle of `∇²f` in `w (Aₖᵀ ∇²f Aₖ)_ab`.
+fn prepare_equation(
+    equation: Equation,
+    coordinates: &BTreeMap<(i32, i32), usize>,
+) -> PreparedEquation {
+    let mut columns: BTreeMap<_, usize> = std::iter::once(&equation.linear)
+        .chain(equation.terms.iter().flat_map(|t| t.inputs.iter()))
+        .flat_map(|v| v.coefficients.keys())
+        .map(|&i| (i, 0))
+        .collect();
+    for (k, pos) in columns.values_mut().enumerate() {
+        *pos = k;
+    }
+    let mut terms = Vec::new();
+    for term in equation.terms {
+        let mut hessian = Vec::new();
+        if !term.function.is_linear() {
+            let vars: Vec<_> = term
+                .inputs
+                .iter()
+                .flat_map(|v| v.coefficients.keys().copied())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for (j, &a) in vars.iter().enumerate() {
+                for &b in &vars[..=j] {
+                    let ja = term
+                        .inputs
+                        .each_ref()
+                        .map(|v| v.coefficients.get(&a).copied().unwrap_or(0.));
+                    let jb = term
+                        .inputs
+                        .each_ref()
+                        .map(|v| v.coefficients.get(&b).copied().unwrap_or(0.));
+                    let mut weights = [0.; 6];
+                    let mut k = 0;
+                    for u in 0..3 {
+                        for v in 0..=u {
+                            weights[k] = term.weight
+                                * if u == v {
+                                    ja[u] * jb[u]
+                                } else {
+                                    ja[u] * jb[v] + ja[v] * jb[u]
+                                };
+                            k += 1;
+                        }
+                    }
+                    hessian.push((coordinates[&(a as i32, b as i32)], weights));
+                }
+            }
+        }
+        terms.push(PreparedTerm {
+            jacobian: term.inputs.each_ref().map(|v| {
+                v.coefficients
+                    .iter()
+                    .map(|(&i, &a)| (columns[&i], term.weight * a))
+                    .collect()
+            }),
+            function: term.function,
+            inputs: term.inputs.map(LinearFunction::from),
+            weight: term.weight,
+            hessian,
+        });
+    }
+    PreparedEquation {
+        linear_jacobian: equation
+            .linear
+            .coefficients
+            .iter()
+            .map(|(&i, &a)| (columns[&i], a))
+            .collect(),
+        linear: equation.linear.into(),
+        bounds: equation.bounds,
+        jacobian_columns: columns.keys().copied().collect(),
+        terms,
+    }
+}
+
 impl TNLP for Nlp {
     fn get_number_of_nonlinear_variables(&mut self) -> i32 {
         self.nonlinear_variables.len() as i32
