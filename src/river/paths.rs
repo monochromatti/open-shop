@@ -439,7 +439,7 @@ impl RiverPaths {
                             *values.last_mut().unwrap() = vb;
                         }
                         if values.iter().any(|v| !v.is_finite()) {
-                            return Err(Error::Solver("nonfinite exact storage path".into()));
+                            return Err(Error::Numerical("nonfinite exact storage path".into()));
                         }
                         for (x, v) in extrema(&values) {
                             let time = l + x * (h - l);

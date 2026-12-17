@@ -92,9 +92,7 @@ impl PreparedProblem<'_> {
             self.verify_bound_model(incumbent, &options.time_accuracy, deadline, &mut timings)?;
         let remaining = options.time_limit - started.elapsed().as_secs_f64();
         if remaining <= 0.01 {
-            return Err(Error::Solver(
-                "time allowance expired before solving the objective bound".into(),
-            ));
+            return Err(Error::TimeLimit);
         }
         let mut relaxation = problem.solve_relaxation(
             Search::Improve(&best, scope),
@@ -225,12 +223,8 @@ impl PreparedProblem<'_> {
                         timings,
                     ) {
                         Ok(outcome) => return Ok(outcome),
-                        Err(
-                            Error::Input(_)
-                            | Error::Solver(_)
-                            | Error::TimeLimit
-                            | Error::HydraulicStep { .. },
-                        ) => {}
+                        Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => {
+                        }
                         Err(error) => return Err(error),
                     }
                 }

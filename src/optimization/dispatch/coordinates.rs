@@ -159,9 +159,7 @@ impl DispatchVariables {
         // reconstruction fails, as a point from which restoration may resume.
         match problem.reconstruct_before(&physical_controls, deadline) {
             Ok(physical) => return Ok(physical),
-            Err(
-                Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. } | Error::Input(_),
-            ) => {}
+            Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => {}
             Err(error) => return Err(error),
         }
         let storage = self

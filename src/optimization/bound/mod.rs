@@ -73,7 +73,7 @@ impl ObjectiveBound {
         let upper_bound = relaxation.upper_bound;
         let feasible_value = schedule.objective;
         if !feasible_value.is_finite() || !upper_bound.is_finite() || upper_bound < feasible_value {
-            return Err(Error::Solver(format!(
+            return Err(Error::Numerical(format!(
                 "the numerical upper bound {upper_bound} is below the reconstructed objective {feasible_value}"
             )));
         }

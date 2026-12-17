@@ -91,9 +91,9 @@ impl PreparedProblem<'_> {
             }
         }
         let result = search.best.or(search.last).or(reference).ok_or_else(|| {
-            search.dispatch_error.unwrap_or_else(|| {
-                Error::Solver("no nonlinear dispatch point found within the time allowance".into())
-            })
+            search
+                .dispatch_error
+                .unwrap_or_else(|| Error::NoSolution("no nonlinear dispatch point found".into()))
         })?;
         // A search that has improved an independently verified schedule
         // returns that schedule when the discrete search ends. Reserve the
@@ -121,12 +121,7 @@ impl PreparedProblem<'_> {
                 .and_then(|problem| problem.reconstruct_before(controls, deadline))
             {
                 Ok(schedule) => Ok(Some(schedule)),
-                Err(
-                    Error::Input(_)
-                    | Error::Solver(_)
-                    | Error::TimeLimit
-                    | Error::HydraulicStep { .. },
-                ) => Ok(None),
+                Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => Ok(None),
                 Err(error) => Err(error),
             };
         }
@@ -179,9 +174,7 @@ impl PreparedProblem<'_> {
                     maximum,
                 ) {
                     Ok(proposals) => proposals.into(),
-                    Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. })
-                        if best.is_some() =>
-                    {
+                    Err(error) if error.failed_replay() && best.is_some() => {
                         break;
                     }
                     Err(error) => return Err(error),
@@ -228,7 +221,7 @@ impl PreparedProblem<'_> {
                 deadline,
             ) {
                 Ok(result) => result,
-                Err(error @ (Error::Solver(_) | Error::TimeLimit)) => {
+                Err(error) if error.failed_attempt() => {
                     dispatch_error = Some(error);
                     excluded.push(proposal.controls);
                     continue;
@@ -321,9 +314,7 @@ impl PreparedProblem<'_> {
         budget.time_limit = remaining;
         let refined = match self.dispatch(start.controls.clone(), Some(&start), &budget, deadline) {
             Ok(refined) => refined,
-            Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. })
-                if result.validation.feasible =>
-            {
+            Err(error) if error.failed_replay() && result.validation.feasible => {
                 return Ok(result);
             }
             Err(error) => return Err(error),

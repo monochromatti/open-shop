@@ -159,7 +159,7 @@ fn inconsistent_injection_at_a_disconnected_junction_cannot_be_hidden_by_a_press
         SchedulingProblem::new(&case)
             .unwrap()
             .reconstruct(&controls),
-        Err(Error::Solver(_))
+        Err(Error::Numerical(_))
     ));
 }
 

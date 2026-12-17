@@ -2017,14 +2017,14 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
     assert!(candidate.schedule.time_error.unwrap().converged());
     assert!(problem.schedule().is_none());
     let err = problem.solve_with_gap(&options, 0.).unwrap_err();
-    assert!(matches!(err, Error::Solver(message) if message.contains("case objective gap")));
+    assert!(matches!(err, Error::GapNotReached { requested: 0., .. }));
     assert!(problem.schedule().is_none());
 
     let accepted = problem.solve_with_gap(&options, 1e-5).unwrap();
     let before = serde_json::to_value(&accepted.schedule).unwrap();
     assert!(matches!(
         problem.solve_with_gap(&options, 0.),
-        Err(Error::Solver(_))
+        Err(Error::GapNotReached { .. })
     ));
     assert_eq!(
         serde_json::to_value(problem.schedule().unwrap()).unwrap(),

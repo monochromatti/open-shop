@@ -106,17 +106,19 @@ impl<'a> SchedulingProblem<'a> {
         let result = match self.bounded_report(options, max_relative_gap)?.outcome {
             BoundedOutcome::Verified(result) => *result,
             BoundedOutcome::Unverified { upper_bound, .. } => {
-                return Err(Error::Solver(format!(
+                return Err(Error::NoSolution(format!(
                     "no verified incumbent for case upper bound {upper_bound}"
                 )));
             }
         };
         let gap = result.bound.relative_gap;
         if !gap.is_finite() || gap > max_relative_gap {
-            return Err(Error::Solver(format!(
-                "case objective gap {gap} exceeds requested {max_relative_gap} (verified {}, upper bound {})",
-                result.bound.feasible_value, result.bound.upper_bound
-            )));
+            return Err(Error::GapNotReached {
+                gap,
+                requested: max_relative_gap,
+                verified: result.bound.feasible_value,
+                upper_bound: result.bound.upper_bound,
+            });
         }
         self.remember(&result.schedule, &options.time_accuracy)?;
         Ok(result)

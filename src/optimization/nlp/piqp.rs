@@ -350,7 +350,7 @@ impl PiqpSolver {
             || x_l.len() != n
             || x_u.len() != n
         {
-            return Err(Error::Solver("inconsistent PIQP matrix dimensions".into()));
+            return Err(Error::Model("inconsistent PIQP matrix dimensions".into()));
         }
         if n == 0 {
             return Ok(PiqpSolution {

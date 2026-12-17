@@ -297,7 +297,7 @@ impl PreparedProblem<'_> {
             }
         }
         let upper_bound = upper_bound
-            .ok_or_else(|| Error::Solver("SCIP returned no finite objective bound".into()))?;
+            .ok_or_else(|| Error::NoSolution("SCIP returned no finite objective bound".into()))?;
         let gates_defined = feasible.is_some() || coupled_controls.is_some() || direct;
         let controls = if gates_defined {
             master.controls(self, search, &result, generation.reserve, coupled_controls)?
