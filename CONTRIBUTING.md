@@ -23,8 +23,8 @@ The public Rust API is re-exported from `lib.rs`. The implementation is under
 | `hydraulics`, `river` | Physical equations, implicit pressure steps and conservative transport. |
 | `operation`, `reserves` | Operating restrictions and reserve activation equations. |
 | `economics` | Water value and economic accounting. |
-| `optimization` | Discrete proposals, nonlinear dispatch equations and native solver adapters. |
-| `optimization/bound` | Master equations, hydraulic envelopes, spatial refinement and SCIP solution extraction. |
+| `optimization` | Linear master, discrete proposals, nonlinear dispatch equations and native solver adapters. |
+| `optimization/bound` | Objective bounds: power envelopes, dual pricing, coupled hydraulics for spatial search and control extraction. |
 | `schedule` | Public planning session, solver sequencing, reconstruction, time refinement and continuation. |
 
 Each optimization model states its variables, objective and constraint

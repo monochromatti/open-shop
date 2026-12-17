@@ -1,9 +1,23 @@
 //! Coupled algebraic interval hydraulics for SCIP's spatial search.
+//!
+//! ```text
+//!   storage mean   h̄[r,t] = mean level over the step's storage path
+//!   tunnel         h_a − h_b = r Q |Q| through the chosen gate position
+//!   machine head   h = on · (h_up − T(Σq) − max(h_down, floor) − k q²)
+//!   efficiency     η = on · η(q, h),  η ≥ η_min · on
+//!   power          P = 0.00981 h q η η_e(P)   (pump: P η η_m = 0.00981 h q)
+//!   reserve        the same laws at activated flows q ± Δq
+//!   outlet         R = law(h, α);  transfers and operating limits on heads
+//! ```
+//!
+//! Every equality is imposed within `EQUATION_RADIUS` after scaling.
 
 use crate::{
     Attribute, Bounds, Efficiency, Error, Object, PreparedProblem, ReferenceLevel, RiverLaw,
     StorageCurve, UnitMode,
+    optimization::bound::StorageDomains,
     optimization::bound::curves::{self as curves, positive},
+    optimization::master::{Generation, Master},
     optimization::nlp::linear_expression,
     reserves::{ReserveVariables, response_allowance},
 };
@@ -41,6 +55,61 @@ pub(crate) struct CoupledNetwork<'m> {
 pub(crate) struct PressureVariables<'m> {
     pub node: Vec<Vec<Expr<'m>>>,
     pub running_unit: Vec<Vec<Expr<'m>>>,
+}
+
+/// Storage, tunnel and withdrawal rows of the master in the form the
+/// network equations use: storage fractions and flows in m³/s.
+pub(crate) struct MasterRows<'m> {
+    storage: Vec<Vec<Expr<'m>>>,
+    tunnel: Vec<Vec<Expr<'m>>>,
+    withdrawal: Vec<Vec<Expr<'m>>>,
+}
+
+impl<'m> MasterRows<'m> {
+    pub fn new(problem: &PreparedProblem<'_>, master: &Master<'m>) -> Self {
+        let nt = problem.mesh.dt.len();
+        let s = &problem.case().system;
+        let scaled = |x: &IndexedVar<'m, (usize, usize)>, rows: usize| -> Vec<Vec<Expr<'m>>> {
+            (0..rows)
+                .map(|i| {
+                    (0..nt)
+                        .map(|t| (x[[i, t]] * master.flow_scale).into())
+                        .collect()
+                })
+                .collect()
+        };
+        Self {
+            storage: (0..s.reservoirs.len())
+                .map(|r| (0..=nt).map(|t| master.storage[[r, t]].into()).collect())
+                .collect(),
+            tunnel: scaled(&master.tunnel, s.tunnels.len()),
+            withdrawal: scaled(&master.withdrawal, problem.routing.outlets.len()),
+        }
+    }
+}
+
+impl<'a, 'm> Network<'a, 'm> {
+    pub fn new(
+        rows: &'a MasterRows<'m>,
+        master: &'a Master<'m>,
+        generation: &'a Generation<'m>,
+        storage: &'a StorageDomains,
+    ) -> Self {
+        Self {
+            storage: &rows.storage,
+            storage_domain: &storage.cell,
+            flow: &generation.flow,
+            power: &generation.power,
+            unit_on: &generation.operating.on,
+            starts: &generation.operating.starts,
+            plant_on: &generation.operating.plant_on,
+            reserve: generation.reserve.as_ref(),
+            tunnel: &rows.tunnel,
+            withdrawal: &rows.withdrawal,
+            columns: &master.columns,
+            zero: master.zero,
+        }
+    }
 }
 
 impl<'m> Network<'_, 'm> {
