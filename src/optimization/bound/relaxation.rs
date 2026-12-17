@@ -459,7 +459,11 @@ pub(super) fn storage_residual_bounds(
 }
 
 fn tunnel_residual_bounds(flow: Bounds, resistance: f64, slope: f64) -> Bounds {
-    let stationary = (slope / resistance) / 2.;
+    let stationary = if resistance > 0. {
+        (slope / resistance) / 2.
+    } else {
+        0.
+    };
     [
         flow.min,
         flow.max,

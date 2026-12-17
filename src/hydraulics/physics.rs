@@ -57,6 +57,10 @@ pub(crate) fn tunnel_discharge_bounds(
     resistance: f64,
     capacity: crate::Bounds,
 ) -> crate::Bounds {
+    // An ideal link (zero resistance) can carry any flow within capacity.
+    if resistance == 0. {
+        return capacity;
+    }
     let flow = |drop: f64| {
         (drop.signum() * (drop.abs() / resistance).sqrt()).clamp(capacity.min, capacity.max)
     };

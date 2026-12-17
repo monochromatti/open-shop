@@ -247,8 +247,11 @@ $ H_(v t) - H_(w t) = K_e (b_(e t)) Q_(e t) abs(Q_(e t)), \
     R_e + G_e (b) & "with a supplied gate-loss curve".
   ) $ <eq:tunnel>
 
-The tunnel resistance $R_e>0$ and additional gate resistance $G_e>=0$ have
-units $"s"^2/"m"^5$. Positive $Q$ requires $H_v>H_w$, and negative $Q$
+The tunnel resistance $R_e>=0$ and additional gate resistance $G_e>=0$ have
+units $"s"^2/"m"^5$. With $K_e=0$ an open link is ideal: @eq:tunnel equates
+the end heads and junction conservation determines $Q_e$. Ideal links are
+admitted only as trees through pressure junctions with at most one fixed-head
+node, where that flow is unique; loops of ideal links are rejected. Positive $Q$ requires $H_v>H_w$, and negative $Q$
 requires $H_v<H_w$. In either direction, friction dissipates energy with a
 loss proportional to $Q^2$. Flows through branches and loops follow from
 these head equations and the junction balances.

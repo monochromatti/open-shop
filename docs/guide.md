@@ -376,6 +376,15 @@ or an inferred gate height. For signed discharge Q, the pressure loss is
 adds resistance (s²/m⁵), is nonnegative and covers [0,1].
 A closed gate imposes zero flow, not equal heads.
 
+`loss_factor` may be zero for an ideal connector. When open with zero total
+resistance it equates the end heads, and conservation at a pressure junction
+sets its signed flow, still bounded by `capacity` and observable through flow
+requirements. Ideal links must connect through pressure junctions: each
+connected group of ideal links must be a tree with at most one reservoir or
+boundary. A loop or a path between two fixed heads has an undetermined flow
+split and is rejected; contract such nodes, or give a link resistance. A gate
+loss curve with positive values keeps a zero-base link non-ideal.
+
 Prescribe `opening` or supply discrete `gate_positions` for selectable gates.
 Static and initial openings must be listed positions when choices are supplied.
 An `Opening` series prescribes positions after its first knot. Without discrete

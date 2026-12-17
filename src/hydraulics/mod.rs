@@ -930,7 +930,12 @@ fn hydraulic_step_in_domain(
         let scale = s.tunnels[e].capacity.max(1.);
         let q = resistance[k].map_or(0., |r| {
             let dh = head[a] - head[b];
-            let physical = dh.signum() * (dh.abs() / r).sqrt();
+            // An ideal link takes its flow from conservation; start at rest.
+            let physical = if r > 0. {
+                dh.signum() * (dh.abs() / r).sqrt()
+            } else {
+                0.
+            };
             reference.map_or(physical, |v| {
                 let q = v.tunnel_flow[e];
                 if q.signum() == dh.signum() && q != 0. {

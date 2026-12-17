@@ -387,7 +387,7 @@ impl ScheduleCase {
                 || !tunnel.capacity.is_finite()
                 || tunnel.capacity < 0.
                 || !tunnel.loss_factor.is_finite()
-                || tunnel.loss_factor <= 0.
+                || tunnel.loss_factor < 0.
                 || !tunnel.opening.is_finite()
                 || !(0. ..=1.).contains(&tunnel.opening)
             {
@@ -460,6 +460,40 @@ impl ScheduleCase {
                 }
             }
             tunnel_nodes.push((source, target));
+        }
+        // An ideal (zero-resistance) open link equates its end heads; conservation
+        // then determines its flow. That holds only on a forest of ideal links
+        // whose trees contain at most one fixed-head node (reservoir or boundary).
+        // A loop or a path between fixed heads would leave the flow split
+        // undetermined, so it is rejected rather than given artificial friction.
+        let junctions = s.reservoirs.len()..s.reservoirs.len() + s.junctions.len();
+        let mut root: Vec<usize> = (0..nodes.len()).collect();
+        let mut fixed: Vec<bool> = (0..nodes.len()).map(|n| !junctions.contains(&n)).collect();
+        fn find(root: &mut [usize], mut n: usize) -> usize {
+            while root[n] != n {
+                root[n] = root[root[n]];
+                n = root[n];
+            }
+            n
+        }
+        for (tunnel, &(a, b)) in s.tunnels.iter().zip(&tunnel_nodes) {
+            let ideal = tunnel.loss_factor == 0.
+                && tunnel
+                    .gate_loss_factor_curve
+                    .as_ref()
+                    .is_none_or(|c| c.values().contains(&0.));
+            if !ideal {
+                continue;
+            }
+            let (ra, rb) = (find(&mut root, a), find(&mut root, b));
+            if ra == rb || (fixed[ra] && fixed[rb]) {
+                return Err(Error::Input(format!(
+                    "{}: zero-resistance links must form trees through pressure junctions with at most one reservoir or boundary; contract the nodes instead",
+                    tunnel.name
+                )));
+            }
+            root[rb] = ra;
+            fixed[ra] |= fixed[rb];
         }
         let unit_commitment: Vec<_> = s
             .units

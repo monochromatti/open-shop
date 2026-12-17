@@ -1066,7 +1066,11 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let j = mesh.interval[t];
                 let interval = &problem.data.operating.tunnels[e][j];
                 let law = &interval.positions[self.controls.gate_position[e][j]];
-                let guess = dh.signum() * (dh.abs() / law.resistance).sqrt();
+                let guess = if law.resistance > 0. {
+                    dh.signum() * (dh.abs() / law.resistance).sqrt()
+                } else {
+                    0.
+                };
                 let capacity = if law.opening == 0. {
                     0.
                 } else {
