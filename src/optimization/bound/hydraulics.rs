@@ -884,6 +884,7 @@ impl<'m> Network<'_, 'm> {
             target_levels,
             &mesh.means(self.power, self.zero)?,
             &mesh.means(self.flow, self.zero)?,
+            &problem.observations.observed(self.columns, self.zero),
             self.zero,
         )?;
         Ok(river_cost + target_cost)

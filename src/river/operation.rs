@@ -38,6 +38,10 @@ pub struct RiverOperation {
     pub initial_interval_hours: f64,
     /// Currency per m³/s of absolute change, charged once per control change.
     pub flow_change_cost: f64,
+    /// Usage cost of the released water, currency per (m³/s)·hour (SHOP
+    /// `flow_cost_const`), charged on the reach entry flow including natural
+    /// inflow: `cost · release · hours`, i.e. `cost / 3600` per m³.
+    pub flow_cost: f64,
     /// Optional disjunction: total release is zero or at least this rate, m³/s.
     pub minimum_on_flow: Option<f64>,
     pub startup_cost: f64,
@@ -54,6 +58,7 @@ impl Default for RiverOperation {
             initial_release: None,
             initial_interval_hours: 1.,
             flow_change_cost: 0.,
+            flow_cost: 0.,
             minimum_on_flow: None,
             startup_cost: 0.,
             shutdown_cost: 0.,
@@ -91,6 +96,8 @@ impl RiverOperation {
             || self.initial_release.is_some_and(|q| !q.is_finite())
             || !self.flow_change_cost.is_finite()
             || self.flow_change_cost < 0.
+            || !self.flow_cost.is_finite()
+            || self.flow_cost < 0.
             || [self.startup_cost, self.shutdown_cost]
                 .iter()
                 .any(|v| !v.is_finite() || *v < 0.)

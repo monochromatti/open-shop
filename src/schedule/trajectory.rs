@@ -212,6 +212,7 @@ pub(crate) fn evaluate(
         &values.storage,
         &values.unit_power,
         &values.unit_flow,
+        &schedule.observed_flow,
     );
     schedule.soft_slacks = slacks;
     schedule.soft_penalty_cost = penalty_cost;
@@ -277,6 +278,7 @@ impl PreparedProblem<'_> {
             &values.storage,
             &values.unit_power,
             &values.unit_flow,
+            &schedule.observed_flow,
         );
         let (_, release_penalty_cost) =
             release_penalty(case, &self.data.operating, &values.river_release);
@@ -362,6 +364,8 @@ fn objective_components(
     for (r, river) in case.system.rivers.iter().enumerate() {
         let mut prior = river.previous_release().map(|(q, _)| q);
         for (t, &release) in values.river_release[r].iter().enumerate() {
+            result.river_usage_cost +=
+                operating.river_flow_cost[r][t] * release * (case.grid[t + 1] - case.grid[t]);
             if let Some(q) = prior {
                 let (before, after) = (river.flow_on(q), river.flow_on(release));
                 result.river_change_cost += operating.river_change_cost[r][t] * (release - q).abs();

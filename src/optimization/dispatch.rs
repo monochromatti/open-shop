@@ -210,6 +210,7 @@ pub(crate) fn build_dispatch(
             &vertex_levels,
             &operating_power,
             &operating_flow,
+            &problem.observations.observed(&columns, zero),
             zero,
         )?;
     let reserve_capacity = if problem.data.reserves.groups.is_empty() {

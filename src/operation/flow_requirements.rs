@@ -122,6 +122,8 @@ pub(crate) struct FlowEquations {
     pub rates: Vec<Vec<LinearForm>>,
     pub rows: Vec<FlowRow>,
     changes: Vec<(LinearForm, f64, f64)>,
+    /// Release rate and its usage cost per m³/s over the interval.
+    usage: Vec<(LinearForm, f64)>,
     release_penalties: Vec<ReleasePenalty>,
     pub domains: Vec<FlowDomain>,
 }
@@ -171,6 +173,11 @@ impl FlowEquations {
                 });
             }
             for t in 0..nt {
+                let usage = operating.river_flow_cost[e][t];
+                if usage > 0. {
+                    data.usage
+                        .push((rates[t].clone(), usage * layout.operating.duration[t]));
+                }
                 let lower = operating.river_min_release[e][t];
                 let penalty = operating.river_release_penalty[e][t];
                 if lower > 0. && penalty > 0. {
@@ -566,8 +573,25 @@ impl FlowEquations {
         cost
     }
 
-    /// Linear epigraphs for total variation and priced release deficits.
-    /// Variation is charged once per change. Deficits are priced by volume.
+    /// Observed rate of each named requirement on each control interval.
+    pub fn observed<'a>(
+        &self,
+        columns: &[oximo::expr::Expr<'a>],
+        zero: oximo::expr::Expr<'a>,
+    ) -> Vec<Vec<oximo::expr::Expr<'a>>> {
+        self.rates
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|rate| crate::optimization::nlp::linear_expression(rate, columns, zero))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Linear epigraphs for total variation and priced release deficits, and
+    /// the linear usage cost of released water. Variation is charged once per
+    /// change. Deficits and usage are priced by volume.
     pub fn cost<'a>(
         &self,
         model: &'a oximo::Model,
@@ -590,6 +614,10 @@ impl FlowEquations {
                 rate / penalty.scale + deficit[[k]] >= penalty.minimum / penalty.scale
             );
             cost = cost + deficit[[k]] * (penalty.scale * penalty.cost_per_rate);
+        }
+        for (rate, coefficient) in &self.usage {
+            cost = cost
+                + crate::optimization::nlp::linear_expression(rate, columns, zero) * *coefficient;
         }
         for (k, (difference, coefficient, scale)) in self.changes.iter().enumerate() {
             if let Some(initial) = initial {

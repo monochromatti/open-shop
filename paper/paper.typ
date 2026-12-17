@@ -970,7 +970,8 @@ $[a_ell,b_ell]$ whose endpoints are grid edges:
 $ x_ell = 1/(b_ell-a_ell)
   sum_(t: a_ell <= tau_t < tau_(t+1) <= b_ell) Delta_t y_t. $ <eq:softaverage>
 
-Here $y_t$ is one unit's output or the sum of the plant's member outputs.
+Here $y_t$ is one unit's output, the sum of the plant's member outputs, or
+the observed rate of a named flow requirement, such as a tunnel flow.
 The slacks have units MW or $"m"^3$/s. Separate windows are required when
 one part of a window must not offset another.
 
@@ -1131,6 +1132,11 @@ rates are not inferred. All monetary inputs use one currency.
 These constants describe future use; they are not marginal values calculated
 by optimization. Historical transit is included in $W_(r 0)$, and subtracting
 initial inventory values preserves additive accounting across restart.
+
+A river usage cost $c_(r t)^"use"$, in currency per $("m"^3"/s")$-hour,
+charges the entry flow linearly: $c_(r t)^"use" Delta_t R_(r t)$ with
+$Delta_t$ in hours. It does not depend on rate changes, so an equal volume over
+a subdivided interval costs the same.
 
 A positive release penalty permits a deficit below the entry minimum.
 The deficit variable is measured as a volume:

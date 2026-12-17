@@ -53,6 +53,7 @@ pub enum Attribute {
     ReleasePenalty,
     MinArrival,
     FlowChangeCost,
+    FlowCost,
     MaxOpen,
     ReserveAvailable,
     ReserveUpRequirement,
@@ -163,6 +164,8 @@ pub(crate) struct OperatingData {
     pub river_min_arrival: Vec<Vec<f64>>,
     pub river_flow_change: Vec<Vec<ChangeLimit>>,
     pub river_change_cost: Vec<Vec<f64>>,
+    /// Usage cost of released water, currency per (m³/s)·hour.
+    pub river_flow_cost: Vec<Vec<f64>>,
     pub river_startup_cost: Vec<Vec<f64>>,
     pub river_shutdown_cost: Vec<Vec<f64>>,
     pub river_gate: Vec<Vec<Bounds>>,
@@ -331,6 +334,7 @@ impl OperatingData {
                             | FlowRampUp
                             | FlowRampDown
                             | FlowChangeCost
+                            | FlowCost
                             | StartupCost
                             | ShutdownCost
                     )
@@ -870,6 +874,7 @@ impl OperatingData {
         let mut river_min_arrival = Vec::new();
         let mut river_flow_change = Vec::new();
         let mut river_change_cost = Vec::new();
+        let mut river_flow_cost = Vec::new();
         let mut river_startup_cost = Vec::new();
         let mut river_shutdown_cost = Vec::new();
         for river in &system.rivers {
@@ -884,6 +889,7 @@ impl OperatingData {
             let mut arrival = Vec::new();
             let mut ramps = Vec::new();
             let mut costs = Vec::new();
+            let mut usage = Vec::new();
             let mut starts = Vec::new();
             let mut stops = Vec::new();
             let prior = river.previous_release();
@@ -974,6 +980,15 @@ impl OperatingData {
                     )
                     .unwrap(),
                 );
+                let flow_cost =
+                    value(m, FlowCost, time, Some(river.operation.flow_cost), false).unwrap();
+                if river.law.is_delta() && flow_cost != 0. {
+                    return Err(Error::Input(format!(
+                        "{}: a signed channel has no usage cost",
+                        river.name
+                    )));
+                }
+                usage.push(flow_cost);
                 starts.push(
                     value(
                         m,
@@ -1005,6 +1020,7 @@ impl OperatingData {
             river_min_arrival.push(arrival);
             river_flow_change.push(ramps);
             river_change_cost.push(costs);
+            river_flow_cost.push(usage);
             river_startup_cost.push(starts);
             river_shutdown_cost.push(stops);
         }
@@ -1051,6 +1067,7 @@ impl OperatingData {
             river_min_arrival,
             river_flow_change,
             river_change_cost,
+            river_flow_cost,
             river_startup_cost,
             river_shutdown_cost,
             river_gate,

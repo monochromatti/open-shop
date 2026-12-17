@@ -142,7 +142,12 @@ impl<'m> ProposalModel<'m> {
             .interlocks
             .constrain(m, &units.on, &gates.open, f.zero, nt);
         let mut revenue = estimate + generation.value
-            - f.soft_limits(&master.storage, &generation.power, &generation.flow)?;
+            - f.soft_limits(
+                &master.storage,
+                &generation.power,
+                &generation.flow,
+                &problem.observations.observed(columns, f.zero),
+            )?;
         for assignment in excluded {
             f.exclude(assignment, &master.on, &gates.weights, &river_state);
         }
@@ -687,6 +692,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         storage: &Matrix<'m>,
         power: &Rows<'m>,
         flow: &Rows<'m>,
+        observed: &Rows<'m>,
     ) -> Result<Expr<'m>, Error> {
         let case = self.problem.case();
         if case.soft_constraints.is_empty() {
@@ -721,7 +727,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         self.problem
             .data
             .soft_limits
-            .constrain(self.m, &volumes, &levels, power, flow, self.zero)
+            .constrain(self.m, &volumes, &levels, power, flow, observed, self.zero)
     }
 
     /// No-good cut: the Hamming distance to an excluded assignment is at least one.

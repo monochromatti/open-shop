@@ -511,6 +511,13 @@ river junctions. They also apply to signed level-difference channels.
 in successive interval-average releases. It is currency per m³/s of change,
 charged once per change. It is not multiplied by interval duration.
 
+`flow_cost`, or `Attribute::FlowCost`, is a linear usage cost on released water
+in currency per (m³/s)·hour, as SHOP's `flow_cost_const`: an interval charges
+`cost · release · hours`, that is `cost / 3600` per m³. It applies to the reach
+entry flow, including natural inflow, and is not charged again at arrival.
+Signed channels cannot carry it. `ObjectiveComponents::river_usage_cost` reports
+it separately from change costs and release penalties.
+
 Set `minimum_on_flow: Some(q)` when a directed reach must carry either zero
 flow or at least `q` m³/s. The model uses the binary rows
 `q_min y ≤ Q ≤ capacity y` on total interval-average release. A known previous
@@ -625,8 +632,11 @@ A zero range therefore enforces a constant surface without changing the curve.
 
 `ScheduleCase.soft_constraints` declares targets whose deviations have a price
 and an explicit maximum. Reservoir storage or level is assessed at one control
-vertex. Unit or plant power and discharge are averaged over a specified window
-whose endpoints must lie on the control grid. Unequal interval durations retain
+vertex. Unit or plant power and discharge, and the observed flow of a named
+`FlowRequirement` (`SoftTarget::ObservedFlow`, for example a tunnel minimum
+flow with SHOP's `min_flow_penalty_cost`), are averaged over a specified window
+whose endpoints must lie on the control grid. Observed-flow deviations are
+priced per m³ like discharge. Unequal interval durations retain
 their weights. A window crossing the scheduling horizon is rejected; an
 assessment entirely outside the horizon is inactive.
 
