@@ -1297,11 +1297,14 @@ stationary point analytically. Storage-bound and balance tolerances are capped
 by the reservoir's usable volume, so small ponds receive correspondingly small
 absolute allowances.
 
-Proposals use the initial transport resolution and the same conservation equations. They freeze
-each release's delay mixture at the accepted trajectory's flow, or at the last
-recorded reach flow before any trajectory is available. An unspecified previous
-flow uses zero. The nonlinear dispatch re-evaluates the mixture at its chosen
-flow; the frozen mixture supplies neither a physical certificate nor a bound.
+Proposals use the initial transport resolution and the same linear master
+as the objective bound below: its water balances, storage swing and path
+rows, routing, commitment and operating rows, built on the operating grid.
+Flow-dependent delay mixtures therefore enter through the same secant and
+endpoint-tangent enclosures on each reachable discharge range. The proposal
+adds gate-position choices, linearized outlet laws, linearized levels and
+its revenue estimate. The nonlinear dispatch re-evaluates each mixture at
+its chosen flow; the enclosure supplies no physical certificate.
 When the proposal omits tunnel pressure equations, the permitted head ranges
 and gate positions supply necessary flow bounds. We do not intersect these
 exact-law bounds with a secant pressure approximation, whose approximate

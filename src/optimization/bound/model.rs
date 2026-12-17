@@ -1,6 +1,7 @@
 //! Full-grid master and spatial refinement. Objective values are in
 //! currency outside this module and scaled currency inside SCIP.
-use super::{BoundScope, Relaxation, Search, hydraulics, master::Master, relative_gap};
+use super::{BoundScope, Relaxation, Search, hydraulics, relative_gap};
+use crate::optimization::master::Master;
 use crate::{Error, PreparedProblem, optimization::nlp::linear_expression};
 use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
@@ -164,7 +165,7 @@ impl PreparedProblem<'_> {
         let generation = master.commitment(self, &model, fixed_unit_commitment)?;
         master.routing(self, &model)?;
         let storage_domains = master.water_balance(self, &model, true)?;
-        let mut value = generation.value;
+        let mut value = generation.energy + generation.value;
         let zero = master.zero;
         let flow_scale = master.flow_scale;
         let columns = &master.columns;
