@@ -1,6 +1,6 @@
 //! Project physical trajectories to solver coordinates and decode solver iterates.
 
-use crate::optimization::commitment::{DiscreteControls, Proposal};
+use crate::optimization::proposal::{DiscreteControls, Proposal};
 use crate::{Error, PreparedProblem, Schedule, Validation, deadline::Deadline};
 use oximo::expr::VarId;
 

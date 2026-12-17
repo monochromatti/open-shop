@@ -5,3 +5,4 @@ pub(crate) mod commitment;
 pub(crate) mod constitutive;
 pub(crate) mod dispatch;
 pub(crate) mod nlp;
+pub(crate) mod proposal;

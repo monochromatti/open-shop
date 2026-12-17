@@ -1,4 +1,37 @@
 //! Variables and equations of the common-grid mixed-integer master.
+//!
+//! Indices: units `g`, plants `p`, reservoirs `r`, tunnels `e`, outlets `k`,
+//! transfers `f`, hydraulic steps `t` inside operating intervals `j = j(t)`.
+//! Every row is a relaxation of the physical model on the hydraulic grid, so
+//! the optimum bounds the objective of any verified schedule from above.
+//!
+//! ```text
+//! Variables (stored scaled; q̄ = flow_scale, P̄_g = max(P_g, 1))
+//!   V[r,t] ∈ [0,1]    storage fraction at hydraulic vertices      t = 0..=T
+//!   q[g,t] ≥ 0        unit discharge / q̄, held over j except fixed-speed pumps
+//!   P[g,t] ≥ 0        electrical power / P̄_g
+//!   Q[e,t]            tunnel flow / q̄, within the hull of gate-position ranges
+//!   R[k,t]            outlet withdrawal / q̄, held over j for controlled gates
+//!   F[f] ≥ 0          routed transfer / q̄
+//!   z[g,j] ∈ {0,1},   y[g,j] ∈ [0,1] start,   u[p,j] ∈ [0,1] plant on
+//!
+//! maximize  Σ price P Δt − startup and shutdown costs + water value
+//!           − observation costs − network costs
+//! subject to
+//!   startup, capacity  as in `optimization::commitment`
+//!   plant on           z_g ≤ u_p ≤ Σ_g z_g
+//!   transfer           F within secant and end tangents of each delay
+//!                      fraction on its reachable flow range
+//!   water balance      ΔV_r (V[r,t+1] − V[r,t]) / (3600 Δt) = incident flows
+//!                      + arrivals + inflow;  junction flows sum to zero
+//!   storage swing      arrival deviations conditional on running units
+//!   storage path       V_min ≤ interior transport-knot storage ≤ V_max
+//!   release            routed release ≤ river capacity, where not implied
+//!   conversion         a q ≤ P ≤ b q over the reachable head range
+//! ```
+//!
+//! `hydraulics` adds intake and reservoir power envelopes, priced target
+//! levels and, for spatial branch and bound, the coupled pressure equations.
 //! Columns follow routing order: unit flows, tunnels, withdrawals, transfers.
 //! Each is stored in scaled form in SCIP and in m³/s in routing expressions.
 
@@ -6,7 +39,7 @@ use super::{Search, curves, hydraulics, relaxation};
 use crate::{
     Bounds, Controls, Error, PreparedProblem,
     operation::equations::{OperatingExpressions, constrain},
-    optimization::nlp::linear_expression,
+    optimization::{commitment, nlp::linear_expression},
     reserves::ReserveVariables,
 };
 use oximo::prelude::*;
@@ -17,7 +50,7 @@ pub(super) struct Master<'m> {
     pub storage: Matrix<'m>,
     pub tunnel: Matrix<'m>,
     pub withdrawal: Matrix<'m>,
-    q: Matrix<'m>,
+    flow: Matrix<'m>,
     power: Matrix<'m>,
     transfer: IndexedVar<'m, usize>,
     on: Matrix<'m>,
@@ -49,7 +82,7 @@ impl<'m> Master<'m> {
         let nt = problem.mesh.dt.len();
         let nc = problem.case().prices.len();
         variable!(model, 0. <= storage[r in 0..nr,t in 0..=nt] <= 1.);
-        variable!(model, q[g in 0..nu,t in 0..nt] >= 0.);
+        variable!(model, flow[g in 0..nu,t in 0..nt] >= 0.);
         variable!(model, power[g in 0..nu,t in 0..nt] >= 0.);
         variable!(model, tunnel[e in 0..system.tunnels.len(),t in 0..nt]);
         variable!(model, withdrawal[e in 0..routing.outlets.len(),t in 0..nt]);
@@ -58,17 +91,11 @@ impl<'m> Master<'m> {
         variable!(model, 0. <= start[g in 0..nu,j in 0..nc] <= 1.);
         variable!(model, 0. <= plant_on[p in 0..system.plants.len(),j in 0..nc] <= 1.);
         let zero: Expr<'m> = Expr::constant(storage[[0, 0]].arena(), 0.).into();
-        let flow_scale = system
-            .units
-            .iter()
-            .map(|u| u.flow.max)
-            .chain(system.tunnels.iter().map(|e| e.capacity))
-            .chain(system.rivers.iter().map(|r| r.capacity))
-            .fold(1., f64::max);
+        let flow_scale = commitment::flow_scale(system);
 
         Self {
             storage,
-            q,
+            flow,
             power,
             tunnel,
             withdrawal,
@@ -94,7 +121,7 @@ impl<'m> Master<'m> {
             start,
             plant_on,
             power,
-            q,
+            flow,
             columns,
             column_bounds,
             ..
@@ -129,10 +156,7 @@ impl<'m> Master<'m> {
                     on[[g, j - 1]].into()
                 };
                 let started = start[[g, j]];
-                constraint!(model, started >= state - previous);
-                constraint!(model, started <= state);
-                constraint!(model, started <= 1. - previous);
-                let stopped = started - state + previous;
+                let stopped = commitment::transition(model, state, previous, started);
                 let limits = &operating.units[g][j];
                 let fixed = fixed_unit_commitment
                     .map(|u| u[g][j])
@@ -150,35 +174,30 @@ impl<'m> Master<'m> {
                 let j = mesh.interval[t];
                 let limits = &operating.units[g][j];
                 let state = on[[g, j]];
-                let flow = q[[g, t]];
+                let q = flow[[g, t]];
                 let first = mesh.cells[j].start;
                 if unit.pump_characteristic.is_none() && t != first {
-                    constraint!(model, flow == q[[g, first]]);
+                    constraint!(model, q == flow[[g, first]]);
                 }
                 let p = power[[g, t]];
-                let head = problem.unit_head_bounds(g, j);
-                let discharge = if let crate::Efficiency::Table(table) = &unit.efficiency {
-                    let table = table.discharge_bounds(head);
-                    Bounds::new(
-                        limits.flow.min.max(table.min),
-                        limits.flow.max.min(table.max),
-                    )
-                } else {
-                    limits.flow
-                };
+                let discharge = problem.unit_discharge_bounds(g, j);
                 // The same commitment rows imply a finite box for dual pricing.
                 // Keep redundant bounds out of the integer solver's presolve.
                 let max_flow = discharge.max / flow_scale;
                 let max_power = limits.power.max / power_scale;
-                implied_upper.push((flow.var_id().unwrap().index(), max_flow.max(0.)));
+                implied_upper.push((q.var_id().unwrap().index(), max_flow.max(0.)));
                 implied_upper.push((p.var_id().unwrap().index(), max_power.max(0.)));
-                constraint!(model, flow >= state * (discharge.min / flow_scale));
-                constraint!(model, flow <= state * max_flow);
-                constraint!(model, p >= state * (limits.power.min / power_scale));
-                constraint!(model, p <= state * max_power);
-                columns.push((flow * flow_scale).into());
+                commitment::capacity(
+                    model,
+                    state,
+                    [q, p],
+                    discharge,
+                    limits.power,
+                    [flow_scale, power_scale],
+                );
+                columns.push((q * flow_scale).into());
                 column_bounds.push(Bounds::new(0., discharge.max.max(0.)));
-                unit_flow.push((flow * flow_scale).into());
+                unit_flow.push((q * flow_scale).into());
                 unit_power.push((p * power_scale).into());
                 value = value
                     + p * (power_scale * unit.mode.power_sign() * case.prices[j] * mesh.dt[t]);
@@ -420,8 +439,8 @@ impl<'m> Master<'m> {
                         constraint!(model, self.on[[g, j]] == self.on[[g, first]]);
                         constraint!(
                             model,
-                            self.q[[g, problem.mesh.cells[j].start]]
-                                == self.q[[g, problem.mesh.cells[first].start]]
+                            self.flow[[g, problem.mesh.cells[j].start]]
+                                == self.flow[[g, problem.mesh.cells[first].start]]
                         );
                     }
                 }
@@ -430,8 +449,10 @@ impl<'m> Master<'m> {
                 for j in 0..nc {
                     model.set_initial(self.on[[g, j]], f64::from(warm.commitment[g][j]))?;
                     for t in problem.mesh.cells[j].clone() {
-                        model
-                            .set_initial(self.q[[g, t]], warm.unit_flow[g][j] / self.flow_scale)?;
+                        model.set_initial(
+                            self.flow[[g, t]],
+                            warm.unit_flow[g][j] / self.flow_scale,
+                        )?;
                     }
                 }
             }
@@ -497,7 +518,7 @@ impl<'m> Master<'m> {
     ) -> Result<relaxation::StorageDomains, Error> {
         let Self {
             storage,
-            q,
+            flow,
             tunnel,
             columns,
             column_bounds,
@@ -542,7 +563,7 @@ impl<'m> Master<'m> {
             for t in 0..nt {
                 let mut net = zero;
                 for &(g, sign) in &topology.incidence[node] {
-                    net = net + q[[g, t]] * sign;
+                    net = net + flow[[g, t]] * sign;
                 }
                 for &(e, sign) in &topology.tunnel_incidence[node] {
                     net = net + tunnel[[e, t]] * sign;
@@ -613,7 +634,7 @@ impl<'m> Master<'m> {
         model: &'m Model,
         domains: &[Vec<Bounds>],
     ) -> Vec<Vec<Option<curves::Conversion>>> {
-        let Self { q, power, .. } = self;
+        let Self { flow, power, .. } = self;
         let flow_scale = self.flow_scale;
         let system = &problem.case().system;
         let (topology, operating, mesh) = (
@@ -630,7 +651,7 @@ impl<'m> Master<'m> {
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let limits = &operating.units[g][j];
                 let head = problem.unit_head_from_nodes(g, j, domains[t][a], domains[t][b]);
-                let flow = q[[g, t]];
+                let q = flow[[g, t]];
                 let p = power[[g, t]];
                 let mut per_discharge =
                     crate::hydraulics::machine::power_per_discharge_bounds(unit, limits.flow, head);
@@ -660,12 +681,12 @@ impl<'m> Master<'m> {
                 }
                 constraint!(
                     model,
-                    p >= flow * (per_discharge.min * flow_scale / power_scale)
+                    p >= q * (per_discharge.min * flow_scale / power_scale)
                 );
                 if per_discharge.max.is_finite() {
                     constraint!(
                         model,
-                        p <= flow * (per_discharge.max * flow_scale / power_scale)
+                        p <= q * (per_discharge.max * flow_scale / power_scale)
                     );
                 }
             }
@@ -689,7 +710,10 @@ impl<'m> Master<'m> {
             return Ok(None);
         };
         let Self {
-            q, on, withdrawal, ..
+            flow,
+            on,
+            withdrawal,
+            ..
         } = self;
         let flow_scale = self.flow_scale;
         let system = &problem.case().system;
@@ -734,10 +758,10 @@ impl<'m> Master<'m> {
                     let duration = mesh.duration[j];
                     let mut mean = 0.;
                     for t in mesh.cells[j].clone() {
-                        let Some(flow) = read(q[[g, t]].into()) else {
+                        let Some(q) = read(flow[[g, t]].into()) else {
                             return Ok(None);
                         };
-                        mean += flow * flow_scale * (mesh.dt[t] / duration);
+                        mean += q * flow_scale * (mesh.dt[t] / duration);
                     }
                     mean.clamp(limits.min, limits.max)
                 } else {

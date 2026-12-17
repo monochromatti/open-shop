@@ -197,6 +197,19 @@ impl crate::PreparedProblem<'_> {
         )
     }
 
+    /// Operating discharge limits, narrowed to the efficiency table's range
+    /// over the permitted head interval.
+    pub(crate) fn unit_discharge_bounds(&self, g: usize, interval: usize) -> Bounds {
+        let limits = self.data.operating.units[g][interval].flow;
+        match &self.case().system.units[g].efficiency {
+            crate::Efficiency::Table(table) => {
+                let table = table.discharge_bounds(self.unit_head_bounds(g, interval));
+                Bounds::new(limits.min.max(table.min), limits.max.min(table.max))
+            }
+            _ => limits,
+        }
+    }
+
     pub(crate) fn unit_head_from_nodes(
         &self,
         g: usize,
