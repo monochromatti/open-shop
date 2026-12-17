@@ -1,51 +1,59 @@
 //! Full-grid unit commitment and dispatch for a planning session.
+//!
+//! The discrete controls `z` (unit states, gate positions, river states) and
+//! the continuous dispatch `x` are found by alternating two models:
+//!
+//! ```text
+//! 1. warm start     reconstruct saved controls and improve them locally
+//! 2. initial plan   a verified water plan from the affine river master
+//! 3. search         repeat
+//!                     z ← next MILP proposal, cutting off excluded assignments
+//!                     x ← nonlinear dispatch with z fixed
+//!                     better verified x → incumbent; no gain → stop;
+//!                     failed x → exclude z
+//!                   until a proposal repeats or time runs out
+//! 4. refine         one more dispatch from the result's own controls
+//! ```
+//!
+//! Every returned schedule passes independent reconstruction and replay.
+//! Neither model gives a bound; see `optimization::bound` for that.
 
 use crate::{
-    Error, PreparedProblem, Schedule, SolveOptions,
+    Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions,
     deadline::Deadline,
     optimization::proposal::{self, DiscreteControls, Proposal},
 };
 use std::{collections::VecDeque, time::Instant};
 
+/// How the discrete search ended. Returned once per solve, so size is irrelevant.
+#[allow(clippy::large_enum_variant)]
+enum SearchEnd {
+    /// A verified dispatch did not improve this incumbent.
+    NoGain(Schedule),
+    /// Proposals repeated, failed or ran out of time.
+    Exhausted(Search),
+}
+
+/// The state of an exhausted discrete search.
+struct Search {
+    best: Option<Schedule>,
+    last: Option<Schedule>,
+    dispatch_error: Option<Error>,
+    /// An accepted proposal improved on an earlier verified schedule.
+    improved_commitment: bool,
+}
+
 impl PreparedProblem<'_> {
     pub(crate) fn solve_schedule(
         &self,
         options: &SolveOptions,
-        initial: Option<&crate::Controls>,
-        initial_mesh: Option<(&crate::ScheduleTime, usize)>,
+        initial: Option<&Controls>,
+        initial_mesh: Option<(&ScheduleTime, usize)>,
     ) -> Result<Schedule, Error> {
         options.validate()?;
         let started = Instant::now();
         let deadline = Deadline::after(started, options.time_limit);
-        let mut reference = match (initial, initial_mesh) {
-            (Some(controls), Some((grid, transport_substeps))) => {
-                match self
-                    .on_time_before(grid, transport_substeps, deadline)
-                    .and_then(|problem| problem.reconstruct_before(controls, deadline))
-                {
-                    Ok(schedule) => Some(schedule),
-                    // Forecast and operating changes can invalidate a warm start.
-                    Err(Error::Input(_) | Error::Solver(_) | Error::HydraulicStep { .. }) => None,
-                    Err(error) => return Err(error),
-                }
-            }
-            (Some(controls), None) => Some(match self.reconstruct_before(controls, deadline) {
-                Ok(s) => s,
-                Err(Error::HydraulicStep { .. }) => {
-                    self.reconstruct_refining(
-                        controls,
-                        self.layout
-                            .schedule_time(&self.data.topology)
-                            .component_grids(),
-                        self.routing.transport_substeps,
-                        deadline,
-                    )?
-                    .1
-                }
-                Err(error) => return Err(error),
-            }),
-            (None, _) => None,
-        };
+        let mut reference = self.warm_start(initial, initial_mesh, deadline)?;
         // Verification and projected improvements share one allowance.
         // Keep the second half for commitment and nonlinear dispatch.
         let initialization_deadline = Deadline::after(started, options.time_limit * 0.5);
@@ -57,7 +65,7 @@ impl PreparedProblem<'_> {
                 initialization_deadline,
             )?);
         }
-        let mut best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
+        let best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
             reference.take()
         } else if initial.is_none() && self.can_plan_water() {
             self.water_incumbent(options, started, &mut super::BoundedTimings::default())
@@ -65,6 +73,87 @@ impl PreparedProblem<'_> {
         } else {
             None
         };
+
+        let search = match self.search(best, reference.as_ref(), options, started, deadline)? {
+            SearchEnd::NoGain(incumbent) => return Ok(incumbent),
+            SearchEnd::Exhausted(search) => search,
+        };
+        // An infeasible linearization does not prove nonlinear infeasibility.
+        // If every discrete control is prescribed, solve those equations directly.
+        if search.best.is_none()
+            && search.last.is_none()
+            && let Some(controls) = self.prescribed_controls()
+        {
+            let mut budget = options.clone();
+            budget.time_limit -= started.elapsed().as_secs_f64();
+            if budget.time_limit > 0. {
+                return self.dispatch(controls, None, &budget, deadline);
+            }
+        }
+        let result = search.best.or(search.last).or(reference).ok_or_else(|| {
+            search.dispatch_error.unwrap_or_else(|| {
+                Error::Solver("no nonlinear dispatch point found within the time allowance".into())
+            })
+        })?;
+        // A search that has improved an independently verified schedule
+        // returns that schedule when the discrete search ends. Reserve the
+        // final continuous refinement for a lone feasible assignment.
+        if search.improved_commitment {
+            return Ok(result);
+        }
+        self.refine_final(result, options, started, deadline)
+    }
+
+    /// Reconstruct saved controls, on their own time partitions when given.
+    /// Forecast and operating changes can invalidate a warm start.
+    fn warm_start(
+        &self,
+        initial: Option<&Controls>,
+        initial_mesh: Option<(&ScheduleTime, usize)>,
+        deadline: Deadline,
+    ) -> Result<Option<Schedule>, Error> {
+        let Some(controls) = initial else {
+            return Ok(None);
+        };
+        if let Some((grid, transport_substeps)) = initial_mesh {
+            return match self
+                .on_time_before(grid, transport_substeps, deadline)
+                .and_then(|problem| problem.reconstruct_before(controls, deadline))
+            {
+                Ok(schedule) => Ok(Some(schedule)),
+                Err(Error::Input(_) | Error::Solver(_) | Error::HydraulicStep { .. }) => Ok(None),
+                Err(error) => Err(error),
+            };
+        }
+        match self.reconstruct_before(controls, deadline) {
+            Ok(schedule) => Ok(Some(schedule)),
+            Err(Error::HydraulicStep { .. }) => {
+                let grids = self
+                    .layout
+                    .schedule_time(&self.data.topology)
+                    .component_grids();
+                let refined = self.reconstruct_refining(
+                    controls,
+                    grids,
+                    self.routing.transport_substeps,
+                    deadline,
+                )?;
+                Ok(Some(refined.1))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Alternate MILP proposals and nonlinear dispatch until a verified
+    /// dispatch brings no gain, proposals repeat or time runs out.
+    fn search(
+        &self,
+        mut best: Option<Schedule>,
+        reference: Option<&Schedule>,
+        options: &SolveOptions,
+        started: Instant,
+        deadline: Deadline,
+    ) -> Result<SearchEnd, Error> {
         let mut excluded = Vec::new();
         let mut proposals = VecDeque::new();
         let mut dispatched = Vec::new();
@@ -79,7 +168,7 @@ impl PreparedProblem<'_> {
                 let maximum = if best.is_none() { 4 } else { 1 };
                 proposals = match proposal::propose(
                     self,
-                    best.as_ref().or(reference.as_ref()),
+                    best.as_ref().or(reference),
                     &excluded,
                     remaining.min(options.time_limit / 4.),
                     maximum,
@@ -105,7 +194,7 @@ impl PreparedProblem<'_> {
                 break;
             }
             budget.max_iterations = options.max_iterations.min(200);
-            if let Some(previous) = best.as_ref().or(last.as_ref()).or(reference.as_ref())
+            if let Some(previous) = best.as_ref().or(last.as_ref()).or(reference)
                 && (proposal.grid != previous.grid
                     || proposal.transport_substeps != previous.transport_substeps)
             {
@@ -116,7 +205,7 @@ impl PreparedProblem<'_> {
             }
             let physical_start = if dispatched.len() == 1 {
                 best.as_ref()
-                    .or(reference.as_ref())
+                    .or(reference)
                     .map(|s| Proposal::from_schedule(self, s))
                     .transpose()?
                     .filter(|p| p.controls == proposal.controls)
@@ -140,7 +229,7 @@ impl PreparedProblem<'_> {
             if result.validation.feasible {
                 if let Some(incumbent) = best {
                     if result.objective <= incumbent.objective {
-                        return Ok(incumbent);
+                        return Ok(SearchEnd::NoGain(incumbent));
                     }
                     improved_commitment = true;
                 }
@@ -153,90 +242,85 @@ impl PreparedProblem<'_> {
             }
             last = Some(result);
         }
-        // An infeasible linearization does not prove nonlinear infeasibility.
-        // If every discrete control is prescribed, solve those equations directly.
-        if best.is_none() && last.is_none() {
-            let unit_on = self
-                .case()
-                .system
-                .units
-                .iter()
-                .enumerate()
-                .map(|(g, u)| {
-                    self.data.operating.units[g]
-                        .iter()
-                        .enumerate()
-                        .map(|(t, interval)| {
-                            self.case()
-                                .commitment
-                                .get(&u.name)
-                                .map(|on| on[t])
-                                .or(interval.forced)
-                        })
-                        .collect::<Option<Vec<_>>>()
-                })
-                .collect::<Option<Vec<_>>>();
-            let gate_position = self
-                .data
-                .operating
-                .tunnels
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|interval| (interval.positions.len() == 1).then_some(0))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .collect::<Option<Vec<_>>>();
-            if let (Some(unit_on), Some(gate_position)) = (unit_on, gate_position)
-                && self.observations.domains.is_empty()
-            {
-                let mut budget = options.clone();
-                budget.time_limit -= started.elapsed().as_secs_f64();
-                if budget.time_limit > 0. {
-                    return self.dispatch(
-                        DiscreteControls {
-                            unit_on,
-                            gate_position,
-                            river_on: vec![],
-                        },
-                        None,
-                        &budget,
-                        deadline,
-                    );
-                }
-            }
+        Ok(SearchEnd::Exhausted(Search {
+            best,
+            last,
+            dispatch_error,
+            improved_commitment,
+        }))
+    }
+
+    /// Discrete controls when the input fixes every one of them: unit states
+    /// by commitment or forced intervals, single-position gates, and no river
+    /// operating states.
+    fn prescribed_controls(&self) -> Option<DiscreteControls> {
+        if !self.observations.domains.is_empty() {
+            return None;
         }
-        let result = best.or(last).or(reference).ok_or_else(|| {
-            dispatch_error.unwrap_or_else(|| {
-                Error::Solver("no nonlinear dispatch point found within the time allowance".into())
+        let case = self.case();
+        let unit_on = case
+            .system
+            .units
+            .iter()
+            .zip(&self.data.operating.units)
+            .map(|(unit, intervals)| {
+                intervals
+                    .iter()
+                    .enumerate()
+                    .map(|(t, interval)| {
+                        case.commitment
+                            .get(&unit.name)
+                            .map(|on| on[t])
+                            .or(interval.forced)
+                    })
+                    .collect()
             })
-        })?;
-        // A search that has improved an independently verified schedule
-        // returns that schedule when the discrete search ends. Reserve the
-        // final continuous refinement for a lone feasible assignment.
-        if improved_commitment {
+            .collect::<Option<_>>()?;
+        let gate_position = self
+            .data
+            .operating
+            .tunnels
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|interval| (interval.positions.len() == 1).then_some(0))
+                    .collect()
+            })
+            .collect::<Option<_>>()?;
+        Some(DiscreteControls {
+            unit_on,
+            gate_position,
+            river_on: vec![],
+        })
+    }
+
+    /// Dispatch once more from the result's own controls with the remaining
+    /// time. Keep the refinement only if it is verified and no worse.
+    fn refine_final(
+        &self,
+        result: Schedule,
+        options: &SolveOptions,
+        started: Instant,
+        deadline: Deadline,
+    ) -> Result<Schedule, Error> {
+        let remaining = options.time_limit - started.elapsed().as_secs_f64();
+        if remaining <= 0.01 {
             return Ok(result);
         }
-        let remaining = options.time_limit - started.elapsed().as_secs_f64();
-        if remaining > 0.01 {
-            let start = Proposal::from_schedule(self, &result)?;
-            let mut budget = options.clone();
-            budget.time_limit = remaining;
-            let refined =
-                match self.dispatch(start.controls.clone(), Some(&start), &budget, deadline) {
-                    Ok(refined) => refined,
-                    Err(Error::Solver(_) | Error::HydraulicStep { .. })
-                        if result.validation.feasible =>
-                    {
-                        return Ok(result);
-                    }
-                    Err(error) => return Err(error),
-                };
-            if refined.validation.feasible
-                && (!result.validation.feasible || refined.objective >= result.objective)
-            {
-                return Ok(refined);
+        let start = Proposal::from_schedule(self, &result)?;
+        let mut budget = options.clone();
+        budget.time_limit = remaining;
+        let refined = match self.dispatch(start.controls.clone(), Some(&start), &budget, deadline) {
+            Ok(refined) => refined,
+            Err(Error::Solver(_) | Error::HydraulicStep { .. }) if result.validation.feasible => {
+                return Ok(result);
             }
+            Err(error) => return Err(error),
+        };
+        if refined.validation.feasible
+            && (!result.validation.feasible || refined.objective >= result.objective)
+        {
+            return Ok(refined);
         }
         Ok(result)
     }
