@@ -310,11 +310,11 @@ impl<'m> ProposalModel<'m> {
             river_withdrawal[r] = scaled(&self.withdrawal, k, self.flow_scale)?;
             river_opening[r] = scaled(&self.opening, k, 1.)?;
         }
-        let initial = initial_heads(problem);
+        let initial = problem.initial_heads();
         let junction_head = (nr..nr + s.junctions.len())
             .map(|n| previous.map_or_else(|| vec![initial[n]; nt], |p| p.head[n].clone()))
             .collect();
-        let mut columns = column_values(routing, &flow, &tunnel_flow, &river_withdrawal);
+        let mut columns = routing.primary_column_values(&flow, &tunnel_flow, &river_withdrawal);
         routing.complete_columns(&mut columns);
         let head = crate::hydraulics::hydraulic_heads(
             case,
@@ -430,7 +430,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let routing = &self.problem.routing;
         self.previous
             .map_or(vec![0.; routing.primary_columns], |p| {
-                column_values(routing, &p.flow, &p.tunnel_flow, &p.river_withdrawal)
+                routing.primary_column_values(&p.flow, &p.tunnel_flow, &p.river_withdrawal)
             })
     }
 
@@ -773,7 +773,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             &problem.data.operating,
         );
         let nr = s.reservoirs.len();
-        let initial = initial_heads(problem);
+        let initial = problem.initial_heads();
         let mut units = OperatingExpressions {
             power: vec![],
             flow: vec![],
@@ -1088,36 +1088,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
     }
 }
 
-/// Initial node heads: reservoir level at initial storage, mid-range junction
-/// head and fixed boundary head.
-fn initial_heads(problem: &PreparedProblem<'_>) -> Vec<f64> {
-    let s = &problem.case().system;
-    s.reservoirs
-        .iter()
-        .map(|r| r.level.trial_level(r.initial_storage))
-        .chain(s.junctions.iter().map(|j| (j.head.min + j.head.max) / 2.))
-        .chain(s.boundaries.iter().map(|b| b.head))
-        .collect()
-}
-
 fn expressions<'m>(x: &Matrix<'m>, rows: usize, columns: usize) -> Rows<'m> {
     (0..rows)
         .map(|i| (0..columns).map(|j| Expr::from(x[[i, j]])).collect())
-        .collect()
-}
-
-/// Primary routing column values in m³/s: unit flows, tunnel flows and outlet
-/// withdrawals, each by interval.
-fn column_values(
-    routing: &crate::river::Routing,
-    flow: &[Vec<f64>],
-    tunnel: &[Vec<f64>],
-    withdrawal: &[Vec<f64>],
-) -> Vec<f64> {
-    flow.iter()
-        .flatten()
-        .chain(tunnel.iter().flatten())
-        .chain(routing.outlets.iter().flat_map(|&e| &withdrawal[e]))
-        .copied()
         .collect()
 }

@@ -412,20 +412,29 @@ impl Routing {
     }
 
     pub fn physical_columns(&self, schedule: &crate::Schedule) -> Vec<f64> {
-        let mut columns = schedule
-            .unit_flow
-            .iter()
-            .flatten()
-            .copied()
-            .chain(schedule.tunnel_flow.iter().flatten().copied())
-            .chain(
-                self.outlets
-                    .iter()
-                    .flat_map(|&r| schedule.river_withdrawal[r].iter().copied()),
-            )
-            .collect();
+        let mut columns = self.primary_column_values(
+            &schedule.unit_flow,
+            &schedule.tunnel_flow,
+            &schedule.river_withdrawal,
+        );
         self.complete_columns(&mut columns);
         columns
+    }
+
+    /// Primary column values in m³/s: unit flows, tunnel flows and outlet
+    /// withdrawals, each by interval. `withdrawal` is indexed by river.
+    pub fn primary_column_values(
+        &self,
+        flow: &[Vec<f64>],
+        tunnel: &[Vec<f64>],
+        withdrawal: &[Vec<f64>],
+    ) -> Vec<f64> {
+        flow.iter()
+            .flatten()
+            .chain(tunnel.iter().flatten())
+            .chain(self.outlets.iter().flat_map(|&r| &withdrawal[r]))
+            .copied()
+            .collect()
     }
 
     /// Complete physical routing values in dependency order. This is also used

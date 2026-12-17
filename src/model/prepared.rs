@@ -38,6 +38,18 @@ pub(crate) struct PreparedProblem<'a> {
 }
 
 impl<'a> PreparedProblem<'a> {
+    /// Starting node heads in metres: reservoir level at initial storage,
+    /// mid-range junction head and fixed boundary head.
+    pub fn initial_heads(&self) -> Vec<f64> {
+        let s = &self.case().system;
+        s.reservoirs
+            .iter()
+            .map(|r| r.level.trial_level(r.initial_storage))
+            .chain(s.junctions.iter().map(|j| (j.head.min + j.head.max) / 2.))
+            .chain(s.boundaries.iter().map(|b| b.head))
+            .collect()
+    }
+
     pub fn new(case: &'a ScheduleCase) -> Result<Self, Error> {
         Self::prepare(Cow::Borrowed(case))
     }
