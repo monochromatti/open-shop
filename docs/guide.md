@@ -309,8 +309,10 @@ A variable-flow pump uses the ordinary efficiency curve. A fixed-speed pump
 uses `PumpCharacteristic::new(heads, discharge, efficiency, head_extrapolation)`;
 its discharge follows head when on. A single head requires
 `Extrapolation::Constant`. The optional `generator_efficiency_curve` maps
-electrical power to efficiency and must give strictly increasing required
-shaft power.
+electrical power to efficiency. It must cover the on-state range
+`[power.min, power.max]` and give strictly increasing required shaft power
+there; it need not reach zero. A stopped unit has exactly zero power and is
+never looked up in the table.
 
 ## Unit and plant operation
 

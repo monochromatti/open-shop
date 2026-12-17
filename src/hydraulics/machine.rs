@@ -433,16 +433,21 @@ pub(crate) fn validate_unit(u: &Unit) -> Result<(), Error> {
             }
         }
     }
+    // The table describes the on state [p_min, p_max]; the off state is exact
+    // zero work and needs no lookup. On a segment with efficiency a + b P, the
+    // shaft power P / (a + b P) increases exactly when the intercept a > 0.
     if let Some(c) = &u.generator_efficiency_curve {
         let x = c.coordinates();
         let y = c.values();
-        if x[0] != 0.
+        if x[0] > u.power.min
             || *x.last().unwrap() < u.power.max
             || y.iter().any(|e| *e <= 0. || *e > 1.)
-            || (0..x.len() - 1).any(|i| y[i] - x[i] * (y[i + 1] - y[i]) / (x[i + 1] - x[i]) <= 0.)
+            || (0..x.len() - 1)
+                .filter(|&i| x[i + 1] > u.power.min && x[i] < u.power.max)
+                .any(|i| y[i] - x[i] * (y[i + 1] - y[i]) / (x[i + 1] - x[i]) <= 0.)
         {
             return Err(invalid(
-                "electrical efficiency must cover [0,p_max] and give increasing required shaft power",
+                "electrical efficiency must cover [p_min,p_max] and give increasing required shaft power",
             ));
         }
     }

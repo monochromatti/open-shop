@@ -253,3 +253,94 @@ fn invalid_modes_and_conflicting_prescribed_commitments_are_rejected() {
         Some(TableCurve::new(vec![0., 65.], vec![0.9, 0.95]).unwrap());
     assert!(SchedulingProblem::new(&case).is_err());
 }
+
+/// A generator whose electrical efficiency table covers only its on-state
+/// range [5, 10] MW, below a lake at a constant 100 m level.
+fn minimum_power_case(table: TableCurve) -> ScheduleCase {
+    let mut unit = Unit::new(
+        "Unit",
+        "Plant",
+        Bounds::new(1., 15.),
+        Bounds::new(5., 10.),
+        Bounds::new(50., 150.),
+        Efficiency::constant(0.9),
+    );
+    unit.generator_efficiency_curve = Some(table);
+    ScheduleCase {
+        soft_constraints: vec![],
+        reserve_groups: vec![],
+        flow_requirements: vec![],
+        transport_substeps: 1,
+        operations: Default::default(),
+        system: HydroSystem {
+            reservoirs: vec![Reservoir {
+                operation: Default::default(),
+                name: "Lake".into(),
+                storage: Bounds::new(0., 1e6),
+                initial_storage: 5e5,
+                level: StorageCurve::Polynomial {
+                    reference_volume: 0.,
+                    elevation: 100.,
+                    slope: 0.,
+                    curvature: 0.,
+                },
+                water_value: 0.005,
+            }],
+            boundaries: vec![Boundary {
+                name: "Sea".into(),
+                head: 0.,
+            }],
+            plants: vec![Plant::new("Plant", "Lake", "Sea")],
+            units: vec![unit],
+            ..Default::default()
+        },
+        grid: vec![0., 1., 2.],
+        prices: vec![1., 100.],
+        inflows: BTreeMap::new(),
+        commitment: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn an_electrical_efficiency_table_needs_only_the_on_state_power_range() {
+    let table = TableCurve::new(vec![5., 10.], vec![0.9, 0.95]).unwrap();
+    let case = minimum_power_case(table);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let s = problem.solve(&SolveOptions::default()).unwrap();
+    assert!(s.validation.feasible, "{:?}", s.validation);
+    // Low price: off with exactly zero power and flow. High price: full power,
+    // with shaft power 10 / 0.95 MW delivered by 0.00981 q 100 m 0.9.
+    assert_eq!((s.unit_power[0][0], s.unit_flow[0][0]), (0., 0.));
+    assert!((s.unit_power[0][1] - 10.).abs() < 1e-5);
+    let flow = 10. / 0.95 / (0.00981 * 100. * 0.9);
+    assert!((s.unit_flow[0][1] - flow).abs() < 1e-5);
+    assert!((s.storage[0][2] - 5e5 + 3600. * flow).abs() < 1e-3);
+    let (fine, error) = problem
+        .validate_replay(&s, &TimeAccuracy::default())
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+    // The objective bound never evaluates the table in the off state.
+    let bounded = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve_with_gap(&SolveOptions::default(), 1e-4)
+        .unwrap();
+    assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
+    assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs());
+}
+
+#[test]
+fn electrical_efficiency_gaps_in_the_on_state_range_are_rejected() {
+    let rejected = |x: Vec<f64>, y: Vec<f64>| {
+        SchedulingProblem::new(&minimum_power_case(TableCurve::new(x, y).unwrap())).is_err()
+    };
+    // Starts above p_min = 5 MW.
+    assert!(rejected(vec![6., 10.], vec![0.9, 0.95]));
+    // Ends below p_max = 10 MW.
+    assert!(rejected(vec![5., 9.], vec![0.9, 0.95]));
+    // P / η(P) decreases on the on-state range: intercept 0.2 - 5 * 0.14 < 0.
+    assert!(rejected(vec![5., 10.], vec![0.2, 0.9]));
+    // A table from zero remains valid for a unit that may run at zero power.
+    let mut case = minimum_power_case(TableCurve::new(vec![0., 10.], vec![0.8, 0.95]).unwrap());
+    case.system.units[0].power.min = 0.;
+    assert!(SchedulingProblem::new(&case).is_ok());
+}
