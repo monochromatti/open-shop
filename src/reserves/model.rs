@@ -267,19 +267,21 @@ pub(crate) fn constrain_hydraulics<'a>(
     let head_index: Vec<_> = units
         .iter()
         .map(|&g| {
-            let plant = &s.plants[problem.data.topology.unit_plants[g]];
-            (plant.tailwater_curve.is_some() || s.units[g].loss_factor > 0.).then(|| {
-                let index = head_count;
-                head_count += layout.plant(problem.data.topology.unit_plants[g]).dt.len();
-                index
-            })
+            let p = problem.data.topology.unit_plants[g];
+            (problem.data.topology.tailwater[p].is_some() || s.units[g].loss_factor > 0.).then(
+                || {
+                    let index = head_count;
+                    head_count += layout.plant(problem.data.topology.unit_plants[g]).dt.len();
+                    index
+                },
+            )
         })
         .collect();
     let mut tail_count = 0;
     let tail_index: Vec<_> = plants
         .iter()
         .map(|&(p, _)| {
-            s.plants[p].tailwater_curve.is_some().then(|| {
+            problem.data.topology.tailwater[p].is_some().then(|| {
                 let index = tail_count;
                 tail_count += layout.plant(p).dt.len();
                 index
@@ -301,7 +303,7 @@ pub(crate) fn constrain_hydraulics<'a>(
         let station = Object::Plant(plant.name.clone());
         let members = &problem.data.topology.plant_units[p];
         let (source, target) = problem.data.topology.unit_nodes[members[0]];
-        let tail_curve = plant.tailwater_curve.clone().map(Arc::new);
+        let tail_curve = problem.data.topology.tailwater[p].clone();
         for (t, &j) in mesh.interval.iter().enumerate() {
             let limits = &problem.data.operating.plants[p][j];
             let running = members.iter().any(|&g| controls[g][j]);
@@ -410,15 +412,20 @@ pub(crate) fn constrain_hydraulics<'a>(
                     constraint!(model, change / scale <= max / scale);
                 }
                 if let (Some(curve), Some(tail)) = (&tail_curve, tail) {
-                    let high = *curve.values().last().unwrap();
-                    model.set_bounds(tail, curve.values()[0] / 100., high / 100.)?;
+                    // Activation changes the aggregate discharge, not the
+                    // scheduled receiving level.
+                    let values = curve.curves().iter().flat_map(|c| c.values());
+                    let low = values.clone().copied().fold(f64::INFINITY, f64::min);
+                    let high = values.copied().fold(f64::NEG_INFINITY, f64::max);
+                    model.set_bounds(tail, low / 100., high / 100.)?;
+                    let receiving = head[target][layout.node(target).cell_at(mesh.grid[t])];
                     laws.push(Equation {
                         linear: linear_form(model, (-tail).into())?,
                         terms: vec![Term {
-                            function: PhysicalFunction::Table(Arc::clone(curve)),
+                            function: PhysicalFunction::LevelFlow(Arc::clone(curve)),
                             inputs: [
                                 linear_form(model, total)?,
-                                Default::default(),
+                                linear_form(model, receiving)?,
                                 Default::default(),
                             ],
                             weight: 1. / 100.,

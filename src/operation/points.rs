@@ -530,11 +530,7 @@ impl OperatingPoints {
             .iter()
             .map(|r| Arc::new(r.level.clone()))
             .collect();
-        let tailwater_curves: Vec<_> = s
-            .plants
-            .iter()
-            .map(|plant| plant.tailwater_curve.clone().map(Arc::new))
-            .collect();
+        let tailwater_curves = &p.data.topology.tailwater;
         let plant_has_pump: Vec<bool> = p
             .data
             .topology
@@ -1017,16 +1013,16 @@ impl OperatingPoints {
                 }
                 if let Some(idx) = tw[k][j] {
                     let curve = tailwater_curves[j].as_ref().unwrap();
-                    let q = p.data.topology.plant_units[j]
-                        .iter()
-                        .fold(mzero, |a, &g| a + unit_flow[g]);
+                    let members = &p.data.topology.plant_units[j];
+                    let receiving = p.data.topology.unit_nodes[members[0]].1;
+                    let q = members.iter().fold(mzero, |a, &g| a + unit_flow[g]);
                     laws.push(Equation {
                         linear: LinearForm::variable(tw_flat[[idx]].var_id().unwrap().index(), -1.),
                         terms: vec![Term {
-                            function: PhysicalFunction::Table(curve.clone()),
+                            function: PhysicalFunction::LevelFlow(curve.clone()),
                             inputs: [
                                 nlp::linear_form(m, q)?,
-                                Default::default(),
+                                nlp::linear_form(m, head[receiving])?,
                                 Default::default(),
                             ],
                             weight: 1. / 100.,
@@ -1041,7 +1037,10 @@ impl OperatingPoints {
                             })
                         })
                         .sum();
-                    m.set_initial(tw_flat[[idx]], curve.extended_value(q0) / 100.)?;
+                    let z0 = initial
+                        .as_ref()
+                        .map_or(curve.reference_levels()[0], |v| v.head[receiving]);
+                    m.set_initial(tw_flat[[idx]], curve.extended_value(q0, z0) / 100.)?;
                     point_tw[j] = (tw_flat[[idx]] * 100.).into();
                 } else if tailwater_curves[j].is_some() {
                     point_tw[j] = tailwater[j][point.rate_cell(p.layout.plant(j))];

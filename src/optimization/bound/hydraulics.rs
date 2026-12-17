@@ -403,9 +403,31 @@ impl<'m> Network<'_, 'm> {
                         .iter()
                         .map(|&g| problem.data.operating.units[g][j].flow.max)
                         .sum();
-                    let tail = plant.tailwater_curve.as_ref().map_or(self.zero, |curve| {
-                        curves::table(total, Bounds::new(0., cap), curve, self.zero)
-                    });
+                    let tail = problem.data.topology.tailwater[plant_id].as_ref().map_or(
+                        self.zero,
+                        |curve| {
+                            let levels = curve.reference_levels();
+                            let column = |c: usize| {
+                                curves::table(
+                                    total,
+                                    Bounds::new(0., cap),
+                                    &curve.curves()[c],
+                                    self.zero,
+                                )
+                            };
+                            if levels.len() == 1 {
+                                return column(0);
+                            }
+                            // Hold the nearest loss curve outside the tabulated levels.
+                            let (vl, vu) = (levels[0], *levels.last().unwrap());
+                            let z = head[target][t];
+                            let clamped = self.zero + vl + positive(z - vl) - positive(z - vu);
+                            let domain = problem.node_head_bounds(target, j);
+                            let domain =
+                                Bounds::new(domain.min.clamp(vl, vu), domain.max.clamp(vl, vu));
+                            curves::interpolate_columns(clamped, domain, levels, column)
+                        },
+                    );
                     let outlet = plant.outlet_head_floor.map_or(head[target][t], |floor| {
                         self.zero + floor + positive(head[target][t] - floor)
                     });

@@ -577,14 +577,11 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             })
                     })
                     .sum::<f64>();
-                let outlet = self
-                    .previous
-                    .map_or(initial[b], |p| p.head[b][t])
-                    .max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
-                let tailwater = plant
-                    .tailwater_curve
+                let receiving = self.previous.map_or(initial[b], |p| p.head[b][t]);
+                let outlet = receiving.max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
+                let tailwater = topology.tailwater[topology.unit_plants[g]]
                     .as_ref()
-                    .map_or(0., |c| c.extended_value(total_flow));
+                    .map_or(0., |c| c.extended_value(total_flow, receiving));
                 let q0 = self
                     .previous
                     .map_or((unit.flow.min + unit.flow.max) / 2., |p| p.flow[g][t])

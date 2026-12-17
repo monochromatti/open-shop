@@ -23,6 +23,9 @@ pub(crate) struct Topology {
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
     pub unit_outfalls: Vec<Option<usize>>,
     pub unit_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
+    /// Common tailrace loss of each plant, m, as a function of total discharge
+    /// and receiving level. A flow-only curve is the one-level case.
+    pub tailwater: Vec<Option<std::sync::Arc<crate::LevelFlowCurve>>>,
 }
 
 impl ScheduleCase {
@@ -253,6 +256,7 @@ impl ScheduleCase {
         }
         let mut plant_operation = Vec::new();
         let mut plant_commitment = Vec::new();
+        let mut tailwater = Vec::new();
         for (i, p) in s.plants.iter().enumerate() {
             if plant_units[i].is_empty() {
                 return Err(Error::Input(format!("{}: plant has no units", p.name)));
@@ -264,19 +268,32 @@ impl ScheduleCase {
                     p.name
                 )));
             }
-            if let Some(c) = &p.tailwater_curve {
+            let family = match (&p.tailwater_curve, &p.tailrace_loss) {
+                (Some(_), Some(_)) => {
+                    return Err(Error::Input(format!(
+                        "{}: give either a tailwater curve or a level-dependent tailrace loss",
+                        p.name
+                    )));
+                }
+                (Some(c), None) => Some(crate::LevelFlowCurve::family(vec![0.], vec![c.clone()])),
+                (None, Some(loss)) => Some(loss.family()),
+                (None, None) => None,
+            };
+            if let Some(family) = &family {
                 let maximum: f64 = members.iter().map(|g| g.flow.max).sum();
-                if c.coordinates()[0] != 0.
-                    || *c.coordinates().last().unwrap() < maximum
-                    || c.values().iter().any(|x| *x < 0.)
-                    || c.values().windows(2).any(|w| w[1] < w[0])
-                {
+                if family.curves().iter().any(|c| {
+                    c.coordinates()[0] != 0.
+                        || *c.coordinates().last().unwrap() < maximum
+                        || c.values().iter().any(|x| *x < 0.)
+                        || c.values().windows(2).any(|w| w[1] < w[0])
+                }) {
                     return Err(Error::Input(format!(
                         "{}: tailwater must be nonnegative, nondecreasing and cover aggregate flow",
                         p.name
                     )));
                 }
             }
+            tailwater.push(family.map(std::sync::Arc::new));
             let operation = p.operation.resolve(&members, &p.name)?;
             plant_commitment.push(operation.commitment_inequalities(&self.grid));
             plant_operation.push(operation);
@@ -493,6 +510,7 @@ impl ScheduleCase {
             tunnel_incidence,
             unit_outfalls,
             unit_commitment,
+            tailwater,
         })
     }
 }

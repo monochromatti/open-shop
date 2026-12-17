@@ -288,12 +288,16 @@ $sigma_p=1$ for generation and $sigma_p=-1$ for pumping:
 
 $ h_(p t) = sigma_p (H_("source"(p),t)
   - max{H_("target"(p),t), h_p^"floor"}
-  - T_p (q_(p t))). $ <eq:nethead>
+  - T_p (q_(p t), H_("target"(p),t))). $ <eq:nethead>
 
 The target head is the outlet reference in @fig:network. If an outlet-level
 floor is specified, the maximum in @eq:nethead enforces it. Otherwise we use
 the target head alone. Total plant discharge raises the tailwater by
-$T_p (q_(p t))>=0$. We model shared penstocks as tunnels, whose friction
+$T_p (q_(p t), z)>=0$, nondecreasing in discharge. The loss may also depend on
+the raw receiving level $z=H_("target"(p),t)$: tabulated curves
+$T_p (dot, z_i)$ at levels $z_1<dots.c<z_m$ are interpolated linearly in $z$
+and the nearest curve holds outside $[z_1, z_m]$. A single curve is the
+flow-only case. We model shared penstocks as tunnels, whose friction
 loss depends on the combined discharge of the units they supply. For pumping,
 @eq:nethead is destination head minus intake head plus the path loss.
 
@@ -1041,7 +1045,7 @@ station tailwater is re-evaluated:
 
 $ h_(p t)^(plus.minus) = H_("source"(p),t)
   - max{H_("target"(p),t), h_p^"floor"}
-  - T_p (sum_(g in cal(G)_p) q_(g t)^(plus.minus)). $ <eq:reservehead>
+  - T_p (sum_(g in cal(G)_p) q_(g t)^(plus.minus), H_("target"(p),t)). $ <eq:reservehead>
 
 Every operating unit in the station participates in these power equations.
 A unit with no allocation may change its operating discharge to hold nominal power

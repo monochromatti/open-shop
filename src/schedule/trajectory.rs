@@ -89,13 +89,13 @@ impl MachineTrajectories {
                     q[i] = discharge[g][layout.unit_flow(g).cell_at(time)];
                 }
                 let total: f64 = q.iter().sum();
-                let tail = plant
-                    .tailwater_curve
+                let receiving = head[target][layout.node(target).cell_at(time)];
+                let tail = topology.tailwater[p]
                     .as_ref()
-                    .map_or(0., |c| c.extended_value(total));
+                    .map_or(0., |c| c.extended_value(total, receiving));
                 let upstream = head[source][layout.node(source).cell_at(time)];
-                let downstream = head[target][layout.node(target).cell_at(time)]
-                    .max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
+                let downstream =
+                    receiving.max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
                 let mut plant_power = 0.;
                 for (i, &g) in members.iter().enumerate() {
                     let u = &s.units[g];

@@ -175,7 +175,7 @@ pub(crate) fn build_dispatch(
     f.outlet_laws(&head)?;
     f.level_bands(&storage_paths)?;
     f.tunnel_laws(&head)?;
-    let tailwater = f.tailwater()?;
+    let tailwater = f.tailwater(&head)?;
     let (mut units, mut revenue) = f.units(&head, &tailwater)?;
     units.plant_on = f.plant_states();
     problem
@@ -374,7 +374,7 @@ impl<'m> Variables<'m> {
             .collect();
         variable!(m,pt_flat[k in 0..n_power_on]);
         let curved_plants: Vec<_> = (0..s.plants.len())
-            .filter(|&p| s.plants[p].tailwater_curve.is_some())
+            .filter(|&p| problem.data.topology.tailwater[p].is_some())
             .collect();
         let nhw: Vec<_> = curved_plants
             .iter()
@@ -1094,9 +1094,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
         Ok(())
     }
 
-    /// Tailwater level `T = curve(Σ plant discharge)` of plants with a curve,
-    /// in metres on the plant partition; zero otherwise.
-    fn tailwater(&mut self) -> Result<Rows<'m>, Error> {
+    /// Tailrace loss `T = L(Σ plant discharge, receiving level)` of plants
+    /// with a curve, in metres on the plant partition; zero otherwise.
+    fn tailwater(&mut self, head: &Rows<'m>) -> Result<Rows<'m>, Error> {
         let (m, problem) = (self.m, self.problem);
         let (s, layout, topology) = (
             &problem.case().system,
@@ -1108,31 +1108,39 @@ impl<'a, 'm> Formulation<'a, 'm> {
             .collect::<Vec<_>>();
         for (k, &p) in self.x.curved_plants.iter().enumerate() {
             let mesh = layout.plant(p);
-            let curve = Arc::new(s.plants[p].tailwater_curve.as_ref().unwrap().clone());
+            let curve = topology.tailwater[p].clone().unwrap();
+            let units = &topology.plant_units[p];
+            let receiving = topology.unit_nodes[units[0]].1;
+            let receiving_mesh = layout.node(receiving);
             for (t, slot) in tailwater[p].iter_mut().enumerate() {
                 let level = self.x.tailwater[k][t];
-                let units = &topology.plant_units[p];
+                let cell = receiving_mesh.cell_at(mesh.grid[t]);
                 let mut total = LinearForm::default();
                 for &g in units {
                     let q = self.unit_flow_at(g, mesh.grid[t]);
                     total.coefficients.insert(var_index(q), self.scale.unit[g]);
                 }
-                let guess = self.start.map_or(curve.values()[0], |start| {
+                let guess = self.start.map_or(curve.curves()[0].values()[0], |start| {
                     curve.extended_value(
                         units
                             .iter()
                             .map(|&g| start.flow[g][layout.unit_flow(g).cell_at(mesh.grid[t])])
                             .sum(),
+                        start.head[receiving][cell],
                     )
                 });
                 m.set_initial(level, guess / 100.)?;
                 self.laws.push(Equation {
                     linear: LinearForm::variable(var_index(level), -1.),
-                    terms: vec![unary(
-                        PhysicalFunction::Table(curve.clone()),
-                        total,
-                        1. / 100.,
-                    )],
+                    terms: vec![Term {
+                        function: PhysicalFunction::LevelFlow(curve.clone()),
+                        inputs: [
+                            total,
+                            nlp::linear_form(m, head[receiving][cell])?,
+                            Default::default(),
+                        ],
+                        weight: 1. / 100.,
+                    }],
                     bounds: Bounds::new(0., 0.),
                 });
                 *slot = (level * 100.).into();
@@ -1241,8 +1249,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         })
                     };
                     let upstream = node_guess(source, initial_head[source]);
-                    let downstream = node_guess(target, initial_head[target])
-                        .max(p.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
+                    let receiving = node_guess(target, initial_head[target]);
+                    let downstream =
+                        receiving.max(p.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
                     let total_flow = topology.plant_units[plant]
                         .iter()
                         .map(|&i| {
@@ -1252,10 +1261,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
                                 })
                         })
                         .sum();
-                    let tail = p
-                        .tailwater_curve
+                    let tail = topology.tailwater[plant]
                         .as_ref()
-                        .map_or(0., |c| c.extended_value(total_flow));
+                        .map_or(0., |c| c.extended_value(total_flow, receiving));
                     let q0 = self
                         .start
                         .map_or((u.flow.min + u.flow.max) / 2., q_guess)

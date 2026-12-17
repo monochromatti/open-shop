@@ -307,13 +307,17 @@ impl<'m> Network<'_, 'm> {
                         + floor
                         + (head[target][t] - b.min) * ((b.max - floor) / (b.max - b.min))
                 };
-                let (tail_lo, tail_hi) = plant.tailwater_curve.as_ref().map_or((0., 0.), |curve| {
-                    let limit: f64 = problem.data.topology.plant_units[plant_id]
-                        .iter()
-                        .map(|&g| problem.data.operating.units[g][j].flow.max)
-                        .sum();
-                    (curve.extended_value(0.), curve.extended_value(limit))
-                });
+                let (tail_lo, tail_hi) =
+                    problem.data.topology.tailwater[plant_id]
+                        .as_ref()
+                        .map_or((0., 0.), |curve| {
+                            let limit: f64 = problem.data.topology.plant_units[plant_id]
+                                .iter()
+                                .map(|&g| problem.data.operating.units[g][j].flow.max)
+                                .sum();
+                            let range = curve.range(0., limit);
+                            (range.min, range.max)
+                        });
                 let sign = unit.mode.power_sign();
                 // A valid upper bound on head for this on-state. A tangent
                 // to the square supplies a lower bound on generation loss.

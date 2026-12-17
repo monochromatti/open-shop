@@ -396,6 +396,10 @@ pub struct Plant {
     pub power_max: Option<f64>,
     #[serde(default)]
     pub tailwater_curve: Option<crate::TableCurve>,
+    /// Tailrace loss by total discharge and receiving level; replaces
+    /// `tailwater_curve` when the loss also depends on the downstream level.
+    #[serde(default)]
+    pub tailrace_loss: Option<TailraceLoss>,
     #[serde(default)]
     pub outlet_head_floor: Option<f64>,
     /// Reservoir/boundary references before hydraulic losses; defaults to plant endpoints.
@@ -422,6 +426,7 @@ impl Plant {
             power_min: 0.,
             power_max: None,
             tailwater_curve: None,
+            tailrace_loss: None,
             outlet_head_floor: None,
             gross_head_source: None,
             gross_head_target: None,
@@ -429,6 +434,71 @@ impl Plant {
         }
     }
 }
+/// Common tailrace head loss `L(Q, z)` in m, from total plant discharge `Q`
+/// (m³/s) and receiving water level `z` (m). `curves[i]` gives the loss at
+/// `receiving_levels[i]`; the loss is linear in `z` between those levels and
+/// holds the nearest curve outside them. The receiving level is the raw
+/// downstream head, before any `outlet_head_floor`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "TailraceLossData", into = "TailraceLossData")]
+pub struct TailraceLoss {
+    data: TailraceLossData,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TailraceLossData {
+    receiving_levels: Vec<f64>,
+    curves: Vec<crate::TableCurve>,
+}
+impl From<TailraceLoss> for TailraceLossData {
+    fn from(t: TailraceLoss) -> Self {
+        t.data
+    }
+}
+impl TryFrom<TailraceLossData> for TailraceLoss {
+    type Error = Error;
+    fn try_from(d: TailraceLossData) -> Result<Self, Error> {
+        Self::new(d.receiving_levels, d.curves)
+    }
+}
+impl TailraceLoss {
+    pub fn new(receiving_levels: Vec<f64>, curves: Vec<crate::TableCurve>) -> Result<Self, Error> {
+        if receiving_levels.is_empty()
+            || receiving_levels.len() != curves.len()
+            || !receiving_levels.iter().all(|v| v.is_finite())
+            || !receiving_levels.windows(2).all(|w| w[1] > w[0])
+            || curves.iter().any(|c| {
+                c.coordinates()[0] != 0.
+                    || c.values().iter().any(|x| *x < 0.)
+                    || c.values().windows(2).any(|w| w[1] < w[0])
+            })
+        {
+            return Err(Error::Input(
+                "tailrace loss needs ordered finite receiving levels and nonnegative, nondecreasing loss curves from zero discharge".into(),
+            ));
+        }
+        Ok(Self {
+            data: TailraceLossData {
+                receiving_levels,
+                curves,
+            },
+        })
+    }
+    pub fn receiving_levels(&self) -> &[f64] {
+        &self.data.receiving_levels
+    }
+    pub fn curves(&self) -> &[crate::TableCurve] {
+        &self.data.curves
+    }
+    /// Loss in m; discharge must lie in every curve's domain.
+    pub fn value(&self, discharge: f64, receiving_level: f64) -> Result<f64, Error> {
+        self.family().value(discharge, receiving_level)
+    }
+    pub(crate) fn family(&self) -> crate::LevelFlowCurve {
+        crate::LevelFlowCurve::family(self.data.receiving_levels.clone(), self.data.curves.clone())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitmentExclusion {

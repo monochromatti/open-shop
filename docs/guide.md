@@ -296,7 +296,15 @@ members' historical intervals differ.
 
 `outlet_head_floor` is a minimum outlet elevation, while `tailwater_curve`
 adds head loss in metres as a function of total plant discharge. Neither
-changes the destination of the water. For distinct penstocks with a shared
+changes the destination of the water. When the loss also depends on the
+downstream water level (SHOP's level-indexed `tailrace_loss`), give
+`tailrace_loss: TailraceLoss::new(receiving_levels, curves)` instead: one
+discharge (m³/s) to loss (m) curve per receiving level (m), each starting at
+zero discharge and covering the plant's total discharge. The loss is linear in
+the receiving level between tabulated levels and holds the nearest curve
+outside them. The receiving level is the raw target head, before
+`outlet_head_floor`; the loss is applied once per plant from its total
+discharge, also for reserve activation at the scheduled heads. For distinct penstocks with a shared
 tailrace, use separate plants and a pressure junction at the outlet; model
 the shared loss once, not again in a tailwater curve.
 

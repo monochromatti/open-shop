@@ -539,10 +539,9 @@ pub(crate) fn machine_head<D: DualNum<Primitive = f64> + Copy>(
     let total = topology.plant_units[plant]
         .iter()
         .fold(D::from(0.), |v, &g| v + flow[g]);
-    let tail = spec
-        .tailwater_curve
+    let tail = topology.tailwater[plant]
         .as_ref()
-        .map_or(D::from(0.), |c| machine::table_value(c, total));
+        .map_or(D::from(0.), |c| c.extended_value(total, head[b]));
     (head[a] - target - tail - flow[g] * flow[g] * unit.loss_factor) * unit.mode.power_sign()
 }
 

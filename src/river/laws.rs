@@ -101,6 +101,31 @@ impl LevelFlowCurve {
             },
         })
     }
+    /// A family without the passive-channel restrictions, for responses such
+    /// as tailrace loss that share the two-input interpolation.
+    pub(crate) fn family(reference_levels: Vec<f64>, curves: Vec<TableCurve>) -> Self {
+        Self {
+            data: LevelFlowData {
+                reference_levels,
+                curves,
+            },
+        }
+    }
+    /// Smallest value at `low` and largest value at `high` over all curves;
+    /// a range for nondecreasing curves at any reference level.
+    pub(crate) fn range(&self, low: f64, high: f64) -> crate::Bounds {
+        let curves = &self.data.curves;
+        crate::Bounds::new(
+            curves
+                .iter()
+                .map(|c| c.extended_value(low))
+                .fold(f64::INFINITY, f64::min),
+            curves
+                .iter()
+                .map(|c| c.extended_value(high))
+                .fold(f64::NEG_INFINITY, f64::max),
+        )
+    }
     pub fn reference_levels(&self) -> &[f64] {
         &self.data.reference_levels
     }

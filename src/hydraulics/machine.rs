@@ -223,21 +223,21 @@ impl crate::PreparedProblem<'_> {
         let plant = &s.plants[p];
         let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
         let outlet = Bounds::new(outlet.min.max(floor), outlet.max.max(floor));
-        let tailwater = plant
-            .tailwater_curve
-            .as_ref()
-            .map_or(Bounds::new(0., 0.), |curve| {
-                let mut max_flow: f64 = self.data.topology.plant_units[p]
-                    .iter()
-                    .map(|&j| self.data.operating.units[j][interval].flow.max)
-                    .sum();
-                // Generating discharges are held over the operating interval.
-                // Fixed-speed pumps can exceed the interval-average plant flow.
-                if unit.mode == UnitMode::Generate {
-                    max_flow = max_flow.min(self.data.operating.plants[p][interval].flow.max);
-                }
-                Bounds::new(curve.extended_value(0.), curve.extended_value(max_flow))
-            });
+        let tailwater =
+            self.data.topology.tailwater[p]
+                .as_ref()
+                .map_or(Bounds::new(0., 0.), |curve| {
+                    let mut max_flow: f64 = self.data.topology.plant_units[p]
+                        .iter()
+                        .map(|&j| self.data.operating.units[j][interval].flow.max)
+                        .sum();
+                    // Generating discharges are held over the operating interval.
+                    // Fixed-speed pumps can exceed the interval-average plant flow.
+                    if unit.mode == UnitMode::Generate {
+                        max_flow = max_flow.min(self.data.operating.plants[p][interval].flow.max);
+                    }
+                    curve.range(0., max_flow)
+                });
         net_head_bounds(
             unit,
             source,
