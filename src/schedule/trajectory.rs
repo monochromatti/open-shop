@@ -89,13 +89,13 @@ impl MachineTrajectories {
                     q[i] = discharge[g][layout.unit_flow(g).cell_at(time)];
                 }
                 let total: f64 = q.iter().sum();
-                let tail = plant
-                    .tailwater_curve
+                let receiving = head[target][layout.node(target).cell_at(time)];
+                let tail = topology.tailwater[p]
                     .as_ref()
-                    .map_or(0., |c| c.extended_value(total));
+                    .map_or(0., |c| c.extended_value(total, receiving));
                 let upstream = head[source][layout.node(source).cell_at(time)];
-                let downstream = head[target][layout.node(target).cell_at(time)]
-                    .max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
+                let downstream =
+                    receiving.max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
                 let mut plant_power = 0.;
                 for (i, &g) in members.iter().enumerate() {
                     let u = &s.units[g];
@@ -212,6 +212,7 @@ pub(crate) fn evaluate(
         &values.storage,
         &values.unit_power,
         &values.unit_flow,
+        &schedule.observed_flow,
     );
     schedule.soft_slacks = slacks;
     schedule.soft_penalty_cost = penalty_cost;
@@ -272,11 +273,39 @@ impl PreparedProblem<'_> {
             ));
         }
         let values = OperatingValues::new(schedule)?;
+        // Recompute named observations from the physical arrays on this
+        // problem's grid. A schedule on another grid (for example a finer
+        // replay) supplies interval averages, whose shape is checked.
+        let mut columns = self.routing.primary_column_values(
+            &schedule.unit_flow,
+            &schedule.tunnel_flow,
+            &schedule.river_withdrawal,
+        );
+        let observed: Vec<Vec<f64>> = if columns.len() == self.routing.primary_columns {
+            self.routing.complete_columns(&mut columns);
+            self.observations
+                .rates
+                .iter()
+                .map(|row| row.iter().map(|f| f.value(&columns)).collect())
+                .collect()
+        } else if schedule.observed_flow.len() == case.flow_requirements.len()
+            && schedule
+                .observed_flow
+                .iter()
+                .all(|row| row.len() == case.prices.len() && row.iter().all(|q| q.is_finite()))
+        {
+            schedule.observed_flow.clone()
+        } else {
+            return Err(Error::Input(
+                "observed flows do not match the case's requirements and intervals".into(),
+            ));
+        };
         let (_, soft_penalty_cost, _) = self.data.soft_limits.assess(
             case,
             &values.storage,
             &values.unit_power,
             &values.unit_flow,
+            &observed,
         );
         let (_, release_penalty_cost) =
             release_penalty(case, &self.data.operating, &values.river_release);
@@ -362,6 +391,8 @@ fn objective_components(
     for (r, river) in case.system.rivers.iter().enumerate() {
         let mut prior = river.previous_release().map(|(q, _)| q);
         for (t, &release) in values.river_release[r].iter().enumerate() {
+            result.river_usage_cost +=
+                operating.river_flow_cost[r][t] * release * (case.grid[t + 1] - case.grid[t]);
             if let Some(q) = prior {
                 let (before, after) = (river.flow_on(q), river.flow_on(release));
                 result.river_change_cost += operating.river_change_cost[r][t] * (release - q).abs();
@@ -618,11 +649,8 @@ fn validate(
         for t in 0..mesh.dt.len() {
             let j = mesh.interval[t];
             let interval = &operating.tunnels[e][j];
-            let Some(law) = interval
-                .positions
-                .iter()
-                .find(|p| p.opening == schedule.tunnel_opening[e][t])
-            else {
+            let opening = schedule.tunnel_opening[e][t];
+            let Some(law) = interval.position_of(opening).map(|i| interval.positions[i]) else {
                 result.operating_limits = f64::INFINITY;
                 continue;
             };
@@ -633,10 +661,14 @@ fn validate(
                 // impose no pressure law.
                 0.
             } else {
-                ((schedule.head[a][layout.node(a).cell_at(mesh.grid[t])]
-                    - schedule.head[b][layout.node(b).cell_at(mesh.grid[t])])
-                    - law.resistance * q * q.abs())
-                .abs()
+                let r = crate::operation::data::gate_resistance(tunnel, opening);
+                let drive = crate::hydraulics::physics::mouth_drive(
+                    tunnel,
+                    r,
+                    schedule.head[a][layout.node(a).cell_at(mesh.grid[t])],
+                    schedule.head[b][layout.node(b).cell_at(mesh.grid[t])],
+                );
+                (drive - r * q * q.abs()).abs()
             };
             result.pressure_balance = result.pressure_balance.max(error);
             let capacity = if law.opening == 0. {

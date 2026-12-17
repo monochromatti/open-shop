@@ -204,10 +204,9 @@ impl<'m> Network<'_, 'm> {
             let crate::Efficiency::Quadratic { peak, .. } = unit.efficiency else {
                 continue;
             };
-            let plant = &system.plants[topology.unit_plants[g]];
             if unit.mode != crate::UnitMode::Generate
                 || unit.head.min < 0.
-                || plant.tailwater_curve.is_some()
+                || topology.tailwater[topology.unit_plants[g]].is_some()
                 || unit.generator_efficiency_curve.is_some()
             {
                 continue;

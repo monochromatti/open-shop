@@ -194,9 +194,12 @@ fn scheduled_gate_closure_disconnects_heads() {
         opening: 1.,
         discharge_river: None,
         gate_positions: vec![],
+        continuous_opening: None,
         initial_opening: None,
         gate_adjustment_cost: 0.,
         gate_loss_factor_curve: None,
+        source_mouth: None,
+        target_mouth: None,
     });
     c.operations = vec![series(
         Object::Tunnel("Gate".into()),

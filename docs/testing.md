@@ -62,6 +62,40 @@ synthetic fixtures in [issue 101](https://github.com/monochromatti/open-shop/iss
 The script also accepts other JSON inputs. Pass an empty `--hours` list to run
 only the supplied files.
 
+`--fixtures` adds the synthetic parity cases in `examples/data/parity`: a
+submerged two-reservoir cascade with different terminal water values, a wet
+reservoir outlet into a reach with a uniform 0–2 h travel time and 6 h of
+pre-horizon release, and a reversible pump/turbine pair with a listed-position
+side gate. `tests/parity_fixtures.rs` solves them and checks accounting and
+conservation identities from the schedule arrays: the horizon water balance of
+every reservoir from machine, tunnel, withdrawal and arrival volumes, reach
+inventory against releases and arrivals, and the signed objective from the
+reported power, stored water and transit inventory. The reach and power checks
+reuse the schedule's own routing and conversion, so transport timing is checked
+only by the hand-computed dispersed-reach case. The test also checks that a
+transfer changes stored value by the difference of the two water values, and
+that removing or misrouting a release fails the water check.
+
+Every record carries an `outcome`. A `schedule` binary gives
+`expired_unverified` (no schedule), `replay_failure` (a returned schedule that
+fails validation or has no normalized replay error at most one) or
+`verified`. With `--gap G`
+the binaries are run as `check_gap CASE cold SECONDS G` and report the upper
+bound, relative gap and time to first verified schedule, with outcome
+`verified_on_target` or `verified_outside_gap` (from the exit code, since the
+printed gap is rounded), `expired_unverified`, or `error` when the binary
+fails before solving. For
+example
+
+```sh
+python3 scripts/benchmark.py target/release/examples/check_gap \
+  --output /tmp/parity --fixtures --hours 24 168 336 --seconds 60 --gap 0.01
+```
+
+Compare economics between engines only after both schedules pass the same
+physical checks. `python3 -m unittest scripts/test_benchmark.py` tests the
+outcome classes.
+
 Runs alternate executable order between repetitions. Each record reports
 process wall time including preparation and JSON output. Only a successful
 exit with a feasible schedule and normalized replay error at most one

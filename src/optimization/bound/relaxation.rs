@@ -82,13 +82,18 @@ impl<'m> Network<'_, 'm> {
                     let mut changed = false;
                     for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
                         let tunnel = &problem.data.operating.tunnels[e][j];
-                        if tunnel.positions.iter().any(|p| p.opening == 0.) {
+                        // A mouth can free an end head from the friction drop.
+                        let spec = &problem.case().system.tunnels[e];
+                        if tunnel.positions.iter().any(|p| p.opening == 0.)
+                            || spec.source_mouth.is_some()
+                            || spec.target_mouth.is_some()
+                        {
                             continue;
                         }
                         let resistance = tunnel
                             .positions
                             .iter()
-                            .map(|p| p.resistance)
+                            .map(|p| p.resistance_max)
                             .fold(0., f64::max);
                         let loss =
                             ((resistance * tunnel.capacity).next_up() * tunnel.capacity).next_up();
@@ -193,6 +198,11 @@ impl<'m> Network<'_, 'm> {
 
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
             let (a, b) = problem.data.topology.tunnel_nodes[e];
+            let spec = &problem.case().system.tunnels[e];
+            // The drop envelopes below assume submerged ends.
+            if spec.source_mouth.is_some() || spec.target_mouth.is_some() {
+                continue;
+            }
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let interval = &intervals[j];
                 let source = domains[t][a];
@@ -211,10 +221,10 @@ impl<'m> Network<'_, 'm> {
                     .iter()
                     .map(|gate| {
                         if gate.opening > 0. {
-                            crate::hydraulics::physics::tunnel_discharge_bounds(
+                            gate.discharge_bounds(
+                                &problem.case().system.tunnels[e],
                                 source,
                                 target,
-                                gate.resistance,
                                 capacity,
                             )
                         } else {
@@ -231,13 +241,17 @@ impl<'m> Network<'_, 'm> {
                         .zip(&flows)
                         .filter(|(gate, _)| gate.opening > 0.)
                         .map(|(gate, q)| {
-                            2. * gate.resistance * q.min.abs().max(q.max.abs()) * fraction
+                            2. * gate.resistance_max * q.min.abs().max(q.max.abs()) * fraction
                         })
                         .fold(0., f64::max);
                     let mut range = Bounds::new(f64::INFINITY, f64::NEG_INFINITY);
                     for (gate, q) in interval.positions.iter().zip(&flows) {
+                        // A continuous range admits every resistance between
+                        // its extremes; the residual is linear in resistance.
                         let b = if gate.opening > 0. {
-                            tunnel_residual_bounds(*q, gate.resistance, slope)
+                            let low = tunnel_residual_bounds(*q, gate.resistance, slope);
+                            let high = tunnel_residual_bounds(*q, gate.resistance_max, slope);
+                            Bounds::new(low.min.min(high.min), low.max.max(high.max))
                         } else {
                             drop
                         };
@@ -307,13 +321,17 @@ impl<'m> Network<'_, 'm> {
                         + floor
                         + (head[target][t] - b.min) * ((b.max - floor) / (b.max - b.min))
                 };
-                let (tail_lo, tail_hi) = plant.tailwater_curve.as_ref().map_or((0., 0.), |curve| {
-                    let limit: f64 = problem.data.topology.plant_units[plant_id]
-                        .iter()
-                        .map(|&g| problem.data.operating.units[g][j].flow.max)
-                        .sum();
-                    (curve.extended_value(0.), curve.extended_value(limit))
-                });
+                let (tail_lo, tail_hi) =
+                    problem.data.topology.tailwater[plant_id]
+                        .as_ref()
+                        .map_or((0., 0.), |curve| {
+                            let limit: f64 = problem.data.topology.plant_units[plant_id]
+                                .iter()
+                                .map(|&g| problem.data.operating.units[g][j].flow.max)
+                                .sum();
+                            let range = curve.range(0., limit);
+                            (range.min, range.max)
+                        });
                 let sign = unit.mode.power_sign();
                 // A valid upper bound on head for this on-state. A tangent
                 // to the square supplies a lower bound on generation loss.
@@ -455,7 +473,11 @@ pub(super) fn storage_residual_bounds(
 }
 
 fn tunnel_residual_bounds(flow: Bounds, resistance: f64, slope: f64) -> Bounds {
-    let stationary = (slope / resistance) / 2.;
+    let stationary = if resistance > 0. {
+        (slope / resistance) / 2.
+    } else {
+        0.
+    };
     [
         flow.min,
         flow.max,

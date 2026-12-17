@@ -23,6 +23,9 @@ pub(crate) struct Topology {
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
     pub unit_outfalls: Vec<Option<usize>>,
     pub unit_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
+    /// Common tailrace loss of each plant, m, as a function of total discharge
+    /// and receiving level. A flow-only curve is the one-level case.
+    pub tailwater: Vec<Option<std::sync::Arc<crate::LevelFlowCurve>>>,
 }
 
 impl ScheduleCase {
@@ -253,6 +256,7 @@ impl ScheduleCase {
         }
         let mut plant_operation = Vec::new();
         let mut plant_commitment = Vec::new();
+        let mut tailwater = Vec::new();
         for (i, p) in s.plants.iter().enumerate() {
             if plant_units[i].is_empty() {
                 return Err(Error::Input(format!("{}: plant has no units", p.name)));
@@ -264,19 +268,32 @@ impl ScheduleCase {
                     p.name
                 )));
             }
-            if let Some(c) = &p.tailwater_curve {
+            let family = match (&p.tailwater_curve, &p.tailrace_loss) {
+                (Some(_), Some(_)) => {
+                    return Err(Error::Input(format!(
+                        "{}: give either a tailwater curve or a level-dependent tailrace loss",
+                        p.name
+                    )));
+                }
+                (Some(c), None) => Some(crate::LevelFlowCurve::family(vec![0.], vec![c.clone()])),
+                (None, Some(loss)) => Some(loss.family()),
+                (None, None) => None,
+            };
+            if let Some(family) = &family {
                 let maximum: f64 = members.iter().map(|g| g.flow.max).sum();
-                if c.coordinates()[0] != 0.
-                    || *c.coordinates().last().unwrap() < maximum
-                    || c.values().iter().any(|x| *x < 0.)
-                    || c.values().windows(2).any(|w| w[1] < w[0])
-                {
+                if family.curves().iter().any(|c| {
+                    c.coordinates()[0] != 0.
+                        || *c.coordinates().last().unwrap() < maximum
+                        || c.values().iter().any(|x| *x < 0.)
+                        || c.values().windows(2).any(|w| w[1] < w[0])
+                }) {
                     return Err(Error::Input(format!(
                         "{}: tailwater must be nonnegative, nondecreasing and cover aggregate flow",
                         p.name
                     )));
                 }
             }
+            tailwater.push(family.map(std::sync::Arc::new));
             let operation = p.operation.resolve(&members, &p.name)?;
             plant_commitment.push(operation.commitment_inequalities(&self.grid));
             plant_operation.push(operation);
@@ -370,7 +387,7 @@ impl ScheduleCase {
                 || !tunnel.capacity.is_finite()
                 || tunnel.capacity < 0.
                 || !tunnel.loss_factor.is_finite()
-                || tunnel.loss_factor <= 0.
+                || tunnel.loss_factor < 0.
                 || !tunnel.opening.is_finite()
                 || !(0. ..=1.).contains(&tunnel.opening)
             {
@@ -389,6 +406,7 @@ impl ScheduleCase {
                 || !tunnel.gate_adjustment_cost.is_finite()
                 || tunnel.gate_adjustment_cost < 0.
                 || (!tunnel.gate_positions.is_empty()
+                    && tunnel.continuous_opening.is_none()
                     && (!tunnel.gate_positions.contains(&tunnel.opening)
                         || !tunnel
                             .gate_positions
@@ -398,6 +416,37 @@ impl ScheduleCase {
                     "{}: gate positions must be ordered in [0,1], contain initial/static positions, and have a finite nonnegative adjustment cost",
                     tunnel.name
                 )));
+            }
+            let mouths = [tunnel.source_mouth, tunnel.target_mouth];
+            if mouths.iter().flatten().any(|m| {
+                !m.elevation.is_finite()
+                    || !m.weir_coefficient.is_finite()
+                    || m.weir_coefficient <= 0.
+            }) || (mouths.iter().any(Option::is_some)
+                && (tunnel.loss_factor == 0. || tunnel.continuous_opening.is_some()))
+            {
+                return Err(Error::Input(format!(
+                    "{}: tunnel mouths need a finite elevation, a positive weir coefficient, positive friction and a fixed or listed gate",
+                    tunnel.name
+                )));
+            }
+            if let Some(range) = tunnel.continuous_opening {
+                let admits = |b: f64| {
+                    (b == 0. && tunnel.gate_positions == [0.]) || (range.min <= b && b <= range.max)
+                };
+                if !(range.min.is_finite() && range.max.is_finite())
+                    || range.min <= 0.
+                    || range.max > 1.
+                    || range.min >= range.max
+                    || !(tunnel.gate_positions.is_empty() || tunnel.gate_positions == [0.])
+                    || !admits(tunnel.opening)
+                    || !admits(tunnel.initial_opening.unwrap_or(tunnel.opening))
+                {
+                    return Err(Error::Input(format!(
+                        "{}: a continuous gate needs 0 < min < max <= 1, at most the closed position 0 listed, and static/initial openings it admits",
+                        tunnel.name
+                    )));
+                }
             }
             if let Some(curve) = &tunnel.gate_loss_factor_curve
                 && (curve.coordinates()[0] > 0.
@@ -443,6 +492,48 @@ impl ScheduleCase {
                 }
             }
             tunnel_nodes.push((source, target));
+        }
+        // An ideal (zero-resistance) open link equates its end heads; conservation
+        // then determines its flow. That holds only on a forest of ideal links
+        // whose trees contain at most one fixed-head node (reservoir or boundary).
+        // A loop or a path between fixed heads would leave the flow split
+        // undetermined, so it is rejected rather than given artificial friction.
+        let junctions = s.reservoirs.len()..s.reservoirs.len() + s.junctions.len();
+        let mut root: Vec<usize> = (0..nodes.len()).collect();
+        let mut fixed: Vec<bool> = (0..nodes.len()).map(|n| !junctions.contains(&n)).collect();
+        fn find(root: &mut [usize], mut n: usize) -> usize {
+            while root[n] != n {
+                root[n] = root[root[n]];
+                n = root[n];
+            }
+            n
+        }
+        for (tunnel, &(a, b)) in s.tunnels.iter().zip(&tunnel_nodes) {
+            let ideal = tunnel.loss_factor == 0.
+                && tunnel
+                    .gate_loss_factor_curve
+                    .as_ref()
+                    .is_none_or(|c| c.values().contains(&0.));
+            if !ideal {
+                continue;
+            }
+            // An outfall leaves the target balance, so conservation would not
+            // determine an ideal link's flow.
+            if tunnel.discharge_river.is_some() {
+                return Err(Error::Input(format!(
+                    "{}: a zero-resistance link cannot discharge into a river",
+                    tunnel.name
+                )));
+            }
+            let (ra, rb) = (find(&mut root, a), find(&mut root, b));
+            if ra == rb || (fixed[ra] && fixed[rb]) {
+                return Err(Error::Input(format!(
+                    "{}: zero-resistance links must form trees through pressure junctions with at most one reservoir or boundary; contract the nodes instead",
+                    tunnel.name
+                )));
+            }
+            root[rb] = ra;
+            fixed[ra] |= fixed[rb];
         }
         let unit_commitment: Vec<_> = s
             .units
@@ -493,6 +584,7 @@ impl ScheduleCase {
             tunnel_incidence,
             unit_outfalls,
             unit_commitment,
+            tailwater,
         })
     }
 }

@@ -1107,12 +1107,38 @@ impl<'a, 'f> Sqp<'a, 'f> {
     fn determined_step(&mut self, reduced: &ReducedQp) -> Option<SolverStatus> {
         let tol = self.tolerance;
         let d = reduced.expand_primal(&[]);
-        let d_inf = d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         let it = &mut self.iterate;
         let trial = &mut self.trial;
-        for ((value, &xj), &dj) in trial.x.iter_mut().zip(&it.x).zip(&d) {
-            *value = xj + dj;
+        // Halve the Newton step of the determined system until it reduces
+        // the violation; the full step is tried first. Below 2⁻¹² of the
+        // Newton step the system is treated as locally infeasible.
+        let mut alpha = 1.;
+        for _ in 0..12 {
+            for ((value, &xj), &dj) in trial.x.iter_mut().zip(&it.x).zip(&d) {
+                *value = xj + alpha * dj;
+            }
+            let reduces = self
+                .evaluator
+                .eval_f(&trial.x, true)
+                .filter(|v| v.is_finite())
+                .is_some_and(|f_new| {
+                    self.evaluator.eval_g(&trial.x, false, &mut trial.g) && {
+                        let (vt_inf, _) = self.structure.violations(&trial.x, &trial.g);
+                        vt_inf < it.v_inf || (vt_inf <= tol && f_new < it.f)
+                    }
+                });
+            if reduces {
+                break;
+            }
+            alpha *= 0.5;
         }
+        // The last trial point is `alpha` times the step unless every halving failed.
+        let alpha = if alpha < 2f64.powi(-11) {
+            2. * alpha
+        } else {
+            alpha
+        };
+        let d_inf = alpha * d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         if let Some(f_new) = self
             .evaluator
             .eval_f(&trial.x, true)

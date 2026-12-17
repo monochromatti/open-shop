@@ -174,6 +174,7 @@ impl ReserveData {
                 let mesh = layout.plant(p);
                 let plant = &s.plants[p];
                 let (source, target) = problem.data.topology.unit_nodes[members[0]];
+                let tailwater = problem.data.topology.tailwater[p].as_deref();
                 let station = Object::Plant(plant.name.clone());
                 let sign = if d == 0 { 1. } else { -1. };
                 for (t, &j) in mesh.interval.iter().enumerate() {
@@ -265,14 +266,17 @@ impl ReserveData {
                     ) {
                         error = error.max((delta_power - max) / power_scale);
                     }
-                    let outlet = schedule.head[target][layout.node(target).cell_at(mesh.grid[t])]
-                        .max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
+                    let receiving =
+                        schedule.head[target][layout.node(target).cell_at(mesh.grid[t])];
+                    let outlet =
+                        receiving.max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
                     let gross =
                         schedule.head[source][layout.node(source).cell_at(mesh.grid[t])] - outlet;
                     let point = StationResponse {
                         units: units.iter().map(|&g| &s.units[g]).collect(),
                         gross,
-                        tailwater: plant.tailwater_curve.as_ref(),
+                        tailwater,
+                        receiving,
                         requested_power,
                     };
                     let flows = point.solve(&nominal, &bounds);
@@ -318,7 +322,9 @@ impl ReserveData {
 struct StationResponse<'a> {
     units: Vec<&'a crate::Unit>,
     gross: f64,
-    tailwater: Option<&'a crate::TableCurve>,
+    tailwater: Option<&'a crate::LevelFlowCurve>,
+    /// Scheduled receiving level, m; activation does not move it.
+    receiving: f64,
     requested_power: Vec<f64>,
 }
 
@@ -328,9 +334,10 @@ impl StationResponse<'_> {
         q: &'a [D],
     ) -> impl Iterator<Item = D> + 'a {
         let total = q.iter().copied().fold(D::from(0.), |sum, q| sum + q);
-        let tail = self.tailwater.map_or(D::from(0.), |curve| {
-            crate::hydraulics::machine::table_value(curve, total)
-        });
+        let receiving = D::from(self.receiving);
+        let tail = self
+            .tailwater
+            .map_or(D::from(0.), |curve| curve.extended_value(total, receiving));
         let gross = self.gross;
         self.units
             .iter()

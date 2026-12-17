@@ -88,6 +88,9 @@ struct Variables<'m> {
     junction_head: Vec<Vec<Var<'m>>>,
     withdrawal: Vec<Vec<Var<'m>>>,
     opening: Vec<Vec<Var<'m>>>,
+    /// Open position of a continuous tunnel gate, per control interval, when
+    /// the selected state is the continuous open range.
+    gate: Vec<Vec<Option<Var<'m>>>>,
     /// Mean level of reservoirs with a curved storage table, by `curve_index`.
     mean_level: Vec<Vec<Var<'m>>>,
     /// Net head of running units on the plant partition.
@@ -175,7 +178,7 @@ pub(crate) fn build_dispatch(
     f.outlet_laws(&head)?;
     f.level_bands(&storage_paths)?;
     f.tunnel_laws(&head)?;
-    let tailwater = f.tailwater()?;
+    let tailwater = f.tailwater(&head)?;
     let (mut units, mut revenue) = f.units(&head, &tailwater)?;
     units.plant_on = f.plant_states();
     problem
@@ -191,6 +194,7 @@ pub(crate) fn build_dispatch(
         &units.flow,
         &tailwater,
         controls,
+        &f.gate_positions(),
         f.start,
         &mut f.laws,
     )?;
@@ -210,6 +214,7 @@ pub(crate) fn build_dispatch(
             &vertex_levels,
             &operating_power,
             &operating_flow,
+            &problem.observations.observed(&columns, zero),
             zero,
         )?;
     let reserve_capacity = if problem.data.reserves.groups.is_empty() {
@@ -240,7 +245,7 @@ pub(crate) fn build_dispatch(
             f.start.map(|_| reference_columns.as_slice()),
         )?;
     revenue = revenue - river_transition_cost;
-    revenue = revenue - f.gate_adjustment_cost();
+    revenue = revenue - f.gate_adjustment_cost()?;
     objective!(m, Max, revenue / 1000.);
     f.finish(transfer, reserve_capacity)
 }
@@ -374,7 +379,7 @@ impl<'m> Variables<'m> {
             .collect();
         variable!(m,pt_flat[k in 0..n_power_on]);
         let curved_plants: Vec<_> = (0..s.plants.len())
-            .filter(|&p| s.plants[p].tailwater_curve.is_some())
+            .filter(|&p| problem.data.topology.tailwater[p].is_some())
             .collect();
         let nhw: Vec<_> = curved_plants
             .iter()
@@ -403,6 +408,7 @@ impl<'m> Variables<'m> {
             junction_head: rows(&nhj, |k| hj_flat[[k]]),
             withdrawal: rows(&nqr, |k| qr_flat[[k]]),
             opening,
+            gate: vec![],
             mean_level: rows(&nhm, |k| hm_flat[[k]]),
             unit_head: select(&ht_idx, &ht_flat),
             power: select(&pt_idx, &pt_flat),
@@ -947,6 +953,16 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         ));
                         m.fix(opening, 0.)?;
                     }
+                    RiverLaw::GatedLevel { rating } => {
+                        self.laws.push(outflow_law(
+                            PhysicalFunction::LevelFlow(Arc::new(rating.columns().clone())),
+                            [
+                                nlp::linear_form(m, h)?,
+                                nlp::linear_form(m, opening.into())?,
+                                Default::default(),
+                            ],
+                        ));
+                    }
                     RiverLaw::Level { curve } => {
                         self.laws.push(outflow_law(
                             PhysicalFunction::OutletTable(Arc::new(curve.clone())),
@@ -1046,16 +1062,66 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let (layout, topology) = (&problem.layout, &problem.data.topology);
         let initial_head = problem.initial_heads();
         let head_at = |node: usize, time: f64| head[node][layout.node(node).cell_at(time)];
+        let tunnels: Vec<_> = problem
+            .case()
+            .system
+            .tunnels
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect();
+        // One open position per control interval for a continuous gate.
+        let selected = |e: usize, j: usize| {
+            &problem.data.operating.tunnels[e][j].positions[self.controls.gate_position[e][j]]
+        };
+        let count = (0..tunnels.len())
+            .flat_map(|e| (0..self.nc).map(move |j| (e, j)))
+            .filter(|&(e, j)| selected(e, j).continuous())
+            .count();
+        variable!(m, gate_flat[k in 0..count]);
+        let mut next = 0;
+        let mut gate = Vec::new();
+        for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
+            let mut row = Vec::new();
+            for j in 0..intervals.len() {
+                let law = selected(e, j);
+                if !law.continuous() {
+                    row.push(None);
+                    continue;
+                }
+                let b = gate_flat[[next]];
+                next += 1;
+                m.set_bounds(b, law.range.min, law.range.max)?;
+                let guess = self
+                    .start
+                    .map(|p| p.controls.tunnel_opening[e][j])
+                    .filter(|&v| law.contains(v))
+                    .unwrap_or(law.range.max);
+                m.set_initial(b, guess)?;
+                row.push(Some(b));
+            }
+            gate.push(row);
+        }
+        self.x.gate = gate;
         for (e, row) in self.x.tunnel.iter().enumerate() {
             let mesh = layout.tunnel(e);
             let scale = self.scale.tunnel[e];
             let (source, target) = topology.tunnel_nodes[e];
-            let dh = initial_head[source] - initial_head[target];
             for (t, &tunnel_flow) in row.iter().enumerate() {
                 let j = mesh.interval[t];
                 let interval = &problem.data.operating.tunnels[e][j];
                 let law = &interval.positions[self.controls.gate_position[e][j]];
-                let guess = dh.signum() * (dh.abs() / law.resistance).sqrt();
+                let dh = crate::hydraulics::physics::mouth_drive(
+                    &problem.case().system.tunnels[e],
+                    law.resistance,
+                    initial_head[source],
+                    initial_head[target],
+                );
+                let guess = if law.resistance > 0. {
+                    dh.signum() * (dh.abs() / law.resistance).sqrt()
+                } else {
+                    0.
+                };
                 let capacity = if law.opening == 0. {
                     0.
                 } else {
@@ -1071,7 +1137,23 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .start
                     .map_or(guess / scale, |p| p.tunnel_flow[e][t] / scale);
                 m.set_initial(tunnel_flow, guess.clamp(lower, capacity))?;
-                if law.opening > 0. {
+                if let Some(b) = self.x.gate[e][j] {
+                    let difference = head_at(source, mesh.grid[t]) - head_at(target, mesh.grid[t]);
+                    self.laws.push(Equation::gate_pressure(
+                        nlp::linear_form(m, difference)?,
+                        LinearForm::variable(var_index(tunnel_flow), scale),
+                        LinearForm::variable(var_index(b), 1.),
+                        tunnels[e].clone(),
+                    ));
+                } else if law.opening > 0. && has_mouth(&tunnels[e]) {
+                    self.laws.push(Equation::mouth_pressure(
+                        nlp::linear_form(m, head_at(source, mesh.grid[t]))?,
+                        nlp::linear_form(m, head_at(target, mesh.grid[t]))?,
+                        LinearForm::variable(var_index(tunnel_flow), scale),
+                        tunnels[e].clone(),
+                        law.resistance,
+                    ));
+                } else if law.opening > 0. {
                     let difference = head_at(source, mesh.grid[t]) - head_at(target, mesh.grid[t]);
                     self.laws.push(Equation::tunnel_pressure(
                         nlp::linear_form(m, difference)?,
@@ -1084,9 +1166,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
         Ok(())
     }
 
-    /// Tailwater level `T = curve(Σ plant discharge)` of plants with a curve,
-    /// in metres on the plant partition; zero otherwise.
-    fn tailwater(&mut self) -> Result<Rows<'m>, Error> {
+    /// Tailrace loss `T = L(Σ plant discharge, receiving level)` of plants
+    /// with a curve, in metres on the plant partition; zero otherwise.
+    fn tailwater(&mut self, head: &Rows<'m>) -> Result<Rows<'m>, Error> {
         let (m, problem) = (self.m, self.problem);
         let (s, layout, topology) = (
             &problem.case().system,
@@ -1098,31 +1180,39 @@ impl<'a, 'm> Formulation<'a, 'm> {
             .collect::<Vec<_>>();
         for (k, &p) in self.x.curved_plants.iter().enumerate() {
             let mesh = layout.plant(p);
-            let curve = Arc::new(s.plants[p].tailwater_curve.as_ref().unwrap().clone());
+            let curve = topology.tailwater[p].clone().unwrap();
+            let units = &topology.plant_units[p];
+            let receiving = topology.unit_nodes[units[0]].1;
+            let receiving_mesh = layout.node(receiving);
             for (t, slot) in tailwater[p].iter_mut().enumerate() {
                 let level = self.x.tailwater[k][t];
-                let units = &topology.plant_units[p];
+                let cell = receiving_mesh.cell_at(mesh.grid[t]);
                 let mut total = LinearForm::default();
                 for &g in units {
                     let q = self.unit_flow_at(g, mesh.grid[t]);
                     total.coefficients.insert(var_index(q), self.scale.unit[g]);
                 }
-                let guess = self.start.map_or(curve.values()[0], |start| {
+                let guess = self.start.map_or(curve.curves()[0].values()[0], |start| {
                     curve.extended_value(
                         units
                             .iter()
                             .map(|&g| start.flow[g][layout.unit_flow(g).cell_at(mesh.grid[t])])
                             .sum(),
+                        start.head[receiving][cell],
                     )
                 });
                 m.set_initial(level, guess / 100.)?;
                 self.laws.push(Equation {
                     linear: LinearForm::variable(var_index(level), -1.),
-                    terms: vec![unary(
-                        PhysicalFunction::Table(curve.clone()),
-                        total,
-                        1. / 100.,
-                    )],
+                    terms: vec![Term {
+                        function: PhysicalFunction::LevelFlow(curve.clone()),
+                        inputs: [
+                            total,
+                            nlp::linear_form(m, head[receiving][cell])?,
+                            Default::default(),
+                        ],
+                        weight: 1. / 100.,
+                    }],
                     bounds: Bounds::new(0., 0.),
                 });
                 *slot = (level * 100.).into();
@@ -1231,8 +1321,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         })
                     };
                     let upstream = node_guess(source, initial_head[source]);
-                    let downstream = node_guess(target, initial_head[target])
-                        .max(p.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
+                    let receiving = node_guess(target, initial_head[target]);
+                    let downstream =
+                        receiving.max(p.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
                     let total_flow = topology.plant_units[plant]
                         .iter()
                         .map(|&i| {
@@ -1242,10 +1333,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
                                 })
                         })
                         .sum();
-                    let tail = p
-                        .tailwater_curve
+                    let tail = topology.tailwater[plant]
                         .as_ref()
-                        .map_or(0., |c| c.extended_value(total_flow));
+                        .map_or(0., |c| c.extended_value(total_flow, receiving));
                     let q0 = self
                         .start
                         .map_or((u.flow.min + u.flow.max) / 2., q_guess)
@@ -1443,6 +1533,15 @@ impl<'a, 'm> Formulation<'a, 'm> {
     }
 
     /// Fixed tunnel gate open indicators.
+    /// Continuous gate positions as expressions, per tunnel and control interval.
+    fn gate_positions(&self) -> Vec<Vec<Option<Expr<'m>>>> {
+        self.x
+            .gate
+            .iter()
+            .map(|row| row.iter().map(|b| b.map(Expr::from)).collect())
+            .collect()
+    }
+
     fn gate_states(&self) -> Rows<'m> {
         let positions = &self.controls.gate_position;
         self.problem
@@ -1530,22 +1629,41 @@ impl<'a, 'm> Formulation<'a, 'm> {
     }
 
     /// Cost of moving tunnel gates between the fixed positions.
-    fn gate_adjustment_cost(&self) -> f64 {
-        let openings: Vec<Vec<f64>> = self
-            .problem
-            .data
-            .operating
-            .tunnels
+    /// `Σ c |b_j − b_{j−1}|` with epigraph variables where a continuous gate
+    /// position is a decision; fixed positions contribute constants.
+    fn gate_adjustment_cost(&self) -> Result<Expr<'m>, Error> {
+        let m = self.m;
+        let tunnels = &self.problem.case().system.tunnels;
+        let count = tunnels
             .iter()
-            .enumerate()
-            .map(|(e, row)| {
-                row.iter()
-                    .enumerate()
-                    .map(|(j, p)| p.positions[self.controls.gate_position[e][j]].opening)
-                    .collect()
-            })
-            .collect();
-        crate::economics::gate_adjustment_cost(&self.problem.case().system.tunnels, &openings)
+            .filter(|t| t.gate_adjustment_cost > 0.)
+            .count()
+            * self.nc;
+        variable!(m, gate_change[k in 0..count] >= 0.);
+        let mut next = 0;
+        let mut cost = self.zero;
+        for (e, tunnel) in tunnels.iter().enumerate() {
+            if tunnel.gate_adjustment_cost == 0. {
+                continue;
+            }
+            let mut previous: Expr<'m> =
+                self.zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
+            for (j, interval) in self.problem.data.operating.tunnels[e].iter().enumerate() {
+                let opening: Expr<'m> = match self.x.gate[e][j] {
+                    Some(b) => b.into(),
+                    None => {
+                        self.zero + interval.positions[self.controls.gate_position[e][j]].opening
+                    }
+                };
+                let change = gate_change[[next]];
+                next += 1;
+                constraint!(m, change >= opening - previous);
+                constraint!(m, change >= previous - opening);
+                cost = cost + change * tunnel.gate_adjustment_cost;
+                previous = opening;
+            }
+        }
+        Ok(cost)
     }
 
     /// Translate the model and laws to the NLP, with reduction hints for
@@ -1600,6 +1718,11 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 junction_head,
                 river_withdrawal,
                 river_opening: ids(&x.opening),
+                tunnel_opening: x
+                    .gate
+                    .iter()
+                    .map(|row| row.iter().map(|b| b.map(|b| b.var_id().unwrap())).collect())
+                    .collect(),
                 unit_flow_scale: self.scale.unit,
                 tunnel_flow_scale: self.scale.tunnel,
                 river_flow_scale: self.scale.river,
@@ -1611,6 +1734,10 @@ impl<'a, 'm> Formulation<'a, 'm> {
 
 /// `(time fraction, volume in m³)` vertices of one hydraulic step.
 type StoragePath<'m> = Vec<(f64, Expr<'m>)>;
+
+fn has_mouth(tunnel: &crate::Tunnel) -> bool {
+    tunnel.source_mouth.is_some() || tunnel.target_mouth.is_some()
+}
 
 fn var_index(var: Var<'_>) -> usize {
     var.var_id().unwrap().index()

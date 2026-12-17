@@ -343,3 +343,179 @@ fn a_river_junction_release_minimum_is_an_interval_average() {
     c.operations[0].values[0] = 11.;
     assert!(SchedulingProblem::new(&c).is_err());
 }
+
+/// Gate setting 0..0.5 raises the gate 0..0.5 m, 0.5..1 raises it to 2 m.
+/// Ratings at 0, 1 and 2 m have different level knots and are not proportional.
+fn gate_rating(middle: [f64; 3]) -> GateRating {
+    GateRating::new(
+        TableCurve::new(vec![0., 0.5, 1.], vec![0., 0.5, 2.]).unwrap(),
+        vec![0., 1., 2.],
+        vec![
+            TableCurve::new(vec![100., 104., 110.], vec![0., 20., 80.]).unwrap(),
+            TableCurve::new(vec![100., 108., 110.], middle.to_vec()).unwrap(),
+            TableCurve::new(vec![100., 102., 106., 110.], vec![2., 4., 10., 30.]).unwrap(),
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn gate_ratings_reproduce_each_rated_height_and_interpolate_between_heights() {
+    let r = gate_rating([1., 30., 40.]);
+    // Settings 0 and 1 are the 0 m and 2 m ratings; 1 m is at setting 2/3.
+    for (setting, rating) in [(0., 0), (2. / 3., 1), (1., 2)] {
+        for level in [100., 101., 103., 105., 107., 109.5, 110.] {
+            let expected = r.ratings()[rating].value(level).unwrap();
+            assert!((r.value(level, setting).unwrap() - expected).abs() < 1e-9);
+        }
+    }
+    // Setting 0.25 is 0.25 m: weight 0.25 on the 1 m rating.
+    // R(105, 0 m) = 30, R(105, 1 m) = 1 + 29 * 5/8 = 19.125.
+    assert!((r.value(105., 0.25).unwrap() - (0.75 * 30. + 0.25 * 19.125)).abs() < 1e-9);
+    // Setting 0.75 is 1.25 m: weight 0.25 on the 2 m rating.
+    // R(105, 2 m) = 8.5, R(103, 1 m) = 11.875, R(103, 2 m) = 5.5, R(101, 1 m) = 4.625, R(101, 2 m) = 3.
+    assert!((r.value(105., 0.75).unwrap() - (0.75 * 19.125 + 0.25 * 8.5)).abs() < 1e-9);
+    assert!((r.value(103., 0.75).unwrap() - (0.75 * 11.875 + 0.25 * 5.5)).abs() < 1e-9);
+    assert!((r.value(101., 0.75).unwrap() - (0.75 * 4.625 + 0.25 * 3.)).abs() < 1e-9);
+    assert!(r.value(111., 0.5).is_err() && r.value(105., 1.1).is_err());
+}
+
+#[test]
+fn malformed_gate_ratings_are_rejected() {
+    let curve = |x: Vec<f64>, y: Vec<f64>| TableCurve::new(x, y).unwrap();
+    let ratings = || {
+        vec![
+            curve(vec![100., 110.], vec![0., 10.]),
+            curve(vec![100., 110.], vec![0., 5.]),
+        ]
+    };
+    // Setting heights beyond the rated heights would extrapolate.
+    assert!(GateRating::new(curve(vec![0., 1.], vec![0., 3.]), vec![0., 2.], ratings()).is_err());
+    // Settings must cover [0, 1].
+    assert!(GateRating::new(curve(vec![0., 0.8], vec![0., 2.]), vec![0., 2.], ratings()).is_err());
+    // Height must increase with setting.
+    assert!(GateRating::new(curve(vec![0., 1.], vec![2., 0.]), vec![0., 2.], ratings()).is_err());
+    // A rating must not decrease with level.
+    let decreasing = vec![
+        curve(vec![100., 110.], vec![10., 0.]),
+        curve(vec![100., 110.], vec![0., 5.]),
+    ];
+    assert!(GateRating::new(curve(vec![0., 1.], vec![0., 2.]), vec![0., 2.], decreasing).is_err());
+    // Unknown fields are rejected; a valid rating survives a JSON round trip.
+    let law = RiverLaw::GatedLevel {
+        rating: gate_rating([1., 30., 40.]),
+    };
+    let json = serde_json::to_string(&law).unwrap();
+    let back: RiverLaw = serde_json::from_str(&json).unwrap();
+    assert_eq!(serde_json::to_string(&back).unwrap(), json);
+    assert!(
+        serde_json::from_str::<RiverLaw>(&json.replace("\"ratings\"", "\"rating_curves\""))
+            .is_err()
+    );
+    // Reservoir levels outside a rating are rejected for the river.
+    let c = case(
+        vec![reservoir("Lake", 112., 1e6, 0.)],
+        river("Lake", "Sea", law),
+    );
+    assert!(SchedulingProblem::new(&c).is_err());
+}
+
+#[test]
+fn a_closed_gate_keeps_its_overflow_rating_and_water_moves_once_between_reservoirs() {
+    let law = RiverLaw::GatedLevel {
+        rating: gate_rating([1., 30., 40.]),
+    };
+    let mut c = case(
+        vec![
+            reservoir("Upper", 105., 1e6, 2e-6),
+            reservoir("Lower", 90., 1e6, 1e-5),
+        ],
+        river("Upper", "Lower", law.clone()),
+    );
+    c.system.rivers[0].transport = RiverTransport::Fixed { delay: 0.75 };
+    gate(&mut c, vec![1., 0.75]);
+    let s = solve(&c);
+    for t in 0..2 {
+        let setting = [1., 0.75][t];
+        let q = law.outlet_flow(s.head[0][t], setting, 100., 0.).unwrap();
+        assert!((s.river_withdrawal[0][t] - q).abs() < 1e-6);
+    }
+    // The closed (2 m) gate still overflows: R(105, 2 m) = 8.5 m³/s.
+    assert!(s.river_withdrawal[0][0] > 8.);
+    let released = s.storage[0][0] - s.storage[0][2];
+    let received = s.storage[1][2] - s.storage[1][0];
+    let in_transit = *s.river_storage[0].last().unwrap();
+    assert!(in_transit > 1.);
+    assert!((released - received - in_transit).abs() < 1e-3);
+    let withdrawn: f64 = (0..2)
+        .map(|t| s.river_withdrawal[0][t] * 3600. * (c.grid[t + 1] - c.grid[t]))
+        .sum();
+    assert!((released - withdrawn).abs() < 1e-3);
+    let (fine, error) = SchedulingProblem::new(&c)
+        .unwrap()
+        .validate_replay(&s, &TimeAccuracy::default())
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+}
+
+#[test]
+fn the_optimized_gate_setting_follows_the_intermediate_rating() {
+    // A valued lake must release 15 m³/s at a constant 105 m level. The lowest
+    // release that meets it lies where R(105, Z(a)) = 15. The 0 m and 2 m
+    // ratings are unchanged between the two cases.
+    let setting = |middle: [f64; 3]| {
+        let mut c = case(
+            vec![reservoir("Lake", 105., 1e6, 0.)],
+            river(
+                "Lake",
+                "Sea",
+                RiverLaw::GatedLevel {
+                    rating: gate_rating(middle),
+                },
+            ),
+        );
+        c.system.reservoirs[0].water_value = 0.001;
+        c.operations.push(OperationalSeries {
+            object: Object::River("Reach".into()),
+            attribute: Attribute::MinRelease,
+            times: vec![0.],
+            values: vec![15.],
+        });
+        let s = solve(&c);
+        let (fine, error) = SchedulingProblem::new(&c)
+            .unwrap()
+            .validate_replay(&s, &TimeAccuracy::default())
+            .unwrap();
+        assert!(fine.validation.feasible && error.converged());
+        for t in 0..2 {
+            assert!((s.river_release[0][t] - 15.).abs() < 1e-5);
+        }
+        // The objective bound reads the same rating family.
+        let bounded = SchedulingProblem::new(&c)
+            .unwrap()
+            .solve_with_gap(
+                &SolveOptions {
+                    time_limit: 10.,
+                    ..Default::default()
+                },
+                1e-4,
+            )
+            .unwrap();
+        let upper = bounded
+            .bound
+            .coupled_upper_bound
+            .expect("coupled gate-rating bound");
+        assert!(
+            upper >= s.objective - 1e-6 && upper - s.objective < 1e-2,
+            "{upper} {}",
+            s.objective
+        );
+        s.river_opening[0][0]
+    };
+    // R(105, 1 m) = 19.125: 15 = 19.125 - 10.625 w at 1 + w m, setting 0.5 + (0.5 + w) / 3.
+    let w = 4.125 / 10.625;
+    assert!((setting([1., 30., 40.]) - (0.5 + (0.5 + w) / 3.)).abs() < 1e-4);
+    // R(105, 1 m) = 14.125: 15 = 30 - 15.875 z at z m, setting 0.5 + (z - 0.5) / 3.
+    let z = 15. / 15.875;
+    assert!((setting([1., 22., 40.]) - (0.5 + (z - 0.5) / 3.)).abs() < 1e-4);
+}

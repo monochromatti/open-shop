@@ -296,7 +296,17 @@ members' historical intervals differ.
 
 `outlet_head_floor` is a minimum outlet elevation, while `tailwater_curve`
 adds head loss in metres as a function of total plant discharge. Neither
-changes the destination of the water. For distinct penstocks with a shared
+changes the destination of the water. When the loss also depends on the
+downstream water level (SHOP's level-indexed `tailrace_loss`), give
+`tailrace_loss: TailraceLoss::new(receiving_levels, curves)` instead: one
+discharge (m³/s) to loss (m) curve per receiving level (m), each starting at
+zero discharge and covering the plant's total discharge. The loss is linear in
+the receiving level between tabulated levels and holds the nearest curve
+outside them. The receiving level is the raw target head, before
+`outlet_head_floor`; the loss is applied once per plant from its total
+discharge, also for reserve activation at the scheduled heads. Plant endpoints
+follow the water, so for a pump plant the receiving level is its delivery
+(upper) reservoir, not the intake. For distinct penstocks with a shared
 tailrace, use separate plants and a pressure junction at the outlet; model
 the shared loss once, not again in a tailwater curve.
 
@@ -309,8 +319,14 @@ A variable-flow pump uses the ordinary efficiency curve. A fixed-speed pump
 uses `PumpCharacteristic::new(heads, discharge, efficiency, head_extrapolation)`;
 its discharge follows head when on. A single head requires
 `Extrapolation::Constant`. The optional `generator_efficiency_curve` maps
-electrical power to efficiency and must give strictly increasing required
-shaft power.
+electrical power to efficiency. It must cover the on-state range
+`[power.min, power.max]` and give strictly increasing required shaft power
+there; it need not reach zero. A stopped unit has exactly zero power and is
+never looked up in the table. On a pump the same field is the motor
+efficiency over electrical input (SHOP's pump `gen_eff_curve`): it replaces
+`motor_efficiency` (which must then stay 1), must cover `[power.min,
+power.max]`, and must make shaft power `P η(P)` strictly increasing. The pump
+then satisfies `P η_motor(P) = 0.00981 Q H / η_pump`.
 
 ## Unit and plant operation
 
@@ -362,13 +378,47 @@ or an inferred gate height. For signed discharge Q, the pressure loss is
 adds resistance (s²/m⁵), is nonnegative and covers [0,1].
 A closed gate imposes zero flow, not equal heads.
 
+`loss_factor` may be zero for an ideal connector. When open with zero total
+resistance it equates the end heads, and conservation at a pressure junction
+sets its signed flow, still bounded by `capacity` and observable through flow
+requirements. Ideal links must connect through pressure junctions: each
+connected group of ideal links must be a tree with at most one reservoir or
+boundary. A loop or a path between two fixed heads has an undetermined flow
+split and is rejected; contract such nodes, or give a link resistance. A gate
+loss curve with positive values keeps a zero-base link non-ideal.
+
 Prescribe `opening` or supply discrete `gate_positions` for selectable gates.
 Static and initial openings must be listed positions when choices are supplied.
 An `Opening` series prescribes positions after its first knot. Without discrete
 choices, prescribed positions may be continuous. `initial_opening` supplies
 the preceding position and `gate_adjustment_cost` prices absolute changes.
-Capacity bounds discharge magnitude. Tunnel laws assume submerged
-connections, not inlet/exit geometry; represent dry outlets with river laws.
+
+`continuous_opening: Some(Bounds::new(min, max))`, with `0 < min < max ≤ 1`,
+makes the open position a continuous decision on `[min, max]` per control
+interval, held over hydraulic steps (SHOP's `continuous_gate`). The position
+is the same normalized opening that enters `loss_factor / opening` or the
+gate-loss curve. Set `gate_positions: vec![0.]` to also permit exact closure:
+a closed gate has zero flow and no pressure equation; it is never represented
+by a small positive opening. An `Opening` series may prescribe `0` (when
+listed) or a position in the range. Reconstruction and replay use the chosen
+position's resistance; interlocks count any positive position as open.
+Capacity bounds discharge magnitude. Without mouths, tunnel ends are always
+submerged.
+
+`source_mouth` and `target_mouth` take a `TunnelMouth { elevation,
+weir_coefficient }` (SHOP's `start_height`/`end_height` and inlet weir). Each end
+acts at `max(H, elevation)`: a receiving mouth above its water discharges freely
+at its elevation, so a dry receiving mouth does not block a forward outfall.
+Inflow through a supplying mouth is limited by its inlet weir,
+`|Q| ≤ C [H − elevation]₊^{3/2}` (C in m^{3/2}/s, about 1.7 × crest width), so a
+dry supplying mouth withdraws nothing and the link moves continuously between
+friction-limited and inlet-limited flow. Together,
+`R Q|Q| = clamp(E_a − E_b, −R W_b², R W_a²)`. Flow only leaves the higher,
+wetter end; there is no uphill transfer. Either end can supply, so reverse flow
+uses the target mouth's weir. Mouths need positive friction and a fixed or
+listed gate. The law applies in dispatch, reconstruction and replay on the
+hydraulic partition, so a crossing inside a decision interval is resolved
+there.
 
 ## Tunnel outfalls
 
@@ -400,7 +450,7 @@ special fields. These are operating restrictions, independent of flow direction.
 ## Reservoir outlets and level-difference channels
 
 `River::law` selects a physical outlet: `Controlled`, `Orifice`, `Weir`,
-`Level`, or `Delta`. Ordinary outlets optimize a gate fraction held over each
+`Level`, `GatedLevel`, or `Delta`. Ordinary outlets optimize a gate fraction held over each
 control interval. `River::gate` and time-dependent `GateMin`/`GateMax` bound
 that fraction. A weir has no gate control. Natural inflow enters after the
 reservoir withdrawal and is included in downstream routing and capacity checks.
@@ -409,6 +459,27 @@ Orifices satisfy `Q = C a sqrt(max(H − crest, 0))`; weirs satisfy
 `Q = C max(H − crest, 0)^(3/2)`. Possible drying requires `allow_dry`.
 Orifice coefficients use m^(5/2)/s and weir coefficients m^(3/2)/s. A `Level` table supplies full-open
 discharge as a nonnegative, nondecreasing function of reservoir mean head.
+
+`GatedLevel` takes a `GateRating::new(setting_heights, gate_heights, ratings)`:
+a family of upstream-level ratings `Q = R(H, z)` (m → m³/s), one per gate height
+`z` in metres, as in SHOP's gate-indexed `up_level_flow_curve`. The optimized or
+prescribed gate fraction is the setting `a`; `setting_heights` maps it to
+`z = Z(a)` (SHOP's `gate_opening_curve`). `Z` must cover settings `[0, 1]`,
+increase strictly and stay within the rated heights. Each rating has its own
+level knots, must be nonnegative and nondecreasing, and must cover the source
+reservoir levels. Discharge is linear in `z` between neighbouring rated heights
+and equals the supplied rating at a rated height. A closed gate is not a zero
+multiplier: its rating, for example an overflow above the gate, still applies.
+The dispatch, reconstruction, replay and bound all use the same law. `Level`
+remains the cheaper choice when discharge is proportional to the opening.
+
+```json
+"law": {"kind": "gated_level", "rating": {
+  "setting_heights": {"x": [0, 1], "y": [0, 2]},
+  "gate_heights": [0, 2],
+  "ratings": [{"x": [100, 110], "y": [0, 80]}, {"x": [100, 106, 110], "y": [2, 10, 30]}]
+}}
+```
 
 `LevelFlowCurve::new(reference_levels, curves)` defines a passive signed channel
 response. Each curve maps upstream minus downstream level to discharge and
@@ -475,6 +546,13 @@ river junctions. They also apply to signed level-difference channels.
 `flow_change_cost`, or `Attribute::FlowChangeCost`, charges the absolute change
 in successive interval-average releases. It is currency per m³/s of change,
 charged once per change. It is not multiplied by interval duration.
+
+`flow_cost`, or `Attribute::FlowCost`, is a linear usage cost on released water
+in currency per (m³/s)·hour, as SHOP's `flow_cost_const`: an interval charges
+`cost · release · hours`, that is `cost / 3600` per m³. It applies to the reach
+entry flow, including natural inflow, and is not charged again at arrival.
+Signed channels cannot carry it. `ObjectiveComponents::river_usage_cost` reports
+it separately from change costs and release penalties.
 
 Set `minimum_on_flow: Some(q)` when a directed reach must carry either zero
 flow or at least `q` m³/s. The model uses the binary rows
@@ -590,8 +668,13 @@ A zero range therefore enforces a constant surface without changing the curve.
 
 `ScheduleCase.soft_constraints` declares targets whose deviations have a price
 and an explicit maximum. Reservoir storage or level is assessed at one control
-vertex. Unit or plant power and discharge are averaged over a specified window
-whose endpoints must lie on the control grid. Unequal interval durations retain
+vertex. Unit or plant power and discharge, and the observed flow of a named
+`FlowRequirement` (`SoftTarget::ObservedFlow`, for example a tunnel minimum
+flow with SHOP's `min_flow_penalty_cost`), are averaged over a specified window
+whose endpoints must lie on the control grid. Observed-flow deviations are
+priced per m³ like discharge. The requirement's own `min_flow` defaults to 0
+and stays hard; set a negative `min_flow` for a tunnel that may reverse.
+Unequal interval durations retain
 their weights. A window crossing the scheduling horizon is rejected; an
 assessment entirely outside the horizon is inactive.
 
@@ -665,5 +748,6 @@ the reserve calculation.
 operating interval. It also contains activated discharges by unit and
 hydraulic cell, minimum unserved MW and the capacity revenue and cost.
 `Controls::reserve_capacity` prescribes allocations for reconstruction.
+[Reserve products](reserves.md) maps FCR-N, FCR-D, aFRR and mFRR onto groups.
 Finer replay holds the allocation and recalculates the operating points at
 the replayed heads. The reserve qualification budgets persist at restart.

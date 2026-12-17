@@ -1,0 +1,197 @@
+{
+ "grid": [
+  0.0,
+  1.0,
+  2.0,
+  3.0,
+  4.0,
+  5.0,
+  6.0,
+  7.0,
+  8.0,
+  9.0,
+  10.0,
+  11.0,
+  12.0,
+  13.0,
+  14.0,
+  15.0,
+  16.0,
+  17.0,
+  18.0,
+  19.0,
+  20.0,
+  21.0,
+  22.0,
+  23.0,
+  24.0
+ ],
+ "prices": [
+  15.0,
+  15.852,
+  18.349,
+  22.322,
+  27.5,
+  33.53,
+  40.0,
+  46.47,
+  52.5,
+  57.678,
+  61.651,
+  64.148,
+  65.0,
+  64.148,
+  61.651,
+  57.678,
+  52.5,
+  46.47,
+  40.0,
+  33.53,
+  27.5,
+  22.322,
+  18.349,
+  15.852
+ ],
+ "commitment": {},
+ "operations": [],
+ "soft_constraints": [],
+ "reserve_groups": [],
+ "flow_requirements": [],
+ "transport_substeps": 1,
+ "system": {
+  "reservoirs": [
+   {
+    "name": "Upper",
+    "storage": {
+     "min": 1000000.0,
+     "max": 5000000.0
+    },
+    "initial_storage": 2500000.0,
+    "water_value": 0.006,
+    "level": {
+     "kind": "polynomial",
+     "reference_volume": 2500000.0,
+     "elevation": 320.0,
+     "slope": 2e-05,
+     "curvature": 0.0
+    }
+   },
+   {
+    "name": "Lower",
+    "storage": {
+     "min": 1000000.0,
+     "max": 8000000.0
+    },
+    "initial_storage": 5000000.0,
+    "water_value": 0.001,
+    "level": {
+     "kind": "polynomial",
+     "reference_volume": 5000000.0,
+     "elevation": 60.0,
+     "slope": 5e-06,
+     "curvature": 0.0
+    }
+   },
+   {
+    "name": "Basin",
+    "storage": {
+     "min": 0.0,
+     "max": 2000000.0
+    },
+    "initial_storage": 500000.0,
+    "water_value": 0.0012,
+    "level": {
+     "kind": "polynomial",
+     "reference_volume": 500000.0,
+     "elevation": 40.0,
+     "slope": 1e-05,
+     "curvature": 0.0
+    }
+   }
+  ],
+  "plants": [
+   {
+    "name": "Turbine station",
+    "source": "Upper",
+    "target": "Lower"
+   },
+   {
+    "name": "Pump station",
+    "source": "Lower",
+    "target": "Upper"
+   }
+  ],
+  "units": [
+   {
+    "name": "T1",
+    "plant": "Turbine station",
+    "flow": {
+     "min": 0.0,
+     "max": 30.0
+    },
+    "power": {
+     "min": 0.0,
+     "max": 80.0
+    },
+    "head": {
+     "min": 200.0,
+     "max": 320.0
+    },
+    "efficiency": {
+     "kind": "quadratic",
+     "peak": 0.9
+    }
+   },
+   {
+    "name": "P1",
+    "plant": "Pump station",
+    "flow": {
+     "min": 0.0,
+     "max": 20.0
+    },
+    "power": {
+     "min": 0.0,
+     "max": 80.0
+    },
+    "head": {
+     "min": 200.0,
+     "max": 320.0
+    },
+    "efficiency": {
+     "kind": "quadratic",
+     "peak": 0.88
+    },
+    "mode": "pump",
+    "motor_efficiency": 0.97
+   }
+  ],
+  "tunnels": [
+   {
+    "name": "Side gate",
+    "source": "Lower",
+    "target": "Basin",
+    "capacity": 15.0,
+    "loss_factor": 0.05,
+    "opening": 0.0,
+    "gate_positions": [
+     0.0,
+     0.5,
+     1.0
+    ]
+   }
+  ],
+  "commitment_exclusions": [
+   {
+    "name": "Reversible",
+    "groups": [
+     [
+      "T1"
+     ],
+     [
+      "P1"
+     ]
+    ]
+   }
+  ]
+ }
+}

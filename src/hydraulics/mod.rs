@@ -429,7 +429,8 @@ impl HydraulicStep<'_, '_> {
             let (a, b) = topology.tunnel_nodes[e];
             let q = x[tunnel + k] * self.scales[tunnel + k];
             f[tunnel + k] = if let Some(r) = self.resistance[k] {
-                (w.head[a] - w.head[b] - q * q.abs() * r) / self.rows[tunnel + k]
+                let drive = physics::mouth_drive(&s.tunnels[e], r, w.head[a], w.head[b]);
+                (drive - q * q.abs() * r) / self.rows[tunnel + k]
             } else {
                 q / self.rows[tunnel + k]
             };
@@ -450,6 +451,9 @@ impl HydraulicStep<'_, '_> {
                         - p.data.operating.river_inflow[e][j]),
                 ),
                 crate::RiverLaw::Level { curve } => machine::table_value(curve, h) * g,
+                crate::RiverLaw::GatedLevel { rating } => {
+                    rating.columns().extended_value(h, D::from(g))
+                }
                 crate::RiverLaw::Delta { curve, reference } => {
                     let target = s
                         .reservoirs
@@ -536,10 +540,9 @@ pub(crate) fn machine_head<D: DualNum<Primitive = f64> + Copy>(
     let total = topology.plant_units[plant]
         .iter()
         .fold(D::from(0.), |v, &g| v + flow[g]);
-    let tail = spec
-        .tailwater_curve
+    let tail = topology.tailwater[plant]
         .as_ref()
-        .map_or(D::from(0.), |c| machine::table_value(c, total));
+        .map_or(D::from(0.), |c| c.extended_value(total, head[b]));
     (head[a] - target - tail - flow[g] * flow[g] * unit.loss_factor) * unit.mode.power_sign()
 }
 
@@ -775,14 +778,15 @@ impl<'a> PressureSystems<'a> {
             for &e in &pressure.explicit_tunnels {
                 let opening = controls.tunnel_opening[e][j];
                 if opening > 0. {
-                    let resistance = p.data.operating.tunnels[e][j]
-                        .positions
-                        .iter()
-                        .find(|v| v.opening == opening)
-                        .unwrap()
-                        .resistance;
+                    let resistance =
+                        crate::operation::data::gate_resistance(&s.tunnels[e], opening);
                     let (a, b) = p.data.topology.tunnel_nodes[e];
-                    let dh = state.head[a] - state.head[b];
+                    let dh = physics::mouth_drive(
+                        &s.tunnels[e],
+                        resistance,
+                        state.head[a],
+                        state.head[b],
+                    );
                     // Invert R Q |Q| = Δh without clipping capacity or
                     // direction; operating-limit residuals test those bounds.
                     state.tunnel_flow[e] = dh.signum() * (dh.abs().sqrt() / resistance.sqrt());
@@ -879,16 +883,8 @@ fn hydraulic_step_in_domain(
         .tunnels
         .iter()
         .map(|&e| {
-            let row = &p.data.operating.tunnels[e];
             let a = controls.tunnel_opening[e][j];
-            (a > 0.).then(|| {
-                row[j]
-                    .positions
-                    .iter()
-                    .find(|v| v.opening == a)
-                    .unwrap()
-                    .resistance
-            })
+            (a > 0.).then(|| crate::operation::data::gate_resistance(&s.tunnels[e], a))
         })
         .collect();
     let mut x = Vec::new();
@@ -927,8 +923,13 @@ fn hydraulic_step_in_domain(
         let (a, b) = topology.tunnel_nodes[e];
         let scale = s.tunnels[e].capacity.max(1.);
         let q = resistance[k].map_or(0., |r| {
-            let dh = head[a] - head[b];
-            let physical = dh.signum() * (dh.abs() / r).sqrt();
+            let dh = physics::mouth_drive(&s.tunnels[e], r, head[a], head[b]);
+            // An ideal link takes its flow from conservation; start at rest.
+            let physical = if r > 0. {
+                dh.signum() * (dh.abs() / r).sqrt()
+            } else {
+                0.
+            };
             reference.map_or(physical, |v| {
                 let q = v.tunnel_flow[e];
                 if q.signum() == dh.signum() && q != 0. {

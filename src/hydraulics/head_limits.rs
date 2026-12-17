@@ -367,8 +367,9 @@ impl HeadEnvelope {
                     )
                 }
                 UnitMode::Pump => {
-                    let up = self.power.max * u.motor_efficiency;
-                    let down = self.power.min * u.motor_efficiency;
+                    let shaft = |p: f64| p * super::machine::motor_efficiency(u, p);
+                    let up = shaft(self.power.max);
+                    let down = shaft(self.power.min);
                     let (_, maximum, _, at_max) = cubic_range(
                         [
                             -e[0] * up,

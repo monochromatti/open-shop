@@ -27,6 +27,33 @@ pub(crate) const HEAD_SCALE: f64 = 100.;
 // Applied after scaling, on nonlinear equalities only.
 const EQUATION_RADIUS: f64 = 1e-9;
 
+/// The driving head of `physics::mouth_drive` in exact positive-part form:
+/// `max(H, z) = z + [H − z]₊`, and `clamp(Δ, −R W_b², R W_a²)` with
+/// `R W² = R C² [H − z]₊³`. `resistance` is the expression `R`.
+fn mouth_drop<'m>(
+    tunnel: &crate::Tunnel,
+    resistance: Expr<'m>,
+    ha: Expr<'m>,
+    hb: Expr<'m>,
+    zero: Expr<'m>,
+) -> Expr<'m> {
+    let end = |h: Expr<'m>, mouth: Option<crate::TunnelMouth>| {
+        mouth.map_or(h, |m| zero + m.elevation + positive(h - m.elevation))
+    };
+    let mut drive = end(ha, tunnel.source_mouth) - end(hb, tunnel.target_mouth);
+    if let Some(m) = tunnel.source_mouth {
+        let depth = positive(ha - m.elevation);
+        let high = resistance * depth * depth * depth * m.weir_coefficient.powi(2);
+        drive = drive - positive(drive - high);
+    }
+    if let Some(m) = tunnel.target_mouth {
+        let depth = positive(hb - m.elevation);
+        let low = -(resistance * depth * depth * depth * m.weir_coefficient.powi(2));
+        drive = drive + positive(low - drive);
+    }
+    drive
+}
+
 fn equation(model: &Model, residual: Expr<'_>) {
     constraint!(model, -EQUATION_RADIUS <= residual <= EQUATION_RADIUS);
 }
@@ -267,6 +294,18 @@ impl<'m> Network<'_, 'm> {
             .map(|interval| interval.positions.len())
             .sum();
         variable!(model, gate_choice[k in 0..count], Bin);
+        let continuous: usize = problem
+            .data
+            .operating
+            .tunnels
+            .iter()
+            .flatten()
+            .flat_map(|interval| &interval.positions)
+            .filter(|p| p.continuous())
+            .count();
+        variable!(model, gate_b[k in 0..continuous]);
+        variable!(model, gate_r[k in 0..continuous]);
+        let next_continuous = std::cell::Cell::new(0);
         let mut gate_on = Vec::new();
         let mut openings = Vec::new();
         let mut next = 0;
@@ -277,15 +316,36 @@ impl<'m> Network<'_, 'm> {
             let mut on = Vec::new();
             let mut row = Vec::new();
             let mut previous = self.zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
+            // A continuous open range has position b and resistance r with
+            // the exact link R(b) = r: L / b = r, or L + G(b) = r.
+            let gate_law = |gate: &crate::operation::data::TunnelPosition| -> Result<(Expr<'m>, Expr<'m>), Error> {
+                if !gate.continuous() {
+                    return Ok((self.zero + gate.opening, self.zero + gate.resistance));
+                }
+                let k = next_continuous.replace(next_continuous.get() + 1);
+                let (b, r) = (gate_b[[k]], gate_r[[k]]);
+                model.set_bounds(b, gate.range.min, gate.range.max)?;
+                model.set_bounds(r, gate.resistance, gate.resistance_max)?;
+                match &tunnel.gate_loss_factor_curve {
+                    None => equation(model, (r * b - tunnel.loss_factor).into()),
+                    Some(curve) => equation(
+                        model,
+                        r - tunnel.loss_factor
+                            - curves::table(b.into(), gate.range, curve, self.zero),
+                    ),
+                }
+                Ok((b.into(), r.into()))
+            };
             for (j, interval) in intervals.iter().enumerate() {
                 let mut open = self.zero;
                 let mut resistance = self.zero;
                 let mut opening = self.zero;
                 if let [gate] = interval.positions.as_slice() {
-                    opening = opening + gate.opening;
+                    let (b, r) = gate_law(gate)?;
+                    opening = opening + b;
                     if gate.opening > 0. {
                         open = open + 1.;
-                        resistance = resistance + gate.resistance;
+                        resistance = resistance + r;
                     }
                 } else {
                     let mut total = self.zero;
@@ -293,10 +353,11 @@ impl<'m> Network<'_, 'm> {
                         let w = gate_choice[[next]];
                         next += 1;
                         total = total + w;
-                        opening = opening + w * gate.opening;
+                        let (b, r) = gate_law(gate)?;
+                        opening = opening + w * b;
                         if gate.opening > 0. {
                             open = open + w;
-                            resistance = resistance + w * gate.resistance;
+                            resistance = resistance + w * r;
                         }
                     }
                     constraint!(model, total == 1.);
@@ -312,7 +373,8 @@ impl<'m> Network<'_, 'm> {
                     let q = self.tunnel[e][t] / scale;
                     constraint!(model, q <= open * (interval.capacity / scale));
                     constraint!(model, -q <= open * (interval.capacity / scale));
-                    let drop = (head[a][t] - head[b][t]) / HEAD_SCALE;
+                    let drop = mouth_drop(tunnel, resistance, head[a][t], head[b][t], self.zero)
+                        / HEAD_SCALE;
                     let signed_square = q * q.abs();
                     equation(
                         model,
@@ -403,9 +465,31 @@ impl<'m> Network<'_, 'm> {
                         .iter()
                         .map(|&g| problem.data.operating.units[g][j].flow.max)
                         .sum();
-                    let tail = plant.tailwater_curve.as_ref().map_or(self.zero, |curve| {
-                        curves::table(total, Bounds::new(0., cap), curve, self.zero)
-                    });
+                    let tail = problem.data.topology.tailwater[plant_id].as_ref().map_or(
+                        self.zero,
+                        |curve| {
+                            let levels = curve.reference_levels();
+                            let column = |c: usize| {
+                                curves::table(
+                                    total,
+                                    Bounds::new(0., cap),
+                                    &curve.curves()[c],
+                                    self.zero,
+                                )
+                            };
+                            if levels.len() == 1 {
+                                return column(0);
+                            }
+                            // Hold the nearest loss curve outside the tabulated levels.
+                            let (vl, vu) = (levels[0], *levels.last().unwrap());
+                            let z = head[target][t];
+                            let clamped = self.zero + vl + positive(z - vl) - positive(z - vu);
+                            let domain = problem.node_head_bounds(target, j);
+                            let domain =
+                                Bounds::new(domain.min.clamp(vl, vu), domain.max.clamp(vl, vu));
+                            curves::interpolate_columns(clamped, domain, levels, column)
+                        },
+                    );
                     let outlet = plant.outlet_head_floor.map_or(head[target][t], |floor| {
                         self.zero + floor + positive(head[target][t] - floor)
                     });
@@ -537,10 +621,18 @@ impl<'m> Network<'_, 'm> {
                             constraint!(model, hydraulic >= 0.);
                         }
                         if unit.mode == UnitMode::Pump {
-                            equation(
-                                model,
-                                (p / pscale) * eta_var * unit.motor_efficiency - hydraulic,
+                            let motor = unit.generator_efficiency_curve.as_ref().map_or(
+                                self.zero + unit.motor_efficiency,
+                                |curve| {
+                                    curves::table(
+                                        p,
+                                        Bounds::new(0., limits.power.max),
+                                        curve,
+                                        self.zero,
+                                    )
+                                },
                             );
+                            equation(model, (p / pscale) * eta_var * motor - hydraulic);
                         } else {
                             let electrical = unit.generator_efficiency_curve.as_ref().map_or(
                                 self.zero + 1.,
@@ -619,6 +711,16 @@ impl<'m> Network<'_, 'm> {
                         (gate * net).into()
                     }
                     RiverLaw::Level { curve } => curves::table(h, domain, curve, self.zero) * gate,
+                    RiverLaw::GatedLevel { rating } => {
+                        let columns = rating.columns();
+                        let setting = problem.data.operating.river_gate[r][j];
+                        curves::interpolate_columns(
+                            self.zero + gate,
+                            setting,
+                            columns.reference_levels(),
+                            |c| curves::table(h, domain, &columns.curves()[c], self.zero),
+                        )
+                    }
                     RiverLaw::Delta { curve, reference } => {
                         let target = s
                             .reservoirs
@@ -844,6 +946,7 @@ impl<'m> Network<'_, 'm> {
             target_levels,
             &mesh.means(self.power, self.zero)?,
             &mesh.means(self.flow, self.zero)?,
+            &problem.observations.observed(self.columns, self.zero),
             self.zero,
         )?;
         Ok(river_cost + target_cost)

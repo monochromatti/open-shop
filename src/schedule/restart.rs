@@ -326,6 +326,11 @@ fn assessment_window(target: &SoftTarget) -> (f64, f64) {
             start_time,
             end_time,
             ..
+        }
+        | SoftTarget::ObservedFlow {
+            start_time,
+            end_time,
+            ..
         } => (*start_time, *end_time),
     }
 }

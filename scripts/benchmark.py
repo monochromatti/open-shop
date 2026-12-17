@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Compare release schedule binaries on identical cold starts, one at a time."""
+"""Compare release schedule binaries on identical cold starts, one at a time.
+
+Each record has an `outcome`: `expired_unverified` (no schedule returned),
+`replay_failure` (a schedule that fails validation or finer replay),
+`verified` (schedule binaries, no bound), and with `--gap` for bounded
+binaries such as the `check_gap` example `verified_on_target` or
+`verified_outside_gap`. A bounded run that fails before solving is `error`.
+"""
 
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -29,22 +37,62 @@ def cascade(hours, distributed):
     return case
 
 
-def measure(binary, case, seconds, output):
-    started = time.monotonic()
-    with output.open("wb") as out, output.with_suffix(".log").open("wb") as err:
-        result = subprocess.run([binary, case, str(seconds)], stdout=out, stderr=err)
-    elapsed = time.monotonic() - started
-    schedule = json.loads(output.read_text()) if result.returncode == 0 else {}
+def classify(schedule):
+    """Outcome of a `schedule` run from its JSON output (empty if none)."""
+    if not schedule:
+        return "expired_unverified"
     error = (schedule.get("time_error") or {}).get("normalized_max")
-    verified = (
-        schedule.get("validation", {}).get("feasible", False)
-        and error is not None and error <= 1
+    feasible = schedule.get("validation", {}).get("feasible", False)
+    return "verified" if feasible and error is not None and error <= 1 else "replay_failure"
+
+
+def parse_bounded(text, exit_code):
+    """Fields of a `check_gap` summary line. Its exit code decides the gap
+    outcome, since the printed gap is rounded."""
+    fields = dict(re.findall(r"(\w+)=(\S+)", text))
+    number = lambda key: (
+        None if fields.get(key, "none") == "none" else float(fields[key].rstrip("%s"))
     )
-    return {
-        "case": case.name, "binary": str(binary), "output": str(output),
-        "seconds": elapsed, "exit": result.returncode, "verified": verified,
-        "normalized_error": error, "objective": schedule["objective"] if verified else None,
+    gap = number("gap")
+    record = {
+        "objective": number("objective"), "upper_bound": number("upper"),
+        "relative_gap": None if gap is None else gap / 100,
+        "first_verified_seconds": number("first_verified"),
     }
+    if not fields:
+        record["outcome"] = "error"
+    elif record["objective"] is None:
+        record["outcome"] = "expired_unverified"
+    elif exit_code == 0:
+        record["outcome"] = "verified_on_target"
+    else:
+        record["outcome"] = "verified_outside_gap"
+    return record
+
+
+def measure(binary, case, seconds, output, gap=None):
+    started = time.monotonic()
+    command = [binary, case, str(seconds)]
+    if gap is not None:
+        command = [binary, case, "cold", str(seconds), str(gap)]
+    with output.open("wb") as out, output.with_suffix(".log").open("wb") as err:
+        result = subprocess.run(command, stdout=out, stderr=err)
+    elapsed = time.monotonic() - started
+    record = {
+        "case": case.name, "binary": str(binary), "output": str(output),
+        "seconds": elapsed, "exit": result.returncode,
+    }
+    if gap is not None:
+        record.update(parse_bounded(output.read_text(), result.returncode))
+        return record
+    try:
+        schedule = json.loads(output.read_text())
+    except ValueError:
+        schedule = {}
+    record["outcome"] = classify(schedule)
+    record["normalized_error"] = (schedule.get("time_error") or {}).get("normalized_max")
+    record["objective"] = schedule.get("objective") if record["outcome"] == "verified" else None
+    return record
 
 
 def main():
@@ -55,9 +103,13 @@ def main():
     parser.add_argument("--hours", nargs="*", type=int, default=[24, 168, 336])
     parser.add_argument("--seconds", type=float, default=30)
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--gap", type=float, help="run bounded binaries (check_gap) to this relative gap")
+    parser.add_argument("--fixtures", action="store_true", help="add examples/data/parity cases")
     args = parser.parse_args()
     args.output.mkdir(parents=True)
     cases = list(args.input)
+    if args.fixtures:
+        cases += sorted((Path(__file__).resolve().parents[1] / "examples/data/parity").glob("*.json"))
     for hours in args.hours:
         for kind in ("fixed", "distributed"):
             path = args.output / f"{kind}-{hours}.json"
@@ -67,8 +119,9 @@ def main():
     for trial in range(args.repeat):
         for i, case in enumerate(cases):
             for j, binary in binaries:
-                output = args.output / f"schedule-{trial}-{i}-{j}.json"
-                record = measure(binary.resolve(), case, args.seconds, output)
+                suffix = "txt" if args.gap is not None else "json"
+                output = args.output / f"run-{trial}-{i}-{j}.{suffix}"
+                record = measure(binary.resolve(), case, args.seconds, output, args.gap)
                 print(json.dumps(record), flush=True)
         binaries.reverse()
 

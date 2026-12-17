@@ -41,6 +41,13 @@ pub enum SoftTarget {
         start_time: f64,
         end_time: f64,
     },
+    /// Window average of a named `FlowRequirement` observation, m³/s, for
+    /// example a tunnel minimum flow. Deviations are priced by volume.
+    ObservedFlow {
+        requirement: String,
+        start_time: f64,
+        end_time: f64,
+    },
 }
 
 /// One nominal bound and the largest permitted deviation, in physical units.
@@ -167,9 +174,9 @@ impl crate::PreparedProblem<'_> {
                     SoftTarget::UnitPower { .. } | SoftTarget::PlantPower { .. } => {
                         ("MW", "currency/MWh")
                     }
-                    SoftTarget::UnitDischarge { .. } | SoftTarget::PlantDischarge { .. } => {
-                        ("m³/s", "currency/m³")
-                    }
+                    SoftTarget::UnitDischarge { .. }
+                    | SoftTarget::PlantDischarge { .. }
+                    | SoftTarget::ObservedFlow { .. } => ("m³/s", "currency/m³"),
                 };
                 TargetPenalty {
                     rule: rule.clone(),
@@ -275,6 +282,10 @@ pub(crate) enum Target {
         weights: Vec<(usize, f64)>,
         power: bool,
     },
+    Observed {
+        requirement: usize,
+        weights: Vec<(usize, f64)>,
+    },
 }
 impl Target {
     fn value<D: Copy + Add<Output = D> + Mul<f64, Output = D>>(
@@ -283,9 +294,16 @@ impl Target {
         level: &[Vec<D>],
         power: &[Vec<D>],
         flow: &[Vec<D>],
+        observed: &[Vec<D>],
         zero: D,
     ) -> D {
         match self {
+            Self::Observed {
+                requirement,
+                weights,
+            } => weights
+                .iter()
+                .fold(zero, |sum, &(t, w)| sum + observed[*requirement][t] * w),
             Self::Storage(r, k) => storage[*r][*k],
             Self::Level(r, k) => level[*r][*k],
             Self::Output {
@@ -463,6 +481,40 @@ impl SoftLimits {
                     };
                     (target, 100., duration * if power { 1. } else { 3600. })
                 }
+                SoftTarget::ObservedFlow {
+                    requirement,
+                    start_time: a,
+                    end_time: b,
+                } => {
+                    let i = case
+                        .flow_requirements
+                        .iter()
+                        .position(|r| r.name == *requirement)
+                        .ok_or_else(|| invalid("unknown flow requirement"))?;
+                    let duration = b - a;
+                    if !a.is_finite() || !b.is_finite() || !duration.is_finite() || duration <= 0. {
+                        return Err(invalid(
+                            "flow assessment requires a finite positive time window",
+                        ));
+                    }
+                    let target = if *b <= start || *a >= end {
+                        None
+                    } else {
+                        let edge = |time: &f64| {
+                            case.grid.iter().position(|t| t == time).ok_or_else(|| {
+                                invalid("control grid must include assessment window edges")
+                            })
+                        };
+                        let (lo, hi) = (edge(a)?, edge(b)?);
+                        Some(Target::Observed {
+                            requirement: i,
+                            weights: (lo..hi)
+                                .map(|t| (t, (case.grid[t + 1] - case.grid[t]) / duration))
+                                .collect(),
+                        })
+                    };
+                    (target, 100., duration * 3600.)
+                }
             };
             if !factor.is_finite()
                 || rule.lower.into_iter().chain(rule.upper).any(|b| {
@@ -490,6 +542,7 @@ impl SoftLimits {
             .iter()
             .any(|l| matches!(l.target, Some(Target::Level(r, _)) if r == reservoir))
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn constrain<'a>(
         &self,
         model: &'a oximo::Model,
@@ -497,6 +550,7 @@ impl SoftLimits {
         level: &[Vec<oximo::expr::Expr<'a>>],
         power: &[Vec<oximo::expr::Expr<'a>>],
         flow: &[Vec<oximo::expr::Expr<'a>>],
+        observed: &[Vec<oximo::expr::Expr<'a>>],
         zero: oximo::expr::Expr<'a>,
     ) -> Result<oximo::expr::Expr<'a>, Error> {
         use oximo::prelude::*;
@@ -514,7 +568,8 @@ impl SoftLimits {
                 };
                 model.set_bounds(slack[[k, side]], 0., allowance / limit.scale)?;
                 if let (Some(target), Some(bound)) = (&limit.target, bound) {
-                    let value = target.value(storage, level, power, flow, zero) / limit.scale;
+                    let value =
+                        target.value(storage, level, power, flow, observed, zero) / limit.scale;
                     if side == 0 {
                         constraint!(model, value + slack[[k, side]] >= bound.value / limit.scale);
                     } else {
@@ -532,6 +587,7 @@ impl SoftLimits {
         storage: &[Vec<f64>],
         power: &[Vec<f64>],
         flow: &[Vec<f64>],
+        observed: &[Vec<f64>],
     ) -> (Vec<SoftSlack>, f64, f64) {
         if self.limits.is_empty() {
             return (vec![], 0., 0.);
@@ -552,7 +608,7 @@ impl SoftLimits {
                 let value = l
                     .target
                     .as_ref()
-                    .map(|t| t.value(storage, &levels, power, flow, 0.));
+                    .map(|t| t.value(storage, &levels, power, flow, observed, 0.));
                 let lower = value
                     .zip(l.lower)
                     .map_or(0., |(v, b)| (b.value - v).max(0.));

@@ -241,6 +241,11 @@ pub struct Tunnel {
     pub opening: f64,
     #[serde(default)]
     pub gate_positions: Vec<f64>,
+    /// Continuously adjustable open range `[min, max]` with `min > 0`, chosen
+    /// per control interval and held over hydraulic steps. `gate_positions`
+    /// may then list only `0`, which permits exact closure.
+    #[serde(default)]
+    pub continuous_opening: Option<Bounds>,
     #[serde(default)]
     pub initial_opening: Option<f64>,
     #[serde(default)]
@@ -248,6 +253,24 @@ pub struct Tunnel {
     /// Additional signed-flow resistance as a function of gate position.
     #[serde(default)]
     pub gate_loss_factor_curve: Option<crate::TableCurve>,
+    /// Mouth at the source end; without it the end is always submerged.
+    #[serde(default)]
+    pub source_mouth: Option<TunnelMouth>,
+    /// Mouth at the target end; without it the end is always submerged.
+    #[serde(default)]
+    pub target_mouth: Option<TunnelMouth>,
+}
+
+/// A tunnel mouth at `elevation` (m). Below its water level the mouth is
+/// submerged; above, a receiving mouth discharges freely at `elevation` and a
+/// supplying mouth draws through an inlet weir, `|Q| ≤ C [H − elevation]₊^{3/2}`
+/// with `weir_coefficient` C in m^{3/2}/s (for a rectangular crest of width W,
+/// C ≈ 1.7 W).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelMouth {
+    pub elevation: f64,
+    pub weir_coefficient: f64,
 }
 
 impl Tunnel {
@@ -266,10 +289,13 @@ impl Tunnel {
             loss_factor,
             opening: 1.,
             gate_positions: vec![],
+            continuous_opening: None,
             initial_opening: None,
             gate_adjustment_cost: 0.,
             gate_loss_factor_curve: None,
             discharge_river: None,
+            source_mouth: None,
+            target_mouth: None,
         }
     }
 }
@@ -396,6 +422,10 @@ pub struct Plant {
     pub power_max: Option<f64>,
     #[serde(default)]
     pub tailwater_curve: Option<crate::TableCurve>,
+    /// Tailrace loss by total discharge and receiving level; replaces
+    /// `tailwater_curve` when the loss also depends on the downstream level.
+    #[serde(default)]
+    pub tailrace_loss: Option<TailraceLoss>,
     #[serde(default)]
     pub outlet_head_floor: Option<f64>,
     /// Reservoir/boundary references before hydraulic losses; defaults to plant endpoints.
@@ -422,6 +452,7 @@ impl Plant {
             power_min: 0.,
             power_max: None,
             tailwater_curve: None,
+            tailrace_loss: None,
             outlet_head_floor: None,
             gross_head_source: None,
             gross_head_target: None,
@@ -429,6 +460,72 @@ impl Plant {
         }
     }
 }
+/// Common tailrace head loss `L(Q, z)` in m, from total plant discharge `Q`
+/// (m³/s) and receiving water level `z` (m). `curves[i]` gives the loss at
+/// `receiving_levels[i]`; the loss is linear in `z` between those levels and
+/// holds the nearest curve outside them. The receiving level is the raw
+/// downstream head, before any `outlet_head_floor`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "TailraceLossData", into = "TailraceLossData")]
+pub struct TailraceLoss {
+    data: TailraceLossData,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TailraceLossData {
+    receiving_levels: Vec<f64>,
+    curves: Vec<crate::TableCurve>,
+}
+impl From<TailraceLoss> for TailraceLossData {
+    fn from(t: TailraceLoss) -> Self {
+        t.data
+    }
+}
+impl TryFrom<TailraceLossData> for TailraceLoss {
+    type Error = Error;
+    fn try_from(d: TailraceLossData) -> Result<Self, Error> {
+        Self::new(d.receiving_levels, d.curves)
+    }
+}
+impl TailraceLoss {
+    pub fn new(receiving_levels: Vec<f64>, curves: Vec<crate::TableCurve>) -> Result<Self, Error> {
+        if receiving_levels.is_empty()
+            || receiving_levels.len() != curves.len()
+            || !receiving_levels.iter().all(|v| v.is_finite())
+            || !receiving_levels.windows(2).all(|w| w[1] > w[0])
+            || curves.iter().any(|c| {
+                c.coordinates()[0] != 0.
+                    || c.values().iter().any(|x| *x < 0.)
+                    || c.values().windows(2).any(|w| w[1] < w[0])
+            })
+        {
+            return Err(Error::Input(
+                "tailrace loss needs ordered finite receiving levels and nonnegative, nondecreasing loss curves from zero discharge".into(),
+            ));
+        }
+        Ok(Self {
+            data: TailraceLossData {
+                receiving_levels,
+                curves,
+            },
+        })
+    }
+    pub fn receiving_levels(&self) -> &[f64] {
+        &self.data.receiving_levels
+    }
+    pub fn curves(&self) -> &[crate::TableCurve] {
+        &self.data.curves
+    }
+    /// Loss in m; discharge must lie in the domain of the curves interpolated
+    /// at this receiving level.
+    pub fn value(&self, discharge: f64, receiving_level: f64) -> Result<f64, Error> {
+        self.family().value(discharge, receiving_level)
+    }
+    pub(crate) fn family(&self) -> crate::LevelFlowCurve {
+        crate::LevelFlowCurve::family(self.data.receiving_levels.clone(), self.data.curves.clone())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitmentExclusion {
@@ -524,9 +621,11 @@ impl Unit {
         }
         let hydraulic = 0.00981 * flow * head;
         match self.mode {
-            UnitMode::Pump => Ok(hydraulic / (eta * self.motor_efficiency)),
+            UnitMode::Pump => crate::hydraulics::machine::motor_input(self, hydraulic / eta),
             UnitMode::Generate => match &self.generator_efficiency_curve {
-                Some(c) => crate::hydraulics::machine::electrical_power(c, hydraulic * eta),
+                Some(c) => {
+                    crate::hydraulics::machine::electrical_power(c, self.power, hydraulic * eta)
+                }
                 None => Ok(hydraulic * eta),
             },
         }
@@ -542,12 +641,14 @@ impl Unit {
         };
         let hydraulic = 0.00981 * flow * head;
         match self.mode {
-            UnitMode::Pump => hydraulic / (eta * self.motor_efficiency),
+            UnitMode::Pump => {
+                crate::hydraulics::machine::motor_input(self, hydraulic / eta).unwrap_or(f64::NAN)
+            }
             UnitMode::Generate => {
                 self.generator_efficiency_curve
                     .as_ref()
                     .map_or(hydraulic * eta, |c| {
-                        crate::hydraulics::machine::electrical_power(c, hydraulic * eta)
+                        crate::hydraulics::machine::electrical_power(c, self.power, hydraulic * eta)
                             .unwrap_or(f64::NAN)
                     })
             }

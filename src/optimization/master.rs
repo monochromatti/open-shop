@@ -311,10 +311,10 @@ impl<'m> Master<'m> {
                         if gate.opening == 0. {
                             Bounds::new(0., 0.)
                         } else {
-                            crate::hydraulics::physics::tunnel_discharge_bounds(
+                            gate.discharge_bounds(
+                                &problem.case().system.tunnels[e],
                                 source,
                                 target,
-                                gate.resistance,
                                 capacity,
                             )
                         }

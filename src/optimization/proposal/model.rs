@@ -33,7 +33,7 @@
 use super::{DiscreteControls, Proposal};
 use crate::{
     Bounds, Error, PreparedProblem, ReferenceLevel, RiverLaw, UnitMode,
-    hydraulics::{machine, physics},
+    hydraulics::machine,
     optimization::{master::Master, nlp::linear_expression},
 };
 use oximo::{expr::VarId, prelude::*};
@@ -142,7 +142,12 @@ impl<'m> ProposalModel<'m> {
             .interlocks
             .constrain(m, &units.on, &gates.open, f.zero, nt);
         let mut revenue = estimate + generation.value
-            - f.soft_limits(&master.storage, &generation.power, &generation.flow)?;
+            - f.soft_limits(
+                &master.storage,
+                &generation.power,
+                &generation.flow,
+                &problem.observations.observed(columns, f.zero),
+            )?;
         for assignment in excluded {
             f.exclude(assignment, &master.on, &gates.weights, &river_state);
         }
@@ -366,10 +371,10 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let (mut lower, mut upper) = (zero, zero);
                 for (&selected, law) in weights.iter().zip(&interval.positions) {
                     if law.opening > 0. {
-                        let flows = physics::tunnel_discharge_bounds(
+                        let flows = law.discharge_bounds(
+                            &problem.case().system.tunnels[e],
                             heads.0,
                             heads.1,
-                            law.resistance,
                             Bounds::new(lower_capacity, interval.capacity),
                         );
                         lower = lower + selected * (flows.min / scale);
@@ -454,6 +459,15 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         zero + d.value
                             + (h - other - (h0 - other0)) * d.gradient[0]
                             + (level - level0) * d.gradient[1]
+                    }
+                    RiverLaw::GatedLevel { rating } => {
+                        let opening0 = self
+                            .previous
+                            .map_or((gate.min + gate.max) / 2., |p| p.river_opening[e][t]);
+                        let d = rating.columns().data(h0, opening0);
+                        zero + d.value
+                            + (h - h0) * d.gradient[0]
+                            + (opening[[k, t]] - opening0) * d.gradient[1]
                     }
                     law => {
                         let full = law.outlet_flow(
@@ -568,14 +582,11 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             })
                     })
                     .sum::<f64>();
-                let outlet = self
-                    .previous
-                    .map_or(initial[b], |p| p.head[b][t])
-                    .max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
-                let tailwater = plant
-                    .tailwater_curve
+                let receiving = self.previous.map_or(initial[b], |p| p.head[b][t]);
+                let outlet = receiving.max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
+                let tailwater = topology.tailwater[topology.unit_plants[g]]
                     .as_ref()
-                    .map_or(0., |c| c.extended_value(total_flow));
+                    .map_or(0., |c| c.extended_value(total_flow, receiving));
                 let q0 = self
                     .previous
                     .map_or((unit.flow.min + unit.flow.max) / 2., |p| p.flow[g][t])
@@ -587,14 +598,14 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     * unit.mode.power_sign())
                 .clamp(unit.head.min, unit.head.max);
                 let eta = machine::hydraulic_efficiency(unit, q0, head);
+                let p0 = reference
+                    .power
+                    .as_ref()
+                    .map_or((unit.power.min + unit.power.max) / 2., |p| p[g][t])
+                    .clamp(unit.power.min, unit.power.max);
                 let conversion = match unit.mode {
-                    UnitMode::Pump => 0.00981 * head / (eta * unit.motor_efficiency),
+                    UnitMode::Pump => 0.00981 * head / (eta * machine::motor_efficiency(unit, p0)),
                     UnitMode::Generate => {
-                        let p0 = reference
-                            .power
-                            .as_ref()
-                            .map_or((unit.power.min + unit.power.max) / 2., |p| p[g][t])
-                            .clamp(unit.power.min, unit.power.max);
                         let electrical = unit
                             .generator_efficiency_curve
                             .as_ref()
@@ -681,6 +692,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         storage: &Matrix<'m>,
         power: &Rows<'m>,
         flow: &Rows<'m>,
+        observed: &Rows<'m>,
     ) -> Result<Expr<'m>, Error> {
         let case = self.problem.case();
         if case.soft_constraints.is_empty() {
@@ -715,7 +727,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         self.problem
             .data
             .soft_limits
-            .constrain(self.m, &volumes, &levels, power, flow, self.zero)
+            .constrain(self.m, &volumes, &levels, power, flow, observed, self.zero)
     }
 
     /// No-good cut: the Hamming distance to an excluded assignment is at least one.

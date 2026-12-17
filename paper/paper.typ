@@ -55,7 +55,7 @@ storage evolves over time. Tunnel inertia and water hammer are excluded.
 Discharge and travel-time response curves describe the rivers, without
 solving river momentum equations during scheduling. We do
 not include stochastic decisions. Pumps use supplied hydraulic
-efficiency functions and constant motor efficiency; generating and pumping
+efficiency functions and constant or tabulated motor efficiency; generating and pumping
 modes retain separate positive flow and power magnitudes.
 The reserve capacity model
 below does not simulate hydraulic activation across the watercourse.
@@ -247,11 +247,32 @@ $ H_(v t) - H_(w t) = K_e (b_(e t)) Q_(e t) abs(Q_(e t)), \
     R_e + G_e (b) & "with a supplied gate-loss curve".
   ) $ <eq:tunnel>
 
-The tunnel resistance $R_e>0$ and additional gate resistance $G_e>=0$ have
-units $"s"^2/"m"^5$. Positive $Q$ requires $H_v>H_w$, and negative $Q$
+The tunnel resistance $R_e>=0$ and additional gate resistance $G_e>=0$ have
+units $"s"^2/"m"^5$. With $K_e=0$ an open link is ideal: @eq:tunnel equates
+the end heads and junction conservation determines $Q_e$. Ideal links are
+admitted only as trees through pressure junctions with at most one fixed-head
+node, where that flow is unique; loops of ideal links are rejected. For $K_e>0$, positive $Q$ requires $H_v>H_w$, and negative $Q$
 requires $H_v<H_w$. In either direction, friction dissipates energy with a
 loss proportional to $Q^2$. Flows through branches and loops follow from
 these head equations and the junction balances.
+
+A continuous gate chooses $b_(e t) in [underline(b)_e, overline(b)_e]$ with
+$underline(b)_e>0$ when open, or $b_(e t)=0$ exactly if closure is listed. The
+open position enters @eq:tunnel directly, so dispatch solves
+$H_v-H_w=K_e (b) Q abs(Q)$ with $b$ as a variable. A linear proposal uses the
+flow range over the resistance extremes
+$[min_b K_e (b), max_b K_e (b)]$, and the global model keeps $b$ and
+$r=K_e (b)$ with the exact link $r b=R_e$ or $r=R_e+G_e (b)$.
+
+Tunnel mouths at elevations $z_v, z_w$ make the ends act at
+$E=max(H, z)$, and a supplying mouth with weir coefficient $c^"weir"$ admits at most
+$W=c^"weir" [H-z]_+^(3/2)$. An open tunnel with mouths then satisfies
+
+$ K_e Q abs(Q) = "clamp"(E_v - E_w, -K_e W_w^2, K_e W_v^2). $ <eq:mouths>
+
+The right side is continuous in both heads, zero for a dry supplying mouth,
+and equal to @eq:tunnel when both ends are submerged and the weirs do not bind.
+The global model writes the maxima and the clamp with exact positive parts.
 
 A closed gate permits a head difference while stopping flow:
 
@@ -288,12 +309,16 @@ $sigma_p=1$ for generation and $sigma_p=-1$ for pumping:
 
 $ h_(p t) = sigma_p (H_("source"(p),t)
   - max{H_("target"(p),t), h_p^"floor"}
-  - T_p (q_(p t))). $ <eq:nethead>
+  - T_p (q_(p t), H_("target"(p),t))). $ <eq:nethead>
 
 The target head is the outlet reference in @fig:network. If an outlet-level
 floor is specified, the maximum in @eq:nethead enforces it. Otherwise we use
 the target head alone. Total plant discharge raises the tailwater by
-$T_p (q_(p t))>=0$. We model shared penstocks as tunnels, whose friction
+$T_p (q_(p t), z)>=0$, nondecreasing in discharge. The loss may also depend on
+the raw receiving level $z=H_("target"(p),t)$: tabulated curves
+$T_p (dot, z_i)$ at levels $z_1<dots.c<z_m$ are interpolated linearly in $z$
+and the nearest curve holds outside $[z_1, z_m]$. A single curve is the
+flow-only case. We model shared penstocks as tunnels, whose friction
 loss depends on the combined discharge of the units they supply. For pumping,
 @eq:nethead is destination head minus intake head plus the path loss.
 
@@ -322,20 +347,26 @@ $ P_(g t) = gamma q_(g t) h_(p t)
   eta_g (q_(g t), h_(p t)) e_g (P_(g t)). $ <eq:power>
 
 For a pump, the hydraulic work is supplied by consumed electrical power.
-With constant motor efficiency $e_g^"motor" in (0,1]$, the equation is
+With motor efficiency $e_g^"motor" (P) in (0,1]$, either constant or a
+piecewise-linear table over electrical input $P$ (MW), the equation is
 
-$ P_(g t) eta_g(q_(g t),h_(p t)) e_g^"motor"
+$ P_(g t) eta_g(q_(g t),h_(p t)) e_g^"motor" (P_(g t))
   = gamma q_(g t) h_(p t). $ <eq:pump>
+
+A table must cover the on-state input range and make shaft power
+$P e_g^"motor" (P)$ strictly increasing there; on a segment
+$e^"motor"=a+b P$ this means $a+2 b P>0$ at both segment ends. The input for a
+given shaft power is then the unique positive root of $b P^2+a P-S=0$. A
+stopped pump has $P=0$ without a table lookup.
 
 Lower efficiency therefore increases consumption. The same on/off and
 operating-domain constraints apply, with positive pumping lift required.
-Hydraulic efficiency tables retain their declared interpolation. Electrical
-motor-efficiency curves are outside this formulation. For a fixed-speed pump,
+Hydraulic efficiency tables retain their declared interpolation. For a fixed-speed pump,
 one supplied discharge and hydraulic efficiency at each reference head define
 piecewise-linear functions $Q_g(h)$ and $eta_g(h)$. Its equations are
 
 $ q_(g t)=u_(g t) Q_g(h_(p t)), quad
-  P_(g t) eta_g(h_(p t)) e_g^"motor"=gamma q_(g t) h_(p t). $
+  P_(g t) eta_g(h_(p t)) e_g^"motor" (P_(g t))=gamma q_(g t) h_(p t). $
 
 No variable-discharge efficiency surface is inferred. Head coverage is required
 unless linear end-secant extrapolation is explicitly supplied. A single
@@ -395,7 +426,8 @@ Turbine efficiency converts hydraulic power to shaft power. Electrical
 efficiency $e_g$ accounts for the remaining conversion to electrical output.
 It is a separate piecewise-linear function of _electrical output_ $P$, so
 @eq:power must be solved for $P$ even when $q,h$ are known. We require
-$P \/ e_g (P)$ to be strictly increasing over the admissible output range.
+$P \/ e_g (P)$ to be strictly increasing over the on-state output range
+$[underline(P)_g, overline(P)_g]$; the off state $P=0$ needs no lookup.
 The scalar power equation then has at most one admissible solution.
 If no electrical-efficiency curve is given, $e_g=1$.
 
@@ -434,12 +466,22 @@ $ d_(r t) = cases(
     (C_(r t) - n_(r t)) a_(r t) & "controlled outlet",
     c_r a_(r t) sqrt(ell_(r t)) & "orifice",
     c_r ell_(r t)^(3/2) & "uncontrolled weir",
-    a_(r t) D_r (H_("source"(r),t)) & "supplied discharge curve".
+    a_(r t) D_r (H_("source"(r),t)) & "supplied discharge curve",
+    D_r (H_("source"(r),t), Z_r (a_(r t))) & "gate-indexed ratings".
   ) $ <eq:outlets>
 
 $ell$ is the head above the outlet crest, $H_"source"-z_r^"crest"$.
 It must be nonnegative unless dry operation is allowed, in which case we use
 $[H_"source"-z_r^"crest"]_+$, with $[x]_+=max(x,0)$.
+Gate-indexed ratings tabulate $D_r(dot, z_i)$ at gate heights
+$z_1<dots.c<z_m$ (m), each piecewise linear in level with its own knots.
+Between rated heights, $D_r(H, z)=(1-w)D_r(H, z_i)+w D_r(H, z_(i+1))$ with
+$w=(z-z_i)/(z_(i+1)-z_i)$, and the strictly increasing piecewise-linear
+$Z_r$ maps the setting $a in [0,1]$ into $[z_1, z_m]$. The composite is thus
+piecewise linear in $a$ between the knots of $Z_r$ and the settings
+$Z_r^(-1)(z_i)$; each such breakpoint carries an exact level rating, and the
+equations interpolate these columns in $a$. The closed setting keeps its own
+rating, which need not vanish.
 The coefficient $c_r$ or curve $D_r$ is supplied. An uncontrolled weir has
 $a=1$, also when its law is given as a table. Other openings satisfy their
 bounds in $[0,1]$. Ordinary reaches obey $n_(r t)<=R_(r t)<=C_(r t)$.
@@ -912,10 +954,12 @@ with $z$ in place of $u$, and no minimum-duration requirement. Costs depend on
 these transitions and on changes in upstream rate:
 
 $ C^"river" = sum_(r,t) (c_(r t)^"change" abs(R_(r t)-R_(r,t-1))
+  + c_(r t)^"use" Delta_t R_(r t)
   + c_(r t)^"start" a_(r t)^+ + c_(r t)^"stop" a_(r t)^-). $
 
-The rate-change term also applies without a river operating state. Each cost
-is charged once, without a duration multiplier. The first comparison uses
+The rate-change term also applies without a river operating state. Change,
+start and stop costs are charged once, without a duration multiplier; the
+usage cost integrates the entry flow over the interval, $Delta_t$ in hours. The first comparison uses
 supplied previous flow; an unspecified previous flow omits that rate-change
 comparison. Transition costs require a known initial state and a positive
 minimum rate. Signed instantaneous channels have no such state. Finer replay
@@ -950,7 +994,8 @@ $[a_ell,b_ell]$ whose endpoints are grid edges:
 $ x_ell = 1/(b_ell-a_ell)
   sum_(t: a_ell <= tau_t < tau_(t+1) <= b_ell) Delta_t y_t. $ <eq:softaverage>
 
-Here $y_t$ is one unit's output or the sum of the plant's member outputs.
+Here $y_t$ is one unit's output, the sum of the plant's member outputs, or
+the observed rate of a named flow requirement, such as a tunnel flow.
 The slacks have units MW or $"m"^3$/s. Separate windows are required when
 one part of a window must not offset another.
 
@@ -1031,7 +1076,7 @@ station tailwater is re-evaluated:
 
 $ h_(p t)^(plus.minus) = H_("source"(p),t)
   - max{H_("target"(p),t), h_p^"floor"}
-  - T_p (sum_(g in cal(G)_p) q_(g t)^(plus.minus)). $ <eq:reservehead>
+  - T_p (sum_(g in cal(G)_p) q_(g t)^(plus.minus), H_("target"(p),t)). $ <eq:reservehead>
 
 Every operating unit in the station participates in these power equations.
 A unit with no allocation may change its operating discharge to hold nominal power
@@ -1111,6 +1156,11 @@ rates are not inferred. All monetary inputs use one currency.
 These constants describe future use; they are not marginal values calculated
 by optimization. Historical transit is included in $W_(r 0)$, and subtracting
 initial inventory values preserves additive accounting across restart.
+
+A river usage cost $c_(r t)^"use"$, in currency per $("m"^3"/s")$-hour,
+charges the entry flow linearly: $c_(r t)^"use" Delta_t R_(r t)$ with
+$Delta_t$ in hours. It does not depend on rate changes, so an equal volume over
+a subdivided interval costs the same.
 
 A positive release penalty permits a deficit below the entry minimum.
 The deficit variable is measured as a volume:
@@ -1557,7 +1607,7 @@ efficiency-table head segment, generating shaft power is cubic at most. For
 pumping, multiplying a power bound by the positive efficiency gives a quadratic
 inequality. Evaluate these polynomials at segment endpoints and at their
 interior stationary points. The electrical generation relation $P/e(P)$ is
-strictly increasing, so its limit values give equivalent shaft-power bounds.
+strictly increasing on the on-state range, so its limit values give equivalent shaft-power bounds.
 No time interpolation or additional integration step is needed for this check.
 When conversion is monotone over the full declared operating range, endpoint
 inequalities already enforce the range limit. In that case, omit the redundant

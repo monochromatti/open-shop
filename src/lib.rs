@@ -25,7 +25,7 @@ pub use hydraulics::turbine::{
 pub use model::time_layout::ScheduleTime;
 pub use model::{
     Boundary, Bounds, CommitmentExclusion, Efficiency, HydroSystem, Junction, Plant, Reservoir,
-    River, ScheduleCase, StorageCurve, Tunnel, Unit, UnitMode,
+    River, ScheduleCase, StorageCurve, TailraceLoss, Tunnel, TunnelMouth, Unit, UnitMode,
 };
 pub use numerics::curve::TableCurve;
 pub use operation::data::{Attribute, Object, OperationalSeries, ReservoirOperation};
@@ -41,7 +41,7 @@ pub use optimization::bound::{BoundScope, BoundedSchedule, ObjectiveBound};
 pub use optimization::nlp::SolverStatus;
 pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};
 pub use river::history::{MinimumArrival, RiverReleaseHistory};
-pub use river::laws::{LevelFlowCurve, ReferenceLevel, RiverLaw};
+pub use river::laws::{GateRating, LevelFlowCurve, ReferenceLevel, RiverLaw};
 pub use river::operation::{ArrivalPolicy, RiverOperation};
 pub use river::transport::{DelayCurve, RiverTransport, TimeSide};
 pub use river::wave::RiverWave;
