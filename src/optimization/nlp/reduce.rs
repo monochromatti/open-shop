@@ -162,208 +162,207 @@ pub(crate) struct ExpandedSolution {
     pub z_box: Vec<f64>,
 }
 
-/// Reduce a local QP by fixed-variable substitution, sparse local equality elimination,
-/// and exact duplicate/unreachable inequality presolve.
+/// Reduce a local QP: substitute fixed variables, eliminate sparse local
+/// equalities `d = c + T s`, keep the physical bounds of eliminated variables
+/// as inequality rows, drop unreachable and merge duplicate inequality
+/// directions, and transform the objective to `(Tᵀ H T, Tᵀ (g + H c))`.
 pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
-    let n = qp.n;
-    let mut fixed = vec![false; n];
-    let mut fixed_val = vec![0.0; n];
     let mut detected_infeasible = false;
-
-    for j in 0..n {
-        if qp.d_l[j] > qp.d_u[j] + 1e-12 {
-            detected_infeasible = true;
-        } else if (qp.d_u[j] - qp.d_l[j]).abs() <= 1e-14 && qp.d_l[j].is_finite() {
-            fixed[j] = true;
-            fixed_val[j] = 0.5 * (qp.d_l[j] + qp.d_u[j]);
-        }
+    let fixed = FixedVariables::new(qp, &mut detected_infeasible);
+    let mut elimination = Elimination::new(qp, &fixed, &mut detected_infeasible);
+    let protected = elimination.eliminate_transfer_outputs(qp, &fixed);
+    elimination.eliminate_sparse(&fixed, &protected, &mut detected_infeasible);
+    let Elimination {
+        eq_active,
+        eliminated,
+        pivots,
+        l_ops,
+        ..
+    } = elimination;
+    let expansion = Expansion::new(&fixed, &eliminated, &pivots);
+    let equalities = remaining_equalities(qp, &eq_active, &expansion, &mut detected_infeasible);
+    let (s_l, s_u) = step_box(qp, &expansion.retained_vars);
+    let inequalities = presolve_inequalities(
+        qp,
+        &pivots,
+        &expansion,
+        (&s_l, &s_u),
+        &mut detected_infeasible,
+    );
+    let (p_upper, g_red) = reduced_objective(qp, &expansion);
+    let Expansion {
+        n_red,
+        retained_vars,
+        expand_c,
+        expand_t,
+    } = expansion;
+    let RemainingEqualities {
+        rem_eq_orig,
+        eq_row_scales,
+        a_mat,
+        b_red,
+    } = equalities;
+    let ReducedInequalities {
+        g_mat,
+        h_l,
+        h_u,
+        ineq_scales,
+        ineq_rows,
+    } = inequalities;
+    ReducedQp {
+        n_orig: qp.n,
+        n_red,
+        retained_vars,
+        expand_c,
+        expand_t,
+        p_upper,
+        g_red,
+        a_mat,
+        b_red,
+        g_mat,
+        h_l,
+        h_u,
+        ineq_scales,
+        s_l,
+        s_u,
+        rem_eq_orig,
+        eq_row_scales,
+        pivots,
+        l_ops,
+        ineq_rows,
+        detected_infeasible,
     }
+}
 
-    // Copy active equality rows after substituting fixed variables, pre-normalizing each row
-    // to unit infinity norm so pivot multipliers compare rows on a common scale.
-    let n_eq = qp.equalities.len();
-    let mut eq_rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n_eq);
-    let mut eq_rhs: Vec<f64> = Vec::with_capacity(n_eq);
-    let mut eq_init_scale: Vec<f64> = Vec::with_capacity(n_eq);
-    let mut eq_active = vec![true; n_eq];
-    // For tracking L operations: maps active equality row index -> row operations from prior pivot steps.
-    let row_l_ops: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_eq];
+/// Variables fixed by `d_l = d_u`, and their values.
+struct FixedVariables {
+    fixed: Vec<bool>,
+    fixed_val: Vec<f64>,
+}
 
-    let mut eq_col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut eq_col_deg = vec![0usize; n];
+impl FixedVariables {
+    fn new(qp: &QpProblem<'_>, detected_infeasible: &mut bool) -> Self {
+        let n = qp.n;
+        let mut fixed = vec![false; n];
+        let mut fixed_val = vec![0.0; n];
 
-    for (r, &(_, ref entries, rhs)) in qp.equalities.iter().enumerate() {
-        let mut row = Vec::with_capacity(entries.len());
-        let mut b = rhs;
-        for &(var, coeff) in entries {
-            if coeff == 0.0 {
+        for j in 0..n {
+            if qp.d_l[j] > qp.d_u[j] + 1e-12 {
+                *detected_infeasible = true;
+            } else if (qp.d_u[j] - qp.d_l[j]).abs() <= 1e-14 && qp.d_l[j].is_finite() {
+                fixed[j] = true;
+                fixed_val[j] = 0.5 * (qp.d_l[j] + qp.d_u[j]);
+            }
+        }
+
+        Self { fixed, fixed_val }
+    }
+}
+
+/// Sparse LU elimination of the equality rows `A_E = L U`, with chain-depth,
+/// fanout and amplification guards on every pivot.
+struct Elimination<'a> {
+    equalities: &'a [EqualityRow],
+    eq_rows: Vec<SparseRow>,
+    eq_rhs: Vec<f64>,
+    eq_init_scale: Vec<f64>,
+    eq_active: Vec<bool>,
+    row_l_ops: Vec<Vec<(usize, f64)>>,
+    eq_col_rows: Vec<Vec<usize>>,
+    eq_col_deg: Vec<usize>,
+    row_depth: Vec<usize>,
+    row_amp: Vec<f64>,
+    out_depth: Vec<usize>,
+    out_amp: Vec<f64>,
+    out_fanout: Vec<usize>,
+    eliminated: Vec<bool>,
+    pivots: Vec<PivotStep>,
+    l_ops: Vec<(usize, usize, f64)>,
+}
+
+impl<'a> Elimination<'a> {
+    fn commit_pivot(
+        &mut self,
+        r: usize,
+        pivot_var: usize,
+        pivot_val: f64,
+        step_amp: f64,
+        track_depth: bool,
+    ) {
+        self.eq_active[r] = false;
+        self.eliminated[pivot_var] = true;
+
+        let step_idx = self.pivots.len();
+        for &(src_step, mult) in &self.row_l_ops[r] {
+            self.l_ops.push((step_idx, src_step, mult));
+        }
+
+        let rhs = self.eq_rhs[r];
+        let row_terms: Vec<(usize, f64)> = self.eq_rows[r]
+            .iter()
+            .copied()
+            .filter(|&(v, _)| v != pivot_var)
+            .collect();
+
+        // Propagate backward expansion depth, fanout, and amplification to RHS variables.
+        let inv_abs = 1.0 / pivot_val.abs();
+        let next_out_depth = self.out_depth[pivot_var] + usize::from(track_depth);
+        let piv_out_amp = self.out_amp[pivot_var];
+        let piv_fanout = if row_terms.len() <= 1 || !track_depth {
+            0
+        } else {
+            self.out_fanout[pivot_var]
+        };
+        for &(v, c) in &row_terms {
+            self.out_depth[v] = self.out_depth[v].max(next_out_depth);
+            self.out_amp[v] = self.out_amp[v].max(c.abs() * inv_abs * piv_out_amp);
+            self.out_fanout[v] = self.out_fanout[v].saturating_add(piv_fanout);
+        }
+
+        // Decrement column degrees for row `r`.
+        for &(v, _) in &self.eq_rows[r] {
+            self.eq_col_deg[v] = self.eq_col_deg[v].saturating_sub(1);
+        }
+
+        // Substitute `pivot_var` out of all other active equality rows containing it.
+        let targets = std::mem::take(&mut self.eq_col_rows[pivot_var]);
+        for tr in targets {
+            if tr == r || !self.eq_active[tr] {
                 continue;
             }
-            if fixed[var] {
-                b -= coeff * fixed_val[var];
-            } else {
-                row.push((var, coeff));
-            }
-        }
-        compress_row(&mut row);
-        let max_abs = row.iter().map(|&(_, c)| c.abs()).fold(0.0_f64, f64::max);
-        if row.is_empty() || max_abs < 1e-14 {
-            if b.abs() > 1e-9 {
-                detected_infeasible = true;
-            }
-            eq_active[r] = false;
-            eq_init_scale.push(1.0);
-        } else {
-            // Scale down large-magnitude rows (e.g. water balances with `range / dt >> 1`) to
-            // unit infinity norm without amplifying near-singular small-gradient rows above
-            // `PIVOT_ABS_TOL`.
-            let scale = max_abs.max(1.0);
-            if scale > 1.0 {
-                let inv = 1.0 / scale;
-                for &mut (_, ref mut c) in &mut row {
-                    *c *= inv;
-                }
-                b *= inv;
-            }
-            for &(var, _) in &row {
-                eq_col_rows[var].push(r);
-                eq_col_deg[var] += 1;
-            }
-            eq_init_scale.push(scale);
-        }
-        eq_rows.push(row);
-        eq_rhs.push(b);
-    }
-
-    struct ElimState<'a> {
-        equalities: &'a [EqualityRow],
-        eq_rows: Vec<SparseRow>,
-        eq_rhs: Vec<f64>,
-        eq_init_scale: Vec<f64>,
-        eq_active: Vec<bool>,
-        row_l_ops: Vec<Vec<(usize, f64)>>,
-        eq_col_rows: Vec<Vec<usize>>,
-        eq_col_deg: Vec<usize>,
-        row_depth: Vec<usize>,
-        row_amp: Vec<f64>,
-        out_depth: Vec<usize>,
-        out_amp: Vec<f64>,
-        out_fanout: Vec<usize>,
-        eliminated: Vec<bool>,
-        pivots: Vec<PivotStep>,
-        l_ops: Vec<(usize, usize, f64)>,
-    }
-
-    impl ElimState<'_> {
-        fn commit_pivot(
-            &mut self,
-            r: usize,
-            pivot_var: usize,
-            pivot_val: f64,
-            step_amp: f64,
-            track_depth: bool,
-        ) {
-            self.eq_active[r] = false;
-            self.eliminated[pivot_var] = true;
-
-            let step_idx = self.pivots.len();
-            for &(src_step, mult) in &self.row_l_ops[r] {
-                self.l_ops.push((step_idx, src_step, mult));
-            }
-
-            let rhs = self.eq_rhs[r];
-            let row_terms: Vec<(usize, f64)> = self.eq_rows[r]
-                .iter()
-                .copied()
-                .filter(|&(v, _)| v != pivot_var)
-                .collect();
-
-            // Propagate backward expansion depth, fanout, and amplification to RHS variables.
-            let inv_abs = 1.0 / pivot_val.abs();
-            let next_out_depth = self.out_depth[pivot_var] + usize::from(track_depth);
-            let piv_out_amp = self.out_amp[pivot_var];
-            let piv_fanout = if row_terms.len() <= 1 || !track_depth {
-                0
-            } else {
-                self.out_fanout[pivot_var]
+            let Some(pos) = self.eq_rows[tr]
+                .binary_search_by_key(&pivot_var, |&(v, _)| v)
+                .ok()
+            else {
+                continue;
             };
-            for &(v, c) in &row_terms {
-                self.out_depth[v] = self.out_depth[v].max(next_out_depth);
-                self.out_amp[v] = self.out_amp[v].max(c.abs() * inv_abs * piv_out_amp);
-                self.out_fanout[v] = self.out_fanout[v].saturating_add(piv_fanout);
+            let a_tp = self.eq_rows[tr][pos].1;
+            let mult = a_tp / pivot_val;
+            self.row_l_ops[tr].push((step_idx, mult));
+            if track_depth {
+                self.row_depth[tr] = self.row_depth[tr].max(self.row_depth[r] + 1);
             }
+            self.row_amp[tr] = self.row_amp[tr].max(mult.abs() * step_amp);
+            self.eq_rhs[tr] -= mult * rhs;
 
-            // Decrement column degrees for row `r`.
-            for &(v, _) in &self.eq_rows[r] {
-                self.eq_col_deg[v] = self.eq_col_deg[v].saturating_sub(1);
-            }
-
-            // Substitute `pivot_var` out of all other active equality rows containing it.
-            let targets = std::mem::take(&mut self.eq_col_rows[pivot_var]);
-            for tr in targets {
-                if tr == r || !self.eq_active[tr] {
-                    continue;
-                }
-                let Some(pos) = self.eq_rows[tr]
-                    .binary_search_by_key(&pivot_var, |&(v, _)| v)
-                    .ok()
-                else {
-                    continue;
-                };
-                let a_tp = self.eq_rows[tr][pos].1;
-                let mult = a_tp / pivot_val;
-                self.row_l_ops[tr].push((step_idx, mult));
-                if track_depth {
-                    self.row_depth[tr] = self.row_depth[tr].max(self.row_depth[r] + 1);
-                }
-                self.row_amp[tr] = self.row_amp[tr].max(mult.abs() * step_amp);
-                self.eq_rhs[tr] -= mult * rhs;
-
-                // Update row `tr` = row `tr` - mult * pivot_row (removing `pivot_var`),
-                // updating `eq_col_deg` and `eq_col_rows` only on newly inserted or canceled
-                // columns so `eq_col_rows` stays duplicate-free.
-                let old_row = std::mem::take(&mut self.eq_rows[tr]);
-                self.eq_col_deg[pivot_var] = self.eq_col_deg[pivot_var].saturating_sub(1);
-                let mut merged = Vec::with_capacity(old_row.len() + row_terms.len());
-                let (mut i, mut j) = (0, 0);
-                while i < old_row.len() && j < row_terms.len() {
-                    let (vi, ci) = old_row[i];
-                    if vi == pivot_var {
-                        i += 1;
-                        continue;
-                    }
-                    let (vj, cj) = row_terms[j];
-                    if vi < vj {
-                        merged.push((vi, ci));
-                        i += 1;
-                    } else if vj < vi {
-                        let val = -mult * cj;
-                        if val.abs() > 1e-15 {
-                            merged.push((vj, val));
-                            self.eq_col_deg[vj] += 1;
-                            self.eq_col_rows[vj].push(tr);
-                        }
-                        j += 1;
-                    } else {
-                        let val = ci - mult * cj;
-                        if val.abs() > 1e-15 {
-                            merged.push((vi, val));
-                        } else {
-                            self.eq_col_deg[vi] = self.eq_col_deg[vi].saturating_sub(1);
-                        }
-                        i += 1;
-                        j += 1;
-                    }
-                }
-                while i < old_row.len() {
-                    let (vi, ci) = old_row[i];
-                    if vi != pivot_var {
-                        merged.push((vi, ci));
-                    }
+            // Update row `tr` = row `tr` - mult * pivot_row (removing `pivot_var`),
+            // updating `eq_col_deg` and `eq_col_rows` only on newly inserted or canceled
+            // columns so `eq_col_rows` stays duplicate-free.
+            let old_row = std::mem::take(&mut self.eq_rows[tr]);
+            self.eq_col_deg[pivot_var] = self.eq_col_deg[pivot_var].saturating_sub(1);
+            let mut merged = Vec::with_capacity(old_row.len() + row_terms.len());
+            let (mut i, mut j) = (0, 0);
+            while i < old_row.len() && j < row_terms.len() {
+                let (vi, ci) = old_row[i];
+                if vi == pivot_var {
                     i += 1;
+                    continue;
                 }
-                while j < row_terms.len() {
-                    let (vj, cj) = row_terms[j];
+                let (vj, cj) = row_terms[j];
+                if vi < vj {
+                    merged.push((vi, ci));
+                    i += 1;
+                } else if vj < vi {
                     let val = -mult * cj;
                     if val.abs() > 1e-15 {
                         merged.push((vj, val));
@@ -371,365 +370,520 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
                         self.eq_col_rows[vj].push(tr);
                     }
                     j += 1;
+                } else {
+                    let val = ci - mult * cj;
+                    if val.abs() > 1e-15 {
+                        merged.push((vi, val));
+                    } else {
+                        self.eq_col_deg[vi] = self.eq_col_deg[vi].saturating_sub(1);
+                    }
+                    i += 1;
+                    j += 1;
                 }
-                self.eq_rows[tr] = merged;
             }
+            while i < old_row.len() {
+                let (vi, ci) = old_row[i];
+                if vi != pivot_var {
+                    merged.push((vi, ci));
+                }
+                i += 1;
+            }
+            while j < row_terms.len() {
+                let (vj, cj) = row_terms[j];
+                let val = -mult * cj;
+                if val.abs() > 1e-15 {
+                    merged.push((vj, val));
+                    self.eq_col_deg[vj] += 1;
+                    self.eq_col_rows[vj].push(tr);
+                }
+                j += 1;
+            }
+            self.eq_rows[tr] = merged;
+        }
 
-            self.pivots.push(PivotStep {
-                orig_con: self.equalities[r].0,
-                row_scale: self.eq_init_scale[r],
-                pivot_var,
-                pivot_val,
-                row_terms,
-                rhs,
-            });
+        self.pivots.push(PivotStep {
+            orig_con: self.equalities[r].0,
+            row_scale: self.eq_init_scale[r],
+            pivot_var,
+            pivot_val,
+            row_terms,
+            rhs,
+        });
+    }
+
+    /// Copy the equality rows after substituting fixed variables, each scaled to
+    /// unit ∞-norm so pivot multipliers compare rows on a common scale.
+    fn new(qp: &QpProblem<'a>, fixed: &FixedVariables, detected_infeasible: &mut bool) -> Self {
+        let n = qp.n;
+        let FixedVariables { fixed, fixed_val } = fixed;
+        // Copy active equality rows after substituting fixed variables, pre-normalizing each row
+        // to unit infinity norm so pivot multipliers compare rows on a common scale.
+        let n_eq = qp.equalities.len();
+        let mut eq_rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n_eq);
+        let mut eq_rhs: Vec<f64> = Vec::with_capacity(n_eq);
+        let mut eq_init_scale: Vec<f64> = Vec::with_capacity(n_eq);
+        let mut eq_active = vec![true; n_eq];
+        // For tracking L operations: maps active equality row index -> row operations from prior pivot steps.
+        let row_l_ops: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_eq];
+
+        let mut eq_col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut eq_col_deg = vec![0usize; n];
+
+        for (r, &(_, ref entries, rhs)) in qp.equalities.iter().enumerate() {
+            let mut row = Vec::with_capacity(entries.len());
+            let mut b = rhs;
+            for &(var, coeff) in entries {
+                if coeff == 0.0 {
+                    continue;
+                }
+                if fixed[var] {
+                    b -= coeff * fixed_val[var];
+                } else {
+                    row.push((var, coeff));
+                }
+            }
+            compress_row(&mut row);
+            let max_abs = row.iter().map(|&(_, c)| c.abs()).fold(0.0_f64, f64::max);
+            if row.is_empty() || max_abs < 1e-14 {
+                if b.abs() > 1e-9 {
+                    *detected_infeasible = true;
+                }
+                eq_active[r] = false;
+                eq_init_scale.push(1.0);
+            } else {
+                // Scale down large-magnitude rows (e.g. water balances with `range / dt >> 1`) to
+                // unit infinity norm without amplifying near-singular small-gradient rows above
+                // `PIVOT_ABS_TOL`.
+                let scale = max_abs.max(1.0);
+                if scale > 1.0 {
+                    let inv = 1.0 / scale;
+                    for &mut (_, ref mut c) in &mut row {
+                        *c *= inv;
+                    }
+                    b *= inv;
+                }
+                for &(var, _) in &row {
+                    eq_col_rows[var].push(r);
+                    eq_col_deg[var] += 1;
+                }
+                eq_init_scale.push(scale);
+            }
+            eq_rows.push(row);
+            eq_rhs.push(b);
+        }
+
+        // Track BOTH forward (per-row) and backward (per-variable) elimination chain depth,
+        // fanout, and coefficient amplification. Forward guards prevent chaining `V_0 -> V_1 -> ...`
+        // and backward guards prevent reverse-order degree-1 condensing `V_T -> V_{T-1} -> ...`.
+        Self {
+            equalities: qp.equalities,
+            eq_rows,
+            eq_rhs,
+            eq_init_scale,
+            eq_active,
+            row_l_ops,
+            eq_col_rows,
+            eq_col_deg,
+            row_depth: vec![0usize; n_eq],
+            row_amp: vec![1.0_f64; n_eq],
+            out_depth: vec![0usize; n],
+            out_amp: vec![1.0_f64; n],
+            out_fanout: vec![1usize; n],
+            eliminated: vec![false; n],
+            pivots: Vec::new(),
+            l_ops: Vec::new(),
         }
     }
 
-    // Track BOTH forward (per-row) and backward (per-variable) elimination chain depth,
-    // fanout, and coefficient amplification. Forward guards prevent chaining `V_0 -> V_1 -> ...`
-    // and backward guards prevent reverse-order degree-1 condensing `V_T -> V_{T-1} -> ...`.
-    let mut state = ElimState {
-        equalities: qp.equalities,
-        eq_rows,
-        eq_rhs,
-        eq_init_scale,
-        eq_active,
-        row_l_ops,
-        eq_col_rows,
-        eq_col_deg,
-        row_depth: vec![0usize; n_eq],
-        row_amp: vec![1.0_f64; n_eq],
-        out_depth: vec![0usize; n],
-        out_amp: vec![1.0_f64; n],
-        out_fanout: vec![1usize; n],
-        eliminated: vec![false; n],
-        pivots: Vec::new(),
-        l_ops: Vec::new(),
-    };
-
-    let mut protected = vec![false; n];
-    if let Some(hints) = qp.hints {
-        for &v in &hints.protected_interfaces {
-            if v < n {
-                protected[v] = true;
-            }
-        }
-
-        // Pass A: eliminate explicit river-transfer outputs (`rf[k]`) in forward topological
-        // order. Each transfer output is a causal function of primary flows and earlier transfers,
-        // so forward substitution collapses wide distributed-delay convolutions onto coarse flows
-        // in one O(nnz) sweep without intermediate fill explosion.
-        if !hints.transfer_vars.is_empty() {
-            let mut transfer_rank = vec![usize::MAX; n];
-            for (k, &v) in hints.transfer_vars.iter().enumerate() {
+    /// Protected interface variables, and forward elimination of the river
+    /// transfer outputs named by the hints.
+    fn eliminate_transfer_outputs(
+        &mut self,
+        qp: &QpProblem<'_>,
+        fixed: &FixedVariables,
+    ) -> Vec<bool> {
+        let n = qp.n;
+        let fixed = &fixed.fixed;
+        let mut protected = vec![false; n];
+        if let Some(hints) = qp.hints {
+            for &v in &hints.protected_interfaces {
                 if v < n {
-                    transfer_rank[v] = k;
+                    protected[v] = true;
                 }
             }
-            let mut is_storage = vec![false; n];
-            for &v in &hints.storage_vars {
-                if v < n {
-                    is_storage[v] = true;
+
+            // Pass A: eliminate explicit river-transfer outputs (`rf[k]`) in forward topological
+            // order. Each transfer output is a causal function of primary flows and earlier transfers,
+            // so forward substitution collapses wide distributed-delay convolutions onto coarse flows
+            // in one O(nnz) sweep without intermediate fill explosion.
+            if !hints.transfer_vars.is_empty() {
+                let mut transfer_rank = vec![usize::MAX; n];
+                for (k, &v) in hints.transfer_vars.iter().enumerate() {
+                    if v < n {
+                        transfer_rank[v] = k;
+                    }
                 }
-            }
-            for (k, &var) in hints.transfer_vars.iter().enumerate() {
-                if var >= n || fixed[var] || state.eliminated[var] || protected[var] {
-                    continue;
+                let mut is_storage = vec![false; n];
+                for &v in &hints.storage_vars {
+                    if v < n {
+                        is_storage[v] = true;
+                    }
                 }
-                // Identify the unique defining equality row for `rf[k]`: contains `var`, no
-                // storage variables, and no later transfer variable `rf[m]` (`m > k`).
-                let mut def_row: Option<(usize, f64, f64)> = None;
-                for &r in &state.eq_col_rows[var] {
-                    if !state.eq_active[r] {
+                for (k, &var) in hints.transfer_vars.iter().enumerate() {
+                    if var >= n || fixed[var] || self.eliminated[var] || protected[var] {
                         continue;
                     }
-                    let row = &state.eq_rows[r];
-                    if row.is_empty() || row.len() > 64 {
-                        continue;
+                    // Identify the unique defining equality row for `rf[k]`: contains `var`, no
+                    // storage variables, and no later transfer variable `rf[m]` (`m > k`).
+                    let mut def_row: Option<(usize, f64, f64)> = None;
+                    for &r in &self.eq_col_rows[var] {
+                        if !self.eq_active[r] {
+                            continue;
+                        }
+                        let row = &self.eq_rows[r];
+                        if row.is_empty() || row.len() > 64 {
+                            continue;
+                        }
+                        if row.iter().any(|&(v, _)| {
+                            is_storage[v]
+                                || (transfer_rank[v] != usize::MAX && transfer_rank[v] > k)
+                        }) {
+                            continue;
+                        }
+                        let Ok(pos) = row.binary_search_by_key(&var, |&(v, _)| v) else {
+                            continue;
+                        };
+                        let coeff = row[pos].1;
+                        let max_abs = row.iter().map(|&(_, c)| c.abs()).fold(0.0_f64, f64::max);
+                        let thresh = (PIVOT_REL_TOL * max_abs).max(PIVOT_ABS_TOL);
+                        if coeff.abs() < thresh {
+                            continue;
+                        }
+                        let inv_abs = 1.0 / coeff.abs();
+                        let other_max = row
+                            .iter()
+                            .filter(|&&(v, _)| v != var)
+                            .map(|&(_, c)| c.abs())
+                            .fold(0.0_f64, f64::max);
+                        let step_amp = (other_max * inv_abs * self.row_amp[r]).max(self.row_amp[r]);
+                        if step_amp > MAX_COEFF_AMP
+                            || other_max * inv_abs * self.out_amp[var] > MAX_COEFF_AMP
+                        {
+                            continue;
+                        }
+                        def_row = Some((r, coeff, step_amp));
+                        break;
                     }
-                    if row.iter().any(|&(v, _)| {
-                        is_storage[v] || (transfer_rank[v] != usize::MAX && transfer_rank[v] > k)
-                    }) {
-                        continue;
-                    }
-                    let Ok(pos) = row.binary_search_by_key(&var, |&(v, _)| v) else {
+                    let Some((r, pivot_val, step_amp)) = def_row else {
                         continue;
                     };
-                    let coeff = row[pos].1;
-                    let max_abs = row.iter().map(|&(_, c)| c.abs()).fold(0.0_f64, f64::max);
-                    let thresh = (PIVOT_REL_TOL * max_abs).max(PIVOT_ABS_TOL);
-                    if coeff.abs() < thresh {
-                        continue;
-                    }
-                    let inv_abs = 1.0 / coeff.abs();
-                    let other_max = row
-                        .iter()
-                        .filter(|&&(v, _)| v != var)
-                        .map(|&(_, c)| c.abs())
-                        .fold(0.0_f64, f64::max);
-                    let step_amp = (other_max * inv_abs * state.row_amp[r]).max(state.row_amp[r]);
-                    if step_amp > MAX_COEFF_AMP
-                        || other_max * inv_abs * state.out_amp[var] > MAX_COEFF_AMP
-                    {
-                        continue;
-                    }
-                    def_row = Some((r, coeff, step_amp));
-                    break;
-                }
-                let Some((r, pivot_val, step_amp)) = def_row else {
-                    continue;
-                };
-                let inv_abs = 1.0 / pivot_val.abs();
-                let targets_ok = state.eq_col_rows[var].iter().all(|&tr| {
-                    if tr == r || !state.eq_active[tr] {
-                        return true;
-                    }
-                    let Ok(pos) = state.eq_rows[tr].binary_search_by_key(&var, |&(v, _)| v) else {
-                        return true;
-                    };
-                    let mult_abs = state.eq_rows[tr][pos].1.abs() * inv_abs;
-                    mult_abs <= 10.0 && mult_abs * step_amp <= MAX_COEFF_AMP
-                });
-                if targets_ok {
-                    state.commit_pivot(r, var, pivot_val, step_amp, false);
-                }
-            }
-        }
-    }
-
-    // Apply generic sparse elimination to the remaining rows.
-    // Phase 0: exact non-increasing nnz (`total_net_fill <= 0`, zero or negative fill, up to len 12).
-    // Phase 1: small Markowitz fill (`total_net_fill <= MAX_MARKOWITZ_FILL`).
-    // Phase 2: coalescing DAG pivots (`deg < max_other_deg`) when no hints were supplied.
-    let mut pending: Vec<usize> = (0..n_eq).filter(|&r| state.eq_active[r]).collect();
-    let mut next_pending = Vec::new();
-    let mut outer_passes = 0usize;
-
-    while outer_passes < 16 {
-        outer_passes += 1;
-        let mut eliminated_any = false;
-        next_pending.clear();
-
-        for phase in 0..3 {
-            let mut phase_eliminated = 0usize;
-            let mut deferred = Vec::new();
-            let max_row_len = if phase == 0 { 12 } else { MAX_PIVOT_ROW_LEN };
-            for &r in &pending {
-                if !state.eq_active[r] {
-                    continue;
-                }
-                let row_len = state.eq_rows[r].len();
-                if row_len == 0 {
-                    if state.eq_rhs[r].abs() > 1e-9 {
-                        detected_infeasible = true;
-                    }
-                    state.eq_active[r] = false;
-                    continue;
-                }
-                if row_len > max_row_len || state.row_depth[r] >= MAX_ELIM_DEPTH {
-                    deferred.push(r);
-                    continue;
-                }
-
-                let max_abs = state.eq_rows[r]
-                    .iter()
-                    .map(|&(_, c)| c.abs())
-                    .fold(0.0_f64, f64::max);
-                if max_abs < PIVOT_ABS_TOL {
-                    deferred.push(r);
-                    continue;
-                }
-                let thresh = (PIVOT_REL_TOL * max_abs).max(PIVOT_ABS_TOL);
-
-                // Select best pivot column in row `r`.
-                let mut best: Option<(isize, usize, f64, f64)> = None;
-                for &(var, coeff) in &state.eq_rows[r] {
-                    if state.eliminated[var] || fixed[var] || protected[var] || coeff.abs() < thresh
-                    {
-                        continue;
-                    }
-                    if state.out_depth[var] >= MAX_ELIM_DEPTH
-                        || state.out_fanout[var] > MAX_EXPAND_NNZ
-                    {
-                        continue;
-                    }
-                    let deg = state.eq_col_deg[var];
-                    if deg == 0 {
-                        continue;
-                    }
-                    let max_other_deg = state.eq_rows[r]
-                        .iter()
-                        .filter(|&&(v, _)| v != var)
-                        .map(|&(v, _)| state.eq_col_deg[v])
-                        .max()
-                        .unwrap_or(0);
-                    let pessimistic_fill = row_len.saturating_sub(2) * deg.saturating_sub(1);
-                    if phase == 0 && deg > 96 && pessimistic_fill > 0 {
-                        continue;
-                    }
-                    if phase == 1 && deg > 16 && pessimistic_fill > MAX_MARKOWITZ_FILL {
-                        continue;
-                    }
-                    if phase == 2
-                        && (row_len > MAX_PIVOT_ROW_LEN || deg > 96 || deg >= max_other_deg)
-                    {
-                        continue;
-                    }
-
-                    let inv_abs = 1.0 / coeff.abs();
-                    let other_max = state.eq_rows[r]
-                        .iter()
-                        .filter(|&&(v, _)| v != var)
-                        .map(|&(_, c)| c.abs())
-                        .fold(0.0_f64, f64::max);
-                    let ratio_max = other_max * inv_abs;
-                    let step_amp = (ratio_max * state.row_amp[r]).max(state.row_amp[r]);
-                    if step_amp > MAX_COEFF_AMP || ratio_max * state.out_amp[var] > MAX_COEFF_AMP {
-                        continue;
-                    }
-                    // Guard backward chain depth and amplification into RHS variables.
-                    // (`out_fanout` only constrains a variable if that variable itself is later
-                    // chosen as a pivot, so many derived variables may share one hub variable.)
-                    let back_too_bad = state.eq_rows[r].iter().any(|&(v, c)| {
-                        v != var
-                            && (state.out_depth[var] + 1 > MAX_ELIM_DEPTH
-                                || c.abs() * inv_abs * state.out_amp[var] > MAX_COEFF_AMP)
+                    let inv_abs = 1.0 / pivot_val.abs();
+                    let targets_ok = self.eq_col_rows[var].iter().all(|&tr| {
+                        if tr == r || !self.eq_active[tr] {
+                            return true;
+                        }
+                        let Ok(pos) = self.eq_rows[tr].binary_search_by_key(&var, |&(v, _)| v)
+                        else {
+                            return true;
+                        };
+                        let mult_abs = self.eq_rows[tr][pos].1.abs() * inv_abs;
+                        mult_abs <= 10.0 && mult_abs * step_amp <= MAX_COEFF_AMP
                     });
-                    if back_too_bad {
+                    if targets_ok {
+                        self.commit_pivot(r, var, pivot_val, step_amp, false);
+                    }
+                }
+            }
+        }
+
+        protected
+    }
+
+    /// Sparse pivots on the remaining rows in phases of increasing fill.
+    fn eliminate_sparse(
+        &mut self,
+        fixed: &FixedVariables,
+        protected: &[bool],
+        detected_infeasible: &mut bool,
+    ) {
+        let fixed = &fixed.fixed;
+        // Apply generic sparse elimination to the remaining rows.
+        // Phase 0: exact non-increasing nnz (`total_net_fill <= 0`, zero or negative fill, up to len 12).
+        // Phase 1: small Markowitz fill (`total_net_fill <= MAX_MARKOWITZ_FILL`).
+        // Phase 2: coalescing DAG pivots (`deg < max_other_deg`) when no hints were supplied.
+        let mut pending: Vec<usize> = (0..self.eq_active.len())
+            .filter(|&r| self.eq_active[r])
+            .collect();
+        let mut next_pending = Vec::new();
+        let mut outer_passes = 0usize;
+
+        while outer_passes < 16 {
+            outer_passes += 1;
+            let mut eliminated_any = false;
+            next_pending.clear();
+
+            for phase in 0..3 {
+                let mut phase_eliminated = 0usize;
+                let mut deferred = Vec::new();
+                let max_row_len = if phase == 0 { 12 } else { MAX_PIVOT_ROW_LEN };
+                for &r in &pending {
+                    if !self.eq_active[r] {
+                        continue;
+                    }
+                    let row_len = self.eq_rows[r].len();
+                    if row_len == 0 {
+                        if self.eq_rhs[r].abs() > 1e-9 {
+                            *detected_infeasible = true;
+                        }
+                        self.eq_active[r] = false;
+                        continue;
+                    }
+                    if row_len > max_row_len || self.row_depth[r] >= MAX_ELIM_DEPTH {
+                        deferred.push(r);
                         continue;
                     }
 
-                    // Compute exact merged fill and target row bounds across active target rows.
-                    let mut total_net_fill: isize = 0;
-                    let mut too_bad = false;
-                    if deg > 1 {
-                        let target_cap = if phase == 2 { 128 } else { MAX_TARGET_ROW_LEN };
-                        for &tr in &state.eq_col_rows[var] {
-                            if tr == r || !state.eq_active[tr] {
-                                continue;
-                            }
-                            if state.row_depth[tr].max(state.row_depth[r] + 1) > MAX_ELIM_DEPTH {
-                                too_bad = true;
-                                break;
-                            }
-                            let Ok(pos) = state.eq_rows[tr].binary_search_by_key(&var, |&(v, _)| v)
-                            else {
-                                continue;
-                            };
-                            let mult_abs = state.eq_rows[tr][pos].1.abs() * inv_abs;
-                            if mult_abs > 10.0 || mult_abs * step_amp > MAX_COEFF_AMP {
-                                too_bad = true;
-                                break;
-                            }
-                            let mut added = 0usize;
-                            for &(ov, _) in &state.eq_rows[r] {
-                                if ov != var
-                                    && state.eq_rows[tr]
-                                        .binary_search_by_key(&ov, |&(v, _)| v)
-                                        .is_err()
-                                {
-                                    added += 1;
+                    let max_abs = self.eq_rows[r]
+                        .iter()
+                        .map(|&(_, c)| c.abs())
+                        .fold(0.0_f64, f64::max);
+                    if max_abs < PIVOT_ABS_TOL {
+                        deferred.push(r);
+                        continue;
+                    }
+                    let thresh = (PIVOT_REL_TOL * max_abs).max(PIVOT_ABS_TOL);
+
+                    // Select best pivot column in row `r`.
+                    let mut best: Option<(isize, usize, f64, f64)> = None;
+                    for &(var, coeff) in &self.eq_rows[r] {
+                        if self.eliminated[var]
+                            || fixed[var]
+                            || protected[var]
+                            || coeff.abs() < thresh
+                        {
+                            continue;
+                        }
+                        if self.out_depth[var] >= MAX_ELIM_DEPTH
+                            || self.out_fanout[var] > MAX_EXPAND_NNZ
+                        {
+                            continue;
+                        }
+                        let deg = self.eq_col_deg[var];
+                        if deg == 0 {
+                            continue;
+                        }
+                        let max_other_deg = self.eq_rows[r]
+                            .iter()
+                            .filter(|&&(v, _)| v != var)
+                            .map(|&(v, _)| self.eq_col_deg[v])
+                            .max()
+                            .unwrap_or(0);
+                        let pessimistic_fill = row_len.saturating_sub(2) * deg.saturating_sub(1);
+                        if phase == 0 && deg > 96 && pessimistic_fill > 0 {
+                            continue;
+                        }
+                        if phase == 1 && deg > 16 && pessimistic_fill > MAX_MARKOWITZ_FILL {
+                            continue;
+                        }
+                        if phase == 2
+                            && (row_len > MAX_PIVOT_ROW_LEN || deg > 96 || deg >= max_other_deg)
+                        {
+                            continue;
+                        }
+
+                        let inv_abs = 1.0 / coeff.abs();
+                        let other_max = self.eq_rows[r]
+                            .iter()
+                            .filter(|&&(v, _)| v != var)
+                            .map(|&(_, c)| c.abs())
+                            .fold(0.0_f64, f64::max);
+                        let ratio_max = other_max * inv_abs;
+                        let step_amp = (ratio_max * self.row_amp[r]).max(self.row_amp[r]);
+                        if step_amp > MAX_COEFF_AMP || ratio_max * self.out_amp[var] > MAX_COEFF_AMP
+                        {
+                            continue;
+                        }
+                        // Guard backward chain depth and amplification into RHS variables.
+                        // (`out_fanout` only constrains a variable if that variable itself is later
+                        // chosen as a pivot, so many derived variables may share one hub variable.)
+                        let back_too_bad = self.eq_rows[r].iter().any(|&(v, c)| {
+                            v != var
+                                && (self.out_depth[var] + 1 > MAX_ELIM_DEPTH
+                                    || c.abs() * inv_abs * self.out_amp[var] > MAX_COEFF_AMP)
+                        });
+                        if back_too_bad {
+                            continue;
+                        }
+
+                        // Compute exact merged fill and target row bounds across active target rows.
+                        let mut total_net_fill: isize = 0;
+                        let mut too_bad = false;
+                        if deg > 1 {
+                            let target_cap = if phase == 2 { 128 } else { MAX_TARGET_ROW_LEN };
+                            for &tr in &self.eq_col_rows[var] {
+                                if tr == r || !self.eq_active[tr] {
+                                    continue;
                                 }
+                                if self.row_depth[tr].max(self.row_depth[r] + 1) > MAX_ELIM_DEPTH {
+                                    too_bad = true;
+                                    break;
+                                }
+                                let Ok(pos) =
+                                    self.eq_rows[tr].binary_search_by_key(&var, |&(v, _)| v)
+                                else {
+                                    continue;
+                                };
+                                let mult_abs = self.eq_rows[tr][pos].1.abs() * inv_abs;
+                                if mult_abs > 10.0 || mult_abs * step_amp > MAX_COEFF_AMP {
+                                    too_bad = true;
+                                    break;
+                                }
+                                let mut added = 0usize;
+                                for &(ov, _) in &self.eq_rows[r] {
+                                    if ov != var
+                                        && self.eq_rows[tr]
+                                            .binary_search_by_key(&ov, |&(v, _)| v)
+                                            .is_err()
+                                    {
+                                        added += 1;
+                                    }
+                                }
+                                let new_len = self.eq_rows[tr].len() - 1 + added;
+                                // Strictly non-growing target rows are always allowed regardless of
+                                // existing row length (coalesces wide distributed-delay rows).
+                                if new_len > self.eq_rows[tr].len() && new_len > target_cap {
+                                    too_bad = true;
+                                    break;
+                                }
+                                total_net_fill += added as isize - 1;
                             }
-                            let new_len = state.eq_rows[tr].len() - 1 + added;
-                            // Strictly non-growing target rows are always allowed regardless of
-                            // existing row length (coalesces wide distributed-delay rows).
-                            if new_len > state.eq_rows[tr].len() && new_len > target_cap {
-                                too_bad = true;
-                                break;
-                            }
-                            total_net_fill += added as isize - 1;
+                        }
+                        if too_bad {
+                            continue;
+                        }
+                        if phase == 0 && total_net_fill > 0 {
+                            continue;
+                        }
+                        if phase == 1 && total_net_fill > MAX_MARKOWITZ_FILL as isize {
+                            continue;
+                        }
+                        if phase == 2
+                            && total_net_fill > ((row_len.saturating_sub(1)) * deg) as isize
+                        {
+                            continue;
+                        }
+                        let score = total_net_fill * 64
+                            + (self.row_depth[r].max(self.out_depth[var]) * 16 + row_len) as isize;
+                        if best.is_none_or(|(bs, _, bc, _)| {
+                            score < bs || (score == bs && coeff.abs() > bc.abs())
+                        }) {
+                            best = Some((score, var, coeff, step_amp));
                         }
                     }
-                    if too_bad {
+
+                    let Some((_, pivot_var, pivot_val, step_amp)) = best else {
+                        deferred.push(r);
                         continue;
-                    }
-                    if phase == 0 && total_net_fill > 0 {
-                        continue;
-                    }
-                    if phase == 1 && total_net_fill > MAX_MARKOWITZ_FILL as isize {
-                        continue;
-                    }
-                    if phase == 2 && total_net_fill > ((row_len.saturating_sub(1)) * deg) as isize {
-                        continue;
-                    }
-                    let score = total_net_fill * 64
-                        + (state.row_depth[r].max(state.out_depth[var]) * 16 + row_len) as isize;
-                    if best.is_none_or(|(bs, _, bc, _)| {
-                        score < bs || (score == bs && coeff.abs() > bc.abs())
-                    }) {
-                        best = Some((score, var, coeff, step_amp));
-                    }
+                    };
+
+                    self.commit_pivot(r, pivot_var, pivot_val, step_amp, true);
+                    eliminated_any = true;
+                    phase_eliminated += 1;
                 }
-
-                let Some((_, pivot_var, pivot_val, step_amp)) = best else {
-                    deferred.push(r);
-                    continue;
-                };
-
-                state.commit_pivot(r, pivot_var, pivot_val, step_amp, true);
-                eliminated_any = true;
-                phase_eliminated += 1;
+                pending = deferred;
+                if phase == 0 && phase_eliminated >= 32 {
+                    // Repeat zero-fill sweeps before moving to fill-creating pivots.
+                    break;
+                }
             }
-            pending = deferred;
-            if phase == 0 && phase_eliminated >= 32 {
-                // Repeat zero-fill sweeps before moving to fill-creating pivots.
+            if !eliminated_any {
                 break;
             }
-        }
-        if !eliminated_any {
-            break;
-        }
-        next_pending.extend(pending.iter().copied());
-        std::mem::swap(&mut pending, &mut next_pending);
-    }
-
-    let ElimState {
-        eq_active,
-        eliminated,
-        pivots,
-        l_ops,
-        ..
-    } = state;
-
-    // Build retained variable index map.
-    let mut retained_vars = Vec::with_capacity(n);
-    let mut orig_to_red = vec![None; n];
-    for j in 0..n {
-        if !fixed[j] && !eliminated[j] {
-            orig_to_red[j] = Some(retained_vars.len());
-            retained_vars.push(j);
+            next_pending.extend(pending.iter().copied());
+            std::mem::swap(&mut pending, &mut next_pending);
         }
     }
-    let n_red = retained_vars.len();
+}
 
-    // Build exact affine expansion `d = expand_c + expand_t * s` in reverse pivot order.
-    let mut expand_c = vec![0.0; n];
-    let mut expand_t: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    for j in 0..n {
-        if fixed[j] {
-            expand_c[j] = fixed_val[j];
-        } else if let Some(k) = orig_to_red[j] {
-            expand_t[j].push((k, 1.0));
-        }
-    }
-    for step in pivots.iter().rev() {
-        let inv_p = 1.0 / step.pivot_val;
-        let mut c_p = step.rhs * inv_p;
-        let mut acc: Vec<(usize, f64)> = Vec::new();
-        for &(var, coeff) in &step.row_terms {
-            let scale = -coeff * inv_p;
-            c_p += scale * expand_c[var];
-            for &(k, t_val) in &expand_t[var] {
-                acc.push((k, scale * t_val));
+/// Exact affine expansion `d = c + T s` from reduced to original coordinates.
+struct Expansion {
+    n_red: usize,
+    retained_vars: Vec<usize>,
+    expand_c: Vec<f64>,
+    expand_t: Vec<Vec<(usize, f64)>>,
+}
+
+impl Expansion {
+    fn new(fixed: &FixedVariables, eliminated: &[bool], pivots: &[PivotStep]) -> Self {
+        let FixedVariables { fixed, fixed_val } = fixed;
+        let n = fixed.len();
+        // Build retained variable index map.
+        let mut retained_vars = Vec::with_capacity(n);
+        let mut orig_to_red = vec![None; n];
+        for j in 0..n {
+            if !fixed[j] && !eliminated[j] {
+                orig_to_red[j] = Some(retained_vars.len());
+                retained_vars.push(j);
             }
         }
-        compress_row(&mut acc);
-        expand_c[step.pivot_var] = c_p;
-        expand_t[step.pivot_var] = acc;
-    }
+        let n_red = retained_vars.len();
 
+        // Build exact affine expansion `d = expand_c + expand_t * s` in reverse pivot order.
+        let mut expand_c = vec![0.0; n];
+        let mut expand_t: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for j in 0..n {
+            if fixed[j] {
+                expand_c[j] = fixed_val[j];
+            } else if let Some(k) = orig_to_red[j] {
+                expand_t[j].push((k, 1.0));
+            }
+        }
+        for step in pivots.iter().rev() {
+            let inv_p = 1.0 / step.pivot_val;
+            let mut c_p = step.rhs * inv_p;
+            let mut acc: Vec<(usize, f64)> = Vec::new();
+            for &(var, coeff) in &step.row_terms {
+                let scale = -coeff * inv_p;
+                c_p += scale * expand_c[var];
+                for &(k, t_val) in &expand_t[var] {
+                    acc.push((k, scale * t_val));
+                }
+            }
+            compress_row(&mut acc);
+            expand_c[step.pivot_var] = c_p;
+            expand_t[step.pivot_var] = acc;
+        }
+
+        Self {
+            n_red,
+            retained_vars,
+            expand_c,
+            expand_t,
+        }
+    }
+}
+
+/// Equality rows left after elimination, rebuilt from the original equations.
+struct RemainingEqualities {
+    rem_eq_orig: Vec<usize>,
+    eq_row_scales: Vec<f64>,
+    a_mat: CscMatrix,
+    b_red: Vec<f64>,
+}
+
+fn remaining_equalities(
+    qp: &QpProblem<'_>,
+    eq_active: &[bool],
+    expansion: &Expansion,
+    detected_infeasible: &mut bool,
+) -> RemainingEqualities {
+    let Expansion {
+        n_red,
+        expand_c,
+        expand_t,
+        ..
+    } = expansion;
+    let n_red = *n_red;
     // Transform remaining un-eliminated equality rows from the ORIGINAL equations (zero drift),
     // normalizing each row to unit infinity norm for numerical conditioning in PIQP.
     let mut rem_eq_orig = Vec::new();
@@ -740,7 +894,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         if !eq_active[r] {
             continue;
         }
-        let (row_red, shift) = substitute_linear(orig_entries, &expand_c, &expand_t);
+        let (row_red, shift) = substitute_linear(orig_entries, expand_c, expand_t);
         let rhs = orig_rhs - shift;
         let max_abs = row_red
             .iter()
@@ -748,7 +902,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
             .fold(0.0_f64, f64::max);
         if row_red.is_empty() || max_abs < 1e-12 {
             if rhs.abs() > 1e-9 {
-                detected_infeasible = true;
+                *detected_infeasible = true;
             }
             continue;
         }
@@ -767,6 +921,17 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
     }
     let a_mat = CscMatrix::from_columns(b_red.len(), a_cols);
 
+    RemainingEqualities {
+        rem_eq_orig,
+        eq_row_scales,
+        a_mat,
+        b_red,
+    }
+}
+
+/// Box on the reduced step: physical bounds, intersected with the trust radius.
+fn step_box(qp: &QpProblem<'_>, retained_vars: &[usize]) -> (Vec<f64>, Vec<f64>) {
+    let n_red = retained_vars.len();
     // Initialize reduced variable box bounds (including optional trust-region bounds on retained vars).
     let mut s_l = vec![f64::NEG_INFINITY; n_red];
     let mut s_u = vec![f64::INFINITY; n_red];
@@ -781,6 +946,32 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         s_u[k] = hi;
     }
 
+    (s_l, s_u)
+}
+
+/// Inequality rows after presolve, with the origin of each merged bound.
+struct ReducedInequalities {
+    g_mat: CscMatrix,
+    h_l: Vec<f64>,
+    h_u: Vec<f64>,
+    ineq_scales: Vec<f64>,
+    ineq_rows: Vec<MergedRow>,
+}
+
+fn presolve_inequalities(
+    qp: &QpProblem<'_>,
+    pivots: &[PivotStep],
+    expansion: &Expansion,
+    (s_l, s_u): (&[f64], &[f64]),
+    detected_infeasible: &mut bool,
+) -> ReducedInequalities {
+    let Expansion {
+        n_red,
+        expand_c,
+        expand_t,
+        ..
+    } = expansion;
+    let n_red = *n_red;
     // Collect reduced inequality rows: original inequalities + physical bounds on eliminated variables.
     let mut raw_ineqs: Vec<(IneqOrigin, SparseRow, f64, f64)> =
         Vec::with_capacity(qp.inequalities.len() + pivots.len());
@@ -788,7 +979,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         if !lo.is_finite() && !hi.is_finite() {
             continue;
         }
-        let (row_red, shift) = substitute_linear(entries, &expand_c, &expand_t);
+        let (row_red, shift) = substitute_linear(entries, expand_c, expand_t);
         raw_ineqs.push((
             IneqOrigin::Original(orig_con),
             row_red,
@@ -796,7 +987,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
             hi - shift,
         ));
     }
-    for step in &pivots {
+    for step in pivots {
         let p = step.pivot_var;
         let lo = qp.d_l[p];
         let hi = qp.d_u[p];
@@ -824,7 +1015,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
             .fold(0.0_f64, f64::max);
         if row_red.is_empty() || max_abs < 1e-12 {
             if (lo.is_finite() && lo > 1e-9) || (hi.is_finite() && hi < -1e-9) {
-                detected_infeasible = true;
+                *detected_infeasible = true;
             }
             continue;
         }
@@ -941,6 +1132,24 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
     }
     let g_mat = CscMatrix::from_columns(g_rows.len(), g_cols);
 
+    ReducedInequalities {
+        g_mat,
+        h_l,
+        h_u,
+        ineq_scales,
+        ineq_rows,
+    }
+}
+
+/// Reduced objective `P = Tᵀ H T` (upper triangle) and `g = Tᵀ (∇f + H c)`.
+fn reduced_objective(qp: &QpProblem<'_>, expansion: &Expansion) -> (CscMatrix, Vec<f64>) {
+    let Expansion {
+        n_red,
+        expand_c,
+        expand_t,
+        ..
+    } = expansion;
+    let n_red = *n_red;
     // Transform quadratic objective:
     //   g_hat = T^T (g + H c)
     //   H_hat = T^T H T  (upper triangular CSC)
@@ -1005,29 +1214,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
     }
     let p_upper = CscMatrix::from_columns(n_red, p_cols);
 
-    ReducedQp {
-        n_orig: n,
-        n_red,
-        retained_vars,
-        expand_c,
-        expand_t,
-        p_upper,
-        g_red,
-        a_mat,
-        b_red,
-        g_mat,
-        h_l,
-        h_u,
-        ineq_scales,
-        s_l,
-        s_u,
-        rem_eq_orig,
-        eq_row_scales,
-        pivots,
-        l_ops,
-        ineq_rows,
-        detected_infeasible,
-    }
+    (p_upper, g_red)
 }
 
 impl ReducedQp {
