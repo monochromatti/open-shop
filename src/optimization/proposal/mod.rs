@@ -6,7 +6,7 @@ mod model;
 
 use crate::{Error, Schedule, numerics::time_grid::TimeDiscretization};
 use model::{ProposalModel, Reference};
-use oximo::{ScipOptions, prelude::*, solvers::Scip};
+use oximo::{ScipOptions, ScipPersistent, prelude::*};
 use std::time::Duration;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -244,13 +244,17 @@ impl Proposal {
 
 /// Solve the proposal model and return up to `maximum` distinct discrete
 /// assignments from SCIP's solution pool, best first. `excluded` assignments
-/// are cut off. `previous` is the linearization reference.
+/// are cut off. `previous` is the linearization reference, and its discrete
+/// controls are offered to SCIP as a starting solution. With `refining`,
+/// the reference already came from a dispatched proposal, so SCIP stops at
+/// a quarter of the allowance once it has any solution.
 pub(crate) fn propose(
     problem: &crate::PreparedProblem<'_>,
     previous: Option<&Schedule>,
     excluded: &[DiscreteControls],
     seconds: f64,
     maximum: usize,
+    refining: bool,
 ) -> Result<Vec<Proposal>, Error> {
     let case = problem.case();
     let seed_commitment = previous.is_none()
@@ -289,15 +293,16 @@ pub(crate) fn propose(
         .mip_gap(0.01)
         .time_limit(Duration::from_secs_f64(seconds))
         .threads(1)
+        .real_param("heuristics/completesol/maxunknownrate", 1.0)
         .verbose(false);
-    // When testing a continuation, give SCIP time to complete the hint.
-    // Without an incumbent the full search allowance remains available.
-    let options = if seed_commitment {
+    // A started solution lets SCIP stop early. A first proposal from an
+    // unrelated reference keeps the full allowance to find a different one.
+    let options = if seed_commitment || refining {
         options.real_param("limits/softtime", seconds / 4.)
     } else {
         options
     };
-    let result = Scip::new()
+    let result = ScipPersistent::new()
         .solve(&m, &options)
         .map_err(|e| Error::Solver(e.to_string()))?;
 

@@ -198,6 +198,9 @@ impl<'m> ProposalModel<'m> {
         for assignment in excluded {
             f.exclude(assignment, &on, &gates.weights, &river_state);
         }
+        if let Some(point) = &reference.point {
+            f.hint(&point.controls, &on, &position, &river_state)?;
+        }
         revenue = revenue - f.gate_movement(&gates.opening);
         revenue = revenue + linear_expression(&problem.water_value, &columns, f.zero);
         revenue = revenue - problem.observations.cost(m, &columns, f.zero, None)?;
@@ -1044,6 +1047,47 @@ impl<'a, 'm> Formulation<'a, 'm> {
             }
         }
         constraint!(self.m, difference >= 1.);
+    }
+
+    /// Offer the reference's discrete controls to SCIP as a partial solution.
+    /// SCIP completes the continuous variables, and discards the hint if the
+    /// linearization or a no-good cut makes it infeasible.
+    fn hint(
+        &self,
+        controls: &DiscreteControls,
+        on: &Matrix<'m>,
+        position: &IndexedVar<'m, usize>,
+        river_state: &Matrix<'m>,
+    ) -> Result<(), Error> {
+        let m = self.m;
+        let case = self.problem.case();
+        for (g, unit) in case.system.units.iter().enumerate() {
+            if case.commitment.contains_key(&unit.name) {
+                continue;
+            }
+            for (t, &state) in controls.unit_on[g].iter().enumerate() {
+                m.set_initial(on[[g, t]], f64::from(state))?;
+            }
+        }
+        let mut index = 0;
+        for (e, row) in self.problem.data.operating.tunnels.iter().enumerate() {
+            for (t, interval) in row.iter().enumerate() {
+                if interval.positions.len() == 1 {
+                    continue;
+                }
+                for i in 0..interval.positions.len() {
+                    let chosen = i == controls.gate_position[e][t];
+                    m.set_initial(position[[index + i]], f64::from(chosen))?;
+                }
+                index += interval.positions.len();
+            }
+        }
+        for (d, row) in controls.river_on.iter().enumerate() {
+            for (t, &state) in row.iter().enumerate() {
+                m.set_initial(river_state[[d, t]], f64::from(state))?;
+            }
+        }
+        Ok(())
     }
 
     /// Gate movement `m ≥ |opening_t − opening_{t−1}|` and its cost.

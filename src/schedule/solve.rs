@@ -172,6 +172,7 @@ impl PreparedProblem<'_> {
                     &excluded,
                     remaining.min(options.time_limit / 4.),
                     maximum,
+                    !dispatched.is_empty(),
                 ) {
                     Ok(proposals) => proposals.into(),
                     Err(error) if error.failed_replay() && best.is_some() => {
