@@ -284,6 +284,19 @@ fn continuous_gate_inputs_are_validated() {
     let mut c = continuous(None, vec![3., 3.]);
     c.system.tunnels[0].gate_positions = vec![0., 0.5];
     assert!(SchedulingProblem::new(&c).is_err());
+    // An open initial position in the range is admitted, and a restart that
+    // leaves the gate at an interior opening gives a valid case.
+    let mut c = continuous(None, vec![3., 3.]);
+    c.system.tunnels[0].initial_opening = Some(0.5);
+    let s = solve(&c);
+    let next = SchedulingProblem::new(&c)
+        .unwrap()
+        .restart_case(&s, 1.)
+        .unwrap();
+    assert!((next.system.tunnels[0].initial_opening.unwrap() - 0.5625).abs() < 1e-6);
+    assert!(SchedulingProblem::new(&next).is_ok());
+    c.system.tunnels[0].initial_opening = Some(0.1);
+    assert!(SchedulingProblem::new(&c).is_err());
     // A prescribed opening in the range is held, also in the continuous mode.
     let mut c = continuous(None, vec![0., 100.]);
     c.operations.retain(|o| o.attribute != Attribute::FlowMax);

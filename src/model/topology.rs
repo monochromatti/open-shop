@@ -406,6 +406,7 @@ impl ScheduleCase {
                 || !tunnel.gate_adjustment_cost.is_finite()
                 || tunnel.gate_adjustment_cost < 0.
                 || (!tunnel.gate_positions.is_empty()
+                    && tunnel.continuous_opening.is_none()
                     && (!tunnel.gate_positions.contains(&tunnel.opening)
                         || !tunnel
                             .gate_positions
@@ -515,6 +516,14 @@ impl ScheduleCase {
                     .is_none_or(|c| c.values().contains(&0.));
             if !ideal {
                 continue;
+            }
+            // An outfall leaves the target balance, so conservation would not
+            // determine an ideal link's flow.
+            if tunnel.discharge_river.is_some() {
+                return Err(Error::Input(format!(
+                    "{}: a zero-resistance link cannot discharge into a river",
+                    tunnel.name
+                )));
             }
             let (ra, rb) = (find(&mut root, a), find(&mut root, b));
             if ra == rb || (fixed[ra] && fixed[rb]) {

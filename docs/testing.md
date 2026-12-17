@@ -66,19 +66,25 @@ only the supplied files.
 submerged two-reservoir cascade with different terminal water values, a wet
 reservoir outlet into a reach with a uniform 0–2 h travel time and 6 h of
 pre-horizon release, and a reversible pump/turbine pair with a listed-position
-side gate. `tests/parity_fixtures.rs` solves them and checks, from the schedule
-arrays alone, the horizon water balance of every reservoir and reach (including
-transit inventory) and the signed objective: delivered energy less pumping
-consumption, plus stored and in-transit water value. It also checks that a
+side gate. `tests/parity_fixtures.rs` solves them and checks accounting and
+conservation identities from the schedule arrays: the horizon water balance of
+every reservoir from machine, tunnel, withdrawal and arrival volumes, reach
+inventory against releases and arrivals, and the signed objective from the
+reported power, stored water and transit inventory. The reach and power checks
+reuse the schedule's own routing and conversion, so transport timing is checked
+only by the hand-computed dispersed-reach case. The test also checks that a
 transfer changes stored value by the difference of the two water values, and
 that removing or misrouting a release fails the water check.
 
 Every record carries an `outcome`. A `schedule` binary gives
 `expired_unverified` (no schedule), `replay_failure` (a returned schedule that
-fails validation or replay error at most one) or `verified`. With `--gap G`
+fails validation or has no normalized replay error at most one) or
+`verified`. With `--gap G`
 the binaries are run as `check_gap CASE cold SECONDS G` and report the upper
 bound, relative gap and time to first verified schedule, with outcome
-`verified_on_target`, `verified_outside_gap` or `expired_unverified`. For
+`verified_on_target` or `verified_outside_gap` (from the exit code, since the
+printed gap is rounded), `expired_unverified`, or `error` when the binary
+fails before solving. For
 example
 
 ```sh

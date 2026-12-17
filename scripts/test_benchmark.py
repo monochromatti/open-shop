@@ -19,13 +19,15 @@ class Outcomes(unittest.TestCase):
 
     def test_bounded_runs(self):
         line = "objective=100.00 upper=100.50 gap=0.500% first_verified=1.250s bounding=1s elapsed=3s"
-        on = parse_bounded(line, 0.01)
+        on = parse_bounded(line, 0)
         self.assertEqual(on["outcome"], "verified_on_target")
         self.assertAlmostEqual(on["relative_gap"], 0.005)
         self.assertEqual(on["first_verified_seconds"], 1.25)
-        self.assertEqual(parse_bounded(line, 0.001)["outcome"], "verified_outside_gap")
+        # check_gap exits nonzero when the exact gap misses the target.
+        self.assertEqual(parse_bounded(line, 1)["outcome"], "verified_outside_gap")
         none = "objective=none upper=120.00 gap=none controls_available=false first_verified=none"
-        self.assertEqual(parse_bounded(none, 0.01)["outcome"], "expired_unverified")
+        self.assertEqual(parse_bounded(none, 1)["outcome"], "expired_unverified")
+        self.assertEqual(parse_bounded("", 1)["outcome"], "error")
 
 
 if __name__ == "__main__":

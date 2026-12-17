@@ -5,7 +5,7 @@ Each record has an `outcome`: `expired_unverified` (no schedule returned),
 `replay_failure` (a schedule that fails validation or finer replay),
 `verified` (schedule binaries, no bound), and with `--gap` for bounded
 binaries such as the `check_gap` example `verified_on_target` or
-`verified_outside_gap`.
+`verified_outside_gap`. A bounded run that fails before solving is `error`.
 """
 
 import argparse
@@ -46,8 +46,9 @@ def classify(schedule):
     return "verified" if feasible and error is not None and error <= 1 else "replay_failure"
 
 
-def parse_bounded(text, target):
-    """Fields of a `check_gap` summary line and its outcome against `target`."""
+def parse_bounded(text, exit_code):
+    """Fields of a `check_gap` summary line. Its exit code decides the gap
+    outcome, since the printed gap is rounded."""
     fields = dict(re.findall(r"(\w+)=(\S+)", text))
     number = lambda key: (
         None if fields.get(key, "none") == "none" else float(fields[key].rstrip("%s"))
@@ -58,9 +59,11 @@ def parse_bounded(text, target):
         "relative_gap": None if gap is None else gap / 100,
         "first_verified_seconds": number("first_verified"),
     }
-    if record["objective"] is None:
+    if not fields:
+        record["outcome"] = "error"
+    elif record["objective"] is None:
         record["outcome"] = "expired_unverified"
-    elif record["relative_gap"] is not None and record["relative_gap"] <= target:
+    elif exit_code == 0:
         record["outcome"] = "verified_on_target"
     else:
         record["outcome"] = "verified_outside_gap"
@@ -80,7 +83,7 @@ def measure(binary, case, seconds, output, gap=None):
         "seconds": elapsed, "exit": result.returncode,
     }
     if gap is not None:
-        record.update(parse_bounded(output.read_text(), gap))
+        record.update(parse_bounded(output.read_text(), result.returncode))
         return record
     try:
         schedule = json.loads(output.read_text())
@@ -116,7 +119,8 @@ def main():
     for trial in range(args.repeat):
         for i, case in enumerate(cases):
             for j, binary in binaries:
-                output = args.output / f"schedule-{trial}-{i}-{j}.json"
+                suffix = "txt" if args.gap is not None else "json"
+                output = args.output / f"run-{trial}-{i}-{j}.{suffix}"
                 record = measure(binary.resolve(), case, args.seconds, output, args.gap)
                 print(json.dumps(record), flush=True)
         binaries.reverse()

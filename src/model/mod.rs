@@ -516,7 +516,8 @@ impl TailraceLoss {
     pub fn curves(&self) -> &[crate::TableCurve] {
         &self.data.curves
     }
-    /// Loss in m; discharge must lie in every curve's domain.
+    /// Loss in m; discharge must lie in the domain of the curves interpolated
+    /// at this receiving level.
     pub fn value(&self, discharge: f64, receiving_level: f64) -> Result<f64, Error> {
         self.family().value(discharge, receiving_level)
     }
@@ -622,7 +623,9 @@ impl Unit {
         match self.mode {
             UnitMode::Pump => crate::hydraulics::machine::motor_input(self, hydraulic / eta),
             UnitMode::Generate => match &self.generator_efficiency_curve {
-                Some(c) => crate::hydraulics::machine::electrical_power(c, hydraulic * eta),
+                Some(c) => {
+                    crate::hydraulics::machine::electrical_power(c, self.power, hydraulic * eta)
+                }
                 None => Ok(hydraulic * eta),
             },
         }
@@ -645,7 +648,7 @@ impl Unit {
                 self.generator_efficiency_curve
                     .as_ref()
                     .map_or(hydraulic * eta, |c| {
-                        crate::hydraulics::machine::electrical_power(c, hydraulic * eta)
+                        crate::hydraulics::machine::electrical_power(c, self.power, hydraulic * eta)
                             .unwrap_or(f64::NAN)
                     })
             }

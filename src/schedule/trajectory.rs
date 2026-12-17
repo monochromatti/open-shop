@@ -273,12 +273,39 @@ impl PreparedProblem<'_> {
             ));
         }
         let values = OperatingValues::new(schedule)?;
+        // Recompute named observations from the physical arrays on this
+        // problem's grid. A schedule on another grid (for example a finer
+        // replay) supplies interval averages, whose shape is checked.
+        let mut columns = self.routing.primary_column_values(
+            &schedule.unit_flow,
+            &schedule.tunnel_flow,
+            &schedule.river_withdrawal,
+        );
+        let observed: Vec<Vec<f64>> = if columns.len() == self.routing.primary_columns {
+            self.routing.complete_columns(&mut columns);
+            self.observations
+                .rates
+                .iter()
+                .map(|row| row.iter().map(|f| f.value(&columns)).collect())
+                .collect()
+        } else if schedule.observed_flow.len() == case.flow_requirements.len()
+            && schedule
+                .observed_flow
+                .iter()
+                .all(|row| row.len() == case.prices.len() && row.iter().all(|q| q.is_finite()))
+        {
+            schedule.observed_flow.clone()
+        } else {
+            return Err(Error::Input(
+                "observed flows do not match the case's requirements and intervals".into(),
+            ));
+        };
         let (_, soft_penalty_cost, _) = self.data.soft_limits.assess(
             case,
             &values.storage,
             &values.unit_power,
             &values.unit_flow,
-            &schedule.observed_flow,
+            &observed,
         );
         let (_, release_penalty_cost) =
             release_penalty(case, &self.data.operating, &values.river_release);

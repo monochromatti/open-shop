@@ -18,9 +18,9 @@ reserve-market documentation.
 
 All products held in the same interval are *simultaneous obligations*: each
 MW of headroom above (or below) a unit's scheduled power can serve one product
-only. Activation of one product is not assumed to happen together with the
-others; each group's operating point is checked as an alternative activation,
-not as a sum of activations.
+only. The check is conservative: the bands of all groups in one direction are
+activated together at one station operating point per direction, so the summed
+upward (or downward) activation must be deliverable at once.
 
 ## Encoding
 

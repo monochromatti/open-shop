@@ -403,13 +403,7 @@ pub(crate) fn motor_input(u: &Unit, shaft: f64) -> Result<f64, Error> {
         return Ok(0.);
     }
     let (x, y) = (c.coordinates(), c.values());
-    let i = x
-        .iter()
-        .zip(y)
-        .position(|(&p, &e)| p * e > shaft)
-        .unwrap_or(x.len() - 1)
-        .saturating_sub(1)
-        .min(x.len() - 2);
+    let i = on_state_segment(x, u.power, |k| x[k] * y[k] >= shaft);
     let b = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
     let a = y[i] - b * x[i];
     let discriminant = a * a + 4. * b * shaft;
@@ -428,19 +422,30 @@ pub(crate) fn motor_input(u: &Unit, shaft: f64) -> Result<f64, Error> {
     Ok(p)
 }
 
-pub(crate) fn electrical_power(c: &TableCurve, shaft: f64) -> Result<f64, Error> {
+/// The table segment that holds the inversion: the first on-state segment
+/// whose upper knot reaches the target, else the last on-state segment. Only
+/// on-state segments are validated as monotone; the others are never searched.
+fn on_state_segment(x: &[f64], on: crate::Bounds, reaches: impl Fn(usize) -> bool) -> usize {
+    let segment = |p: f64| {
+        x.partition_point(|v| *v <= p)
+            .saturating_sub(1)
+            .min(x.len() - 2)
+    };
+    let (first, last) = (segment(on.min), segment(on.max).max(segment(on.min)));
+    (first..=last).find(|&i| reaches(i + 1)).unwrap_or(last)
+}
+
+pub(crate) fn electrical_power(
+    c: &TableCurve,
+    on: crate::Bounds,
+    shaft: f64,
+) -> Result<f64, Error> {
     if shaft == 0. {
         return Ok(0.);
     }
     let x = c.coordinates();
     let y = c.values();
-    let i = x
-        .iter()
-        .zip(y)
-        .position(|(&p, &e)| p / e > shaft)
-        .unwrap_or(x.len() - 1)
-        .saturating_sub(1)
-        .min(x.len() - 2);
+    let i = on_state_segment(x, on, |k| x[k] / y[k] >= shaft);
     let slope = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
     let intercept = y[i] - slope * x[i];
     let denominator = 1. - shaft * slope;
@@ -450,6 +455,11 @@ pub(crate) fn electrical_power(c: &TableCurve, shaft: f64) -> Result<f64, Error>
         ));
     }
     Ok(shaft * intercept / denominator)
+}
+
+/// Table segments that overlap the on-state power range.
+fn on_state(x: &[f64], on: crate::Bounds) -> impl Iterator<Item = usize> + '_ {
+    (0..x.len() - 1).filter(move |&i| x[i + 1] > on.min && x[i] < on.max)
 }
 
 pub(crate) fn validate_unit(u: &Unit) -> Result<(), Error> {
@@ -470,7 +480,8 @@ pub(crate) fn validate_unit(u: &Unit) -> Result<(), Error> {
                 if u.motor_efficiency != 1.
                     || x[0] > u.power.min
                     || *x.last().unwrap() < u.power.max
-                    || y.iter().any(|e| *e <= 0. || *e > 1.)
+                    || on_state(x, u.power)
+                        .any(|i| [y[i], y[i + 1]].iter().any(|e| *e <= 0. || *e > 1.))
                     || (0..x.len() - 1).any(|i| {
                         let b = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
                         let a = y[i] - b * x[i];
@@ -517,15 +528,14 @@ pub(crate) fn validate_unit(u: &Unit) -> Result<(), Error> {
     // The table describes the on state [p_min, p_max]; the off state is exact
     // zero work and needs no lookup. On a segment with efficiency a + b P, the
     // shaft power P / (a + b P) increases exactly when the intercept a > 0.
-    if let Some(c) = &u.generator_efficiency_curve {
-        let x = c.coordinates();
-        let y = c.values();
+    if let (UnitMode::Generate, Some(c)) = (u.mode, &u.generator_efficiency_curve) {
+        let (x, y) = (c.coordinates(), c.values());
         if x[0] > u.power.min
             || *x.last().unwrap() < u.power.max
-            || y.iter().any(|e| *e <= 0. || *e > 1.)
-            || (0..x.len() - 1)
-                .filter(|&i| x[i + 1] > u.power.min && x[i] < u.power.max)
-                .any(|i| y[i] - x[i] * (y[i + 1] - y[i]) / (x[i + 1] - x[i]) <= 0.)
+            || on_state(x, u.power).any(|i| {
+                let b = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+                [y[i], y[i + 1]].iter().any(|e| *e <= 0. || *e > 1.) || y[i] - x[i] * b <= 0.
+            })
         {
             return Err(invalid(
                 "electrical efficiency must cover [p_min,p_max] and give increasing required shaft power",

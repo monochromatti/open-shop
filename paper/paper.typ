@@ -251,7 +251,7 @@ The tunnel resistance $R_e>=0$ and additional gate resistance $G_e>=0$ have
 units $"s"^2/"m"^5$. With $K_e=0$ an open link is ideal: @eq:tunnel equates
 the end heads and junction conservation determines $Q_e$. Ideal links are
 admitted only as trees through pressure junctions with at most one fixed-head
-node, where that flow is unique; loops of ideal links are rejected. Positive $Q$ requires $H_v>H_w$, and negative $Q$
+node, where that flow is unique; loops of ideal links are rejected. For $K_e>0$, positive $Q$ requires $H_v>H_w$, and negative $Q$
 requires $H_v<H_w$. In either direction, friction dissipates energy with a
 loss proportional to $Q^2$. Flows through branches and loops follow from
 these head equations and the junction balances.
@@ -265,8 +265,8 @@ $[min_b K_e (b), max_b K_e (b)]$, and the global model keeps $b$ and
 $r=K_e (b)$ with the exact link $r b=R_e$ or $r=R_e+G_e (b)$.
 
 Tunnel mouths at elevations $z_v, z_w$ make the ends act at
-$E=max(H, z)$, and a supplying mouth with inlet coefficient $C$ admits at most
-$W=C[H-z]_+^(3/2)$. An open tunnel with mouths then satisfies
+$E=max(H, z)$, and a supplying mouth with weir coefficient $c^"weir"$ admits at most
+$W=c^"weir" [H-z]_+^(3/2)$. An open tunnel with mouths then satisfies
 
 $ K_e Q abs(Q) = "clamp"(E_v - E_w, -K_e W_w^2, K_e W_v^2). $ <eq:mouths>
 
@@ -426,7 +426,8 @@ Turbine efficiency converts hydraulic power to shaft power. Electrical
 efficiency $e_g$ accounts for the remaining conversion to electrical output.
 It is a separate piecewise-linear function of _electrical output_ $P$, so
 @eq:power must be solved for $P$ even when $q,h$ are known. We require
-$P \/ e_g (P)$ to be strictly increasing over the admissible output range.
+$P \/ e_g (P)$ to be strictly increasing over the on-state output range
+$[underline(P)_g, overline(P)_g]$; the off state $P=0$ needs no lookup.
 The scalar power equation then has at most one admissible solution.
 If no electrical-efficiency curve is given, $e_g=1$.
 
@@ -953,10 +954,12 @@ with $z$ in place of $u$, and no minimum-duration requirement. Costs depend on
 these transitions and on changes in upstream rate:
 
 $ C^"river" = sum_(r,t) (c_(r t)^"change" abs(R_(r t)-R_(r,t-1))
+  + c_(r t)^"use" Delta_t R_(r t)
   + c_(r t)^"start" a_(r t)^+ + c_(r t)^"stop" a_(r t)^-). $
 
-The rate-change term also applies without a river operating state. Each cost
-is charged once, without a duration multiplier. The first comparison uses
+The rate-change term also applies without a river operating state. Change,
+start and stop costs are charged once, without a duration multiplier; the
+usage cost integrates the entry flow over the interval, $Delta_t$ in hours. The first comparison uses
 supplied previous flow; an unspecified previous flow omits that rate-change
 comparison. Transition costs require a known initial state and a positive
 minimum rate. Signed instantaneous channels have no such state. Finer replay
@@ -1604,7 +1607,7 @@ efficiency-table head segment, generating shaft power is cubic at most. For
 pumping, multiplying a power bound by the positive efficiency gives a quadratic
 inequality. Evaluate these polynomials at segment endpoints and at their
 interior stationary points. The electrical generation relation $P/e(P)$ is
-strictly increasing, so its limit values give equivalent shaft-power bounds.
+strictly increasing on the on-state range, so its limit values give equivalent shaft-power bounds.
 No time interpolation or additional integration step is needed for this check.
 When conversion is monotone over the full declared operating range, endpoint
 inequalities already enforce the range limit. In that case, omit the redundant

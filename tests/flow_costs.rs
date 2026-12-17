@@ -167,6 +167,14 @@ fn a_priced_tunnel_floor_charges_the_shortfall_without_moving_water() {
         .objective_components(&s)
         .unwrap();
     assert!((parts.soft_penalty_cost - 43.2).abs() < 1e-6);
+    // The components recompute the observed flow instead of trusting the report.
+    let mut reported = s.clone();
+    reported.observed_flow = vec![vec![6.; 2]];
+    let parts = SchedulingProblem::new(&c)
+        .unwrap()
+        .objective_components(&reported)
+        .unwrap();
+    assert!((parts.soft_penalty_cost - 43.2).abs() < 1e-6);
     assert!(parts.release_penalty_cost.abs() < 1e-12 && parts.river_usage_cost.abs() < 1e-12);
     // A smaller allowance than the shortfall cannot be met with a shut gate.
     let s = SchedulingProblem::new(&closed_tunnel(3.))

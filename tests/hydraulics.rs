@@ -1078,10 +1078,38 @@ fn a_shut_ideal_link_carries_no_flow_and_does_not_tie_heads() {
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.tunnel_flow[0].iter().all(|q| *q == 0.));
     assert!(s.storage[0].iter().all(|v| (*v - 5e5).abs() < 1e-9));
+    // The isolated intake takes a head within its bounds, not the lake level.
+    assert!(
+        s.head[1]
+            .iter()
+            .zip(&s.head[0])
+            .all(|(j, l)| (j - l).abs() > 1.)
+    );
 }
 
 #[test]
 fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
+    // An ideal outfall leaves the target balance, so its flow is free.
+    let mut c = ideal_intake();
+    c.system.tunnels[0].discharge_river = Some("Spill".into());
+    c.system.rivers.push(River {
+        operation: Default::default(),
+        name: "Spill".into(),
+        source: "Outfall".into(),
+        target: "Sea".into(),
+        law: RiverLaw::Controlled,
+        gate: Bounds::new(0., 1.),
+        capacity: 20.,
+        transport: RiverTransport::Fixed { delay: 0. },
+        allocation: 1.,
+        inflow: 0.,
+        water_value: 0.,
+        history_grid: vec![],
+        history_release: vec![],
+        history_bernstein: vec![],
+    });
+    let error = SchedulingProblem::new(&c).err().unwrap().to_string();
+    assert!(error.contains("zero-resistance"), "{error}");
     // Parallel ideal links between the same nodes form a loop.
     let mut c = ideal_intake();
     c.system

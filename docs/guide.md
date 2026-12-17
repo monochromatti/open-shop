@@ -304,7 +304,9 @@ zero discharge and covering the plant's total discharge. The loss is linear in
 the receiving level between tabulated levels and holds the nearest curve
 outside them. The receiving level is the raw target head, before
 `outlet_head_floor`; the loss is applied once per plant from its total
-discharge, also for reserve activation at the scheduled heads. For distinct penstocks with a shared
+discharge, also for reserve activation at the scheduled heads. Plant endpoints
+follow the water, so for a pump plant the receiving level is its delivery
+(upper) reservoir, not the intake. For distinct penstocks with a shared
 tailrace, use separate plants and a pressure junction at the outlet; model
 the shared loss once, not again in a tailwater curve.
 
@@ -448,7 +450,7 @@ special fields. These are operating restrictions, independent of flow direction.
 ## Reservoir outlets and level-difference channels
 
 `River::law` selects a physical outlet: `Controlled`, `Orifice`, `Weir`,
-`Level`, or `Delta`. Ordinary outlets optimize a gate fraction held over each
+`Level`, `GatedLevel`, or `Delta`. Ordinary outlets optimize a gate fraction held over each
 control interval. `River::gate` and time-dependent `GateMin`/`GateMax` bound
 that fraction. A weir has no gate control. Natural inflow enters after the
 reservoir withdrawal and is included in downstream routing and capacity checks.
@@ -670,7 +672,9 @@ vertex. Unit or plant power and discharge, and the observed flow of a named
 `FlowRequirement` (`SoftTarget::ObservedFlow`, for example a tunnel minimum
 flow with SHOP's `min_flow_penalty_cost`), are averaged over a specified window
 whose endpoints must lie on the control grid. Observed-flow deviations are
-priced per m³ like discharge. Unequal interval durations retain
+priced per m³ like discharge. The requirement's own `min_flow` defaults to 0
+and stays hard; set a negative `min_flow` for a tunnel that may reverse.
+Unequal interval durations retain
 their weights. A window crossing the scheduling horizon is rejected; an
 assessment entirely outside the horizon is inactive.
 

@@ -480,6 +480,9 @@ impl FlowEquations {
                 .changes
                 .iter()
                 .any(|(expression, cost, scale)| !finite(expression) || !(cost * scale).is_finite())
+            || data.usage.iter().any(|(rate, cost)| {
+                !finite(rate) || rate.coefficients.values().any(|c| !(c * cost).is_finite())
+            })
         {
             return Err(Error::Input(
                 "flow observation integral exceeds finite arithmetic".into(),

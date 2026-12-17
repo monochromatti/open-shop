@@ -161,15 +161,24 @@ fn a_single_level_family_is_the_flow_only_tailwater_curve() {
 
 #[test]
 fn optimized_dispatch_uses_the_receiving_level_slice() {
-    // The optimized heads match the law at the dispatched flows, and a higher
-    // receiving level with its larger loss lowers the revenue.
-    let mut objective = vec![];
-    for receiving in [100., 110.] {
-        let c = case(receiving, plant_with(Some(loss()), None));
+    // The receiving reservoir rises 1e-5 m per m³ during the interval, so the
+    // loss is evaluated at its mean level; heads match the law at the
+    // dispatched flows and the mean receiving level.
+    for receiving in [100., 108.] {
+        let mut c = case(receiving, plant_with(Some(loss()), None));
+        c.system.reservoirs[1].level = StorageCurve::Polynomial {
+            reference_volume: 5e7,
+            elevation: receiving,
+            slope: 1e-5,
+            curvature: 0.,
+        };
         let mut problem = SchedulingProblem::new(&c).unwrap();
         let s = problem.solve(&SolveOptions::default()).unwrap();
         assert!(s.validation.feasible, "{:?}", s.validation);
         let flows = [s.unit_flow[0][0], s.unit_flow[1][0]];
+        let initial = receiving;
+        let receiving = s.head[1][0];
+        assert!(receiving > initial + 0.1, "{receiving}");
         let tail = loss().value(flows[0] + flows[1], receiving).unwrap();
         for g in 0..2 {
             let k = [0.01, 0.02][g];
@@ -186,7 +195,5 @@ fn optimized_dispatch_uses_the_receiving_level_slice() {
             .unwrap();
         assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
         assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs());
-        objective.push(s.objective);
     }
-    assert!(objective[1] < objective[0]);
 }

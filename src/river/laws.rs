@@ -270,12 +270,8 @@ impl GateRating {
         // Breakpoints in setting: the curve's own knots and each rated height.
         let mut points: Vec<(f64, TableCurve)> = a
             .iter()
-            .map(|&s| {
-                Ok((
-                    s,
-                    Self::height_rating(&gate_heights, &ratings, z_at(a, z, s))?,
-                ))
-            })
+            .zip(z)
+            .map(|(&s, &height)| Ok((s, Self::height_rating(&gate_heights, &ratings, height)?)))
             .collect::<Result<_, Error>>()?;
         for (height, rating) in gate_heights.iter().zip(&ratings) {
             if let Some(k) = (0..a.len() - 1).find(|&k| z[k] < *height && *height < z[k + 1]) {
@@ -358,13 +354,6 @@ impl GateRating {
     pub(crate) fn columns(&self) -> &LevelFlowCurve {
         &self.columns
     }
-}
-fn z_at(a: &[f64], z: &[f64], s: f64) -> f64 {
-    let k = a
-        .partition_point(|v| *v <= s)
-        .saturating_sub(1)
-        .min(a.len() - 2);
-    z[k] + (s - a[k]) * (z[k + 1] - z[k]) / (a[k + 1] - a[k])
 }
 impl RiverLaw {
     /// Outlet withdrawal in m³/s; delta channels use `LevelFlowCurve` instead.

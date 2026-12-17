@@ -339,6 +339,14 @@ fn electrical_efficiency_gaps_in_the_on_state_range_are_rejected() {
     assert!(rejected(vec![5., 9.], vec![0.9, 0.95]));
     // P / η(P) decreases on the on-state range: intercept 0.2 - 5 * 0.14 < 0.
     assert!(rejected(vec![5., 10.], vec![0.2, 0.9]));
+    // Segments below p_min are never used, even where P / η(P) falls there:
+    // shaft 6 MW on η = 0.9 + 0.01 (P − 5) needs P = 5.1 / 0.94.
+    let low = TableCurve::new(vec![2., 5., 10.], vec![0.05, 0.9, 0.95]).unwrap();
+    let case = minimum_power_case(low);
+    assert!(SchedulingProblem::new(&case).is_ok());
+    let unit = &case.system.units[0];
+    let p = unit.power(6. / (0.00981 * 100. * 0.9), 100.).unwrap();
+    assert!((p - 5.1 / 0.94).abs() < 1e-9, "{p}");
     // A table from zero remains valid for a unit that may run at zero power.
     let mut case = minimum_power_case(TableCurve::new(vec![0., 10.], vec![0.8, 0.95]).unwrap());
     case.system.units[0].power.min = 0.;
@@ -427,6 +435,9 @@ fn a_pump_motor_table_sets_electrical_input_without_changing_the_water() {
             .validate_replay(&s, &TimeAccuracy::default())
             .unwrap();
         assert!(fine.validation.feasible && error.converged());
+        // The bound reads the same motor table and encloses the schedule.
+        let bound = problem.objective_bound(&s, BoundScope::Case, 5.).unwrap();
+        assert!(bound.upper_bound >= s.objective - 1e-6, "{bound:?}");
         schedules.push(s);
     }
     // The same water at a less efficient motor costs more electricity.
@@ -457,6 +468,9 @@ fn pump_motor_tables_are_validated_and_work_with_generation_exclusion() {
     // A table starting above p_min leaves part of the on-state range uncovered.
     let short = TableCurve::new(vec![2., 20.], vec![0.9, 0.96]).unwrap();
     assert!(SchedulingProblem::new(&motor_curve_case(short)).is_err());
+    // A negative intercept is fine for a motor: P η(P) rises when a + 2bP > 0.
+    let steep = TableCurve::new(vec![1., 20.], vec![0.02, 0.97]).unwrap();
+    assert!(SchedulingProblem::new(&motor_curve_case(steep)).is_ok());
 
     // Reversible pumped storage with a motor table on the pump.
     let mut case = pumped_case();
