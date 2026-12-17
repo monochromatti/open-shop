@@ -542,40 +542,41 @@ impl PreparedProblem<'_> {
                 return Ok(schedule);
             }
             let current = problem.as_ref().unwrap_or(self);
-            let (fine, error, refinement) =
-                match current.replay_before(&schedule, accuracy, deadline) {
-                    Ok(value) => value,
-                    Err(Error::HydraulicStep { component, .. }) => {
-                        let mut grids = schedule.time.component_grids();
-                        if component >= grids.len() {
-                            schedule.validation.feasible = false;
-                            return Ok(schedule);
-                        }
-                        grids[component] = bisect(&grids[component]);
-                        match self.reconstruct_refining(
-                            controls,
-                            grids,
-                            schedule.transport_substeps,
-                            deadline,
-                        ) {
-                            Ok((p, next)) => {
-                                problem = Some(p);
-                                schedule = next;
-                                continue;
-                            }
-                            Err(Error::Solver(_) | Error::HydraulicStep { .. }) => {
-                                schedule.validation.feasible = false;
-                                return Ok(schedule);
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Err(Error::Solver(_)) => {
+            let (fine, error, refinement) = match current
+                .replay_before(&schedule, accuracy, deadline)
+            {
+                Ok(value) => value,
+                Err(Error::HydraulicStep { component, .. }) => {
+                    let mut grids = schedule.time.component_grids();
+                    if component >= grids.len() {
                         schedule.validation.feasible = false;
                         return Ok(schedule);
                     }
-                    Err(error) => return Err(error),
-                };
+                    grids[component] = bisect(&grids[component]);
+                    match self.reconstruct_refining(
+                        controls,
+                        grids,
+                        schedule.transport_substeps,
+                        deadline,
+                    ) {
+                        Ok((p, next)) => {
+                            problem = Some(p);
+                            schedule = next;
+                            continue;
+                        }
+                        Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. }) => {
+                            schedule.validation.feasible = false;
+                            return Ok(schedule);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(Error::Solver(_) | Error::TimeLimit) => {
+                    schedule.validation.feasible = false;
+                    return Ok(schedule);
+                }
+                Err(error) => return Err(error),
+            };
             let converged = error.converged();
             schedule.time_error = Some(error);
             if converged
@@ -591,7 +592,7 @@ impl PreparedProblem<'_> {
                 deadline,
             ) {
                 Ok(partitions) => partitions,
-                Err(Error::Solver(_)) if deadline.check().is_err() => {
+                Err(Error::Solver(_) | Error::TimeLimit) if deadline.check().is_err() => {
                     schedule.validation.feasible = false;
                     return Ok(schedule);
                 }
@@ -606,7 +607,7 @@ impl PreparedProblem<'_> {
                     problem = Some(p);
                     schedule = next;
                 }
-                Err(Error::Solver(_) | Error::HydraulicStep { .. }) => {
+                Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. }) => {
                     schedule.validation.feasible = false;
                     return Ok(schedule);
                 }
@@ -852,7 +853,7 @@ mod tests {
         let expired = Deadline::after(std::time::Instant::now(), 0.);
         assert!(matches!(
             problem.replay_before(&schedule, &TimeAccuracy::default(), expired),
-            Err(Error::Solver(_))
+            Err(Error::TimeLimit)
         ));
         for value in [0., -1., f64::NAN, f64::INFINITY] {
             let accuracy = TimeAccuracy {

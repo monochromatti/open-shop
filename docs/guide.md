@@ -45,6 +45,7 @@ alone checks feasibility on its own grid. When checking replay yourself, require
 both `fine.validation.feasible` and `error.converged()`. Neither establishes
 global optimality or a rigorous continuous-time error bound. `SolveOptions`
 controls time allowance, iteration limit, nonlinear tolerance and time accuracy.
+A solve that runs out of time before it has a result returns `Error::TimeLimit`.
 `solver_status` reports how the nonlinear dispatch stopped (`optimal`,
 `acceptable`, `iteration_limit`, `local_infeasibility`, `time_limit` or
 `evaluation_error`). It is not a substitute for validation.

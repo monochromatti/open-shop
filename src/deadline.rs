@@ -20,7 +20,7 @@ impl Deadline {
     #[inline]
     pub fn check(self) -> Result<(), Error> {
         if self.0.is_some_and(|end| Instant::now() >= end) {
-            Err(Error::Solver("solve time allowance expired".into()))
+            Err(Error::TimeLimit)
         } else {
             Ok(())
         }

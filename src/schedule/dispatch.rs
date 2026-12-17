@@ -87,7 +87,9 @@ impl PreparedProblem<'_> {
             {
                 Ok(physical)
             }
-            Err(Error::Solver(_) | Error::HydraulicStep { .. }) if accepted => Ok(physical),
+            Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. }) if accepted => {
+                Ok(physical)
+            }
             result => result,
         }
     }
@@ -147,9 +149,12 @@ impl PreparedProblem<'_> {
                 let physical = if let Some(point) = initial {
                     match problem.reconstruct_before(&point.physical_controls(problem)?, deadline) {
                         Ok(s) => Some(s),
-                        Err(Error::Input(_) | Error::Solver(_) | Error::HydraulicStep { .. }) => {
-                            None
-                        }
+                        Err(
+                            Error::Input(_)
+                            | Error::Solver(_)
+                            | Error::TimeLimit
+                            | Error::HydraulicStep { .. },
+                        ) => None,
                         Err(error) => return Err(error),
                     }
                 } else {
@@ -181,9 +186,7 @@ impl PreparedProblem<'_> {
                 };
             }
             let Some(mut result) = current.take() else {
-                return best.take().or(last.take()).ok_or_else(|| {
-                    Error::Solver("dispatch time allowance expired during reconstruction".into())
-                });
+                return best.take().or(last.take()).ok_or(Error::TimeLimit);
             };
             // Step differences estimate discretization error only after the
             // algebraic water and pressure equations have been solved. A
@@ -220,7 +223,7 @@ impl PreparedProblem<'_> {
                     rejected_component = Some(component);
                     None
                 }
-                Err(Error::Solver(_)) => None,
+                Err(Error::Solver(_) | Error::TimeLimit) => None,
                 Err(Error::Input(_)) => {
                     // This trajectory came from the optimizer. A point outside
                     // the domain of replay leaves the verified plan available.
@@ -253,7 +256,7 @@ impl PreparedProblem<'_> {
                     deadline,
                 ) {
                     Ok(s) => Some(s),
-                    Err(Error::Solver(_) | Error::HydraulicStep { .. }) => {
+                    Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. }) => {
                         return Ok(best.take().unwrap());
                     }
                     Err(error) => return Err(error),
@@ -296,7 +299,9 @@ impl PreparedProblem<'_> {
             last = Some(result);
         })();
         match outcome {
-            Err(Error::Solver(_) | Error::HydraulicStep { .. }) if best.is_some() => {
+            Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. })
+                if best.is_some() =>
+            {
                 Ok(best.unwrap())
             }
             outcome => outcome,
@@ -408,7 +413,7 @@ impl PreparedProblem<'_> {
         let mut budget = options.clone();
         budget.time_limit = options.time_limit.min(deadline.remaining());
         if budget.time_limit <= 0. {
-            return Err(Error::Solver("solve time allowance expired".into()));
+            return Err(Error::TimeLimit);
         }
         let mut verified: Option<Schedule> = None;
         let mut check = |x: &[f64]| {

@@ -250,9 +250,7 @@ impl PreparedProblem<'_> {
             });
         }
         if remaining.is_zero() {
-            return Err(Error::Solver(
-                "time allowance expired before finding a finite objective bound".into(),
-            ));
+            return Err(Error::TimeLimit);
         }
         let mut solver = Scip::new();
         let mut solve = |time_limit| {
