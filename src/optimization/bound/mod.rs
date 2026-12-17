@@ -1,5 +1,21 @@
-//! Objective bounds from linear envelopes and coupled spatial search.
-//! Both models conserve water using the declared hydraulic grid and transport quadrature.
+//! Upper bounds `U ≥ f(x)` on the objective of every feasible schedule `x`
+//! on the declared hydraulic grid and transport quadrature.
+//!
+//! ```text
+//! 1. relaxation   linear master (water balance, routing, commitment)
+//!                 + power per discharge over reachable heads   (master.rs)
+//!                 + shared-intake and reservoir power envelopes (intake.rs)
+//!                 + priced target levels and economics          (relaxation.rs)
+//! 2. dual bound   with a verified value v: price the rows with PIQP
+//!                 multipliers and evaluate the support function  (dual.rs);
+//!                 stop if (U − v) / max(1, |v|) meets the target
+//! 3. search       SCIP solves the relaxation; if the gap remains, add
+//!                 pressure envelopes and the coupled hydraulics  (hydraulics.rs)
+//!                 and let SCIP branch spatially on the resulting MINLP
+//! ```
+//!
+//! `U` is the smallest bound found. Every row is valid for all feasible
+//! schedules, so `U` holds whatever stage the time limit interrupts.
 
 mod curves;
 mod dual;
@@ -22,6 +38,26 @@ pub(crate) enum Search<'a> {
     Bound(&'a Schedule, BoundScope),
     /// Optional second pass on the same case grid, with its existing upper bound.
     Tighten(&'a Schedule, f64),
+}
+
+/// On/off state by unit and operating interval.
+type Commitment = Vec<Vec<bool>>;
+
+impl Search<'_> {
+    /// The verified objective to beat, and the commitment to hold fixed when
+    /// the bound is restricted to the schedule's unit commitment.
+    fn reference(&self) -> Result<(Option<f64>, Option<Commitment>), Error> {
+        Ok(match *self {
+            Search::Cold => (None, None),
+            Search::Tighten(plan, _) => (Some(plan.objective), None),
+            Search::Improve(plan, scope) | Search::Bound(plan, scope) => (
+                Some(plan.objective),
+                (scope == BoundScope::ScheduleUnitCommitment)
+                    .then(|| plan.controls().map(|c| c.commitment))
+                    .transpose()?,
+            ),
+        })
+    }
 }
 
 pub(crate) fn relative_gap(upper: f64, value: f64) -> f64 {

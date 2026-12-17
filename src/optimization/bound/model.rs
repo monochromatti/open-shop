@@ -1,6 +1,6 @@
 //! Full-grid master and spatial refinement. Objective values are in
 //! currency outside this module and scaled currency inside SCIP.
-use super::{BoundScope, Relaxation, Search, hydraulics, relative_gap};
+use super::{Relaxation, Search, hydraulics, relative_gap};
 use crate::optimization::master::Master;
 use crate::{Error, PreparedProblem, optimization::nlp::linear_expression};
 use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
@@ -61,6 +61,23 @@ fn solver_options(
 }
 
 impl PreparedProblem<'_> {
+    /// With fixed tunnel positions, controlled withdrawals determine the
+    /// remaining gate decisions by inversion of their linear law.
+    fn gates_follow_withdrawals(&self) -> bool {
+        let operating = &self.data.operating;
+        operating
+            .tunnels
+            .iter()
+            .flatten()
+            .all(|t| t.positions.len() == 1)
+            && self.routing.outlets.iter().all(|&r| {
+                matches!(
+                    self.case().system.rivers[r].law,
+                    crate::RiverLaw::Controlled
+                ) || operating.river_gate[r].iter().all(|b| b.min == b.max)
+            })
+    }
+
     /// A water-plan search on a restricted control partition, not an objective
     /// bound. Only independent hydraulic reconstruction can accept its commands.
     pub(crate) fn water_candidate(
@@ -138,85 +155,25 @@ impl PreparedProblem<'_> {
         max_relative_gap: f64,
     ) -> Result<Relaxation, Error> {
         let started = Instant::now();
-        let (feasible, scope) = match search {
-            Search::Cold => (None, BoundScope::Case),
-            Search::Tighten(plan, _) => (Some(plan.objective), BoundScope::Case),
-            Search::Improve(plan, scope) | Search::Bound(plan, scope) => {
-                (Some(plan.objective), scope)
-            }
-        };
-        let fixed = match search {
-            Search::Improve(plan, _) | Search::Bound(plan, _)
-                if scope == BoundScope::ScheduleUnitCommitment =>
-            {
-                Some(plan.controls()?.commitment)
-            }
-            _ => None,
-        };
+        let (feasible, fixed) = search.reference()?;
         let fixed_unit_commitment = fixed.as_deref();
-        let mesh = &self.mesh;
-        let system = &self.case().system;
-        let operating = &self.data.operating;
-        let routing = &self.routing;
-        let nr = system.reservoirs.len();
-        let nt = mesh.dt.len();
+
+        // 1. Linear relaxation.
         let model = Model::new("hydropower objective bound");
         let mut master = Master::new(self, &model);
         let generation = master.commitment(self, &model, fixed_unit_commitment)?;
         master.routing(self, &model)?;
         let storage_domains = master.water_balance(self, &model, true)?;
         let mut value = generation.energy + generation.value;
-        let zero = master.zero;
-        let flow_scale = master.flow_scale;
-        let columns = &master.columns;
-        let (storage, tunnel, withdrawal) = (&master.storage, &master.tunnel, &master.withdrawal);
+        let (zero, columns) = (master.zero, &master.columns);
         self.observations.constrain(&model, columns, zero);
         value = value + linear_expression(&self.water_value, columns, zero);
         value = value - self.observations.cost(&model, columns, zero, None)?;
-        let storage_rows: Vec<Vec<Expr<'_>>> = (0..nr)
-            .map(|r| (0..=nt).map(|t| storage[[r, t]].into()).collect())
-            .collect();
-        let tunnel_rows: Vec<Vec<Expr<'_>>> = (0..system.tunnels.len())
-            .map(|e| {
-                (0..nt)
-                    .map(|t| (tunnel[[e, t]] * flow_scale).into())
-                    .collect()
-            })
-            .collect();
-        let withdrawal_rows: Vec<Vec<Expr<'_>>> = (0..routing.outlets.len())
-            .map(|r| {
-                (0..nt)
-                    .map(|t| (withdrawal[[r, t]] * flow_scale).into())
-                    .collect()
-            })
-            .collect();
-        let network = hydraulics::Network {
-            storage: &storage_rows,
-            storage_domain: &storage_domains.cell,
-            flow: &generation.flow,
-            power: &generation.power,
-            unit_on: &generation.operating.on,
-            starts: &generation.operating.starts,
-            plant_on: &generation.operating.plant_on,
-            reserve: generation.reserve.as_ref(),
-            tunnel: &tunnel_rows,
-            withdrawal: &withdrawal_rows,
-            columns,
-            zero,
-        };
+        let rows = hydraulics::MasterRows::new(self, &master);
+        let network = hydraulics::Network::new(&rows, &master, &generation, &storage_domains);
         let domains = network.reachable_heads(self)?;
         let conversion = master.power_envelopes(self, &model, &domains);
-        // With fixed tunnel positions, controlled withdrawals determine
-        // the remaining gate decisions by inversion of their linear law.
-        let direct = operating
-            .tunnels
-            .iter()
-            .flatten()
-            .all(|t| t.positions.len() == 1)
-            && routing.outlets.iter().all(|&r| {
-                matches!(system.rivers[r].law, crate::RiverLaw::Controlled)
-                    || operating.river_gate[r].iter().all(|b| b.min == b.max)
-            });
+        let direct = self.gates_follow_withdrawals();
         let cold_master = direct && feasible.is_none();
         network.intake_power(self, &model, &domains, &conversion, cold_master);
         // Preserve the sparse integer search until a physical plan is available.
@@ -228,8 +185,8 @@ impl PreparedProblem<'_> {
         value = value - network.constrain_economics(self, &model, &target_levels)?;
         // Gate-movement costs are nonnegative and enter with the exact gate graph.
         objective!(model, Max, value / OBJECTIVE_SCALE);
-        // Cold search needs integral controls. With a verified objective,
-        // a continuous dual alone may already establish the requested gap.
+        // 2. Dual bound. Cold search needs integral controls. With a verified
+        // objective, a continuous dual alone may already establish the gap.
         let mut early = match search {
             Search::Tighten(_, prior) => Some(prior),
             _ => None,
@@ -262,7 +219,7 @@ impl PreparedProblem<'_> {
                 .solve(&model, &options)
                 .map_err(|error| Error::Solver(error.to_string()))
         };
-        // Solve the water balance and power envelopes before allocating
+        // 3. Search. Solve the water balance and power envelopes before allocating
         // the pressure variables and spatial nonlinear constraints. A
         // timeout can leave the continuous bound as the tightest one.
         let coarse = solve(remaining)?;
