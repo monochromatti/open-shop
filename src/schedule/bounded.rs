@@ -225,7 +225,12 @@ impl PreparedProblem<'_> {
                         timings,
                     ) {
                         Ok(outcome) => return Ok(outcome),
-                        Err(Error::Input(_) | Error::Solver(_) | Error::HydraulicStep { .. }) => {}
+                        Err(
+                            Error::Input(_)
+                            | Error::Solver(_)
+                            | Error::TimeLimit
+                            | Error::HydraulicStep { .. },
+                        ) => {}
                         Err(error) => return Err(error),
                     }
                 }

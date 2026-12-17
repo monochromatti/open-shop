@@ -166,7 +166,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
     let discharge = result.x[variables.flow[0][0].index()] * variables.unit_flow_scale[0];
     assert!(
         (discharge - 20.).abs() < 1e-3,
-        "discharge={discharge}, status={}",
+        "discharge={discharge}, status={:?}",
         result.status
     );
     let controls = crate::Controls {
@@ -2173,9 +2173,13 @@ fn expired_bounded_search_does_not_restart_the_clock_for_a_saved_plan() {
     let expired = Instant::now() - Duration::from_secs(3);
     assert!(matches!(
         session.problem.solve_bounded_case(
-            Some(&result.schedule), &options, 1e-5, expired, &mut timings,
+            Some(&result.schedule),
+            &options,
+            1e-5,
+            expired,
+            &mut timings,
         ),
-        Err(Error::Solver(message)) if message.contains("time allowance expired")
+        Err(Error::TimeLimit)
     ));
     assert_eq!(timings.bounding, Duration::ZERO);
     assert_eq!(
@@ -2217,6 +2221,6 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             Duration::ZERO,
             0.,
         ),
-        Err(Error::Solver(_))
+        Err(Error::TimeLimit)
     ));
 }

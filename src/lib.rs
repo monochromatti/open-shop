@@ -38,6 +38,7 @@ pub use operation::soft_constraints::{
 };
 pub use operation::{PlantOperation, RampRates, UnitOperation};
 pub use optimization::bound::{BoundScope, BoundedSchedule, ObjectiveBound};
+pub use optimization::nlp::SolverStatus;
 pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};
 pub use river::history::{MinimumArrival, RiverReleaseHistory};
 pub use river::laws::{LevelFlowCurve, ReferenceLevel, RiverLaw};
@@ -58,6 +59,9 @@ pub enum Error {
     Model(String),
     #[error("solver: {0}")]
     Solver(String),
+    /// The time allowance in `SolveOptions` ran out before a result was found.
+    #[error("solve time allowance expired")]
+    TimeLimit,
     /// An implicit hydraulic time step did not converge. The local pressure
     /// component can be refined without changing the operating controls.
     #[error("hydraulic time step [{start}, {end}] in component {component}: {message}")]

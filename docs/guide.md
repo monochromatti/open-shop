@@ -45,9 +45,10 @@ alone checks feasibility on its own grid. When checking replay yourself, require
 both `fine.validation.feasible` and `error.converged()`. Neither establishes
 global optimality or a rigorous continuous-time error bound. `SolveOptions`
 controls time allowance, iteration limit, nonlinear tolerance and time accuracy.
-`solver_status` is the nonlinear dispatch status code (`0` for converged,
-`1` for acceptable, negative for interrupted or failed), not a substitute for
-validation.
+A solve that runs out of time before it has a result returns `Error::TimeLimit`.
+`solver_status` reports how the nonlinear dispatch stopped (`optimal`,
+`acceptable`, `iteration_limit`, `local_infeasibility`, `time_limit` or
+`evaluation_error`). It is not a substitute for validation.
 
 The commitment search keeps every operating interval available for
 switching. The case can impose minimum run times and other restrictions.

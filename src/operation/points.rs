@@ -377,7 +377,9 @@ impl OperatingPoints {
             Ok(residuals) => residuals,
             // A failed pressure evaluation cannot identify which observations
             // suffice. Retain every one in the next simultaneous solve.
-            Err(Error::Solver(_) | Error::HydraulicStep { .. } | Error::Input(_)) => {
+            Err(
+                Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. } | Error::Input(_),
+            ) => {
                 vec![f64::INFINITY; full.points.len()]
             }
             Err(error) => return Err(error),
@@ -791,7 +793,7 @@ impl OperatingPoints {
                 };
                 match pressure.evaluate(controls, t, &volume, &point.groups, Some(&reference)) {
                     Ok(state) => Some(state),
-                    Err(Error::Solver(_)) => None,
+                    Err(Error::Solver(_) | Error::TimeLimit) => None,
                     Err(error) => return Err(error),
                 }
             } else {

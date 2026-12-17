@@ -1127,7 +1127,7 @@ impl PreparedProblem<'_> {
                 );
                 let state = match local {
                     Ok(state) => state,
-                    Err(Error::Solver(_)) => {
+                    Err(Error::Solver(_) | Error::TimeLimit) => {
                         row[t] = f64::INFINITY;
                         continue;
                     }

@@ -1,20 +1,33 @@
 //! Structure-exploiting trust-region SQP solver backed by sparse equality elimination and PIQP.
 //!
-//! At each iterate `x`, the solver evaluates exact sparse first and second derivatives, eliminates
-//! fixed variables and well-conditioned local equalities (`reduce.rs`), prepares a strictly
-//! positive-definite reduced Hessian via congruence-scaled Gershgorin regularization, and solves
-//! one unified exact L1 + L2 elastic convex QP (always primal feasible, algebraically identical
-//! to the hard QP whenever constraints are consistent and the exact penalty parameter exceeds the
-//! multiplier norm, and strictly convex on constraint residuals so conflicting linearizations
-//! never stall). Steps are globalized with a Fletcher-Leyffer filter, trust region, and a local
-//! Newton correction using the sparse equality factors.
+//! For `min f(x)` subject to `l ≤ c(x) ≤ u` and `x_l ≤ x ≤ x_u`, each
+//! iteration at `xₖ` with multipliers `λₖ`:
+//!
+//! ```text
+//! 1. derivatives   ∇f, ∇c and ∇²L(xₖ, λₖ), plus damped diagonal secant
+//!                  curvature where tables have kinks; stop at a KKT point
+//! 2. linearize     min ∇fᵀd + ½ dᵀHd   s.t.  l − c ≤ ∇c d ≤ u − c,  box on d
+//! 3. reduce        eliminate fixed variables and well-conditioned local
+//!                  equalities, d = c + T s (`reduce.rs`)
+//! 4. convexify     scaled-Gershgorin diagonal so the reduced P ≻ 0
+//! 5. step          elastic QP in s with ‖s‖∞ ≤ Δ: exact L1 + L2 penalty μ, γ
+//!                  on constraint slacks, so it is always feasible and equals
+//!                  the hard QP when the linearization is consistent
+//! 6. correct       second-order correction with the frozen sparse factors
+//! 7. globalize     Fletcher–Leyffer filter on (‖viol‖₁, f); on rejection,
+//!                  backtrack along d, then shrink Δ and resolve
+//! ```
+//!
+//! Near the time limit, or when a table kink stalls the violation, a few
+//! strongly regularized proximal steps pull the iterate onto the feasible
+//! set. The best feasible iterate is returned if the last one is worse.
 
 use crate::{
     Error, SolveOptions,
     optimization::nlp::{
-        NlpSolution, PhysicalFeasibility, Termination,
+        NlpSolution, PhysicalFeasibility, SolverStatus, Termination,
         piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus},
-        reduce::{QpProblem, ReducedQp, ReductionHints, reduce_qp},
+        reduce::{EqualityRow, InequalityRow, QpProblem, ReducedQp, ReductionHints, reduce_qp},
     },
 };
 use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, StartingPoint, TNLP};
@@ -547,195 +560,441 @@ fn solve_unified_qp(
     unreachable!("working-set loop always terminates on round 4 with all rows active")
 }
 
+// ---------------------------------------------------------------------------
+// Algorithm parameters. Trust radii and steps are ∞-norms in scaled
+// coordinates; violations are absolute constraint residuals.
+// ---------------------------------------------------------------------------
+
+/// Initial trust radius Δ₀.
+const INITIAL_TRUST_RADIUS: f64 = 0.5;
+/// Largest trust radius after expansion.
+const MAX_TRUST_RADIUS: f64 = 1e3;
+/// Trust attempts per linearization before giving up on the iterate.
+const MAX_TRUST_ATTEMPTS: usize = 12;
+/// Initial proximal diagonal added to the Hessian model.
+const INITIAL_REGULARIZATION: f64 = 1e-4;
+/// Initial exact-penalty weight μ on elastic constraint slacks.
+const INITIAL_PENALTY: f64 = 1e2;
+/// Largest exact-penalty weight.
+const MAX_PENALTY: f64 = 1e6;
+/// Slack size above which the elastic subproblem is treated as inconsistent.
+const SLACK_TOLERANCE: f64 = 1e-8;
+/// Sufficient-decrease fraction (Armijo constant) of the model reduction.
+const ARMIJO: f64 = 1e-4;
+/// Smallest backtracking fraction α along a rejected step.
+const MIN_BACKTRACK: f64 = 0.015625;
+/// Largest Hessian entry relative to `100 (1 + ‖∇f‖∞)`, and its floor.
+const HESSIAN_ENTRY_CAP: f64 = 2e5;
+/// Largest secant curvature added on a coordinate.
+const MAX_SECANT_CURVATURE: f64 = 1e5;
+/// PIQP iteration limit per subproblem.
+const QP_MAX_ITERATIONS: i32 = 250;
+/// Strongly regularized steps per proximal centering phase.
+const CENTERING_STEPS: usize = 3;
+/// Proximal diagonal and penalty weight during centering.
+const CENTERING_REGULARIZATION: f64 = 1e4;
+/// Violation below which a stalled iterate counts as caught on a table kink.
+const KINK_VIOLATION: f64 = 5e-3;
+
+/// Current point `x` with objective `f`, constraint values `g = c(x)`, the
+/// ∞- and 1-norms of the bound and constraint violation, and the constraint
+/// multipliers `λ` of the last accepted step.
+struct Iterate {
+    x: Vec<f64>,
+    f: f64,
+    g: Vec<f64>,
+    v_inf: f64,
+    v_l1: f64,
+    lambda: Option<Vec<f64>>,
+}
+
+impl Iterate {
+    fn feasible(&self, tolerance: f64) -> bool {
+        self.v_inf <= tolerance
+    }
+}
+
+/// Exact derivatives at `x`: `∇f`, nonzeros of `∇c` and of `∇²L`.
+struct Derivatives {
+    grad: Vec<f64>,
+    jac: Vec<f64>,
+    hess: Vec<f64>,
+}
+
+/// Diagonal secant curvature for coordinates whose exact second derivative
+/// misses curvature, such as kinks of piecewise-linear tables.
+struct Secant {
+    x: Vec<f64>,
+    grad: Vec<f64>,
+    jac: Vec<f64>,
+    diagonal: Vec<f64>,
+    ready: bool,
+}
+
+/// Proximal centering: a few strongly regularized steps that pull a
+/// near-feasible iterate onto the feasible set. Started near the time limit
+/// and when a table kink stalls the violation.
+#[derive(Default)]
+struct Centering {
+    steps_left: usize,
+    stall_count: usize,
+    feasible_hits: usize,
+    previous_best: f64,
+}
+
+/// Trial points evaluated during one trust-region step.
+struct Trial {
+    x: Vec<f64>,
+    g: Vec<f64>,
+    corrected: Vec<f64>,
+    correction: Vec<f64>,
+    g_corrected: Vec<f64>,
+}
+
+/// Local quadratic model at `x`: convexified reduced Hessian `P`, PIQP
+/// accuracy and quantities that scale the step tests.
+struct LocalModel {
+    hessian: CscMatrix,
+    qp: PiqpConfig,
+    jac_max: f64,
+}
+
+/// Outcome of one trust-region step.
+enum Step {
+    Accepted,
+    /// No acceptable step at this linearization.
+    Rejected,
+    Stop(SolverStatus),
+}
+
+struct Sqp<'a, 'f> {
+    structure: NlpStructure,
+    evaluator: &'a mut dyn TNLP,
+    physical_feasibility: Option<&'a mut PhysicalFeasibility<'f>>,
+    termination: Termination,
+    tolerance: f64,
+    time_limit: f64,
+    started: Instant,
+    iterate: Iterate,
+    /// Best feasible point seen and its objective.
+    best: Option<Vec<f64>>,
+    best_f: f64,
+    filter: Filter,
+    trust_radius: f64,
+    regularization: f64,
+    penalty: f64,
+    secant: Secant,
+    centering: Centering,
+    trial: Trial,
+    qp_solver: PiqpSolver,
+    iterations: usize,
+    previous_step: f64,
+    last_iteration_seconds: f64,
+}
+
 /// Solve an NLP using unified proximal-elastic trust-region SQP with sparse equality elimination
 /// and PIQP.
 pub(crate) fn solve<'a, 'f>(
     evaluator: &'a mut dyn TNLP,
     options: &SolveOptions,
     termination: Termination,
-    mut physical_feasibility: Option<&'a mut PhysicalFeasibility<'f>>,
+    physical_feasibility: Option<&'a mut PhysicalFeasibility<'f>>,
     hints: Option<&ReductionHints>,
 ) -> Result<NlpSolution, Error> {
     let started = Instant::now();
-    let (structure, mut x) = NlpStructure::from_evaluator(evaluator)?;
-    let (n, m) = (structure.n, structure.m);
-
-    // Working numerical buffers reused across SQP iterations.
-    let mut g_val = vec![0.0; m];
-    let mut grad = vec![0.0; n];
-    let mut jac_vals = vec![0.0; structure.jac_rows.len()];
-    let mut hess_vals = vec![0.0; structure.hess_rows.len()];
-    let mut lambda = vec![0.0; m];
-    let mut have_multipliers = false;
-
-    let mut f = evaluator
-        .eval_f(&x, true)
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| Error::Solver("initial objective evaluation failed".into()))?;
-    if !evaluator.eval_g(&x, false, &mut g_val) {
-        return Err(Error::Solver("initial constraint evaluation failed".into()));
+    let mut sqp = Sqp::new(
+        evaluator,
+        options,
+        termination,
+        physical_feasibility,
+        started,
+    )?;
+    if let Some(status) = sqp.feasible_start() {
+        return Ok(sqp.solution(status));
     }
-    let (mut v_inf, mut v_l1) = structure.violations(&x, &g_val);
-    let mut best_feasible_x: Option<Vec<f64>> = None;
-    let mut best_feasible_f = f64::INFINITY;
-    if v_inf <= options.tolerance {
-        best_feasible_x = Some(x.clone());
-        best_feasible_f = f;
-        if let Some(check) = physical_feasibility.as_deref_mut()
-            && check(&x)
-            && termination == Termination::Feasibility
-        {
-            return Ok(NlpSolution {
-                x,
-                status: 0,
-                iterations: 0,
-            });
+    let (n, m) = (sqp.structure.n, sqp.structure.m);
+    let mut derivatives = Derivatives {
+        grad: vec![0.0; n],
+        jac: vec![0.0; sqp.structure.jac_rows.len()],
+        hess: vec![0.0; sqp.structure.hess_rows.len()],
+    };
+    let (mut d_l, mut d_u) = (vec![0.0; n], vec![0.0; n]);
+    let max_iterations = options.max_iterations.max(0) as usize;
+    let status = loop {
+        if sqp.iterations >= max_iterations {
+            break SolverStatus::IterationLimit;
         }
-        if termination == Termination::Feasibility {
-            return Ok(NlpSolution {
+        if sqp.out_of_time() {
+            break SolverStatus::TimeLimit;
+        }
+        sqp.start_centering_near_time_limit();
+        let iteration_started = Instant::now();
+
+        // 1. Exact derivatives at x, with secant curvature on table kinks.
+        let Some(mut hessian) = sqp.evaluate_derivatives(&mut derivatives) else {
+            break SolverStatus::EvaluationError;
+        };
+        sqp.add_secant_curvature(&derivatives, &mut hessian);
+        if sqp.is_kkt_point(&derivatives) {
+            break SolverStatus::Optimal;
+        }
+
+        // 2. Linearize: min ∇fᵀd + ½dᵀHd  s.t.  l ≤ c + ∇c d ≤ u,  x_l ≤ x + d ≤ x_u.
+        sqp.step_bounds(&mut d_l, &mut d_u);
+        let (equalities, inequalities) = sqp.linearized_rows(&derivatives.jac);
+        let qp = QpProblem {
+            n,
+            grad: &derivatives.grad,
+            hessian: &hessian,
+            equalities: &equalities,
+            inequalities: &inequalities,
+            d_l: &d_l,
+            d_u: &d_u,
+            trust_radius: Some(sqp.trust_radius),
+            hints,
+        };
+
+        // 3. Eliminate fixed variables and local equalities. Keeping
+        // inequalities out of hard box bounds guarantees `0 ∈ [s_l, s_u]`,
+        // so the elastic subproblem is always primal feasible.
+        let mut reduced = reduce_qp(&qp);
+        if reduced.detected_infeasible && !sqp.iterate.feasible(sqp.tolerance) {
+            // Contradictory constant constraint after eliminating fixed variables.
+            break SolverStatus::LocalInfeasibility;
+        }
+        if reduced.n_red == 0 {
+            match sqp.determined_step(&reduced) {
+                Some(status) => break status,
+                None => continue,
+            }
+        }
+
+        // 4. Convexify the reduced Hessian and take a trust-region step.
+        let mut model = sqp.local_model(&mut reduced, &derivatives);
+        match sqp.trust_region_step(&qp, m, &derivatives, &mut reduced, &mut model)? {
+            Step::Accepted => {}
+            Step::Stop(status) => break status,
+            Step::Rejected if sqp.iterate.feasible(sqp.tolerance) => {
+                break SolverStatus::Acceptable;
+            }
+            Step::Rejected => break SolverStatus::LocalInfeasibility,
+        }
+        sqp.last_iteration_seconds = iteration_started.elapsed().as_secs_f64();
+    };
+    Ok(sqp.solution(status))
+}
+
+impl<'a, 'f> Sqp<'a, 'f> {
+    fn new(
+        evaluator: &'a mut dyn TNLP,
+        options: &SolveOptions,
+        termination: Termination,
+        physical_feasibility: Option<&'a mut PhysicalFeasibility<'f>>,
+        started: Instant,
+    ) -> Result<Self, Error> {
+        let (structure, x) = NlpStructure::from_evaluator(evaluator)?;
+        let (n, m) = (structure.n, structure.m);
+        let mut g = vec![0.0; m];
+        let f = evaluator
+            .eval_f(&x, true)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| Error::Solver("initial objective evaluation failed".into()))?;
+        if !evaluator.eval_g(&x, false, &mut g) {
+            return Err(Error::Solver("initial constraint evaluation failed".into()));
+        }
+        let (v_inf, v_l1) = structure.violations(&x, &g);
+        let jac_len = structure.jac_rows.len();
+        Ok(Self {
+            evaluator,
+            physical_feasibility,
+            termination,
+            tolerance: options.tolerance,
+            time_limit: options.time_limit,
+            started,
+            best: None,
+            best_f: f64::INFINITY,
+            filter: Filter::new(v_l1, v_inf),
+            trust_radius: INITIAL_TRUST_RADIUS,
+            regularization: INITIAL_REGULARIZATION,
+            penalty: INITIAL_PENALTY,
+            secant: Secant {
+                x: vec![0.0; n],
+                grad: vec![0.0; n],
+                jac: vec![0.0; jac_len],
+                diagonal: vec![0.0; n],
+                ready: false,
+            },
+            centering: Centering {
+                previous_best: f64::INFINITY,
+                ..Default::default()
+            },
+            trial: Trial {
+                x: vec![0.0; n],
+                g: vec![0.0; m],
+                corrected: vec![0.; n],
+                correction: vec![0.; n],
+                g_corrected: vec![0.; m],
+            },
+            qp_solver: PiqpSolver::new(),
+            iterations: 0,
+            previous_step: 1.0,
+            last_iteration_seconds: 0.0,
+            iterate: Iterate {
                 x,
-                status: 0,
-                iterations: 0,
-            });
+                f,
+                g,
+                v_inf,
+                v_l1,
+                lambda: None,
+            },
+            structure,
+        })
+    }
+
+    fn optimality(&self) -> bool {
+        self.termination == Termination::Optimality
+    }
+
+    /// Record a feasible starting point. A feasibility solve ends there.
+    fn feasible_start(&mut self) -> Option<SolverStatus> {
+        if !self.iterate.feasible(self.tolerance) {
+            return None;
+        }
+        self.best = Some(self.iterate.x.clone());
+        self.best_f = self.iterate.f;
+        if let Some(check) = self.physical_feasibility.as_deref_mut()
+            && check(&self.iterate.x)
+            && self.termination == Termination::Feasibility
+        {
+            return Some(SolverStatus::Optimal);
+        }
+        (self.termination == Termination::Feasibility).then_some(SolverStatus::Optimal)
+    }
+
+    /// Stop at the time limit, or one half iteration before it when another
+    /// iteration would not finish.
+    fn out_of_time(&self) -> bool {
+        let elapsed = self.started.elapsed().as_secs_f64();
+        elapsed >= self.time_limit
+            || (self.optimality()
+                && self.iterations >= 2
+                && self.centering.steps_left == 0
+                && elapsed + 0.5 * self.last_iteration_seconds >= self.time_limit)
+    }
+
+    /// Reserve the final iterations before the time limit for proximal
+    /// centering when a near-feasible iterate improves on every feasible one.
+    fn start_centering_near_time_limit(&mut self) {
+        let remaining = self.time_limit - self.started.elapsed().as_secs_f64();
+        let (tol, it) = (self.tolerance, &self.iterate);
+        if self.optimality()
+            && self.iterations >= 2
+            && self.centering.steps_left == 0
+            && it.v_inf > tol
+            && it.v_inf <= 0.1
+            && (self.best.is_none() || it.f < self.best_f - 1e-3 * (1.0 + it.f.abs()))
+            && remaining > 0.02
+            && remaining <= (4.0 * self.last_iteration_seconds).min(0.2 * self.time_limit)
+        {
+            self.start_centering();
         }
     }
 
-    let mut filter = Filter::new(v_l1, v_inf);
-    let mut trust_radius = 0.5_f64;
-    let mut reg_diag = 1e-4_f64;
-    let mut mu = 1e2_f64;
-    let mut prev_step_inf = 1.0_f64;
-    let mut solver = PiqpSolver::new();
+    fn start_centering(&mut self) {
+        self.centering.steps_left = CENTERING_STEPS;
+        self.regularization = self.regularization.max(CENTERING_REGULARIZATION);
+        self.penalty = self.penalty.max(MAX_PENALTY);
+    }
 
-    let max_iter = options.max_iterations.max(0) as usize;
-    let tol = options.tolerance;
-    let mut iterations = 0usize;
-    let mut final_status = -1i32;
-
-    // Buffers for trial evaluations and sparse diagonal secant curvature on nonsmooth kinks.
-    let mut x_trial = vec![0.0; n];
-    let mut g_trial = vec![0.0; m];
-    let mut corrected = vec![0.; n];
-    let mut correction = vec![0.; n];
-    let mut g_corrected = vec![0.; m];
-    let mut d_l = vec![0.0; n];
-    let mut d_u = vec![0.0; n];
-    let mut prev_x = vec![0.0; n];
-    let mut prev_grad = vec![0.0; n];
-    let mut prev_jac_vals = vec![0.0; structure.jac_rows.len()];
-    let mut secant_diag = vec![0.0; n];
-    let mut have_prev = false;
-    let mut last_iter_s = 0.0_f64;
-    let mut kink_stall_count = 0usize;
-    let mut kink_feasible_hits = 0usize;
-    let mut prev_kink_best_f = f64::INFINITY;
-    let mut proximal_steps_left = 0usize;
-
-    while iterations < max_iter {
-        let elapsed_s = started.elapsed().as_secs_f64();
-        let remaining_s = options.time_limit - elapsed_s;
-        if elapsed_s >= options.time_limit
-            || (termination == Termination::Optimality
-                && iterations >= 2
-                && proximal_steps_left == 0
-                && elapsed_s + 0.5 * last_iter_s >= options.time_limit)
+    /// Evaluate `∇f`, `∇c` and, when optimizing, `∇²L(x, λ)`. Returns the
+    /// capped Hessian triplets, or `None` when a derivative is not finite.
+    fn evaluate_derivatives(
+        &mut self,
+        derivatives: &mut Derivatives,
+    ) -> Option<Vec<(usize, usize, f64)>> {
+        let x = &self.iterate.x;
+        let Derivatives { grad, jac, hess } = derivatives;
+        if !self.evaluator.eval_grad_f(x, true, grad) || grad.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        if !jac.is_empty()
+            && (!self
+                .evaluator
+                .eval_jac_g(Some(x), false, SparsityRequest::Values { values: jac })
+                || jac.iter().any(|v| !v.is_finite()))
         {
-            final_status = -4;
-            break;
+            return None;
         }
-        // Reserve the final 2-3 iterations before timeout for strong proximal feasibility
-        // centering when holding a near-feasible iterate with better objective than any
-        // previously feasible point.
-        if termination == Termination::Optimality
-            && iterations >= 2
-            && proximal_steps_left == 0
-            && v_inf > tol
-            && v_inf <= 0.1
-            && (best_feasible_x.is_none() || f < best_feasible_f - 1e-3 * (1.0 + f.abs()))
-            && remaining_s > 0.02
-            && remaining_s <= (4.0 * last_iter_s).min(0.2 * options.time_limit)
-        {
-            proximal_steps_left = 3;
-            reg_diag = reg_diag.max(1e4);
-            mu = mu.max(1e6);
-        }
-        let iter_started = Instant::now();
-
-        // 1. Evaluate gradient, Jacobian, and exact Lagrangian Hessian at `x`.
-        if !evaluator.eval_grad_f(&x, true, &mut grad) || grad.iter().any(|v| !v.is_finite()) {
-            final_status = -8;
-            break;
-        }
-        if !jac_vals.is_empty()
-            && (!evaluator.eval_jac_g(
-                Some(&x),
-                false,
-                SparsityRequest::Values {
-                    values: &mut jac_vals,
-                },
-            ) || jac_vals.iter().any(|v| !v.is_finite()))
-        {
-            final_status = -8;
-            break;
-        }
-
-        let mut hess_triplets: Vec<(usize, usize, f64)> = Vec::new();
-        if termination == Termination::Optimality && !hess_vals.is_empty() {
+        let mut triplets: Vec<(usize, usize, f64)> = Vec::new();
+        if self.optimality() && !hess.is_empty() {
             let zeros;
-            let lam_slice = if have_multipliers {
-                lambda.as_slice()
-            } else {
-                zeros = vec![0.0; m];
-                &zeros
+            let lambda = match &self.iterate.lambda {
+                Some(lambda) => lambda.as_slice(),
+                None => {
+                    zeros = vec![0.0; self.structure.m];
+                    &zeros
+                }
             };
-            if evaluator.eval_h(
-                Some(&x),
+            if self.evaluator.eval_h(
+                Some(x),
                 false,
                 1.0,
-                Some(lam_slice),
+                Some(lambda),
                 true,
-                SparsityRequest::Values {
-                    values: &mut hess_vals,
-                },
-            ) && hess_vals.iter().all(|v| v.is_finite())
+                SparsityRequest::Values { values: hess },
+            ) && hess.iter().all(|v| v.is_finite())
             {
                 let g_inf = grad.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                let hess_entry_cap = (2e5_f64).max(100.0 * (1.0 + g_inf));
-                hess_triplets.reserve(hess_vals.len());
-                for (k, &val) in hess_vals.iter().enumerate() {
+                let cap = HESSIAN_ENTRY_CAP.max(100.0 * (1.0 + g_inf));
+                triplets.reserve(hess.len());
+                for (k, &val) in hess.iter().enumerate() {
                     if val != 0.0 {
-                        hess_triplets.push((
-                            structure.hess_rows[k] as usize,
-                            structure.hess_cols[k] as usize,
-                            val.clamp(-hess_entry_cap, hess_entry_cap),
+                        triplets.push((
+                            self.structure.hess_rows[k] as usize,
+                            self.structure.hess_cols[k] as usize,
+                            val.clamp(-cap, cap),
                         ));
                     }
                 }
             }
         }
+        Some(triplets)
+    }
 
-        // Update sparse diagonal secant curvature for coordinates with unmodeled curvature
-        // (e.g. piecewise-linear table kinks where exact second derivatives vanish).
-        if termination == Termination::Optimality && have_prev && have_multipliers {
+    /// Damped diagonal secant update `B_jj ≈ (yⱼ − (H s)ⱼ) / sⱼ` with
+    /// `y = ∇L(x) − ∇L(x₋)` and `s = x − x₋`, added where the exact Hessian
+    /// underestimates the change in the Lagrangian gradient.
+    fn add_secant_curvature(
+        &mut self,
+        derivatives: &Derivatives,
+        hessian: &mut Vec<(usize, usize, f64)>,
+    ) {
+        let (n, x) = (self.structure.n, &self.iterate.x);
+        let Derivatives { grad, jac, .. } = derivatives;
+        let secant = &mut self.secant;
+        if self.termination == Termination::Optimality
+            && secant.ready
+            && let Some(lambda) = &self.iterate.lambda
+        {
             let mut y_diff = vec![0.0; n];
             for j in 0..n {
-                y_diff[j] = grad[j] - prev_grad[j];
+                y_diff[j] = grad[j] - secant.grad[j];
             }
-            for (k, (&jv, &pjv)) in jac_vals.iter().zip(&prev_jac_vals).enumerate() {
+            for (k, (&jv, &pjv)) in jac.iter().zip(&secant.jac).enumerate() {
                 let djv = jv - pjv;
                 if djv != 0.0 {
-                    let r = structure.jac_rows[k] as usize;
+                    let r = self.structure.jac_rows[k] as usize;
                     let lam = lambda[r];
                     if lam != 0.0 {
-                        let c = structure.jac_cols[k] as usize;
+                        let c = self.structure.jac_cols[k] as usize;
                         y_diff[c] += djv * lam;
                     }
                 }
             }
             let mut hd = vec![0.0; n];
-            for &(i, j, val) in &hess_triplets {
-                let di = x[i] - prev_x[i];
-                let dj = x[j] - prev_x[j];
+            for &(i, j, val) in hessian.iter() {
+                let di = x[i] - secant.x[i];
+                let dj = x[j] - secant.x[j];
                 if i == j {
                     hd[i] += val * di;
                 } else {
@@ -744,204 +1003,228 @@ pub(crate) fn solve<'a, 'f>(
                 }
             }
             for j in 0..n {
-                let dj = x[j] - prev_x[j];
+                let dj = x[j] - secant.x[j];
+                let diagonal = &mut secant.diagonal[j];
                 if dj.abs() > 1e-8 {
                     let rj = y_diff[j] - hd[j];
                     if rj * dj > 1e-12 {
-                        let cur = (rj / dj).min(1e5);
-                        secant_diag[j] = (0.5 * secant_diag[j] + 0.5 * cur).min(1e5);
+                        let cur = (rj / dj).min(MAX_SECANT_CURVATURE);
+                        *diagonal = (0.5 * *diagonal + 0.5 * cur).min(MAX_SECANT_CURVATURE);
                     } else if rj * dj < -1e-12 {
-                        let cur = (0.5 * (rj / dj).abs()).min(1e5);
-                        secant_diag[j] = (0.5 * secant_diag[j] + 0.5 * cur).min(1e5);
+                        let cur = (0.5 * (rj / dj).abs()).min(MAX_SECANT_CURVATURE);
+                        *diagonal = (0.5 * *diagonal + 0.5 * cur).min(MAX_SECANT_CURVATURE);
                     } else {
-                        secant_diag[j] *= 0.5;
+                        *diagonal *= 0.5;
                     }
                 } else {
-                    secant_diag[j] *= 0.8;
+                    *diagonal *= 0.8;
                 }
-                if secant_diag[j] > 1e-6 {
-                    hess_triplets.push((j, j, secant_diag[j]));
+                if *diagonal > 1e-6 {
+                    hessian.push((j, j, *diagonal));
                 }
             }
         }
-        prev_x.copy_from_slice(&x);
-        prev_grad.copy_from_slice(&grad);
-        prev_jac_vals.copy_from_slice(&jac_vals);
-        have_prev = true;
+        secant.x.copy_from_slice(x);
+        secant.grad.copy_from_slice(grad);
+        secant.jac.copy_from_slice(jac);
+        secant.ready = true;
+    }
 
-        let optimal = |x: &[f64], g: &[f64], lambda: &[f64]| {
-            structure.stationary_and_complementary(x, g, lambda, &grad, &jac_vals, tol)
-        };
-        if have_multipliers
-            && v_inf <= tol
-            && termination == Termination::Optimality
-            && optimal(&x, &g_val, &lambda)
-        {
-            final_status = 0;
-            break;
-        }
+    /// First-order KKT conditions at `(x, λ)` for a feasible iterate.
+    fn is_kkt_point(&self, derivatives: &Derivatives) -> bool {
+        let it = &self.iterate;
+        it.lambda.as_ref().is_some_and(|lambda| {
+            it.feasible(self.tolerance)
+                && self.optimality()
+                && self.stationary(&it.x, &it.g, lambda, derivatives)
+        })
+    }
 
-        // 2. Assemble local linearized equalities, inequalities, and physical box increments.
-        for j in 0..n {
-            d_l[j] = if structure.x_l[j].is_finite() {
-                structure.x_l[j] - x[j]
+    fn stationary(&self, x: &[f64], g: &[f64], lambda: &[f64], derivatives: &Derivatives) -> bool {
+        self.structure.stationary_and_complementary(
+            x,
+            g,
+            lambda,
+            &derivatives.grad,
+            &derivatives.jac,
+            self.tolerance,
+        )
+    }
+
+    /// Box bounds on the step: `x_l − x ≤ d ≤ x_u − x`.
+    fn step_bounds(&self, d_l: &mut [f64], d_u: &mut [f64]) {
+        let (s, x) = (&self.structure, &self.iterate.x);
+        for j in 0..s.n {
+            d_l[j] = if s.x_l[j].is_finite() {
+                s.x_l[j] - x[j]
             } else {
                 f64::NEG_INFINITY
             };
-            d_u[j] = if structure.x_u[j].is_finite() {
-                structure.x_u[j] - x[j]
+            d_u[j] = if s.x_u[j].is_finite() {
+                s.x_u[j] - x[j]
             } else {
                 f64::INFINITY
             };
         }
+    }
 
+    /// Linearized constraint rows `l − c(x) ≤ ∇cᵢ d ≤ u − c(x)`.
+    fn linearized_rows(&self, jac: &[f64]) -> (Vec<EqualityRow>, Vec<InequalityRow>) {
+        let s = &self.structure;
         let mut equalities = Vec::new();
         let mut inequalities = Vec::new();
-        for (i, &gi) in g_val.iter().enumerate().take(m) {
-            let row_entries: Vec<(usize, f64)> = structure.row_jac_map[i]
+        for (i, &gi) in self.iterate.g.iter().enumerate().take(s.m) {
+            let row_entries: Vec<(usize, f64)> = s.row_jac_map[i]
                 .iter()
                 .filter_map(|&(k, col)| {
-                    let v = jac_vals[k];
+                    let v = jac[k];
                     (v != 0.0).then_some((col, v))
                 })
                 .collect();
-            if structure.is_eq[i] {
-                equalities.push((i, row_entries, structure.g_l[i] - gi));
+            if s.is_eq[i] {
+                equalities.push((i, row_entries, s.g_l[i] - gi));
             } else {
-                let lo = if structure.g_l[i].is_finite() {
-                    structure.g_l[i] - gi
+                let lo = if s.g_l[i].is_finite() {
+                    s.g_l[i] - gi
                 } else {
                     f64::NEG_INFINITY
                 };
-                let hi = if structure.g_u[i].is_finite() {
-                    structure.g_u[i] - gi
+                let hi = if s.g_u[i].is_finite() {
+                    s.g_u[i] - gi
                 } else {
                     f64::INFINITY
                 };
                 inequalities.push((i, row_entries, lo, hi));
             }
         }
+        (equalities, inequalities)
+    }
 
-        let qp = QpProblem {
-            n,
-            grad: &grad,
-            hessian: &hess_triplets,
-            equalities: &equalities,
-            inequalities: &inequalities,
-            d_l: &d_l,
-            d_u: &d_u,
-            trust_radius: Some(trust_radius),
-            hints,
-        };
-
-        // Adaptive QP accuracy forcing sequence: coarse far from solution, tight near feasibility
-        // or convergence.
-        let mut qp_tol = (0.01 * prev_step_inf.powi(2).max(v_inf))
-            .min(1e-3)
-            .max(1e-10_f64.min(tol * 0.01));
-        if v_inf <= 1e-4 || prev_step_inf <= 1e-3 || proximal_steps_left > 0 {
-            qp_tol = qp_tol.min(1e-9_f64.min(tol * 0.05));
+    /// The reduction fixed every coordinate, so the step is determined. Take
+    /// it if it reduces the violation. Returns `None` to iterate again.
+    fn determined_step(&mut self, reduced: &ReducedQp) -> Option<SolverStatus> {
+        let tol = self.tolerance;
+        let d = reduced.expand_primal(&[]);
+        let d_inf = d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let it = &mut self.iterate;
+        let trial = &mut self.trial;
+        for ((value, &xj), &dj) in trial.x.iter_mut().zip(&it.x).zip(&d) {
+            *value = xj + dj;
         }
-        let mut piqp_cfg = PiqpConfig {
-            eps_abs: qp_tol,
-            eps_rel: qp_tol,
-            eps_duality_gap_abs: qp_tol,
-            eps_duality_gap_rel: qp_tol,
-            max_iter: 250,
-        };
-
-        // 3. Reduce the linearized QP once at `x`. Keeping inequalities out of hard box bounds
-        // guarantees `0 in [s_l, s_u]` so the unified elastic subproblem is always primal feasible.
-        let mut reduced = reduce_qp(&qp);
-        if reduced.detected_infeasible && v_inf > tol {
-            // Contradictory constant constraint after eliminating fixed variables.
-            final_status = -2;
-            break;
-        }
-        if reduced.n_red == 0 {
-            let d = reduced.expand_primal(&[]);
-            let d_inf = d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-            for j in 0..n {
-                x_trial[j] = x[j] + d[j];
-            }
-            if let Some(f_new) = evaluator.eval_f(&x_trial, true).filter(|v| v.is_finite())
-                && evaluator.eval_g(&x_trial, false, &mut g_trial)
-            {
-                let (vt_inf, vt_l1) = structure.violations(&x_trial, &g_trial);
-                if vt_inf < v_inf || (vt_inf <= tol && f_new < f) {
-                    x.copy_from_slice(&x_trial);
-                    g_val.copy_from_slice(&g_trial);
-                    f = f_new;
-                    v_inf = vt_inf;
-                    v_l1 = vt_l1;
-                    iterations += 1;
-                    if v_inf <= tol && f < best_feasible_f {
-                        best_feasible_x = Some(x.clone());
-                        best_feasible_f = f;
-                    }
-                    if v_inf > tol && d_inf > tol * 0.1 {
-                        continue;
-                    }
+        if let Some(f_new) = self
+            .evaluator
+            .eval_f(&trial.x, true)
+            .filter(|v| v.is_finite())
+            && self.evaluator.eval_g(&trial.x, false, &mut trial.g)
+        {
+            let (vt_inf, vt_l1) = self.structure.violations(&trial.x, &trial.g);
+            if vt_inf < it.v_inf || (vt_inf <= tol && f_new < it.f) {
+                it.x.copy_from_slice(&trial.x);
+                it.g.copy_from_slice(&trial.g);
+                it.f = f_new;
+                it.v_inf = vt_inf;
+                it.v_l1 = vt_l1;
+                self.iterations += 1;
+                if it.v_inf <= tol && it.f < self.best_f {
+                    self.best = Some(it.x.clone());
+                    self.best_f = it.f;
+                }
+                if it.v_inf > tol && d_inf > tol * 0.1 {
+                    return None;
                 }
             }
-            final_status = if v_inf <= tol { 0 } else { -2 };
-            break;
         }
+        Some(if it.v_inf <= tol {
+            SolverStatus::Optimal
+        } else {
+            SolverStatus::LocalInfeasibility
+        })
+    }
 
-        let grad_norm = grad
+    /// Convexified reduced Hessian and PIQP accuracy. A feasibility solve
+    /// takes the minimum-norm step (`P = I`, `g = 0`). Optimization keeps the
+    /// exact curvature with a diagonal floor, raised after rejected steps.
+    /// The subproblem accuracy tightens near feasibility and convergence.
+    fn local_model(&mut self, reduced: &mut ReducedQp, derivatives: &Derivatives) -> LocalModel {
+        let tol = self.tolerance;
+        let grad_norm = derivatives
+            .grad
             .iter()
             .chain(&reduced.g_red)
             .map(|v| v.abs())
             .fold(0.0_f64, f64::max);
-        let jac_max = jac_vals.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
-
-        // Prepare reduced Hessian:
-        // - In Feasibility mode: pure minimum-norm identity `P = I, g = 0`.
-        // - In Optimality mode: preserve exact Newton curvature with a minimal diagonal floor
-        //   (`reg`), using Levenberg-Marquardt diagonal damping if a trial step is indefinite or
-        //   rejected.
-        let mut p_psd = if termination == Termination::Feasibility {
+        let jac_max = derivatives
+            .jac
+            .iter()
+            .map(|v| v.abs())
+            .fold(1.0_f64, f64::max);
+        let hessian = if self.termination == Termination::Feasibility {
             reduced.g_red.fill(0.0);
             CscMatrix::from_columns_keep_pattern(
                 reduced.n_red,
                 (0..reduced.n_red).map(|k| vec![(k, 1.0)]).collect(),
             )
         } else {
-            let reg = if proximal_steps_left > 0 {
-                reg_diag.max(1e3 * (1.0 + grad_norm))
-            } else if have_multipliers {
-                reg_diag.max(1e-6)
+            let floor = if self.centering.steps_left > 0 {
+                self.regularization.max(1e3 * (1.0 + grad_norm))
+            } else if self.iterate.lambda.is_some() {
+                self.regularization.max(1e-6)
             } else if reduced.p_upper.nnz() == 0 {
-                (1e-4 * (1.0 + grad_norm)).clamp(reg_diag.max(1e-4), 1.0)
+                (1e-4 * (1.0 + grad_norm)).clamp(self.regularization.max(1e-4), 1.0)
             } else {
-                reg_diag.max(1e-4)
+                self.regularization.max(1e-4)
             };
-            convexify_scaled_gershgorin(&reduced.p_upper, reg)
+            convexify_scaled_gershgorin(&reduced.p_upper, floor)
         };
-
-        let min_mu = if termination == Termination::Feasibility {
+        let min_penalty = if self.termination == Termination::Feasibility {
             1e3_f64
         } else {
-            (1e2_f64).max(10.0 * (1.0 + grad_norm))
+            INITIAL_PENALTY.max(10.0 * (1.0 + grad_norm))
         };
-        mu = mu.max(min_mu);
+        self.penalty = self.penalty.max(min_penalty);
 
-        // 4. Inner trust-region step loop at iterate `x`.
-        let mut step_accepted = false;
-        let mut inner_tries = 0usize;
-        let mut mu_bumped_here = false;
+        let mut qp_tol = (0.01 * self.previous_step.powi(2).max(self.iterate.v_inf))
+            .min(1e-3)
+            .max(1e-10_f64.min(tol * 0.01));
+        if self.iterate.v_inf <= 1e-4 || self.previous_step <= 1e-3 || self.centering.steps_left > 0
+        {
+            qp_tol = qp_tol.min(1e-9_f64.min(tol * 0.05));
+        }
+        LocalModel {
+            hessian,
+            qp: PiqpConfig {
+                eps_abs: qp_tol,
+                eps_rel: qp_tol,
+                eps_duality_gap_abs: qp_tol,
+                eps_duality_gap_rel: qp_tol,
+                max_iter: QP_MAX_ITERATIONS,
+            },
+            jac_max,
+        }
+    }
 
-        while inner_tries < 12 && trust_radius >= 1e-11 {
-            if started.elapsed().as_secs_f64() >= options.time_limit {
-                final_status = -4;
-                break;
+    /// Solve the elastic QP within the trust radius and accept the step by
+    /// the filter, backtrack along it, or shrink the radius and retry.
+    fn trust_region_step(
+        &mut self,
+        qp: &QpProblem,
+        m: usize,
+        derivatives: &Derivatives,
+        reduced: &mut ReducedQp,
+        model: &mut LocalModel,
+    ) -> Result<Step, Error> {
+        let tol = self.tolerance;
+        let mut attempts = 0usize;
+        let mut penalty_raised = false;
+        while attempts < MAX_TRUST_ATTEMPTS && self.trust_radius >= 1e-11 {
+            if self.started.elapsed().as_secs_f64() >= self.time_limit {
+                return Ok(Step::Stop(SolverStatus::TimeLimit));
             }
-            inner_tries += 1;
-
-            if inner_tries > 1 {
+            attempts += 1;
+            if attempts > 1 {
                 for (k, &orig_var) in reduced.retained_vars.iter().enumerate() {
-                    reduced.s_l[k] = d_l[orig_var].max(-trust_radius);
-                    reduced.s_u[k] = d_u[orig_var].min(trust_radius);
+                    reduced.s_l[k] = qp.d_l[orig_var].max(-self.trust_radius);
+                    reduced.s_u[k] = qp.d_u[orig_var].min(self.trust_radius);
                     if reduced.s_l[k] > reduced.s_u[k] {
                         let mid = 0.5 * (reduced.s_l[k] + reduced.s_u[k]);
                         reduced.s_l[k] = mid;
@@ -950,43 +1233,43 @@ pub(crate) fn solve<'a, 'f>(
                 }
             }
 
-            let gamma = (2.0 * mu).min(1e6);
+            let gamma = (2.0 * self.penalty).min(MAX_PENALTY);
             let unified = solve_unified_qp(
-                &mut solver,
-                &p_psd,
-                &reduced,
-                mu,
+                &mut self.qp_solver,
+                &model.hessian,
+                reduced,
+                self.penalty,
                 gamma,
-                trust_radius,
-                piqp_cfg,
+                self.trust_radius,
+                model.qp,
             )?;
             let qp_sol = unified.sol;
             let r_inf = unified.r_inf;
             if qp_sol.status != PiqpStatus::Solved {
-                reg_diag = (reg_diag * 10.0).clamp(1e-2, 1e4);
-                p_psd = convexify_scaled_gershgorin(&reduced.p_upper, reg_diag);
-                trust_radius *= 0.5;
+                self.regularization = (self.regularization * 10.0).clamp(1e-2, 1e4);
+                model.hessian = convexify_scaled_gershgorin(&reduced.p_upper, self.regularization);
+                self.trust_radius *= 0.5;
                 continue;
             }
-
             let s = &qp_sol.x[..reduced.n_red];
             let s_inf = s.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            let it = &self.iterate;
 
             // If elastic slacks are nonzero while `x` is already feasible (or the objective
             // gradient exceeds the penalty scale), increase `mu` so exactness `r = 0` holds
             // whenever the linearized constraints are consistent.
-            if r_inf > 1e-8
-                && !mu_bumped_here
-                && mu < 1e6
-                && (v_inf <= tol || (s_inf > 1e-4 && s_inf < 0.99 * trust_radius))
+            if r_inf > SLACK_TOLERANCE
+                && !penalty_raised
+                && self.penalty < MAX_PENALTY
+                && (it.v_inf <= tol || (s_inf > 1e-4 && s_inf < 0.99 * self.trust_radius))
             {
-                mu = (mu * 10.0).min(1e6);
-                mu_bumped_here = true;
+                self.penalty = (self.penalty * 10.0).min(MAX_PENALTY);
+                penalty_raised = true;
                 continue;
             }
 
             let expanded = reduced.expand_and_recover_duals(
-                &qp,
+                qp,
                 m,
                 s,
                 &qp_sol.y,
@@ -999,323 +1282,375 @@ pub(crate) fn solve<'a, 'f>(
             let d_inf = d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
 
             let lin_term: f64 = reduced.g_red.iter().zip(s).map(|(g, v)| g * v).sum();
-            let quad_term = quad_form_upper(&p_psd, s);
+            let quad_term = quad_form_upper(&model.hessian, s);
             let pred_red = -(lin_term + quad_term);
 
             // A small predicted improvement alone does not establish optimality.
-            if r_inf <= 1e-8
-                && v_inf <= tol
-                && s_inf < 0.5 * trust_radius
+            if r_inf <= SLACK_TOLERANCE
+                && it.v_inf <= tol
+                && s_inf < 0.5 * self.trust_radius
                 && d_inf <= 10.0 * tol
-                && pred_red <= 1e-8 * (1.0 + f.abs())
-                && (termination == Termination::Feasibility
-                    || optimal(&x, &g_val, &expanded.lambda))
+                && pred_red <= 1e-8 * (1.0 + it.f.abs())
+                && (self.termination == Termination::Feasibility
+                    || self.stationary(&it.x, &it.g, &expanded.lambda, derivatives))
             {
-                final_status = 0;
-                step_accepted = true;
-                break;
+                return Ok(Step::Stop(SolverStatus::Optimal));
             }
 
-            let tiny_step = if v_inf <= tol {
+            let tiny_step = if it.v_inf <= tol {
                 d_inf <= tol * 0.1
             } else {
-                d_inf <= 1e-14 || d_inf * jac_max <= tol * 0.1
+                d_inf <= 1e-14 || d_inf * model.jac_max <= tol * 0.1
             };
             if tiny_step {
-                if v_inf > tol && qp_tol > 1e-11 {
-                    qp_tol = 1e-11;
-                    piqp_cfg.eps_abs = qp_tol;
-                    piqp_cfg.eps_rel = qp_tol;
-                    piqp_cfg.eps_duality_gap_abs = qp_tol;
-                    piqp_cfg.eps_duality_gap_rel = qp_tol;
+                if it.v_inf > tol && model.qp.eps_abs > 1e-11 {
+                    let qp_tol = 1e-11;
+                    model.qp.eps_abs = qp_tol;
+                    model.qp.eps_rel = qp_tol;
+                    model.qp.eps_duality_gap_abs = qp_tol;
+                    model.qp.eps_duality_gap_rel = qp_tol;
                     continue;
                 }
-                if v_inf <= tol {
-                    final_status = if termination == Termination::Feasibility
-                        || optimal(&x, &g_val, &expanded.lambda)
-                    {
-                        0
+                if it.v_inf <= tol {
+                    let stationary = self.termination == Termination::Feasibility
+                        || self.stationary(&it.x, &it.g, &expanded.lambda, derivatives);
+                    return Ok(Step::Stop(if stationary {
+                        SolverStatus::Optimal
                     } else {
-                        1
-                    };
-                    step_accepted = true;
-                    break;
+                        SolverStatus::Acceptable
+                    }));
                 }
-                final_status = -2;
-                break;
+                return Ok(Step::Stop(SolverStatus::LocalInfeasibility));
             }
 
-            // Evaluate actual nonlinear objective and constraints at `x_trial = x + d`.
-            structure.trial_step(&x, d, 1., &mut x_trial);
-            let eval_ok = evaluator
-                .eval_f(&x_trial, true)
-                .filter(|v| v.is_finite())
-                .and_then(|f_new| {
-                    evaluator
-                        .eval_g(&x_trial, false, &mut g_trial)
-                        .then_some(f_new)
-                });
-
-            let Some(mut f_new) = eval_ok else {
-                trust_radius = (0.25 * s_inf).max(1e-12);
+            // Evaluate the nonlinear objective and constraints at `x + d`.
+            self.structure.trial_step(&it.x, d, 1., &mut self.trial.x);
+            let Some((f_new, vt_inf, vt_l1)) = self.corrected_trial(reduced, d_inf) else {
+                self.trust_radius = (0.25 * s_inf).max(1e-12);
                 continue;
             };
-            let (mut vt_inf, mut vt_l1) = structure.violations(&x_trial, &g_trial);
-            // Retract the tangent step onto the local hydraulic equations.
-            // Keep the uncorrected trial if the frozen Jacobian is inaccurate.
-            let mut remaining = d_inf;
-            while vt_inf > tol {
-                corrected.copy_from_slice(&x_trial);
-                if !reduced.correct_trial(
-                    &mut corrected,
-                    &g_trial,
-                    &structure.g_l,
-                    &mut correction,
-                    tol,
-                ) {
-                    break;
-                }
-                // Bound the entire path by the tangent step. Continue
-                // only while the frozen Jacobian gives geometric progress.
-                let norm = correction.iter().map(|v| v.abs()).fold(0., f64::max);
-                if norm > remaining {
-                    break;
-                }
-                let Some(fc) = evaluator.eval_f(&corrected, true).filter(|f| f.is_finite()) else {
-                    break;
-                };
-                if !evaluator.eval_g(&corrected, false, &mut g_corrected) {
-                    break;
-                }
-                let (peak, sum) = structure.violations(&corrected, &g_corrected);
-                if !(peak <= vt_inf && sum < vt_l1) {
-                    break;
-                }
-                std::mem::swap(&mut x_trial, &mut corrected);
-                std::mem::swap(&mut g_trial, &mut g_corrected);
-                let contracting = peak <= 0.5 * vt_inf;
-                (vt_inf, vt_l1, f_new) = (peak, sum, fc);
-                if !contracting {
-                    break;
-                }
-                remaining -= norm;
+            if vt_inf <= tol && f_new < self.best_f {
+                self.best = Some(self.trial.x.clone());
+                self.best_f = f_new;
             }
 
-            if vt_inf <= tol && f_new < best_feasible_f {
-                best_feasible_x = Some(x_trial.clone());
-                best_feasible_f = f_new;
-            }
-
-            let act_red = f - f_new;
-            let filter_ok = filter.acceptable(vt_l1, vt_inf, f_new);
+            let it = &self.iterate;
+            let act_red = it.f - f_new;
+            let filter_ok = self.filter.acceptable(vt_l1, vt_inf, f_new);
+            // An f-type step reduces the objective by a fraction of the model
+            // reduction at a feasible point and does not enter the filter.
             let f_type = filter_ok
-                && v_inf <= tol
+                && it.v_inf <= tol
                 && vt_inf <= tol
                 && pred_red > 0.0
-                && act_red >= 1e-4 * pred_red;
-            let accepted = if proximal_steps_left > 0 {
-                vt_inf <= tol || vt_l1 < (1.0 - 1e-4) * v_l1 || (vt_l1 <= v_l1 + tol && f_new < f)
+                && act_red >= ARMIJO * pred_red;
+            let accepted = if self.centering.steps_left > 0 {
+                vt_inf <= tol
+                    || vt_l1 < (1.0 - ARMIJO) * it.v_l1
+                    || (vt_l1 <= it.v_l1 + tol && f_new < it.f)
             } else if f_type {
                 true
             } else {
                 filter_ok
-                    && (vt_l1 < (1.0 - 1e-5) * v_l1
-                        || f_new < f - 1e-5 * vt_l1
-                        || (v_inf <= tol && vt_inf <= tol && act_red > 0.0)
-                        || (act_red >= -1e-11 * (1.0 + f.abs()) && vt_inf < v_inf))
+                    && (vt_l1 < (1.0 - 1e-5) * it.v_l1
+                        || f_new < it.f - 1e-5 * vt_l1
+                        || (it.v_inf <= tol && vt_inf <= tol && act_red > 0.0)
+                        || (act_red >= -1e-11 * (1.0 + it.f.abs()) && vt_inf < it.v_inf))
             };
-
             if accepted {
-                let prev_v_l1 = v_l1;
-                let prev_v_inf = v_inf;
-                let prev_f = f;
-                if !f_type && v_l1 > 0.0 {
-                    filter.add(v_l1, f);
-                }
-                x.copy_from_slice(&x_trial);
-                g_val.copy_from_slice(&g_trial);
-                f = f_new;
-                v_inf = vt_inf;
-                v_l1 = vt_l1;
-                lambda = expanded.lambda;
-                have_multipliers = true;
-                prev_step_inf = d_inf;
-                iterations += 1;
-
-                if proximal_steps_left > 0 {
-                    proximal_steps_left -= 1;
-                    if v_inf <= tol {
-                        proximal_steps_left = 0;
-                        kink_feasible_hits += 1;
-                        if kink_feasible_hits >= 2
-                            && best_feasible_f
-                                >= prev_kink_best_f - 1e-4 * (1.0 + best_feasible_f.abs())
-                        {
-                            final_status = 1;
-                            step_accepted = true;
-                            break;
-                        }
-                        prev_kink_best_f = best_feasible_f;
-                        reg_diag = 1e-4;
-                        trust_radius = (trust_radius * 4.0).clamp(1e-3, 0.25);
-                    }
-                } else if termination == Termination::Optimality
-                    && v_inf > tol
-                    && v_inf <= 5e-3
-                    && (f - prev_f).abs() <= 1e-4 * (1.0 + f.abs())
-                    && v_inf > 0.25 * prev_v_inf
-                {
-                    kink_stall_count += 1;
-                    if kink_stall_count >= 3 && iterations >= 6 {
-                        // Drive proximal centering inside the same unified subproblem so a
-                        // nonsmooth table kink snaps cleanly onto the feasible manifold.
-                        kink_stall_count = 0;
-                        proximal_steps_left = 3;
-                        reg_diag = reg_diag.max(1e4);
-                        mu = mu.max(1e6);
-                    }
-                } else {
-                    kink_stall_count = 0;
-                }
-
-                // Update trust region radius and proximal regularization.
-                let restoring_feas = prev_v_l1 > 0.0 && vt_l1 < 0.5 * prev_v_l1;
-                let viol_worsened = vt_inf > tol && vt_l1 > prev_v_l1;
-                if proximal_steps_left == 0 {
-                    if restoring_feas {
-                        if vt_l1 < 0.2 * prev_v_l1 && s_inf >= 0.8 * trust_radius {
-                            trust_radius = (trust_radius * 1.5).min(1e3);
-                        }
-                    } else if pred_red > 1e-12 {
-                        let ratio = act_red / pred_red;
-                        if !viol_worsened && ratio >= 0.75 && s_inf >= 0.8 * trust_radius {
-                            trust_radius = (trust_radius * 2.0).min(1e3);
-                        } else if !viol_worsened && ratio >= 0.25 {
-                            trust_radius = (trust_radius * 1.25).min(1e3);
-                        } else if ratio < 0.05 && vt_l1 > 1e-6 {
-                            trust_radius = (trust_radius * 0.5).max(1e-8);
-                        }
-                    } else if r_inf <= 1e-8 && !viol_worsened {
-                        trust_radius = (trust_radius * 1.25).min(1e3);
-                    }
-                    reg_diag = (reg_diag * 0.5).max(1e-8);
-                }
-                step_accepted = true;
-
-                let verified = (v_inf <= tol || termination == Termination::Feasibility)
-                    && physical_feasibility
-                        .as_deref_mut()
-                        .is_some_and(|check| check(&x));
-                if termination == Termination::Feasibility && (verified || v_inf <= tol) {
-                    final_status = 0;
-                } else if verified
-                    && prev_v_inf <= tol
-                    && f_type
-                    && pred_red.max(act_red) <= tol * (1. + f.abs())
-                    && s_inf < 0.5 * trust_radius
-                {
-                    // Both model and realized revenue changes are negligible.
-                    // This is a feasible checkpoint, not a stationarity claim.
-                    final_status = 1;
-                }
-                break;
+                return Ok(self.accept(
+                    f_new,
+                    (vt_inf, vt_l1),
+                    expanded.lambda,
+                    (d_inf, s_inf, r_inf),
+                    (pred_red, act_red, f_type),
+                ));
             }
 
-            // Backtrack along `d` (damping both `expand_c` and `T s`) before contracting `trust_radius`.
-            if inner_tries <= 2 && d_inf > 1e-10 {
-                let mut alpha = 0.5;
-                let mut bt_accepted = false;
-                while alpha >= 0.015625 {
-                    structure.trial_step(&x, d, alpha, &mut x_trial);
-                    if let Some(f_bt) = evaluator.eval_f(&x_trial, true).filter(|v| v.is_finite())
-                        && evaluator.eval_g(&x_trial, false, &mut g_trial)
-                    {
-                        let (vb_inf, vb_l1) = structure.violations(&x_trial, &g_trial);
-                        if vb_inf <= tol && f_bt < best_feasible_f {
-                            best_feasible_x = Some(x_trial.clone());
-                            best_feasible_f = f_bt;
-                        }
-                        let bt_ok = if proximal_steps_left > 0 {
-                            vb_inf <= tol || vb_l1 < (1.0 - 1e-4) * v_l1
-                        } else {
-                            filter.acceptable(vb_l1, vb_inf, f_bt)
-                                && (vb_l1 < (1.0 - 1e-4) * v_l1
-                                    || (vb_l1 <= (1e-4_f64).max(v_l1)
-                                        && f - f_bt >= 1e-4 * alpha * pred_red))
-                        };
-                        if bt_ok {
-                            if vb_l1 > 0.0 && v_l1 > 0.0 {
-                                filter.add(v_l1, f);
-                            }
-                            x.copy_from_slice(&x_trial);
-                            g_val.copy_from_slice(&g_trial);
-                            f = f_bt;
-                            v_inf = vb_inf;
-                            v_l1 = vb_l1;
-                            lambda = expanded.lambda.clone();
-                            have_multipliers = true;
-                            prev_step_inf = alpha * d_inf;
-                            trust_radius = (alpha * s_inf).max(1e-8).min(trust_radius);
-                            iterations += 1;
-                            step_accepted = true;
-                            bt_accepted = true;
-                            if let Some(check) = physical_feasibility.as_deref_mut()
-                                && (v_inf <= tol
-                                    || (termination == Termination::Feasibility
-                                        && v_inf <= 10.0 * tol))
-                                && check(&x)
-                                && termination == Termination::Feasibility
-                            {
-                                final_status = 0;
-                            } else if termination == Termination::Feasibility && v_inf <= tol {
-                                final_status = 0;
-                            }
-                            break;
-                        }
-                    }
-                    alpha *= 0.5;
-                }
-                if bt_accepted {
-                    break;
-                }
+            // Backtrack along `d` (damping both `expand_c` and `T s`) before
+            // contracting the trust radius.
+            if attempts <= 2
+                && d_inf > 1e-10
+                && let Some(step) = self.backtrack(d, &expanded.lambda, d_inf, s_inf, pred_red)
+            {
+                return Ok(step);
             }
 
-            // Contract trust region and retry the unified subproblem at the same linearization.
-            let next_tr = if s_inf > 0.1 * trust_radius {
+            // Contract the trust radius and retry at the same linearization.
+            let next_tr = if s_inf > 0.1 * self.trust_radius {
                 0.25 * s_inf
             } else {
-                0.25 * trust_radius
+                0.25 * self.trust_radius
             };
-            trust_radius = next_tr.max(1e-12);
-            if v_inf <= tol && trust_radius <= 1e-6 {
+            self.trust_radius = next_tr.max(1e-12);
+            if self.iterate.v_inf <= tol && self.trust_radius <= 1e-6 {
                 break;
             }
-            reg_diag = (reg_diag * 4.0).min(1e2);
+            self.regularization = (self.regularization * 4.0).min(1e2);
         }
-
-        if matches!(final_status, 0 | 1 | -4 | -2) {
-            break;
-        }
-        if !step_accepted {
-            final_status = if v_inf <= tol { 1 } else { -2 };
-            break;
-        }
-        last_iter_s = iter_started.elapsed().as_secs_f64();
+        Ok(Step::Rejected)
     }
 
-    // Prefer the best feasible iterate ever seen if the final point is infeasible,
-    // or if we stopped without KKT convergence and an earlier feasible point was strictly better.
-    if let Some(best_x) = best_feasible_x
-        && (v_inf > tol || (final_status != 0 && best_feasible_f + tol * (1.0 + f.abs()) < f))
-    {
-        x = best_x;
+    /// Evaluate the trial `x + d`, then retract it onto the local hydraulic
+    /// equations with the frozen sparse factors (a second-order correction).
+    /// Keep the uncorrected trial if the frozen Jacobian is inaccurate.
+    /// Returns the trial objective and violation norms.
+    fn corrected_trial(&mut self, reduced: &ReducedQp, d_inf: f64) -> Option<(f64, f64, f64)> {
+        let tol = self.tolerance;
+        let trial = &mut self.trial;
+        let mut f_new = self
+            .evaluator
+            .eval_f(&trial.x, true)
+            .filter(|v| v.is_finite())
+            .and_then(|f_new| {
+                self.evaluator
+                    .eval_g(&trial.x, false, &mut trial.g)
+                    .then_some(f_new)
+            })?;
+        let (mut vt_inf, mut vt_l1) = self.structure.violations(&trial.x, &trial.g);
+        let mut remaining = d_inf;
+        while vt_inf > tol {
+            trial.corrected.copy_from_slice(&trial.x);
+            if !reduced.correct_trial(
+                &mut trial.corrected,
+                &trial.g,
+                &self.structure.g_l,
+                &mut trial.correction,
+                tol,
+            ) {
+                break;
+            }
+            // Bound the entire path by the tangent step. Continue
+            // only while the frozen Jacobian gives geometric progress.
+            let norm = trial.correction.iter().map(|v| v.abs()).fold(0., f64::max);
+            if norm > remaining {
+                break;
+            }
+            let Some(fc) = self
+                .evaluator
+                .eval_f(&trial.corrected, true)
+                .filter(|f| f.is_finite())
+            else {
+                break;
+            };
+            if !self
+                .evaluator
+                .eval_g(&trial.corrected, false, &mut trial.g_corrected)
+            {
+                break;
+            }
+            let (peak, sum) = self
+                .structure
+                .violations(&trial.corrected, &trial.g_corrected);
+            if !(peak <= vt_inf && sum < vt_l1) {
+                break;
+            }
+            std::mem::swap(&mut trial.x, &mut trial.corrected);
+            std::mem::swap(&mut trial.g, &mut trial.g_corrected);
+            let contracting = peak <= 0.5 * vt_inf;
+            (vt_inf, vt_l1, f_new) = (peak, sum, fc);
+            if !contracting {
+                break;
+            }
+            remaining -= norm;
+        }
+        Some((f_new, vt_inf, vt_l1))
     }
 
-    Ok(NlpSolution {
-        x,
-        status: final_status,
-        iterations,
-    })
+    /// Move to the trial point. Update the filter, the proximal centering
+    /// phase, the trust radius and the regularization.
+    fn accept(
+        &mut self,
+        f_new: f64,
+        (vt_inf, vt_l1): (f64, f64),
+        lambda: Vec<f64>,
+        (d_inf, s_inf, r_inf): (f64, f64, f64),
+        (pred_red, act_red, f_type): (f64, f64, bool),
+    ) -> Step {
+        let tol = self.tolerance;
+        let it = &mut self.iterate;
+        let (prev_v_l1, prev_v_inf, prev_f) = (it.v_l1, it.v_inf, it.f);
+        if !f_type && it.v_l1 > 0.0 {
+            self.filter.add(it.v_l1, it.f);
+        }
+        it.x.copy_from_slice(&self.trial.x);
+        it.g.copy_from_slice(&self.trial.g);
+        it.f = f_new;
+        it.v_inf = vt_inf;
+        it.v_l1 = vt_l1;
+        it.lambda = Some(lambda);
+        self.previous_step = d_inf;
+        self.iterations += 1;
+
+        let centering = &mut self.centering;
+        if centering.steps_left > 0 {
+            centering.steps_left -= 1;
+            if it.v_inf <= tol {
+                centering.steps_left = 0;
+                centering.feasible_hits += 1;
+                if centering.feasible_hits >= 2
+                    && self.best_f >= centering.previous_best - 1e-4 * (1.0 + self.best_f.abs())
+                {
+                    return Step::Stop(SolverStatus::Acceptable);
+                }
+                centering.previous_best = self.best_f;
+                self.regularization = INITIAL_REGULARIZATION;
+                self.trust_radius = (self.trust_radius * 4.0).clamp(1e-3, 0.25);
+            }
+        } else if self.termination == Termination::Optimality
+            && it.v_inf > tol
+            && it.v_inf <= KINK_VIOLATION
+            && (it.f - prev_f).abs() <= 1e-4 * (1.0 + it.f.abs())
+            && it.v_inf > 0.25 * prev_v_inf
+        {
+            centering.stall_count += 1;
+            if centering.stall_count >= 3 && self.iterations >= 6 {
+                // Drive proximal centering inside the same unified subproblem so a
+                // nonsmooth table kink snaps cleanly onto the feasible manifold.
+                centering.stall_count = 0;
+                self.start_centering();
+            }
+        } else {
+            centering.stall_count = 0;
+        }
+
+        // Expand the radius when the step restores feasibility or the
+        // actual-to-predicted reduction ratio is good; shrink it when poor.
+        let restoring = prev_v_l1 > 0.0 && vt_l1 < 0.5 * prev_v_l1;
+        let worsened = vt_inf > tol && vt_l1 > prev_v_l1;
+        if self.centering.steps_left == 0 {
+            let radius = &mut self.trust_radius;
+            if restoring {
+                if vt_l1 < 0.2 * prev_v_l1 && s_inf >= 0.8 * *radius {
+                    *radius = (*radius * 1.5).min(MAX_TRUST_RADIUS);
+                }
+            } else if pred_red > 1e-12 {
+                let ratio = act_red / pred_red;
+                if !worsened && ratio >= 0.75 && s_inf >= 0.8 * *radius {
+                    *radius = (*radius * 2.0).min(MAX_TRUST_RADIUS);
+                } else if !worsened && ratio >= 0.25 {
+                    *radius = (*radius * 1.25).min(MAX_TRUST_RADIUS);
+                } else if ratio < 0.05 && vt_l1 > 1e-6 {
+                    *radius = (*radius * 0.5).max(1e-8);
+                }
+            } else if r_inf <= SLACK_TOLERANCE && !worsened {
+                *radius = (*radius * 1.25).min(MAX_TRUST_RADIUS);
+            }
+            self.regularization = (self.regularization * 0.5).max(1e-8);
+        }
+
+        let feasibility = self.termination == Termination::Feasibility;
+        let verified = (self.iterate.v_inf <= tol || feasibility)
+            && self
+                .physical_feasibility
+                .as_deref_mut()
+                .is_some_and(|check| check(&self.iterate.x));
+        if feasibility && (verified || self.iterate.v_inf <= tol) {
+            Step::Stop(SolverStatus::Optimal)
+        } else if verified
+            && prev_v_inf <= tol
+            && f_type
+            && pred_red.max(act_red) <= tol * (1. + self.iterate.f.abs())
+            && s_inf < 0.5 * self.trust_radius
+        {
+            // Both model and realized revenue changes are negligible.
+            // This is a feasible checkpoint, not a stationarity claim.
+            Step::Stop(SolverStatus::Acceptable)
+        } else {
+            Step::Accepted
+        }
+    }
+
+    /// Halve `α` along `d` until `x + α d` passes the filter with sufficient
+    /// decrease, down to `MIN_BACKTRACK`.
+    fn backtrack(
+        &mut self,
+        d: &[f64],
+        lambda: &[f64],
+        d_inf: f64,
+        s_inf: f64,
+        pred_red: f64,
+    ) -> Option<Step> {
+        let tol = self.tolerance;
+        let feasibility = self.termination == Termination::Feasibility;
+        let mut alpha = 0.5;
+        while alpha >= MIN_BACKTRACK {
+            let it = &mut self.iterate;
+            let trial = &mut self.trial;
+            self.structure.trial_step(&it.x, d, alpha, &mut trial.x);
+            if let Some(f_bt) = self
+                .evaluator
+                .eval_f(&trial.x, true)
+                .filter(|v| v.is_finite())
+                && self.evaluator.eval_g(&trial.x, false, &mut trial.g)
+            {
+                let (vb_inf, vb_l1) = self.structure.violations(&trial.x, &trial.g);
+                if vb_inf <= tol && f_bt < self.best_f {
+                    self.best = Some(trial.x.clone());
+                    self.best_f = f_bt;
+                }
+                let sufficient = if self.centering.steps_left > 0 {
+                    vb_inf <= tol || vb_l1 < (1.0 - ARMIJO) * it.v_l1
+                } else {
+                    self.filter.acceptable(vb_l1, vb_inf, f_bt)
+                        && (vb_l1 < (1.0 - ARMIJO) * it.v_l1
+                            || (vb_l1 <= ARMIJO.max(it.v_l1)
+                                && it.f - f_bt >= ARMIJO * alpha * pred_red))
+                };
+                if sufficient {
+                    if vb_l1 > 0.0 && it.v_l1 > 0.0 {
+                        self.filter.add(it.v_l1, it.f);
+                    }
+                    it.x.copy_from_slice(&trial.x);
+                    it.g.copy_from_slice(&trial.g);
+                    it.f = f_bt;
+                    it.v_inf = vb_inf;
+                    it.v_l1 = vb_l1;
+                    it.lambda = Some(lambda.to_vec());
+                    self.previous_step = alpha * d_inf;
+                    self.trust_radius = (alpha * s_inf).max(1e-8).min(self.trust_radius);
+                    self.iterations += 1;
+                    let stop = if let Some(check) = self.physical_feasibility.as_deref_mut()
+                        && (it.v_inf <= tol || (feasibility && it.v_inf <= 10.0 * tol))
+                        && check(&it.x)
+                        && feasibility
+                    {
+                        true
+                    } else {
+                        feasibility && it.v_inf <= tol
+                    };
+                    return Some(if stop {
+                        Step::Stop(SolverStatus::Optimal)
+                    } else {
+                        Step::Accepted
+                    });
+                }
+            }
+            alpha *= 0.5;
+        }
+        None
+    }
+
+    /// Return the final iterate, or the best feasible iterate if the final
+    /// one is infeasible or an unconverged run passed a better feasible one.
+    fn solution(self, status: SolverStatus) -> NlpSolution {
+        let (tol, it) = (self.tolerance, self.iterate);
+        let x = match self.best {
+            Some(best)
+                if it.v_inf > tol
+                    || (status != SolverStatus::Optimal
+                        && self.best_f + tol * (1.0 + it.f.abs()) < it.f) =>
+            {
+                best
+            }
+            _ => it.x,
+        };
+        NlpSolution {
+            x,
+            status,
+            iterations: self.iterations,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1410,7 +1745,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(sol.status, 0);
+        assert_eq!(sol.status, SolverStatus::Optimal);
         let (xs, ys) = (sol.x[ix], sol.x[iy]);
         assert!((xs * xs + ys * ys - 1.0).abs() < 1e-8);
         assert!(xs + ys <= 1.2 + 1e-8);

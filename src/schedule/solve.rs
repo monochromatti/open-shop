@@ -121,7 +121,12 @@ impl PreparedProblem<'_> {
                 .and_then(|problem| problem.reconstruct_before(controls, deadline))
             {
                 Ok(schedule) => Ok(Some(schedule)),
-                Err(Error::Input(_) | Error::Solver(_) | Error::HydraulicStep { .. }) => Ok(None),
+                Err(
+                    Error::Input(_)
+                    | Error::Solver(_)
+                    | Error::TimeLimit
+                    | Error::HydraulicStep { .. },
+                ) => Ok(None),
                 Err(error) => Err(error),
             };
         }
@@ -174,7 +179,11 @@ impl PreparedProblem<'_> {
                     maximum,
                 ) {
                     Ok(proposals) => proposals.into(),
-                    Err(Error::Solver(_) | Error::HydraulicStep { .. }) if best.is_some() => break,
+                    Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. })
+                        if best.is_some() =>
+                    {
+                        break;
+                    }
                     Err(error) => return Err(error),
                 };
             }
@@ -219,7 +228,7 @@ impl PreparedProblem<'_> {
                 deadline,
             ) {
                 Ok(result) => result,
-                Err(error @ Error::Solver(_)) => {
+                Err(error @ (Error::Solver(_) | Error::TimeLimit)) => {
                     dispatch_error = Some(error);
                     excluded.push(proposal.controls);
                     continue;
@@ -312,7 +321,9 @@ impl PreparedProblem<'_> {
         budget.time_limit = remaining;
         let refined = match self.dispatch(start.controls.clone(), Some(&start), &budget, deadline) {
             Ok(refined) => refined,
-            Err(Error::Solver(_) | Error::HydraulicStep { .. }) if result.validation.feasible => {
+            Err(Error::Solver(_) | Error::TimeLimit | Error::HydraulicStep { .. })
+                if result.validation.feasible =>
+            {
                 return Ok(result);
             }
             Err(error) => return Err(error),
