@@ -138,7 +138,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
     let problem = base
         .on_layout_before(mesh, layout, 1, Deadline::default())
         .unwrap();
-    let discrete = crate::optimization::commitment::DiscreteControls {
+    let discrete = crate::optimization::proposal::DiscreteControls {
         unit_on: vec![vec![true]],
         gate_position: vec![vec![0]],
         river_on: vec![],
@@ -379,7 +379,7 @@ fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
         })
         .unwrap();
     assert!(!start.validation.feasible);
-    let proposal = crate::optimization::commitment::Proposal::from_schedule(&fine, &start).unwrap();
+    let proposal = crate::optimization::proposal::Proposal::from_schedule(&fine, &start).unwrap();
     let (result, _) = fine
         .dispatch_on_points(
             proposal.controls.clone(),

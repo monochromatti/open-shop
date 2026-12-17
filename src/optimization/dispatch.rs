@@ -5,8 +5,8 @@ pub(crate) use coordinates::{DispatchInitial, DispatchVariables};
 
 use super::constitutive::{Equation, Nlp, PhysicalFunction, StorageHeadEquation, Term};
 use super::{
-    commitment::{DiscreteControls, Proposal},
     nlp,
+    proposal::{DiscreteControls, Proposal},
 };
 use crate::operation::points::OperatingPoints;
 use crate::{Error, PreparedProblem, deadline::Deadline, numerics::LinearForm};

@@ -5,9 +5,9 @@ use crate::{
     numerics::time_grid::TimeDiscretization,
     operation::points::OperatingPoints,
     optimization::{
-        commitment::{DiscreteControls, Proposal},
         dispatch::{Dispatch, DispatchInitial, build_dispatch},
         nlp,
+        proposal::{DiscreteControls, Proposal},
     },
 };
 use std::time::Instant;

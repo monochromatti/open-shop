@@ -6,7 +6,7 @@ use super::{Search, curves, hydraulics, relaxation};
 use crate::{
     Bounds, Controls, Error, PreparedProblem,
     operation::equations::{OperatingExpressions, constrain},
-    optimization::nlp::linear_expression,
+    optimization::{commitment, nlp::linear_expression},
     reserves::ReserveVariables,
 };
 use oximo::prelude::*;
@@ -58,13 +58,7 @@ impl<'m> Master<'m> {
         variable!(model, 0. <= start[g in 0..nu,j in 0..nc] <= 1.);
         variable!(model, 0. <= plant_on[p in 0..system.plants.len(),j in 0..nc] <= 1.);
         let zero: Expr<'m> = Expr::constant(storage[[0, 0]].arena(), 0.).into();
-        let flow_scale = system
-            .units
-            .iter()
-            .map(|u| u.flow.max)
-            .chain(system.tunnels.iter().map(|e| e.capacity))
-            .chain(system.rivers.iter().map(|r| r.capacity))
-            .fold(1., f64::max);
+        let flow_scale = commitment::flow_scale(system);
 
         Self {
             storage,
@@ -129,10 +123,7 @@ impl<'m> Master<'m> {
                     on[[g, j - 1]].into()
                 };
                 let started = start[[g, j]];
-                constraint!(model, started >= state - previous);
-                constraint!(model, started <= state);
-                constraint!(model, started <= 1. - previous);
-                let stopped = started - state + previous;
+                let stopped = commitment::transition(model, state, previous, started);
                 let limits = &operating.units[g][j];
                 let fixed = fixed_unit_commitment
                     .map(|u| u[g][j])
@@ -156,26 +147,21 @@ impl<'m> Master<'m> {
                     constraint!(model, flow == q[[g, first]]);
                 }
                 let p = power[[g, t]];
-                let head = problem.unit_head_bounds(g, j);
-                let discharge = if let crate::Efficiency::Table(table) = &unit.efficiency {
-                    let table = table.discharge_bounds(head);
-                    Bounds::new(
-                        limits.flow.min.max(table.min),
-                        limits.flow.max.min(table.max),
-                    )
-                } else {
-                    limits.flow
-                };
+                let discharge = problem.unit_discharge_bounds(g, j);
                 // The same commitment rows imply a finite box for dual pricing.
                 // Keep redundant bounds out of the integer solver's presolve.
                 let max_flow = discharge.max / flow_scale;
                 let max_power = limits.power.max / power_scale;
                 implied_upper.push((flow.var_id().unwrap().index(), max_flow.max(0.)));
                 implied_upper.push((p.var_id().unwrap().index(), max_power.max(0.)));
-                constraint!(model, flow >= state * (discharge.min / flow_scale));
-                constraint!(model, flow <= state * max_flow);
-                constraint!(model, p >= state * (limits.power.min / power_scale));
-                constraint!(model, p <= state * max_power);
+                commitment::capacity(
+                    model,
+                    state,
+                    [flow, p],
+                    discharge,
+                    limits.power,
+                    [flow_scale, power_scale],
+                );
                 columns.push((flow * flow_scale).into());
                 column_bounds.push(Bounds::new(0., discharge.max.max(0.)));
                 unit_flow.push((flow * flow_scale).into());

@@ -3,7 +3,7 @@
 use crate::{
     Error, PreparedProblem, Schedule, SolveOptions,
     deadline::Deadline,
-    optimization::commitment::{self, DiscreteControls, Proposal},
+    optimization::proposal::{self, DiscreteControls, Proposal},
 };
 use std::{collections::VecDeque, time::Instant};
 
@@ -77,7 +77,7 @@ impl PreparedProblem<'_> {
                 // Before the first feasible dispatch, try assignments already
                 // found by SCIP before spending time on another MILP.
                 let maximum = if best.is_none() { 4 } else { 1 };
-                proposals = match commitment::propose(
+                proposals = match proposal::propose(
                     self,
                     best.as_ref().or(reference.as_ref()),
                     &excluded,
