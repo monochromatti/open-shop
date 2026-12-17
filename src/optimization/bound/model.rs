@@ -2,7 +2,7 @@
 //! currency outside this module and scaled currency inside SCIP.
 use super::{BoundScope, Relaxation, Search, hydraulics, master::Master, relative_gap};
 use crate::{Error, PreparedProblem, optimization::nlp::linear_expression};
-use oximo::{ScipOptions, prelude::*, solvers::Scip};
+use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
 
 const OBJECTIVE_SCALE: f64 = 1000.;
@@ -121,8 +121,10 @@ impl PreparedProblem<'_> {
             .verbose(false)
             .mip_gap(0.05)
             .real_param("numerics/feastol", 1e-9)
+            .real_param("heuristics/completesol/maxunknownrate", 1.0)
             .time_limit(Duration::from_secs_f64(remaining));
-        let output = Scip::new()
+        // The persistent interface passes the warm commands as a partial start.
+        let output = ScipPersistent::new()
             .solve(&model, &options)
             .map_err(|e| Error::Solver(e.to_string()))?;
         master.controls(self, Search::Cold, &output, generation.reserve, None)

@@ -1139,9 +1139,11 @@ reference-head conversion gives a different power estimate. The proposal
 objective uses the lower of the revenue estimated at the reference conversion
 and the revenue from the bounded power variable.
 For a cold start with running units we offer SCIP the incoming unit states
-continued over the horizon as a partial solution. SCIP may complete or discard
-this suggestion. The proposal search uses a 1% relative gap. Only a search
-seeded with the incoming states has a soft time limit of one quarter of its
+continued over the horizon as a partial solution. Later proposals offer the
+discrete controls of the linearization reference instead. SCIP may complete
+or discard either suggestion. The proposal search uses a 1% relative gap. A
+search seeded with the incoming states, or one whose reference already came
+from a dispatched proposal, has a soft time limit of one quarter of its
 allowance, effective once it has an incumbent. Neither stopping rule applies
 to the independent objective bound.
 
