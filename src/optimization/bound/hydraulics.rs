@@ -559,10 +559,18 @@ impl<'m> Network<'_, 'm> {
                             constraint!(model, hydraulic >= 0.);
                         }
                         if unit.mode == UnitMode::Pump {
-                            equation(
-                                model,
-                                (p / pscale) * eta_var * unit.motor_efficiency - hydraulic,
+                            let motor = unit.generator_efficiency_curve.as_ref().map_or(
+                                self.zero + unit.motor_efficiency,
+                                |curve| {
+                                    curves::table(
+                                        p,
+                                        Bounds::new(0., limits.power.max),
+                                        curve,
+                                        self.zero,
+                                    )
+                                },
                             );
+                            equation(model, (p / pscale) * eta_var * motor - hydraulic);
                         } else {
                             let electrical = unit.generator_efficiency_curve.as_ref().map_or(
                                 self.zero + 1.,

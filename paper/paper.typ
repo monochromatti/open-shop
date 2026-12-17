@@ -55,7 +55,7 @@ storage evolves over time. Tunnel inertia and water hammer are excluded.
 Discharge and travel-time response curves describe the rivers, without
 solving river momentum equations during scheduling. We do
 not include stochastic decisions. Pumps use supplied hydraulic
-efficiency functions and constant motor efficiency; generating and pumping
+efficiency functions and constant or tabulated motor efficiency; generating and pumping
 modes retain separate positive flow and power magnitudes.
 The reserve capacity model
 below does not simulate hydraulic activation across the watercourse.
@@ -326,20 +326,26 @@ $ P_(g t) = gamma q_(g t) h_(p t)
   eta_g (q_(g t), h_(p t)) e_g (P_(g t)). $ <eq:power>
 
 For a pump, the hydraulic work is supplied by consumed electrical power.
-With constant motor efficiency $e_g^"motor" in (0,1]$, the equation is
+With motor efficiency $e_g^"motor" (P) in (0,1]$, either constant or a
+piecewise-linear table over electrical input $P$ (MW), the equation is
 
-$ P_(g t) eta_g(q_(g t),h_(p t)) e_g^"motor"
+$ P_(g t) eta_g(q_(g t),h_(p t)) e_g^"motor" (P_(g t))
   = gamma q_(g t) h_(p t). $ <eq:pump>
+
+A table must cover the on-state input range and make shaft power
+$P e_g^"motor" (P)$ strictly increasing there; on a segment
+$e^"motor"=a+b P$ this means $a+2 b P>0$ at both segment ends. The input for a
+given shaft power is then the unique positive root of $b P^2+a P-S=0$. A
+stopped pump has $P=0$ without a table lookup.
 
 Lower efficiency therefore increases consumption. The same on/off and
 operating-domain constraints apply, with positive pumping lift required.
-Hydraulic efficiency tables retain their declared interpolation. Electrical
-motor-efficiency curves are outside this formulation. For a fixed-speed pump,
+Hydraulic efficiency tables retain their declared interpolation. For a fixed-speed pump,
 one supplied discharge and hydraulic efficiency at each reference head define
 piecewise-linear functions $Q_g(h)$ and $eta_g(h)$. Its equations are
 
 $ q_(g t)=u_(g t) Q_g(h_(p t)), quad
-  P_(g t) eta_g(h_(p t)) e_g^"motor"=gamma q_(g t) h_(p t). $
+  P_(g t) eta_g(h_(p t)) e_g^"motor" (P_(g t))=gamma q_(g t) h_(p t). $
 
 No variable-discharge efficiency surface is inferred. Head coverage is required
 unless linear end-secant extrapolation is explicitly supplied. A single

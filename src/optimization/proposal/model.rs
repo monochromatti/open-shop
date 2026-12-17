@@ -593,14 +593,14 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     * unit.mode.power_sign())
                 .clamp(unit.head.min, unit.head.max);
                 let eta = machine::hydraulic_efficiency(unit, q0, head);
+                let p0 = reference
+                    .power
+                    .as_ref()
+                    .map_or((unit.power.min + unit.power.max) / 2., |p| p[g][t])
+                    .clamp(unit.power.min, unit.power.max);
                 let conversion = match unit.mode {
-                    UnitMode::Pump => 0.00981 * head / (eta * unit.motor_efficiency),
+                    UnitMode::Pump => 0.00981 * head / (eta * machine::motor_efficiency(unit, p0)),
                     UnitMode::Generate => {
-                        let p0 = reference
-                            .power
-                            .as_ref()
-                            .map_or((unit.power.min + unit.power.max) / 2., |p| p[g][t])
-                            .clamp(unit.power.min, unit.power.max);
                         let electrical = unit
                             .generator_efficiency_curve
                             .as_ref()

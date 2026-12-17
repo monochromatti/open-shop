@@ -334,9 +334,9 @@ pub(crate) fn power_per_discharge_bounds(u: &Unit, flow: Bounds, head: Bounds) -
             )
         }
         UnitMode::Pump => Bounds::new(
-            hydraulic_min / (efficiency_max * u.motor_efficiency),
+            hydraulic_min / (efficiency_max * motor_efficiency_range(u).max),
             if efficiency_min > 0. {
-                hydraulic_max / (efficiency_min * u.motor_efficiency)
+                hydraulic_max / (efficiency_min * motor_efficiency_range(u).min)
             } else {
                 f64::INFINITY
             },
@@ -355,7 +355,7 @@ pub(crate) fn power_balance<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, 
     let hydraulic = q * h * 0.00981;
     let eta = hydraulic_efficiency(u, q, h);
     match u.mode {
-        UnitMode::Pump => hydraulic - p * eta * u.motor_efficiency,
+        UnitMode::Pump => hydraulic - p * eta * motor_efficiency(u, p),
         UnitMode::Generate => {
             let electrical = u
                 .generator_efficiency_curve
@@ -364,6 +364,68 @@ pub(crate) fn power_balance<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, 
             hydraulic * eta * electrical - p
         }
     }
+}
+
+/// Pump motor efficiency at electrical input `p` (MW): the tabulated
+/// `generator_efficiency_curve` when given, else the constant `motor_efficiency`.
+pub(crate) fn motor_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit, p: D) -> D {
+    u.generator_efficiency_curve
+        .as_ref()
+        .map_or(D::from(u.motor_efficiency), |c| table_value(c, p))
+}
+
+/// Smallest and largest pump motor efficiency over the on-state input range.
+pub(crate) fn motor_efficiency_range(u: &Unit) -> Bounds {
+    u.generator_efficiency_curve.as_ref().map_or(
+        Bounds::new(u.motor_efficiency, u.motor_efficiency),
+        |c| {
+            let x = c.coordinates();
+            let values = x
+                .iter()
+                .zip(c.values())
+                .filter(|(p, _)| u.power.min < **p && **p < u.power.max)
+                .map(|(_, e)| *e)
+                .chain([u.power.min, u.power.max].map(|p| c.extended_value(p)));
+            values.fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |b, e| {
+                Bounds::new(b.min.min(e), b.max.max(e))
+            })
+        },
+    )
+}
+
+/// Electrical input `P` (MW) of a pump motor that delivers shaft power `S`:
+/// the root of `P η(P) = S`. On a segment `η = a + b P` this is a quadratic.
+pub(crate) fn motor_input(u: &Unit, shaft: f64) -> Result<f64, Error> {
+    let Some(c) = &u.generator_efficiency_curve else {
+        return Ok(shaft / u.motor_efficiency);
+    };
+    if shaft == 0. {
+        return Ok(0.);
+    }
+    let (x, y) = (c.coordinates(), c.values());
+    let i = x
+        .iter()
+        .zip(y)
+        .position(|(&p, &e)| p * e > shaft)
+        .unwrap_or(x.len() - 1)
+        .saturating_sub(1)
+        .min(x.len() - 2);
+    let b = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+    let a = y[i] - b * x[i];
+    let discriminant = a * a + 4. * b * shaft;
+    if !shaft.is_finite() || discriminant < 0. {
+        return Err(Error::Input(
+            "motor efficiency extension has no real input power".into(),
+        ));
+    }
+    // Stable root of b P² + a P − S = 0 with P η(P) increasing (a + 2bP > 0).
+    let p = 2. * shaft / (a + discriminant.sqrt());
+    if !p.is_finite() || p <= 0. {
+        return Err(Error::Input(
+            "motor efficiency extension has no positive input power".into(),
+        ));
+    }
+    Ok(p)
 }
 
 pub(crate) fn electrical_power(c: &TableCurve, shaft: f64) -> Result<f64, Error> {
@@ -397,10 +459,29 @@ pub(crate) fn validate_unit(u: &Unit) -> Result<(), Error> {
     }
     match u.mode {
         UnitMode::Pump => {
-            if u.head.min <= 0. || u.generator_efficiency_curve.is_some() {
-                return Err(invalid(
-                    "pumping needs positive head and constant motor efficiency",
-                ));
+            if u.head.min <= 0. {
+                return Err(invalid("pumping needs positive head"));
+            }
+            if let Some(c) = &u.generator_efficiency_curve {
+                // Shaft power P η(P) must increase with electrical input:
+                // on η = a + b P its derivative a + 2 b P is linear, so the
+                // ends of each segment within [p_min, p_max] suffice.
+                let (x, y) = (c.coordinates(), c.values());
+                if u.motor_efficiency != 1.
+                    || x[0] > u.power.min
+                    || *x.last().unwrap() < u.power.max
+                    || y.iter().any(|e| *e <= 0. || *e > 1.)
+                    || (0..x.len() - 1).any(|i| {
+                        let b = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+                        let a = y[i] - b * x[i];
+                        let (lo, hi) = (x[i].max(u.power.min), x[i + 1].min(u.power.max));
+                        lo < hi && [lo, hi].iter().any(|p| a + 2. * b * p <= 0.)
+                    })
+                {
+                    return Err(invalid(
+                        "a pump motor curve replaces motor_efficiency, must cover [p_min,p_max] and give increasing shaft power",
+                    ));
+                }
             }
         }
         UnitMode::Generate => {

@@ -320,7 +320,11 @@ its discharge follows head when on. A single head requires
 electrical power to efficiency. It must cover the on-state range
 `[power.min, power.max]` and give strictly increasing required shaft power
 there; it need not reach zero. A stopped unit has exactly zero power and is
-never looked up in the table.
+never looked up in the table. On a pump the same field is the motor
+efficiency over electrical input (SHOP's pump `gen_eff_curve`): it replaces
+`motor_efficiency` (which must then stay 1), must cover `[power.min,
+power.max]`, and must make shaft power `P η(P)` strictly increasing. The pump
+then satisfies `P η_motor(P) = 0.00981 Q H / η_pump`.
 
 ## Unit and plant operation
 

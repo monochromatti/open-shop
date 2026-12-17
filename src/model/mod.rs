@@ -594,7 +594,7 @@ impl Unit {
         }
         let hydraulic = 0.00981 * flow * head;
         match self.mode {
-            UnitMode::Pump => Ok(hydraulic / (eta * self.motor_efficiency)),
+            UnitMode::Pump => crate::hydraulics::machine::motor_input(self, hydraulic / eta),
             UnitMode::Generate => match &self.generator_efficiency_curve {
                 Some(c) => crate::hydraulics::machine::electrical_power(c, hydraulic * eta),
                 None => Ok(hydraulic * eta),
@@ -612,7 +612,9 @@ impl Unit {
         };
         let hydraulic = 0.00981 * flow * head;
         match self.mode {
-            UnitMode::Pump => hydraulic / (eta * self.motor_efficiency),
+            UnitMode::Pump => {
+                crate::hydraulics::machine::motor_input(self, hydraulic / eta).unwrap_or(f64::NAN)
+            }
             UnitMode::Generate => {
                 self.generator_efficiency_curve
                     .as_ref()
