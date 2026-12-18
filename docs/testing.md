@@ -79,7 +79,8 @@ that removing or misrouting a release fails the water check.
 Every record carries an `outcome`. A `schedule` binary gives
 `expired_unverified` (no schedule), `replay_failure` (a returned schedule that
 fails validation or has no normalized replay error at most one) or
-`verified`. With `--gap G`
+`verified`, and `first_verified_seconds` from the summary line the example
+writes to standard error (its `.log` file next to the output). With `--gap G`
 the binaries are run as `check_gap CASE cold SECONDS G` and report the upper
 bound, relative gap and time to first verified schedule, with outcome
 `verified_on_target` or `verified_outside_gap` (from the exit code, since the

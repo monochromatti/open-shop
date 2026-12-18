@@ -6,6 +6,8 @@ Each record has an `outcome`: `expired_unverified` (no schedule returned),
 `verified` (schedule binaries, no bound), and with `--gap` for bounded
 binaries such as the `check_gap` example `verified_on_target` or
 `verified_outside_gap`. A bounded run that fails before solving is `error`.
+`first_verified_seconds` is measured inside the solve, `seconds` around the
+process.
 """
 
 import argparse
@@ -92,7 +94,17 @@ def measure(binary, case, seconds, output, gap=None):
     record["outcome"] = classify(schedule)
     record["normalized_error"] = (schedule.get("time_error") or {}).get("normalized_max")
     record["objective"] = schedule.get("objective") if record["outcome"] == "verified" else None
+    record["first_verified_seconds"] = first_verified(output.with_suffix(".log").read_text())
     return record
+
+
+def first_verified(log):
+    """Time to first verified schedule from the `schedule` example's summary line."""
+    for line in log.splitlines():
+        if line.startswith("solve "):
+            value = dict(re.findall(r"(\w+)=(\S+)", line)).get("first_verified", "none")
+            return None if value == "none" else float(value)
+    return None
 
 
 def main():
