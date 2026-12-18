@@ -33,6 +33,7 @@ nix develop -c cargo run --release -p openshop --example schedule -- case.json 6
 | Method | Purpose |
 | --- | --- |
 | `solve(&options)` | Search over discrete choices and nonlinear dispatch. Reuse compatible retained controls. |
+| `solve_report(&options)` | Solve as `solve` and return the timed search steps. |
 | `bounded_report(&options, gap)` | Inspect a case-wide search without modifying the saved plan. |
 | `solve_with_gap(&options, gap)` | Save only a replayed plan within a numerical case-wide objective gap. |
 | `solve_from(&controls, &options)` | Start the same search from supplied controls. |
@@ -52,6 +53,18 @@ verified candidate, and `Error::Numerical` a singular or nonfinite evaluation.
 `solver_status` reports how the nonlinear dispatch stopped (`optimal`,
 `acceptable`, `iteration_limit`, `local_infeasibility`, `time_limit` or
 `evaluation_error`). It is not a substitute for validation.
+
+`solve_report` returns the same schedule in `report.schedule`, with
+`first_verified`, the time at which a step first produced a schedule that
+passed reconstruction and finer replay, and `elapsed`. Both start after case
+preparation. `report.events` lists each finished step with its elapsed time:
+`WarmStart`, `InitialPlan` (water plan), `Proposal` (SCIP allowance, solve
+time, termination, solution count, linearized revenue estimate and dual
+bound), `Dispatch` and `Refinement`. A step without a schedule carries `None`;
+otherwise a `Trial` gives `verified`, objective, iterations and
+`solver_status`. The proposal estimate and dual bound concern the linearized
+model, not the returned schedule. The JSON example prints these steps and a
+`solve first_verified=… elapsed=… objective=…` line to standard error.
 
 The commitment search keeps every operating interval available for
 switching. The case can impose minimum run times and other restrictions.

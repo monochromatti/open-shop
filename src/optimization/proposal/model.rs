@@ -38,6 +38,9 @@ use crate::{
 };
 use oximo::{expr::VarId, prelude::*};
 
+/// SCIP maximizes revenue divided by this factor.
+pub(super) const OBJECTIVE_SCALE: f64 = 1000.;
+
 type Matrix<'m> = IndexedVar<'m, (usize, usize)>;
 type Rows<'m> = Vec<Vec<Expr<'m>>>;
 
@@ -158,7 +161,7 @@ impl<'m> ProposalModel<'m> {
         revenue = revenue + linear_expression(&problem.water_value, columns, f.zero);
         revenue = revenue - problem.observations.cost(m, columns, f.zero, None)?;
         revenue = revenue - river_transition_cost;
-        objective!(m, Max, revenue / 1000.);
+        objective!(m, Max, revenue / OBJECTIVE_SCALE);
         Ok(Self {
             flow_scale: f.flow_scale,
             nt,

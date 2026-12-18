@@ -17,6 +17,7 @@ use std::borrow::Cow;
 
 pub(crate) mod solution;
 mod solve;
+pub use solve::{SearchEvent, SearchStep, SolveReport, Trial};
 
 #[cfg(test)]
 mod tests;
@@ -55,11 +56,17 @@ impl<'a> SchedulingProblem<'a> {
     /// Optimize the current inputs, using any compatible controls retained
     /// from the last verified solve.
     pub fn solve(&mut self, options: &SolveOptions) -> Result<Schedule, Error> {
+        self.solve_report(options).map(|report| report.schedule)
+    }
+
+    /// Solve as `solve` and also return the timed search steps, including the
+    /// time to the first verified schedule.
+    pub fn solve_report(&mut self, options: &SolveOptions) -> Result<SolveReport, Error> {
         let controls = self.plan.as_ref().map(|p| &p.controls);
         let mesh = self.plan.as_ref().map(|p| (&p.time, p.transport_substeps));
-        let result = self.problem.solve_schedule(options, controls, mesh)?;
-        self.remember(&result, &options.time_accuracy)?;
-        Ok(result)
+        let report = self.problem.solve_schedule(options, controls, mesh)?;
+        self.remember(&report.schedule, &options.time_accuracy)?;
+        Ok(report)
     }
 
     /// Run the same case-wide search as `solve_with_gap` without changing the
@@ -134,7 +141,10 @@ impl<'a> SchedulingProblem<'a> {
         controls: &crate::Controls,
         options: &SolveOptions,
     ) -> Result<Schedule, Error> {
-        let result = self.problem.solve_schedule(options, Some(controls), None)?;
+        let result = self
+            .problem
+            .solve_schedule(options, Some(controls), None)?
+            .schedule;
         self.remember(&result, &options.time_accuracy)?;
         Ok(result)
     }

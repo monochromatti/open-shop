@@ -17,13 +17,111 @@
 //!
 //! Every returned schedule passes independent reconstruction and replay.
 //! Neither model gives a bound; see `optimization::bound` for that.
+//! Each step is recorded with its elapsed time in a `SolveReport`.
 
 use crate::{
-    Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions,
+    Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, SolverStatus,
     deadline::Deadline,
     optimization::proposal::{self, DiscreteControls, Proposal},
 };
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+/// A schedule from an ordinary solve with the steps that produced it.
+/// Times start after case preparation and include a warm-start replay.
+#[derive(Clone, Debug)]
+pub struct SolveReport {
+    pub schedule: Schedule,
+    /// When a schedule first passed reconstruction and finer replay.
+    /// Absent if no step produced a verified schedule.
+    pub first_verified: Option<Duration>,
+    pub elapsed: Duration,
+    /// Steps in the order they finished.
+    pub events: Vec<SearchEvent>,
+}
+
+/// One finished step of the ordinary search.
+#[derive(Clone, Debug)]
+pub struct SearchEvent {
+    /// Wall time from the start of the solve to the end of this step.
+    pub elapsed: Duration,
+    pub step: SearchStep,
+}
+
+/// A step of the ordinary search. `None` means the step returned no schedule.
+#[derive(Clone, Debug)]
+pub enum SearchStep {
+    /// Saved controls reconstructed with the current inputs.
+    WarmStart(Option<Trial>),
+    /// Water plan from the affine river master.
+    InitialPlan(Option<Trial>),
+    /// One SCIP solve of the commitment proposal model.
+    Proposal {
+        allowance: Duration,
+        solve_time: Duration,
+        /// SCIP termination status.
+        termination: String,
+        /// Solutions in SCIP's pool.
+        solutions: usize,
+        /// Distinct discrete assignments taken for dispatch.
+        assignments: usize,
+        /// Linearized revenue of the best SCIP solution, in the objective's
+        /// currency; not a bound on the nonlinear objective.
+        estimate: Option<f64>,
+        /// SCIP's dual bound on the linearized revenue.
+        dual_bound: Option<f64>,
+    },
+    /// Nonlinear dispatch of one proposed assignment.
+    Dispatch(Option<Trial>),
+    /// Final dispatch from the result's own controls.
+    Refinement(Option<Trial>),
+}
+
+/// The schedule returned by one step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trial {
+    /// Feasible after reconstruction, and finer replay converged.
+    pub verified: bool,
+    pub objective: f64,
+    pub iterations: usize,
+    pub solver_status: Option<SolverStatus>,
+}
+
+impl Trial {
+    fn of(schedule: &Schedule) -> Self {
+        Self {
+            verified: schedule.validation.feasible
+                && schedule.time_error.as_ref().is_some_and(|e| e.converged()),
+            objective: schedule.objective,
+            iterations: schedule.iterations,
+            solver_status: schedule.solver_status,
+        }
+    }
+}
+
+/// Events recorded while solving.
+struct Trace {
+    started: Instant,
+    events: Vec<SearchEvent>,
+    first_verified: Option<Duration>,
+}
+
+impl Trace {
+    fn record(&mut self, step: SearchStep) {
+        let elapsed = self.started.elapsed();
+        if let SearchStep::WarmStart(Some(trial))
+        | SearchStep::InitialPlan(Some(trial))
+        | SearchStep::Dispatch(Some(trial))
+        | SearchStep::Refinement(Some(trial)) = &step
+            && trial.verified
+        {
+            self.first_verified.get_or_insert(elapsed);
+        }
+        self.events.push(SearchEvent { elapsed, step });
+    }
+}
 
 // Shares of the solve allowance `T`.
 /// Warm start and initial plan finish by `T / 2`.
@@ -60,9 +158,30 @@ impl PreparedProblem<'_> {
         options: &SolveOptions,
         initial: Option<&Controls>,
         initial_mesh: Option<(&ScheduleTime, usize)>,
-    ) -> Result<Schedule, Error> {
+    ) -> Result<SolveReport, Error> {
         options.validate()?;
-        let started = Instant::now();
+        let mut trace = Trace {
+            started: Instant::now(),
+            events: Vec::new(),
+            first_verified: None,
+        };
+        let schedule = self.search_schedule(options, initial, initial_mesh, &mut trace)?;
+        Ok(SolveReport {
+            schedule,
+            first_verified: trace.first_verified,
+            elapsed: trace.started.elapsed(),
+            events: trace.events,
+        })
+    }
+
+    fn search_schedule(
+        &self,
+        options: &SolveOptions,
+        initial: Option<&Controls>,
+        initial_mesh: Option<(&ScheduleTime, usize)>,
+        trace: &mut Trace,
+    ) -> Result<Schedule, Error> {
+        let started = trace.started;
         let deadline = Deadline::after(started, options.time_limit);
         let mut reference = self.warm_start(initial, initial_mesh, deadline)?;
         // Verification and projected improvements share one allowance.
@@ -77,16 +196,22 @@ impl PreparedProblem<'_> {
                 initialization_deadline,
             )?);
         }
+        if initial.is_some() {
+            trace.record(SearchStep::WarmStart(reference.as_ref().map(Trial::of)));
+        }
         let best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
             reference.take()
         } else if initial.is_none() && self.can_plan_water() {
-            self.water_incumbent(options, started, &mut super::BoundedTimings::default())
-                .map(|(_, schedule)| schedule)
+            let plan = self
+                .water_incumbent(options, started, &mut super::BoundedTimings::default())
+                .map(|(_, schedule)| schedule);
+            trace.record(SearchStep::InitialPlan(plan.as_ref().map(Trial::of)));
+            plan
         } else {
             None
         };
 
-        let search = match self.search(best, reference.as_ref(), options, started, deadline)? {
+        let search = match self.search(best, reference.as_ref(), options, trace, deadline)? {
             SearchEnd::NoGain(incumbent) => return Ok(incumbent),
             SearchEnd::Exhausted(search) => search,
         };
@@ -99,7 +224,9 @@ impl PreparedProblem<'_> {
             let mut budget = options.clone();
             budget.time_limit -= started.elapsed().as_secs_f64();
             if budget.time_limit > 0. {
-                return self.dispatch(controls, None, &budget, deadline);
+                let result = self.dispatch(controls, None, &budget, deadline);
+                trace.record(SearchStep::Dispatch(result.as_ref().ok().map(Trial::of)));
+                return result;
             }
         }
         let result = search.best.or(search.last).or(reference).ok_or_else(|| {
@@ -113,7 +240,7 @@ impl PreparedProblem<'_> {
         if search.improved_commitment {
             return Ok(result);
         }
-        self.refine_final(result, options, started, deadline)
+        self.refine_final(result, options, trace, deadline)
     }
 
     /// Reconstruct saved controls, on their own time partitions when given.
@@ -163,9 +290,10 @@ impl PreparedProblem<'_> {
         mut best: Option<Schedule>,
         reference: Option<&Schedule>,
         options: &SolveOptions,
-        started: Instant,
+        trace: &mut Trace,
         deadline: Deadline,
     ) -> Result<SearchEnd, Error> {
+        let started = trace.started;
         let mut excluded = Vec::new();
         let mut proposals = VecDeque::new();
         let mut dispatched = Vec::new();
@@ -186,7 +314,10 @@ impl PreparedProblem<'_> {
                     maximum,
                     !dispatched.is_empty(),
                 ) {
-                    Ok(proposals) => proposals.into(),
+                    Ok((proposals, step)) => {
+                        trace.record(step);
+                        proposals.into()
+                    }
                     Err(error) if error.failed_replay() && best.is_some() => {
                         break;
                     }
@@ -233,8 +364,12 @@ impl PreparedProblem<'_> {
                 &budget,
                 deadline,
             ) {
-                Ok(result) => result,
+                Ok(result) => {
+                    trace.record(SearchStep::Dispatch(Some(Trial::of(&result))));
+                    result
+                }
                 Err(error) if error.failed_attempt() => {
+                    trace.record(SearchStep::Dispatch(None));
                     dispatch_error = Some(error);
                     excluded.push(proposal.controls);
                     continue;
@@ -315,17 +450,19 @@ impl PreparedProblem<'_> {
         &self,
         result: Schedule,
         options: &SolveOptions,
-        started: Instant,
+        trace: &mut Trace,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
-        let remaining = options.time_limit - started.elapsed().as_secs_f64();
+        let remaining = options.time_limit - trace.started.elapsed().as_secs_f64();
         if remaining <= 0.01 {
             return Ok(result);
         }
         let start = Proposal::from_schedule(self, &result)?;
         let mut budget = options.clone();
         budget.time_limit = remaining;
-        let refined = match self.dispatch(start.controls.clone(), Some(&start), &budget, deadline) {
+        let refined = self.dispatch(start.controls.clone(), Some(&start), &budget, deadline);
+        trace.record(SearchStep::Refinement(refined.as_ref().ok().map(Trial::of)));
+        let refined = match refined {
             Ok(refined) => refined,
             Err(error) if error.failed_replay() && result.validation.feasible => {
                 return Ok(result);

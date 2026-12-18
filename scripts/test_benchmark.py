@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from benchmark import classify, parse_bounded  # noqa: E402
+from benchmark import classify, first_verified, parse_bounded  # noqa: E402
 
 
 class Outcomes(unittest.TestCase):
@@ -16,6 +16,12 @@ class Outcomes(unittest.TestCase):
         coarse = {"validation": {"feasible": True}, "time_error": {"normalized_max": 3}}
         self.assertEqual(classify(coarse), "replay_failure")
         self.assertEqual(classify({"validation": {"feasible": False}}), "replay_failure")
+
+    def test_first_verified_from_schedule_log(self):
+        log = "0.040s Proposal { termination: \"Optimal\" }\nsolve first_verified=1.250 elapsed=3.000 objective=10\n"
+        self.assertEqual(first_verified(log), 1.25)
+        self.assertIsNone(first_verified("solve first_verified=none elapsed=3.000 objective=0\n"))
+        self.assertIsNone(first_verified("Error: TimeLimit\n"))
 
     def test_bounded_runs(self):
         line = "objective=100.00 upper=100.50 gap=0.500% first_verified=1.250s bounding=1s elapsed=3s"

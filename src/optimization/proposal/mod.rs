@@ -5,7 +5,7 @@
 mod model;
 
 use crate::{Error, Schedule, numerics::time_grid::TimeDiscretization};
-use model::{ProposalModel, Reference};
+use model::{OBJECTIVE_SCALE, ProposalModel, Reference};
 use oximo::{ScipOptions, ScipPersistent, prelude::*};
 use std::time::Duration;
 
@@ -243,7 +243,8 @@ impl Proposal {
 /// are cut off. `previous` is the linearization reference, and its discrete
 /// controls are offered to SCIP as a starting solution. With `refining`,
 /// the reference already came from a dispatched proposal, so SCIP stops at
-/// a quarter of the allowance once it has any solution.
+/// a quarter of the allowance once it has any solution. Also returns the
+/// SCIP outcome as a search step.
 pub(crate) fn propose(
     problem: &crate::PreparedProblem<'_>,
     previous: Option<&Schedule>,
@@ -251,7 +252,7 @@ pub(crate) fn propose(
     seconds: f64,
     maximum: usize,
     refining: bool,
-) -> Result<Vec<Proposal>, Error> {
+) -> Result<(Vec<Proposal>, crate::SearchStep), Error> {
     let case = problem.case();
     let seed_commitment = previous.is_none()
         && excluded.is_empty()
@@ -325,5 +326,18 @@ pub(crate) fn propose(
             break;
         }
     }
-    Ok(proposals)
+    let step = crate::SearchStep::Proposal {
+        allowance: Duration::from_secs_f64(seconds),
+        solve_time: result.solve_time,
+        termination: format!("{:?}", result.termination),
+        solutions: result.solutions.len(),
+        assignments: proposals.len(),
+        estimate: result
+            .solutions
+            .first()
+            .and_then(|s| s.objective)
+            .map(|x| x * OBJECTIVE_SCALE),
+        dual_bound: result.best_bound.map(|x| x * OBJECTIVE_SCALE),
+    };
+    Ok((proposals, step))
 }
