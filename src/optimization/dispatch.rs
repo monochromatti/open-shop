@@ -139,6 +139,19 @@ pub(crate) fn build_dispatch(
     points: &OperatingPoints,
     deadline: Deadline,
 ) -> Result<Dispatch, Error> {
+    assemble(problem, controls, start, points, deadline, None)
+}
+
+/// Optional fixed perturbations in m³/s expose the inflow Jacobian on every
+/// hydraulic substep without changing the production dispatch model.
+pub(crate) fn assemble(
+    problem: &PreparedProblem<'_>,
+    controls: &DiscreteControls,
+    start: Option<&Proposal>,
+    points: &OperatingPoints,
+    deadline: Deadline,
+    parameters: Option<&mut Vec<Vec<usize>>>,
+) -> Result<Dispatch, Error> {
     deadline.check()?;
     let initial = start
         .map(|p| DispatchInitial::new(problem, p))
@@ -171,7 +184,18 @@ pub(crate) fn build_dispatch(
     problem.observations.constrain(&m, &columns, zero);
     let river_transition_cost = f.river_states(&columns);
     f.release_capacity(&columns)?;
-    let storage_paths = f.water_balance(&columns)?;
+    let inflow = parameters.map(|indices| {
+        let nr = s.reservoirs.len();
+        let nc = case.prices.len();
+        variable!(m, 0.0 <= extra[r in 0..nr,j in 0..nc] <= 0.0);
+        let vars = rows(&vec![nc; nr], |k| extra[[k / nc, k % nc]]);
+        *indices = vars
+            .iter()
+            .map(|row| row.iter().copied().map(var_index).collect())
+            .collect();
+        vars
+    });
+    let storage_paths = f.water_balance(&columns, inflow.as_deref())?;
     let vertex_levels = f.vertex_levels()?;
     f.junction_balance()?;
     let head = f.mean_heads(&storage_paths)?;
@@ -585,7 +609,11 @@ impl<'a, 'm> Formulation<'a, 'm> {
     /// Storage bounds and guesses, volume-change limits, the water balance
     /// on each hydraulic step and storage bounds at interior transport knots.
     /// Returns each step's storage path `(fraction, volume in m³)`.
-    fn water_balance(&self, columns: &[Expr<'m>]) -> Result<Vec<Vec<StoragePath<'m>>>, Error> {
+    fn water_balance(
+        &self,
+        columns: &[Expr<'m>],
+        inflow: Option<&[Vec<Var<'m>>]>,
+    ) -> Result<Vec<Vec<StoragePath<'m>>>, Error> {
         let (m, zero, scale, problem) = (self.m, self.zero, &self.scale, self.problem);
         let (s, routing, operating) = (
             &problem.case().system,
@@ -638,6 +666,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
             storage_paths[r].reserve(mesh.dt.len());
             for t in 0..mesh.dt.len() {
                 let mut local_net = zero + limits.inflow[mesh.interval[t]];
+                if let Some(extra) = inflow {
+                    local_net = local_net + extra[r][mesh.interval[t]];
+                }
                 for &(g, sign) in &topology.incidence[r] {
                     local_net =
                         local_net + self.unit_flow_at(g, mesh.grid[t]) * (sign * scale.unit[g]);

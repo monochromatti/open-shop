@@ -3,6 +3,8 @@
 mod bounded;
 pub use bounded::{BoundedOutcome, BoundedReport, BoundedTimings};
 mod dispatch;
+mod inflow;
+pub use inflow::InflowValues;
 pub(crate) mod refinement;
 mod restart;
 mod state;
