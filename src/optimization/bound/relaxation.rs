@@ -111,6 +111,14 @@ impl<'m> Network<'_, 'm> {
                             if limit.min > h.min || limit.max < h.max {
                                 h.min = h.min.max(limit.min);
                                 h.max = h.max.min(limit.max);
+                                // Disjoint propagated intervals rule out this
+                                // relaxation even when each input is valid.
+                                if h.min > h.max {
+                                    return Err(Error::NoSolution(format!(
+                                        "no reachable head across tunnel {} in interval {j}",
+                                        spec.name
+                                    )));
+                                }
                                 h.validate("reachable head")?;
                                 changed = true;
                             }
