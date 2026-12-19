@@ -360,6 +360,10 @@ impl RiverWave {
             .filter_map(|(w, &t)| (w[0].last().unwrap() != &w[1][0]).then_some(t))
     }
 
+    pub(super) fn storage_degree(&self) -> usize {
+        self.coefficients.iter().map(Vec::len).max().unwrap_or(1)
+    }
+
     pub(super) fn varies_within_intervals(&self) -> bool {
         self.coefficients
             .iter()

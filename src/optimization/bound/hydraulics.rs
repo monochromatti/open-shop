@@ -230,9 +230,9 @@ impl<'m> Network<'_, 'm> {
                     StorageCurve::Polynomial { .. } => None,
                 };
                 let mut mean = self.zero;
-                for pair in vertices.windows(2) {
-                    let (start, a) = pair[0];
-                    let (end, b) = pair[1];
+                for (left, right, weight) in problem.routing.head_rules[r][t].terms(&vertices) {
+                    let a = vertices[left].1;
+                    let b = vertices[right].1;
                     let level = if let Some(potential) = &potential {
                         let h = segment_head[[i]];
                         let d = divided_slope[[i]];
@@ -268,7 +268,7 @@ impl<'m> Network<'_, 'm> {
                     } else {
                         curves::polynomial_mean(&reservoir.level, a, b, volume)
                     };
-                    mean = mean + level * (end - start);
+                    mean = mean + level * weight;
                 }
                 equation(model, (node_head[r][t] - mean) / HEAD_SCALE);
             }

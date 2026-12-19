@@ -165,8 +165,9 @@ $ F_(j t) = 0 quad (j in cal(J)), quad
 Initial volumes and volume limits are given data. Junction balances determine
 how flows meet and divide. Boundary nodes have prescribed heads and may
 exchange water with the exterior. Let $Z_(i)(V)$ be reservoir surface elevation
-and $Psi_(i)$ an antiderivative of $Z_(i)$. The interval head is
-the volume average of that elevation:
+and $Psi_(i)$ an antiderivative of $Z_(i)$. The interval head is the time average
+of elevation along the storage path. For volume varying linearly in time
+this equals the volume average
 
 $ overline(Z)_(i) (a,b)=cases(
   (Psi_(i) (b)-Psi_(i) (a))/(b-a) & "if" a != b,
@@ -179,7 +180,7 @@ $ underline(H)_j <= H_(j t) <= overline(H)_j, quad
 $Z_(i)$ converts volume to surface elevation. It is an increasing supplied
 table, or $Z_(i) (V)=z_i+s_i V+c_i V^2$ with given coefficients.
 The ending volume is unknown in @eq:storage and also enters @eq:heads.
-We solve these coupled equations implicitly. The head is a discrete gradient
+We solve these coupled equations implicitly. For a linear storage path the head is a discrete gradient
 of stored potential~@celledoni: multiplying it by the interval volume change
 gives exactly $Psi_(i) (b)-Psi_(i) (a)$. In MWh, the gravitational energy change is
 $(0.00981/kappa)(Psi_(i) (b)-Psi_(i) (a))$. A common elevation datum cancels from
@@ -669,10 +670,28 @@ $ V_i(u) = (1-theta) V_i(a) + theta V_i(b)
     + A_i(a,u) - theta A_i(a,b). $
 
 Integrating the piecewise-polynomial arrival rate gives a continuous
-storage path. Head integration uses linear interpolation of storage between
-integration samples. The difference from the polynomial provides an estimate
-of head interpolation error, not a rigorous bound for the full hydraulic
-trajectory.
+storage path. On each piece between arrival events, suppose the rate
+has degree $d-1$. Then storage has degree at most $d$. An affine level
+curve gives an integrand of degree at most $d$ and a quadratic one at most
+$2d$. For a piece $[l,r]$ its contribution to interval head is
+
+$ frac(r-l,b-a) sum_j w_j Z_i(V_i(l + x_j (r-l))). $
+
+Here $x_j,w_j$ are Gauss–Lobatto nodes and weights on $[0,1]$.
+Choose an odd number $m$ of nodes with $2m-3$ at least the integrand
+degree. This retains both endpoints and the midpoint. A linear arrival
+ramp and affine level curve need only Simpson's rule. The integral is
+exact up to rounding for the represented polynomial. The same weights
+apply to derivatives because the nodes and arrival events are fixed on
+the given partition. Positive weights preserve the affine level bounds.
+Each sample uses @eq:polynomialhead at equal arguments. The samples add
+no pressure or storage states.
+
+For tabulated levels we retain the divided difference on linear storage
+segments and estimate the head error from the discrepancy between the
+polynomial volume and its interpolant. Both representations check storage
+extrema on the continuous path. Hydraulic step doubling still tests the
+effect of holding the other flows fixed and averaging nonlinear laws.
 
 For one uniform bin of mass $w$ on $[l,u]$ and release rate $R$, its contribution
 to the arrival rate satisfies
@@ -1878,7 +1897,7 @@ $ (b-a) H'=Psi(b)-Psi(a), quad H'=Z(a)-Z(v_0)+D(b-a), quad
 The slope bounds follow from
 $D=integral_0^1 (1-theta) Z'(a+theta(b-a)) dif theta$.
 For $a != b$, the first row fixes the mean. For equal endpoint volumes, the
-second row gives $H=Z(a)$. Polynomial storage uses @eq:polynomialhead directly.
+second row gives $H=Z(a)$. Polynomial levels use @eq:polynomialhead on linear paths and the weighted point evaluations above on curved paths.
 
 Each turbine column is an interpolant in discharge. Shape-preserving cubic
 columns use Fritsch and Butland's interior slopes~@fritsch and clipped one-sided
@@ -1929,8 +1948,8 @@ Apply the resulting ranges to the turbine head and power bounds.
 Water balance and equipment capacities bound the volumes that each reservoir
 can reach. For a storage segment with volumes in this domain, bound the residual
 $Z(v)-L(v)$ of an affine approximation $L$. The same residual bounds hold for
-the mean level minus the mean of $L$. The mean of $L$ depends linearly on the
-endpoint volumes. For a tunnel, bounding $K Q abs(Q)-alpha Q$ at endpoints and
+the mean level minus the mean of $L$. The mean of $L$ depends affinely on the
+endpoint volumes and the arrival corrections. For a tunnel, bounding $K Q abs(Q)-alpha Q$ at endpoints and
 stationary points gives a pair of affine bounds on the head difference. The
 bounds cover every eligible opening and the permitted head differences of a
 shut gate.

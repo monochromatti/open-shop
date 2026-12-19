@@ -1512,6 +1512,48 @@ fn delayed_forebay_case() -> ScheduleCase {
 }
 
 #[test]
+fn dispersed_forebay_integrates_polynomial_head_without_hydraulic_subdivision() {
+    let mut case = delayed_forebay_case();
+    case.grid = vec![0., 1.];
+    case.prices = vec![100.];
+    case.commitment.values_mut().for_each(|row| row.truncate(1));
+    case.system.rivers[0].history_release = vec![6.];
+    case.system.rivers[0].transport = crate::RiverTransport::Distributed {
+        curves: vec![crate::DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
+    };
+    let controls = crate::Controls {
+        reserve_capacity: None,
+        head_guess: None,
+        commitment: vec![vec![true]; 2],
+        unit_flow: vec![vec![5.], vec![5.5]],
+        river_opening: vec![vec![0.]],
+        tunnel_opening: vec![],
+    };
+    // Arrival 6-t gives V(t)=500+1800t(1-t), peaking at 950 m³.
+    // The two endpoint volumes coincide. The mean of V-500 is 300,
+    // while the mean of (V-500)² is 1800²/30.
+    for curvature in [0., 1e-6] {
+        case.system.reservoirs[1].level = StorageCurve::Polynomial {
+            reference_volume: 500.,
+            elevation: 50.,
+            slope: 0.01,
+            curvature,
+        };
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let schedule = problem.reconstruct(&controls).unwrap();
+        let expected = 53. + 108000. * curvature;
+        assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+        assert_eq!(schedule.head[1].len(), 1);
+        assert!((schedule.head[1][0] - expected).abs() < 1e-9);
+        let (fine, error) = problem
+            .validate_replay(&schedule, &crate::TimeAccuracy::default())
+            .unwrap();
+        assert!(fine.validation.feasible && error.converged(), "{error:?}");
+        assert!((fine.objective - schedule.objective).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn delayed_arrival_forces_generation_only_when_the_forebay_is_too_small() {
     let mut case = delayed_forebay_case();
     case.grid = vec![0., 1.];

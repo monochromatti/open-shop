@@ -5,6 +5,8 @@
 //! retain the arrival waveform through junctions. A flow-dependent reach
 //! alone projects a varying inlet to held rates for its nonlinear blend.
 
+mod head;
+pub(crate) use head::HeadRule;
 pub(crate) mod history;
 pub(crate) mod laws;
 pub(crate) mod operation;
@@ -129,6 +131,7 @@ pub(crate) struct Routing {
     /// Interior storage relative to straight interpolation of interval endpoints.
     /// The correction is a volume (m³), and vanishes at both endpoints.
     pub storage_shape: Vec<Vec<Vec<(f64, LinearForm)>>>,
+    pub head_rules: Vec<Vec<HeadRule>>,
     pub(crate) paths: paths::RiverPaths,
 }
 

@@ -267,7 +267,7 @@ impl PreparedProblem<'_> {
         excess
     }
 
-    /// The temporal water path is quadratic between known arrival events.
+    /// The temporal water path is polynomial between known arrival events.
     /// Test its interpolation error and storage bounds without extra pressure
     /// solves or any new optimization state.
     pub(crate) fn storage_path_error(
@@ -302,7 +302,7 @@ impl PreparedProblem<'_> {
                     .fold(0., f64::max),
             };
             // The physical volume path has just been evaluated analytically.
-            // Its linear interpolant is used for head integration only.
+            // Only chord integration contributes an interpolation error.
             for cell in &path.cells {
                 let (time, dv) = cell.interpolation_error;
                 let dz = dv * slope;

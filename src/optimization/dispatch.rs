@@ -798,6 +798,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             );
             let mut values: Vec<Expr<'m>> = Vec::new();
             for (t, vertices) in storage_paths[r].iter().enumerate() {
+                let rule = &problem.routing.head_rules[r][t];
                 let level = if let StorageCurve::Polynomial {
                     reference_volume,
                     elevation,
@@ -805,9 +806,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     curvature: 0.,
                 } = c
                 {
-                    // Trapezoidal mean volume of the piecewise-linear path.
-                    let mean = vertices.windows(2).fold(zero, |value, w| {
-                        value + (w[0].1 + w[1].1) * ((w[1].0 - w[0].0) * 0.5)
+                    let mean = rule.terms(vertices).fold(zero, |value, (a, b, weight)| {
+                        value + (vertices[a].1 + vertices[b].1) * (weight * 0.5)
                     });
                     zero + *elevation + (mean - *reference_volume) * *slope
                 } else if let Some(k) = self.x.curve_index[r] {
@@ -848,6 +848,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         StorageHeadEquation {
                             curve: self.x.curves[k].clone(),
                             vertices: path,
+                            rule: rule.clone(),
                             head: var_index(level),
                             head_scale: 100.,
                         }
