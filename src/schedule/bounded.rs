@@ -270,21 +270,7 @@ impl PreparedProblem<'_> {
         self.routing.has_dispersion
             && self.routing.transfers.is_empty()
             && self.data.topology.unit_outfalls.iter().any(Option::is_some)
-            && self
-                .data
-                .operating
-                .tunnels
-                .iter()
-                .flatten()
-                .all(|v| v.positions.len() == 1)
-            && self.routing.outlets.iter().all(|&r| {
-                matches!(
-                    self.case().system.rivers[r].law,
-                    crate::RiverLaw::Controlled
-                ) || self.data.operating.river_gate[r]
-                    .iter()
-                    .all(|b| b.min == b.max)
-            })
+            && self.gates_follow_withdrawals()
     }
 
     /// Progressively release equalities between adjacent outfall commands.

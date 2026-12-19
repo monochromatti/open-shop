@@ -97,6 +97,7 @@ pub struct BoundedSchedule {
 }
 
 pub(crate) struct Relaxation {
+    pub(crate) proposal: Option<crate::SearchStep>,
     pub(crate) upper_bound: f64,
     pub(crate) controls: Option<Controls>,
     pub(crate) coupled_upper_bound: Option<f64>,

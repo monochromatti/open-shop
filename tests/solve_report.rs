@@ -78,3 +78,20 @@ fn cold_and_warm_reports_time_the_returned_verified_schedule() {
         warm.events
     );
 }
+
+#[test]
+fn ordinary_solve_refines_the_first_verified_water_plan() {
+    let case: ScheduleCase =
+        serde_json::from_str(include_str!("../examples/data/tabulated_cascade.json")).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions::default();
+    let report = problem.solve_report(&options).unwrap();
+    check_report(&report, &options, &problem);
+    let first = verified_objectives(&report)[0];
+    // The full-grid assignment meets the limits after restoration, but
+    // revenue can still improve with those same turbines running.
+    assert!(report.schedule.objective > first + 1.);
+    assert!(report.events.iter().any(|e| matches!(
+        e.step, SearchStep::Refinement(Some(t)) if t.verified && t.objective > first
+    )));
+}

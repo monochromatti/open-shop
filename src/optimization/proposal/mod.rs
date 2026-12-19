@@ -4,6 +4,9 @@
 
 mod model;
 
+/// Relative gap for selecting a discrete assignment before hydraulic replay.
+pub(crate) const COMMITMENT_GAP: f64 = 0.01;
+
 use crate::{Error, Schedule, numerics::time_grid::TimeDiscretization};
 use model::{OBJECTIVE_SCALE, ProposalModel, Reference};
 use oximo::{ScipOptions, ScipPersistent, prelude::*};
@@ -287,7 +290,7 @@ pub(crate) fn propose(
     // A small gap suffices for the approximate proposal objective. The
     // independent objective bound uses its own solver settings.
     let options = ScipOptions::default()
-        .mip_gap(0.01)
+        .mip_gap(COMMITMENT_GAP)
         .time_limit(Duration::from_secs_f64(seconds))
         .threads(1)
         .real_param("heuristics/completesol/maxunknownrate", 1.0)
@@ -326,18 +329,29 @@ pub(crate) fn propose(
             break;
         }
     }
-    let step = crate::SearchStep::Proposal {
-        allowance: Duration::from_secs_f64(seconds),
+    let step = summary(
+        &result,
+        Duration::from_secs_f64(seconds),
+        proposals.len(),
+        OBJECTIVE_SCALE,
+    );
+    Ok((proposals, step))
+}
+
+/// Report SCIP quantities in the same currency for both proposal models.
+pub(crate) fn summary(
+    result: &SolverResult,
+    allowance: Duration,
+    assignments: usize,
+    scale: f64,
+) -> crate::SearchStep {
+    crate::SearchStep::Proposal {
+        allowance,
         solve_time: result.solve_time,
         termination: format!("{:?}", result.termination),
         solutions: result.solutions.len(),
-        assignments: proposals.len(),
-        estimate: result
-            .solutions
-            .first()
-            .and_then(|s| s.objective)
-            .map(|x| x * OBJECTIVE_SCALE),
-        dual_bound: result.best_bound.map(|x| x * OBJECTIVE_SCALE),
-    };
-    Ok((proposals, step))
+        assignments,
+        estimate: result.objective().map(|v| v * scale),
+        dual_bound: result.best_bound.map(|v| v * scale),
+    }
 }
