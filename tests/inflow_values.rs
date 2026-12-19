@@ -1,0 +1,138 @@
+//! Independent reoptimization references for local water values (#157).
+use openshop::*;
+use serde_json::json;
+
+fn lake(initial: f64, rates: &[f64], prices: &[f64]) -> ScheduleCase {
+    let mut case = ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![Reservoir {
+                name: "Lake".into(),
+                storage: Bounds::new(0., 100_000.),
+                initial_storage: initial,
+                water_value: 0.,
+                level: StorageCurve::Polynomial {
+                    reference_volume: 0.,
+                    elevation: 90.,
+                    slope: 0.0002,
+                    curvature: 0.,
+                },
+                operation: Default::default(),
+            }],
+            boundaries: vec![Boundary {
+                name: "Sea".into(),
+                head: 0.,
+            }],
+            plants: vec![Plant::new("Plant", "Lake", "Sea")],
+            units: vec![Unit::new(
+                "G",
+                "Plant",
+                Bounds::new(0., 10.),
+                Bounds::new(0., 20.),
+                Bounds::new(80., 120.),
+                Efficiency::constant(0.9),
+            )],
+            rivers: vec![
+                serde_json::from_value(
+                    json!({"name":"spill","source":"Lake","target":"Sea","capacity":50}),
+                )
+                .unwrap(),
+            ],
+            ..Default::default()
+        },
+        (0..=rates.len()).map(|i| i as f64).collect(),
+        prices.to_vec(),
+    );
+    case.terminal_values = serde_json::from_value(json!([{"name":"value","slices":[{"cuts":[
+        {"rhs":5000,"storage":{"Lake":{"reference_mm3":0.05,"value_per_mm3":40000}}},
+        {"rhs":5000,"storage":{"Lake":{"reference_mm3":0.05,"value_per_mm3":10000}}}
+    ]}]}]))
+    .unwrap();
+    case.inflows.insert("Lake".into(), rates.to_vec());
+    case.commitment.insert("G".into(), vec![true; rates.len()]);
+    case
+}
+
+fn income(case: &ScheduleCase) -> f64 {
+    let s = SchedulingProblem::new(case)
+        .unwrap()
+        .solve(&SolveOptions::default())
+        .unwrap();
+    assert!(s.validation.feasible);
+    assert_eq!(s.commitment[0], case.commitment["G"]);
+    s.objective
+}
+
+// Compare the loss from removing water and the gain from adding water separately.
+// Within each regime the objective is at most quadratic in the perturbation.
+// Extrapolate two secants to remove the linear error in each one-sided slope.
+fn check(case: &ScheduleCase, hour: usize, left: f64, right: f64) {
+    let base = income(case);
+    for (direction, expected) in [(-1., left), (1., right)] {
+        let slopes = [100., 10., 1.].map(|size| {
+            let mut shifted = case.clone();
+            let volume = direction * size;
+            shifted.inflows.get_mut("Lake").unwrap()[hour] += volume / 3600.;
+            (income(&shifted) - base) / volume
+        });
+        for pair in slopes.windows(2) {
+            let observed = (10. * pair[1] - pair[0]) / 9.;
+            assert!(
+                (observed - expected).abs() < 1e-8,
+                "hour {hour}, direction {direction}, expected {expected}, got {observed}, {slopes:?}"
+            );
+        }
+    }
+}
+
+const POWER: f64 = 0.00981 * 0.9;
+
+#[test]
+fn first_spill_separates_the_two_directions() {
+    let case = lake(50_000., &[10. + 50_000. / 3600.], &[100.]);
+    check(&case, 0, 0.01 + 100. * POWER * 10. * 0.0001, 0.);
+}
+
+#[test]
+fn only_water_arriving_after_spill_adds_head_and_storage() {
+    let case = lake(80_000., &[20., 2.], &[50., 125.]);
+    check(&case, 0, 0., 0.);
+    let value = 0.01 + 125. * POWER * 10. * 0.0001;
+    check(&case, 1, value, value);
+}
+
+#[test]
+fn earlier_inflow_increases_head_at_the_terminal_cut_intersection() {
+    let case = lake(50_000., &[2., 3.], &[50., 125.]);
+    // Generation in hour two releases all inflow, returning to 50,000 m³.
+    // Earlier inflow also raises the starting head of hour two.
+    for (hour, head) in [100.72 + 5. * 3600. * 0.0001, 100.72]
+        .into_iter()
+        .enumerate()
+    {
+        let value = 125. * POWER * head / 3600.;
+        check(&case, hour, value, value);
+    }
+}
+
+#[test]
+fn overflow_prices_arrivals_and_water_still_in_transit_separately() {
+    let mut case = lake(1_000., &[2.], &[0.]);
+    case.commitment.insert("G".into(), vec![false]);
+    case.terminal_values.clear();
+    // Retaining water upstream pays more than releasing it, so precisely
+    // the incoming volume must spill from the initially full reservoir.
+    let mut lower = case.system.reservoirs[0].clone();
+    lower.name = "Lower".into();
+    lower.initial_storage = 20_000.;
+    lower.water_value = 0.03;
+    case.system.reservoirs.push(lower);
+    case.system.reservoirs[0].water_value = 0.05;
+    // The hour passes over seven times the entire upstream capacity.
+    case.system.reservoirs[0].storage.max = 1_000.;
+    let river = &mut case.system.rivers[0];
+    river.target = "Lower".into();
+    river.water_value = 0.01;
+    river.transport = serde_json::from_value(json!({"kind":"fixed","delay":0.25})).unwrap();
+    let value = 0.75 * 0.03 + 0.25 * 0.01;
+    check(&case, 0, value, value);
+}
