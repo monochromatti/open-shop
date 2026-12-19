@@ -270,12 +270,10 @@ impl<'m> Network<'_, 'm> {
             layers,
         } in intakes(problem)
         {
-            // The shared loss cuts span several pipes and repeat across
-            // tangents. In the cold master keep these rows local to a
-            // hydraulic step by using the reachable gross head ceiling.
-            // Retain the level terms on individual pipes. Subsequent
-            // bounding passes include them on the entire intake tree.
-            let use_levels = !cold_master || layers.len() == 1;
+            // In cold search project every intake onto its reachable gross
+            // head ceiling. The resulting loss supports are local in time.
+            // Tightening restores the dependence on both storage endpoints.
+            let use_levels = !cold_master;
             let source = topology.tunnel_nodes[e].0;
             for (t, &j) in problem.mesh.interval.iter().enumerate() {
                 let tunnel = &problem.data.operating.tunnels[e][j];

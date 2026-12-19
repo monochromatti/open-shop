@@ -166,53 +166,56 @@ impl PreparedProblem<'_> {
         timings.bounding += clock.elapsed();
         let mut relaxation = relaxation?;
         let controls_available = relaxation.controls.is_some();
-        let meets_target = |s: &Schedule| {
+        let on_bound_grid = |s: &Schedule| {
             s.grid == problem.mesh.grid
                 && s.transport_substeps == problem.routing.transport_substeps
+        };
+        let meets_target = |s: &Schedule| {
+            on_bound_grid(s)
                 && relative_gap(relaxation.upper_bound, s.objective) <= max_relative_gap
         };
         if let Some(controls) = relaxation.controls.take() {
-            if let Some(trial) = problem.verified_dispatch(&controls, accuracy, deadline, timings)
-                && incumbent
-                    .as_ref()
-                    .is_none_or(|s| trial.objective > s.objective)
-            {
-                timings
-                    .first_verified
-                    .get_or_insert_with(|| started.elapsed());
-                incumbent = Some(trial);
-            }
-            // The integer relaxation determines the discrete decisions.
-            // Optimize continuous controls within that assignment, keeping
-            // the dual bound over all assignments. A failed local solve
-            // never justifies excluding the assignment.
+            // The integer search, adaptive dispatch and final replay all submit
+            // controls to the same physical test on the bound grid.
+            let mut consider = |c: &Controls, times: &mut BoundedTimings| {
+                if let Some(s) = problem.verified_dispatch(c, accuracy, deadline, times)
+                    && incumbent.as_ref().is_none_or(|b| s.objective > b.objective)
+                {
+                    times
+                        .first_verified
+                        .get_or_insert_with(|| started.elapsed());
+                    incumbent = Some(s);
+                }
+                incumbent.as_ref().is_some_and(meets_target)
+            };
+            let mut reached = consider(&controls, timings);
             let mut budget = options.clone();
             budget.time_limit = remaining().as_secs_f64();
-            let trial = if saved.is_none()
-                && !incumbent.as_ref().is_some_and(meets_target)
-                && budget.time_limit > 0.01
-            {
+            if saved.is_none() && !reached && budget.time_limit > 0.01 {
                 let clock = Instant::now();
-                let trial = problem.refine_until(&controls, &budget, &meets_target);
-                timings.dispatch += clock.elapsed();
-                trial.ok()
-            } else {
-                None
-            };
-            if let Some(trial) = trial
-                && trial.validation.feasible
-                && let Ok(refined) = trial.controls()
-            {
-                let changed_grid = trial.grid != problem.mesh.grid
-                    || trial.transport_substeps != problem.routing.transport_substeps;
-                if let Some(s) = problem.verified_dispatch(&refined, accuracy, deadline, timings) {
-                    if incumbent.as_ref().is_none_or(|b| s.objective > b.objective) {
-                        timings
-                            .first_verified
-                            .get_or_insert_with(|| started.elapsed());
-                        incumbent = Some(s);
+                let before = timings.reconstruction + timings.replay;
+                // A dispatch on a refined partition may already meet the gap
+                // after projection. Never compare its own objective to this dual.
+                let trial = problem.refine_until(&controls, &budget, &mut |plan| {
+                    if on_bound_grid(plan) {
+                        return meets_target(plan);
                     }
-                } else if changed_grid && incumbent.is_none() && remaining().as_secs_f64() > 0.01 {
+                    reached = plan.controls().is_ok_and(|c| consider(&c, timings));
+                    reached
+                });
+                let verification = timings.reconstruction + timings.replay - before;
+                timings.dispatch += clock.elapsed().saturating_sub(verification);
+                let trial = trial.ok().filter(|s| !reached && s.validation.feasible);
+                if let Some(plan) = &trial
+                    && let Ok(refined) = plan.controls()
+                {
+                    consider(&refined, timings);
+                }
+                if let Some(trial) = trial
+                    && !on_bound_grid(&trial)
+                    && incumbent.is_none()
+                    && remaining().as_secs_f64() > 0.01
+                {
                     // Try a fresh bound on the adaptive plan's common grid.
                     // Keep the old dual on its own grid if that search fails.
                     match self.solve_bounded_case(

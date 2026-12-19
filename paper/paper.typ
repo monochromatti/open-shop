@@ -2139,10 +2139,9 @@ strength and computation time. It places no restriction on dispatch.
 
 === Separating shared loss from intertemporal storage
 
-The storage equations link successive hydraulic steps. When a tree has
-several pipe layers before the first withdrawal, including $hat(z)$ in
-each aggregate support repeats both endpoint storage columns and any
-transport corrections across all those rows. For the first cold integer
+The storage equations link successive hydraulic steps. Including $hat(z)$ in
+each intake support couples its flow and power to both endpoint storage
+columns and any transport corrections. This also occurs for a single pipe. For the first cold integer
 solve with recoverable gates, project the shared loss inequality onto
 discharge and power using $z <= 0$. Since $F >= 0$ and $b >= 0$,
 
@@ -2150,9 +2149,8 @@ $ b(z F - R F^3) <= -b R F^3 <= b R (2 x^3 - 3 x^2 F). $
 
 The last inequality is the tangent upper bound for a concave cubic.
 The resulting rows are local to one step. Reachable head ceilings still
-depend on time. Retain the reservoir level terms for single-layer
-intakes, which have just one support, and keep all water balances,
-transport and commitment equations. This relaxation only enlarges the
+depend on time. Apply this projection to every intake while keeping all
+water balances, transport and commitment equations. This relaxation only enlarges the
 master's feasible set. It can weaken its dual bound. Each later bounding
 pass uses the full level-dependent supports. The projected master can
 therefore finish the search only with a verified trajectory and an
@@ -2218,8 +2216,11 @@ An integral master solution can violate an operating limit when its
 hydraulic states are reconstructed. For a cold start, a candidate that
 does not already pass verification at the requested gap initializes the
 same continuous dispatch described above. Hold the discrete decisions
-fixed. Reconstruct the resulting controls on the master grid and check
-them by finer replay before comparing their value to the master bound.
+fixed. Before starting a revenue solve, test whether the feasible dispatch
+already meets the requested gap. If adaptive refinement changed the grid,
+reconstruct the held controls on the master grid and check them by finer
+replay. Only this verified master-grid value can close the gap. Retain an
+improving verified plan even when the revenue solve must continue.
 If only a different partition passes verification and no incumbent exists,
 a new bound is required on that partition. A failed local solve supplies
 no evidence that the assignment is infeasible.
