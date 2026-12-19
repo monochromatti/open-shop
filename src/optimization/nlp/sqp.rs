@@ -22,6 +22,8 @@
 //! strongly regularized proximal steps pull the iterate onto the feasible
 //! set. The best feasible iterate is returned if the last one is worse.
 
+pub(crate) mod tangent;
+
 use crate::{
     Error, SolveOptions,
     optimization::nlp::{

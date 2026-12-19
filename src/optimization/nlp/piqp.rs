@@ -62,7 +62,6 @@ impl CscMatrix {
 
     /// Assemble a CSC matrix from `(row, col, value)` triplets, summing duplicate entries
     /// and sorting rows within each column.
-    #[cfg(test)]
     pub(crate) fn from_triplets(
         nrows: usize,
         ncols: usize,

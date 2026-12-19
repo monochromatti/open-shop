@@ -1225,6 +1225,35 @@ breaks ties. Reach inventory remains separate from reservoir volume.
 These input conventions follow the
 #link("https://docs.shop.sintef.energy/examples/water-values/water-values")[SHOP water value description].
 
+== Local inflow sensitivity
+
+Hold the discrete controls, hydraulic mesh and terminal valuation data fixed.
+For each reservoir and operating interval introduce a rate perturbation $u$
+held at zero in the dispatch, repeated on each hydraulic substep. Let $f$
+denote the minimized negative income in thousands, with direct linear
+inflow income excluded. At the supplied feasible point let $A$ collect the
+equality gradients, including the rows fixing $u$, and let $G$ collect
+outward gradients of binding inequalities and variable bounds.
+
+The bounded first-order improvement problem and its dual give
+$
+  - min_(A d = 0, G d <= 0, norm(d)_infinity <= 1)
+    nabla f^top d
+  = min_(y, z >= 0) norm(nabla f + A^top y + G^top z)_1 ,
+$
+where only $z$ is sign constrained. This is the distance to stationarity
+in the scaled dispatch coordinates. At stationarity an equality multiplier
+$y_u$ for a fixed rate yields the local price
+$v + 1000 y_u / (3600 Delta t)$ per cubic metre, where $v$ is the direct
+linear storage coefficient. The transpose propagates downstream and
+terminal effects through the discrete hydraulic and transport equations.
+
+When multipliers are nonunique, drop the unit box and set the selected
+rate component of $A d$ to $+1$ or $-1$. The resulting two linear programs
+select the lower and upper supporting prices respectively. These are local
+first-order predictions under regularity of the active equations. Neither
+stationarity nor these predictions establish global optimality.
+
 = Solving the model and checking a schedule
 <sec:solution>
 

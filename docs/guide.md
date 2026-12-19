@@ -152,6 +152,43 @@ cut index. Ties use the first minimum. Only the change enters
 `reservoir_value` and the optimization gap. A common additive income offset
 therefore leaves both the schedule objective and gap unchanged.
 
+### Local inflow values
+
+To ask what an extra cubic metre would earn at a particular reservoir and
+time, analyze a solved schedule from the same case.
+
+```rust
+let values = problem.inflow_values(&schedule, &options)?;
+if let Some(prices) = values.prices() {
+    let shadow_price = prices[0][0];
+    let (loss, gain) = values.directions(0, 0)?;
+    println!("shadow price {shadow_price}, loss {loss}, gain {gain}");
+}
+```
+
+Rows follow reservoir order and columns follow the original operating
+intervals. Each entry uses currency per m³ of physical inflow spread uniformly
+across that interval. The calculation holds initial storage, the external
+terminal valuation, the hydraulic mesh and discrete decisions fixed. It uses
+the derivatives of the nonlinear dispatch at the supplied schedule. It does
+not rerun the commitment search or change the saved schedule.
+
+One sparse linear program estimates all shadow prices. At the onset of spill,
+adding water can earn nothing while losing water reduces future income.
+The single price can lie anywhere between those values. Use `directions`
+for two additional linear programs that distinguish removal from addition.
+
+A feasible plan can still have profitable changes to its continuous controls.
+When the L1 stationarity residual in scaled dispatch coordinates exceeds
+`options.tolerance`, `prices()` returns `None` and directional queries fail.
+An infeasible linearization or failed numerical solve returns an error.
+These checks apply to the entire dispatch. They cannot establish local
+uniqueness, global optimality or accuracy across changes in commitment.
+
+Run `cargo run --release --example inflow_values -- CASE.json SCHEDULE.json`
+to print the stationarity residual and price matrix as JSON. A null matrix
+means the schedule failed the stationarity check.
+
 ## Objective bounds
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs

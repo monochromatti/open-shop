@@ -66,7 +66,16 @@ fn income(case: &ScheduleCase) -> f64 {
 // Within each regime the objective is at most quadratic in the perturbation.
 // Extrapolate two secants to remove the linear error in each one-sided slope.
 fn check(case: &ScheduleCase, hour: usize, left: f64, right: f64) {
-    let base = income(case);
+    let mut problem = SchedulingProblem::new(case).unwrap();
+    let options = SolveOptions::default();
+    let s = problem.solve(&options).unwrap();
+    let base = s.objective;
+    let values = problem.inflow_values(&s, &options).unwrap();
+    let (loss, gain) = values.directions(0, hour).unwrap();
+    let price = values.prices().unwrap()[0][hour];
+    assert!((right - 1e-7..=left + 1e-7).contains(&price));
+    assert!(values.directions(0, case.prices.len()).is_err());
+    assert!((loss - left).abs() < 1e-7 && (gain - right).abs() < 1e-7);
     for (direction, expected) in [(-1., left), (1., right)] {
         let slopes = [100., 10., 1.].map(|size| {
             let mut shifted = case.clone();
@@ -135,4 +144,59 @@ fn overflow_prices_arrivals_and_water_still_in_transit_separately() {
     river.transport = serde_json::from_value(json!({"kind":"fixed","delay":0.25})).unwrap();
     let value = 0.75 * 0.03 + 0.25 * 0.01;
     check(&case, 0, value, value);
+}
+
+#[test]
+fn feasible_but_profitable_release_is_not_stationary() {
+    let case = lake(70_000., &[0.], &[100.]);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions::default();
+    let mut controls = problem.solve(&options).unwrap().controls().unwrap();
+    controls.unit_flow[0][0] = 1.;
+    let schedule = problem.reconstruct(&controls).unwrap();
+    assert!(schedule.validation.feasible);
+    let values = problem.inflow_values(&schedule, &options).unwrap();
+    assert!(values.stationarity_residual() > options.tolerance);
+    assert!(values.prices().is_none());
+    assert!(values.directions(0, 0).is_err());
+}
+
+#[test]
+fn tabulated_cascade_prices_match_independent_one_cubic_metre_additions() {
+    let mut case: ScheduleCase =
+        serde_json::from_str(include_str!("../examples/data/tabulated_cascade.json")).unwrap();
+    let options = SolveOptions::default();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.solve(&options).unwrap();
+    let values = problem.inflow_values(&schedule, &options).unwrap();
+    let prices = values.prices().unwrap();
+    case.commitment = case
+        .system
+        .units
+        .iter()
+        .zip(&schedule.commitment)
+        .map(|(unit, on)| (unit.name.clone(), on.clone()))
+        .collect();
+    for (lake, row) in case.system.reservoirs.iter().zip(prices) {
+        for (j, price) in row.iter().enumerate() {
+            let mut shifted = case.clone();
+            let seconds = 3600. * (case.grid[j + 1] - case.grid[j]);
+            shifted
+                .inflows
+                .entry(lake.name.clone())
+                .or_insert_with(|| vec![0.; row.len()])[j] += 1. / seconds;
+            let result = SchedulingProblem::new(&shifted)
+                .unwrap()
+                .solve(&options)
+                .unwrap();
+            assert!(result.validation.feasible);
+            assert_eq!(result.commitment, schedule.commitment);
+            let gain = result.objective - schedule.objective;
+            assert!(
+                (price - gain).abs() < 1e-6,
+                "{} interval {j}: {price} vs {gain}",
+                lake.name
+            );
+        }
+    }
 }
