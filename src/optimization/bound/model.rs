@@ -63,7 +63,7 @@ fn solver_options(
 impl PreparedProblem<'_> {
     /// With fixed tunnel positions, controlled withdrawals determine the
     /// remaining gate decisions by inversion of their linear law.
-    fn gates_follow_withdrawals(&self) -> bool {
+    pub(crate) fn gates_follow_withdrawals(&self) -> bool {
         let operating = &self.data.operating;
         operating
             .tunnels
@@ -204,6 +204,7 @@ impl PreparedProblem<'_> {
             && (remaining.is_zero() || relative_gap(upper_bound, value) <= max_relative_gap)
         {
             return Ok(Relaxation {
+                proposal: None,
                 upper_bound,
                 controls: None,
                 coupled_upper_bound: None,
@@ -264,7 +265,16 @@ impl PreparedProblem<'_> {
         } else {
             None
         };
+        let proposal = cold_master.then(|| {
+            crate::optimization::proposal::summary(
+                &result,
+                allowance,
+                usize::from(controls.is_some()),
+                OBJECTIVE_SCALE,
+            )
+        });
         Ok(Relaxation {
+            proposal,
             upper_bound,
             controls,
             coupled_upper_bound,

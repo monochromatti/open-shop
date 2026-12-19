@@ -1266,8 +1266,18 @@ form $a q <= P <= b q$. The coefficients enclose electrical power per unit
 discharge over the admissible head and efficiency ranges. The same bounds
 apply to interval means by duration-weighted summation. Power and discharge
 setpoints can therefore constrain the same operating interval even when the
-reference-head conversion gives a different power estimate. The proposal
-objective uses the lower of the revenue estimated at the reference conversion
+reference-head conversion gives a different power estimate.
+
+When a cold search has no water plan and the gates follow from the
+withdrawals, the first assignment comes from the same full-grid power
+envelopes as the case-wide bound. Reserve at least one quarter of the
+allowance for nonlinear dispatch and replay. Keep the best verified
+checkpoint while refining the revenue. Subsequent assignments can change
+any free commitment on the original operating grid. When open gate
+positions require a hydraulic reference, the linearized model chooses
+those positions explicitly.
+
+The linearized proposal objective uses the lower of the revenue estimated at the reference conversion
 and the revenue from the bounded power variable.
 For a cold start with running units we offer SCIP the incoming unit states
 continued over the horizon as a partial solution. Later proposals offer the

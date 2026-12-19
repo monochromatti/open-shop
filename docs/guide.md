@@ -59,12 +59,21 @@ verified candidate, and `Error::Numerical` a singular or nonfinite evaluation.
 passed reconstruction and finer replay, and `elapsed`. Both start after case
 preparation. `report.events` lists each finished step with its elapsed time:
 `WarmStart`, `InitialPlan` (water plan), `Proposal` (SCIP allowance, solve
-time, termination, solution count, linearized revenue estimate and dual
+time, termination, solution count, revenue estimate and dual
 bound), `Dispatch` and `Refinement`. A step without a schedule carries `None`;
 otherwise a `Trial` gives `verified`, objective, iterations and
-`solver_status`. The proposal estimate and dual bound concern the linearized
-model, not the returned schedule. The JSON example prints these steps and a
+`solver_status`. The estimate and dual bound describe the proposal model. Use the
+verified schedule for income and the case-wide bound for a numerical gap.
+The JSON example prints these steps and a
 `solve first_verified=… elapsed=… objective=…` line to standard error.
+
+A single `solve` call chooses commitments, restores hydraulic feasibility and
+refines income. Without a saved or initial water plan, the solver starts from
+the full-grid relaxation whenever withdrawals determine the gate settings.
+Otherwise it solves for gate choices using the linearized hydraulic equations.
+The solver retains verified schedules while exploring other commitments.
+There is no need to call `refine` separately. That method is for studies
+where the supplied discrete decisions must remain fixed.
 
 The commitment search keeps every operating interval available for
 switching. The case can impose minimum run times and other restrictions.
