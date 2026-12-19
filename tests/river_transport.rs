@@ -92,6 +92,7 @@ fn network(cells: usize) -> ScheduleCase {
     }
     let grid = vec![0., 0.5, 1.5, 3.];
     ScheduleCase {
+        terminal_values: vec![],
         system: HydroSystem {
             reservoirs: vec![Reservoir {
                 name: "Lake".into(),

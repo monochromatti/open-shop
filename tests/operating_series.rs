@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 fn case() -> ScheduleCase {
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],

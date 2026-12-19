@@ -19,6 +19,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
     let mut tunnel = Tunnel::new("Outlet", "Upper", "Tail", 10., 5.);
     tunnel.discharge_river = Some("Reach".into());
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],

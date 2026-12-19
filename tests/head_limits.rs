@@ -11,6 +11,7 @@ fn case() -> ScheduleCase {
     );
     unit.loss_factor = 0.01;
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],

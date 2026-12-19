@@ -23,6 +23,7 @@ pub(crate) struct PreparedCase<'a> {
     pub interlocks: GateInterlocks,
     pub soft_limits: SoftLimits,
     pub reserves: ReserveData,
+    pub terminal: crate::terminal::TerminalValues,
 }
 
 /// One finite-dimensional model. No saved-plan or solver state.
@@ -59,6 +60,7 @@ impl<'a> PreparedProblem<'a> {
         let mesh = TimeDiscretization::new(&case.grid, &case.grid)?;
         let soft_limits = SoftLimits::new(&case, &topology)?;
         let operating = OperatingData::new(&case, &topology)?;
+        let terminal = crate::terminal::TerminalValues::new(&case, &operating)?;
         let reserves = ReserveData::new(&case, &topology)?;
         let layout = HydraulicLayout::common(&case, &topology, &mesh)?;
         let substeps = case.transport_substeps;
@@ -71,6 +73,7 @@ impl<'a> PreparedProblem<'a> {
                 interlocks,
                 soft_limits,
                 reserves,
+                terminal,
             }),
             mesh,
             layout,
@@ -172,7 +175,8 @@ impl<'a> PreparedProblem<'a> {
         let observations = FlowEquations::new(case, &routing, operating, &layout)?;
         let level_windows = LevelEquations::new(case, &routing, &layout)?;
         let operating_points = OperatingPoints::new(case, &routing, &mesh, &layout, topology);
-        let water_value = water_value_change(case, topology, &routing, operating, &layout);
+        let water_value =
+            water_value_change(topology, &routing, operating, &layout, &data.terminal);
         Ok(Self {
             data,
             mesh,

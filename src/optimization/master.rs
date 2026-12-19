@@ -77,6 +77,30 @@ pub(crate) struct Generation<'m> {
 }
 
 impl<'m> Master<'m> {
+    pub(crate) fn inventory_value(
+        &self,
+        problem: &PreparedProblem<'_>,
+        model: &'m Model,
+    ) -> Result<Expr<'m>, Error> {
+        let scalar = linear_expression(&problem.water_value, &self.columns, self.zero);
+        if !problem.data.terminal.has_envelopes() {
+            return Ok(scalar);
+        }
+        let end = problem.mesh.dt.len();
+        let income = problem.data.terminal.income(
+            model,
+            self.zero,
+            |r| {
+                let lake = &problem.case().system.reservoirs[r];
+                (self.storage[[r, end]] * (lake.storage.max - lake.storage.min)
+                    + (lake.storage.min - lake.initial_storage))
+                    .into()
+            },
+            |_| 0.,
+        )?;
+        Ok(scalar + income)
+    }
+
     pub(crate) fn new(problem: &PreparedProblem<'_>, model: &'m Model) -> Self {
         let system = &problem.case().system;
         let routing = &problem.routing;

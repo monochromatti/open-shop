@@ -51,6 +51,7 @@ fn pumped_case() -> ScheduleCase {
     pump.motor_efficiency = 0.96;
     pump.operation.startup_cost = 10.;
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],
@@ -267,6 +268,7 @@ fn minimum_power_case(table: TableCurve) -> ScheduleCase {
     );
     unit.generator_efficiency_curve = Some(table);
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],

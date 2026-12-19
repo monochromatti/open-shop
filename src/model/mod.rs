@@ -726,6 +726,9 @@ fn one() -> f64 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleCase {
+    /// Coupled terminal income. Replaces scalar water values for participating reservoirs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_values: Vec<crate::TerminalValueGroup>,
     #[serde(default)]
     pub reserve_groups: Vec<crate::ReserveGroup>,
     #[serde(default)]
@@ -765,6 +768,7 @@ impl ScheduleCase {
             system,
             grid,
             prices,
+            terminal_values: vec![],
             inflows: BTreeMap::new(),
             commitment: BTreeMap::new(),
             operations: vec![],

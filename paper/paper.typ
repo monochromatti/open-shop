@@ -1192,6 +1192,39 @@ aggregate flow requirements remain hard. Subtracting the values of the
 initial inventories removes a constant from the reported objective and
 leaves the optimal decisions unchanged.
 
+== Coupled terminal income
+
+For a group of reservoirs with externally supplied continuation income,
+replace their scalar reservoir terms in @eq:objective by
+$W(V_T)-W(V_0)$. Use disjoint groups. At a price level $p$ let
+
+$ W_p(V) = min_k (a_(p k) + sum_i m_(p k i)(V_i - V_(p k i)^"ref")
+  + sum_j d_(p k j) I_j). $
+
+Here $I_j$ is natural inflow in the last week, extrapolated at the
+observed mean rate if the horizon is shorter. Use million cubic metres
+for the volumes in this equation. The duration-weighted electricity
+price over the same interval selects the two adjacent levels. Their
+linear interpolation weights $w_p$ give $W=sum_p w_p W_p$. A single
+level has weight one, as does the nearest level outside the price grid.
+
+For each selected level maximize the weighted contribution of one income
+variable subject to an upper bound for every affine cut at that level.
+At positive weight the variable attains the minimum. Thus the commitment
+and continuous problems represent the same piecewise linear function
+even when different cuts bind at neighboring prices. A single affine
+cut can enter the objective directly. For numerical scaling subtract
+$W_p(V_0)$ first. The absolute change is bounded by the largest sum over
+reservoirs of absolute slope times storage range for any one cut, since
+the minimum cannot change by more than the largest individual change.
+Independent replay evaluates the minima directly.
+
+A reach can use its destination's slope on the initially binding cut
+at each price, averaged with the same weights. The first binding cut
+breaks ties. Reach inventory remains separate from reservoir volume.
+These input conventions follow the
+#link("https://docs.shop.sintef.energy/examples/water-values/water-values")[SHOP water value description].
+
 = Solving the model and checking a schedule
 <sec:solution>
 

@@ -543,6 +543,7 @@ mod tests {
     }
     fn case(rivers: Vec<River>) -> ScheduleCase {
         ScheduleCase {
+            terminal_values: vec![],
             soft_constraints: vec![],
             reserve_groups: vec![],
             flow_requirements: vec![],
