@@ -28,9 +28,9 @@ use pounce_nlp::tnlp::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-/// Mean reservoir level over a hydraulic step whose storage path is
-/// piecewise linear between `vertices`: `head / scale = Σ Δτ · mean level`.
+/// Mean reservoir level over a hydraulic step, in metres.
 pub(crate) struct StorageHeadEquation {
+    pub rule: crate::river::HeadRule,
     pub curve: Arc<crate::StorageCurve>,
     /// Fractional time and affine physical volume (m³), including both endpoints.
     pub vertices: Vec<(f64, LinearForm)>,
@@ -499,12 +499,16 @@ impl From<StorageHeadEquation> for Equation {
                 coefficients: BTreeMap::from([(law.head, -1.)]),
             },
             terms: law
-                .vertices
-                .windows(2)
-                .map(|w| Term {
+                .rule
+                .terms(&law.vertices)
+                .map(|(a, b, weight)| Term {
                     function: PhysicalFunction::StorageMean(law.curve.clone()),
-                    inputs: [w[0].1.clone(), w[1].1.clone(), LinearForm::default()],
-                    weight: (w[1].0 - w[0].0) / law.head_scale,
+                    inputs: [
+                        law.vertices[a].1.clone(),
+                        law.vertices[b].1.clone(),
+                        LinearForm::default(),
+                    ],
+                    weight: weight / law.head_scale,
                 })
                 .collect(),
             bounds: Bounds::new(0., 0.),
@@ -1235,6 +1239,7 @@ mod tests {
         let ai = a.var_id().unwrap().index();
         let bi = b.var_id().unwrap().index();
         let law = StorageHeadEquation {
+            rule: crate::river::HeadRule::Chords,
             curve: Arc::new(crate::StorageCurve::Table(
                 TableCurve::new(vec![0., 1., 3., 4.], vec![10., 12., 20., 21.]).unwrap(),
             )),
@@ -1264,11 +1269,26 @@ mod tests {
             head: head.var_id().unwrap().index(),
             head_scale: 1.,
         };
-        let mut problem = crate::optimization::nlp::prepare(&m, vec![law.into()]).unwrap();
+        // A point evaluation sends the same affine form to both inputs.
+        // Check the mixed second derivatives along that diagonal as well.
+        let polynomial = StorageHeadEquation {
+            curve: Arc::new(crate::StorageCurve::Polynomial {
+                reference_volume: 1.,
+                elevation: 10.,
+                slope: 2.,
+                curvature: 0.3,
+            }),
+            rule: crate::river::HeadRule::Points(vec![1. / 6., 2. / 3., 1. / 6.]),
+            vertices: law.vertices.clone(),
+            head: law.head,
+            head_scale: 1.,
+        };
+        let mut problem =
+            crate::optimization::nlp::prepare(&m, vec![law.into(), polynomial.into()]).unwrap();
         check_derivatives(
             &mut problem,
             &[[0.2, 2.4, 14.], [2.6, 0.4, 14.], [1.2, 2.5, 14.]],
-            &[0.6, 1.3],
+            &[0.6, 1.3, -0.9],
         );
     }
     #[test]

@@ -138,16 +138,18 @@ impl<'m> Network<'_, 'm> {
         let path = &problem.routing.storage_shape[r][t];
         // The affine envelope can be integrated along every storage
         // segment without allocating a separate vertex variable.
-        let mean = path.windows(2).fold(self.zero, |sum, pair| {
-            let fraction = (pair[0].0 + pair[1].0) / 2.;
-            let weight = pair[1].0 - pair[0].0;
-            let a = linear_expression(&pair[0].1, self.columns, self.zero);
-            let b = linear_expression(&pair[1].1, self.columns, self.zero);
-            sum + (self.storage[r][t] * (1. - fraction)
-                + self.storage[r][t + 1] * fraction
-                + (a + b) / (2. * range))
-                * weight
-        });
+        let mean = problem.routing.head_rules[r][t].terms(path).fold(
+            self.zero,
+            |sum, (left, right, weight)| {
+                let fraction = (path[left].0 + path[right].0) / 2.;
+                let a = linear_expression(&path[left].1, self.columns, self.zero);
+                let b = linear_expression(&path[right].1, self.columns, self.zero);
+                sum + (self.storage[r][t] * (1. - fraction)
+                    + self.storage[r][t + 1] * fraction
+                    + (a + b) / (2. * range))
+                    * weight
+            },
+        );
         let midpoint = (interval.min + interval.max) * 0.5;
         let datum = reservoir.level.trial_level(midpoint);
         let center = (midpoint - reservoir.storage.min) / range;

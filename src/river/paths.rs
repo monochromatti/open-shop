@@ -1,7 +1,9 @@
 //! Affine river chains. The operating grid holds the commands; river knots
 //! do not insert hydraulic states or create new control decisions.
 
-use super::{DischargeColumns, ReleaseSeries, Routing, StorageCell, StoragePath, order_times};
+use super::{
+    DischargeColumns, HeadRule, ReleaseSeries, Routing, StorageCell, StoragePath, order_times,
+};
 use crate::{
     Error, RiverTransport, RiverWave, Schedule, ScheduleCase,
     deadline::Deadline,
@@ -170,6 +172,7 @@ pub(super) fn build(
     let mut reservoir = Vec::new();
     let mut reservoir_net = Vec::new();
     let mut storage_shape = Vec::new();
+    let mut head_rules = Vec::new();
     for (r, lake) in system.reservoirs.iter().enumerate() {
         deadline.check()?;
         let inputs: Vec<_> = system
@@ -184,33 +187,30 @@ pub(super) fn build(
             .transpose()?;
         let mut net = Vec::new();
         let mut path = Vec::new();
-        let varying = wave
+        let mut rules = Vec::new();
+        let nodes = wave
             .as_ref()
-            .is_some_and(RiverWave::varies_within_intervals);
+            .filter(|w| w.varies_within_intervals())
+            .map(|w| {
+                // The antiderivative of the arrival gives the storage degree.
+                // Composition with a quadratic level curve doubles it.
+                match lake.level {
+                    crate::StorageCurve::Polynomial { curvature, .. } => super::head::lobatto(
+                        w.storage_degree() * if curvature == 0. { 1 } else { 2 },
+                    ),
+                    crate::StorageCurve::Table(_) => vec![(0.5, 0.), (1., 0.)],
+                }
+            });
         for (t, w) in layout.node(r).grid.windows(2).enumerate() {
             deadline.check()?;
             let [a, b] = [w[0], w[1]];
             let mean = wave.as_ref().map_or_else(LinearForm::default, |wave| {
                 wave.integral(a, b).scaled(1. / (b - a))
             });
-            let mut observations = vec![(0., LinearForm::default())];
-            if let Some(wave) = &wave {
-                let mut left = a;
-                for right in interior_knots(wave, a, b).iter().copied().chain([b]) {
-                    for time in [left + 0.5 * (right - left), right]
-                        .into_iter()
-                        .skip(usize::from(!varying))
-                    {
-                        let f = (time - a) / (b - a);
-                        if observations.last().unwrap().0 < f && f < 1. {
-                            observations.push((f, correction(wave, &mean, a, time)));
-                        }
-                    }
-                    left = right;
-                }
-            }
-            observations.push((1., LinearForm::default()));
+            let (observations, rule) =
+                storage_samples(wave.as_ref(), &mean, a, b, nodes.as_deref());
             path.push(observations);
+            rules.push(rule);
             let mut rate = mean;
             for &i in &outlets {
                 if system.rivers[i].source == lake.name {
@@ -223,6 +223,7 @@ pub(super) fn build(
         reservoir.push(wave);
         reservoir_net.push(net);
         storage_shape.push(path);
+        head_rules.push(rules);
     }
     let paths = RiverPaths {
         release: waves.into_iter().map(Option::unwrap).collect(),
@@ -254,6 +255,7 @@ pub(super) fn build(
         inventory,
         reservoir_net,
         storage_shape,
+        head_rules,
         paths,
     })
 }
@@ -318,6 +320,54 @@ fn correction(wave: &RiverWave, mean: &LinearForm, start: f64, time: f64) -> Lin
     let mut volume = wave.integral(start, time);
     volume.add_scaled(mean, start - time);
     volume.scaled(3600.)
+}
+
+/// Physical observations are shared by the head law and storage limits.
+/// Adjacent arrival pieces contribute to one observation at their common knot.
+fn storage_samples(
+    wave: Option<&RiverWave>,
+    mean: &LinearForm,
+    a: f64,
+    b: f64,
+    nodes: Option<&[(f64, f64)]>,
+) -> (Vec<(f64, LinearForm)>, HeadRule) {
+    let mut samples = vec![(0., LinearForm::default())];
+    let Some(wave) = wave else {
+        samples.push((1., LinearForm::default()));
+        return (samples, HeadRule::Chords);
+    };
+    let nodes = nodes.unwrap_or(&[(1., 0.)]);
+    let mut weights = Vec::new();
+    let mut left = a;
+    for right in interior_knots(wave, a, b).iter().copied().chain([b]) {
+        for &(x, weight) in nodes {
+            let time = if x == 1. {
+                right
+            } else {
+                left + x * (right - left)
+            };
+            let f = (time - a) / (b - a);
+            if samples.last().unwrap().0 < f {
+                let c = if time == b {
+                    LinearForm::default()
+                } else {
+                    correction(wave, mean, a, time)
+                };
+                samples.push((f, c));
+            }
+            if weight > 0. {
+                weights.resize(samples.len(), 0.);
+                weights[samples.len() - 1] += weight * ((right - left) / (b - a));
+            }
+        }
+        left = right;
+    }
+    let rule = if weights.is_empty() {
+        HeadRule::Chords
+    } else {
+        HeadRule::Points(weights)
+    };
+    (samples, rule)
 }
 
 impl RiverPaths {
@@ -454,13 +504,17 @@ impl RiverPaths {
                             }
                         }
                         initial = *values.last().unwrap();
-                        for (j, v) in values.iter_mut().enumerate() {
-                            let f = (l - left + (h - l) * j as f64 / n as f64) / (right - left);
-                            *v -= (1. - f) * va + f * vb;
-                        }
-                        for (x, error) in extrema(&values) {
-                            if error.abs() > cell.interpolation_error.1 {
-                                cell.interpolation_error = (l + x * (h - l), error.abs());
+                        // Extrema apply to every path. Only an integrated chord
+                        // incurs an error from replacing the volume polynomial.
+                        if matches!(routing.head_rules[r][t], HeadRule::Chords) {
+                            for (j, v) in values.iter_mut().enumerate() {
+                                let f = (l - left + (h - l) * j as f64 / n as f64) / (right - left);
+                                *v -= (1. - f) * va + f * vb;
+                            }
+                            for (x, error) in extrema(&values) {
+                                if error.abs() > cell.interpolation_error.1 {
+                                    cell.interpolation_error = (l + x * (h - l), error.abs());
+                                }
                             }
                         }
                         l = h;

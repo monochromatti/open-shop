@@ -17,7 +17,7 @@ use crate::{
 use nalgebra::{Const, DMatrix, DVector, U1};
 use num_dual::{DualNum, DualSVec64};
 
-/// Interval heads integrated over the represented piecewise-linear storage paths.
+/// Interval heads integrated over the represented storage paths.
 pub(crate) fn hydraulic_heads(
     case: &crate::ScheduleCase,
     routing: &Routing,
@@ -35,14 +35,15 @@ pub(crate) fn hydraulic_heads(
                 .windows(2)
                 .enumerate()
                 .map(|(t, v)| {
-                    let vertices: Vec<_> = routing.storage_shape[r][t]
-                        .iter()
-                        .map(|(f, c)| (*f, (1. - f) * v[0] + f * v[1] + c.value(columns)))
-                        .collect();
-                    vertices
-                        .windows(2)
-                        .map(|w| {
-                            (w[1].0 - w[0].0) * reservoir.level.trial_mean_level(w[0].1, w[1].1)
+                    let path = &routing.storage_shape[r][t];
+                    let volume = |i: usize| {
+                        let (f, c) = &path[i];
+                        (1. - f) * v[0] + f * v[1] + c.value(columns)
+                    };
+                    routing.head_rules[r][t]
+                        .terms(path)
+                        .map(|(a, b, weight)| {
+                            weight * reservoir.level.trial_mean_level(volume(a), volume(b))
                         })
                         .sum()
                 })
@@ -371,17 +372,17 @@ impl HydraulicStep<'_, '_> {
                 let after = x[i] * self.scales[i] + reservoir.storage.min;
                 let path = &self.routing.path[i];
                 let mut mean = D::from(0.);
-                for vertices in path.windows(2) {
+                for (left, right, weight) in routing.head_rules[r][t].terms(path) {
                     let volume = |(fraction, correction): &(f64, Affine)| {
                         after * *fraction
                             + self.previous[r] * (1. - fraction)
                             + correction.value(x, &w.transfers)
                     };
-                    let a = volume(&vertices[0]);
-                    let b = volume(&vertices[1]);
+                    let a = volume(&path[left]);
+                    let b = volume(&path[right]);
                     let d = reservoir.level.mean_data(a.re(), b.re());
                     let h = (a - a.re()) * d.gradient[0] + (b - b.re()) * d.gradient[1] + d.value;
-                    mean += h * (vertices[1].0 - vertices[0].0);
+                    mean += h * weight;
                 }
                 w.head[r] = mean;
             }
