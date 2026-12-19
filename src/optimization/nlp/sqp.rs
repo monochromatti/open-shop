@@ -601,6 +601,7 @@ const KINK_VIOLATION: f64 = 5e-3;
 /// Current point `x` with objective `f`, constraint values `g = c(x)`, the
 /// ∞- and 1-norms of the bound and constraint violation, and the constraint
 /// multipliers `λ` of the last accepted step.
+#[derive(Clone)]
 struct Iterate {
     x: Vec<f64>,
     f: f64,
@@ -614,6 +615,15 @@ impl Iterate {
     fn feasible(&self, tolerance: f64) -> bool {
         self.v_inf <= tolerance
     }
+}
+
+/// A revenue step can leave the nonlinear feasible set. Compare the
+/// restored objective with the last feasible point before allowing another
+/// revenue step. The radius belongs to the original revenue model.
+struct Restoration {
+    origin: Iterate,
+    radius: f64,
+    trial_gain: f64,
 }
 
 /// Exact derivatives at `x`: `∇f`, nonzeros of `∇c` and of `∇²L`.
@@ -656,6 +666,7 @@ struct Trial {
 /// Local quadratic model at `x`: convexified reduced Hessian `P`, PIQP
 /// accuracy and quantities that scale the step tests.
 struct LocalModel {
+    restoring: bool,
     hessian: CscMatrix,
     qp: PiqpConfig,
     jac_max: f64,
@@ -722,6 +733,7 @@ pub(crate) fn solve<'a, 'f>(
     };
     let (mut d_l, mut d_u) = (vec![0.0; n], vec![0.0; n]);
     let max_iterations = options.max_iterations.max(0) as usize;
+    let mut restoration: Option<Restoration> = None;
     let status = loop {
         if sqp.iterations >= max_iterations {
             break SolverStatus::IterationLimit;
@@ -729,7 +741,9 @@ pub(crate) fn solve<'a, 'f>(
         if sqp.out_of_time() {
             break SolverStatus::TimeLimit;
         }
-        sqp.start_centering_near_time_limit();
+        if restoration.is_none() {
+            sqp.start_centering_near_time_limit();
+        }
         let iteration_started = Instant::now();
 
         // 1. Exact derivatives at x, with secant curvature on table kinks.
@@ -772,9 +786,24 @@ pub(crate) fn solve<'a, 'f>(
         }
 
         // 4. Convexify the reduced Hessian and take a trust-region step.
-        let mut model = sqp.local_model(&mut reduced, &derivatives);
+        let restoring = restoration.is_some();
+        let mut model = sqp.local_model(&mut reduced, &derivatives, restoring);
+        let origin = (sqp.optimality() && sqp.iterate.feasible(sqp.tolerance))
+            .then(|| (sqp.iterate.clone(), sqp.trust_radius));
         match sqp.trust_region_step(&qp, m, &derivatives, &mut reduced, &mut model)? {
-            Step::Accepted => {}
+            Step::Accepted => {
+                if let Some((origin, radius)) = origin
+                    && !sqp.iterate.feasible(sqp.tolerance)
+                {
+                    restoration = Some(Restoration {
+                        trial_gain: origin.f - sqp.iterate.f,
+                        origin,
+                        radius,
+                    });
+                } else if let Some(step) = restoration.take() {
+                    restoration = sqp.restore_or_reject(step);
+                }
+            }
             Step::Stop(status) => break status,
             Step::Rejected if sqp.iterate.feasible(sqp.tolerance) => {
                 break SolverStatus::Acceptable;
@@ -853,6 +882,35 @@ impl<'a, 'f> Sqp<'a, 'f> {
             },
             structure,
         })
+    }
+
+    /// Normal steps minimize displacement, so their duals and secants do
+    /// not describe the revenue Lagrangian. Keep correcting while there
+    /// is still a gain to restore. Otherwise return to the feasible origin.
+    fn restore_or_reject(&mut self, step: Restoration) -> Option<Restoration> {
+        self.iterate.lambda = None;
+        self.secant.ready = false;
+        let gain = step.origin.f - self.iterate.f;
+        if !self.iterate.feasible(self.tolerance) && gain > 0. {
+            return Some(step);
+        }
+        let ratio = if step.trial_gain > 0. {
+            gain / step.trial_gain
+        } else {
+            0.
+        };
+        if ratio < ARMIJO || !self.iterate.feasible(self.tolerance) {
+            self.iterate = step.origin;
+            self.filter = Filter::new(self.iterate.v_l1, self.iterate.v_inf);
+        }
+        self.trust_radius = if ratio < 0.25 {
+            0.25 * step.radius
+        } else if ratio > 0.75 {
+            (2. * step.radius).min(MAX_TRUST_RADIUS)
+        } else {
+            step.radius
+        };
+        None
     }
 
     fn optimality(&self) -> bool {
@@ -1175,7 +1233,12 @@ impl<'a, 'f> Sqp<'a, 'f> {
     /// takes the minimum-norm step (`P = I`, `g = 0`). Optimization keeps the
     /// exact curvature with a diagonal floor, raised after rejected steps.
     /// The subproblem accuracy tightens near feasibility and convergence.
-    fn local_model(&mut self, reduced: &mut ReducedQp, derivatives: &Derivatives) -> LocalModel {
+    fn local_model(
+        &mut self,
+        reduced: &mut ReducedQp,
+        derivatives: &Derivatives,
+        restoring: bool,
+    ) -> LocalModel {
         let tol = self.tolerance;
         let grad_norm = derivatives
             .grad
@@ -1188,7 +1251,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             .iter()
             .map(|v| v.abs())
             .fold(1.0_f64, f64::max);
-        let hessian = if self.termination == Termination::Feasibility {
+        let hessian = if self.termination == Termination::Feasibility || restoring {
             reduced.g_red.fill(0.0);
             CscMatrix::from_columns_keep_pattern(
                 reduced.n_red,
@@ -1221,6 +1284,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             qp_tol = qp_tol.min(1e-9_f64.min(tol * 0.05));
         }
         LocalModel {
+            restoring,
             hessian,
             qp: PiqpConfig {
                 eps_abs: qp_tol,
@@ -1374,7 +1438,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 && vt_inf <= tol
                 && pred_red > 0.0
                 && act_red >= ARMIJO * pred_red;
-            let accepted = if self.centering.steps_left > 0 {
+            let accepted = if model.restoring || self.centering.steps_left > 0 {
                 vt_inf <= tol
                     || vt_l1 < (1.0 - ARMIJO) * it.v_l1
                     || (vt_l1 <= it.v_l1 + tol && f_new < it.f)
@@ -1745,6 +1809,33 @@ mod tests {
                 "expected strictly positive quadratic form for {s:?}"
             );
         }
+    }
+
+    #[test]
+    fn restore_a_curved_active_limit_before_pricing_the_next_step() {
+        // At the origin the tangent allows x=0.5 at y=0. Restoring y=x²
+        // consumes the entire apparent gain at that step length. The
+        // profitable feasible maximum is x=1/4, y=1/16.
+        let m = Model::new("curved operating limit");
+        variable!(m, 0.0 <= x <= 1.0, initial = 0.0);
+        variable!(m, 0.0 <= y <= 1.0, initial = 0.0);
+        constraint!(m, x.square() <= y);
+        objective!(m, Max, x - 2.0 * y);
+        let point = solve_nlp(
+            prepare(&m, vec![]).unwrap(),
+            &SolveOptions::default(),
+            Termination::Optimality,
+            None,
+        )
+        .unwrap();
+        let u = point.x[x.var_id().unwrap().index()];
+        let cost = point.x[y.var_id().unwrap().index()];
+        assert!(u * u <= cost + 1e-8);
+        assert!(
+            (u - 2. * cost - 0.125).abs() < 1e-6,
+            "{u} {cost} {:?}",
+            point.status
+        );
     }
 
     #[test]
