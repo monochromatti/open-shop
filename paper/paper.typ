@@ -2156,6 +2156,32 @@ pass uses the full level-dependent supports. The projected master can
 therefore finish the search only with a verified trajectory and an
 adequate upper bound on the same grid.
 
+When tightening the bound, retain the level-dependent support and also
+project directly onto commitment and discharge. In this second inequality
+use the larger of the receiving level's lower bound and the plant's
+outlet floor to compute $G_g$. The two constraints cover different
+cases. One captures the effect of drawdown and the other the minimum
+tailwater reference even when the receiving reservoir is low.
+
+A branch may supply just one plant. If that plant is idle,
+the branch carries no water. To use this fact in the same tangent, let
+$c_i = 1 / sqrt(R_i)$ and $C=sum_i c_i$ within a layer. At reference
+flow $x$ the minimum-loss split is $x_i=x c_i / C$. Let $u_i$ be the
+plant state for a branch with a single plant, and one otherwise.
+For $u_i=1$ use the tangent to the convex cubic. For $u_i=0$ both
+sides vanish:
+
+$ R_i F_i^3 >= 3 R_i x_i^2 F_i - 2 R_i x_i^3 u_i. $
+
+Since $R_i x_i^2 = x^2/C^2$, summing preserves the coefficient of $F$.
+Each inactive branch removes $2 x^3 c_i/C^3$ from the layer's upper
+allowance for conversion before scaling by $b$. This inequality also
+holds on convex combinations of commitments. A lossless layer contributes
+zero. We add the projected rows for branching intakes and for plants whose
+outlet floor raises the lower bound. They use the existing plant states
+without any new decision variables. The first cold search retains its
+smaller set of rows.
+
 === Pricing the continuous master before branching
 
 Given a verified trajectory, we can compare its value with a bound

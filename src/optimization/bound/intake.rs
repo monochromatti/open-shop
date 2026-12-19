@@ -8,14 +8,26 @@ use oximo::prelude::*;
 /// Hölder gives sum R_i q_i³ >= R_eq F³ within each parallel layer.
 /// A closed pipe contributes zero conductance and a lossless path
 /// makes its layer resistance zero.
-fn series_resistance(layers: &[Vec<usize>], resistance: impl Fn(usize) -> f64) -> f64 {
-    layers
-        .iter()
-        .map(|layer| {
-            let conductance: f64 = layer.iter().map(|&i| resistance(i).sqrt().recip()).sum();
-            conductance.recip().powi(2)
-        })
-        .sum()
+fn series_resistance(
+    layers: &[Vec<usize>],
+    resistance: impl Fn(usize) -> f64,
+    mut branch_share: impl FnMut(usize, f64),
+) -> f64 {
+    let mut total = 0.;
+    for layer in layers {
+        let conductance = |edge| resistance(edge).sqrt().recip();
+        let sum = layer.iter().copied().map(conductance).sum::<f64>();
+        let equivalent = sum.recip().powi(2);
+        total += equivalent;
+        // At the minimum-loss split the share of flow (and of
+        // dissipation) carried by each branch is proportional to 1/√R.
+        if equivalent.is_finite() && equivalent > 0. {
+            for &edge in layer {
+                branch_share(edge, equivalent * (conductance(edge) / sum));
+            }
+        }
+    }
+    total
 }
 
 /// For z in [-width,0], bound z F - R F³ above by
@@ -264,11 +276,20 @@ impl<'m> Network<'_, 'm> {
     ) {
         let topology = &problem.data.topology;
         let nr = problem.case().system.reservoirs.len();
+        let trees = intakes(problem);
+        // A branch supplying just one plant has zero flow when that plant is off.
+        let mut branch_plant = vec![None; topology.tunnel_nodes.len()];
+        for tree in &trees {
+            let plant = topology.unit_plants[tree.units[0]];
+            if tree.units.iter().all(|&g| topology.unit_plants[g] == plant) {
+                branch_plant[tree.root] = Some(plant);
+            }
+        }
         for Intake {
             root: e,
             units,
             layers,
-        } in intakes(problem)
+        } in trees
         {
             // In cold search project every intake onto its reachable gross
             // head ceiling. The resulting loss supports are local in time.
@@ -277,14 +298,23 @@ impl<'m> Network<'_, 'm> {
             let source = topology.tunnel_nodes[e].0;
             for (t, &j) in problem.mesh.interval.iter().enumerate() {
                 let tunnel = &problem.data.operating.tunnels[e][j];
-                let resistance = series_resistance(&layers, |edge| {
-                    problem.data.operating.tunnels[edge][j]
-                        .positions
-                        .iter()
-                        .filter(|p| p.opening > 0.)
-                        .map(|p| p.resistance)
-                        .fold(f64::INFINITY, f64::min)
-                });
+                let mut idle_resistance = self.zero;
+                let resistance = series_resistance(
+                    &layers,
+                    |edge| {
+                        problem.data.operating.tunnels[edge][j]
+                            .positions
+                            .iter()
+                            .filter(|p| p.opening > 0.)
+                            .map(|p| p.resistance)
+                            .fold(f64::INFINITY, f64::min)
+                    },
+                    |edge, share| {
+                        if use_levels && let Some(p) = branch_plant[edge] {
+                            idle_resistance = idle_resistance + (1. - self.plant_on[p][j]) * share;
+                        }
+                    },
+                );
                 if !resistance.is_finite() || resistance <= 0. {
                     continue;
                 }
@@ -297,12 +327,23 @@ impl<'m> Network<'_, 'm> {
                 }
                 let mut excess = self.zero;
                 let mut discharge = self.zero;
+                let mut floor_loss = self.zero;
+                let mut floor_binds = false;
                 let mut min_slack = f64::INFINITY;
                 for &g in &units {
                     let line = conversion[g][t].unwrap();
                     discharge = discharge + self.flow[g][t];
                     let outlet = topology.unit_nodes[g].1;
-                    let gross = domains[t][source].max - domains[t][outlet].min;
+                    let lower = domains[t][outlet].min;
+                    if use_levels
+                        && let Some(floor) =
+                            problem.case().system.plants[topology.unit_plants[g]].outlet_head_floor
+                        && floor > lower
+                    {
+                        floor_binds = true;
+                        floor_loss = floor_loss + self.flow[g][t] * (slope * (floor - lower));
+                    }
+                    let gross = domains[t][source].max - lower;
                     min_slack = min_slack.min(gross - line.head);
                     excess = excess + self.power[g][t]
                         - self.flow[g][t] * (line.peak + slope * (gross - line.head));
@@ -339,10 +380,16 @@ impl<'m> Network<'_, 'm> {
                     if 3. * loss + width <= min_slack {
                         continue;
                     }
-                    constraint!(
-                        model,
-                        excess + (discharge * 3. - 2. * x) * (slope * loss) <= z * (slope * chord)
-                    );
+                    let tangent = excess + (discharge * 3. - 2. * x) * (slope * loss);
+                    constraint!(model, tangent <= z * (slope * chord));
+                    // At fixed gross head the cubic tangent also prices commitment.
+                    // An idle branch contributes neither flow nor the intercept
+                    // 2 Rᵢ xᵢ³ at the minimum-loss split. Keep this projection
+                    // separate from the chord in the variable level above.
+                    if use_levels && (floor_binds || layers.len() > 1) {
+                        let idle_loss = idle_resistance * (2. * slope * x * x * x);
+                        constraint!(model, tangent + floor_loss + idle_loss <= 0.);
+                    }
                 }
             }
         }
@@ -355,7 +402,14 @@ mod tests {
 
     #[test]
     fn shared_loss_supports_cover_head_and_discharge_together() {
-        let resistance = series_resistance(&[vec![0], vec![1, 2]], |i| [0.05, 0.2, 0.05][i]);
+        let mut shares = [0.; 3];
+        let resistance = series_resistance(
+            &[vec![0], vec![1, 2]],
+            |i| [0.05, 0.2, 0.05][i],
+            |i, r| shares[i] = r,
+        );
+        assert!((shares.iter().sum::<f64>() - resistance).abs() < 1e-14);
+        assert!((shares[2] - 2. * shares[1]).abs() < 1e-14);
         // At 1:2 splitting, the parallel branches have equal head loss.
         assert!((resistance * 144. - 10.4).abs() < 1e-12);
         for x in [0.5, 4., 12.] {
