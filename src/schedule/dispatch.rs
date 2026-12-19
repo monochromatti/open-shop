@@ -22,14 +22,14 @@ impl PreparedProblem<'_> {
         controls: &crate::Controls,
         options: &SolveOptions,
     ) -> Result<Schedule, Error> {
-        self.refine_until(controls, options, &|_| false)
+        self.refine_until(controls, options, &mut |_| false)
     }
 
     pub(super) fn refine_until(
         &self,
         controls: &crate::Controls,
         options: &SolveOptions,
-        stop: &dyn Fn(&Schedule) -> bool,
+        stop: &mut dyn FnMut(&Schedule) -> bool,
     ) -> Result<Schedule, Error> {
         options.validate()?;
         let started = Instant::now();
@@ -99,7 +99,7 @@ impl PreparedProblem<'_> {
         options: &SolveOptions,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
-        self.dispatch_until(controls, start, options, deadline, &|_| false)
+        self.dispatch_until(controls, start, options, deadline, &mut |_| false)
     }
 
     fn dispatch_until(
@@ -108,7 +108,7 @@ impl PreparedProblem<'_> {
         start: Option<&Proposal>,
         options: &SolveOptions,
         deadline: Deadline,
-        stop: &dyn Fn(&Schedule) -> bool,
+        stop: &mut dyn FnMut(&Schedule) -> bool,
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
         // Start optimization on a smaller mesh by merging adjacent hydraulic

@@ -315,6 +315,45 @@ fn parallel_case() -> ScheduleCase {
 }
 
 #[test]
+fn single_penstock_bound_covers_drawdown_after_cold_projection() {
+    let mut case = penstock_case();
+    let lake = &mut case.system.reservoirs[0];
+    lake.storage.max = lake.initial_storage;
+    lake.level = StorageCurve::Polynomial {
+        reference_volume: lake.initial_storage,
+        elevation: 100.,
+        slope: 1e-4,
+        curvature: 0.,
+    };
+    case.system.units[0].head.min = 40.;
+    let curve = TableCurve::new(vec![0., 10.], vec![0.9, 0.9]).unwrap();
+    case.system.units[0].efficiency = Efficiency::Table(
+        TurbineTable::new(
+            vec![40., 100.],
+            vec![curve; 2],
+            vec![Bounds::new(0., 10.); 2],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    // Net head is 100 - 0.18 q - 0.2 q². The derivative of q times
+    // this head is positive throughout [0,10], even at full discharge.
+    let exact = 100. * 0.00981 * 0.9 * 10. * (100. - 1.8 - 20.);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions::default();
+    for _ in 0..2 {
+        let result = problem.solve_with_gap(&options, 0.05).unwrap();
+        assert!(result.bound.upper_bound >= exact - 1e-4);
+        assert!((result.schedule.objective - exact).abs() < 1e-3);
+        assert_eq!(result.schedule.grid, result.bound.hydraulic_grid);
+        let (fine, error) = problem
+            .validate_replay(&result.schedule, &options.time_accuracy)
+            .unwrap();
+        assert!(fine.validation.feasible && error.converged());
+    }
+}
+
+#[test]
 fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
     let mut case = parallel_case();
     case.system.reservoirs[0].storage.max = 5e5;
