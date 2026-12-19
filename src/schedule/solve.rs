@@ -140,7 +140,7 @@ struct Search {
     best: Option<Schedule>,
     last: Option<Schedule>,
     dispatch_error: Option<Error>,
-    /// The incumbent has already had a full continuous refinement.
+    /// Dispatch has already optimized from the incumbent’s physical controls.
     refined: bool,
 }
 
@@ -425,13 +425,18 @@ impl PreparedProblem<'_> {
                 Err(error) => return Err(error),
             };
             if result.validation.feasible {
+                // When the proposed discrete decisions match the saved plan,
+                // dispatch already started from that plan's physical controls.
+                // Repeating the same refinement would consume the final budget.
+                let from_incumbent = best.is_some() && physical_start.is_some();
                 if best
                     .as_ref()
                     .is_some_and(|s| result.objective <= s.objective)
                 {
+                    refined |= from_incumbent;
                     break;
                 }
-                refined = false;
+                refined = from_incumbent;
                 best = Some(result.clone());
                 proposals.clear();
             } else {
