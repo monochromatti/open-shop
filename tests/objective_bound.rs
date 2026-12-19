@@ -379,6 +379,27 @@ fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
 }
 
 #[test]
+fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
+    let mut case = parallel_case();
+    case.system.tunnels[0].loss_factor = 0.;
+    case.system.tunnels[2].capacity = 12.;
+    case.system.plants[1].outlet_head_floor = Some(5.);
+    case.commitment.insert("One".into(), vec![false]);
+    // The lossless supply can deliver 12. At that reference flow the
+    // minimum-loss split is (4, 8). The left plant is off, so only the
+    // tangent for the right branch contributes, exactly at its optimum.
+    let exact = 100. * 0.00981 * 0.9 * 8. * (100. - 5. - 0.05 * 8. * 8.);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let result = problem
+        .solve_with_gap(&SolveOptions::default(), 1e-5)
+        .unwrap();
+    assert!(result.bound.coupled_upper_bound.is_none());
+    assert!(result.schedule.validation.feasible);
+    assert!((result.schedule.objective - exact).abs() < 1e-4);
+    assert!((result.bound.upper_bound - exact).abs() < 1e-4);
+}
+
+#[test]
 fn parallel_penstocks_enclose_the_analytic_optimum() {
     let case = parallel_case();
     let mut problem = SchedulingProblem::new(&case).unwrap();
