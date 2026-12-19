@@ -1795,6 +1795,21 @@ violations before the new local derivatives become available. The filter
 governs iterates only. The original physical limits govern acceptance of
 a schedule.
 
+If an economic step leaves a feasible iterate, keep its feasible origin
+until the nonlinear equations and limits have been restored. For each
+correction, linearize again at the trial point and minimize the squared
+norm of the remaining step coordinates with the same elastic constraints.
+Discard correction multipliers before pricing the next economic step.
+They describe a distance objective.
+
+For trial revenue gain $a > 0$ and restored gain $b$, measure the fraction
+$b/a$ retained after correction. Return to the origin if the gain vanishes
+before feasibility or the restored fraction falls below the sufficient
+decrease threshold. Contract the original radius by a factor of four for
+a fraction below one quarter and double it, subject to the radius cap,
+above three quarters. The ratio concerns the trial and restored revenues,
+so it differs from the model agreement test within an individual SQP step.
+
 Check the resulting controls by reconstruction and finer replay. After a
 verified checkpoint, continue with revenue derivatives unless the requested
 gap has already been met on the bound grid. Coordinating feasibility restoration and
