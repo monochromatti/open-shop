@@ -45,6 +45,7 @@ fn case(receiving: f64, plant: Plant) -> ScheduleCase {
         u
     };
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],

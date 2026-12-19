@@ -18,6 +18,7 @@ fn lake() -> Reservoir {
 fn case() -> ScheduleCase {
     let e = Tunnel::new("Link", "Lake", "Sea", 10., 5.);
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],

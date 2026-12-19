@@ -95,6 +95,63 @@ Use zero downstream value when the conversion already covers the full path.
 the effective river release minima and penalty coefficients for each operating
 interval, and the time factor for converting their deviations into a cost.
 
+### Coupled terminal water values
+
+Use `ScheduleCase::terminal_values` to supply an external continuation value
+for a group of reservoirs. The group replaces their scalar `water_value`
+terms. Other reservoirs keep their scalar values. The default is an empty
+list. Rust callers can initialize a case with `ScheduleCase::new`.
+
+The following JSON fragment gives a reservoir a marginal value of 0.04
+currency/m³ below 482,000 m³ and 0.01 above it. Both cuts give 10,000 at
+that volume.
+
+```json
+{
+  "terminal_values": [{
+    "name": "valley",
+    "slices": [{
+      "cuts": [
+        {"rhs": 10000, "storage": {"Lake": {"reference_mm3": 0.482, "value_per_mm3": 40000}}},
+        {"rhs": 10000, "storage": {"Lake": {"reference_mm3": 0.482, "value_per_mm3": 10000}}}
+      ]
+    }]
+  }]
+}
+```
+
+For a joint value, include every participating reservoir in each cut's
+`storage` map. Set absent slopes explicitly to zero. Groups must be disjoint.
+Convert inputs to [SHOP's cut table conventions](https://docs.shop.sintef.energy/examples/water-values/water-values)
+before loading JSON. OpenSHOP accepts normalized tables. It does not parse
+native ProdRisk files. Use the income sign for `rhs` and actual volumes in
+million cubic metres for `reference_mm3`. Omit references already included
+in the constant. Storage in the rest of the case remains in m³.
+
+For price dependence, set `price` in currency/MWh on every slice in
+strictly increasing order. OpenSHOP computes a duration-weighted mean
+over the last 168 hours, or the whole horizon when shorter. It interpolates
+the two neighboring minimum incomes. Each can have a different binding cut
+and number of cuts. Outside the price grid the nearest slice applies.
+
+An optional `inflow_per_mm3` map on a cut multiplies each named reservoir's
+natural inflow volume for the final week. A shorter horizon is scaled to
+168 hours. To represent one inflow series shared by several reservoirs,
+assign its coefficient to each connected reservoir. Include any inflow
+reference adjustment in `rhs`.
+
+Add `"transit_to": {"Reach": "Lake"}` to a group to value changes in the
+reach's inventory using the price-weighted slope for Lake at initial storage.
+This replaces the reach's scalar value. Supply the eventual destination
+explicitly, including for multi-reach paths. Unlisted rivers retain their
+own `water_value` in currency/m³.
+
+`schedule.terminal_income` reports absolute end income, change from the
+initial state, and each selected slice's price, weight and zero-based binding
+cut index. Ties use the first minimum. Only the change enters
+`reservoir_value` and the optimization gap. A common additive income offset
+therefore leaves both the schedule objective and gap unchanged.
+
 ## Objective bounds
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs

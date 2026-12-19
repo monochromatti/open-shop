@@ -1,6 +1,6 @@
 //! Monetary accounting in the case's currency and physical units.
 
-use crate::{Error, ScheduleCase};
+use crate::Error;
 use serde::{Deserialize, Serialize};
 
 /// Electrical energy in MWh per m³ at a supplied reference net head and
@@ -46,6 +46,9 @@ pub fn volume_water_value(
 /// revenue. Inventory values measure changes over the scheduling horizon.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ObjectiveComponents {
+    /// The changes for these groups are included in reservoir_value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_income: Vec<crate::TerminalIncome>,
     /// Generation revenue less the cost of electricity used for pumping.
     pub energy_revenue: f64,
     pub reservoir_value: f64,
@@ -85,15 +88,14 @@ impl ObjectiveComponents {
 /// It removes the large, physically redundant storage-range gradient from the
 /// numerical objective; internal transfers carry differences in water value.
 pub(crate) fn water_value_change(
-    case: &ScheduleCase,
     topology: &crate::model::Topology,
     routing: &crate::river::Routing,
     operating: &crate::operation::data::OperatingData,
     layout: &crate::model::time_layout::HydraulicLayout,
+    terminal: &crate::terminal::TerminalValues,
 ) -> crate::numerics::LinearForm {
-    let s = &case.system;
     let mut value = crate::numerics::LinearForm::default();
-    for (r, reservoir) in s.reservoirs.iter().enumerate() {
+    for (r, &price) in terminal.linear.iter().enumerate() {
         let mesh = layout.node(r);
         for t in 0..mesh.dt.len() {
             let mut net = routing.reservoir_net[r][t].clone();
@@ -112,12 +114,12 @@ pub(crate) fn water_value_change(
                     )
                     .or_default() += sign;
             }
-            value.add_scaled(&net, 3600. * mesh.dt[t] * reservoir.water_value);
+            value.add_scaled(&net, 3600. * mesh.dt[t] * price);
         }
     }
-    for (r, river) in s.rivers.iter().enumerate() {
-        value.add_scaled(routing.inventory[r].last().unwrap(), river.water_value);
-        value.add_scaled(&routing.inventory[r][0], -river.water_value);
+    for (r, &price) in terminal.transit.iter().enumerate() {
+        value.add_scaled(routing.inventory[r].last().unwrap(), price);
+        value.add_scaled(&routing.inventory[r][0], -price);
     }
     value
 }

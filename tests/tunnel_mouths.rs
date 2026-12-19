@@ -27,6 +27,7 @@ fn mouth(elevation: f64, weir_coefficient: f64) -> Option<TunnelMouth> {
 /// A from `a` m to B at `b` m through an open tunnel with resistance 5 s²/m⁵.
 fn case(a: Reservoir, b: Reservoir, hours: usize) -> ScheduleCase {
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],

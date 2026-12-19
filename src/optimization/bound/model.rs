@@ -110,7 +110,7 @@ impl PreparedProblem<'_> {
                 constraint!(model, storage >= (bounds.min - domain.min) / scale);
                 constraint!(model, storage <= (bounds.max - domain.min) / scale);
             })?;
-        let mut value = linear_expression(&self.water_value, &master.columns, master.zero);
+        let mut value = master.inventory_value(self, &model)?;
         for (g, unit) in self.case().system.units.iter().enumerate() {
             for (t, &j) in self.mesh.interval.iter().enumerate() {
                 let flow = self.data.operating.units[g][j].flow;
@@ -167,7 +167,7 @@ impl PreparedProblem<'_> {
         let mut value = generation.energy + generation.value;
         let (zero, columns) = (master.zero, &master.columns);
         self.observations.constrain(&model, columns, zero);
-        value = value + linear_expression(&self.water_value, columns, zero);
+        value = value + master.inventory_value(self, &model)?;
         value = value - self.observations.cost(&model, columns, zero, None)?;
         let rows = hydraulics::MasterRows::new(self, &master);
         let network = hydraulics::Network::new(&rows, &master, &generation, &storage_domains);

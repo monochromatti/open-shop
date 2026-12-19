@@ -35,6 +35,7 @@ fn river(source: &str, target: &str, law: RiverLaw) -> River {
 }
 fn case(reservoirs: Vec<Reservoir>, r: River) -> ScheduleCase {
     ScheduleCase {
+        terminal_values: vec![],
         system: HydroSystem {
             reservoirs,
             boundaries: vec![Boundary {

@@ -224,11 +224,13 @@ pub(crate) fn evaluate(
         &schedule,
         &values,
         operating,
+        &problem.data.terminal,
         release_cost,
         penalty_cost,
     );
     schedule.gate_adjustment_cost = objective.gate_adjustment_cost;
     schedule.objective = objective.total();
+    schedule.terminal_income = objective.terminal_income;
     schedule.validation = validate(problem, &schedule, &values, tolerance);
     schedule.validation.operating_limits = schedule
         .validation
@@ -314,6 +316,7 @@ impl PreparedProblem<'_> {
             schedule,
             &values,
             &self.data.operating,
+            &self.data.terminal,
             release_penalty_cost,
             soft_penalty_cost,
         );
@@ -360,6 +363,7 @@ fn objective_components(
     schedule: &Schedule,
     values: &OperatingValues,
     operating: &crate::operation::data::OperatingData,
+    terminal: &crate::terminal::TerminalValues,
     release_penalty_cost: f64,
     soft_penalty_cost: f64,
 ) -> ObjectiveComponents {
@@ -405,12 +409,21 @@ fn objective_components(
             }
             prior = Some(release);
         }
-        result.transit_value += river.water_value
+        result.transit_value += terminal.transit[r]
             * (*schedule.river_storage[r].last().unwrap() - schedule.river_storage[r][0]);
     }
     for (r, reservoir) in case.system.reservoirs.iter().enumerate() {
+        if terminal.grouped[r] {
+            continue;
+        }
         result.reservoir_value += reservoir.water_value
             * (values.storage[r][case.prices.len()] - reservoir.initial_storage);
+    }
+    result.terminal_income = terminal.evaluate(|r| {
+        values.storage[r][case.prices.len()] - case.system.reservoirs[r].initial_storage
+    });
+    for group in &result.terminal_income {
+        result.reservoir_value += group.change;
     }
     result
 }
@@ -1119,6 +1132,7 @@ impl PreparedProblem<'_> {
             soft_penalty_cost: 0.,
             release_shortfall_volume: vec![],
             release_penalty_cost: 0.,
+            terminal_income: Vec::new(),
             objective: 0.,
             solver_status: None,
             iterations: trajectory.iterations,
@@ -1188,6 +1202,7 @@ mod tests {
             },
         };
         let case = ScheduleCase {
+            terminal_values: vec![],
             system: HydroSystem {
                 reservoirs: vec![reservoir("Upper", 100.), reservoir("Lower", 20.)],
                 plants: vec![Plant::new("Station", "Upper", "Lower")],
@@ -1278,6 +1293,7 @@ mod tests {
     #[test]
     fn conserved_flux_value_matches_terminal_storage_and_historical_river_inventory() {
         let case = ScheduleCase {
+            terminal_values: vec![],
             system: HydroSystem {
                 reservoirs: vec![Reservoir {
                     name: "Lake".into(),

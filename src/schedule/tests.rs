@@ -11,6 +11,7 @@ fn solve(case: &ScheduleCase, options: &SolveOptions) -> Result<Schedule, Error>
 
 fn reservoir_case() -> ScheduleCase {
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![],

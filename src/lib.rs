@@ -6,6 +6,10 @@
 
 mod deadline;
 mod economics;
+mod terminal;
+pub use terminal::{
+    BindingCut, PriceSlice, StorageCoefficient, TerminalIncome, TerminalValueGroup, WaterValueCut,
+};
 mod hydraulics;
 mod model;
 mod numerics;

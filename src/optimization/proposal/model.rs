@@ -158,7 +158,7 @@ impl<'m> ProposalModel<'m> {
             f.hint(&point.controls, &master.on, &position, &river_state)?;
         }
         revenue = revenue - f.gate_movement(&gates.opening);
-        revenue = revenue + linear_expression(&problem.water_value, columns, f.zero);
+        revenue = revenue + master.inventory_value(problem, m)?;
         revenue = revenue - problem.observations.cost(m, columns, f.zero, None)?;
         revenue = revenue - river_transition_cost;
         objective!(m, Max, revenue / OBJECTIVE_SCALE);

@@ -54,6 +54,9 @@ pub struct Schedule {
     pub release_penalty_cost: f64,
     #[serde(default)]
     pub reserves: Option<crate::ReserveSchedule>,
+    /// Absolute terminal income and active cuts, by input group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_income: Vec<crate::TerminalIncome>,
     pub objective: f64,
     /// How the nonlinear dispatch stopped; `None` for pure reconstruction.
     pub solver_status: Option<crate::SolverStatus>,

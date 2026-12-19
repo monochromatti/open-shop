@@ -45,6 +45,7 @@ fn routes(grid: Vec<f64>, cost_a: f64, cost_b: f64) -> ScheduleCase {
     gauge.min_flow = 5.;
     let n = grid.len() - 1;
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![],
         reserve_groups: vec![],
         flow_requirements: vec![gauge],
@@ -114,6 +115,7 @@ fn closed_tunnel(allowance: f64) -> ScheduleCase {
     let mut gauge = FlowRequirement::new("Tunnel flow");
     gauge.tunnels = vec!["Link".into()];
     ScheduleCase {
+        terminal_values: vec![],
         soft_constraints: vec![SoftConstraint {
             name: "Tunnel minimum".into(),
             target: SoftTarget::ObservedFlow {

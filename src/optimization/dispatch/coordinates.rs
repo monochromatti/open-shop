@@ -235,6 +235,7 @@ impl DispatchVariables {
             soft_penalty_cost: 0.,
             release_shortfall_volume: vec![],
             release_penalty_cost: 0.,
+            terminal_income: Vec::new(),
             objective: 0.,
             solver_status: None,
             iterations: 0,

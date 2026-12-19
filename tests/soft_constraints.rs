@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 fn case() -> ScheduleCase {
     ScheduleCase {
+        terminal_values: vec![],
         system: HydroSystem {
             reservoirs: vec![Reservoir {
                 name: "Lake".into(),

@@ -237,6 +237,19 @@ pub(crate) fn build_dispatch(
         &units,
     );
     revenue = revenue + nlp::linear_expression(&problem.water_value, &columns, zero);
+    if problem.data.terminal.has_envelopes() {
+        revenue = revenue
+            + problem.data.terminal.income(
+                &m,
+                zero,
+                |r| *volumes[r].last().unwrap() - s.reservoirs[r].initial_storage,
+                |r| {
+                    f.start.map_or(0., |p| {
+                        *p.storage[r].last().unwrap() - s.reservoirs[r].initial_storage
+                    })
+                },
+            )?;
+    }
     revenue = revenue
         - problem.observations.cost(
             &m,
