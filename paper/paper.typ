@@ -1280,8 +1280,22 @@ inflow income excluded. At the supplied feasible point let $A$ collect the
 equality gradients, including the rows fixing $u$, and let $G$ collect
 outward gradients of binding inequalities and variable bounds.
 
-Linear programming duality gives the largest first-order improvement
-within a unit box,
+An interior discharge knot in a linear efficiency table needs two
+slopes. Let $a_-$ and $a_+$ denote the slopes from the left and right,
+interpolated in head as in @eq:headwiseefficiency. The contribution from
+a change $d_q$ in discharge is
+$
+  a_+ d_q + (a_- - a_+) min(d_q, 0).
+$
+All hydraulic cells sharing a discharge decision must take the same
+side of the knot. We introduce one variable $w$ per such decision,
+substitute it for $min(d_q,0)$ throughout, and impose $w<=0$ and
+$w<=d_q$. This relaxation contains every physical first-order direction.
+It uses two linear inequalities per knot regardless of how many cells
+share the decision.
+
+With these extra columns and rows included when needed, linear programming
+duality gives the largest improvement in the resulting unit box,
 $
   - min_(A d = 0, G d <= 0, norm(d)_infinity <= 1)
     nabla f^top d
@@ -1294,6 +1308,9 @@ of $d$. For example, if $d_2 = 100 d_1$, eliminating $d_2$ leaves
 $abs(d_1) <= 0.01$. Dropping that bound would overstate the available
 improvement by a factor of 100 for an objective proportional to $d_1$.
 We evaluate the residual after recovering the original multipliers.
+At a discharge knot it bounds first-order improvement from above, since
+$abs(min(d_q,0)) <= abs(d_q)$ and every physical direction in the box
+remains admissible.
 
 A nearly binding limit with slack $s_j$
 can carry a large multiplier. We withhold prices if this residual or
@@ -1309,9 +1326,14 @@ units per unit rate to currency per cubic metre.
 
 At a kink, multipliers can be nonunique. Removing the unit box and
 setting the rate equation's right side to $+1$ and $-1$ in turn yields
-the lower and upper supporting prices. We check complementary slackness
-for each. Under local regularity these estimate the gain from addition
-and loss from removal at fixed commitment. Neither enters search pruning.
+the lower and upper supporting prices. For each direction we check
+stationarity and complementary slackness. At discharge knots we also
+replace $w$ by $min(d_q,0)$ in the computed direction and recheck all
+active rows. If the direction is feasible and its objective agrees with
+the dual bound, it attains that bound on the original directional graph.
+Otherwise we withhold the directional result. Under local regularity
+these prices estimate the gain from addition and loss from removal at
+fixed commitment. Neither enters search pruning.
 
 = Solving the model and checking a schedule
 <sec:solution>

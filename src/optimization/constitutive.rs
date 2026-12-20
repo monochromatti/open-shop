@@ -124,6 +124,29 @@ impl PhysicalFunction {
             _ => self.data(x).gradient,
         }
     }
+    /// Coefficient of min(dq, 0) missing from the right Jacobian.
+    fn discharge_kink(&self, [q, h, p]: [f64; 3]) -> f64 {
+        use crate::hydraulics::machine::{generator_efficiency, motor_efficiency};
+        let (Self::Production(u) | Self::ShaftPower(u) | Self::Efficiency(u)) = self else {
+            return 0.;
+        };
+        let crate::Efficiency::Table(table) = &u.efficiency else {
+            return 0.;
+        };
+        if u.pump_characteristic.is_some() {
+            return 0.;
+        }
+        let jump = table.slope_drop(q, h);
+        match self {
+            Self::Efficiency(_) => jump,
+            Self::Production(_) if u.mode == crate::UnitMode::Pump => {
+                -p * motor_efficiency(u, p) * jump
+            }
+            Self::Production(_) => q * h * 0.00981 * generator_efficiency(u, p) * jump,
+            _ => q * h * 0.00981 * jump,
+        }
+    }
+
     fn is_linear(&self) -> bool {
         matches!(self,Self::StorageMean(c) if matches!(&**c,crate::StorageCurve::Polynomial{curvature,..} if *curvature==0.))
     }
@@ -685,6 +708,39 @@ impl Nlp {
             reduction_hints: None,
         })
     }
+    /// Nonzero one-sided discharge corrections by constraint and flow variable.
+    pub(crate) fn discharge_kinks(
+        &self,
+        x: &[f64],
+    ) -> Result<BTreeMap<usize, BTreeMap<usize, f64>>, Error> {
+        let mut rows = BTreeMap::<usize, BTreeMap<usize, f64>>::new();
+        for (i, eq) in self.equations.iter().enumerate() {
+            for term in &eq.terms {
+                let jump = term
+                    .function
+                    .discharge_kink(term.inputs.each_ref().map(|v| v.value(x)));
+                if jump != 0. {
+                    // Machine discharges are positive multiples of individual
+                    // flow variables. A held flow can occur in several cells.
+                    let [(column, scale)] = term.inputs[0].coefficients.as_slice() else {
+                        return Err(Error::Model(
+                            "expected a single turbine flow coordinate".into(),
+                        ));
+                    };
+                    if *scale <= 0. || !jump.is_finite() {
+                        return Err(Error::Model("invalid turbine slope correction".into()));
+                    }
+                    *rows
+                        .entry(self.base_info.m as usize + i)
+                        .or_default()
+                        .entry(*column)
+                        .or_default() += term.weight * scale * jump;
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     pub(crate) fn set_reduction_hints(
         &mut self,
         hints: crate::optimization::nlp::reduce::ReductionHints,

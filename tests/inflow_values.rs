@@ -76,6 +76,10 @@ fn check(case: &ScheduleCase, hour: usize, left: f64, right: f64) {
     assert!((right - 1e-7..=left + 1e-7).contains(&price));
     assert!(values.directions(0, case.prices.len()).is_err());
     assert!((loss - left).abs() < 1e-7 && (gain - right).abs() < 1e-7);
+    check_secants(case, hour, base, left, right);
+}
+
+fn check_secants(case: &ScheduleCase, hour: usize, base: f64, left: f64, right: f64) {
     for (direction, expected) in [(-1., left), (1., right)] {
         let slopes = [100., 10., 1.].map(|size| {
             let mut shifted = case.clone();
@@ -284,4 +288,64 @@ fn full_reservoir_at_spill_crest_cannot_generate_from_negative_spill() {
     // turbine passes the inflow at 110 m of head in both directions.
     let value = 100. * POWER * 110. / 3600.;
     check(&case, 0, value, value);
+}
+
+fn turbine_knot() -> (ScheduleCase, Controls) {
+    let mut case = lake(100_000., &[5.], &[100.]);
+    case.terminal_values.clear();
+    case.system.reservoirs[0].water_value = 0.05;
+    case.system.rivers[0].gate = Bounds::new(0., 0.);
+    let curve = TableCurve::new(vec![0., 5., 10.], vec![0.8, 0.9, 0.9]).unwrap();
+    case.system.units[0].efficiency = Efficiency::Table(
+        TurbineTable::new(
+            vec![80., 120.],
+            vec![curve; 2],
+            vec![Bounds::new(0., 10.); 2],
+            TurbineOptions::default(),
+        )
+        .unwrap(),
+    );
+    let mut controls = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .controls()
+        .unwrap();
+    // Supply the exact breakpoint independently of dispatch rounding.
+    controls.unit_flow[0][0] = 5.;
+    (case, controls)
+}
+
+#[test]
+fn marginal_generation_uses_the_correct_side_of_a_turbine_knot() {
+    let (case, controls) = turbine_knot();
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let base = problem.reconstruct(&controls).unwrap();
+    assert!(base.validation.feasible);
+    let values = problem
+        .inflow_values(&base, &SolveOptions::default())
+        .unwrap();
+    let (loss, gain) = values.directions(0, 0).unwrap();
+    // d(qη)/dq = η + qη′. The slope of η drops from 0.02 to zero.
+    let factor = 100. * 0.00981 * 110. / 3600.;
+    assert!((loss - factor).abs() < 1e-8, "{loss}");
+    assert!((gain - 0.9 * factor).abs() < 1e-8, "{gain}");
+    assert!((gain - 1e-8..=loss + 1e-8).contains(&values.prices().unwrap()[0][0]));
+    check_secants(&case, 0, base.objective, loss, gain);
+}
+
+#[test]
+fn a_direction_cannot_discard_power_to_slip_past_a_limit() {
+    let (mut case, controls) = turbine_knot();
+    // At full storage with the spill gate closed, more water forces
+    // more generation. Only the relaxed graph can hold output fixed.
+    case.system.units[0].power.max = POWER * 5. * 110.;
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let base = problem.reconstruct(&controls).unwrap();
+    assert!(base.validation.feasible);
+    let values = problem
+        .inflow_values(&base, &SolveOptions::default())
+        .unwrap();
+    assert!(values.prices().is_some());
+    assert!(values.directions(0, 0).is_err());
 }

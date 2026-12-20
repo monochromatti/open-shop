@@ -194,7 +194,17 @@ if its multiplier is large. The complementarity residual sums the absolute
 products of the multipliers and the original slacks, in thousands of
 currency units. If either residual exceeds `options.tolerance`, `prices()`
 returns `None` and directional queries fail. Each directional solve also
-checks its own multipliers for complementary slackness.
+checks its own stationarity and complementary slackness.
+
+At an interior discharge knot of a linearly interpolated turbine efficiency
+curve, the marginal output for decreasing flow can differ from that for
+increasing flow. The pricing program bounds both possibilities. This can
+overstate the stationarity residual. Before reporting a directional value,
+OpenSHOP checks that the flow changes use the correct slopes and still
+attain the predicted gain. If this check fails, `directions` returns an error.
+This treatment concerns exact discharge knots. Nearby points use their
+current segment, and other table coordinates retain their usual derivatives.
+
 An infeasible linearization or failed numerical solve returns an error.
 These checks apply to the entire dispatch. They cannot establish local
 uniqueness, global optimality or accuracy across changes in commitment.
