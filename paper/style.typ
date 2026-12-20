@@ -5,7 +5,7 @@
 #let rule = rgb("#bac5cb")
 
 #let article(body) = {
-  set document(title: "Nonlinear hydropower scheduling with delayed flows and local time refinement")
+  set document(title: "Short-term hydropower planning on connected watercourses")
   set page(
     paper: "a4",
     margin: (left: 36mm, right: 22mm, top: 23mm, bottom: 23mm),
@@ -13,7 +13,7 @@
       if counter(page).get().first() > 1 {
         set text(size: 8.5pt, fill: muted)
         block(width: 100%, inset: (bottom: 5pt), stroke: (bottom: 0.4pt + rule))[
-          Nonlinear hydropower scheduling
+          Short-term hydropower planning
         ]
       }
     },
