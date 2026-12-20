@@ -1,5 +1,6 @@
 //! First-order sensitivity on the active constraints of a fixed dispatch.
 use super::*;
+use std::collections::BTreeMap;
 
 pub(crate) struct Tangent {
     tolerance: f64,
@@ -8,6 +9,7 @@ pub(crate) struct Tangent {
     inequalities: Vec<InequalityRow>,
     fixed: Vec<usize>,
     slack: Vec<(f64, f64)>,
+    negative_parts: BTreeMap<usize, usize>,
 }
 
 struct Sensitivity {
@@ -17,7 +19,10 @@ struct Sensitivity {
 }
 
 impl Tangent {
-    pub(crate) fn new(model: &mut dyn TNLP, tol: f64) -> Result<(Self, Vec<f64>), Error> {
+    pub(crate) fn new(
+        model: &mut crate::optimization::constitutive::Nlp,
+        tol: f64,
+    ) -> Result<(Self, Vec<f64>), Error> {
         let (s, point) = NlpStructure::from_evaluator(model)?;
         let x = &point[..];
         let mut gradient = vec![0.; s.n];
@@ -38,6 +43,8 @@ impl Tangent {
                 "infeasible or undefined dispatch linearization".into(),
             ));
         }
+        let kinks = model.discharge_kinks(x)?;
+        let mut negative_parts = BTreeMap::new();
         let mut equalities = Vec::new();
         let mut inequalities = Vec::new();
         let mut fixed = vec![usize::MAX; s.n];
@@ -52,11 +59,20 @@ impl Tangent {
             if !l && !u && lo != hi {
                 continue;
             }
-            let row = if i < s.m {
+            let mut row: Vec<_> = if i < s.m {
                 s.row_jac_map[i].iter().map(|&(k, j)| (j, jac[k])).collect()
             } else {
                 vec![(i - s.m, 1.)]
             };
+            if let Some(changes) = kinks.get(&i) {
+                for (&flow, &coefficient) in changes {
+                    let part = negative_parts.entry(flow).or_insert_with(|| {
+                        gradient.push(0.);
+                        gradient.len() - 1
+                    });
+                    row.push((*part, coefficient));
+                }
+            }
             if lo == hi {
                 if i >= s.m {
                     fixed[i - s.m] = equalities.len();
@@ -75,6 +91,15 @@ impl Tangent {
                 ));
             }
         }
+        // w = min(dq, 0) lies in the two half-spaces w <= dq, w <= 0.
+        // This outer approximation can only increase the stationarity
+        // residual. A directional optimum also needs a physical witness.
+        for (&flow, &part) in &negative_parts {
+            for row in [vec![(part, 1.)], vec![(part, 1.), (flow, -1.)]] {
+                inequalities.push((inequalities.len(), row, f64::NEG_INFINITY, 0.));
+                slack.push((0., 0.));
+            }
+        }
         for (id, ..) in &mut inequalities {
             *id += equalities.len();
         }
@@ -86,6 +111,7 @@ impl Tangent {
                 inequalities,
                 fixed,
                 slack,
+                negative_parts,
             },
             point,
         ))
@@ -137,18 +163,22 @@ impl Tangent {
                 sol.status
             )));
         }
-        let lambda = r
-            .expand_and_recover_duals(
-                &qp,
-                equalities.len() + self.inequalities.len(),
-                &sol.x,
-                &sol.y,
-                &sol.z_l,
-                &sol.z_u,
-                &sol.z_bl,
-                &sol.z_bu,
-            )
-            .lambda;
+        let expanded = r.expand_and_recover_duals(
+            &qp,
+            equalities.len() + self.inequalities.len(),
+            &sol.x,
+            &sol.y,
+            &sol.z_l,
+            &sol.z_u,
+            &sol.z_bl,
+            &sol.z_bu,
+        );
+        let lambda = expanded.lambda;
+        if let Some((col, sign)) = change
+            && !self.negative_parts.is_empty()
+        {
+            self.check_direction(expanded.d, &equalities, sign * lambda[self.fixed[col]])?;
+        }
         let mut residual = self.gradient.clone();
         for (i, row) in equalities
             .iter()
@@ -171,6 +201,41 @@ impl Tangent {
             stationarity,
             complementarity,
         })
+    }
+
+    /// The relaxation bounds the gain from above. Restore each actual
+    /// one-sided slope and require a feasible direction attaining that bound.
+    fn check_direction(
+        &self,
+        mut d: Vec<f64>,
+        equalities: &[EqualityRow],
+        gain: f64,
+    ) -> Result<(), Error> {
+        for (&flow, &part) in &self.negative_parts {
+            d[part] = d[flow].min(0.);
+        }
+        let dot = |row: &[(usize, f64)]| row.iter().map(|&(j, a)| a * d[j]).sum::<f64>();
+        let objective = self
+            .gradient
+            .iter()
+            .zip(&d)
+            .map(|(g, v)| g * v)
+            .sum::<f64>();
+        let tol = self.tolerance;
+        let feasible = equalities
+            .iter()
+            .all(|(_, row, rhs)| (dot(row) - rhs).abs() <= tol)
+            && self.inequalities.iter().all(|(_, row, l, u)| {
+                let v = dot(row);
+                v >= l - tol && v <= u + tol
+            });
+        if feasible && (objective + gain).abs() <= tol {
+            Ok(())
+        } else {
+            Err(Error::Model(
+                "no matching one-sided turbine direction".into(),
+            ))
+        }
     }
 
     pub(crate) fn adjoint(&self) -> Result<(Vec<f64>, f64, f64), Error> {
@@ -207,6 +272,7 @@ fn stationarity_keeps_the_box_on_dependent_states() {
         inequalities: vec![],
         fixed: vec![usize::MAX; 2],
         slack: vec![],
+        negative_parts: BTreeMap::new(),
     };
     let (_, residual, _) = tangent.adjoint().unwrap();
     assert!((residual - 0.01).abs() < 1e-8, "{residual}");

@@ -220,6 +220,29 @@ impl TurbineTable {
             self.data.flow[j].max + b * (self.data.flow[k].max - self.data.flow[j].max),
         ))
     }
+    /// Left minus right discharge derivative at an interior linear knot.
+    /// Head columns may use different discharge grids.
+    pub(crate) fn slope_drop(&self, q: f64, h: f64) -> f64 {
+        if matches!(
+            self.data.options.interpolation,
+            DischargeInterpolation::Pchip
+        ) {
+            return 0.;
+        }
+        let drop = |i: usize| {
+            let curve = &self.data.curves[i];
+            let x = curve.coordinates();
+            let k = x.partition_point(|v| *v < q);
+            if k == 0 || k + 1 >= x.len() || x[k] != q {
+                return 0.;
+            }
+            let y = curve.values();
+            (y[k] - y[k - 1]) / (x[k] - x[k - 1]) - (y[k + 1] - y[k]) / (x[k + 1] - x[k])
+        };
+        let (j, k, b) = self.head_weights(h);
+        (1. - b) * drop(j) + b * drop(k)
+    }
+
     // Return a cell polynomial in its own coordinate, using end secants outside data.
     pub(crate) fn column_polynomial(&self, col: usize, q: f64) -> (f64, f64, [f64; 4]) {
         let c = &self.data.curves[col];
@@ -433,6 +456,20 @@ mod tests {
         assert!(t.efficiency(15., 150.).is_err());
         assert!(t.efficiency(5., 50.).is_err());
     }
+    #[test]
+    fn slope_drop_uses_each_heads_own_discharge_knots() {
+        let t = table(DischargeInterpolation::Linear);
+        // Only the 100 m column has a knot at 4 m³/s.
+        let jump = (0.91 - 0.75) / 3. - (0.8 - 0.91) / 6.;
+        assert!((t.slope_drop(4., 150.) - 0.5 * jump).abs() < 1e-14);
+        assert_eq!(t.slope_drop(4., 200.), 0.);
+        assert_eq!(t.slope_drop(4.0_f64.next_down(), 150.), 0.);
+        assert_eq!(
+            table(DischargeInterpolation::Pchip).slope_drop(4., 150.),
+            0.
+        );
+    }
+
     #[test]
     fn cubic_interpolation_preserves_knots_and_does_not_overshoot() {
         let t = table(DischargeInterpolation::Pchip);

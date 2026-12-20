@@ -356,14 +356,14 @@ pub(crate) fn power_balance<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, 
     let eta = hydraulic_efficiency(u, q, h);
     match u.mode {
         UnitMode::Pump => hydraulic - p * eta * motor_efficiency(u, p),
-        UnitMode::Generate => {
-            let electrical = u
-                .generator_efficiency_curve
-                .as_ref()
-                .map_or(D::from(1.), |c| table_value(c, p));
-            hydraulic * eta * electrical - p
-        }
+        UnitMode::Generate => hydraulic * eta * generator_efficiency(u, p) - p,
     }
+}
+
+pub(crate) fn generator_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit, p: D) -> D {
+    u.generator_efficiency_curve
+        .as_ref()
+        .map_or(D::from(1.), |c| table_value(c, p))
 }
 
 /// Pump motor efficiency at electrical input `p` (MW): the tabulated
