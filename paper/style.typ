@@ -5,7 +5,7 @@
 #let rule = rgb("#bac5cb")
 
 #let article(body) = {
-  set document(title: "Nonlinear hydropower scheduling with coupled hydraulics and delayed river networks")
+  set document(title: "Nonlinear hydropower scheduling with delayed flows and local time refinement")
   set page(
     paper: "a4",
     margin: (left: 36mm, right: 22mm, top: 23mm, bottom: 23mm),
