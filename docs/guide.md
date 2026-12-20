@@ -188,15 +188,20 @@ The single price can lie anywhere between those values. Use `directions`
 for two additional linear programs that distinguish removal from addition.
 
 A feasible plan can still have profitable changes to its continuous controls.
-When the L1 stationarity residual in scaled dispatch coordinates exceeds
-`options.tolerance`, `prices()` returns `None` and directional queries fail.
+The stationarity residual measures first-order improvement in scaled
+dispatch coordinates. A nearly binding limit can hide profitable movement
+if its multiplier is large. The complementarity residual sums the absolute
+products of the multipliers and the original slacks, in thousands of
+currency units. If either residual exceeds `options.tolerance`, `prices()`
+returns `None` and directional queries fail. Each directional solve also
+checks its own multipliers for complementary slackness.
 An infeasible linearization or failed numerical solve returns an error.
 These checks apply to the entire dispatch. They cannot establish local
 uniqueness, global optimality or accuracy across changes in commitment.
 
 Run `cargo run --release --example inflow_values -- CASE.json SCHEDULE.json`
-to print the stationarity residual and price matrix as JSON. A null matrix
-means the schedule failed the stationarity check.
+to print both residuals and the price matrix as JSON. A null matrix means
+the schedule failed at least one check.
 
 ## Objective bounds
 

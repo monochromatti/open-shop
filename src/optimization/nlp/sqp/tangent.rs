@@ -8,6 +8,8 @@ pub(crate) struct Tangent {
     lower: Vec<f64>,
     upper: Vec<f64>,
     fixed: Vec<usize>,
+    // Distances before the active faces were translated to the origin.
+    slack: Vec<(f64, f64)>,
 }
 
 impl Tangent {
@@ -37,6 +39,7 @@ impl Tangent {
         let mut fixed = vec![usize::MAX; s.n];
         let mut lower = Vec::new();
         let mut upper = Vec::new();
+        let mut slack = Vec::new();
         let mut count = 0;
         // Fixed variables and equalities are free of sign restrictions on
         // their multipliers. Only binding inequality faces enter the cone.
@@ -57,6 +60,10 @@ impl Tangent {
                 if !l && !u {
                     continue;
                 }
+                slack.push((
+                    if l { (v - lo).abs() } else { 0. },
+                    if u { (hi - v).abs() } else { 0. },
+                ));
                 lower.push(if l { 0. } else { f64::NEG_INFINITY });
                 upper.push(if u { 0. } else { f64::INFINITY });
                 (&mut ineq, lower.len() - 1)
@@ -75,6 +82,7 @@ impl Tangent {
                 lower,
                 upper,
                 fixed,
+                slack,
             },
             point,
         ))
@@ -112,7 +120,17 @@ impl Tangent {
         Ok(result)
     }
 
-    pub(crate) fn adjoint(&self) -> Result<(Vec<f64>, f64), Error> {
+    // A face close enough to enter the tangent cone may still carry a
+    // large multiplier. Test the products at the original dispatch point.
+    fn complementarity(&self, solution: &PiqpSolution) -> f64 {
+        self.slack
+            .iter()
+            .enumerate()
+            .map(|(i, &(l, u))| l * solution.z_l[i].abs() + u * solution.z_u[i].abs())
+            .sum()
+    }
+
+    pub(crate) fn adjoint(&self) -> Result<(Vec<f64>, f64, f64), Error> {
         let solution = self.solve(None)?;
         let residual = solution.z_bl.iter().chain(&solution.z_bu).sum();
         Ok((
@@ -121,10 +139,17 @@ impl Tangent {
                 .map(|&row| solution.y.get(row).copied().unwrap_or(0.))
                 .collect(),
             residual,
+            self.complementarity(&solution),
         ))
     }
-    pub(crate) fn directional(&self, col: usize, sign: f64) -> Result<f64, Error> {
+    pub(crate) fn directional(&self, col: usize, sign: f64, tolerance: f64) -> Result<f64, Error> {
         let solution = self.solve(Some((col, sign)))?;
-        Ok(solution.y[self.fixed[col]])
+        if self.complementarity(&solution) <= tolerance {
+            Ok(solution.y[self.fixed[col]])
+        } else {
+            Err(Error::Model(
+                "directional multipliers fail complementary slackness".into(),
+            ))
+        }
     }
 }

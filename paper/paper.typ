@@ -1287,22 +1287,24 @@ $
     nabla f^top d
   = min_(y in RR^m, z >= 0) norm(nabla f + A^top y + G^top z)_1 ,
 $
-where $m$ is the number of equalities. The right side measures the
-distance to stationarity in scaled dispatch coordinates. OpenSHOP
-withholds prices if this residual exceeds the dispatch tolerance.
+where $m$ counts equalities. The right side measures stationarity in
+scaled dispatch coordinates. A nearly binding limit with slack $s_j$
+can carry a large multiplier. We withhold prices if this residual or
+the complementarity error $sum_j abs(z_j s_j)$ at the supplied point
+exceeds the dispatch tolerance.
+
 For a rate held over $Delta_t$ hours, the multiplier $y_u$ of its fixing
 equation gives the price per cubic metre
 $ v_i / 10^6 + 1000 y_u / (3600 Delta_t). $
-Here $v_i$ is the linear coefficient in @eq:objective, zero for a reservoir
-valued by cuts. The first term restores direct income. The second converts
-thousands of currency units per unit rate to currency per cubic metre.
+The first term restores direct income from @eq:objective and vanishes
+for reservoirs valued by cuts. The second converts thousands of currency
+units per unit rate to currency per cubic metre.
 
-At a kink, several multipliers may satisfy stationarity. We remove the
-unit box and set the right side of the selected rate equation in $A d$
-to $+1$ and $-1$ in turn. These two linear programs give the lower and
-upper supporting prices, respectively. Under local regularity they
-estimate the gain from adding water and the loss from removing it.
-They describe a fixed commitment and play no role in pruning the search.
+At a kink, multipliers can be nonunique. Removing the unit box and
+setting the rate equation's right side to $+1$ and $-1$ in turn yields
+the lower and upper supporting prices. We check complementary slackness
+for each. Under local regularity these estimate the gain from addition
+and loss from removal at fixed commitment. Neither enters search pruning.
 
 = Solving the model and checking a schedule
 <sec:solution>

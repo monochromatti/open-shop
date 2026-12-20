@@ -9,6 +9,7 @@ use crate::{
 /// one admissible price. Use `directions` to distinguish losses from gains.
 pub struct InflowValues {
     stationarity_residual: f64,
+    complementarity_residual: f64,
     tolerance: f64,
     tangent: Tangent,
     columns: Vec<Vec<usize>>,
@@ -23,16 +24,24 @@ impl InflowValues {
         self.stationarity_residual
     }
 
+    /// Sum of absolute multiplier–slack products at the supplied dispatch,
+    /// in thousands of currency units.
+    pub fn complementarity_residual(&self) -> f64 {
+        self.complementarity_residual
+    }
+
     /// Currency/m³ by reservoir and operating interval. Returns None when
-    /// the dispatch fails the stationarity test. These are local estimates.
+    /// the dispatch fails either first-order test. These are local estimates.
     pub fn prices(&self) -> Option<&[Vec<f64>]> {
-        (self.stationarity_residual <= self.tolerance).then_some(&self.prices)
+        (self.stationarity_residual <= self.tolerance
+            && self.complementarity_residual <= self.tolerance)
+            .then_some(&self.prices)
     }
     /// Marginal loss for water removed and gain for water added, in currency/m³.
     /// Solves two directional linear programs on the same active constraints.
     pub fn directions(&self, reservoir: usize, interval: usize) -> Result<(f64, f64), Error> {
         if self.prices().is_none() {
-            return Err(Error::Model("dispatch is not stationary".into()));
+            return Err(Error::Model("dispatch fails first-order checks".into()));
         }
         let &col = self
             .columns
@@ -41,7 +50,7 @@ impl InflowValues {
             .ok_or_else(|| Error::Input("unknown inflow index".into()))?;
         let price = |sign| {
             self.tangent
-                .directional(col, sign)
+                .directional(col, sign, self.tolerance)
                 .map(|v| self.linear[reservoir] + 1000. * v / self.seconds[interval])
         };
         Ok((price(-1.)?, price(1.)?))
@@ -52,7 +61,7 @@ impl SchedulingProblem<'_> {
     /// Differentiate the supplied dispatch on its hydraulic mesh to compute
     /// local water prices. Terminal cut data and initial storage stay fixed.
     /// Returns an error for an infeasible linearization. A feasible schedule
-    /// may still fail the stationarity test, see [InflowValues::prices].
+    /// may still fail the first-order checks, see [InflowValues::prices].
     /// The time limit applies to preparation, not the native LP call.
     pub fn inflow_values(
         &self,
@@ -95,7 +104,7 @@ impl SchedulingProblem<'_> {
             ));
         }
 
-        let (dual, stationarity_residual) = tangent.adjoint()?;
+        let (dual, stationarity_residual, complementarity_residual) = tangent.adjoint()?;
         // The dispatch minimizes negative thousands of currency units.
         // Linear storage income is expressed via net flux, so its direct
         // inflow derivative must be added back to the balance multipliers.
@@ -118,6 +127,7 @@ impl SchedulingProblem<'_> {
             .collect();
         Ok(InflowValues {
             stationarity_residual,
+            complementarity_residual,
             tolerance: options.tolerance,
             tangent,
             columns,
