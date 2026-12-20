@@ -1765,6 +1765,13 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
             _ => it.x,
         };
+        // A feasibility subproblem has no economic optimality target.
+        let status = match (self.termination, status) {
+            (Termination::Feasibility, SolverStatus::Optimal | SolverStatus::Acceptable) => {
+                SolverStatus::Feasible
+            }
+            _ => status,
+        };
         NlpSolution {
             x,
             status,

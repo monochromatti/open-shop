@@ -36,6 +36,8 @@ pub(crate) struct NlpSolution {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SolverStatus {
+    /// The feasibility phase reached its target without optimizing income.
+    Feasible,
     /// Feasible, and the first-order optimality (KKT) conditions hold to
     /// the tolerance.
     Optimal,
@@ -54,7 +56,8 @@ pub enum SolverStatus {
 }
 
 impl SolverStatus {
-    /// The returned point is feasible and the solver stopped by its own tests.
+    /// An optimization run met its first-order or negligible-progress test.
+    /// Only `Optimal` establishes stationarity for the nonlinear subproblem.
     pub fn converged(self) -> bool {
         matches!(self, Self::Optimal | Self::Acceptable)
     }
@@ -432,6 +435,8 @@ mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(result.status, SolverStatus::Feasible);
+        assert!(!result.status.converged());
         let a = result.x[x.var_id().unwrap().index()];
         let b = result.x[y.var_id().unwrap().index()];
         assert!(a * b >= 1. - 1e-8);
