@@ -89,7 +89,7 @@ impl SchedulingProblem<'_> {
             &p,
             &start.controls,
             Some(&start),
-            &p.operating_points,
+            &p.operating_points.for_sensitivity(&p, schedule),
             deadline,
             Some(&mut columns),
         )?;
