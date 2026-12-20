@@ -652,7 +652,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let guess = self
                     .start
                     .map_or(initial, |p| (p.storage[r][t] - base) / range);
-                m.set_initial(volume, guess.clamp(0., 1.))?;
+                m.set_initial(volume, guess)?;
             }
             for j in 0..self.nc {
                 let change = (v[r][mesh.vertices[j + 1]] - v[r][mesh.vertices[j]]) * range;

@@ -349,3 +349,37 @@ fn a_direction_cannot_discard_power_to_slip_past_a_limit() {
     assert!(values.prices().is_some());
     assert!(values.directions(0, 0).is_err());
 }
+
+#[test]
+fn pricing_checks_balance_at_the_replayed_storage() {
+    // The accumulated inflow is within the storage tolerance. Projecting
+    // the endpoint onto the upper bound would lose the entire inflow.
+    let mut case = lake(100_000., &[2e-8], &[0.]);
+    case.terminal_values.clear();
+    case.system.reservoirs[0].water_value = 0.05;
+    case.commitment.insert("G".into(), vec![false]);
+    case.system.rivers[0].gate = Bounds::new(0., 0.);
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let controls = Controls {
+        commitment: vec![vec![false]],
+        unit_flow: vec![vec![0.]],
+        river_opening: vec![vec![0.]],
+        tunnel_opening: vec![],
+        reserve_capacity: None,
+        head_guess: None,
+    };
+    let s = problem.reconstruct(&controls).unwrap();
+    assert!(s.validation.feasible, "{:?}", s.validation);
+    assert!(s.storage[0][1] > 100_000.);
+    let options = SolveOptions::default();
+    let values = problem.inflow_values(&s, &options).unwrap();
+    assert!(values.stationarity_residual() <= options.tolerance);
+
+    // With zero inflow, projection would conceal a balance error.
+    case.inflows.insert("Lake".into(), vec![0.]);
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut s = problem.reconstruct(&controls).unwrap();
+    problem.inflow_values(&s, &options).unwrap();
+    s.storage[0][1] += 0.0001;
+    assert!(problem.inflow_values(&s, &options).is_err());
+}

@@ -1273,6 +1273,9 @@ income from the multipliers of the linearized dispatch, following the
 sensitivity interpretation of dual variables~@boyd[§ 5.6].
 
 Hold the discrete controls, hydraulic mesh and terminal valuation data fixed.
+We evaluate the water balance at the replayed storage volumes. Projecting
+a volume onto its bound first would change the implied net flow by the
+volume correction divided by the hydraulic step length.
 For each reservoir and operating interval introduce a rate perturbation $u$
 held at zero in the dispatch, repeated on each hydraulic substep. Let $f$
 denote the minimized negative income in thousands, with direct linear
