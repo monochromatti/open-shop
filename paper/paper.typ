@@ -1467,6 +1467,15 @@ transfer weights already imply them. Positive environmental requirements,
 capacity limits and signed channel bounds remain in the model. These are
 algebraic reductions of the same physical problem.
 
+An outlet can also be dry throughout an operating interval. Suppose
+the maximum permitted level $Z_max$ is the spill crest and the rating
+curve is nonnegative and nondecreasing. Then $F(Z_max)=0$ implies
+$F(Z)=0$ for every feasible level, including the mean over each hydraulic
+step. We fix the withdrawal $R-I$ to zero before differentiation.
+Using the rising segment at the crest would predict negative spill
+for a falling level. This would create water in the linearized balance
+and distort its marginal value.
+
 For a head-independent controlled outlet, $R=I+F alpha$, where $F=C-I>0$
 is the remaining capacity after natural inflow.
 A prescribed river state gives a release interval $ell_R<=R<=u_R$.
