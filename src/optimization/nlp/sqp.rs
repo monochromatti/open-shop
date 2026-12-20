@@ -98,13 +98,6 @@ impl NlpStructure {
         }) {
             return Err(Error::Model("invalid nonlinear start".into()));
         }
-        // Project initial point into finite box bounds to avoid invalid curve domains.
-        for j in 0..n {
-            if x_l[j] <= x_u[j] {
-                x0[j] = x0[j].clamp(x_l[j], x_u[j]);
-            }
-        }
-
         let nnz_jac = info.nnz_jac_g.max(0) as usize;
         let mut jac_rows = vec![0i32; nnz_jac];
         let mut jac_cols = vec![0i32; nnz_jac];
@@ -830,7 +823,14 @@ impl<'a, 'f> Sqp<'a, 'f> {
         physical_feasibility: Option<&'a mut PhysicalFeasibility<'f>>,
         started: Instant,
     ) -> Result<Self, Error> {
-        let (structure, x) = NlpStructure::from_evaluator(evaluator)?;
+        let (structure, mut x) = NlpStructure::from_evaluator(evaluator)?;
+        // Only the optimizer needs a projected starting point. Sensitivity
+        // analysis checks the supplied trajectory in its original coordinates.
+        for ((value, &lo), &hi) in x.iter_mut().zip(&structure.x_l).zip(&structure.x_u) {
+            if lo <= hi {
+                *value = value.clamp(lo, hi);
+            }
+        }
         let (n, m) = (structure.n, structure.m);
         let mut g = vec![0.0; m];
         let f = evaluator
