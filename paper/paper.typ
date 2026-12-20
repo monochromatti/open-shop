@@ -1288,7 +1288,14 @@ $
   = min_(y in RR^m, z >= 0) norm(nabla f + A^top y + G^top z)_1 ,
 $
 where $m$ counts equalities. The right side measures stationarity in
-scaled dispatch coordinates. A nearly binding limit with slack $s_j$
+scaled dispatch coordinates. We eliminate dependent variables as in
+the dispatch solve, keeping the unit bounds on every original component
+of $d$. For example, if $d_2 = 100 d_1$, eliminating $d_2$ leaves
+$abs(d_1) <= 0.01$. Dropping that bound would overstate the available
+improvement by a factor of 100 for an objective proportional to $d_1$.
+We evaluate the residual after recovering the original multipliers.
+
+A nearly binding limit with slack $s_j$
 can carry a large multiplier. We withhold prices if this residual or
 the complementarity error $sum_j abs(z_j s_j)$ at the supplied point
 exceeds the dispatch tolerance.
@@ -1374,6 +1381,12 @@ in the linearized constraints with linear and quadratic terms.
 PIQP~@piqp solves the resulting sparse quadratic program. Back-substitution
 recovers the full step and the multipliers of the eliminated equations.
 
+For a step $d=c+T s$, the reduced quadratic model has constant term
+$nabla f^top c + c^top H c / 2$, where $H$ is the Lagrangian Hessian.
+This term drops out of the minimization. It enters the predicted gain
+because the current point corresponds to $d=0$, whereas $s=0$ gives
+the particular step $c$.
+
 For a revenue step we supplement the Lagrangian Hessian with a damped
 diagonal secant approximation at kinks in tabulated curves. After
 elimination we increase the diagonal until the symmetrically scaled matrix is strictly diagonally
@@ -1411,15 +1424,22 @@ and finer replay remain necessary.
 
 From an infeasible start we minimize $norm(d)^2 / 2$ in the remaining
 step coordinates, with the same elastic penalties and linearized
-constraints. This normal step measures distance only in the retained
+constraints. As in restoration SQP~@kiessling, the change of objective
+separates progress toward feasibility from revenue improvement.
+This normal step measures distance only in the retained
 coordinates. A filter on total constraint violation and negative
 revenue~@fletcher_leyffer allows progress in either quantity. A trial
 crossing a knot of a storage curve, for example, can temporarily increase
 violation before the new derivatives become available.
 
 When a revenue step leaves the feasible region, we retain its feasible
-origin and recompute normal steps at successive trial points. We discard the restoration multipliers and secant history before
-resuming revenue optimization. Let $a>0$ be the trial gain over the origin and $b$ the gain after
+origin and recompute normal steps at successive trial points. A failed
+correction can reflect a singular linearization at the trial point even
+when shorter feasible steps exist. We then return to the saved origin
+and quarter the original trust radius. We discard restoration multipliers
+and secant history before resuming revenue optimization.
+
+Let $a>0$ be the trial gain over the origin and $b$ the gain after
 restoration. We return to the origin if the gain disappears during
 restoration or $b/a$ fails the sufficient increase test. A ratio below
 one quarter contracts the original radius by a factor of four. A ratio

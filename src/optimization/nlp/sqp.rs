@@ -747,6 +747,7 @@ pub(crate) fn solve<'a, 'f>(
         let iteration_started = Instant::now();
 
         // 1. Exact derivatives at x, with secant curvature on table kinks.
+        let restoring = restoration.is_some();
         let Some(mut hessian) = sqp.evaluate_derivatives(&mut derivatives) else {
             break SolverStatus::EvaluationError;
         };
@@ -775,6 +776,10 @@ pub(crate) fn solve<'a, 'f>(
         // so the elastic subproblem is always primal feasible.
         let mut reduced = reduce_qp(&qp);
         if reduced.detected_infeasible && !sqp.iterate.feasible(sqp.tolerance) {
+            if let Some(step) = restoration.take() {
+                sqp.reject_trial(step);
+                continue;
+            }
             // Contradictory constant constraint after eliminating fixed variables.
             break SolverStatus::LocalInfeasibility;
         }
@@ -786,7 +791,6 @@ pub(crate) fn solve<'a, 'f>(
         }
 
         // 4. Convexify the reduced Hessian and take a trust-region step.
-        let restoring = restoration.is_some();
         let mut model = sqp.local_model(&mut reduced, &derivatives, restoring);
         let origin = (sqp.optimality() && sqp.iterate.feasible(sqp.tolerance))
             .then(|| (sqp.iterate.clone(), sqp.trust_radius));
@@ -803,6 +807,9 @@ pub(crate) fn solve<'a, 'f>(
                 } else if let Some(step) = restoration.take() {
                     restoration = sqp.restore_or_reject(step);
                 }
+            }
+            Step::Rejected | Step::Stop(SolverStatus::LocalInfeasibility) if restoring => {
+                sqp.reject_trial(restoration.take().unwrap());
             }
             Step::Stop(status) => break status,
             Step::Rejected if sqp.iterate.feasible(sqp.tolerance) => {
@@ -884,6 +891,15 @@ impl<'a, 'f> Sqp<'a, 'f> {
         })
     }
 
+    // The failed trial supplies no evidence against the feasible origin.
+    // Contract the radius of the economic step, not the correction radius.
+    fn reject_trial(&mut self, step: Restoration) {
+        self.iterate = step.origin;
+        self.filter = Filter::new(self.iterate.v_l1, self.iterate.v_inf);
+        self.secant.ready = false;
+        self.trust_radius = 0.25 * step.radius;
+    }
+
     /// Normal steps minimize displacement, so their duals and secants do
     /// not describe the revenue Lagrangian. Keep correcting while there
     /// is still a gain to restore. Otherwise return to the feasible origin.
@@ -900,8 +916,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
             0.
         };
         if ratio < ARMIJO || !self.iterate.feasible(self.tolerance) {
-            self.iterate = step.origin;
-            self.filter = Filter::new(self.iterate.v_l1, self.iterate.v_inf);
+            self.reject_trial(step);
+            return None;
         }
         self.trust_radius = if ratio < 0.25 {
             0.25 * step.radius
@@ -1263,7 +1279,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             } else if self.iterate.lambda.is_some() {
                 self.regularization.max(1e-6)
             } else if reduced.p_upper.nnz() == 0 {
-                (1e-4 * (1.0 + grad_norm)).clamp(self.regularization.max(1e-4), 1.0)
+                self.regularization.max((1e-4 * (1.0 + grad_norm)).min(1.0))
             } else {
                 self.regularization.max(1e-4)
             };
@@ -1340,8 +1356,14 @@ impl<'a, 'f> Sqp<'a, 'f> {
             let qp_sol = unified.sol;
             let r_inf = unified.r_inf;
             if qp_sol.status != PiqpStatus::Solved {
-                self.regularization = (self.regularization * 10.0).clamp(1e-2, 1e4);
-                model.hessian = convexify_scaled_gershgorin(&reduced.p_upper, self.regularization);
+                if model.restoring {
+                    return Ok(Step::Rejected);
+                }
+                if self.optimality() {
+                    self.regularization = (self.regularization * 10.0).clamp(1e-2, 1e4);
+                    model.hessian =
+                        convexify_scaled_gershgorin(&reduced.p_upper, self.regularization);
+                }
                 self.trust_radius *= 0.5;
                 continue;
             }
@@ -1377,7 +1399,11 @@ impl<'a, 'f> Sqp<'a, 'f> {
 
             let lin_term: f64 = reduced.g_red.iter().zip(s).map(|(g, v)| g * v).sum();
             let quad_term = quad_form_upper(&model.hessian, s);
-            let pred_red = -(lin_term + quad_term);
+            let pred_red = if self.optimality() && !model.restoring {
+                -(reduced.offset + lin_term + quad_term)
+            } else {
+                -quad_term
+            };
 
             // A small predicted improvement alone does not establish optimality.
             if r_inf <= SLACK_TOLERANCE
@@ -1809,6 +1835,27 @@ mod tests {
                 "expected strictly positive quadratic form for {s:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_singular_trial_does_not_rule_out_shorter_feasible_steps() {
+        // The constraint is flat at the origin and at x=1/2. The first
+        // tangent allows x=1/2, where no linearized correction exists.
+        // On [0, 1/2] the feasible interval is exactly [0, 1/4].
+        let m = Model::new("singular restoration");
+        variable!(m, 0.0 <= x <= 0.5, initial = 0.0);
+        let margin = 1.0 - 4.0 * x.square();
+        constraint!(m, margin.square().square() >= 0.75_f64.powi(4));
+        objective!(m, Max, x);
+        let point = solve_nlp(
+            prepare(&m, vec![]).unwrap(),
+            &SolveOptions::default(),
+            Termination::Optimality,
+            None,
+        )
+        .unwrap();
+        let flow = point.x[x.var_id().unwrap().index()];
+        assert!((flow - 0.25).abs() < 1e-7, "{flow} {:?}", point.status);
     }
 
     #[test]

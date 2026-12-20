@@ -2,14 +2,18 @@
 use super::*;
 
 pub(crate) struct Tangent {
+    tolerance: f64,
     gradient: Vec<f64>,
-    equalities: CscMatrix,
-    inequalities: CscMatrix,
-    lower: Vec<f64>,
-    upper: Vec<f64>,
+    equalities: Vec<EqualityRow>,
+    inequalities: Vec<InequalityRow>,
     fixed: Vec<usize>,
-    // Distances before the active faces were translated to the origin.
     slack: Vec<(f64, f64)>,
+}
+
+struct Sensitivity {
+    lambda: Vec<f64>,
+    stationarity: f64,
+    complementarity: f64,
 }
 
 impl Tangent {
@@ -34,53 +38,52 @@ impl Tangent {
                 "infeasible or undefined dispatch linearization".into(),
             ));
         }
-        let mut eq = Vec::new();
-        let mut ineq = Vec::new();
+        let mut equalities = Vec::new();
+        let mut inequalities = Vec::new();
         let mut fixed = vec![usize::MAX; s.n];
-        let mut lower = Vec::new();
-        let mut upper = Vec::new();
         let mut slack = Vec::new();
-        let mut count = 0;
-        // Fixed variables and equalities are free of sign restrictions on
-        // their multipliers. Only binding inequality faces enter the cone.
         for (i, (&v, (&lo, &hi))) in values
             .iter()
             .chain(x)
             .zip(s.g_l.iter().chain(&s.x_l).zip(s.g_u.iter().chain(&s.x_u)))
             .enumerate()
         {
-            let (entries, row) = if lo == hi {
-                count += 1;
-                if i >= s.m {
-                    fixed[i - s.m] = count - 1;
-                }
-                (&mut eq, count - 1)
+            let (l, u) = (v - lo <= tol, hi - v <= tol);
+            if !l && !u && lo != hi {
+                continue;
+            }
+            let row = if i < s.m {
+                s.row_jac_map[i].iter().map(|&(k, j)| (j, jac[k])).collect()
             } else {
-                let (l, u) = (v - lo <= tol, hi - v <= tol);
-                if !l && !u {
-                    continue;
+                vec![(i - s.m, 1.)]
+            };
+            if lo == hi {
+                if i >= s.m {
+                    fixed[i - s.m] = equalities.len();
                 }
+                equalities.push((equalities.len(), row, 0.));
+            } else {
                 slack.push((
                     if l { (v - lo).abs() } else { 0. },
                     if u { (hi - v).abs() } else { 0. },
                 ));
-                lower.push(if l { 0. } else { f64::NEG_INFINITY });
-                upper.push(if u { 0. } else { f64::INFINITY });
-                (&mut ineq, lower.len() - 1)
-            };
-            if i < s.m {
-                entries.extend(s.row_jac_map[i].iter().map(|&(k, j)| (row, j, jac[k])));
-            } else {
-                entries.push((row, i - s.m, 1.));
+                inequalities.push((
+                    inequalities.len(),
+                    row,
+                    if l { 0. } else { f64::NEG_INFINITY },
+                    if u { 0. } else { f64::INFINITY },
+                ));
             }
+        }
+        for (id, ..) in &mut inequalities {
+            *id += equalities.len();
         }
         Ok((
             Self {
+                tolerance: tol,
                 gradient,
-                equalities: CscMatrix::from_triplets(count, s.n, eq),
-                inequalities: CscMatrix::from_triplets(lower.len(), s.n, ineq),
-                lower,
-                upper,
+                equalities,
+                inequalities,
                 fixed,
                 slack,
             },
@@ -88,68 +91,123 @@ impl Tangent {
         ))
     }
 
-    // min ∇fᵀd subject to A d = b, G d in the active half-spaces.
-    // At b=0 the unit infinity box gives the L1 distance from stationarity
-    // by LP duality, even for a feasible but unfinished dispatch.
-    // Varying a single RHS selects an extreme multiplier at a kink.
-    fn solve(&self, change: Option<(usize, f64)>) -> Result<PiqpSolution, Error> {
-        let n = self.gradient.len();
-        let mut b = vec![0.; self.equalities.nrows];
+    fn solve(&self, change: Option<(usize, f64)>) -> Result<Sensitivity, Error> {
+        let mut equalities = std::borrow::Cow::Borrowed(self.equalities.as_slice());
         if let Some((col, sign)) = change {
-            b[self.fixed[col]] = sign;
+            equalities.to_mut()[self.fixed[col]].2 = sign;
         }
+        let n = self.gradient.len();
         let radius = if change.is_none() { 1. } else { f64::INFINITY };
-        let result = PiqpSolver::new().solve_qp(
-            &CscMatrix::zeros(n, n),
-            &self.gradient,
-            &self.equalities,
-            &b,
-            &self.inequalities,
-            &self.lower,
-            &self.upper,
-            &vec![-radius; n],
-            &vec![radius; n],
-            PiqpConfig::default(),
+        // Keep the box in original coordinates, including eliminated
+        // states. A box on retained coordinates would change the norm.
+        let qp = QpProblem {
+            n,
+            grad: &self.gradient,
+            hessian: &[],
+            equalities: &equalities,
+            inequalities: &self.inequalities,
+            d_l: &vec![-radius; n],
+            d_u: &vec![radius; n],
+            trust_radius: None,
+            hints: None,
+        };
+        let r = reduce_qp(&qp);
+        if r.detected_infeasible {
+            return Err(Error::Model("inconsistent dispatch tangent".into()));
+        }
+        let sol = PiqpSolver::new().solve_qp(
+            &r.p_upper,
+            &r.g_red,
+            &r.a_mat,
+            &r.b_red,
+            &r.g_mat,
+            &r.h_l,
+            &r.h_u,
+            &r.s_l,
+            &r.s_u,
+            PiqpConfig {
+                eps_abs: self.tolerance * 0.01,
+                eps_rel: self.tolerance * 0.01,
+                ..PiqpConfig::default()
+            },
         )?;
-        if result.status != PiqpStatus::Solved {
+        if sol.status != PiqpStatus::Solved {
             return Err(Error::Model(format!(
                 "no reliable dispatch sensitivity ({:?})",
-                result.status
+                sol.status
             )));
         }
-        Ok(result)
-    }
-
-    // A face close enough to enter the tangent cone may still carry a
-    // large multiplier. Test the products at the original dispatch point.
-    fn complementarity(&self, solution: &PiqpSolution) -> f64 {
-        self.slack
+        let lambda = r
+            .expand_and_recover_duals(
+                &qp,
+                equalities.len() + self.inequalities.len(),
+                &sol.x,
+                &sol.y,
+                &sol.z_l,
+                &sol.z_u,
+                &sol.z_bl,
+                &sol.z_bu,
+            )
+            .lambda;
+        let mut residual = self.gradient.clone();
+        for (i, row) in equalities
             .iter()
-            .enumerate()
-            .map(|(i, &(l, u))| l * solution.z_l[i].abs() + u * solution.z_u[i].abs())
-            .sum()
+            .map(|(i, r, _)| (*i, r))
+            .chain(self.inequalities.iter().map(|(i, r, _, _)| (*i, r)))
+        {
+            for &(j, v) in row {
+                residual[j] += v * lambda[i];
+            }
+        }
+        let stationarity = residual.iter().map(|x| x.abs()).sum();
+        let complementarity = self
+            .slack
+            .iter()
+            .zip(&lambda[equalities.len()..])
+            .map(|(&(l, u), &z)| if z < 0. { -z * l } else { z * u })
+            .sum();
+        Ok(Sensitivity {
+            lambda,
+            stationarity,
+            complementarity,
+        })
     }
 
     pub(crate) fn adjoint(&self) -> Result<(Vec<f64>, f64, f64), Error> {
-        let solution = self.solve(None)?;
-        let residual = solution.z_bl.iter().chain(&solution.z_bu).sum();
+        let s = self.solve(None)?;
         Ok((
             self.fixed
                 .iter()
-                .map(|&row| solution.y.get(row).copied().unwrap_or(0.))
+                .map(|&row| s.lambda.get(row).copied().unwrap_or(0.))
                 .collect(),
-            residual,
-            self.complementarity(&solution),
+            s.stationarity,
+            s.complementarity,
         ))
     }
-    pub(crate) fn directional(&self, col: usize, sign: f64, tolerance: f64) -> Result<f64, Error> {
-        let solution = self.solve(Some((col, sign)))?;
-        if self.complementarity(&solution) <= tolerance {
-            Ok(solution.y[self.fixed[col]])
+    pub(crate) fn directional(&self, col: usize, sign: f64) -> Result<f64, Error> {
+        let s = self.solve(Some((col, sign)))?;
+        if s.complementarity <= self.tolerance && s.stationarity <= self.tolerance {
+            Ok(s.lambda[self.fixed[col]])
         } else {
-            Err(Error::Model(
-                "directional multipliers fail complementary slackness".into(),
-            ))
+            Err(Error::Model(format!(
+                "directional sensitivity failed (stationarity {}, complementarity {})",
+                s.stationarity, s.complementarity
+            )))
         }
     }
+}
+
+#[test]
+fn stationarity_keeps_the_box_on_dependent_states() {
+    // d₂ = 100 d₁. The best unit-box direction has d₁ = 0.01.
+    let tangent = Tangent {
+        tolerance: 1e-8,
+        gradient: vec![-1., 0.],
+        equalities: vec![(0, vec![(1, 1.), (0, -100.)], 0.)],
+        inequalities: vec![],
+        fixed: vec![usize::MAX; 2],
+        slack: vec![],
+    };
+    let (_, residual, _) = tangent.adjoint().unwrap();
+    assert!((residual - 0.01).abs() < 1e-8, "{residual}");
 }

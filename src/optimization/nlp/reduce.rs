@@ -124,6 +124,8 @@ pub(crate) struct ReducedQp {
     /// Reduced QP matrices and vectors.
     pub p_upper: CscMatrix,
     pub g_red: Vec<f64>,
+    /// Objective at s=0, i.e. at the particular step c, not at d=0.
+    pub offset: f64,
     pub a_mat: CscMatrix,
     pub b_red: Vec<f64>,
     pub g_mat: CscMatrix,
@@ -189,7 +191,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         (&s_l, &s_u),
         &mut detected_infeasible,
     );
-    let (p_upper, g_red) = reduced_objective(qp, &expansion);
+    let (p_upper, g_red, offset) = reduced_objective(qp, &expansion);
     let Expansion {
         n_red,
         retained_vars,
@@ -217,6 +219,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         expand_t,
         p_upper,
         g_red,
+        offset,
         a_mat,
         b_red,
         g_mat,
@@ -1142,7 +1145,7 @@ fn presolve_inequalities(
 }
 
 /// Reduced objective `P = Tᵀ H T` (upper triangle) and `g = Tᵀ (∇f + H c)`.
-fn reduced_objective(qp: &QpProblem<'_>, expansion: &Expansion) -> (CscMatrix, Vec<f64>) {
+fn reduced_objective(qp: &QpProblem<'_>, expansion: &Expansion) -> (CscMatrix, Vec<f64>, f64) {
     let Expansion {
         n_red,
         expand_c,
@@ -1214,7 +1217,15 @@ fn reduced_objective(qp: &QpProblem<'_>, expansion: &Expansion) -> (CscMatrix, V
     }
     let p_upper = CscMatrix::from_columns(n_red, p_cols);
 
-    (p_upper, g_red)
+    // ½ cᵀ(g + w) = gᵀc + ½ cᵀHc. This constant cancels from the
+    // minimizer but not from the predicted reduction relative to d=0.
+    let offset = expand_c
+        .iter()
+        .zip(qp.grad)
+        .zip(w)
+        .map(|((&c, &g), w)| 0.5 * c * (g + w))
+        .sum();
+    (p_upper, g_red, offset)
 }
 
 impl ReducedQp {
@@ -1530,7 +1541,7 @@ mod tests {
             let lhs: f64 = entries.iter().map(|&(v, c)| c * d_test[v]).sum();
             assert!((lhs - rhs).abs() < 1e-12, "eq mismatch: {lhs} vs {rhs}");
         }
-        // Check quadratic objective difference is constant wrt `s`.
+        // Check the entire objective, including the nonzero particular step.
         let eval_orig = |d: &[f64]| -> f64 {
             let lin: f64 = grad.iter().zip(d).map(|(g, x)| g * x).sum();
             let mut quad = 0.0;
@@ -1561,9 +1572,8 @@ mod tests {
             }
             lin + quad
         };
-        let c_diff0 = eval_orig(&reduced.expand_primal(&[0.0, 0.0])) - eval_red(&[0.0, 0.0]);
-        let c_diff1 = eval_orig(&d_test) - eval_red(&s_test);
-        assert!((c_diff0 - c_diff1).abs() < 1e-12, "objective mismatch");
+        assert!((eval_orig(&reduced.expand_c) - reduced.offset).abs() < 1e-12);
+        assert!((eval_orig(&d_test) - eval_red(&s_test) - reduced.offset).abs() < 1e-12);
 
         // 2. Solve both reduced and full QPs with PIQP and compare primal & full KKT stationarity.
         let mut solver = PiqpSolver::new();

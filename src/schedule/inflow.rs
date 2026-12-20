@@ -50,7 +50,7 @@ impl InflowValues {
             .ok_or_else(|| Error::Input("unknown inflow index".into()))?;
         let price = |sign| {
             self.tangent
-                .directional(col, sign, self.tolerance)
+                .directional(col, sign)
                 .map(|v| self.linear[reservoir] + 1000. * v / self.seconds[interval])
         };
         Ok((price(-1.)?, price(1.)?))
