@@ -268,3 +268,20 @@ fn profitable_slack_inside_the_activity_tolerance() {
     assert!(values.prices().is_none());
     assert!(values.directions(0, 0).is_err());
 }
+
+#[test]
+fn full_reservoir_at_spill_crest_cannot_generate_from_negative_spill() {
+    let mut case = lake(100_000., &[5.], &[100.]);
+    case.terminal_values.clear();
+    case.system.reservoirs[0].water_value = 0.05;
+    let river = &mut case.system.rivers[0];
+    river.gate = Bounds::new(1., 1.);
+    river.law = RiverLaw::Level {
+        curve: TableCurve::new(vec![90., 110., 111.], vec![0., 0., 50.]).unwrap(),
+    };
+
+    // Storage is more valuable than generation. At full storage the
+    // turbine passes the inflow at 110 m of head in both directions.
+    let value = 100. * POWER * 110. / 3600.;
+    check(&case, 0, value, value);
+}

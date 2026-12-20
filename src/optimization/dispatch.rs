@@ -1009,6 +1009,19 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         ));
                     }
                     RiverLaw::Level { curve } => {
+                        // The rating is nonnegative and nondecreasing. If the
+                        // highest feasible level is still dry, the slope above
+                        // the crest would predict negative spill as head falls.
+                        let highest = problem.node_head_bounds(source, j).max;
+                        if curve
+                            .coordinates()
+                            .iter()
+                            .zip(curve.values())
+                            .any(|(&level, &rate)| level >= highest && rate == 0.)
+                        {
+                            m.fix(q, 0.)?;
+                            continue;
+                        }
                         self.laws.push(outflow_law(
                             PhysicalFunction::OutletTable(Arc::new(curve.clone())),
                             [
