@@ -11,11 +11,30 @@ use crate::{
 use oximo::prelude::*;
 use std::sync::Arc;
 
+struct LevelCrossing<'a> {
+    interval: usize,
+    fraction: f64,
+    reservoir: usize,
+    volume: f64,
+    segment: &'a [(f64, LinearForm)],
+    alpha: f64,
+    speed: f64, // signed storage change on this segment in m³/h
+}
+
+// First variation of a moving pressure observation, used only by pricing.
+struct CrossingDerivative {
+    reservoir: usize,
+    volume: f64,
+    rate_ratios: Vec<f64>,
+    chord_offset: LinearForm,
+}
+
 #[derive(Clone)]
 pub(crate) struct OperatingPoint {
     pub interval: usize,
     pub fraction: f64,
     time: f64,
+    crossing: Option<Arc<CrossingDerivative>>,
     owners: Vec<bool>,
     groups: Vec<bool>,
     plants: Vec<bool>,
@@ -146,6 +165,7 @@ impl OperatingPoint {
             interval,
             fraction,
             time,
+            crossing: None,
             storage,
             owners,
             groups,
@@ -164,6 +184,7 @@ impl OperatingPoint {
             interval: self.interval,
             fraction: self.fraction,
             time: self.time,
+            crossing: self.crossing.clone(),
             owners,
             groups,
             plants,
@@ -284,13 +305,87 @@ impl OperatingPoints {
         columns: &[f64],
     ) -> Option<Self> {
         let mut events = vec![Vec::new(); p.mesh.dt.len()];
-        let mut any_event = false;
+        self.level_crossings(p, storage, columns, |event| {
+            events[event.interval].push((event.fraction, p.layout.component(event.reservoir)));
+        });
+        self.with_events(p, events)
+    }
+
+    pub fn for_sensitivity(&self, p: &PreparedProblem<'_>, schedule: &Schedule) -> Self {
+        let columns = observation_columns(p, schedule);
+        let mut result = self.clone();
+        self.level_crossings(p, &schedule.storage, &columns, |event| {
+            let LevelCrossing {
+                interval,
+                fraction,
+                reservoir: r,
+                volume,
+                segment,
+                alpha,
+                speed,
+            } = event;
+            let mut owners = vec![false; p.layout.components.count + 1];
+            owners[p.layout.component(r)] = true;
+            let mut point = OperatingPoint::new(
+                &p.routing,
+                &p.layout,
+                &p.mesh,
+                (interval, fraction),
+                owners,
+                &p.data.topology,
+                p.case(),
+            );
+            // Replay locates the crossing on the sampled storage chord.
+            // Pressure uses the actual integrated arrival wave at that time.
+            let mut chord_offset = segment[0].1.clone().scaled(1. - alpha);
+            chord_offset.add_scaled(&segment[1].1, alpha);
+            chord_offset.add_scaled(&point.storage[r].2, -1.);
+            let rate_ratios = point
+                .storage
+                .iter()
+                .enumerate()
+                .map(|(i, (cell, _, _))| {
+                    let mesh = p.layout.node(i);
+                    let v = &schedule.storage[i];
+                    let rate = (v[*cell + 1] - v[*cell]) / mesh.dt[*cell]
+                        + p.routing.paths.storage_correction_rate(
+                            i,
+                            mesh.grid[*cell],
+                            mesh.grid[*cell + 1],
+                            point.time,
+                            &columns,
+                        );
+                    rate / speed
+                })
+                .collect();
+            point.crossing = Some(Arc::new(CrossingDerivative {
+                reservoir: r,
+                volume,
+                rate_ratios,
+                chord_offset,
+            }));
+            result.points.push(Arc::new(point));
+        });
+        result.points.sort_by(|a, b| {
+            a.interval
+                .cmp(&b.interval)
+                .then(a.fraction.total_cmp(&b.fraction))
+        });
+        result
+    }
+
+    fn level_crossings(
+        &self,
+        p: &PreparedProblem<'_>,
+        storage: &[Vec<f64>],
+        columns: &[f64],
+        mut visit: impl FnMut(LevelCrossing<'_>),
+    ) {
         for (r, cuts) in self.cuts.iter().enumerate() {
             if cuts.is_empty() {
                 continue;
             }
             let grid = p.layout.node(r);
-            let comp = p.layout.component(r);
             for (t, path) in p.routing.storage_shape[r].iter().enumerate() {
                 let value = |v: &(f64, LinearForm)| {
                     storage[r][t] * (1. - v.0) + storage[r][t + 1] * v.0 + v.1.value(columns)
@@ -302,24 +397,25 @@ impl OperatingPoints {
                     let hi = a.max(b);
                     for &knot in cuts {
                         if lo < knot && knot < hi {
-                            let f = segment[0].0
-                                + (segment[1].0 - segment[0].0) * ((knot - a) / (b - a));
+                            let width = segment[1].0 - segment[0].0;
+                            let alpha = (knot - a) / (b - a);
+                            let f = segment[0].0 + width * alpha;
                             let time = grid.grid[t] + f * grid.dt[t];
                             let k = p.mesh.cell_at(time);
-                            events[k].push((
-                                ((time - p.mesh.grid[k]) / p.mesh.dt[k]).clamp(0., 1.),
-                                comp,
-                            ));
-                            any_event = true;
+                            visit(LevelCrossing {
+                                interval: k,
+                                fraction: ((time - p.mesh.grid[k]) / p.mesh.dt[k]).clamp(0., 1.),
+                                reservoir: r,
+                                volume: knot,
+                                segment,
+                                alpha,
+                                speed: (b - a) / (width * grid.dt[t]),
+                            });
                         }
                     }
                 }
             }
         }
-        if !any_event {
-            return None;
-        }
-        self.with_events(p, events)
     }
 
     /// Pressure observations at the extrema of the reconstructed water path.
@@ -798,6 +894,12 @@ impl OperatingPoints {
             } else {
                 None
             };
+            let fixed_volume = |r: usize| {
+                let (cell, f, correction) = &point.storage[r];
+                storage[r][*cell] * (1. - *f)
+                    + storage[r][*cell + 1] * *f
+                    + nlp::linear_expression(correction, river_columns, mzero)
+            };
             let mut head = vec![mzero; nr + nj];
             for (r, reservoir) in s.reservoirs.iter().enumerate() {
                 if !node_active(point, r) {
@@ -809,10 +911,17 @@ impl OperatingPoints {
                     head[r] = mzero + reservoir.level.trial_level(reservoir.initial_storage);
                     continue;
                 }
-                let (cell, f, correction) = &point.storage[r];
-                let volume = storage[r][*cell] * (1. - *f)
-                    + storage[r][*cell + 1] * *f
-                    + nlp::linear_expression(correction, river_columns, mzero);
+                // At a transverse level crossing V_c(t) = K, implicit
+                // differentiation gives dt = -dV_c / V'_c. Every reservoir
+                // observed at that instant acquires the term V'_r dt.
+                let volume = match &point.crossing {
+                    Some(c) => {
+                        let chord = fixed_volume(c.reservoir)
+                            + nlp::linear_expression(&c.chord_offset, river_columns, mzero);
+                        fixed_volume(r) - (chord - c.volume) * c.rate_ratios[r]
+                    }
+                    None => fixed_volume(r),
+                };
                 if let crate::StorageCurve::Polynomial {
                     reference_volume,
                     elevation,

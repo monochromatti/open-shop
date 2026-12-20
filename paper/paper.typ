@@ -1283,6 +1283,24 @@ inflow income excluded. At the supplied feasible point let $A$ collect the
 equality gradients, including the rows fixing $u$, and let $G$ collect
 outward gradients of binding inequalities and variable bounds.
 
+A power limit can bind between hydraulic vertices. For example, a
+falling downstream level may expose the outlet floor. If the upstream
+level is also falling, net head can reach its maximum at that instant.
+An inflow perturbation moves the maximum in time. Following the
+event-time sensitivity argument of @hiskens-pai, let $C(tau) = K$
+locate a strict crossing on a storage chord of nonzero slope. Write
+$delta$ for a variation at fixed time. The changes in crossing time and
+in the volume observed at reservoir $r$ are
+$
+  d tau = - (delta C(tau)) / (dot(C)(tau)), quad
+  d V_r = delta V_r(tau) + dot(V)_r(tau) d tau.
+$
+Pricing uses the sampled chord to locate the same event as replay.
+The second equation uses the instantaneous arrival rate from river
+routing. These derivatives describe an isolated crossing while the
+order of events is unchanged. They do not cover tangencies or changes
+in event order.
+
 An interior discharge knot in a linear efficiency table needs two
 slopes. Let $a_-$ and $a_+$ denote the slopes from the left and right,
 interpolated in head as in @eq:headwiseefficiency. The contribution from

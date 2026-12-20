@@ -496,8 +496,7 @@ fn floating_pressure_reference_respects_absolute_bounds_without_changing_flow() 
     }
 }
 
-#[test]
-fn crossing_an_outlet_head_floor_cannot_hide_an_interior_power_peak() {
+fn outlet_floor_case() -> (ScheduleCase, Controls) {
     let mut case = pressure_loop();
     case.system.junctions.clear();
     case.system.tunnels.clear();
@@ -536,7 +535,6 @@ fn crossing_an_outlet_head_floor_cannot_hide_an_interior_power_peak() {
     case.prices = vec![100.];
     case.commitment.insert("Unit".into(), vec![true]);
     case.commitment.insert("Downstream unit".into(), vec![true]);
-    let mut problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -545,6 +543,58 @@ fn crossing_an_outlet_head_floor_cannot_hide_an_interior_power_peak() {
         river_opening: vec![],
         tunnel_opening: vec![],
     };
+    (case, controls)
+}
+
+#[test]
+fn inflow_changes_the_time_of_peak_power() {
+    // The downstream reservoir falls through the outlet floor. Until
+    // that instant net head rises, then it falls with the upper lake.
+    let at_limit = |extra: f64| {
+        let (mut case, mut controls) = outlet_floor_case();
+        case.inflows
+            .insert("Lower".into(), vec![0.1 + extra / 3600.]);
+        // Solve the scalar power limit independently of dispatch.
+        let (mut lo, mut hi) = (8., 10.);
+        for _ in 0..52 {
+            let q = (lo + hi) / 2.;
+            let time = 2. / (19.9 - q - extra / 3600.);
+            let peak = 0.00981 * q * (100. - 5. * q * time) * 0.9;
+            if peak > 7.2 {
+                hi = q;
+            } else {
+                lo = q;
+            }
+        }
+        controls.unit_flow[0][0] = lo;
+        let schedule = SchedulingProblem::new(&case)
+            .unwrap()
+            .reconstruct(&controls)
+            .unwrap();
+        assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+        (case, schedule)
+    };
+    let (case, s) = at_limit(0.);
+    let values = SchedulingProblem::new(&case)
+        .unwrap()
+        .inflow_values(&s, &SolveOptions::default())
+        .unwrap();
+    let (loss, gain) = values.directions(1, 0).unwrap();
+    for volume in [1., 10., 100.] {
+        let left = (s.objective - at_limit(-volume).1.objective) / volume;
+        let right = (at_limit(volume).1.objective - s.objective) / volume;
+        // The one-sided secants have first-order error. Their average
+        // cancels the leading term at this smooth, transverse crossing.
+        assert!((loss - left).abs() < 1.2e-7 * volume);
+        assert!((gain - right).abs() < 1.2e-7 * volume);
+        assert!((gain - (left + right) / 2.).abs() < 5e-8);
+    }
+}
+
+#[test]
+fn crossing_an_outlet_head_floor_cannot_hide_an_interior_power_peak() {
+    let (case, controls) = outlet_floor_case();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let physical = problem.reconstruct(&controls).unwrap();
     for head in [50., 75., 80.] {
         assert!(case.system.units[0].power(10., head).unwrap() < 7.2);

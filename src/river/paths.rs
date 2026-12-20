@@ -384,6 +384,22 @@ impl RiverPaths {
             })
     }
 
+    /// Time derivative of the storage correction in m³/h.
+    pub(crate) fn storage_correction_rate(
+        &self,
+        r: usize,
+        a: f64,
+        b: f64,
+        time: f64,
+        columns: &[f64],
+    ) -> f64 {
+        self.reservoir[r].as_ref().map_or(0., |wave| {
+            let arrival = wave.form_at(time, crate::TimeSide::Right).value(columns);
+            let mean = wave.integral(a, b).value(columns) / (b - a);
+            3600. * (arrival - mean)
+        })
+    }
+
     /// Rows relative to the hydraulic endpoint chord. Bounding each Bernstein
     /// coefficient bounds the entire storage curve; these are candidate rows
     /// only, not necessary constraints for bounding the original objective.
