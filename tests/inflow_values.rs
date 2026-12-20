@@ -123,13 +123,10 @@ fn earlier_inflow_increases_head_at_the_terminal_cut_intersection() {
     }
 }
 
-#[test]
-fn overflow_prices_arrivals_and_water_still_in_transit_separately() {
-    let mut case = lake(1_000., &[2.], &[0.]);
+fn delayed_lake(initial: f64) -> ScheduleCase {
+    let mut case = lake(initial, &[2.], &[0.]);
     case.commitment.insert("G".into(), vec![false]);
     case.terminal_values.clear();
-    // Retaining water upstream pays more than releasing it, so precisely
-    // the incoming volume must spill from the initially full reservoir.
     let mut lower = case.system.reservoirs[0].clone();
     lower.name = "Lower".into();
     lower.initial_storage = 20_000.;
@@ -142,6 +139,14 @@ fn overflow_prices_arrivals_and_water_still_in_transit_separately() {
     river.target = "Lower".into();
     river.water_value = 0.01;
     river.transport = serde_json::from_value(json!({"kind":"fixed","delay":0.25})).unwrap();
+    case
+}
+
+#[test]
+fn overflow_prices_arrivals_and_water_still_in_transit_separately() {
+    // Retaining water upstream pays more than releasing it, so precisely
+    // the incoming volume must spill from the initially full reservoir.
+    let case = delayed_lake(1_000.);
     let value = 0.75 * 0.03 + 0.25 * 0.01;
     check(&case, 0, value, value);
 }
@@ -199,4 +204,67 @@ fn tabulated_cascade_prices_match_independent_one_cubic_metre_additions() {
             );
         }
     }
+}
+
+#[test]
+fn local_storage_and_delayed_arrivals_on_different_grids() {
+    let mut case = delayed_lake(500.);
+    // The orifice approaches equilibrium at 800 m³. Its changing discharge
+    // requires smaller steps upstream than in the receiving reservoir.
+    let river = &mut case.system.rivers[0];
+    river.gate = Bounds::new(1., 1.);
+    river.law = RiverLaw::Orifice {
+        crest: 89.98,
+        coefficient: 2. / 0.18_f64.sqrt(),
+        allow_dry: false,
+    };
+    let options = SolveOptions::default();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.solve(&options).unwrap();
+    assert!(schedule.time.node(0).len() > schedule.time.node(1).len());
+    let values = problem.inflow_values(&schedule, &options).unwrap();
+    let price = values.prices().unwrap()[0][0];
+    let (loss, gain) = values.directions(0, 0).unwrap();
+
+    // One-sided secants include curvature. For larger perturbations the
+    // independent solves may also refine on a different partition.
+    for volume in [100., 10., 1.] {
+        let secant = |h: f64| {
+            let mut shifted = case.clone();
+            shifted.inflows.get_mut("Lake").unwrap()[0] += h / 3600.;
+            let result = SchedulingProblem::new(&shifted)
+                .unwrap()
+                .solve(&options)
+                .unwrap();
+            assert!(result.validation.feasible);
+            assert_eq!(result.commitment, schedule.commitment);
+            (result.objective - schedule.objective) / h
+        };
+        let left = secant(-volume);
+        let right = secant(volume);
+        let tolerance = volume * 2e-6;
+        assert!((left - loss).abs() < tolerance);
+        assert!((right - gain).abs() < tolerance);
+        if volume == 1. {
+            assert!(((left + right) / 2. - price).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn profitable_slack_inside_the_activity_tolerance() {
+    let case = lake(70_000., &[0.], &[2000.]);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions::default();
+    let mut controls = problem.solve(&options).unwrap().controls().unwrap();
+    // The active cone treats the turbine as fully loaded. The high price
+    // makes even the remaining half-tolerance of discharge valuable.
+    controls.unit_flow[0][0] = 10. * (1. - 0.5 * options.tolerance);
+    let schedule = problem.reconstruct(&controls).unwrap();
+    assert!(schedule.validation.feasible);
+    let values = problem.inflow_values(&schedule, &options).unwrap();
+    assert!(values.stationarity_residual() <= options.tolerance);
+    assert!(values.complementarity_residual() > options.tolerance);
+    assert!(values.prices().is_none());
+    assert!(values.directions(0, 0).is_err());
 }

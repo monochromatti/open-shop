@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::io::stdout(),
         &serde_json::json!({
             "stationarity_residual": values.stationarity_residual(),
+            "complementarity_residual": values.complementarity_residual(),
             "prices": values.prices(),
         }),
     )?;
