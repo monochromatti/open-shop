@@ -2,76 +2,83 @@
 #show: article
 
 #title-block[
-  Nonlinear hydropower scheduling \
-  with delayed flows and \
-  local time refinement
+  Short-term hydropower planning \
+  on connected watercourses
 ]
 #abstract-block[
-  A reservoir may overflow between two successive operating decisions
-  even when its water balance closes exactly over the interval. We formulate
-  short-term hydropower scheduling on a fixed grid of decisions and allow
-  each hydraulically coupled part of the network to use its own integration
-  steps. We integrate delayed arrivals between river events and locate
-  storage extrema on the resulting polynomial paths. A discrete gradient
-  relates changes in stored energy to the head used for generation and
-  pumping. The same controls can then be evaluated on a finer grid without
-  introducing new switching opportunities. We describe the mixed-integer
-  search and nonlinear dispatch in OpenSHOP, derive objective bounds for
-  a fixed discretization, and examine how spill and travel time affect
-  the marginal value of inflow. In a three-reservoir cascade, the predicted
-  gains from twelve separate one-cubic-metre additions agree with
-  reoptimized income changes to within $10^(-6)$ currency units.
+  Short-term hydropower planning determines when to generate electricity,
+  pump water and hold capacity in reserve. The operator must weigh current
+  revenue against the future value of stored water across a network of
+  plants and reservoirs. We present a mixed-integer nonlinear formulation
+  that accounts for the pressure losses incurred as water flows through
+  shared tunnels and the time it takes to reach downstream plants by river.
+  We distinguish the times at which operators can change a schedule
+  from the time steps needed to resolve its hydraulic effects.
+  In OpenSHOP, this separation lets us refine the calculation locally
+  while preserving water balance across the network. We show how a
+  schedule can violate storage limits between operating decisions and
+  why, at the onset of spill, the loss from removing water can exceed
+  the gain from adding the same amount.
 ]
 
 = Introduction
 
-Consider a plant that draws water from a small regulating reservoir, or
-forebay. A release from an upstream plant reaches the forebay at
-$20 thin "m"^3"/s"$ for the first half of an hour and then ceases. A steady
-discharge of $10 thin "m"^3"/s"$ restores the initial volume by the end of the
-hour. At the half-hour, however, the forebay must hold an additional
-$18 thin 000 thin "m"^3$. If it has only $1000 thin "m"^3$ of usable storage, the
-hourly balance conceals a physically impossible schedule.
+A hydropower operator can generate electricity when prices are high
+or store water in anticipation of better conditions. In a cascade, a
+release that reduces the upstream plant's ability to generate later
+can supply several downstream plants. Deciding when to use the water
+therefore requires a plan for the entire watercourse.
 
-An hourly commitment can thus depend on what happens over a few
-minutes. Allowing the unit to switch at the arrival time would change
-the scheduling problem. Resolving every plant at the time scale of the
-smallest reservoir would enlarge every dispatch calculation.
+A short-term plan translates this trade-off into operating decisions.
+The operator chooses which units to start, how much water to pass through
+each plant and how much generating capacity to reserve. Where pumping
+is available, the operator can buy electricity to return water to a
+higher reservoir. These decisions must respect equipment limits, keep
+reservoir levels within bounds and maintain required river flows.
 
-Head-dependent scheduling couples unit commitment to nonlinear
-power production~@catalao. Models of river delay address the timing of
-delivery between plants~@ge, including its implications for spinning
-reserve~@kang. These effects act on different time scales. A change in
-the downstream water level can alter the upstream turbine's net head
-immediately, even though the water leaving that turbine takes time to
-reach the downstream reservoir.
+Tunnels and rivers carry water between parts of the system. Their
+hydraulics couple operating decisions in different ways. When two
+plants draw through a common tunnel, a higher discharge at one plant
+increases friction losses along the shared path. The resulting drop in pressure
+can reduce output at the other plant even if its discharge is unchanged.
+Along a river, the travel time of a release determines when a downstream
+plant can use the water and how much storage it needs in the meantime.
 
-We study how to represent both effects when the operator fixes the
-decision times in advance. We combine local time stepping, as used in
-conservative finite-volume methods~@faille2008, with separate grids for
-controls and states in direct optimal control~@sassmitsos. The quantity
-that links grids is the cumulative volume delivered by a river. Its
-departure from uniform delivery gives the storage excursion missed by
-linear interpolation between reservoir readings. We use this identity
-to impose storage limits during commitment search, to evaluate head
-during nonlinear dispatch and to check the resulting schedule on a
-finer grid.
+The scheduling literature has examined how generation depends on
+hydraulic head~@catalao and how river travel times affect production
+schedules~@ge and reserve provision~@kang. We consider the two effects
+together when operating decisions are made at prescribed times.
+A small reservoir can fill between successive decisions, and its changing
+level can alter flows throughout a connected tunnel system. A schedule
+that satisfies every limit at the decision times may consequently fail
+between them.
 
-We develop the formulation for deterministic prices and inflows.
-The objective combines electricity and reserve revenue, operating costs
-and the value of water left in reservoirs and rivers. We assume
-quasi-steady tunnel flow and prescribe river travel-time responses.
-The model excludes water hammer and the hydraulic transients that would
-follow reserve activation.
+Our approach separates the timing of decisions from the resolution of
+the hydraulic calculation. We solve for pressures and flows together
+where plants share waterways. Each pressure system can use its own time
+steps, with the volume conveyed by rivers linking systems on different
+grids. This combines the conservation principle of local time stepping~@faille2008 with the separate treatment of states and controls in direct
+optimal control~@sassmitsos. Refining the calculation leaves the operator's
+available switching times unchanged.
 
-Starting from the water balance in @sec:water, we derive the physical
-constraints and economic objective. @sec:solution presents the search
-and independent checks. @sec:examples returns to the forebay and examines
-marginal water values. The appendix derives bounds on the discrete model.
+We formulate the problem for known inflows and electricity prices, with
+a terminal value for water remaining in storage or in transit.
+Starting from the water balance in @sec:water, we derive the hydraulic
+equations, operating constraints and economic objective. @sec:solution
+describes how OpenSHOP searches over unit commitments and optimizes
+dispatch. @sec:examples examines feasibility and marginal water values.
+The appendix derives bounds on the objective of the discretized model.
 
 #pagebreak(weak: true)
 = Water balance and hydraulic head
 <sec:water>
+
+We represent the watercourse as a network. Reservoirs store water,
+junctions connect waterways, and boundaries prescribe external water
+levels. The balance at each node accounts for transfers through tunnels,
+channels and generating or pumping units, as well as water entering
+and leaving rivers. A release into a river can remain in transit across
+several operating intervals.
 
 Let $0=tau_0<dots.h.c<tau_T$ be time edges in hours,
 $Delta_t=tau_(t+1)-tau_t$ the interval duration, and
@@ -242,6 +249,12 @@ $c_(i) (b-a)^2/12$.
 ) <fig:network>
 
 = Tunnel hydraulics and energy conversion
+
+The power available to a turbine depends on the difference in head
+across it. Part of the head available between reservoirs is lost as
+water passes through tunnels and gates. To compute the head at each
+machine we first relate the flow in each tunnel to the heads at its
+ends. We assume quasi-steady flow and neglect water hammer.
 
 == Tunnels and gates
 
@@ -462,6 +475,12 @@ no exclusion is supplied; shared ternary-machine characteristics are not modeled
 
 = Outlets and river transport
 
+A river carries water from an outlet or a plant to a downstream
+reservoir, junction or boundary. We distinguish the discharge entering
+the river from the flow arriving at its destination. A prescribed
+travel-time response relates the two and determines the volume still
+in transit.
+
 == Entry laws, river junctions and splits
 
 A river _reach_ is a link with a defined entry and downstream destination.
@@ -679,10 +698,10 @@ $theta=(u-a)/(b-a)$,
 $ V_i (u) = (1-theta) V_i (a) + theta V_i (b)
     + underbrace(A_i (a,u) - theta A_i (a,b), "departure from uniform delivery"). $ <eq:excursion>
 
-The last term is independent of the held net rate. It vanishes at both
-endpoints. In the forebay of the introduction it reaches half the
-hour's delivery at the half-hour. A model supplied only with the hourly
-total loses precisely this term.
+The last term measures how much more water has arrived by time $u$
+than would have arrived at a uniform rate. It vanishes at both endpoints.
+An early concentration of arrivals can thus raise the peak storage
+without changing either endpoint volume.
 
 Integrating the piecewise-polynomial arrival rate gives a continuous
 storage path. On each piece between arrival events, suppose the rate
@@ -1888,10 +1907,12 @@ the prices with independent changes in income for a tabulated cascade.
 
 == A forebay with a delayed inflow
 
-In the introductory example the forebay starts half full, with
-$500 thin "m"^3$ in storage. An upstream unit has stopped, but its last
-release continues to arrive for half an hour. Let $q$ denote the
-constant downstream discharge in $"m"^3"/s"$. With volumes in cubic
+Consider a small regulating reservoir, or forebay, feeding a downstream
+plant. The forebay has $1000 thin "m"^3$ of usable storage and starts
+half full. The upstream unit has stopped. Its last release reaches
+the forebay at $20 thin "m"^3"/s"$ during the first half of the hour,
+after which the inflow ceases. Let $q$ denote the downstream discharge, held
+constant throughout the hour and measured in $"m"^3"/s"$. With volumes in cubic
 metres, the two balances give
 $ V(0.5) = 500 + 1800(20-q), quad V(1) = 500 + 3600(10-q). $
 The upper limit at the half-hour requires $q >= 20-500/1800$, whereas
@@ -1948,13 +1969,19 @@ and the #link("https://github.com/monochromatti/open-shop/blob/930583d1c803dc03c
 
 = Discussion
 
-The forebay example isolates the distinction between a feasible volume
-balance and a feasible trajectory. Integrating the arrival wave over
-arbitrary subintervals lets the same representation serve two purposes.
-It constrains the commitment search between decisions and supplies the
-water balance when a pressure system needs shorter integration steps.
-The last example illustrates the economic consequence. The fraction of
-a release still in transit affects the value of water upstream.
+The economic return from a release depends on where the water flows
+and when it arrives. In a shared tunnel, increasing one unit's
+discharge can lower the head available to other units. The resulting
+loss of production reduces the benefit of the additional discharge. In a river cascade, the downstream benefit depends on
+whether the receiving reservoir can accommodate the arriving water
+and whether it arrives in time to generate.
+
+These interactions determine where the model needs detail. A pressure
+change calls for a joint calculation across the connected waterways.
+A short-lived inflow peak may require finer integration only at the
+receiving reservoir and its pressure system. Keeping the operating
+decisions fixed during refinement lets us assess both effects for the
+same proposed schedule.
 
 Three limitations govern the interpretation of a result. Replay tests
 the time discretization under the supplied equipment curves and river
