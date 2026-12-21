@@ -335,6 +335,14 @@ impl OperatingPoints {
                 &p.data.topology,
                 p.case(),
             );
+            // Replay still checks pressure at this time. A strict crossing
+            // needs admissible volumes on both sides of the knot. Roundoff
+            // at a full or empty reservoir cannot define a moving event.
+            let bounds = p.case().system.reservoirs[r].storage;
+            if volume <= bounds.min || volume >= bounds.max {
+                result.points.push(Arc::new(point));
+                return;
+            }
             // Replay locates the crossing on the sampled storage chord.
             // Pressure uses the actual integrated arrival wave at that time.
             let mut chord_offset = segment[0].1.clone().scaled(1. - alpha);
