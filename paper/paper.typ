@@ -1296,8 +1296,9 @@ $
   d V_r = delta V_r(tau) + dot(V)_r(tau) d tau.
 $
 A strict crossing requires admissible volumes on both sides of $K$.
-We therefore exclude knots at the storage bounds, where roundoff alone
-can make a nearly constant volume appear to cross a level.
+Roundoff alone can make a full or empty reservoir appear to cross a
+bound. In that case we retain the pressure observation at its replay
+time and assign no event-time derivative.
 Pricing uses the sampled chord to locate the same event as replay.
 The second equation uses the instantaneous arrival rate from river
 routing. These derivatives describe an isolated crossing while the

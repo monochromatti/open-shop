@@ -116,12 +116,6 @@ fn precompute_level_cuts(case: &crate::ScheduleCase) -> Arc<[Vec<f64>]> {
                 }
                 cuts.push(lo / 2. + hi / 2.);
             }
-            // A strict crossing needs feasible volumes on both sides.
-            // Roundoff at a full or empty reservoir can otherwise turn a
-            // stationary path into a spurious moving pressure observation.
-            cuts.retain(|&v| reservoir.storage.min < v && v < reservoir.storage.max);
-            cuts.sort_by(f64::total_cmp);
-            cuts.dedup();
             cuts
         })
         .collect::<Vec<_>>()
@@ -341,6 +335,14 @@ impl OperatingPoints {
                 &p.data.topology,
                 p.case(),
             );
+            // Replay still checks pressure at this time. A strict crossing
+            // needs admissible volumes on both sides of the knot. Roundoff
+            // at a full or empty reservoir cannot define a moving event.
+            let bounds = p.case().system.reservoirs[r].storage;
+            if volume <= bounds.min || volume >= bounds.max {
+                result.points.push(Arc::new(point));
+                return;
+            }
             // Replay locates the crossing on the sampled storage chord.
             // Pressure uses the actual integrated arrival wave at that time.
             let mut chord_offset = segment[0].1.clone().scaled(1. - alpha);
