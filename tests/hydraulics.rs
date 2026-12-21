@@ -592,6 +592,36 @@ fn inflow_changes_the_time_of_peak_power() {
 }
 
 #[test]
+fn roundoff_at_full_storage_does_not_create_a_moving_level_crossing() {
+    let (mut case, controls) = outlet_floor_case();
+    // The upper lake drains while the lower lake stays full to numerical
+    // tolerance. The last table segment lies outside admissible storage.
+    let lower = &mut case.system.reservoirs[1];
+    lower.storage.max = 72_000.;
+    lower.initial_storage = 72_000. - 1e-8;
+    lower.level = StorageCurve::Table(
+        TableCurve::new(vec![0., 72_000., 80_000.], vec![90., 120., 125.]).unwrap(),
+    );
+    case.inflows.insert("Lower".into(), vec![10.]);
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut schedule = problem.reconstruct(&controls).unwrap();
+    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+    let options = SolveOptions::default();
+    let reference = problem.inflow_values(&schedule, &options).unwrap();
+    // Simulate an endpoint error of 3e-8 m³ (8.3e-12 m³/s over the hour).
+    schedule.storage[1][1] = 72_000. + 2e-8;
+    let perturbed = problem.inflow_values(&schedule, &options).unwrap();
+    for (a, b) in reference
+        .prices()
+        .unwrap()
+        .iter()
+        .zip(perturbed.prices().unwrap())
+    {
+        assert!((a[0] - b[0]).abs() <= options.tolerance);
+    }
+}
+
+#[test]
 fn crossing_an_outlet_head_floor_cannot_hide_an_interior_power_peak() {
     let (case, controls) = outlet_floor_case();
     let mut problem = SchedulingProblem::new(&case).unwrap();

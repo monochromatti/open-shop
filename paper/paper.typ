@@ -1295,6 +1295,9 @@ $
   d tau = - (delta C(tau)) / (dot(C)(tau)), quad
   d V_r = delta V_r(tau) + dot(V)_r(tau) d tau.
 $
+A strict crossing requires admissible volumes on both sides of $K$.
+We therefore exclude knots at the storage bounds, where roundoff alone
+can make a nearly constant volume appear to cross a level.
 Pricing uses the sampled chord to locate the same event as replay.
 The second equation uses the instantaneous arrival rate from river
 routing. These derivatives describe an isolated crossing while the
@@ -1328,6 +1331,8 @@ the dispatch solve, keeping the unit bounds on every original component
 of $d$. For example, if $d_2 = 100 d_1$, eliminating $d_2$ leaves
 $abs(d_1) <= 0.01$. Dropping that bound would overstate the available
 improvement by a factor of 100 for an objective proportional to $d_1$.
+For this linear program we eliminate the equality multipliers from
+PIQP's regularized Newton equations and recover them by substitution.
 We evaluate the residual after recovering the original multipliers.
 At a discharge knot it bounds first-order improvement from above, since
 $abs(min(d_q,0)) <= abs(d_q)$ and every physical direction in the box

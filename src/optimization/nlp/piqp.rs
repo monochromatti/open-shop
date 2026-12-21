@@ -371,7 +371,13 @@ impl PiqpSolver {
         let mut xl_copy = clamp_bounds(x_l);
         let mut xu_copy = clamp_bounds(x_u);
 
-        let settings = build_settings(config);
+        let mut settings = build_settings(config);
+        if p_mat.nnz() == 0 {
+            // The tangent LP has no quadratic curvature. Condense the
+            // equality multipliers in PIQP's regularized Newton system,
+            // retaining the inequality rows and the original tolerances.
+            settings.kkt_solver = ffi::PIQP_SPARSE_LDLT_EQ_COND;
+        }
         let can_update = !self.workspace.is_null()
             && self.n == n
             && self.p == p
@@ -511,6 +517,9 @@ impl PiqpSolver {
 }
 
 mod ffi {
+    // piqp_c/piqp_typedef.h, piqp_kkt_solver
+    pub(super) const PIQP_SPARSE_LDLT_EQ_COND: c_int = 2;
+
     use std::ffi::{c_int, c_void};
 
     #[repr(C)]

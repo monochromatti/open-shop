@@ -116,6 +116,12 @@ fn precompute_level_cuts(case: &crate::ScheduleCase) -> Arc<[Vec<f64>]> {
                 }
                 cuts.push(lo / 2. + hi / 2.);
             }
+            // A strict crossing needs feasible volumes on both sides.
+            // Roundoff at a full or empty reservoir can otherwise turn a
+            // stationary path into a spurious moving pressure observation.
+            cuts.retain(|&v| reservoir.storage.min < v && v < reservoir.storage.max);
+            cuts.sort_by(f64::total_cmp);
+            cuts.dedup();
             cuts
         })
         .collect::<Vec<_>>()
