@@ -431,7 +431,6 @@ impl PreparedProblem<'_> {
             }
         };
         let point = nlp::solve(problem, &budget, termination, Some(&mut check))?;
-        let converged = point.status.converged();
         let (mut schedule, fallback) = match (verified, termination) {
             (Some(s), nlp::Termination::Feasibility) => (s, None),
             (best, _) => {
@@ -443,12 +442,12 @@ impl PreparedProblem<'_> {
                     {
                         (s, None)
                     }
-                    // When the NLP converged to a higher-revenue point whose
-                    // violation lies outside the current operating-point set,
-                    // expose it so the outer loop can add the missing crossing
-                    // while retaining the verified iterate as a fallback.
+                    // A feasible NLP iterate can expose a missing operating
+                    // crossing even when the trust-region search stalls.
+                    // Keep the verified schedule while adding the crossing.
                     Ok(s)
-                        if converged
+                        if (point.status.converged()
+                            || point.status == nlp::SolverStatus::Stalled)
                             && termination == nlp::Termination::Optimality
                             && best.as_ref().is_some_and(|b| s.objective > b.objective) =>
                     {

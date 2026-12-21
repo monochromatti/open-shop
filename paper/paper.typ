@@ -1443,7 +1443,10 @@ dominant with positive diagonal. We reject steps for which PIQP reaches
 its iteration limit. The first-order test checks primal feasibility,
 projected stationarity and the product of each inequality multiplier
 with its slack. Termination on a small step alone can leave a feasible
-dispatch that fails this test.
+dispatch that fails this test. If the trust-region search exhausts its
+attempts at a feasible point without accepting a step, we report a stall.
+Repeated failures of the quadratic solver provide no evidence that the
+remaining economic gain is small.
 
 For interval means and operating observations, the dispatch evaluator
 uses the same sparse chain rule for tunnel and machine heads. The signed

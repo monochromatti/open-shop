@@ -806,7 +806,7 @@ pub(crate) fn solve<'a, 'f>(
             }
             Step::Stop(status) => break status,
             Step::Rejected if sqp.iterate.feasible(sqp.tolerance) => {
-                break SolverStatus::Acceptable;
+                break SolverStatus::Stalled;
             }
             Step::Rejected => break SolverStatus::LocalInfeasibility,
         }
@@ -1863,6 +1863,25 @@ mod tests {
         .unwrap();
         let flow = point.x[x.var_id().unwrap().index()];
         assert!((flow - 0.25).abs() < 1e-7, "{flow} {:?}", point.status);
+    }
+
+    #[test]
+    fn rejected_trials_do_not_establish_convergence_at_a_feasible_point() {
+        // At zero the quadratic model predicts a unit marginal gain. The
+        // actual gain is negative for every positive trial above 1e-9.
+        let m = Model::new("narrow profitable interval");
+        variable!(m, 0.0 <= x <= 1.0, initial = 0.0);
+        objective!(m, Max, x - 1e27 * x.square().square());
+        let point = solve_nlp(
+            prepare(&m, vec![]).unwrap(),
+            &SolveOptions::default(),
+            Termination::Optimality,
+            None,
+        )
+        .unwrap();
+        assert_eq!(point.x[x.var_id().unwrap().index()], 0.);
+        assert_eq!(point.status, SolverStatus::Stalled);
+        assert!(!point.status.converged());
     }
 
     #[test]
