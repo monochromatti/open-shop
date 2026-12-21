@@ -44,6 +44,9 @@ pub enum SolverStatus {
     /// Feasible, but stationarity is not established: the step, or both the
     /// predicted and realized objective changes, became negligible.
     Acceptable,
+    /// The trust-region search exhausted its retries or contracted to its
+    /// minimum radius at a feasible iterate without establishing convergence.
+    Stalled,
     /// The iteration limit was reached.
     IterationLimit,
     /// Stopped at an infeasible point where no step reduces the violation.

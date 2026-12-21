@@ -51,11 +51,14 @@ returns `Error::GapNotReached` with the verified value and upper bound when
 the bound is too loose. `Error::NoSolution` means a search ended without a
 verified candidate, and `Error::Numerical` a singular or nonfinite evaluation.
 `solver_status` reports how the nonlinear dispatch stopped (`feasible`, `optimal`,
-`acceptable`, `iteration_limit`, `local_infeasibility`, `time_limit` or
+`acceptable`, `stalled`, `iteration_limit`, `local_infeasibility`, `time_limit` or
 `evaluation_error`). A feasibility solve can stop at the first feasible
 point. Its `feasible` status says nothing about income optimality. An
-`acceptable` stop also leaves stationarity unverified. Check physical
-validation separately.
+`acceptable` stop indicates negligible progress and leaves stationarity
+unverified. A `stalled` search exhausted its trust-region attempts or
+reached the radius limit at a feasible point. Only `optimal` and
+`acceptable` return true from `SolverStatus::converged()`. Check
+physical validation separately.
 
 `solve_report` returns the same schedule in `report.schedule`, with
 `first_verified`, the time at which a step first produced a schedule that
