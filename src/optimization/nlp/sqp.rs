@@ -612,7 +612,7 @@ impl Iterate {
 
 /// A revenue step can leave the nonlinear feasible set. Compare the
 /// restored objective with the last feasible point before allowing another
-/// revenue step. The radius belongs to the original revenue model.
+/// revenue step. The radius is the one used for the accepted trial.
 struct Restoration {
     origin: Iterate,
     radius: f64,
@@ -667,7 +667,10 @@ struct LocalModel {
 
 /// Outcome of one trust-region step.
 enum Step {
-    Accepted,
+    /// Radius of the accepted trial, after any retries or backtracking.
+    Accepted {
+        radius: f64,
+    },
     /// No acceptable step at this linearization.
     Rejected,
     Stop(SolverStatus),
@@ -785,11 +788,11 @@ pub(crate) fn solve<'a, 'f>(
 
         // 4. Convexify the reduced Hessian and take a trust-region step.
         let mut model = sqp.local_model(&mut reduced, &derivatives, restoring);
-        let origin = (sqp.optimality() && sqp.iterate.feasible(sqp.tolerance))
-            .then(|| (sqp.iterate.clone(), sqp.trust_radius));
+        let origin =
+            (sqp.optimality() && sqp.iterate.feasible(sqp.tolerance)).then(|| sqp.iterate.clone());
         match sqp.trust_region_step(&qp, m, &derivatives, &mut reduced, &mut model)? {
-            Step::Accepted => {
-                if let Some((origin, radius)) = origin
+            Step::Accepted { radius } => {
+                if let Some(origin) = origin
                     && !sqp.iterate.feasible(sqp.tolerance)
                 {
                     restoration = Some(Restoration {
@@ -1588,6 +1591,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         (pred_red, act_red, f_type): (f64, f64, bool),
     ) -> Step {
         let tol = self.tolerance;
+        let radius = self.trust_radius;
         let it = &mut self.iterate;
         let (prev_v_l1, prev_v_inf, prev_f) = (it.v_l1, it.v_inf, it.f);
         if !f_type && it.v_l1 > 0.0 {
@@ -1677,7 +1681,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             // This is a feasible checkpoint, not a stationarity claim.
             Step::Stop(SolverStatus::Acceptable)
         } else {
-            Step::Accepted
+            Step::Accepted { radius }
         }
     }
 
@@ -1742,7 +1746,9 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     return Some(if stop {
                         Step::Stop(SolverStatus::Optimal)
                     } else {
-                        Step::Accepted
+                        Step::Accepted {
+                            radius: self.trust_radius,
+                        }
                     });
                 }
             }
@@ -1882,6 +1888,39 @@ mod tests {
         assert_eq!(point.x[x.var_id().unwrap().index()], 0.);
         assert_eq!(point.status, SolverStatus::Stalled);
         assert!(!point.status.converged());
+    }
+
+    #[test]
+    fn restoration_contracts_from_the_backtracked_economic_trial() {
+        // At the origin the model proposes x = 1/2. The quartic makes
+        // this unprofitable, so backtracking takes x = 1/4. Restoring
+        // y >= x² consumes that gain. A quarter of the accepted radius
+        // gives x = 1/16, close to the optimum. Reusing 1/2 would send
+        // the next trial to 1/8, where even y = x² costs all the gain.
+        let m = Model::new("backtracked revenue step");
+        variable!(m, 0.0 <= x <= 1.0, initial = 0.0);
+        variable!(m, 0.0 <= y <= 1.0, initial = 0.0);
+        constraint!(m, 0.001 * x.square() <= 0.001 * y);
+        objective!(m, Max, x - 16.0 * x.square().square() - 8.0 * y);
+        let point = solve_nlp(
+            prepare(&m, vec![]).unwrap(),
+            &SolveOptions {
+                max_iterations: 5,
+                tolerance: 1e-11,
+                ..Default::default()
+            },
+            Termination::Optimality,
+            None,
+        )
+        .unwrap();
+        let u = point.x[x.var_id().unwrap().index()];
+        let v = point.x[y.var_id().unwrap().index()];
+        assert!(u * u <= v + 1e-8);
+        assert!(
+            u - 16.0 * u.powi(4) - 8.0 * v > 0.03,
+            "{u} {v} {:?}",
+            point.status
+        );
     }
 
     #[test]

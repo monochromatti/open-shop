@@ -1484,17 +1484,19 @@ revenue~@fletcher_leyffer allows progress in either quantity. A trial
 crossing a knot of a storage curve, for example, can temporarily increase
 violation before the new derivatives become available.
 
-When a revenue step leaves the feasible region, we retain its feasible
-origin and recompute normal steps at successive trial points. A failed
-correction can reflect a singular linearization at the trial point even
-when shorter feasible steps exist. We then return to the saved origin
-and quarter the original trust radius. We discard restoration multipliers
-and secant history before resuming revenue optimization.
+When a revenue step leaves the feasible region, we save its origin and
+the radius of the accepted trial. This radius includes any contractions
+during the search. For a backtracked step we use the reduced step length
+after damping, subject to the radius bounds. We then recompute normal
+steps at successive trial points. If correction fails, we return to the
+origin and quarter the saved radius. Using the radius from before the
+search could repeat a step that already failed. We discard restoration
+multipliers and secant history before resuming revenue optimization.
 
 Let $a>0$ be the trial gain over the origin and $b$ the gain after
 restoration. We return to the origin if the gain disappears during
 restoration or $b/a$ fails the sufficient increase test. A ratio below
-one quarter contracts the original radius by a factor of four. A ratio
+one quarter contracts the saved radius by a factor of four. A ratio
 above three quarters doubles it up to the radius cap. This ratio measures
 how much revenue survives restoration, independently of the agreement
 between the quadratic model and each trial.
