@@ -1456,16 +1456,31 @@ flow. For the larger of tail level and an outlet floor we use the
 symmetric slope $1/2$ at contact and zero curvature. These are numerical
 choices at nonsmooth points. Machine loss $k q^2$ has curvature $2k$.
 
-The local correction uses the same idea as lifted Newton methods~@lifting.
-Write $u$ for retained coordinates and $z$ for coordinates eliminated using
-the independent rows $F(z,u)=0$. The tangent step solves
-$ F_z Delta z = -F - F_u Delta u. $
-At a full trial $(hat(z),hat(u))$ we can reuse the original sparse factors
-for successive triangular solves,
-$ F_z (z,u) delta z = -F(hat(z),hat(u)). $
-This keeps the trial interfaces fixed. We consider the correction only for
-residuals above tolerance and corrections no larger in maximum norm than
-the original step. We recompute all nonlinear rows and the objective.
+=== Correcting a trial across the watercourse
+
+A change in release can satisfy a local transfer equation while upsetting
+the water balance of the receiving reservoir. We therefore correct all
+equality rows together. As in lifted Newton methods~@lifting, we reuse
+the factors of the local equations. The remaining balance equations
+determine how the correction can move the interfaces between blocks.
+
+Let $F(x)=0$ collect the equalities, $J=F'(x)$ and $y$ be the trial
+point. We seek a correction $delta$ satisfying $J delta = -F(y)$.
+Back-substitution on the pivot rows gives $delta = c + T s$, where $c$
+corrects the local equations at fixed interfaces. If $c$ satisfies all
+rows, we use it directly. Otherwise we minimize the total correction in
+scaled dispatch coordinates subject to the remaining equalities $R$,
+$ min_s quad 1/2 norm(c + T s)^2
+  quad "subject to" quad J_R T s = -F_R(y) - J_R c. $
+The reduced Hessian $T^top T$ is positive definite since $T$ contains
+an identity block for the retained variables. The norm accounts for the
+induced changes in eliminated states as well as the interface moves.
+We check the correction against every original linearized equality,
+including rows removed during presolve. For affine water balances this checks the
+balance itself. For nonlinear laws the linearized check alone is
+insufficient.
+
+We recompute the objective, operating limits and nonlinear residuals.
 The correction must reduce total violation without increasing its maximum
 before the usual filter test. We repeat only if the largest violation
 at least halves, with the sum of correction norms bounded by the norm

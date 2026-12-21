@@ -29,7 +29,9 @@ use crate::{
     optimization::nlp::{
         NlpSolution, PhysicalFeasibility, SolverStatus, Termination,
         piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus},
-        reduce::{EqualityRow, InequalityRow, QpProblem, ReducedQp, ReductionHints, reduce_qp},
+        reduce::{
+            EqualityRow, InequalityRow, Projection, QpProblem, ReducedQp, ReductionHints, reduce_qp,
+        },
     },
 };
 use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, StartingPoint, TNLP};
@@ -1448,7 +1450,9 @@ impl<'a, 'f> Sqp<'a, 'f> {
 
             // Evaluate the nonlinear objective and constraints at `x + d`.
             self.structure.trial_step(&it.x, d, 1., &mut self.trial.x);
-            let Some((f_new, vt_inf, vt_l1)) = self.corrected_trial(reduced, d_inf) else {
+            let Some((f_new, vt_inf, vt_l1)) =
+                self.corrected_trial(reduced, qp.equalities, d_inf)?
+            else {
                 self.trust_radius = (0.25 * s_inf).max(1e-12);
                 continue;
             };
@@ -1518,10 +1522,15 @@ impl<'a, 'f> Sqp<'a, 'f> {
     /// equations with the frozen sparse factors (a second-order correction).
     /// Keep the uncorrected trial if the frozen Jacobian is inaccurate.
     /// Returns the trial objective and violation norms.
-    fn corrected_trial(&mut self, reduced: &ReducedQp, d_inf: f64) -> Option<(f64, f64, f64)> {
+    fn corrected_trial(
+        &mut self,
+        reduced: &ReducedQp,
+        equations: &[EqualityRow],
+        d_inf: f64,
+    ) -> Result<Option<(f64, f64, f64)>, Error> {
         let tol = self.tolerance;
         let trial = &mut self.trial;
-        let mut f_new = self
+        let Some(mut f_new) = self
             .evaluator
             .eval_f(&trial.x, true)
             .filter(|v| v.is_finite())
@@ -1529,19 +1538,28 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 self.evaluator
                     .eval_g(&trial.x, false, &mut trial.g)
                     .then_some(f_new)
-            })?;
+            })
+        else {
+            return Ok(None);
+        };
         let (mut vt_inf, mut vt_l1) = self.structure.violations(&trial.x, &trial.g);
+        let mut projection = None;
         let mut remaining = d_inf;
         while vt_inf > tol {
-            trial.corrected.copy_from_slice(&trial.x);
-            if !reduced.correct_trial(
-                &mut trial.corrected,
-                &trial.g,
-                &self.structure.g_l,
-                &mut trial.correction,
-                tol,
-            ) {
+            if self.started.elapsed().as_secs_f64() >= self.time_limit {
                 break;
+            }
+            let projection = projection.get_or_insert_with(|| Projection::new(reduced, equations));
+            if !projection.solve(&trial.g, &self.structure.g_l, &mut trial.correction, tol)? {
+                break;
+            }
+            for ((y, x), d) in trial
+                .corrected
+                .iter_mut()
+                .zip(&trial.x)
+                .zip(&trial.correction)
+            {
+                *y = x + d;
             }
             // Bound the entire path by the tangent step. Continue
             // only while the frozen Jacobian gives geometric progress.
@@ -1577,7 +1595,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
             remaining -= norm;
         }
-        Some((f_new, vt_inf, vt_l1))
+        Ok(Some((f_new, vt_inf, vt_l1)))
     }
 
     /// Move to the trial point. Update the filter, the proximal centering

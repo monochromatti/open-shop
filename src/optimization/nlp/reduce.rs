@@ -11,6 +11,9 @@
 //! into box bounds, merges identical inequality rows, and recovers exact primal increments
 //! and original-coordinate KKT multipliers after solving the reduced QP.
 
+mod projection;
+pub(crate) use projection::Projection;
+
 use super::piqp::CscMatrix;
 use std::collections::HashMap;
 
@@ -136,8 +139,8 @@ pub(crate) struct ReducedQp {
     pub ineq_scales: Vec<f64>,
     pub s_l: Vec<f64>,
     pub s_u: Vec<f64>,
-    /// Original constraint indices and positive row-norm scales for remaining equality rows in `a_mat`.
-    rem_eq_orig: Vec<usize>,
+    /// Indices into QpProblem::equalities and positive row-norm scales for remaining equality rows in `a_mat`.
+    remaining_rows: Vec<usize>,
     pub eq_row_scales: Vec<f64>,
     /// Eliminated pivot steps (defining `U`).
     pivots: Vec<PivotStep>,
@@ -199,7 +202,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         expand_t,
     } = expansion;
     let RemainingEqualities {
-        rem_eq_orig,
+        remaining_rows,
         eq_row_scales,
         a_mat,
         b_red,
@@ -228,7 +231,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         ineq_scales,
         s_l,
         s_u,
-        rem_eq_orig,
+        remaining_rows,
         eq_row_scales,
         pivots,
         l_ops,
@@ -868,7 +871,7 @@ impl Expansion {
 
 /// Equality rows left after elimination, rebuilt from the original equations.
 struct RemainingEqualities {
-    rem_eq_orig: Vec<usize>,
+    remaining_rows: Vec<usize>,
     eq_row_scales: Vec<f64>,
     a_mat: CscMatrix,
     b_red: Vec<f64>,
@@ -889,11 +892,11 @@ fn remaining_equalities(
     let n_red = *n_red;
     // Transform remaining un-eliminated equality rows from the ORIGINAL equations (zero drift),
     // normalizing each row to unit infinity norm for numerical conditioning in PIQP.
-    let mut rem_eq_orig = Vec::new();
+    let mut remaining_rows = Vec::new();
     let mut eq_row_scales = Vec::new();
     let mut a_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_red];
     let mut b_red = Vec::new();
-    for (r, &(orig_con, ref orig_entries, orig_rhs)) in qp.equalities.iter().enumerate() {
+    for (r, &(_, ref orig_entries, orig_rhs)) in qp.equalities.iter().enumerate() {
         if !eq_active[r] {
             continue;
         }
@@ -919,13 +922,13 @@ fn remaining_equalities(
             }
         }
         b_red.push(rhs * inv);
-        rem_eq_orig.push(orig_con);
+        remaining_rows.push(r);
         eq_row_scales.push(row_scale);
     }
     let a_mat = CscMatrix::from_columns(b_red.len(), a_cols);
 
     RemainingEqualities {
-        rem_eq_orig,
+        remaining_rows,
         eq_row_scales,
         a_mat,
         b_red,
@@ -1229,24 +1232,9 @@ fn reduced_objective(qp: &QpProblem<'_>, expansion: &Expansion) -> (CscMatrix, V
 }
 
 impl ReducedQp {
-    /// One simplified Newton step on the eliminated equations, holding the
-    /// retained controls and interface states fixed. Reuse the factors of
-    /// the scaled Jacobian from the tangent solve, including row operations.
-    pub(crate) fn correct_trial(
-        &self,
-        trial: &mut [f64],
-        values: &[f64],
-        targets: &[f64],
-        correction: &mut [f64],
-        tol: f64,
-    ) -> bool {
-        if !self
-            .pivots
-            .iter()
-            .any(|p| (targets[p.orig_con] - values[p.orig_con]).abs() > tol)
-        {
-            return false;
-        }
+    /// Solve the pivot equations with retained increments fixed at zero.
+    /// The projection completes this particular solution on the other rows.
+    fn particular_correction(&self, values: &[f64], targets: &[f64], correction: &mut [f64]) {
         correction.fill(0.);
         for p in &self.pivots {
             correction[p.pivot_var] = (targets[p.orig_con] - values[p.orig_con]) / p.row_scale;
@@ -1262,9 +1250,7 @@ impl ReducedQp {
                 .map(|&(col, a)| a * correction[col])
                 .sum::<f64>();
             correction[p.pivot_var] = (correction[p.pivot_var] - rest) / p.pivot_val;
-            trial[p.pivot_var] += correction[p.pivot_var];
         }
-        true
     }
 
     /// Expand a reduced step `s` to `d = c + T s`.
@@ -1300,10 +1286,13 @@ impl ReducedQp {
 
         // 1. Remaining equality multipliers map directly to their original constraints,
         //    unscaling by each row's infinity-norm factor.
-        for ((&orig_con, &row_scale), &y_val) in
-            self.rem_eq_orig.iter().zip(&self.eq_row_scales).zip(y_red)
+        for ((&row, &row_scale), &y_val) in self
+            .remaining_rows
+            .iter()
+            .zip(&self.eq_row_scales)
+            .zip(y_red)
         {
-            lambda[orig_con] = y_val / row_scale;
+            lambda[qp.equalities[row].0] = y_val / row_scale;
         }
 
         // 2. Reduced inequality row multipliers map back to original inequalities or eliminated bounds.
@@ -1480,6 +1469,88 @@ fn substitute_linear(
 mod tests {
     use super::*;
     use crate::optimization::nlp::piqp::{PiqpConfig, PiqpSolver, PiqpStatus};
+
+    #[test]
+    fn projection_accounts_for_the_motion_of_eliminated_transfers() {
+        // A transfer defect requires y = 1 + q and the receiving balance
+        // requires y + p = 5. Minimizing q² + p² + y² gives (1, 3, 2).
+        // Minimizing only the additional change from y = 1 would give
+        // q = 4/3 and would also close both balances.
+        let equalities = [
+            (0, vec![(0, -1.), (2, 1.)], 0.),
+            (1, vec![(1, 1.), (2, 1.)], 0.),
+        ];
+        let hints = ReductionHints {
+            protected_interfaces: vec![0, 1],
+            transfer_vars: vec![2],
+            ..Default::default()
+        };
+        let qp = QpProblem {
+            n: 3,
+            grad: &[0.; 3],
+            hessian: &[],
+            equalities: &equalities,
+            inequalities: &[],
+            d_l: &[-10.; 3],
+            d_u: &[10.; 3],
+            trust_radius: None,
+            hints: Some(&hints),
+        };
+        let reduced = reduce_qp(&qp);
+        let mut projection = Projection::new(&reduced, &equalities);
+        let mut d = [0.; 3];
+        assert!(
+            projection
+                .solve(&[-1., -5.], &[0.; 2], &mut d, 1e-9)
+                .unwrap()
+        );
+        for (v, want) in d.iter().zip([1., 3., 2.]) {
+            assert!((v - want).abs() < 1e-9, "{d:?}");
+        }
+        // A local solution which already balances leaves both interfaces fixed.
+        assert!(
+            projection
+                .solve(&[-1., -1.], &[0.; 2], &mut d, 1e-9)
+                .unwrap()
+        );
+        assert_eq!(d, [0., 0., 1.]);
+    }
+
+    #[test]
+    fn projection_balances_retained_interfaces_and_checks_dependent_rows() {
+        // One fixed inflow and two free releases. The first balance gives
+        // d1 + 2 d2 = 5, so the shortest correction is (0, 1, 2).
+        // The second balance is redundant only at the linearization.
+        let equalities = [
+            (1, vec![(0, -1.), (1, 1.), (2, 2.)], 0.),
+            (3, vec![(0, -2.), (1, 2.), (2, 4.)], 0.),
+        ];
+        let hints = ReductionHints {
+            protected_interfaces: vec![1, 2],
+            ..Default::default()
+        };
+        let qp = QpProblem {
+            n: 3,
+            grad: &[0.; 3],
+            hessian: &[],
+            equalities: &equalities,
+            inequalities: &[],
+            d_l: &[0., -10., -10.],
+            d_u: &[0., 10., 10.],
+            trust_radius: None,
+            hints: Some(&hints),
+        };
+        let reduced = reduce_qp(&qp);
+        let mut projection = Projection::new(&reduced, &equalities);
+        let mut d = [0.; 3];
+        let mut targets = [0., 5., 0., 10.];
+        assert!(projection.solve(&[0.; 4], &targets, &mut d, 1e-9).unwrap());
+        for (v, want) in d.iter().zip([0., 1., 2.]) {
+            assert!((v - want).abs() < 1e-9, "{d:?}");
+        }
+        targets[3] += 0.01;
+        assert!(!projection.solve(&[0.; 4], &targets, &mut d, 1e-9).unwrap());
+    }
 
     #[test]
     fn reduced_qp_matches_full_qp_primal_objective_and_kkt_multipliers() {
@@ -1866,21 +1937,26 @@ mod tests {
         assert!(!reduced.detected_infeasible);
         // Controls (0, 1) and protected interfaces (5, 12) remain; all 3 transfers and 6 substeps vanish.
         assert_eq!(reduced.retained_vars, vec![0, 1, 5, 12]);
-        assert_eq!(reduced.rem_eq_orig.len(), 1);
+        assert_eq!(reduced.remaining_rows.len(), 1);
 
-        // Changing the residual after factorization must still solve the
-        // original scaled transfer and storage equations at fixed interfaces.
-        let targets = [0.02, -0.03, 0.04, 1., 4., 7., 2., -5., 8., 3.];
-        let mut trial = vec![0.; n];
+        // A residual in a transfer equation changes the net arrival.
+        // The projection must also close the last storage balance across
+        // both retained interfaces, including on a second use of the factors.
+        let mut projection = Projection::new(&reduced, &equalities);
         let mut correction = vec![0.; n];
-        assert!(reduced.correct_trial(&mut trial, &[0.; 10], &targets, &mut correction, 1e-10));
-        for &j in &reduced.retained_vars {
-            assert_eq!(trial[j], 0.);
-        }
-        for p in &reduced.pivots {
-            let (row, entries, _) = &equalities[p.orig_con];
-            let lhs = entries.iter().map(|&(col, a)| a * trial[col]).sum::<f64>();
-            assert!((lhs - targets[*row]).abs() < 1e-12);
+        for targets in [
+            [0.02, -0.03, 0.04, 1., 4., 7., 2., -5., 8., 3.],
+            [0.0, 0.0, 0.01, 0., 0., 0., 0., 0., 0., 0.],
+        ] {
+            assert!(
+                projection
+                    .solve(&[0.; 10], &targets, &mut correction, 1e-10)
+                    .unwrap()
+            );
+            for (i, entries, _) in &equalities {
+                let lhs = entries.iter().map(|&(j, a)| a * correction[j]).sum::<f64>();
+                assert!((lhs - targets[*i]).abs() <= 1e-10, "row {i}: {lhs}");
+            }
         }
 
         let mut solver = PiqpSolver::new();
