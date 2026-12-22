@@ -159,6 +159,8 @@ impl NlpStructure {
     }
 
     /// Test the original nonlinear rows even when the regularized QP step is tiny.
+    /// Uses L1 stationarity and complementarity norms against `tol`, matching
+    /// `InflowValues::prices`.
     fn stationary_and_complementary(
         &self,
         x: &[f64],
@@ -168,34 +170,49 @@ impl NlpStructure {
         jac_vals: &[f64],
         tol: f64,
     ) -> bool {
-        let dual_tol = tol * (1.0 + grad.iter().map(|v| v.abs()).fold(0.0_f64, f64::max));
+        let mut comp_l1 = 0.0_f64;
         for (i, &multiplier) in lambda.iter().enumerate() {
-            if !multiplier.is_finite()
-                || (!self.is_eq[i]
-                    && !complementary(g_val[i], self.g_l[i], self.g_u[i], multiplier, dual_tol))
-            {
+            if !multiplier.is_finite() {
                 return false;
             }
+            if !self.is_eq[i] {
+                let Some(gap) = complementary_gap(g_val[i], self.g_l[i], self.g_u[i], multiplier)
+                else {
+                    return false;
+                };
+                comp_l1 += gap;
+                if comp_l1 > tol {
+                    return false;
+                }
+            }
         }
-        let mut dual_inf = 0.0_f64;
         let mut grad_lag = grad.to_vec();
         for (k, &val) in jac_vals.iter().enumerate() {
             let r = self.jac_rows[k] as usize;
             let c = self.jac_cols[k] as usize;
             grad_lag[c] += val * lambda[r];
         }
+        let mut dual_l1 = 0.0_f64;
         for j in 0..self.n {
             if (self.x_u[j] - self.x_l[j]).abs() <= 1e-14 {
                 continue;
             }
-            if !grad_lag[j].is_finite() {
+            let gl = grad_lag[j];
+            if !gl.is_finite() {
                 return false;
             }
-            if !complementary(x[j], self.x_l[j], self.x_u[j], -grad_lag[j], dual_tol) {
-                dual_inf = dual_inf.max(grad_lag[j].abs());
+            if gl > 0.0 && self.x_l[j].is_finite() && (x[j] - self.x_l[j]).abs() <= tol {
+                comp_l1 += (gl * (x[j] - self.x_l[j])).abs();
+            } else if gl < 0.0 && self.x_u[j].is_finite() && (self.x_u[j] - x[j]).abs() <= tol {
+                comp_l1 += (gl * (self.x_u[j] - x[j])).abs();
+            } else {
+                dual_l1 += gl.abs();
+            }
+            if dual_l1 > tol || comp_l1 > tol {
+                return false;
             }
         }
-        dual_inf <= dual_tol
+        dual_l1 <= tol && comp_l1 <= tol
     }
 
     /// Snap only bound roundoff. Larger violations belong in the filter.
@@ -294,13 +311,21 @@ fn add_diagonal(p: &CscMatrix, diag_add: &[f64]) -> CscMatrix {
 }
 
 /// PIQP uses upper minus lower multipliers. A nonzero multiplier must
-/// correspond to a finite bound and its product with the slack must vanish.
-fn complementary(value: f64, lower: f64, upper: f64, multiplier: f64, tolerance: f64) -> bool {
+/// correspond to a finite bound; returns the complementarity product
+/// `|multiplier * (value - bound)|`, or `None` if the active bound is infinite.
+fn complementary_gap(value: f64, lower: f64, upper: f64, multiplier: f64) -> Option<f64> {
     if multiplier == 0.0 {
-        return true;
+        return Some(0.0);
     }
     let bound = if multiplier > 0.0 { upper } else { lower };
-    bound.is_finite() && (multiplier * (value - bound)).abs() <= tolerance
+    bound
+        .is_finite()
+        .then(|| (multiplier * (value - bound)).abs())
+}
+
+#[cfg(test)]
+fn complementary(value: f64, lower: f64, upper: f64, multiplier: f64, tolerance: f64) -> bool {
+    complementary_gap(value, lower, upper, multiplier).is_some_and(|gap| gap <= tolerance)
 }
 
 /// Make an upper-triangular symmetric CSC matrix strictly positive definite using
@@ -754,6 +779,7 @@ struct Sqp<'a, 'f> {
     trial: Trial,
     qp_solver: PiqpSolver,
     iterations: usize,
+    unverified_feasible: usize,
     previous_step: f64,
     last_iteration_seconds: f64,
 }
@@ -943,6 +969,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             },
             qp_solver: PiqpSolver::new(),
             iterations: 0,
+            unverified_feasible: 0,
             previous_step: 1.0,
             last_iteration_seconds: 0.0,
             iterate: Iterate {
@@ -1376,6 +1403,9 @@ impl<'a, 'f> Sqp<'a, 'f> {
         {
             qp_tol = qp_tol.min(1e-9_f64.min(tol * 0.05));
         }
+        if self.iterate.v_inf <= tol && self.previous_step <= 1e-5 {
+            qp_tol = qp_tol.min(1e-11);
+        }
         let gap_tol = if restoring
             || self.termination == Termination::Feasibility
             || self.centering.steps_left > 0
@@ -1510,7 +1540,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
 
             let tiny_step = if it.v_inf <= tol {
-                d_inf <= tol * 0.1
+                d_inf <= tol * 1e-3
             } else {
                 d_inf <= 1e-14 || d_inf * model.jac_max <= tol * 0.1
             };
@@ -1558,11 +1588,17 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 && vt_inf <= tol
                 && pred_red > 0.0
                 && act_red >= ARMIJO * pred_red;
+            let feasible_roundoff = it.v_inf <= tol
+                && vt_inf <= tol
+                && pred_red > 0.0
+                && s_inf < 0.5 * self.trust_radius
+                && pred_red <= 1e-13 * (1.0 + it.f.abs())
+                && act_red >= -8.0 * f64::EPSILON * (1.0 + it.f.abs());
             let accepted = if model.restoring || self.centering.steps_left > 0 {
                 vt_inf <= tol
                     || vt_l1 < (1.0 - ARMIJO) * it.v_l1
                     || (vt_l1 <= it.v_l1 + tol && f_new < it.f)
-            } else if f_type {
+            } else if f_type || feasible_roundoff {
                 true
             } else {
                 filter_ok
@@ -1885,17 +1921,28 @@ impl<'a, 'f> Sqp<'a, 'f> {
         }
 
         let feasibility = self.termination == Termination::Feasibility;
+        let has_check = self.physical_feasibility.is_some();
         let verified = (self.iterate.v_inf <= tol || feasibility)
             && self
                 .physical_feasibility
                 .as_deref_mut()
                 .is_some_and(|check| check(&self.iterate.x));
+        if verified || self.iterate.v_inf > tol {
+            self.unverified_feasible = 0;
+        } else if has_check && !feasibility && !restoring {
+            self.unverified_feasible += 1;
+        }
         if feasibility && (verified || self.iterate.v_inf <= tol) {
             Step::Stop(SolverStatus::Optimal)
+        } else if self.unverified_feasible >= 20 {
+            // The NLP is feasible on the current observation set, but repeated
+            // iterates fail independent physical replay; return so the caller
+            // can add the missing observations and warm-start.
+            Step::Stop(SolverStatus::Acceptable)
         } else if verified
             && prev_v_inf <= tol
             && f_type
-            && d_inf <= 10.0 * tol
+            && d_inf <= 0.01 * tol
             && pred_red.max(act_red) <= tol * (1. + self.iterate.f.abs())
             && s_inf < 0.5 * self.trust_radius
         {
