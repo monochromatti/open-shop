@@ -490,29 +490,7 @@ impl PiqpSolver {
         // SAFETY: `self.workspace` is initialized and exclusively owned by `self`.
         let status_raw = unsafe { ffi::piqp_solve(self.workspace) };
         let status = PiqpStatus::from_raw(status_raw);
-
-        // SAFETY: `piqp_setup_sparse` populates `workspace->result` and PIQP updates its
-        // internal vector pointers on every solve; slices are copied out immediately.
-        let solution = unsafe {
-            let res = &*(*self.workspace).result;
-            let read_slice = |ptr: *const f64, len: usize| -> Vec<f64> {
-                if len == 0 || ptr.is_null() {
-                    vec![0.0; len]
-                } else {
-                    std::slice::from_raw_parts(ptr, len).to_vec()
-                }
-            };
-            PiqpSolution {
-                status,
-                x: read_slice(res.x, n),
-                y: read_slice(res.y, p),
-                z_l: read_slice(res.z_l, m),
-                z_u: read_slice(res.z_u, m),
-                z_bl: read_slice(res.z_bl, n),
-                z_bu: read_slice(res.z_bu, n),
-            }
-        };
-        Ok(solution)
+        Ok(self.read_solution(status))
     }
 
     /// Re-solve the already-factored QP in `self.workspace` with updated linear
@@ -599,9 +577,14 @@ impl PiqpSolver {
             ffi::piqp_solve(self.workspace)
         };
         let status = PiqpStatus::from_raw(status_raw);
+        Ok(self.read_solution(status))
+    }
+
+    fn read_solution(&self, status: PiqpStatus) -> PiqpSolution {
+        let (n, p, m) = (self.n, self.p, self.m);
         // SAFETY: `self.workspace` is live and `piqp_solve` populates `result`
         // buffers of lengths `n`, `p`, and `m` matching the active workspace.
-        let solution = unsafe {
+        unsafe {
             let res = &*(*self.workspace).result;
             let read_slice = |ptr: *const f64, len: usize| -> Vec<f64> {
                 if len == 0 || ptr.is_null() {
@@ -619,8 +602,7 @@ impl PiqpSolver {
                 z_bl: read_slice(res.z_bl, n),
                 z_bu: read_slice(res.z_bu, n),
             }
-        };
-        Ok(solution)
+        }
     }
 }
 
