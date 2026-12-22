@@ -14,12 +14,18 @@
 //! computes `∇f` and `∇²f` at the inputs and accumulates them into the
 //! solver's buffers. The laws extend an algebraic model translated from
 //! oximo, whose rows come first.
+//!
+//! The Lagrangian Hessian is thus a sum of small blocks `Aₖᵀ Bₖ Aₖ` with
+//! `Bₖ = λ wₖ ∇²f(zₖ)`. Replacing every `Bₖ` by its positive semidefinite
+//! part `Bₖ⁺` gives a convex model with the same sparsity. Since
+//! `Bₖ⁺ − Bₖ ⪰ 0`, it never underestimates the Lagrangian curvature, and it
+//! equals the exact Hessian wherever all blocks are convex.
 
 use crate::{
     Bounds, Error, TableCurve, TurbineTable, Unit, numerics::LinearForm,
     numerics::curve::Derivatives2,
 };
-use nalgebra::SVector;
+use nalgebra::{DMatrix, SVector};
 use num_dual::{DualNum, gradient, hessian};
 use pounce_nl::nl_reader::NlTnlp;
 use pounce_nlp::tnlp::{
@@ -600,6 +606,10 @@ struct PreparedTerm {
     /// Sparse position and coefficients of H_aa, H_ab and H_bb.
     hessian: Vec<(usize, [f64; 6])>,
 }
+struct HessianBlock {
+    variables: Vec<usize>,
+    entries: Vec<(usize, usize, usize)>,
+}
 struct PreparedEquation {
     linear: LinearFunction,
     bounds: Bounds,
@@ -616,6 +626,9 @@ pub(crate) struct Nlp {
     hessian_coordinates: Vec<(i32, i32)>,
     base_hessian_positions: Vec<usize>,
     base_hessian_values: Vec<f64>,
+    /// Independent diagonal blocks of the algebraic rows' Hessian: variables
+    /// and the entries `(row, column, position)` in block coordinates.
+    base_hessian_blocks: Vec<HessianBlock>,
     reduction_hints: Option<crate::optimization::nlp::reduce::ReductionHints>,
 }
 impl Nlp {
@@ -735,6 +748,7 @@ impl Nlp {
             hessian_coordinates: coordinates.keys().copied().collect(),
             base_hessian_positions,
             base_hessian_values: vec![0.; nh],
+            base_hessian_blocks: hessian_blocks(&rows, &cols),
             reduction_hints: None,
         })
     }
@@ -900,7 +914,119 @@ fn prepare_equation(
     }
 }
 
+/// Split a symmetric sparsity pattern into its connected components.
+fn hessian_blocks(rows: &[i32], cols: &[i32]) -> Vec<HessianBlock> {
+    // Union-find over the variables that occur in the pattern.
+    let mut parent: BTreeMap<usize, usize> = rows
+        .iter()
+        .chain(cols)
+        .map(|&i| (i as usize, i as usize))
+        .collect();
+    fn root(parent: &BTreeMap<usize, usize>, mut i: usize) -> usize {
+        while parent[&i] != i {
+            i = parent[&i];
+        }
+        i
+    }
+    for (&r, &c) in rows.iter().zip(cols) {
+        let (a, b) = (root(&parent, r as usize), root(&parent, c as usize));
+        parent.insert(a.max(b), a.min(b));
+    }
+    let mut blocks = BTreeMap::<usize, HessianBlock>::new();
+    let mut local = BTreeMap::new();
+    for &i in parent.keys() {
+        let block = blocks.entry(root(&parent, i)).or_insert(HessianBlock {
+            variables: Vec::new(),
+            entries: Vec::new(),
+        });
+        local.insert(i, block.variables.len());
+        block.variables.push(i);
+    }
+    for (k, (&r, &c)) in rows.iter().zip(cols).enumerate() {
+        let (r, c) = (r as usize, c as usize);
+        let block = blocks.get_mut(&root(&parent, r)).expect("known variable");
+        block.entries.push((local[&r], local[&c], k));
+    }
+    blocks.into_values().collect()
+}
+
+/// Positive semidefinite part `Σ max(μᵢ, 0) vᵢ vᵢᵀ` of a symmetric matrix
+/// with eigenpairs `(μᵢ, vᵢ)`: its closest positive semidefinite matrix in
+/// the Frobenius norm.
+fn positive_part(matrix: DMatrix<f64>) -> DMatrix<f64> {
+    let mut eigen = matrix.symmetric_eigen();
+    eigen.eigenvalues.apply(|v| *v = v.max(0.));
+    eigen.recompose()
+}
+
 impl crate::optimization::nlp::sqp::SqpProblem for Nlp {
+    fn convex_hessian(&mut self, x: &[f64], lambda: &[f64]) -> Vec<(usize, usize, f64)> {
+        let mut entries = Vec::with_capacity(self.hessian_coordinates.len());
+        let (algebraic, constitutive) = lambda.split_at(self.base_info.m as usize);
+        let values = &mut self.base_hessian_values;
+        if !values.is_empty()
+            && self.base.eval_h(
+                Some(x),
+                true,
+                1.,
+                Some(algebraic),
+                true,
+                SparsityRequest::Values { values },
+            )
+        {
+            for block in &self.base_hessian_blocks {
+                let n = block.variables.len();
+                let mut local = DMatrix::<f64>::zeros(n, n);
+                for &(r, c, k) in &block.entries {
+                    local[(r, c)] += values[k];
+                    if r != c {
+                        local[(c, r)] += values[k];
+                    }
+                }
+                if local.iter().all(|&v| v == 0.) || local.iter().any(|v| !v.is_finite()) {
+                    continue;
+                }
+                let convex = positive_part(local);
+                for r in 0..n {
+                    for c in 0..=r {
+                        entries.push((block.variables[r], block.variables[c], convex[(r, c)]));
+                    }
+                }
+            }
+        }
+        for (e, &multiplier) in self.equations.iter().zip(constitutive) {
+            for t in e.terms.iter().filter(|t| !t.hessian.is_empty()) {
+                let sign = multiplier * t.weight;
+                if sign == 0. {
+                    continue;
+                }
+                // Project `D B D` with `Dᵢ = ‖row i of A‖`, so that all three
+                // inputs are measured in units of the solver's variables.
+                let h = t
+                    .function
+                    .data(t.inputs.each_ref().map(|v| v.value(x)))
+                    .hessian;
+                let scale = t.inputs.each_ref().map(|v| {
+                    let norm = v.coefficients.iter().map(|(_, a)| a * a).sum::<f64>();
+                    if norm > 0. { norm.sqrt() } else { 1. }
+                });
+                let local = DMatrix::from_fn(3, 3, |i, j| sign * h[i][j] * scale[i] * scale[j]);
+                if local.iter().any(|v| !v.is_finite()) {
+                    continue;
+                }
+                let convex = positive_part(local);
+                let b = |i: usize, j: usize| convex[(i, j)] / (scale[i] * scale[j] * t.weight);
+                let b = [b(0, 0), b(1, 0), b(1, 1), b(2, 0), b(2, 1), b(2, 2)];
+                for (position, a) in &t.hessian {
+                    let (r, c) = self.hessian_coordinates[*position];
+                    let value = a.iter().zip(b).map(|(a, b)| a * b).sum();
+                    entries.push((r as usize, c as usize, value));
+                }
+            }
+        }
+        entries
+    }
+
     fn nearby_discharge_kinks(
         &self,
         x: &[f64],
@@ -1140,6 +1266,7 @@ impl TNLP for Nlp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::optimization::nlp::sqp::SqpProblem;
     use oximo::prelude::*;
 
     #[test]
@@ -1164,6 +1291,115 @@ mod tests {
             assert_eq!(outlet.gradient(x)[0], slope);
             assert_eq!(outlet.data(x).hessian[0][0], 0.);
         }
+    }
+
+    /// Dense symmetric matrix from possibly repeated triangular triplets.
+    fn dense(n: usize, entries: &[(usize, usize, f64)]) -> DMatrix<f64> {
+        let mut h = DMatrix::zeros(n, n);
+        for &(r, c, v) in entries {
+            h[(r, c)] += v;
+            if r != c {
+                h[(c, r)] += v;
+            }
+        }
+        h
+    }
+
+    /// The model `H⁺` and exact Hessian `H` at `(x, λ)`.
+    fn hessians(nlp: &mut Nlp, x: &[f64], lambda: &[f64]) -> (DMatrix<f64>, DMatrix<f64>) {
+        let mut values = vec![0.; nlp.hessian_coordinates.len()];
+        assert!(nlp.eval_h(
+            Some(x),
+            true,
+            1.,
+            Some(lambda),
+            true,
+            SparsityRequest::Values {
+                values: &mut values
+            },
+        ));
+        let exact: Vec<_> = nlp
+            .hessian_coordinates
+            .iter()
+            .zip(values)
+            .map(|(&(r, c), v)| (r as usize, c as usize, v))
+            .collect();
+        let convex = nlp.convex_hessian(x, lambda);
+        (dense(x.len(), &convex), dense(x.len(), &exact))
+    }
+
+    fn smallest_eigenvalue(h: DMatrix<f64>) -> f64 {
+        h.symmetric_eigenvalues().min()
+    }
+
+    #[test]
+    fn convex_hessian_is_positive_semidefinite_and_bounds_the_lagrangian_curvature() {
+        let m = Model::new("mixed curvature");
+        variable!(m, -10.0 <= a <= 10.0, initial = 1.0);
+        variable!(m, -10.0 <= b <= 10.0, initial = 1.0);
+        variable!(m, -10.0 <= c <= 10.0, initial = 1.0);
+        variable!(m, 0.0 <= gate <= 1.0, initial = 0.5);
+        // Indefinite algebraic row coupled to a separate convex objective block.
+        constraint!(m, a * b == 1.0);
+        objective!(m, Min, c.square());
+        let i = |v: Option<oximo::prelude::VarId>| v.unwrap().index();
+        let index = [
+            i(a.var_id()),
+            i(b.var_id()),
+            i(c.var_id()),
+            i(gate.var_id()),
+        ];
+        let input = |terms: &[(usize, f64)]| {
+            let mut form = LinearForm::default();
+            for &(k, v) in terms {
+                form.coefficients.insert(index[k], v);
+            }
+            form
+        };
+        let mut tunnel = crate::Tunnel::new("Gate", "A", "B", 10., 5.);
+        tunnel.continuous_opening = Some(Bounds::new(0.2, 1.));
+        let term = |function, inputs, weight| Term {
+            function,
+            inputs,
+            weight,
+        };
+        let zero = LinearForm::default;
+        let equations = vec![Equation {
+            linear: zero(),
+            bounds: Bounds::new(0., 0.),
+            terms: vec![
+                term(
+                    PhysicalFunction::GateLoss(Arc::new(tunnel)),
+                    [input(&[(0, 1.), (1, -2.)]), input(&[(3, 1.)]), zero()],
+                    0.3,
+                ),
+                term(
+                    PhysicalFunction::MachineLoss,
+                    [input(&[(1, 1.), (2, 3.)]), zero(), zero()],
+                    -0.7,
+                ),
+            ],
+        }];
+        let mut nlp = crate::optimization::nlp::prepare(&m, equations).unwrap();
+        let mut indefinite = 0;
+        for x in [[1., 2., -1., 0.4], [3., -1., 2., 0.9], [-2., 0.5, 1., 0.3]] {
+            let mut point = [0.; 4];
+            for (k, &j) in index.iter().enumerate() {
+                point[j] = x[k];
+            }
+            for lambda in [[1., 1.], [1., -1.], [-2., 3.], [0., 0.]] {
+                let (convex, exact) = hessians(&mut nlp, &point, &lambda);
+                let tolerance = 1e-10 * (1. + exact.amax());
+                indefinite += usize::from(smallest_eigenvalue(exact.clone()) < -tolerance);
+                assert!(smallest_eigenvalue(convex.clone()) >= -tolerance);
+                assert!(smallest_eigenvalue(&convex - &exact) >= -tolerance);
+                if lambda == [0., 0.] {
+                    // Only the convex objective is left: nothing is modified.
+                    assert!((convex - exact).amax() <= tolerance);
+                }
+            }
+        }
+        assert!(indefinite >= 6, "{indefinite}");
     }
 
     #[test]

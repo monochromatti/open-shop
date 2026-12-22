@@ -1434,24 +1434,45 @@ PIQP~@piqp solves the resulting sparse quadratic program. Back-substitution
 recovers the full step and the multipliers of the eliminated equations.
 
 For a step $d=c+T s$, the reduced quadratic model has constant term
-$nabla f^top c + c^top H c / 2$, where $H$ is the Lagrangian Hessian.
+$nabla f^top c + c^top H c / 2$, where $H$ is the convex model of the
+Lagrangian Hessian described next.
 This term drops out of the minimization. It enters the predicted gain
 because the current point corresponds to $d=0$, whereas $s=0$ gives
 the particular step $c$.
 
-For a revenue step we supplement the Lagrangian Hessian with a damped
-diagonal secant approximation at kinks in tabulated curves. Whenever a
-concave turbine efficiency discharge knot lies within the trust radius and
-current multipliers push the epigraph bound tight, we append an auxiliary
-variable $w <= 0$ with the corresponding one-sided linear inequality so the
-quadratic subproblem sees both slopes across the knot. After
-elimination we increase the diagonal until the symmetrically scaled matrix is strictly diagonally
-dominant with positive diagonal. When that diagonal shift over-damps a
-feasible interior step whose unmodified reduced curvature
-$q = frac(1, 2) s^top P s$ is strictly positive, we extend along the feasible
-ray $alpha s$ toward the one-dimensional Newton length
-$-g_"red"^top s / (2 q)$ within the reduced box, inequality, and trust-region
-bounds. We reject steps for which PIQP reaches
+The Lagrangian Hessian is generally indefinite, but it is a sum of small
+terms, one for each physical law. Law $k$ enters a constraint with weight
+$w_k$ and multiplier $lambda_k$ as $w_k f_k (A_k x + b_k)$, where $f_k$ has at
+most three inputs, so
+$ nabla^2 L = sum_k A_k^top B_k A_k, quad B_k = lambda_k w_k nabla^2 f_k. $
+Let $B_k^+$ be the positive semidefinite part of $B_k$, obtained by setting
+its negative eigenvalues to zero. We compute it with each input scaled by the
+norm of its row in $A_k$. In any such scaling both $B_k^+$ and
+$B_k^+ - B_k$ are positive semidefinite. The remaining algebraic rows contribute an additional
+matrix, which we split into independent diagonal blocks and project in the
+same way. The model Hessian is $H = sum_k A_k^top B_k^+ A_k$. It has three
+properties:
++ $H$ is positive semidefinite, and so is $T^top H T$ for every elimination
+  $T$. The quadratic subproblem is convex without any bound on the
+  eigenvalues of the assembled matrix.
++ $H - nabla^2 L = sum_k A_k^top (B_k^+ - B_k) A_k$ is positive semidefinite.
+  The model never underestimates the curvature of the Lagrangian, so it
+  never promises more gain than the exact second-order model of the
+  same step.
++ $H$ has the sparsity of $nabla^2 L$, and equals it where every
+  law is convex in the sense of its multiplier.
+The projection can discard negative curvature that the active constraints
+would have compensated. Convergence near such a solution is linear rather
+than quadratic. A small multiple of the identity makes the reduced matrix
+positive definite. Where a second derivative is infinite, as for some rating
+curves at the crest, the law contributes no curvature and the trust region
+alone limits the step.
+
+Whenever a concave turbine efficiency discharge knot lies within the trust
+radius and current multipliers push the epigraph bound tight, we append an
+auxiliary variable $w <= 0$ with the corresponding one-sided linear
+inequality so the quadratic subproblem sees both slopes across the knot.
+We reject steps for which PIQP reaches
 its iteration limit. The first-order test checks primal feasibility,
 projected stationarity and the product of each inequality multiplier
 with its slack. Termination on a small step alone can leave a feasible
@@ -1515,7 +1536,7 @@ then recompute normal steps at successive trial points without re-evaluating
 the Lagrangian Hessian. If correction fails, we return to the origin and
 quarter the saved radius. Using the radius from before the search could repeat
 a step that already failed. When restoration succeeds we discard restoration
-multipliers and secant history and restore the saved economic multipliers
+multipliers and restore the saved economic multipliers
 before resuming revenue optimization, so the next economic step retains
 constraint curvature even when the objective is linear.
 

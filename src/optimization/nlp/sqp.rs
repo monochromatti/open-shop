@@ -4,12 +4,13 @@
 //! iteration at `xₖ` with multipliers `λₖ`:
 //!
 //! ```text
-//! 1. derivatives   ∇f, ∇c and ∇²L(xₖ, λₖ), plus damped diagonal secant
-//!                  curvature where tables have kinks; stop at a KKT point
-//! 2. linearize     min ∇fᵀd + ½ dᵀHd   s.t.  l − c ≤ ∇c d ≤ u − c,  box on d
+//! 1. derivatives   ∇f, ∇c and a convex model H⁺ ⪰ ∇²L(xₖ, λₖ) that takes the
+//!                  positive semidefinite part of each physical law's
+//!                  curvature (`constitutive.rs`); stop at a KKT point
+//! 2. linearize     min ∇fᵀd + ½ dᵀH⁺d  s.t.  l − c ≤ ∇c d ≤ u − c,  box on d
 //! 3. reduce        eliminate fixed variables and well-conditioned local
 //!                  equalities, d = c + T s (`reduce.rs`)
-//! 4. convexify     scaled-Gershgorin diagonal so the reduced P ≻ 0
+//! 4. regularize    P = Tᵀ H⁺ T + ρ I ≻ 0 with a small proximal weight ρ
 //! 5. step          elastic QP in s with ‖s‖∞ ≤ Δ: exact L1 + L2 penalty μ, γ
 //!                  on constraint slacks, so it is always feasible and equals
 //!                  the hard QP when the linearization is consistent
@@ -56,6 +57,11 @@ pub(crate) struct DischargeKink {
 }
 
 pub(crate) trait SqpProblem: TNLP {
+    /// Positive semidefinite model `H⁺ ⪰ ∇²L(x, λ)` of the Lagrangian Hessian
+    /// as lower-triangular triplets, possibly repeated. A law whose second
+    /// derivative is infinite at `x` contributes no curvature.
+    fn convex_hessian(&mut self, x: &[f64], lambda: &[f64]) -> Vec<(usize, usize, f64)>;
+
     fn nearby_discharge_kinks(
         &self,
         _x: &[f64],
@@ -78,8 +84,6 @@ struct NlpStructure {
     jac_cols: Vec<i32>,
     /// For each constraint row `r`, the list of `(jac_val_idx, col)` entries.
     row_jac_map: Vec<Vec<(usize, usize)>>,
-    hess_rows: Vec<i32>,
-    hess_cols: Vec<i32>,
 }
 
 impl NlpStructure {
@@ -146,25 +150,6 @@ impl NlpStructure {
             row_jac_map[r as usize].push((k, c as usize));
         }
 
-        let nnz_h = info.nnz_h_lag.max(0) as usize;
-        let mut hess_rows = vec![0i32; nnz_h];
-        let mut hess_cols = vec![0i32; nnz_h];
-        if nnz_h > 0
-            && !evaluator.eval_h(
-                None,
-                false,
-                1.0,
-                None,
-                false,
-                SparsityRequest::Structure {
-                    irow: &mut hess_rows,
-                    jcol: &mut hess_cols,
-                },
-            )
-        {
-            return Err(Error::Model("failed to query Hessian sparsity".into()));
-        }
-
         Ok((
             Self {
                 n,
@@ -177,8 +162,6 @@ impl NlpStructure {
                 jac_rows,
                 jac_cols,
                 row_jac_map,
-                hess_rows,
-                hess_cols,
             },
             x0,
         ))
@@ -344,9 +327,9 @@ impl Filter {
     }
 }
 
-/// Add diagonal shift `diag_add` to upper-triangular CSC matrix `p`, ensuring every column has
+/// Add `shift` to the diagonal of upper-triangular CSC matrix `p`, ensuring every column has
 /// a diagonal entry. Returns a new CSC matrix with sorted rows.
-fn add_diagonal(p: &CscMatrix, diag_add: &[f64]) -> CscMatrix {
+fn add_diagonal(p: &CscMatrix, shift: f64) -> CscMatrix {
     let n = p.ncols;
     let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     for (col, col_entries) in cols.iter_mut().enumerate() {
@@ -357,13 +340,13 @@ fn add_diagonal(p: &CscMatrix, diag_add: &[f64]) -> CscMatrix {
             let row = p.row_idx[idx] as usize;
             let mut val = p.values[idx];
             if row == col {
-                val += diag_add[col];
+                val += shift;
                 has_diag = true;
             }
             col_entries.push((row, val));
         }
         if !has_diag {
-            col_entries.push((col, diag_add[col]));
+            col_entries.push((col, shift));
         }
     }
     CscMatrix::from_columns_keep_pattern(n, cols)
@@ -385,50 +368,6 @@ fn complementary_gap(value: f64, lower: f64, upper: f64, multiplier: f64) -> Opt
 #[cfg(test)]
 fn complementary(value: f64, lower: f64, upper: f64, multiplier: f64, tolerance: f64) -> bool {
     complementary_gap(value, lower, upper, multiplier).is_some_and(|gap| gap <= tolerance)
-}
-
-/// Make an upper-triangular symmetric CSC matrix strictly positive definite using
-/// congruence-scaled Gershgorin diagonal modification (`D^{-1} (P + Delta) D^{-1}` strictly
-/// diagonally dominant with `D_ii = w_i > 0`) while preserving its sparsity pattern.
-fn convexify_scaled_gershgorin(p: &CscMatrix, min_diag: f64) -> CscMatrix {
-    let n = p.ncols;
-    let mut diag = vec![0.0; n];
-    for (col, d_col) in diag.iter_mut().enumerate() {
-        let start = p.col_ptr[col] as usize;
-        let end = p.col_ptr[col + 1] as usize;
-        for idx in start..end {
-            if p.row_idx[idx] as usize == col {
-                *d_col = p.values[idx];
-            }
-        }
-    }
-    let w: Vec<f64> = diag
-        .iter()
-        .map(|&d| {
-            if d > 1e-6 {
-                d.sqrt().clamp(1e-3, 1e4)
-            } else {
-                1.0
-            }
-        })
-        .collect();
-    let mut needed = vec![0.0; n];
-    for col in 0..n {
-        let start = p.col_ptr[col] as usize;
-        let end = p.col_ptr[col + 1] as usize;
-        for idx in start..end {
-            let row = p.row_idx[idx] as usize;
-            if row < col {
-                let a = p.values[idx].abs();
-                needed[row] += a * (w[row] / w[col]);
-                needed[col] += a * (w[col] / w[row]);
-            }
-        }
-    }
-    let diag_add: Vec<f64> = (0..n)
-        .map(|i| (needed[i] + min_diag - diag[i]).max(0.0))
-        .collect();
-    add_diagonal(p, &diag_add)
 }
 
 /// Evaluate quadratic form `0.5 s^T P s` for upper-triangular CSC `P`.
@@ -718,10 +657,6 @@ const SLACK_TOLERANCE: f64 = 1e-8;
 const ARMIJO: f64 = 1e-4;
 /// Smallest backtracking fraction α along a rejected step.
 const MIN_BACKTRACK: f64 = 0.015625;
-/// Largest Hessian entry relative to `100 (1 + ‖∇f‖∞)`, and its floor.
-const HESSIAN_ENTRY_CAP: f64 = 2e5;
-/// Largest secant curvature added on a coordinate.
-const MAX_SECANT_CURVATURE: f64 = 1e5;
 /// PIQP iteration limit per subproblem.
 const QP_MAX_ITERATIONS: i32 = 250;
 /// Strongly regularized steps per proximal centering phase.
@@ -760,21 +695,10 @@ struct Restoration {
     economic_lambda: Option<Vec<f64>>,
 }
 
-/// Exact derivatives at `x`: `∇f`, nonzeros of `∇c` and of `∇²L`.
+/// Exact first derivatives at `x`: `∇f` and the nonzeros of `∇c`.
 struct Derivatives {
     grad: Vec<f64>,
     jac: Vec<f64>,
-    hess: Vec<f64>,
-}
-
-/// Diagonal secant curvature for coordinates whose exact second derivative
-/// misses curvature, such as kinks of piecewise-linear tables.
-struct Secant {
-    x: Vec<f64>,
-    grad: Vec<f64>,
-    jac: Vec<f64>,
-    diagonal: Vec<f64>,
-    ready: bool,
 }
 
 /// Proximal centering: a few strongly regularized steps that pull a
@@ -797,7 +721,7 @@ struct Trial {
     g_corrected: Vec<f64>,
 }
 
-/// Local quadratic model at `x`: convexified reduced Hessian `P`, PIQP
+/// Local quadratic model at `x`: regularized reduced Hessian `P`, PIQP
 /// accuracy and quantities that scale the step tests.
 struct LocalModel {
     restoring: bool,
@@ -833,7 +757,6 @@ struct Sqp<'a, 'f> {
     trust_radius: f64,
     regularization: f64,
     penalty: f64,
-    secant: Secant,
     centering: Centering,
     trial: Trial,
     qp_solver: PiqpSolver,
@@ -869,7 +792,6 @@ pub(crate) fn solve<'a, 'f>(
     let mut derivatives = Derivatives {
         grad: vec![0.0; n],
         jac: vec![0.0; sqp.structure.jac_rows.len()],
-        hess: vec![0.0; sqp.structure.hess_rows.len()],
     };
     let (mut d_l, mut d_u) = (vec![0.0; n], vec![0.0; n]);
     let max_iterations = options.max_iterations.max(0) as usize;
@@ -886,15 +808,12 @@ pub(crate) fn solve<'a, 'f>(
         }
         let iteration_started = Instant::now();
 
-        // 1. Exact derivatives at x, with secant curvature on table kinks.
+        // 1. Exact first derivatives and the convex Hessian model at x.
         let restoring =
             restoration.is_some() || (sqp.optimality() && !sqp.iterate.feasible(sqp.tolerance));
-        let Some(mut hessian) = sqp.evaluate_derivatives(&mut derivatives, !restoring) else {
+        let Some(hessian) = sqp.evaluate_derivatives(&mut derivatives, !restoring) else {
             break SolverStatus::EvaluationError;
         };
-        if !restoring {
-            sqp.add_secant_curvature(&derivatives, &mut hessian);
-        }
         if sqp.is_kkt_point(&derivatives) {
             break SolverStatus::Optimal;
         }
@@ -952,7 +871,7 @@ pub(crate) fn solve<'a, 'f>(
             }
         }
 
-        // 4. Convexify the reduced Hessian and take a trust-region step.
+        // 4. Regularize the reduced Hessian and take a trust-region step.
         let mut model = sqp.local_model(&mut reduced, &derivatives, restoring);
         let origin =
             (sqp.optimality() && sqp.iterate.feasible(sqp.tolerance)).then(|| sqp.iterate.clone());
@@ -1015,7 +934,6 @@ impl<'a, 'f> Sqp<'a, 'f> {
             ));
         }
         let (v_inf, v_l1) = structure.violations(&x, &g);
-        let jac_len = structure.jac_rows.len();
         Ok(Self {
             evaluator,
             physical_feasibility,
@@ -1030,13 +948,6 @@ impl<'a, 'f> Sqp<'a, 'f> {
             regularization: INITIAL_REGULARIZATION,
             penalty: INITIAL_PENALTY,
             kink_targets: Vec::new(),
-            secant: Secant {
-                x: vec![0.0; n],
-                grad: vec![0.0; n],
-                jac: vec![0.0; jac_len],
-                diagonal: vec![0.0; n],
-                ready: false,
-            },
             centering: Centering {
                 previous_best: f64::INFINITY,
                 ..Default::default()
@@ -1070,16 +981,14 @@ impl<'a, 'f> Sqp<'a, 'f> {
     fn reject_trial(&mut self, step: Restoration) {
         self.iterate = step.origin;
         self.filter = Filter::new(self.iterate.v_l1, self.iterate.v_inf);
-        self.secant.ready = false;
         self.trust_radius = 0.25 * step.radius;
     }
 
-    /// Normal steps minimize displacement, so their duals and secants do
+    /// Normal steps minimize displacement, so their duals do
     /// not describe the revenue Lagrangian. Keep correcting while there
     /// is still a gain to restore. Otherwise return to the feasible origin.
     fn restore_or_reject(&mut self, step: Restoration) -> Option<Restoration> {
         self.iterate.lambda = None;
-        self.secant.ready = false;
         let gain = step.origin.f - self.iterate.f;
         if !self.iterate.feasible(self.tolerance) && gain > 0. {
             return Some(step);
@@ -1159,15 +1068,15 @@ impl<'a, 'f> Sqp<'a, 'f> {
         self.penalty = self.penalty.max(MAX_PENALTY);
     }
 
-    /// Evaluate `∇f`, `∇c` and, when optimizing, `∇²L(x, λ)`. Returns the
-    /// capped Hessian triplets, or `None` when a derivative is not finite.
+    /// Evaluate `∇f`, `∇c` and, when optimizing, the convex model of
+    /// `∇²L(x, λ)` as triplets. `None` when a first derivative is not finite.
     fn evaluate_derivatives(
         &mut self,
         derivatives: &mut Derivatives,
         compute_hessian: bool,
     ) -> Option<Vec<(usize, usize, f64)>> {
         let x = &self.iterate.x;
-        let Derivatives { grad, jac, hess } = derivatives;
+        let Derivatives { grad, jac } = derivatives;
         if !self.evaluator.eval_grad_f(x, true, grad) || grad.iter().any(|v| !v.is_finite()) {
             return None;
         }
@@ -1179,109 +1088,18 @@ impl<'a, 'f> Sqp<'a, 'f> {
         {
             return None;
         }
-        let mut triplets: Vec<(usize, usize, f64)> = Vec::new();
-        if compute_hessian && self.optimality() && !hess.is_empty() {
-            let zeros;
-            let lambda = match &self.iterate.lambda {
-                Some(lambda) => lambda.as_slice(),
-                None => {
-                    zeros = vec![0.0; self.structure.m];
-                    &zeros
-                }
-            };
-            if self.evaluator.eval_h(
-                Some(x),
-                false,
-                1.0,
-                Some(lambda),
-                true,
-                SparsityRequest::Values { values: hess },
-            ) && hess.iter().all(|v| v.is_finite())
-            {
-                let g_inf = grad.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                let cap = HESSIAN_ENTRY_CAP.max(100.0 * (1.0 + g_inf));
-                triplets.reserve(hess.len());
-                for (k, &val) in hess.iter().enumerate() {
-                    if val != 0.0 {
-                        triplets.push((
-                            self.structure.hess_rows[k] as usize,
-                            self.structure.hess_cols[k] as usize,
-                            val.clamp(-cap, cap),
-                        ));
-                    }
-                }
-            }
+        if !(compute_hessian && self.optimality()) {
+            return Some(Vec::new());
         }
-        Some(triplets)
-    }
-
-    /// Damped diagonal secant update `B_jj ≈ (yⱼ − (H s)ⱼ) / sⱼ` with
-    /// `y = ∇L(x) − ∇L(x₋)` and `s = x − x₋`, added where the exact Hessian
-    /// underestimates the change in the Lagrangian gradient.
-    fn add_secant_curvature(
-        &mut self,
-        derivatives: &Derivatives,
-        hessian: &mut Vec<(usize, usize, f64)>,
-    ) {
-        let (n, x) = (self.structure.n, &self.iterate.x);
-        let Derivatives { grad, jac, .. } = derivatives;
-        let secant = &mut self.secant;
-        if self.termination == Termination::Optimality
-            && secant.ready
-            && let Some(lambda) = &self.iterate.lambda
-        {
-            let mut y_diff = vec![0.0; n];
-            for j in 0..n {
-                y_diff[j] = grad[j] - secant.grad[j];
+        let zeros;
+        let lambda = match &self.iterate.lambda {
+            Some(lambda) => lambda.as_slice(),
+            None => {
+                zeros = vec![0.0; self.structure.m];
+                &zeros
             }
-            for (k, (&jv, &pjv)) in jac.iter().zip(&secant.jac).enumerate() {
-                let djv = jv - pjv;
-                if djv != 0.0 {
-                    let r = self.structure.jac_rows[k] as usize;
-                    let lam = lambda[r];
-                    if lam != 0.0 {
-                        let c = self.structure.jac_cols[k] as usize;
-                        y_diff[c] += djv * lam;
-                    }
-                }
-            }
-            let mut hd = vec![0.0; n];
-            for &(i, j, val) in hessian.iter() {
-                let di = x[i] - secant.x[i];
-                let dj = x[j] - secant.x[j];
-                if i == j {
-                    hd[i] += val * di;
-                } else {
-                    hd[i] += val * dj;
-                    hd[j] += val * di;
-                }
-            }
-            for j in 0..n {
-                let dj = x[j] - secant.x[j];
-                let diagonal = &mut secant.diagonal[j];
-                if dj.abs() > 1e-8 {
-                    let rj = y_diff[j] - hd[j];
-                    if rj * dj > 1e-12 {
-                        let cur = (rj / dj).min(MAX_SECANT_CURVATURE);
-                        *diagonal = (0.5 * *diagonal + 0.5 * cur).min(MAX_SECANT_CURVATURE);
-                    } else if rj * dj < -1e-12 {
-                        let cur = (0.5 * (rj / dj).abs()).min(MAX_SECANT_CURVATURE);
-                        *diagonal = (0.5 * *diagonal + 0.5 * cur).min(MAX_SECANT_CURVATURE);
-                    } else {
-                        *diagonal *= 0.5;
-                    }
-                } else {
-                    *diagonal *= 0.8;
-                }
-                if *diagonal > 1e-6 {
-                    hessian.push((j, j, *diagonal));
-                }
-            }
-        }
-        secant.x.copy_from_slice(x);
-        secant.grad.copy_from_slice(grad);
-        secant.jac.copy_from_slice(jac);
-        secant.ready = true;
+        };
+        Some(self.evaluator.convex_hessian(x, lambda))
     }
 
     /// First-order KKT conditions at `(x, λ)` for a feasible iterate.
@@ -1516,9 +1334,9 @@ impl<'a, 'f> Sqp<'a, 'f> {
         })
     }
 
-    /// Convexified reduced Hessian and PIQP accuracy. A feasibility solve
+    /// Regularized reduced Hessian and PIQP accuracy. A feasibility solve
     /// takes the minimum-norm step (`P = I`, `g = 0`). Optimization keeps the
-    /// exact curvature with a diagonal floor, raised after rejected steps.
+    /// convex curvature model with a diagonal floor, raised after rejected steps.
     /// The subproblem accuracy tightens near feasibility and convergence.
     fn local_model(
         &mut self,
@@ -1563,7 +1381,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             } else {
                 self.regularization.max(1e-4)
             };
-            convexify_scaled_gershgorin(&reduced.p_upper, floor)
+            add_diagonal(&reduced.p_upper, floor)
         };
         let min_penalty = if self.termination == Termination::Feasibility {
             1e3_f64
@@ -1662,8 +1480,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 }
                 if self.optimality() {
                     self.regularization = (self.regularization * 10.0).clamp(1e-2, 1e4);
-                    model.hessian =
-                        convexify_scaled_gershgorin(&reduced.p_upper, self.regularization);
+                    model.hessian = add_diagonal(&reduced.p_upper, self.regularization);
                     elastic.invalidate();
                 }
                 self.trust_radius *= 0.5;
@@ -1704,7 +1521,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
 
             let lin_term: f64 = reduced.g_red.iter().zip(s).map(|(g, v)| g * v).sum();
             let quad_term = quad_form_upper(&model.hessian, s);
-            let mut pred_red = if self.optimality() && !model.restoring {
+            let pred_red = if self.optimality() && !model.restoring {
                 -(reduced.offset + lin_term + quad_term)
             } else {
                 -quad_term
@@ -1748,86 +1565,13 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 return Ok(Step::Stop(SolverStatus::LocalInfeasibility));
             }
 
-            // When Gershgorin diagonal modification over-damps a feasible step
-            // whose exact reduced curvature `s^T P s` is strictly positive,
-            // extend along the feasible ray `alpha * s` to the 1D exact Newton
-            // step length within bounds, inequalities, and the trust radius.
-            let s_step: Vec<f64>;
-            let mut d_step: Vec<f64>;
-            let mut s_use = s;
-            let mut d_full_use = d_full;
-            let mut d_use = d;
-            let mut d_inf_use = d_inf;
-            let mut s_inf_use = s_inf;
-            if self.optimality()
-                && !model.restoring
-                && self.centering.steps_left == 0
-                && it.v_inf <= 0.1 * tol
-                && r_inf <= SLACK_TOLERANCE
-                && lin_term < 0.0
-                && s_inf < 0.9 * self.trust_radius
-            {
-                let q_exact = quad_form_upper(&reduced.p_upper, s);
-                if q_exact > 0.0 && -lin_term > 2.1 * q_exact {
-                    let mut alpha_max = (0.1 * tol / it.v_inf.max(1e-16)).min(32.0);
-                    for (k, &sk) in s.iter().enumerate().take(reduced.n_red) {
-                        if sk > 1e-14 && reduced.s_u[k].is_finite() {
-                            alpha_max = alpha_max.min(reduced.s_u[k] / sk);
-                        } else if sk < -1e-14 && reduced.s_l[k].is_finite() {
-                            alpha_max = alpha_max.min(reduced.s_l[k] / sk);
-                        }
-                    }
-                    if alpha_max > 1.05 {
-                        let m_g = reduced.h_l.len();
-                        let mut g_s = vec![0.0; m_g];
-                        for (col, &sc) in s.iter().enumerate() {
-                            if sc == 0.0 {
-                                continue;
-                            }
-                            let start = reduced.g_mat.col_ptr[col] as usize;
-                            let end = reduced.g_mat.col_ptr[col + 1] as usize;
-                            for idx in start..end {
-                                g_s[reduced.g_mat.row_idx[idx] as usize] +=
-                                    reduced.g_mat.values[idx] * sc;
-                            }
-                        }
-                        for (r, &gr) in g_s.iter().enumerate() {
-                            if gr > 1e-14 && reduced.h_u[r].is_finite() {
-                                alpha_max = alpha_max.min(reduced.h_u[r] / gr);
-                            } else if gr < -1e-14 && reduced.h_l[r].is_finite() {
-                                alpha_max = alpha_max.min(reduced.h_l[r] / gr);
-                            }
-                        }
-                    }
-                    let alpha = ((-lin_term) / (2.0 * q_exact)).min(alpha_max);
-                    if alpha > 1.05 {
-                        s_step = s.iter().map(|&v| alpha * v).collect();
-                        d_step = vec![0.0; qp.n];
-                        reduced.expand_with_particular(&reduced.expand_c, &s_step, &mut d_step);
-                        s_use = &s_step;
-                        d_full_use = &d_step;
-                        d_use = &d_step[..self.structure.n];
-                        d_inf_use = d_use.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                        s_inf_use = alpha * s_inf;
-                        pred_red = -(reduced.offset + alpha * lin_term + alpha * alpha * q_exact);
-                    }
-                }
-            }
-
             // Evaluate the nonlinear objective and constraints at `x + d`.
             self.structure
-                .trial_step(&it.x, d_use, 1., &self.kink_targets, &mut self.trial.x);
-            let Some((f_new, vt_inf, vt_l1)) = self.corrected_trial(
-                reduced,
-                qp,
-                model,
-                &mut elastic,
-                s_use,
-                d_full_use,
-                d_inf_use,
-            )?
+                .trial_step(&it.x, d, 1., &self.kink_targets, &mut self.trial.x);
+            let Some((f_new, vt_inf, vt_l1)) =
+                self.corrected_trial(reduced, qp, model, &mut elastic, s, d_full, d_inf)?
             else {
-                self.trust_radius = (0.25 * s_inf_use).max(1e-12);
+                self.trust_radius = (0.25 * s_inf).max(1e-12);
                 continue;
             };
             if vt_inf <= tol && f_new < self.best_f {
@@ -1915,24 +1659,18 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     f_new,
                     (vt_inf, vt_l1),
                     expanded.lambda,
-                    (d_inf_use, s_inf_use, r_inf),
+                    (d_inf, s_inf, r_inf),
                     (pred_red, act_red, f_type),
                     model.restoring,
                 ));
             }
 
-            // Backtrack along `d_use` (damping both `expand_c` and `T s`) before
+            // Backtrack along `d` (damping both `expand_c` and `T s`) before
             // contracting the trust radius.
             if attempts <= 2
-                && d_inf_use > 1e-10
-                && let Some(step) = self.backtrack(
-                    d_use,
-                    &expanded.lambda,
-                    d_inf_use,
-                    s_inf_use,
-                    pred_red,
-                    model.restoring,
-                )
+                && d_inf > 1e-10
+                && let Some(step) =
+                    self.backtrack(d, &expanded.lambda, d_inf, s_inf, pred_red, model.restoring)
             {
                 return Ok(step);
             }
@@ -2402,53 +2140,6 @@ mod tests {
         assert!(!complementary(2., 1., 3., -2., tol));
         assert!(!complementary(1., 1., f64::INFINITY, 2., tol));
         assert!(complementary(2., 1., f64::INFINITY, 0., tol));
-    }
-
-    #[test]
-    fn positive_diagonal_does_not_imply_positive_curvature() {
-        let p = CscMatrix::from_triplets(2, 2, [(0, 0, 1.), (0, 1, 2.), (1, 1, 1.)]);
-        let direction = [1., -1.];
-        assert!(quad_form_upper(&p, &direction) < 0.);
-        assert!(quad_form_upper(&convexify_scaled_gershgorin(&p, 1e-6), &direction) > 0.);
-    }
-
-    #[test]
-    fn scaled_gershgorin_makes_ill_scaled_indefinite_matrix_spd_without_overdamping_spd_block() {
-        let p = CscMatrix::from_triplets(
-            4,
-            4,
-            [
-                (0, 0, 100.0),
-                (0, 1, 5.0),
-                (1, 1, 1.0),
-                (2, 2, 2.0),
-                (2, 3, 10.0),
-                (3, 3, -4.0),
-            ],
-        );
-        let p_spd = convexify_scaled_gershgorin(&p, 1e-4);
-
-        let mut diag = [0.0; 4];
-        for (col, d_col) in diag.iter_mut().enumerate() {
-            for idx in p_spd.col_ptr[col] as usize..p_spd.col_ptr[col + 1] as usize {
-                if p_spd.row_idx[idx] as usize == col {
-                    *d_col = p_spd.values[idx];
-                }
-            }
-        }
-        assert!((diag[0] - 100.0).abs() < 1e-12);
-        assert!((diag[1] - 1.0).abs() < 1e-12);
-        for s in [
-            [1.0, -10.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, -1.0],
-            [0.0, 0.0, 0.0, 1.0],
-            [0.3, -0.7, -0.5, 0.9],
-        ] {
-            assert!(
-                quad_form_upper(&p_spd, &s) > 0.0,
-                "expected strictly positive quadratic form for {s:?}"
-            );
-        }
     }
 
     #[test]

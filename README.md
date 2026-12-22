@@ -44,8 +44,10 @@ libclang.
    programming solver eliminates fixed variables and local sparse equalities
    (collapsing intermediate river-transport chains onto coarse flow variables),
    solves a single always-feasible exact-penalty quadratic subproblem with
-   sparse PIQP, and recovers full Karush–Kuhn–Tucker multipliers under exact
-   sparse first and second derivatives. It adjusts continuous discharges,
+   sparse PIQP, and recovers full Karush–Kuhn–Tucker multipliers. First
+   derivatives are exact; each physical law contributes the positive
+   semidefinite part of its exact second derivative, which keeps every
+   subproblem convex. It adjusts continuous discharges,
    reservoir volumes, and hydraulic heads under the nonlinear equations for
    tunnel pressure losses, river routing, and turbine production, adding fine
    pressure observations when reconstruction exposes a violated limit.
