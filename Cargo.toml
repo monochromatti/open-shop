@@ -21,8 +21,10 @@ thiserror = "2"
 [dev-dependencies]
 serde_json = "1"
 
+# Optimizing across code units adds a quarter to the test build and little speed.
 [profile.dev]
 opt-level = 1
+lto = "off"
 debug = "line-tables-only"
 incremental = true
 

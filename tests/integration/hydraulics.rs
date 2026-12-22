@@ -167,7 +167,7 @@ fn inconsistent_injection_at_a_disconnected_junction_cannot_be_hidden_by_a_press
 #[test]
 fn optimized_storage_and_transport_agree_with_independent_reconstruction() {
     let case: ScheduleCase =
-        serde_json::from_str(include_str!("../examples/data/tabulated_cascade.json")).unwrap();
+        serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let solution = problem
         .solve(&SolveOptions {

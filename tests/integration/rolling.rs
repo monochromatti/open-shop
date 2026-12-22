@@ -4,7 +4,7 @@ use openshop::{
 };
 
 fn cascade() -> ScheduleCase {
-    serde_json::from_str(include_str!("../examples/data/tabulated_cascade.json")).unwrap()
+    serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap()
 }
 
 fn resume(problem: &SchedulingProblem<'_>) -> SchedulingProblem<'static> {

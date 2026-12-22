@@ -11,6 +11,12 @@ cargo run -p openshop --example reservoir
 cargo run -p openshop --example schedule -- examples/data/tabulated_cascade.json
 ```
 
+Integration tests share one executable, `tests/integration`. Add a new file
+there as a module in `main.rs`. Keep horizons and time limits as short as the
+tested property allows: a solve that cannot close its gap runs until its limit.
+CI runs these checks on Linux only, so run them locally when a change could
+behave differently on macOS.
+
 ## Library structure
 
 The public Rust API is re-exported from `lib.rs`. The implementation is under

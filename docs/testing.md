@@ -66,7 +66,7 @@ only the supplied files.
 submerged two-reservoir cascade with different terminal water values, a wet
 reservoir outlet into a reach with a uniform 0–2 h travel time and 6 h of
 pre-horizon release, and a reversible pump/turbine pair with a listed-position
-side gate. `tests/parity_fixtures.rs` solves them and checks accounting and
+side gate. `tests/integration/parity_fixtures.rs` solves them and checks accounting and
 conservation identities from the schedule arrays: the horizon water balance of
 every reservoir from machine, tunnel, withdrawal and arrival volumes, reach
 inventory against releases and arrivals, and the signed objective from the

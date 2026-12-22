@@ -1,7 +1,7 @@
 use openshop::{ScheduleCase, SchedulingProblem, SearchStep, SolveOptions, SolveReport};
 
 fn cascade() -> ScheduleCase {
-    serde_json::from_str(include_str!("../examples/data/cascade.json")).unwrap()
+    serde_json::from_str(include_str!("../../examples/data/cascade.json")).unwrap()
 }
 
 /// Objectives of verified schedules produced by the recorded steps.
@@ -82,7 +82,7 @@ fn cold_and_warm_reports_time_the_returned_verified_schedule() {
 #[test]
 fn ordinary_solve_refines_the_first_verified_water_plan() {
     let case: ScheduleCase =
-        serde_json::from_str(include_str!("../examples/data/tabulated_cascade.json")).unwrap();
+        serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions::default();
     let report = problem.solve_report(&options).unwrap();

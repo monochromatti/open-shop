@@ -3,7 +3,7 @@
 OpenSHOP schedules spinning reserve capacity with generic `ReserveGroup`s.
 This note states how the Nordic balancing products used with SHOP map onto
 those groups, what the mapping enforces, and what it does not. The executable
-reference is `tests/reserve_products.rs`. Market bidding and settlement are out
+reference is `tests/integration/reserve_products.rs`. Market bidding and settlement are out
 of scope. Sources: the SHOP reserve-group, generator reserve-capability and
 reserve-market documentation.
 
