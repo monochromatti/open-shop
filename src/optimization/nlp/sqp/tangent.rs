@@ -136,6 +136,7 @@ impl Tangent {
             d_u: &vec![radius; n],
             trust_radius: None,
             hints: None,
+            n_aux: 0,
         };
         let r = reduce_qp(&qp);
         if r.detected_infeasible {

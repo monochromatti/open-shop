@@ -243,6 +243,53 @@ impl TurbineTable {
         (1. - b) * drop(j) + b * drop(k)
     }
 
+    /// Nearest interior concave linear knots bracketing `q` (at most one `<= q`
+    /// and one `> q`) within `radius`, returning `(q_knot, slope_drop)` pairs
+    /// where `slope_drop = left_slope - right_slope > 0`.
+    pub(crate) fn nearby_concave_kinks(&self, q: f64, h: f64, radius: f64) -> Vec<(f64, f64)> {
+        if matches!(
+            self.data.options.interpolation,
+            DischargeInterpolation::Pchip
+        ) || radius < 0.0
+        {
+            return Vec::new();
+        }
+        let (j, k, _) = self.head_weights(h);
+        let mut left_knot: Option<f64> = None;
+        let mut right_knot: Option<f64> = None;
+        for col in [j, k] {
+            let x = self.data.curves[col].coordinates();
+            if x.len() < 3 {
+                continue;
+            }
+            let interior = &x[1..x.len() - 1];
+            let pos = interior.partition_point(|v| *v <= q);
+            if pos > 0 {
+                let candidate = interior[pos - 1];
+                if q - candidate <= radius && left_knot.is_none_or(|best| candidate > best) {
+                    left_knot = Some(candidate);
+                }
+            }
+            if pos < interior.len() {
+                let candidate = interior[pos];
+                if candidate - q <= radius && right_knot.is_none_or(|best| candidate < best) {
+                    right_knot = Some(candidate);
+                }
+            }
+            if j == k {
+                break;
+            }
+        }
+        let mut out = Vec::with_capacity(2);
+        for knot in [left_knot, right_knot].into_iter().flatten() {
+            let jump = self.slope_drop(knot, h);
+            if jump > 0.0 && jump.is_finite() {
+                out.push((knot, jump));
+            }
+        }
+        out
+    }
+
     // Return a cell polynomial in its own coordinate, using end secants outside data.
     pub(crate) fn column_polynomial(&self, col: usize, q: f64) -> (f64, f64, [f64; 4]) {
         let c = &self.data.curves[col];

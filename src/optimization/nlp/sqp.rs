@@ -35,9 +35,35 @@ use crate::{
     },
 };
 use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, StartingPoint, TNLP};
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
 const INF_BOUND: f64 = 1e19;
+
+/// One nearby interior concave discharge knot of a piecewise-linear turbine table.
+///
+/// For flow variable `x[flow]` at its current value, the knot sits at `target = x[flow] + delta`:
+/// - `delta <= 0`: local Jacobian uses the right slope; crossing left adds
+///   `coeff * min(d[flow] - delta, 0)` to constraint `row`.
+/// - `delta > 0`: local Jacobian uses the left slope; crossing right adds
+///   `coeff * min(delta - d[flow], 0)` to constraint `row`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DischargeKink {
+    pub(crate) row: usize,
+    pub(crate) flow: usize,
+    pub(crate) delta: f64,
+    pub(crate) target: f64,
+    pub(crate) coeff: f64,
+}
+
+pub(crate) trait SqpProblem: TNLP {
+    fn nearby_discharge_kinks(
+        &self,
+        _x: &[f64],
+        _radius: f64,
+    ) -> Result<Vec<DischargeKink>, Error> {
+        Ok(Vec::new())
+    }
+}
 
 /// Persistent sparse sparsity structure cached once per NLP.
 struct NlpStructure {
@@ -172,6 +198,7 @@ impl NlpStructure {
     /// Compute unscaled L1 `(dual_l1, comp_l1)` KKT residuals at `(x, g_val, lambda)`,
     /// matching `InflowValues::prices`. Returns `None` if any value is non-finite or
     /// an active inequality multiplier corresponds to an infinite bound.
+    #[allow(clippy::too_many_arguments)]
     fn kkt_residuals(
         &self,
         x: &[f64],
@@ -179,6 +206,7 @@ impl NlpStructure {
         lambda: &[f64],
         grad: &[f64],
         jac_vals: &[f64],
+        kink_slacks: &[f64],
         tol: f64,
     ) -> Option<(f64, f64)> {
         let mut comp_l1 = 0.0_f64;
@@ -200,10 +228,13 @@ impl NlpStructure {
             if !gl.is_finite() {
                 return None;
             }
+            let slack = kink_slacks.get(j).copied().unwrap_or(0.0);
             if gl > 0.0 && self.x_l[j].is_finite() && (x[j] - self.x_l[j]).abs() <= tol {
                 comp_l1 += (gl * (x[j] - self.x_l[j])).abs();
             } else if gl < 0.0 && self.x_u[j].is_finite() && (self.x_u[j] - x[j]).abs() <= tol {
                 comp_l1 += (gl * (self.x_u[j] - x[j])).abs();
+            } else if slack > 0.0 && gl > 0.0 {
+                dual_l1 += (gl - slack).max(0.0);
             } else {
                 dual_l1 += gl.abs();
             }
@@ -214,6 +245,7 @@ impl NlpStructure {
     /// Test the original nonlinear rows even when the regularized QP step is tiny.
     /// Uses L1 stationarity and complementarity norms against `tol`, matching
     /// `InflowValues::prices`.
+    #[allow(clippy::too_many_arguments)]
     fn stationary_and_complementary(
         &self,
         x: &[f64],
@@ -221,19 +253,34 @@ impl NlpStructure {
         lambda: &[f64],
         grad: &[f64],
         jac_vals: &[f64],
+        kink_slacks: &[f64],
         tol: f64,
     ) -> bool {
-        self.kkt_residuals(x, g_val, lambda, grad, jac_vals, tol)
+        self.kkt_residuals(x, g_val, lambda, grad, jac_vals, kink_slacks, tol)
             .is_some_and(|(dual_l1, comp_l1)| dual_l1 <= tol && comp_l1 <= tol)
     }
 
-    /// Snap only bound roundoff. Larger violations belong in the filter.
-    fn trial_step(&self, x: &[f64], d: &[f64], alpha: f64, trial: &mut [f64]) {
+    /// Snap bound roundoff and exact concave discharge-knot landings.
+    /// Larger violations belong in the filter.
+    fn trial_step(
+        &self,
+        x: &[f64],
+        d: &[f64],
+        alpha: f64,
+        kink_targets: &[(usize, f64)],
+        trial: &mut [f64],
+    ) {
         for (j, value) in trial.iter_mut().enumerate() {
             *value = x[j] + alpha * d[j];
             let (lo, hi) = (self.x_l[j], self.x_u[j]);
             if lo <= hi && *value >= lo - 1e-10 && *value <= hi + 1e-10 {
                 *value = value.clamp(lo, hi);
+            }
+        }
+        for &(flow, target) in kink_targets {
+            let (lo, hi) = (self.x_l[flow], self.x_u[flow]);
+            if (trial[flow] - target).abs() <= 1e-11 && target >= lo && target <= hi {
+                trial[flow] = target;
             }
         }
     }
@@ -772,7 +819,7 @@ enum Step {
 
 struct Sqp<'a, 'f> {
     structure: NlpStructure,
-    evaluator: &'a mut dyn TNLP,
+    evaluator: &'a mut dyn SqpProblem,
     physical_feasibility: Option<&'a mut PhysicalFeasibility<'f>>,
     termination: Termination,
     tolerance: f64,
@@ -790,6 +837,8 @@ struct Sqp<'a, 'f> {
     centering: Centering,
     trial: Trial,
     qp_solver: PiqpSolver,
+    /// Active `(flow_var, exact_knot_coord)` pairs for snapping trial landings.
+    kink_targets: Vec<(usize, f64)>,
     iterations: usize,
     unverified_feasible: usize,
     previous_step: f64,
@@ -799,7 +848,7 @@ struct Sqp<'a, 'f> {
 /// Solve an NLP using unified proximal-elastic trust-region SQP with sparse equality elimination
 /// and PIQP.
 pub(crate) fn solve<'a, 'f>(
-    evaluator: &'a mut dyn TNLP,
+    evaluator: &'a mut dyn SqpProblem,
     options: &SolveOptions,
     termination: Termination,
     physical_feasibility: Option<&'a mut PhysicalFeasibility<'f>>,
@@ -850,12 +899,30 @@ pub(crate) fn solve<'a, 'f>(
             break SolverStatus::Optimal;
         }
 
-        // 2. Linearize: min ∇fᵀd + ½dᵀHd  s.t.  l ≤ c + ∇c d ≤ u,  x_l ≤ x + d ≤ x_u.
+        // 2. Linearize: min ∇fᵀd + ½dᵀHd  s.t.  l ≤ c + ∇c d ≤ u,  x_l ≤ x + d ≤ x_u,
+        //    plus exact concave epigraph variables for nearby turbine discharge knots.
+        d_l.resize(n, 0.0);
+        d_u.resize(n, 0.0);
         sqp.step_bounds(&mut d_l, &mut d_u);
-        let (equalities, inequalities) = sqp.linearized_rows(&derivatives.jac);
+        let (mut equalities, mut inequalities) = sqp.linearized_rows(&derivatives.jac);
+        let mut grad_qp = derivatives.grad.clone();
+        sqp.kink_targets.clear();
+        let num_kinks = if !restoring && sqp.optimality() {
+            sqp.augment_concave_kinks(
+                &mut grad_qp,
+                &mut d_l,
+                &mut d_u,
+                &mut equalities,
+                &mut inequalities,
+            )?
+        } else {
+            0
+        };
+        let n_qp = n + num_kinks;
+        let m_qp = m + num_kinks;
         let qp = QpProblem {
-            n,
-            grad: &derivatives.grad,
+            n: n_qp,
+            grad: &grad_qp,
             hessian: &hessian,
             equalities: &equalities,
             inequalities: &inequalities,
@@ -863,6 +930,7 @@ pub(crate) fn solve<'a, 'f>(
             d_u: &d_u,
             trust_radius: Some(sqp.trust_radius),
             hints,
+            n_aux: num_kinks,
         };
 
         // 3. Eliminate fixed variables and local equalities. Keeping
@@ -888,7 +956,7 @@ pub(crate) fn solve<'a, 'f>(
         let mut model = sqp.local_model(&mut reduced, &derivatives, restoring);
         let origin =
             (sqp.optimality() && sqp.iterate.feasible(sqp.tolerance)).then(|| sqp.iterate.clone());
-        match sqp.trust_region_step(&qp, m, &derivatives, &mut reduced, &mut model)? {
+        match sqp.trust_region_step(&qp, m_qp, &derivatives, &mut reduced, &mut model)? {
             Step::Accepted { radius } => {
                 if let Some(origin) = origin
                     && !sqp.iterate.feasible(sqp.tolerance)
@@ -921,7 +989,7 @@ pub(crate) fn solve<'a, 'f>(
 
 impl<'a, 'f> Sqp<'a, 'f> {
     fn new(
-        evaluator: &'a mut dyn TNLP,
+        evaluator: &'a mut dyn SqpProblem,
         options: &SolveOptions,
         termination: Termination,
         physical_feasibility: Option<&'a mut PhysicalFeasibility<'f>>,
@@ -961,6 +1029,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             trust_radius: INITIAL_TRUST_RADIUS,
             regularization: INITIAL_REGULARIZATION,
             penalty: INITIAL_PENALTY,
+            kink_targets: Vec::new(),
             secant: Secant {
                 x: vec![0.0; n],
                 grad: vec![0.0; n],
@@ -1225,15 +1294,110 @@ impl<'a, 'f> Sqp<'a, 'f> {
         })
     }
 
+    fn exact_kink_slacks(&self, x: &[f64], lambda: &[f64]) -> Vec<f64> {
+        let Ok(kinks) = self.evaluator.nearby_discharge_kinks(x, 0.0) else {
+            return Vec::new();
+        };
+        if kinks.is_empty() {
+            return Vec::new();
+        }
+        let mut by_flow_row = BTreeMap::<(usize, usize), f64>::new();
+        for k in kinks {
+            if k.delta == 0.0 && k.row < lambda.len() {
+                *by_flow_row.entry((k.flow, k.row)).or_default() += k.coeff;
+            }
+        }
+        let mut slacks = vec![0.0; self.structure.n];
+        for ((flow, row), coeff) in by_flow_row {
+            let s = -lambda[row] * coeff;
+            if s > 0.0 && s.is_finite() {
+                slacks[flow] += s;
+            }
+        }
+        slacks
+    }
+
     fn stationary(&self, x: &[f64], g: &[f64], lambda: &[f64], derivatives: &Derivatives) -> bool {
+        let kink_slacks = self.exact_kink_slacks(x, lambda);
         self.structure.stationary_and_complementary(
             x,
             g,
             lambda,
             &derivatives.grad,
             &derivatives.jac,
+            &kink_slacks,
             self.tolerance,
         )
+    }
+
+    /// Append auxiliary epigraph variables `w <= 0` and inequalities for nearby
+    /// concave turbine discharge knots when the current multipliers push `w`
+    /// tight against the concave upper envelope.
+    fn augment_concave_kinks(
+        &mut self,
+        grad_qp: &mut Vec<f64>,
+        d_l: &mut Vec<f64>,
+        d_u: &mut Vec<f64>,
+        equalities: &mut [EqualityRow],
+        inequalities: &mut Vec<InequalityRow>,
+    ) -> Result<usize, Error> {
+        let Some(lambda) = self.iterate.lambda.as_deref() else {
+            return Ok(0);
+        };
+        let kinks = self
+            .evaluator
+            .nearby_discharge_kinks(&self.iterate.x, self.trust_radius)?;
+        if kinks.is_empty() {
+            return Ok(0);
+        }
+        let mut eq_pos = BTreeMap::<usize, usize>::new();
+        for (idx, (orig_row, _, _)) in equalities.iter().enumerate() {
+            eq_pos.insert(*orig_row, idx);
+        }
+        // Group kinks by `(flow, is_right, target_bits)` so multiple cells or
+        // equations sharing one discharge knot share a single auxiliary `w`.
+        let mut groups = BTreeMap::<(usize, bool, u64), (f64, f64, BTreeMap<usize, f64>)>::new();
+        for k in kinks {
+            if !eq_pos.contains_key(&k.row) {
+                continue;
+            }
+            let key = (k.flow, k.delta > 0.0, k.target.to_bits());
+            let entry = groups
+                .entry(key)
+                .or_insert_with(|| (k.delta, k.target, BTreeMap::new()));
+            *entry.2.entry(k.row).or_default() += k.coeff;
+        }
+        let n = self.structure.n;
+        let m = self.structure.m;
+        let mut added = 0usize;
+        for ((flow, is_right, _), (delta, target, row_coeffs)) in groups {
+            let sigma: f64 = row_coeffs
+                .iter()
+                .map(|(&row, &coeff)| lambda[row] * coeff)
+                .sum();
+            if !(sigma < -1e-12 && sigma.is_finite()) {
+                continue;
+            }
+            let var = n + added;
+            let ineq_id = m + added;
+            grad_qp.push(0.0);
+            d_l.push(-2.0 * self.trust_radius);
+            d_u.push(0.0);
+            for (row, coeff) in row_coeffs {
+                if coeff != 0.0 {
+                    equalities[eq_pos[&row]].1.push((var, coeff));
+                }
+            }
+            let (entries, upper) = if is_right {
+                (vec![(var, 1.0), (flow, 1.0)], delta)
+            } else {
+                (vec![(var, 1.0), (flow, -1.0)], -delta)
+            };
+            inequalities.push((ineq_id, entries, f64::NEG_INFINITY, upper));
+            self.kink_targets.push((flow, target));
+            added += 1;
+        }
+        Ok(added)
     }
 
     /// Box bounds on the step: `x_l − x ≤ d ≤ x_u − x`.
@@ -1461,8 +1625,13 @@ impl<'a, 'f> Sqp<'a, 'f> {
             attempts += 1;
             if attempts > 1 {
                 for (k, &orig_var) in reduced.retained_vars.iter().enumerate() {
-                    reduced.s_l[k] = qp.d_l[orig_var].max(-self.trust_radius);
-                    reduced.s_u[k] = qp.d_u[orig_var].min(self.trust_radius);
+                    let (lo_tr, hi_tr) = if orig_var >= self.structure.n {
+                        (-2.0 * self.trust_radius, 0.0)
+                    } else {
+                        (-self.trust_radius, self.trust_radius)
+                    };
+                    reduced.s_l[k] = qp.d_l[orig_var].max(lo_tr);
+                    reduced.s_u[k] = qp.d_u[orig_var].min(hi_tr);
                     if reduced.s_l[k] > reduced.s_u[k] {
                         let mid = 0.5 * (reduced.s_l[k] + reduced.s_u[k]);
                         reduced.s_l[k] = mid;
@@ -1518,7 +1687,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 continue;
             }
 
-            let expanded = reduced.expand_and_recover_duals(
+            let mut expanded = reduced.expand_and_recover_duals(
                 qp,
                 m,
                 s,
@@ -1528,7 +1697,9 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 &qp_sol.z_bl[..reduced.n_red],
                 &qp_sol.z_bu[..reduced.n_red],
             );
-            let d = &expanded.d;
+            expanded.lambda.truncate(self.structure.m);
+            let d_full = &expanded.d;
+            let d = &expanded.d[..self.structure.n];
             let d_inf = d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
 
             let lin_term: f64 = reduced.g_red.iter().zip(s).map(|(g, v)| g * v).sum();
@@ -1578,9 +1749,10 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
 
             // Evaluate the nonlinear objective and constraints at `x + d`.
-            self.structure.trial_step(&it.x, d, 1., &mut self.trial.x);
+            self.structure
+                .trial_step(&it.x, d, 1., &self.kink_targets, &mut self.trial.x);
             let Some((f_new, vt_inf, vt_l1)) =
-                self.corrected_trial(reduced, qp, model, &mut elastic, s, d, d_inf)?
+                self.corrected_trial(reduced, qp, model, &mut elastic, s, d_full, d_inf)?
             else {
                 self.trust_radius = (0.25 * s_inf).max(1e-12);
                 continue;
@@ -1593,13 +1765,10 @@ impl<'a, 'f> Sqp<'a, 'f> {
             let it = &self.iterate;
             let act_red = it.f - f_new;
             let filter_ok = self.filter.acceptable(vt_l1, vt_inf, f_new);
-            // An f-type step reduces the objective by a fraction of the model
-            // reduction at a feasible point and does not enter the filter.
-            let f_type = filter_ok
-                && it.v_inf <= tol
-                && vt_inf <= tol
-                && pred_red > 0.0
-                && act_red >= ARMIJO * pred_red;
+            // An f-type step strictly reduces the objective by a fraction of the
+            // model reduction between feasible iterates and does not enter the filter.
+            let f_type =
+                it.v_inf <= tol && vt_inf <= tol && pred_red > 0.0 && act_red >= ARMIJO * pred_red;
             let feasible_roundoff = it.v_inf <= tol
                 && vt_inf <= tol
                 && pred_red > 0.0
@@ -1614,39 +1783,45 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 && self.centering.steps_left == 0
                 && it.v_inf <= tol
                 && vt_inf <= tol
-                && s_inf < 0.5 * self.trust_radius
+                && (s_inf < 0.5 * self.trust_radius || d_inf <= 1e-4)
                 && act_red >= -1e-13 * (1.0 + it.f.abs())
                 && act_red <= 1e-12 * (1.0 + it.f.abs())
-                && let Some((cur_dual, _)) = self.structure.kkt_residuals(
+            {
+                let cur_slacks = self.exact_kink_slacks(&it.x, &expanded.lambda);
+                if let Some((cur_dual, cur_comp)) = self.structure.kkt_residuals(
                     &it.x,
                     &it.g,
                     &expanded.lambda,
                     &derivatives.grad,
                     &derivatives.jac,
+                    &cur_slacks,
                     tol,
-                )
-            {
-                let mut t_grad = vec![0.0; self.structure.n];
-                let mut t_jac = vec![0.0; self.structure.jac_rows.len()];
-                if self.evaluator.eval_grad_f(&self.trial.x, true, &mut t_grad)
-                    && (t_jac.is_empty()
-                        || self.evaluator.eval_jac_g(
-                            Some(&self.trial.x),
-                            false,
-                            SparsityRequest::Values { values: &mut t_jac },
-                        ))
-                    && let Some((new_dual, new_comp)) = self.structure.kkt_residuals(
-                        &self.trial.x,
-                        &self.trial.g,
-                        &expanded.lambda,
-                        &t_grad,
-                        &t_jac,
-                        tol,
-                    )
-                    && new_dual < cur_dual
-                    && new_comp <= tol
-                {
-                    kkt_descent = true;
+                ) {
+                    let mut t_grad = vec![0.0; self.structure.n];
+                    let mut t_jac = vec![0.0; self.structure.jac_rows.len()];
+                    if self.evaluator.eval_grad_f(&self.trial.x, true, &mut t_grad)
+                        && (t_jac.is_empty()
+                            || self.evaluator.eval_jac_g(
+                                Some(&self.trial.x),
+                                false,
+                                SparsityRequest::Values { values: &mut t_jac },
+                            ))
+                    {
+                        let new_slacks = self.exact_kink_slacks(&self.trial.x, &expanded.lambda);
+                        if let Some((new_dual, new_comp)) = self.structure.kkt_residuals(
+                            &self.trial.x,
+                            &self.trial.g,
+                            &expanded.lambda,
+                            &t_grad,
+                            &t_jac,
+                            &new_slacks,
+                            tol,
+                        ) && new_dual + new_comp < cur_dual + cur_comp
+                            && new_comp <= cur_comp.max(tol)
+                        {
+                            kkt_descent = true;
+                        }
+                    }
                 }
             }
             let accepted = if model.restoring || self.centering.steps_left > 0 {
@@ -1690,7 +1865,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 0.25 * self.trust_radius
             };
             self.trust_radius = next_tr.max(1e-12);
-            if self.iterate.v_inf <= tol && self.trust_radius <= 1e-6 {
+            if self.iterate.v_inf <= tol && self.trust_radius <= 1e-10 {
                 break;
             }
             self.regularization = (self.regularization * 4.0).min(1e2);
@@ -1732,12 +1907,13 @@ impl<'a, 'f> Sqp<'a, 'f> {
         }
 
         const MAX_QP_SOC_STEPS: usize = 4;
+        let n_qp = qp.n;
         let mut s_cur = s_init.to_vec();
         let mut c_cur = reduced.expand_c.clone();
         let mut d_cur = d_init.to_vec();
-        let mut dc = vec![0.0; self.structure.n];
-        let mut c_next = vec![0.0; self.structure.n];
-        let mut d_next = vec![0.0; self.structure.n];
+        let mut dc = vec![0.0; n_qp];
+        let mut c_next = vec![0.0; n_qp];
+        let mut d_next = vec![0.0; n_qp];
         let mut s_next = vec![0.0; reduced.n_red];
         let gamma = (2.0 * self.penalty).min(MAX_PENALTY);
         let soc_tol = model.qp.eps_abs.min(1e-10);
@@ -1762,25 +1938,33 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 let v = self.trial.x[j] + dc[j];
                 v >= self.structure.x_l[j] - tol && v <= self.structure.x_u[j] + tol
             });
-            let ineq_ok = qp.inequalities.iter().all(|(i, row, _, _)| {
-                let v = self.trial.g[*i] + dot(row, &dc);
-                (!self.structure.g_l[*i].is_finite() || v >= self.structure.g_l[*i] - tol)
-                    && (!self.structure.g_u[*i].is_finite() || v <= self.structure.g_u[*i] + tol)
+            let ineq_ok = qp.inequalities.iter().all(|(i, row, lo, hi)| {
+                if *i >= self.structure.m {
+                    let v: f64 = row.iter().map(|&(j, a)| a * (d_cur[j] + dc[j])).sum();
+                    (!lo.is_finite() || v >= *lo - tol) && (!hi.is_finite() || v <= *hi + tol)
+                } else {
+                    let v = self.trial.g[*i] + dot(row, &dc);
+                    (!self.structure.g_l[*i].is_finite() || v >= self.structure.g_l[*i] - tol)
+                        && (!self.structure.g_u[*i].is_finite()
+                            || v <= self.structure.g_u[*i] + tol)
+                }
             });
 
             if eq_ok && bounds_ok && ineq_ok {
-                for j in 0..self.structure.n {
+                for j in 0..n_qp {
                     c_next[j] = c_cur[j] + dc[j];
                     d_next[j] = d_cur[j] + dc[j];
-                    self.trial.correction[j] = dc[j];
                 }
+                self.trial
+                    .correction
+                    .copy_from_slice(&dc[..self.structure.n]);
                 s_next.copy_from_slice(&s_cur);
             } else {
                 if reduced.n_red == 0 || qp_soc_steps >= MAX_QP_SOC_STEPS {
                     break;
                 }
                 qp_soc_steps += 1;
-                for j in 0..self.structure.n {
+                for j in 0..n_qp {
                     c_next[j] = c_cur[j] + dc[j];
                 }
                 let (b_soc, hl_soc, hu_soc) = reduced.shifted_rhs(
@@ -1843,6 +2027,15 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 .zip(&self.trial.correction)
             {
                 *y = x + d;
+            }
+            for &(flow, target) in &self.kink_targets {
+                let (lo, hi) = (self.structure.x_l[flow], self.structure.x_u[flow]);
+                if (self.trial.corrected[flow] - target).abs() <= 1e-11
+                    && target >= lo
+                    && target <= hi
+                {
+                    self.trial.corrected[flow] = target;
+                }
             }
             // Bound the entire path by the tangent step. Continue
             // only while the frozen Jacobian gives geometric progress.
@@ -2026,7 +2219,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
         while alpha >= MIN_BACKTRACK {
             let it = &mut self.iterate;
             let trial = &mut self.trial;
-            self.structure.trial_step(&it.x, d, alpha, &mut trial.x);
+            self.structure
+                .trial_step(&it.x, d, alpha, &self.kink_targets, &mut trial.x);
             if let Some(f_bt) = self
                 .evaluator
                 .eval_f(&trial.x, true)
