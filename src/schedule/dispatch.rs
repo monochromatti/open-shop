@@ -438,7 +438,12 @@ impl PreparedProblem<'_> {
                 {
                     Ok(s)
                         if s.validation.feasible
-                            && best.as_ref().is_none_or(|b| s.objective >= b.objective) =>
+                            && best.as_ref().is_none_or(|b| {
+                                s.objective >= b.objective
+                                    || (point.status == nlp::SolverStatus::Optimal
+                                        && s.objective + 1e-12 * (1.0 + b.objective.abs())
+                                            >= b.objective)
+                            }) =>
                     {
                         (s, None)
                     }
