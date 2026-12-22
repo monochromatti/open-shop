@@ -1704,7 +1704,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
 
             let lin_term: f64 = reduced.g_red.iter().zip(s).map(|(g, v)| g * v).sum();
             let quad_term = quad_form_upper(&model.hessian, s);
-            let pred_red = if self.optimality() && !model.restoring {
+            let mut pred_red = if self.optimality() && !model.restoring {
                 -(reduced.offset + lin_term + quad_term)
             } else {
                 -quad_term
@@ -1748,13 +1748,86 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 return Ok(Step::Stop(SolverStatus::LocalInfeasibility));
             }
 
+            // When Gershgorin diagonal modification over-damps a feasible step
+            // whose exact reduced curvature `s^T P s` is strictly positive,
+            // extend along the feasible ray `alpha * s` to the 1D exact Newton
+            // step length within bounds, inequalities, and the trust radius.
+            let s_step: Vec<f64>;
+            let mut d_step: Vec<f64>;
+            let mut s_use = s;
+            let mut d_full_use = d_full;
+            let mut d_use = d;
+            let mut d_inf_use = d_inf;
+            let mut s_inf_use = s_inf;
+            if self.optimality()
+                && !model.restoring
+                && self.centering.steps_left == 0
+                && it.v_inf <= 0.1 * tol
+                && r_inf <= SLACK_TOLERANCE
+                && lin_term < 0.0
+                && s_inf < 0.9 * self.trust_radius
+            {
+                let q_exact = quad_form_upper(&reduced.p_upper, s);
+                if q_exact > 0.0 && -lin_term > 2.1 * q_exact {
+                    let mut alpha_max = (0.1 * tol / it.v_inf.max(1e-16)).min(32.0);
+                    for (k, &sk) in s.iter().enumerate().take(reduced.n_red) {
+                        if sk > 1e-14 && reduced.s_u[k].is_finite() {
+                            alpha_max = alpha_max.min(reduced.s_u[k] / sk);
+                        } else if sk < -1e-14 && reduced.s_l[k].is_finite() {
+                            alpha_max = alpha_max.min(reduced.s_l[k] / sk);
+                        }
+                    }
+                    if alpha_max > 1.05 {
+                        let m_g = reduced.h_l.len();
+                        let mut g_s = vec![0.0; m_g];
+                        for (col, &sc) in s.iter().enumerate() {
+                            if sc == 0.0 {
+                                continue;
+                            }
+                            let start = reduced.g_mat.col_ptr[col] as usize;
+                            let end = reduced.g_mat.col_ptr[col + 1] as usize;
+                            for idx in start..end {
+                                g_s[reduced.g_mat.row_idx[idx] as usize] +=
+                                    reduced.g_mat.values[idx] * sc;
+                            }
+                        }
+                        for (r, &gr) in g_s.iter().enumerate() {
+                            if gr > 1e-14 && reduced.h_u[r].is_finite() {
+                                alpha_max = alpha_max.min(reduced.h_u[r] / gr);
+                            } else if gr < -1e-14 && reduced.h_l[r].is_finite() {
+                                alpha_max = alpha_max.min(reduced.h_l[r] / gr);
+                            }
+                        }
+                    }
+                    let alpha = ((-lin_term) / (2.0 * q_exact)).min(alpha_max);
+                    if alpha > 1.05 {
+                        s_step = s.iter().map(|&v| alpha * v).collect();
+                        d_step = vec![0.0; qp.n];
+                        reduced.expand_with_particular(&reduced.expand_c, &s_step, &mut d_step);
+                        s_use = &s_step;
+                        d_full_use = &d_step;
+                        d_use = &d_step[..self.structure.n];
+                        d_inf_use = d_use.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                        s_inf_use = alpha * s_inf;
+                        pred_red = -(reduced.offset + alpha * lin_term + alpha * alpha * q_exact);
+                    }
+                }
+            }
+
             // Evaluate the nonlinear objective and constraints at `x + d`.
             self.structure
-                .trial_step(&it.x, d, 1., &self.kink_targets, &mut self.trial.x);
-            let Some((f_new, vt_inf, vt_l1)) =
-                self.corrected_trial(reduced, qp, model, &mut elastic, s, d_full, d_inf)?
+                .trial_step(&it.x, d_use, 1., &self.kink_targets, &mut self.trial.x);
+            let Some((f_new, vt_inf, vt_l1)) = self.corrected_trial(
+                reduced,
+                qp,
+                model,
+                &mut elastic,
+                s_use,
+                d_full_use,
+                d_inf_use,
+            )?
             else {
-                self.trust_radius = (0.25 * s_inf).max(1e-12);
+                self.trust_radius = (0.25 * s_inf_use).max(1e-12);
                 continue;
             };
             if vt_inf <= tol && f_new < self.best_f {
@@ -1842,18 +1915,24 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     f_new,
                     (vt_inf, vt_l1),
                     expanded.lambda,
-                    (d_inf, s_inf, r_inf),
+                    (d_inf_use, s_inf_use, r_inf),
                     (pred_red, act_red, f_type),
                     model.restoring,
                 ));
             }
 
-            // Backtrack along `d` (damping both `expand_c` and `T s`) before
+            // Backtrack along `d_use` (damping both `expand_c` and `T s`) before
             // contracting the trust radius.
             if attempts <= 2
-                && d_inf > 1e-10
-                && let Some(step) =
-                    self.backtrack(d, &expanded.lambda, d_inf, s_inf, pred_red, model.restoring)
+                && d_inf_use > 1e-10
+                && let Some(step) = self.backtrack(
+                    d_use,
+                    &expanded.lambda,
+                    d_inf_use,
+                    s_inf_use,
+                    pred_red,
+                    model.restoring,
+                )
             {
                 return Ok(step);
             }
@@ -2098,7 +2177,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let radius = self.trust_radius;
         let it = &mut self.iterate;
         let (prev_v_l1, prev_v_inf, prev_f) = (it.v_l1, it.v_inf, it.f);
-        if !f_type && it.v_l1 > 0.0 {
+        if !f_type && it.v_inf > self.tolerance {
             self.filter.add(it.v_l1, it.f);
         }
         it.x.copy_from_slice(&self.trial.x);
@@ -2242,7 +2321,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                                 && it.f - f_bt >= ARMIJO * alpha * pred_red))
                 };
                 if sufficient {
-                    if vb_l1 > 0.0 && it.v_l1 > 0.0 {
+                    if vb_inf > tol && it.v_inf > tol {
                         self.filter.add(it.v_l1, it.f);
                     }
                     it.x.copy_from_slice(&trial.x);
