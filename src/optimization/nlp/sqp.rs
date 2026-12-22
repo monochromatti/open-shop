@@ -800,7 +800,8 @@ pub(crate) fn solve<'a, 'f>(
         let iteration_started = Instant::now();
 
         // 1. Exact derivatives at x, with secant curvature on table kinks.
-        let restoring = restoration.is_some();
+        let restoring =
+            restoration.is_some() || (sqp.optimality() && !sqp.iterate.feasible(sqp.tolerance));
         let Some(mut hessian) = sqp.evaluate_derivatives(&mut derivatives, !restoring) else {
             break SolverStatus::EvaluationError;
         };
@@ -864,7 +865,9 @@ pub(crate) fn solve<'a, 'f>(
                     restoration = sqp.restore_or_reject(step);
                 }
             }
-            Step::Rejected | Step::Stop(SolverStatus::LocalInfeasibility) if restoring => {
+            Step::Rejected | Step::Stop(SolverStatus::LocalInfeasibility)
+                if restoration.is_some() =>
+            {
                 sqp.reject_trial(restoration.take().unwrap());
             }
             Step::Stop(status) => break status,
@@ -1892,6 +1895,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         } else if verified
             && prev_v_inf <= tol
             && f_type
+            && d_inf <= 10.0 * tol
             && pred_red.max(act_red) <= tol * (1. + self.iterate.f.abs())
             && s_inf < 0.5 * self.trust_radius
         {
