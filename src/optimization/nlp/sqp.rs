@@ -1981,14 +1981,15 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 } else {
                     reduced.g_red.clone()
                 };
+                let soc_tol_step = (1e-3 * vt_inf).clamp(soc_tol, 1e-5);
                 let soc_gap = if model.restoring || self.termination == Termination::Feasibility {
-                    soc_tol
+                    soc_tol_step
                 } else {
-                    (1e-3 * vt_inf).min(1e-5).max(soc_tol)
+                    (1e-2 * vt_inf).min(1e-4).max(soc_tol_step)
                 };
                 let soc_cfg = PiqpConfig {
-                    eps_abs: soc_tol,
-                    eps_rel: soc_tol,
+                    eps_abs: soc_tol_step,
+                    eps_rel: soc_tol_step,
                     eps_duality_gap_abs: soc_gap,
                     eps_duality_gap_rel: soc_gap,
                     max_iter: 120,
