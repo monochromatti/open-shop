@@ -763,7 +763,6 @@ struct Sqp<'a, 'f> {
     /// Active `(flow_var, exact_knot_coord)` pairs for snapping trial landings.
     kink_targets: Vec<(usize, f64)>,
     iterations: usize,
-    unverified_feasible: usize,
     previous_step: f64,
     last_iteration_seconds: f64,
 }
@@ -961,7 +960,6 @@ impl<'a, 'f> Sqp<'a, 'f> {
             },
             qp_solver: PiqpSolver::new(),
             iterations: 0,
-            unverified_feasible: 0,
             previous_step: 1.0,
             last_iteration_seconds: 0.0,
             iterate: Iterate {
@@ -1988,22 +1986,20 @@ impl<'a, 'f> Sqp<'a, 'f> {
 
         let feasibility = self.termination == Termination::Feasibility;
         let has_check = self.physical_feasibility.is_some();
-        let verified = (self.iterate.v_inf <= tol || feasibility)
+        let feasible = self.iterate.v_inf <= tol;
+        let verified = (feasible || feasibility)
             && self
                 .physical_feasibility
                 .as_deref_mut()
                 .is_some_and(|check| check(&self.iterate.x));
-        if verified || self.iterate.v_inf > tol {
-            self.unverified_feasible = 0;
-        } else if has_check && !feasibility && !restoring {
-            self.unverified_feasible += 1;
-        }
         if feasibility && (verified || self.iterate.v_inf <= tol) {
             Step::Stop(SolverStatus::Optimal)
-        } else if self.unverified_feasible >= 20 {
-            // The NLP is feasible on the current observation set, but repeated
-            // iterates fail independent physical replay; return so the caller
-            // can add the missing observations and warm-start.
+        } else if has_check && feasible && !verified {
+            // The iterate satisfies every constraint of this problem but
+            // violates a limit in physical replay, so the problem lacks an
+            // observation at that crossing. Further steps would optimize an
+            // incomplete feasible set. Return so the caller can add the
+            // observation and warm-start.
             Step::Stop(SolverStatus::Acceptable)
         } else if verified
             && prev_v_inf <= tol
@@ -2239,6 +2235,37 @@ mod tests {
             (u - 2. * cost - 0.125).abs() < 1e-6,
             "{u} {cost} {:?}",
             point.status
+        );
+    }
+
+    #[test]
+    fn a_limit_missing_from_the_problem_ends_the_solve_at_its_first_violation() {
+        // Replay enforces x <= 1/2, which the problem does not contain. The
+        // curved bound makes every improving step infeasible until restored,
+        // so the first feasible improvement is reached by restoration.
+        let m = Model::new("limit observed only in replay");
+        variable!(m, 0.0 <= x <= 2.0, initial = 0.0);
+        variable!(m, 0.0 <= y <= 1.0, initial = 1.0);
+        constraint!(m, x.square() + y.square() <= 1.0);
+        objective!(m, Max, x + 0.1 * y);
+        let ix = x.var_id().unwrap().index();
+        let mut violations = 0;
+        let mut replay = |x: &[f64]| {
+            violations += usize::from(x[ix] > 0.5);
+            x[ix] <= 0.5
+        };
+        let point = solve_nlp(
+            prepare(&m, vec![]).unwrap(),
+            &SolveOptions::default(),
+            Termination::Optimality,
+            Some(&mut replay),
+        )
+        .unwrap();
+        assert_eq!(violations, 1);
+        assert_eq!(point.status, SolverStatus::Acceptable);
+        assert!(
+            point.x[ix] > 0.5,
+            "return the violating point for observation"
         );
     }
 

@@ -1876,8 +1876,12 @@ is violated, add the two observations attaining its extreme heads. All
 previously added observations are retained during this sequence. The
 optimization thus solves a succession of finite-dimensional
 relaxations, while acceptance tests the full observation set and the
-independently refined trajectory. Recalculate crossings after controls
-change. Finer hydraulic replay
+independently refined trajectory. End a revenue solve at the first point that
+satisfies its retained observations but violates a limit in replay: further
+steps would optimize an incomplete set of restrictions. If the next solve
+cannot restore the retained observations from that point, start it from the
+last verified schedule, which satisfies them all. Recalculate crossings after
+controls change. Finer hydraulic replay
 checks additional pressure states; it does not constitute a proof of all
 continuous-time limits. Level-range restrictions include interior
 vertices. Transition and gate-motion costs are counted on operating decisions.

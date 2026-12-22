@@ -335,6 +335,7 @@ impl PreparedProblem<'_> {
         let mut last = None;
         let mut best_feasible: Option<Schedule> = None;
         let mut best_trial: Option<Schedule> = None;
+        let mut started_verified = false;
         loop {
             let mut budget = options.clone();
             budget.time_limit -= started.elapsed().as_secs_f64();
@@ -383,11 +384,19 @@ impl PreparedProblem<'_> {
             if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
                 return Ok(best_feasible.or(best_trial).unwrap_or(result));
             }
-            let Some(refined) = points.with_violations(self, &result, deadline)? else {
+            if let Some(refined) = points.with_violations(self, &result, deadline)? {
+                points = refined;
+                warm = Some(Proposal::from_schedule(self, &result)?);
+                started_verified = false;
+            } else if let Some(verified) = best_feasible.as_ref().filter(|_| !started_verified) {
+                // No crossing is missing: the solve failed to restore the
+                // observed limits from a violating start. A verified schedule
+                // obeys them at every crossing, so start from it instead.
+                warm = Some(Proposal::from_schedule(self, verified)?);
+                started_verified = true;
+            } else {
                 return Ok(best_feasible.or(best_trial).unwrap_or(result));
-            };
-            points = refined;
-            warm = Some(Proposal::from_schedule(self, &result)?);
+            }
             last = Some(result);
         }
     }
@@ -447,14 +456,15 @@ impl PreparedProblem<'_> {
                     {
                         (s, None)
                     }
-                    // A feasible NLP iterate can expose a missing operating
-                    // crossing even when the trust-region search stalls.
-                    // Keep the verified schedule while adding the crossing.
+                    // A solution that violates a limit in physical replay shows
+                    // that the problem lacks an operating crossing, whatever
+                    // its revenue. Keep the verified schedule while adding it.
                     Ok(s)
                         if (point.status.converged()
                             || point.status == nlp::SolverStatus::Stalled)
                             && termination == nlp::Termination::Optimality
-                            && best.as_ref().is_some_and(|b| s.objective > b.objective) =>
+                            && best.is_some()
+                            && !s.validation.feasible =>
                     {
                         (s, best)
                     }
