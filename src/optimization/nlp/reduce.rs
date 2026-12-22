@@ -74,6 +74,8 @@ pub(crate) struct QpProblem<'a> {
     pub trust_radius: Option<f64>,
     /// Optional physical-structure elimination hints.
     pub hints: Option<&'a ReductionHints>,
+    /// Number of trailing auxiliary variables (`n - n_aux .. n`) that must not be eliminated.
+    pub n_aux: usize,
 }
 
 /// Origin of a pre-presolve reduced inequality row.
@@ -510,6 +512,7 @@ impl<'a> Elimination<'a> {
         let n = qp.n;
         let fixed = &fixed.fixed;
         let mut protected = vec![false; n];
+        protected[n.saturating_sub(qp.n_aux)..n].fill(true);
         if let Some(hints) = qp.hints {
             for &v in &hints.protected_interfaces {
                 if v < n {
@@ -1356,6 +1359,25 @@ impl ReducedQp {
                             (b * inv, a * inv)
                         }
                     }
+                    IneqOrigin::Original { orig_con, ineq_idx } if orig_con >= g_y.len() => {
+                        let (_, entries, q_lo, q_hi) = &qp.inequalities[ineq_idx];
+                        let c_dot: f64 = entries.iter().map(|&(v, c)| c * c_next[v]).sum();
+                        let a = if q_lo.is_finite() {
+                            *q_lo - c_dot
+                        } else {
+                            f64::NEG_INFINITY
+                        };
+                        let b = if q_hi.is_finite() {
+                            *q_hi - c_dot
+                        } else {
+                            f64::INFINITY
+                        };
+                        if scale > 0.0 {
+                            (a * inv, b * inv)
+                        } else {
+                            (b * inv, a * inv)
+                        }
+                    }
                     IneqOrigin::Original { orig_con, ineq_idx } => {
                         let entries = &qp.inequalities[ineq_idx].1;
                         let j_dc: f64 = entries.iter().map(|&(v, c)| c * dc[v]).sum();
@@ -1716,6 +1738,7 @@ mod tests {
             d_u: &d_u,
             trust_radius: None,
             hints: None,
+            n_aux: 0,
         };
         let reduced = reduce_qp(&qp);
         assert!(!reduced.detected_infeasible);
@@ -1921,6 +1944,7 @@ mod tests {
             d_u: &d_u,
             trust_radius: Some(0.9),
             hints: None,
+            n_aux: 0,
         };
         let reduced = reduce_qp(&qp);
         assert!(!reduced.detected_infeasible);
@@ -2048,6 +2072,7 @@ mod tests {
             d_u: &d_u,
             trust_radius: Some(0.9),
             hints: Some(&hints),
+            n_aux: 0,
         };
         let reduced = reduce_qp(&qp);
         assert!(!reduced.detected_infeasible);

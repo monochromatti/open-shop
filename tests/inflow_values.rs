@@ -335,6 +335,34 @@ fn marginal_generation_uses_the_correct_side_of_a_turbine_knot() {
 }
 
 #[test]
+fn solve_lands_on_concave_turbine_knot_and_publishes_prices() {
+    let (mut case, _) = turbine_knot();
+    case.system.reservoirs[0].initial_storage = 50_000.;
+    case.system.reservoirs[0].water_value = 0.023;
+    let curve = TableCurve::new(vec![0., 5., 10.], vec![0.9, 0.9, 0.7]).unwrap();
+    case.system.units[0].efficiency = Efficiency::Table(
+        TurbineTable::new(
+            vec![80., 120.],
+            vec![curve; 2],
+            vec![Bounds::new(0., 10.); 2],
+            TurbineOptions::default(),
+        )
+        .unwrap(),
+    );
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions::default();
+    let schedule = problem.solve(&options).unwrap();
+    assert!(schedule.validation.feasible);
+    assert_eq!(schedule.unit_flow[0][0], 5.0);
+    let values = problem.inflow_values(&schedule, &options).unwrap();
+    assert!(
+        values.prices().is_some(),
+        "residual = {}",
+        values.stationarity_residual()
+    );
+}
+
+#[test]
 fn a_direction_cannot_discard_power_to_slip_past_a_limit() {
     let (mut case, controls) = turbine_knot();
     // At full storage with the spill gate closed, more water forces

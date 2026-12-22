@@ -147,6 +147,36 @@ impl PhysicalFunction {
         }
     }
 
+    /// Nearby interior concave discharge knots `(q_knot, jump_coeff)` within `radius_q`
+    /// of `q`. At `q == q_knot`, `jump_coeff` equals `discharge_kink`.
+    fn nearby_discharge_kinks(&self, [q, h, p]: [f64; 3], radius_q: f64) -> Vec<(f64, f64)> {
+        use crate::hydraulics::machine::{generator_efficiency, motor_efficiency};
+        let (Self::Production(u) | Self::ShaftPower(u) | Self::Efficiency(u)) = self else {
+            return Vec::new();
+        };
+        let crate::Efficiency::Table(table) = &u.efficiency else {
+            return Vec::new();
+        };
+        if u.pump_characteristic.is_some() {
+            return Vec::new();
+        }
+        table
+            .nearby_concave_kinks(q, h, radius_q)
+            .into_iter()
+            .filter_map(|(q_knot, jump)| {
+                let scaled = match self {
+                    Self::Efficiency(_) => jump,
+                    Self::Production(_) if u.mode == crate::UnitMode::Pump => {
+                        -p * motor_efficiency(u, p) * jump
+                    }
+                    Self::Production(_) => q_knot * h * 0.00981 * generator_efficiency(u, p) * jump,
+                    _ => q_knot * h * 0.00981 * jump,
+                };
+                (scaled != 0.0 && scaled.is_finite()).then_some((q_knot, scaled))
+            })
+            .collect()
+    }
+
     fn is_linear(&self) -> bool {
         matches!(self,Self::StorageMean(c) if matches!(&**c,crate::StorageCurve::Polynomial{curvature,..} if *curvature==0.))
     }
@@ -741,6 +771,43 @@ impl Nlp {
         Ok(rows)
     }
 
+    pub(crate) fn nearby_discharge_kinks(
+        &self,
+        x: &[f64],
+        radius: f64,
+    ) -> Result<Vec<crate::optimization::nlp::sqp::DischargeKink>, Error> {
+        let mut out = Vec::new();
+        for (i, eq) in self.equations.iter().enumerate() {
+            for term in &eq.terms {
+                let [(column, scale)] = term.inputs[0].coefficients.as_slice() else {
+                    continue;
+                };
+                if *scale <= 0.0 {
+                    continue;
+                }
+                let inputs = term.inputs.each_ref().map(|v| v.value(x));
+                let kinks = term
+                    .function
+                    .nearby_discharge_kinks(inputs, radius * *scale);
+                for (q_knot, jump) in kinks {
+                    let target = (q_knot - term.inputs[0].constant) / *scale;
+                    let delta = target - x[*column];
+                    let coeff = term.weight * *scale * jump;
+                    if coeff != 0.0 && coeff.is_finite() && delta.is_finite() {
+                        out.push(crate::optimization::nlp::sqp::DischargeKink {
+                            row: self.base_info.m as usize + i,
+                            flow: *column,
+                            delta,
+                            target,
+                            coeff,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn set_reduction_hints(
         &mut self,
         hints: crate::optimization::nlp::reduce::ReductionHints,
@@ -830,6 +897,16 @@ fn prepare_equation(
         bounds: equation.bounds,
         jacobian_columns: columns.keys().copied().collect(),
         terms,
+    }
+}
+
+impl crate::optimization::nlp::sqp::SqpProblem for Nlp {
+    fn nearby_discharge_kinks(
+        &self,
+        x: &[f64],
+        radius: f64,
+    ) -> Result<Vec<crate::optimization::nlp::sqp::DischargeKink>, Error> {
+        Nlp::nearby_discharge_kinks(self, x, radius)
     }
 }
 
