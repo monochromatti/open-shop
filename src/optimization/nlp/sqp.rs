@@ -13,7 +13,9 @@
 //! 5. step          elastic QP in s with ‖s‖∞ ≤ Δ: exact L1 + L2 penalty μ, γ
 //!                  on constraint slacks, so it is always feasible and equals
 //!                  the hard QP when the linearization is consistent
-//! 6. correct       second-order correction with the frozen sparse factors
+//! 6. correct       Fletcher–Leyffer second-order correction reusing the
+//!                  factored elastic QP with shifted right-hand sides so
+//!                  water balances, bounds, and inequalities stay consistent
 //! 7. globalize     Fletcher–Leyffer filter on (‖viol‖₁, f); on rejection,
 //!                  backtrack along d, then shrink Δ and resolve
 //! ```
@@ -29,9 +31,7 @@ use crate::{
     optimization::nlp::{
         NlpSolution, PhysicalFeasibility, SolverStatus, Termination,
         piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus},
-        reduce::{
-            EqualityRow, InequalityRow, Projection, QpProblem, ReducedQp, ReductionHints, reduce_qp,
-        },
+        reduce::{EqualityRow, InequalityRow, QpProblem, ReducedQp, ReductionHints, reduce_qp},
     },
 };
 use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, StartingPoint, TNLP};
@@ -377,184 +377,238 @@ struct UnifiedQpSolution {
     r_inf: f64,
 }
 
-/// Solve the unified exact L1 + L2 elastic reduced QP:
+/// Reusable elastic reduced-QP workspace for one linearization.
 ///
-/// `min  0.5 s^T P s + g^T s + sum_i (mu w_i r_i + 0.5 gamma w_i r_i^2)`
+/// Solves the exact L1 + L2 elastic reduced QP:
+///
+/// `min  0.5 s^T P s + c^T s + sum_i (mu w_i r_i + 0.5 gamma w_i r_i^2)`
 /// `s.t. A s + r_a^+ - r_a^- = b`,
 /// `     h_l <= G s + r_{gl} - r_{gu} <= h_u`,
 /// `     s_l <= s <= s_u`, `r >= 0`.
 ///
-/// Because `0 in [s_l, s_u]`, this subproblem is always primal feasible. Whenever the linearized
-/// constraints are consistent and `mu * w_i > |lambda_i^*|`, the exact linear penalty forces
-/// `r^* = 0` so the solution matches the hard QP identically. Because `gamma > 0`, conflicting
-/// linearizations remain strictly convex in `r` and never stall.
-///
-/// An exact working-set loop solves over near-active
-/// rows and verifies every omitted row against `G * s` so the returned KKT point is globally
-/// optimal for the full subproblem.
-fn solve_unified_qp(
-    solver: &mut PiqpSolver,
-    p_psd: &CscMatrix,
-    reduced: &ReducedQp,
-    mu: f64,
-    gamma: f64,
-    trust_radius: f64,
-    cfg: PiqpConfig,
-) -> Result<UnifiedQpSolution, Error> {
-    let n_base = reduced.n_red;
-    let m_a = reduced.b_red.len();
-    let m_g = reduced.h_l.len();
+/// Reuses PIQP's sparse factorization across trust-region retries and
+/// Fletcher–Leyffer second-order corrections whenever the active working set
+/// and penalty matrices are unchanged.
+struct ElasticQp {
+    active: Vec<bool>,
+    ws_rows: Vec<usize>,
+    row_map: Vec<usize>,
+    slack_c: Vec<f64>,
+    g_s: Vec<f64>,
+    factored: bool,
+}
 
-    let mut active = vec![false; m_g];
-    let margin = (0.05 * trust_radius).max(1e-3);
-    let mut n_active = 0usize;
-    for (r, is_active) in active.iter_mut().enumerate() {
-        if (reduced.h_l[r].is_finite() && reduced.h_l[r] > -margin)
-            || (reduced.h_u[r].is_finite() && reduced.h_u[r] < margin)
-        {
-            *is_active = true;
-            n_active += 1;
+impl ElasticQp {
+    fn new(reduced: &ReducedQp, trust_radius: f64) -> Self {
+        let m_g = reduced.h_l.len();
+        let mut active = vec![false; m_g];
+        let margin = (0.01 * trust_radius).clamp(1e-3, 5e-3);
+        let mut n_active = 0usize;
+        for (r, is_active) in active.iter_mut().enumerate() {
+            if (reduced.h_l[r].is_finite() && reduced.h_l[r] > -margin)
+                || (reduced.h_u[r].is_finite() && reduced.h_u[r] < margin)
+            {
+                *is_active = true;
+                n_active += 1;
+            }
         }
-    }
-    if n_active >= (3 * m_g) / 4 {
-        active.fill(true);
-    }
-
-    let ws_tol = cfg.eps_abs.min(1e-7);
-    let mut row_map = vec![usize::MAX; m_g];
-    let mut ws_rows = Vec::with_capacity(n_active.min(m_g));
-    let mut g_s = vec![0.0; m_g];
-
-    for round in 0..5 {
-        if round == 4 {
+        if n_active >= (3 * m_g) / 4 {
             active.fill(true);
         }
-        ws_rows.clear();
-        row_map.fill(usize::MAX);
-        for (r, &is_act) in active.iter().enumerate() {
-            if is_act {
-                row_map[r] = ws_rows.len();
-                ws_rows.push(r);
-            }
+        Self {
+            active,
+            ws_rows: Vec::with_capacity(n_active.min(m_g)),
+            row_map: vec![usize::MAX; m_g],
+            slack_c: Vec::new(),
+            g_s: vec![0.0; m_g],
+            factored: false,
         }
-        let n_ws = ws_rows.len();
-
-        // All reduced columns are already sorted and unique. Each elastic
-        // variable adds one diagonal and one signed constraint coefficient.
-        let mut p_aug = p_psd.clone();
-        let mut a_aug = reduced.a_mat.clone();
-        let mut g_aug = reduced.g_mat.select_rows(&row_map, n_ws);
-        let mut c_aug = reduced.g_red.clone();
-        let mut add_slack = |scale: f64, equality, inequality| {
-            let w = scale.clamp(1.0, 100.0);
-            let col = c_aug.len();
-            c_aug.push(mu * w);
-            p_aug.nrows += 1;
-            p_aug.append_column(Some((col, (gamma * w).min(1e7))));
-            a_aug.append_column(equality);
-            g_aug.append_column(inequality);
-        };
-        for row in 0..m_a {
-            for sign in [1., -1.] {
-                add_slack(reduced.eq_row_scales[row], Some((row, sign)), None);
-            }
-        }
-        let mut hl_ws = Vec::with_capacity(n_ws);
-        let mut hu_ws = Vec::with_capacity(n_ws);
-        for (row, &original) in ws_rows.iter().enumerate() {
-            let lo = reduced.h_l[original];
-            let hi = reduced.h_u[original];
-            hl_ws.push(lo);
-            hu_ws.push(hi);
-            let scale = reduced.ineq_scales[original];
-            if lo.is_finite() {
-                add_slack(scale, None, Some((row, 1.)));
-            }
-            if hi.is_finite() {
-                add_slack(scale, None, Some((row, -1.)));
-            }
-        }
-        let n_total = c_aug.len();
-
-        let mut x_l_aug = Vec::with_capacity(n_total);
-        x_l_aug.extend_from_slice(&reduced.s_l);
-        x_l_aug.resize(n_total, 0.0);
-        let mut x_u_aug = Vec::with_capacity(n_total);
-        x_u_aug.extend_from_slice(&reduced.s_u);
-        x_u_aug.resize(n_total, f64::INFINITY);
-
-        let mut res = solver.solve_qp(
-            &p_aug,
-            &c_aug,
-            &a_aug,
-            &reduced.b_red,
-            &g_aug,
-            &hl_ws,
-            &hu_ws,
-            &x_l_aug,
-            &x_u_aug,
-            cfg,
-        )?;
-        let r_inf = res.x[n_base..]
-            .iter()
-            .copied()
-            .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-
-        if n_ws < m_g && res.status == PiqpStatus::Solved {
-            g_s.fill(0.0);
-            for col in 0..n_base {
-                let sc = res.x[col];
-                if sc == 0.0 {
-                    continue;
-                }
-                let start = reduced.g_mat.col_ptr[col] as usize;
-                let end = reduced.g_mat.col_ptr[col + 1] as usize;
-                for idx in start..end {
-                    let r = reduced.g_mat.row_idx[idx] as usize;
-                    g_s[r] += reduced.g_mat.values[idx] * sc;
-                }
-            }
-            let mut added = 0usize;
-            for r in 0..m_g {
-                if !active[r] {
-                    let lo_viol = if reduced.h_l[r].is_finite() {
-                        reduced.h_l[r] - g_s[r]
-                    } else {
-                        0.0
-                    };
-                    let hi_viol = if reduced.h_u[r].is_finite() {
-                        g_s[r] - reduced.h_u[r]
-                    } else {
-                        0.0
-                    };
-                    if lo_viol > ws_tol || hi_viol > ws_tol {
-                        active[r] = true;
-                        added += 1;
-                    }
-                }
-            }
-            if added > 0 {
-                if n_ws + added >= (3 * m_g) / 4 {
-                    active.fill(true);
-                }
-                continue;
-            }
-        }
-
-        if n_ws < m_g {
-            let mut full_zl = vec![0.0; m_g];
-            let mut full_zu = vec![0.0; m_g];
-            for (ws_i, &orig_r) in ws_rows.iter().enumerate() {
-                full_zl[orig_r] = res.z_l[ws_i];
-                full_zu[orig_r] = res.z_u[ws_i];
-            }
-            res.z_l = full_zl;
-            res.z_u = full_zu;
-        }
-        return Ok(UnifiedQpSolution { sol: res, r_inf });
     }
 
-    unreachable!("working-set loop always terminates on round 4 with all rows active")
+    fn invalidate(&mut self) {
+        self.factored = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve(
+        &mut self,
+        solver: &mut PiqpSolver,
+        p_psd: &CscMatrix,
+        reduced: &ReducedQp,
+        g_red: &[f64],
+        b_red: &[f64],
+        h_l: &[f64],
+        h_u: &[f64],
+        mu: f64,
+        gamma: f64,
+        cfg: PiqpConfig,
+        update_bounds: bool,
+    ) -> Result<UnifiedQpSolution, Error> {
+        let n_base = reduced.n_red;
+        let m_a = b_red.len();
+        let m_g = h_l.len();
+        let ws_tol = cfg.eps_abs.min(1e-7);
+
+        for round in 0..5 {
+            if round == 4 && self.active.iter().any(|&a| !a) {
+                self.active.fill(true);
+                self.factored = false;
+            }
+
+            let mut res = if self.factored {
+                let n_ws = self.ws_rows.len();
+                let n_total = n_base + self.slack_c.len();
+                let mut c_aug = Vec::with_capacity(n_total);
+                c_aug.extend_from_slice(g_red);
+                c_aug.extend_from_slice(&self.slack_c);
+                let mut hl_ws = Vec::with_capacity(n_ws);
+                let mut hu_ws = Vec::with_capacity(n_ws);
+                for &original in &self.ws_rows {
+                    hl_ws.push(h_l[original]);
+                    hu_ws.push(h_u[original]);
+                }
+                let (xl_buf, xu_buf);
+                let (x_l_opt, x_u_opt) = if update_bounds {
+                    let mut xl = Vec::with_capacity(n_total);
+                    xl.extend_from_slice(&reduced.s_l);
+                    xl.resize(n_total, 0.0);
+                    let mut xu = Vec::with_capacity(n_total);
+                    xu.extend_from_slice(&reduced.s_u);
+                    xu.resize(n_total, f64::INFINITY);
+                    xl_buf = xl;
+                    xu_buf = xu;
+                    (Some(xl_buf.as_slice()), Some(xu_buf.as_slice()))
+                } else {
+                    (None, None)
+                };
+                solver.solve_updated_rhs(&c_aug, b_red, &hl_ws, &hu_ws, x_l_opt, x_u_opt, cfg)?
+            } else {
+                self.ws_rows.clear();
+                self.row_map.fill(usize::MAX);
+                for (r, &is_act) in self.active.iter().enumerate() {
+                    if is_act {
+                        self.row_map[r] = self.ws_rows.len();
+                        self.ws_rows.push(r);
+                    }
+                }
+                let n_ws = self.ws_rows.len();
+                self.slack_c.clear();
+
+                let mut hl_ws = Vec::with_capacity(n_ws);
+                let mut hu_ws = Vec::with_capacity(n_ws);
+                for &original in &self.ws_rows {
+                    hl_ws.push(h_l[original]);
+                    hu_ws.push(h_u[original]);
+                }
+
+                let mut p_aug = p_psd.clone();
+                let mut a_aug = reduced.a_mat.clone();
+                let mut g_aug = reduced.g_mat.select_rows(&self.row_map, n_ws);
+                let mut c_aug = g_red.to_vec();
+                let mut add_slack = |scale: f64, equality, inequality| {
+                    let w = scale.clamp(1.0, 100.0);
+                    let col = c_aug.len();
+                    let lin = mu * w;
+                    c_aug.push(lin);
+                    self.slack_c.push(lin);
+                    p_aug.nrows += 1;
+                    p_aug.append_column(Some((col, (gamma * w).min(1e7))));
+                    a_aug.append_column(equality);
+                    g_aug.append_column(inequality);
+                };
+                for row in 0..m_a {
+                    for sign in [1., -1.] {
+                        add_slack(reduced.eq_row_scales[row], Some((row, sign)), None);
+                    }
+                }
+                for (row, &original) in self.ws_rows.iter().enumerate() {
+                    let scale = reduced.ineq_scales[original];
+                    if reduced.h_l[original].is_finite() {
+                        add_slack(scale, None, Some((row, 1.)));
+                    }
+                    if reduced.h_u[original].is_finite() {
+                        add_slack(scale, None, Some((row, -1.)));
+                    }
+                }
+                let n_total = c_aug.len();
+
+                let mut x_l_aug = Vec::with_capacity(n_total);
+                x_l_aug.extend_from_slice(&reduced.s_l);
+                x_l_aug.resize(n_total, 0.0);
+                let mut x_u_aug = Vec::with_capacity(n_total);
+                x_u_aug.extend_from_slice(&reduced.s_u);
+                x_u_aug.resize(n_total, f64::INFINITY);
+
+                let sol = solver.solve_qp(
+                    &p_aug, &c_aug, &a_aug, b_red, &g_aug, &hl_ws, &hu_ws, &x_l_aug, &x_u_aug, cfg,
+                )?;
+                self.factored = true;
+                sol
+            };
+
+            let r_inf = res.x[n_base..]
+                .iter()
+                .copied()
+                .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            let n_ws = self.ws_rows.len();
+
+            if n_ws < m_g && res.status == PiqpStatus::Solved {
+                self.g_s.fill(0.0);
+                for col in 0..n_base {
+                    let sc = res.x[col];
+                    if sc == 0.0 {
+                        continue;
+                    }
+                    let start = reduced.g_mat.col_ptr[col] as usize;
+                    let end = reduced.g_mat.col_ptr[col + 1] as usize;
+                    for idx in start..end {
+                        let r = reduced.g_mat.row_idx[idx] as usize;
+                        self.g_s[r] += reduced.g_mat.values[idx] * sc;
+                    }
+                }
+                let mut added = 0usize;
+                for r in 0..m_g {
+                    if !self.active[r] {
+                        let lo_viol = if h_l[r].is_finite() {
+                            h_l[r] - self.g_s[r]
+                        } else {
+                            0.0
+                        };
+                        let hi_viol = if h_u[r].is_finite() {
+                            self.g_s[r] - h_u[r]
+                        } else {
+                            0.0
+                        };
+                        if lo_viol > ws_tol || hi_viol > ws_tol {
+                            self.active[r] = true;
+                            added += 1;
+                        }
+                    }
+                }
+                if added > 0 {
+                    if n_ws + added >= (3 * m_g) / 4 {
+                        self.active.fill(true);
+                    }
+                    self.factored = false;
+                    continue;
+                }
+            }
+
+            if n_ws < m_g {
+                let mut full_zl = vec![0.0; m_g];
+                let mut full_zu = vec![0.0; m_g];
+                for (ws_i, &orig_r) in self.ws_rows.iter().enumerate() {
+                    full_zl[orig_r] = res.z_l[ws_i];
+                    full_zu[orig_r] = res.z_u[ws_i];
+                }
+                res.z_l = full_zl;
+                res.z_u = full_zu;
+            }
+            return Ok(UnifiedQpSolution { sol: res, r_inf });
+        }
+
+        unreachable!("working-set loop always terminates on round 4 with all rows active")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -619,6 +673,7 @@ struct Restoration {
     origin: Iterate,
     radius: f64,
     trial_gain: f64,
+    economic_lambda: Option<Vec<f64>>,
 }
 
 /// Exact derivatives at `x`: `∇f`, nonzeros of `∇c` and of `∇²L`.
@@ -746,10 +801,12 @@ pub(crate) fn solve<'a, 'f>(
 
         // 1. Exact derivatives at x, with secant curvature on table kinks.
         let restoring = restoration.is_some();
-        let Some(mut hessian) = sqp.evaluate_derivatives(&mut derivatives) else {
+        let Some(mut hessian) = sqp.evaluate_derivatives(&mut derivatives, !restoring) else {
             break SolverStatus::EvaluationError;
         };
-        sqp.add_secant_curvature(&derivatives, &mut hessian);
+        if !restoring {
+            sqp.add_secant_curvature(&derivatives, &mut hessian);
+        }
         if sqp.is_kkt_point(&derivatives) {
             break SolverStatus::Optimal;
         }
@@ -799,6 +856,7 @@ pub(crate) fn solve<'a, 'f>(
                 {
                     restoration = Some(Restoration {
                         trial_gain: origin.f - sqp.iterate.f,
+                        economic_lambda: sqp.iterate.lambda.clone(),
                         origin,
                         radius,
                     });
@@ -924,6 +982,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             self.reject_trial(step);
             return None;
         }
+        self.iterate.lambda = step.economic_lambda;
         self.trust_radius = if ratio < 0.25 {
             0.25 * step.radius
         } else if ratio > 0.75 {
@@ -994,6 +1053,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
     fn evaluate_derivatives(
         &mut self,
         derivatives: &mut Derivatives,
+        compute_hessian: bool,
     ) -> Option<Vec<(usize, usize, f64)>> {
         let x = &self.iterate.x;
         let Derivatives { grad, jac, hess } = derivatives;
@@ -1009,7 +1069,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             return None;
         }
         let mut triplets: Vec<(usize, usize, f64)> = Vec::new();
-        if self.optimality() && !hess.is_empty() {
+        if compute_hessian && self.optimality() && !hess.is_empty() {
             let zeros;
             let lambda = match &self.iterate.lambda {
                 Some(lambda) => lambda.as_slice(),
@@ -1272,12 +1332,21 @@ impl<'a, 'f> Sqp<'a, 'f> {
             .iter()
             .map(|v| v.abs())
             .fold(1.0_f64, f64::max);
-        let hessian = if self.termination == Termination::Feasibility || restoring {
+        let hessian = if self.termination == Termination::Feasibility {
             reduced.g_red.fill(0.0);
             CscMatrix::from_columns_keep_pattern(
                 reduced.n_red,
                 (0..reduced.n_red).map(|k| vec![(k, 1.0)]).collect(),
             )
+        } else if restoring {
+            let cols = reduced
+                .g_red
+                .iter()
+                .enumerate()
+                .map(|(k, &g)| vec![(k, (1.0 + g.abs()).min(1e6))])
+                .collect();
+            reduced.g_red.fill(0.0);
+            CscMatrix::from_columns_keep_pattern(reduced.n_red, cols)
         } else {
             let floor = if self.centering.steps_left > 0 {
                 self.regularization.max(1e3 * (1.0 + grad_norm))
@@ -1304,14 +1373,22 @@ impl<'a, 'f> Sqp<'a, 'f> {
         {
             qp_tol = qp_tol.min(1e-9_f64.min(tol * 0.05));
         }
+        let gap_tol = if restoring
+            || self.termination == Termination::Feasibility
+            || self.centering.steps_left > 0
+        {
+            qp_tol
+        } else {
+            (0.01 * self.previous_step.powi(2)).min(1e-5).max(qp_tol)
+        };
         LocalModel {
             restoring,
             hessian,
             qp: PiqpConfig {
                 eps_abs: qp_tol,
                 eps_rel: qp_tol,
-                eps_duality_gap_abs: qp_tol,
-                eps_duality_gap_rel: qp_tol,
+                eps_duality_gap_abs: gap_tol,
+                eps_duality_gap_rel: gap_tol,
                 max_iter: QP_MAX_ITERATIONS,
             },
             jac_max,
@@ -1331,6 +1408,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let tol = self.tolerance;
         let mut attempts = 0usize;
         let mut penalty_raised = false;
+        let mut elastic = ElasticQp::new(reduced, self.trust_radius);
         while attempts < MAX_TRUST_ATTEMPTS && self.trust_radius >= 1e-11 {
             if self.started.elapsed().as_secs_f64() >= self.time_limit {
                 return Ok(Step::Stop(SolverStatus::TimeLimit));
@@ -1349,14 +1427,18 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
 
             let gamma = (2.0 * self.penalty).min(MAX_PENALTY);
-            let unified = solve_unified_qp(
+            let unified = elastic.solve(
                 &mut self.qp_solver,
                 &model.hessian,
                 reduced,
+                &reduced.g_red,
+                &reduced.b_red,
+                &reduced.h_l,
+                &reduced.h_u,
                 self.penalty,
                 gamma,
-                self.trust_radius,
                 model.qp,
+                attempts > 1,
             )?;
             let qp_sol = unified.sol;
             let r_inf = unified.r_inf;
@@ -1368,6 +1450,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     self.regularization = (self.regularization * 10.0).clamp(1e-2, 1e4);
                     model.hessian =
                         convexify_scaled_gershgorin(&reduced.p_upper, self.regularization);
+                    elastic.invalidate();
                 }
                 self.trust_radius *= 0.5;
                 continue;
@@ -1386,6 +1469,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             {
                 self.penalty = (self.penalty * 10.0).min(MAX_PENALTY);
                 penalty_raised = true;
+                elastic.invalidate();
                 continue;
             }
 
@@ -1451,7 +1535,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             // Evaluate the nonlinear objective and constraints at `x + d`.
             self.structure.trial_step(&it.x, d, 1., &mut self.trial.x);
             let Some((f_new, vt_inf, vt_l1)) =
-                self.corrected_trial(reduced, qp.equalities, d_inf)?
+                self.corrected_trial(reduced, qp, model, &mut elastic, s, d, d_inf)?
             else {
                 self.trust_radius = (0.25 * s_inf).max(1e-12);
                 continue;
@@ -1491,6 +1575,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     expanded.lambda,
                     (d_inf, s_inf, r_inf),
                     (pred_red, act_red, f_type),
+                    model.restoring,
                 ));
             }
 
@@ -1498,7 +1583,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
             // contracting the trust radius.
             if attempts <= 2
                 && d_inf > 1e-10
-                && let Some(step) = self.backtrack(d, &expanded.lambda, d_inf, s_inf, pred_red)
+                && let Some(step) =
+                    self.backtrack(d, &expanded.lambda, d_inf, s_inf, pred_red, model.restoring)
             {
                 return Ok(step);
             }
@@ -1518,77 +1604,188 @@ impl<'a, 'f> Sqp<'a, 'f> {
         Ok(Step::Rejected)
     }
 
-    /// Evaluate the trial `x + d`, then retract it onto the local hydraulic
-    /// equations with the frozen sparse factors (a second-order correction).
-    /// Keep the uncorrected trial if the frozen Jacobian is inaccurate.
-    /// Returns the trial objective and violation norms.
+    /// Evaluate the trial `x + d`, then retract it onto the curved constraints
+    /// using the frozen Jacobian and the already-factored reduced elastic QP
+    /// (Fletcher–Leyffer second-order correction). Conserves water across every
+    /// equality and respects bounds and inequalities.
+    #[allow(clippy::too_many_arguments)]
     fn corrected_trial(
         &mut self,
         reduced: &ReducedQp,
-        equations: &[EqualityRow],
+        qp: &QpProblem<'_>,
+        model: &LocalModel,
+        elastic: &mut ElasticQp,
+        s_init: &[f64],
+        d_init: &[f64],
         d_inf: f64,
     ) -> Result<Option<(f64, f64, f64)>, Error> {
         let tol = self.tolerance;
-        let trial = &mut self.trial;
         let Some(mut f_new) = self
             .evaluator
-            .eval_f(&trial.x, true)
+            .eval_f(&self.trial.x, true)
             .filter(|v| v.is_finite())
             .and_then(|f_new| {
                 self.evaluator
-                    .eval_g(&trial.x, false, &mut trial.g)
+                    .eval_g(&self.trial.x, false, &mut self.trial.g)
                     .then_some(f_new)
             })
         else {
             return Ok(None);
         };
-        let (mut vt_inf, mut vt_l1) = self.structure.violations(&trial.x, &trial.g);
-        let mut projection = None;
+        let (mut vt_inf, mut vt_l1) = self.structure.violations(&self.trial.x, &self.trial.g);
+        if vt_inf <= tol {
+            return Ok(Some((f_new, vt_inf, vt_l1)));
+        }
+
+        const MAX_QP_SOC_STEPS: usize = 4;
+        let mut s_cur = s_init.to_vec();
+        let mut c_cur = reduced.expand_c.clone();
+        let mut d_cur = d_init.to_vec();
+        let mut dc = vec![0.0; self.structure.n];
+        let mut c_next = vec![0.0; self.structure.n];
+        let mut d_next = vec![0.0; self.structure.n];
+        let mut s_next = vec![0.0; reduced.n_red];
+        let gamma = (2.0 * self.penalty).min(MAX_PENALTY);
+        let soc_tol = model.qp.eps_abs.min(1e-10);
         let mut remaining = d_inf;
+
+        let mut qp_soc_steps = 0usize;
         while vt_inf > tol {
             if self.started.elapsed().as_secs_f64() >= self.time_limit {
                 break;
             }
-            let projection = projection.get_or_insert_with(|| Projection::new(reduced, equations));
-            if !projection.solve(&trial.g, &self.structure.g_l, &mut trial.correction, tol)? {
+            reduced.particular_correction(&self.trial.g, &self.structure.g_l, &mut dc);
+
+            // Fast path: when the pivot-only step satisfies every equality,
+            // bound, and linearized inequality, no QP re-solve is needed.
+            let dot = |row: &[(usize, f64)], v: &[f64]| -> f64 {
+                row.iter().map(|&(j, a)| a * v[j]).sum()
+            };
+            let eq_ok = qp.equalities.iter().all(|(i, row, _)| {
+                ((self.structure.g_l[*i] - self.trial.g[*i]) - dot(row, &dc)).abs() <= tol
+            });
+            let bounds_ok = (0..self.structure.n).all(|j| {
+                let v = self.trial.x[j] + dc[j];
+                v >= self.structure.x_l[j] - tol && v <= self.structure.x_u[j] + tol
+            });
+            let ineq_ok = qp.inequalities.iter().all(|(i, row, _, _)| {
+                let v = self.trial.g[*i] + dot(row, &dc);
+                (!self.structure.g_l[*i].is_finite() || v >= self.structure.g_l[*i] - tol)
+                    && (!self.structure.g_u[*i].is_finite() || v <= self.structure.g_u[*i] + tol)
+            });
+
+            if eq_ok && bounds_ok && ineq_ok {
+                for j in 0..self.structure.n {
+                    c_next[j] = c_cur[j] + dc[j];
+                    d_next[j] = d_cur[j] + dc[j];
+                    self.trial.correction[j] = dc[j];
+                }
+                s_next.copy_from_slice(&s_cur);
+            } else {
+                if reduced.n_red == 0 || qp_soc_steps >= MAX_QP_SOC_STEPS {
+                    break;
+                }
+                qp_soc_steps += 1;
+                for j in 0..self.structure.n {
+                    c_next[j] = c_cur[j] + dc[j];
+                }
+                let (b_soc, hl_soc, hu_soc) = reduced.shifted_rhs(
+                    qp,
+                    &self.trial.g,
+                    &self.structure.g_l,
+                    &self.structure.g_u,
+                    &s_cur,
+                    &c_next,
+                    &dc,
+                );
+                let g_soc = if self.optimality() && !model.restoring {
+                    reduced.shifted_grad(qp, &c_next)
+                } else {
+                    reduced.g_red.clone()
+                };
+                let soc_gap = if model.restoring || self.termination == Termination::Feasibility {
+                    soc_tol
+                } else {
+                    (1e-3 * vt_inf).min(1e-5).max(soc_tol)
+                };
+                let soc_cfg = PiqpConfig {
+                    eps_abs: soc_tol,
+                    eps_rel: soc_tol,
+                    eps_duality_gap_abs: soc_gap,
+                    eps_duality_gap_rel: soc_gap,
+                    max_iter: 120,
+                };
+                let soc_unified = elastic.solve(
+                    &mut self.qp_solver,
+                    &model.hessian,
+                    reduced,
+                    &g_soc,
+                    &b_soc,
+                    &hl_soc,
+                    &hu_soc,
+                    self.penalty,
+                    gamma,
+                    soc_cfg,
+                    false,
+                )?;
+                if soc_unified.sol.status != PiqpStatus::Solved {
+                    break;
+                }
+                s_next.copy_from_slice(&soc_unified.sol.x[..reduced.n_red]);
+                reduced.expand_with_particular(&c_next, &s_next, &mut d_next);
+                for j in 0..self.structure.n {
+                    self.trial.correction[j] = d_next[j] - d_cur[j];
+                }
+            }
+
+            if !self.trial.correction.iter().all(|v| v.is_finite()) {
                 break;
             }
-            for ((y, x), d) in trial
+            for ((y, x), d) in self
+                .trial
                 .corrected
                 .iter_mut()
-                .zip(&trial.x)
-                .zip(&trial.correction)
+                .zip(&self.trial.x)
+                .zip(&self.trial.correction)
             {
                 *y = x + d;
             }
             // Bound the entire path by the tangent step. Continue
             // only while the frozen Jacobian gives geometric progress.
-            let norm = trial.correction.iter().map(|v| v.abs()).fold(0., f64::max);
+            let norm = self
+                .trial
+                .correction
+                .iter()
+                .map(|v| v.abs())
+                .fold(0., f64::max);
             if norm > remaining {
                 break;
             }
             let Some(fc) = self
                 .evaluator
-                .eval_f(&trial.corrected, true)
+                .eval_f(&self.trial.corrected, true)
                 .filter(|f| f.is_finite())
             else {
                 break;
             };
             if !self
                 .evaluator
-                .eval_g(&trial.corrected, false, &mut trial.g_corrected)
+                .eval_g(&self.trial.corrected, false, &mut self.trial.g_corrected)
             {
                 break;
             }
             let (peak, sum) = self
                 .structure
-                .violations(&trial.corrected, &trial.g_corrected);
-            if !(peak <= vt_inf && sum < vt_l1) {
+                .violations(&self.trial.corrected, &self.trial.g_corrected);
+            if peak > tol && (peak > vt_inf || sum >= vt_l1) {
                 break;
             }
-            std::mem::swap(&mut trial.x, &mut trial.corrected);
-            std::mem::swap(&mut trial.g, &mut trial.g_corrected);
-            let contracting = peak <= 0.5 * vt_inf;
+            std::mem::swap(&mut self.trial.x, &mut self.trial.corrected);
+            std::mem::swap(&mut self.trial.g, &mut self.trial.g_corrected);
+            s_cur.copy_from_slice(&s_next);
+            c_cur.copy_from_slice(&c_next);
+            d_cur.copy_from_slice(&d_next);
+            let contracting = peak <= tol || peak <= 0.5 * vt_inf;
             (vt_inf, vt_l1, f_new) = (peak, sum, fc);
             if !contracting {
                 break;
@@ -1607,6 +1804,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         lambda: Vec<f64>,
         (d_inf, s_inf, r_inf): (f64, f64, f64),
         (pred_red, act_red, f_type): (f64, f64, bool),
+        restoring: bool,
     ) -> Step {
         let tol = self.tolerance;
         let radius = self.trust_radius;
@@ -1621,7 +1819,9 @@ impl<'a, 'f> Sqp<'a, 'f> {
         it.v_inf = vt_inf;
         it.v_l1 = vt_l1;
         it.lambda = Some(lambda);
-        self.previous_step = d_inf;
+        if !restoring {
+            self.previous_step = d_inf;
+        }
         self.iterations += 1;
 
         let centering = &mut self.centering;
@@ -1712,6 +1912,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         d_inf: f64,
         s_inf: f64,
         pred_red: f64,
+        restoring: bool,
     ) -> Option<Step> {
         let tol = self.tolerance;
         let feasibility = self.termination == Termination::Feasibility;
@@ -1749,7 +1950,9 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     it.v_inf = vb_inf;
                     it.v_l1 = vb_l1;
                     it.lambda = Some(lambda.to_vec());
-                    self.previous_step = alpha * d_inf;
+                    if !restoring {
+                        self.previous_step = alpha * d_inf;
+                    }
                     self.trust_radius = (alpha * s_inf).max(1e-8).min(self.trust_radius);
                     self.iterations += 1;
                     let stop = if let Some(check) = self.physical_feasibility.as_deref_mut()
@@ -2020,5 +2223,49 @@ mod tests {
                 "KKT tangent residual {cross}"
             );
         }
+    }
+
+    #[test]
+    fn sqp_conserves_coupled_balance_with_linear_objective() {
+        // Linear objective (revenue = p + 0.5 * s_end) with a nonlinear
+        // production relation p == q * (1.0 + 0.2 * s_end) - 0.5 * q^2 coupled
+        // to a reservoir balance s_end == 1.0 - q and operating limit q + 0.2 * s_end <= 0.95.
+        let m = Model::new("coupled nonlinear production and balance");
+        variable!(m, 0.0 <= q <= 1.0, initial = 0.1);
+        variable!(m, 0.0 <= s_end <= 1.0, initial = 0.9);
+        variable!(m, 0.0 <= p <= 2.0, initial = 0.1 * (1.0 + 0.2 * 0.9) - 0.005);
+        constraint!(m, s_end + q == 1.0);
+        constraint!(m, p == q * (1.0 + 0.2 * s_end) - 0.5 * q.square());
+        constraint!(m, q + 0.2 * s_end <= 0.95);
+        objective!(m, Max, p + 0.5 * s_end);
+
+        let iq = q.var_id().unwrap().index();
+        let is = s_end.var_id().unwrap().index();
+        let ip = p.var_id().unwrap().index();
+        let sol = solve_nlp(
+            prepare(&m, vec![]).unwrap(),
+            &SolveOptions {
+                time_limit: 5.0,
+                tolerance: 1e-8,
+                ..Default::default()
+            },
+            Termination::Optimality,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(sol.status, SolverStatus::Optimal);
+        let (qv, sv, pv) = (sol.x[iq], sol.x[is], sol.x[ip]);
+        assert!((sv + qv - 1.0).abs() < 1e-8, "water balance violated");
+        assert!(
+            (pv - (qv * (1.0 + 0.2 * sv) - 0.5 * qv * qv)).abs() < 1e-8,
+            "production equation violated"
+        );
+        assert!(qv + 0.2 * sv <= 0.95 + 1e-8, "operating limit violated");
+        // Analytical optimum: f(q) = q*(1.2 - 0.2 q) - 0.5 q^2 + 0.5*(1 - q)
+        // = 0.5 + 0.7 q - 0.7 q^2 => q* = 0.5, s* = 0.5, p* = 0.425, f* = 0.675.
+        assert!((qv - 0.5).abs() < 1e-6, "q={qv}");
+        assert!((sv - 0.5).abs() < 1e-6, "s_end={sv}");
+        assert!((pv - 0.425).abs() < 1e-6, "p={pv}");
     }
 }
