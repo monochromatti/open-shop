@@ -79,10 +79,7 @@ impl Tangent {
                 }
                 equalities.push((equalities.len(), row, 0.));
             } else {
-                slack.push((
-                    if l { (v - lo).abs() } else { 0. },
-                    if u { (hi - v).abs() } else { 0. },
-                ));
+                slack.push((if l { v - lo } else { 0. }, if u { hi - v } else { 0. }));
                 inequalities.push((
                     inequalities.len(),
                     row,
@@ -126,12 +123,33 @@ impl Tangent {
         let radius = if change.is_none() { 1. } else { f64::INFINITY };
         // Keep the box in original coordinates, including eliminated
         // states. A box on retained coordinates would change the norm.
+        let inequalities: std::borrow::Cow<'_, [_]> = if change.is_none() {
+            // Include each active inequality's nonnegative feasibility slack
+            // so the dual LP minimizes stationarity + complementarity rather
+            // than splitting multipliers across strictly inactive parallel rows.
+            std::borrow::Cow::Owned(
+                self.inequalities
+                    .iter()
+                    .zip(&self.slack)
+                    .map(|((id, row, lo, hi), &(sl, su))| {
+                        (
+                            *id,
+                            row.clone(),
+                            if *lo == 0. { -sl.max(0.) } else { *lo },
+                            if *hi == 0. { su.max(0.) } else { *hi },
+                        )
+                    })
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(self.inequalities.as_slice())
+        };
         let qp = QpProblem {
             n,
             grad: &self.gradient,
             hessian: &[],
             equalities: &equalities,
-            inequalities: &self.inequalities,
+            inequalities: &inequalities,
             d_l: &vec![-radius; n],
             d_u: &vec![radius; n],
             trust_radius: None,
@@ -155,6 +173,7 @@ impl Tangent {
             PiqpConfig {
                 eps_abs: self.tolerance * 0.01,
                 eps_rel: self.tolerance * 0.01,
+                max_iter: 1000,
                 ..PiqpConfig::default()
             },
         )?;
@@ -195,7 +214,7 @@ impl Tangent {
             .slack
             .iter()
             .zip(&lambda[equalities.len()..])
-            .map(|(&(l, u), &z)| if z < 0. { -z * l } else { z * u })
+            .map(|(&(l, u), &z)| if z < 0. { -z * l.abs() } else { z * u.abs() })
             .sum();
         Ok(Sensitivity {
             lambda,
