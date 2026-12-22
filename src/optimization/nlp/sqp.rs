@@ -158,6 +158,59 @@ impl NlpStructure {
         ))
     }
 
+    /// Compute the Lagrangian gradient `grad + J^T * lambda`.
+    fn lagrangian_gradient(&self, grad: &[f64], jac_vals: &[f64], lambda: &[f64]) -> Vec<f64> {
+        let mut grad_lag = grad.to_vec();
+        for (k, &val) in jac_vals.iter().enumerate() {
+            let r = self.jac_rows[k] as usize;
+            let c = self.jac_cols[k] as usize;
+            grad_lag[c] += val * lambda[r];
+        }
+        grad_lag
+    }
+
+    /// Compute unscaled L1 `(dual_l1, comp_l1)` KKT residuals at `(x, g_val, lambda)`,
+    /// matching `InflowValues::prices`. Returns `None` if any value is non-finite or
+    /// an active inequality multiplier corresponds to an infinite bound.
+    fn kkt_residuals(
+        &self,
+        x: &[f64],
+        g_val: &[f64],
+        lambda: &[f64],
+        grad: &[f64],
+        jac_vals: &[f64],
+        tol: f64,
+    ) -> Option<(f64, f64)> {
+        let mut comp_l1 = 0.0_f64;
+        for (i, &multiplier) in lambda.iter().enumerate() {
+            if !multiplier.is_finite() {
+                return None;
+            }
+            if !self.is_eq[i] {
+                comp_l1 += complementary_gap(g_val[i], self.g_l[i], self.g_u[i], multiplier)?;
+            }
+        }
+        let grad_lag = self.lagrangian_gradient(grad, jac_vals, lambda);
+        let mut dual_l1 = 0.0_f64;
+        for j in 0..self.n {
+            if (self.x_u[j] - self.x_l[j]).abs() <= 1e-14 {
+                continue;
+            }
+            let gl = grad_lag[j];
+            if !gl.is_finite() {
+                return None;
+            }
+            if gl > 0.0 && self.x_l[j].is_finite() && (x[j] - self.x_l[j]).abs() <= tol {
+                comp_l1 += (gl * (x[j] - self.x_l[j])).abs();
+            } else if gl < 0.0 && self.x_u[j].is_finite() && (self.x_u[j] - x[j]).abs() <= tol {
+                comp_l1 += (gl * (self.x_u[j] - x[j])).abs();
+            } else {
+                dual_l1 += gl.abs();
+            }
+        }
+        Some((dual_l1, comp_l1))
+    }
+
     /// Test the original nonlinear rows even when the regularized QP step is tiny.
     /// Uses L1 stationarity and complementarity norms against `tol`, matching
     /// `InflowValues::prices`.
@@ -170,49 +223,8 @@ impl NlpStructure {
         jac_vals: &[f64],
         tol: f64,
     ) -> bool {
-        let mut comp_l1 = 0.0_f64;
-        for (i, &multiplier) in lambda.iter().enumerate() {
-            if !multiplier.is_finite() {
-                return false;
-            }
-            if !self.is_eq[i] {
-                let Some(gap) = complementary_gap(g_val[i], self.g_l[i], self.g_u[i], multiplier)
-                else {
-                    return false;
-                };
-                comp_l1 += gap;
-                if comp_l1 > tol {
-                    return false;
-                }
-            }
-        }
-        let mut grad_lag = grad.to_vec();
-        for (k, &val) in jac_vals.iter().enumerate() {
-            let r = self.jac_rows[k] as usize;
-            let c = self.jac_cols[k] as usize;
-            grad_lag[c] += val * lambda[r];
-        }
-        let mut dual_l1 = 0.0_f64;
-        for j in 0..self.n {
-            if (self.x_u[j] - self.x_l[j]).abs() <= 1e-14 {
-                continue;
-            }
-            let gl = grad_lag[j];
-            if !gl.is_finite() {
-                return false;
-            }
-            if gl > 0.0 && self.x_l[j].is_finite() && (x[j] - self.x_l[j]).abs() <= tol {
-                comp_l1 += (gl * (x[j] - self.x_l[j])).abs();
-            } else if gl < 0.0 && self.x_u[j].is_finite() && (self.x_u[j] - x[j]).abs() <= tol {
-                comp_l1 += (gl * (self.x_u[j] - x[j])).abs();
-            } else {
-                dual_l1 += gl.abs();
-            }
-            if dual_l1 > tol || comp_l1 > tol {
-                return false;
-            }
-        }
-        dual_l1 <= tol && comp_l1 <= tol
+        self.kkt_residuals(x, g_val, lambda, grad, jac_vals, tol)
+            .is_some_and(|(dual_l1, comp_l1)| dual_l1 <= tol && comp_l1 <= tol)
     }
 
     /// Snap only bound roundoff. Larger violations belong in the filter.
@@ -1594,11 +1606,54 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 && s_inf < 0.5 * self.trust_radius
                 && pred_red <= 1e-13 * (1.0 + it.f.abs())
                 && act_red >= -8.0 * f64::EPSILON * (1.0 + it.f.abs());
+            let mut kkt_descent = false;
+            if !f_type
+                && !feasible_roundoff
+                && self.optimality()
+                && !model.restoring
+                && self.centering.steps_left == 0
+                && it.v_inf <= tol
+                && vt_inf <= tol
+                && s_inf < 0.5 * self.trust_radius
+                && act_red >= -1e-13 * (1.0 + it.f.abs())
+                && act_red <= 1e-12 * (1.0 + it.f.abs())
+                && let Some((cur_dual, _)) = self.structure.kkt_residuals(
+                    &it.x,
+                    &it.g,
+                    &expanded.lambda,
+                    &derivatives.grad,
+                    &derivatives.jac,
+                    tol,
+                )
+            {
+                let mut t_grad = vec![0.0; self.structure.n];
+                let mut t_jac = vec![0.0; self.structure.jac_rows.len()];
+                if self.evaluator.eval_grad_f(&self.trial.x, true, &mut t_grad)
+                    && (t_jac.is_empty()
+                        || self.evaluator.eval_jac_g(
+                            Some(&self.trial.x),
+                            false,
+                            SparsityRequest::Values { values: &mut t_jac },
+                        ))
+                    && let Some((new_dual, new_comp)) = self.structure.kkt_residuals(
+                        &self.trial.x,
+                        &self.trial.g,
+                        &expanded.lambda,
+                        &t_grad,
+                        &t_jac,
+                        tol,
+                    )
+                    && new_dual < cur_dual
+                    && new_comp <= tol
+                {
+                    kkt_descent = true;
+                }
+            }
             let accepted = if model.restoring || self.centering.steps_left > 0 {
                 vt_inf <= tol
                     || vt_l1 < (1.0 - ARMIJO) * it.v_l1
                     || (vt_l1 <= it.v_l1 + tol && f_new < it.f)
-            } else if f_type || feasible_roundoff {
+            } else if f_type || feasible_roundoff || kkt_descent {
                 true
             } else {
                 filter_ok
