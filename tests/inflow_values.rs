@@ -256,6 +256,90 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
 }
 
 #[test]
+fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
+    let mut case = delayed_lake(500.);
+    let river = &mut case.system.rivers[0];
+    river.gate = Bounds::new(1., 1.);
+    river.law = RiverLaw::Orifice {
+        crest: 89.98,
+        coefficient: 2. / 0.18_f64.sqrt(),
+        allow_dry: false,
+    };
+    let mut spill = case.system.rivers[0].clone();
+    spill.name = "LowerSpill".into();
+    spill.source = "Lower".into();
+    spill.target = case.system.boundaries[0].name.clone();
+    spill.capacity = 100.;
+    spill.water_value = 0.;
+    spill.gate = Bounds::new(0., 1.);
+    spill.law = RiverLaw::Controlled;
+    spill.transport = serde_json::from_value(json!({"kind":"fixed","delay":0.0})).unwrap();
+    case.system.rivers.push(spill);
+    case.inflows.insert("Lower".into(), vec![0.]);
+
+    let mut options = SolveOptions::default();
+    options.time_accuracy.absolute_storage = 5e-4;
+    let base = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve(&options)
+        .unwrap();
+    // Set Lower's inflow so it reaches storage.max (100_000 m³) right at the
+    // end of the hour with zero spill (exact spill onset).
+    let gap = case.system.reservoirs[1].storage.max - *base.storage[1].last().unwrap();
+    case.inflows.insert("Lower".into(), vec![gap / 3600.]);
+
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.solve(&options).unwrap();
+    assert!(schedule.time.node(0).len() > schedule.time.node(1).len());
+    let values = problem.inflow_values(&schedule, &options).unwrap();
+    assert!(values.prices().is_some());
+
+    // Lower is at exact spill onset: losing water costs 0.03 €/m³, gaining spills (0).
+    let (lower_loss, lower_gain) = values.directions(1, 0).unwrap();
+    assert!((lower_loss - 0.03).abs() < 1e-8);
+    assert!(lower_gain.abs() < 1e-8);
+
+    // Upstream Lake feeds Lower across different hydraulic grids, so its gain
+    // and loss directions also separate sharply at Lower's spill onset.
+    let (lake_loss, lake_gain) = values.directions(0, 0).unwrap();
+    assert!(lake_loss > lake_gain + 1e-3);
+
+    for (node, name, loss, gain) in [
+        (0, "Lake", lake_loss, lake_gain),
+        (1, "Lower", lower_loss, lower_gain),
+    ] {
+        for volume in [100., 10., 1.] {
+            let secant = |h: f64| {
+                let mut shifted = case.clone();
+                shifted.inflows.get_mut(name).unwrap()[0] += h / 3600.;
+                let result = SchedulingProblem::new(&shifted)
+                    .unwrap()
+                    .solve(&options)
+                    .unwrap();
+                assert!(result.validation.feasible);
+                assert_eq!(result.commitment, schedule.commitment);
+                (result.objective - schedule.objective) / h
+            };
+            let left = secant(-volume);
+            let right = secant(volume);
+            let tol = if node == 0 {
+                (volume * 2e-6).max(2e-5)
+            } else {
+                2e-5
+            };
+            assert!(
+                (left - loss).abs() < tol,
+                "{name} -{volume}m³: left={left} loss={loss}"
+            );
+            assert!(
+                (right - gain).abs() < tol,
+                "{name} +{volume}m³: right={right} gain={gain}"
+            );
+        }
+    }
+}
+
+#[test]
 fn profitable_slack_inside_the_activity_tolerance() {
     let case = lake(70_000., &[0.], &[2000.]);
     let mut problem = SchedulingProblem::new(&case).unwrap();

@@ -1340,9 +1340,12 @@ $abs(min(d_q,0)) <= abs(d_q)$ and every physical direction in the box
 remains admissible.
 
 A nearly binding limit with slack $s_j$
-can carry a large multiplier. We withhold prices if this residual or
-the complementarity error $sum_j abs(z_j s_j)$ at the supplied point
-exceeds the dispatch tolerance.
+can carry a large multiplier. In the stationarity check we include each
+active inequality's nonnegative feasibility slack on the right-hand side so
+the dual linear program minimizes stationarity plus complementarity instead of
+splitting multipliers across strictly inactive parallel rows. We withhold
+prices if this residual or the complementarity error $sum_j abs(z_j s_j)$ at
+the supplied point exceeds the dispatch tolerance.
 
 For a rate held over $Delta_t$ hours, the multiplier $y_u$ of its fixing
 equation gives the price per cubic metre
@@ -1437,9 +1440,18 @@ because the current point corresponds to $d=0$, whereas $s=0$ gives
 the particular step $c$.
 
 For a revenue step we supplement the Lagrangian Hessian with a damped
-diagonal secant approximation at kinks in tabulated curves. After
+diagonal secant approximation at kinks in tabulated curves. Whenever a
+concave turbine efficiency discharge knot lies within the trust radius and
+current multipliers push the epigraph bound tight, we append an auxiliary
+variable $w <= 0$ with the corresponding one-sided linear inequality so the
+quadratic subproblem sees both slopes across the knot. After
 elimination we increase the diagonal until the symmetrically scaled matrix is strictly diagonally
-dominant with positive diagonal. We reject steps for which PIQP reaches
+dominant with positive diagonal. When that diagonal shift over-damps a
+feasible interior step whose unmodified reduced curvature
+$q = frac(1, 2) s^top P s$ is strictly positive, we extend along the feasible
+ray $alpha s$ toward the one-dimensional Newton length
+$-g_"red"^top s / (2 q)$ within the reduced box, inequality, and trust-region
+bounds. We reject steps for which PIQP reaches
 its iteration limit. The first-order test checks primal feasibility,
 projected stationarity and the product of each inequality multiplier
 with its slack. Termination on a small step alone can leave a feasible
