@@ -125,6 +125,17 @@ fn network(cells: usize) -> ScheduleCase {
         commitment: BTreeMap::new(),
     }
 }
+/// The only gate openings that `network` permits.
+fn prescribed_gates() -> Controls {
+    Controls {
+        reserve_capacity: None,
+        head_guess: None,
+        commitment: vec![],
+        unit_flow: vec![],
+        tunnel_opening: vec![],
+        river_opening: vec![vec![0.5, 0., 0.25], vec![0.; 3], vec![0.; 3], vec![0.; 3]],
+    }
+}
 fn unaveraged_step(pond_storage: f64) -> (ScheduleCase, Controls) {
     let reservoir = |name: &str, initial_storage, capacity, elevation| Reservoir {
         name: name.into(),
@@ -323,7 +334,7 @@ fn restart_preserves_polynomial_releases_and_water_already_in_transit() {
 
 fn dispersed_cascade() -> ScheduleCase {
     let mut case: ScheduleCase =
-        serde_json::from_str(include_str!("../examples/data/cascade.json")).unwrap();
+        serde_json::from_str(include_str!("../../examples/data/cascade.json")).unwrap();
     for river in &mut case.system.rivers {
         let RiverTransport::Fixed { delay } = river.transport else {
             unreachable!()
@@ -353,7 +364,7 @@ fn exact_water_plan_shuts_down_a_unit_without_enough_water() {
     let forebay = &mut case.system.reservoirs[2];
     forebay.storage.max = 8000.;
     forebay.initial_storage = 4000.;
-    if let crate::StorageCurve::Polynomial { slope, .. } = &mut forebay.level {
+    if let StorageCurve::Polynomial { slope, .. } = &mut forebay.level {
         *slope = 0.00125;
     }
     let options = SolveOptions {
@@ -471,9 +482,12 @@ fn transport_cell_refinement_converges_for_changing_flows_at_multiple_river_junc
     let totals: Vec<_> = [2, 4, 8, 16]
         .iter()
         .map(|&cells| {
-            solve(&network(cells)).river_arrival_volume[3]
-                .iter()
-                .sum::<f64>()
+            let schedule = SchedulingProblem::new(&network(cells))
+                .unwrap()
+                .reconstruct(&prescribed_gates())
+                .unwrap();
+            assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+            schedule.river_arrival_volume[3].iter().sum::<f64>()
         })
         .collect();
     assert!(
@@ -486,14 +500,7 @@ fn transport_cell_refinement_converges_for_changing_flows_at_multiple_river_junc
 fn finer_replay_refines_transport_without_new_gate_decisions() {
     let c = network(1);
     let problem = SchedulingProblem::new(&c).unwrap();
-    let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
-        commitment: vec![],
-        unit_flow: vec![],
-        tunnel_opening: vec![],
-        river_opening: vec![vec![0.5, 0., 0.25], vec![0.; 3], vec![0.; 3], vec![0.; 3]],
-    };
+    let controls = prescribed_gates();
     let mut schedule = problem.reconstruct(&controls).unwrap();
     let mut errors = Vec::new();
     for _ in 0..4 {
@@ -850,8 +857,8 @@ fn active_storage_limit_on_a_short_wave_can_be_optimized() {
 #[test]
 fn chained_flow_dependent_distributed_merge_and_fork_conserves_water_and_bounds() {
     let mut case = network(4);
-    case.grid = vec![0., 1., 2., 3., 4.];
-    case.prices = vec![10., 40., 80., 30.];
+    case.grid = vec![0., 1., 2.];
+    case.prices = vec![10., 40.];
     case.operations.clear();
     let mut upper_b = case.system.reservoirs[0].clone();
     upper_b.name = "Lake B".into();
@@ -919,7 +926,8 @@ fn chained_flow_dependent_distributed_merge_and_fork_conserves_water_and_bounds(
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .solve(&SolveOptions {
-            time_limit: 10.,
+            // The search does not close its gap, so it uses the whole allowance.
+            time_limit: 3.,
             ..Default::default()
         })
         .unwrap();

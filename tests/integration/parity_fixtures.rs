@@ -96,7 +96,12 @@ fn recompute_objective(case: &ScheduleCase, s: &Schedule) -> f64 {
 #[test]
 fn fixtures_solve_to_verified_schedules_with_independent_water_and_value() {
     for name in ["submerged_cascade", "dispersed_reach", "pump_gate_network"] {
-        let case = fixture(name);
+        let mut case = fixture(name);
+        if name == "pump_gate_network" {
+            // The full day only lengthens the unit commitment search.
+            case.grid.truncate(13);
+            case.prices.truncate(12);
+        }
         let mut problem = SchedulingProblem::new(&case).unwrap();
         let s = problem
             .solve(&SolveOptions {

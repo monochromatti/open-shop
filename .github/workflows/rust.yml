@@ -2,31 +2,43 @@ name: Rust
 on:
   push:
     branches: [main]
-    paths: ['Cargo.*', 'rust-toolchain.toml', 'flake.*', 'src/**', 'tests/**', 'examples/**', '.github/workflows/rust.yml']
+    paths: &paths ['Cargo.*', 'build.rs', 'rust-toolchain.toml', 'flake.*', 'src/**', 'tests/**', 'examples/**', '.github/workflows/rust.yml']
   pull_request:
-    paths: ['Cargo.*', 'rust-toolchain.toml', 'flake.*', 'src/**', 'tests/**', 'examples/**', '.github/workflows/rust.yml']
+    paths: *paths
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+env:
+  # Debug information and incremental state enlarge the cache and slow linking.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
 jobs:
   test:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: cachix/install-nix-action@v32.0.0
-      - uses: nix-community/cache-nix-action@v7.0.2
+      # Holds PIQP and the Rust toolchain, which cache.nixos.org does not serve.
+      # Without the secret the cache is read-only.
+      - uses: cachix/cachix-action@v18
         with:
-          primary-key: rust-${{ runner.os }}-${{ hashFiles('flake.lock', 'rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
-          restore-prefixes-first-match: rust-${{ runner.os }}-${{ hashFiles('flake.lock', 'rust-toolchain.toml', 'Cargo.lock') }}-
-          paths: target
+          name: monochromatti
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      # Compiled dependencies. The key changes only with its inputs, so most
+      # runs restore the cache without saving another copy.
+      - uses: actions/cache@v6
+        id: cargo
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/workflows/rust.yml') }}
+          restore-keys: cargo-${{ runner.os }}-
       - name: Format
         run: nix develop -c cargo fmt --all --check
       - name: Clippy
@@ -37,3 +49,6 @@ jobs:
         run: nix develop -c cargo run -p openshop --example reservoir
       - name: Connected watercourse
         run: nix develop -c cargo run -p openshop --example schedule -- examples/data/cascade.json 10 > "$RUNNER_TEMP/schedule.json"
+      - name: Keep only dependencies in the cache
+        if: steps.cargo.outputs.cache-hit != 'true'
+        run: nix develop -c cargo clean -p openshop

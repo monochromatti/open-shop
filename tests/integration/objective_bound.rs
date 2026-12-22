@@ -82,7 +82,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
 #[test]
 fn global_bound_encloses_the_reconstructed_tabulated_network() {
     let case: ScheduleCase =
-        serde_json::from_str(include_str!("../examples/data/tabulated_cascade.json")).unwrap();
+        serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .solve(&SolveOptions {
@@ -92,7 +92,7 @@ fn global_bound_encloses_the_reconstructed_tabulated_network() {
         .unwrap();
     assert!(schedule.validation.feasible);
     let bound = problem
-        .objective_bound(&schedule, BoundScope::Case, 3.)
+        .objective_bound(&schedule, BoundScope::Case, 1.)
         .unwrap();
     assert_eq!(bound.hydraulic_grid, schedule.grid);
     assert_eq!(bound.transport_substeps, schedule.transport_substeps);

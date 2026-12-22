@@ -173,7 +173,7 @@ fn feasible_but_profitable_release_is_not_stationary() {
 #[test]
 fn tabulated_cascade_prices_match_independent_one_cubic_metre_additions() {
     let mut case: ScheduleCase =
-        serde_json::from_str(include_str!("../examples/data/tabulated_cascade.json")).unwrap();
+        serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&options).unwrap();
@@ -304,39 +304,46 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     let (lake_loss, lake_gain) = values.directions(0, 0).unwrap();
     assert!(lake_loss > lake_gain + 1e-3);
 
-    for (node, name, loss, gain) in [
-        (0, "Lake", lake_loss, lake_gain),
-        (1, "Lower", lower_loss, lower_gain),
-    ] {
-        for volume in [100., 10., 1.] {
-            let secant = |h: f64| {
-                let mut shifted = case.clone();
-                shifted.inflows.get_mut(name).unwrap()[0] += h / 3600.;
-                let result = SchedulingProblem::new(&shifted)
-                    .unwrap()
-                    .solve(&options)
-                    .unwrap();
-                assert!(result.validation.feasible);
-                assert_eq!(result.commitment, schedule.commitment);
-                (result.objective - schedule.objective) / h
-            };
-            let left = secant(-volume);
-            let right = secant(volume);
-            let tol = if node == 0 {
-                (volume * 2e-6).max(2e-5)
-            } else {
-                2e-5
-            };
-            assert!(
-                (left - loss).abs() < tol,
-                "{name} -{volume}m³: left={left} loss={loss}"
-            );
-            assert!(
-                (right - gain).abs() < tol,
-                "{name} +{volume}m³: right={right} gain={gain}"
-            );
+    // Each secant solves its own problem, so they run at the same time.
+    let secant = |name: &str, h: f64| {
+        let mut shifted = case.clone();
+        shifted.inflows.get_mut(name).unwrap()[0] += h / 3600.;
+        let result = SchedulingProblem::new(&shifted)
+            .unwrap()
+            .solve(&options)
+            .unwrap();
+        assert!(result.validation.feasible);
+        assert_eq!(result.commitment, schedule.commitment);
+        (result.objective - schedule.objective) / h
+    };
+    let check = |node: usize, name: &str, volume: f64, loss: f64, gain: f64| {
+        let left = secant(name, -volume);
+        let right = secant(name, volume);
+        let tol = if node == 0 {
+            (volume * 2e-6).max(2e-5)
+        } else {
+            2e-5
+        };
+        assert!(
+            (left - loss).abs() < tol,
+            "{name} -{volume}m³: left={left} loss={loss}"
+        );
+        assert!(
+            (right - gain).abs() < tol,
+            "{name} +{volume}m³: right={right} gain={gain}"
+        );
+    };
+    std::thread::scope(|scope| {
+        let check = &check;
+        for (node, name, loss, gain) in [
+            (0, "Lake", lake_loss, lake_gain),
+            (1, "Lower", lower_loss, lower_gain),
+        ] {
+            for volume in [100., 10., 1.] {
+                scope.spawn(move || check(node, name, volume, loss, gain));
+            }
         }
-    }
+    });
 }
 
 #[test]
