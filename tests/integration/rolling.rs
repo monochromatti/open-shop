@@ -117,12 +117,8 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     assert!(problem.update(|f| f.prices[0] = f64::NAN).is_err());
     assert_eq!(problem.schedule().unwrap().objective, original.objective);
 
-    let interrupted = SolveOptions {
-        time_limit: 0.009,
-        ..options.clone()
-    };
     problem.update(|case| case.prices.fill(200.)).unwrap();
-    let repriced = problem.solve(&interrupted).unwrap();
+    let repriced = problem.solve(&options).unwrap();
     assert!(repriced.validation.feasible);
     assert!((repriced.objective - 2. * original.objective).abs() < 1e-6);
 
@@ -139,6 +135,11 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
             });
         })
         .unwrap();
+    // Too short for any search step on any machine.
+    let interrupted = SolveOptions {
+        time_limit: 1e-9,
+        ..options.clone()
+    };
     let outcome = problem.solve(&interrupted);
     let mut problem = resume(&problem);
     assert_eq!(problem.case().prices[0], 400.);

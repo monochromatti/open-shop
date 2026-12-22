@@ -1272,7 +1272,7 @@ fn starting_controls_are_checked_against_the_current_case() {
         tunnel_opening: vec![],
     };
     let options = SolveOptions {
-        time_limit: 0.009,
+        time_limit: 5.,
         ..Default::default()
     };
     let feasible = SchedulingProblem::new(&case)
@@ -1281,6 +1281,9 @@ fn starting_controls_are_checked_against_the_current_case() {
         .unwrap();
     assert!(feasible.validation.feasible);
     assert!(feasible.time_error.unwrap().converged());
+    // With the unit required to run, no schedule can meet this minimum storage.
+    case.commitment
+        .insert(case.system.units[0].name.clone(), vec![true]);
     case.operations.push(crate::OperationalSeries {
         object: crate::Object::Reservoir("Lake".into()),
         attribute: crate::Attribute::StorageMin,
