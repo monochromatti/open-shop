@@ -490,10 +490,101 @@ impl PiqpSolver {
         // SAFETY: `self.workspace` is initialized and exclusively owned by `self`.
         let status_raw = unsafe { ffi::piqp_solve(self.workspace) };
         let status = PiqpStatus::from_raw(status_raw);
+        Ok(self.read_solution(status))
+    }
 
-        // SAFETY: `piqp_setup_sparse` populates `workspace->result` and PIQP updates its
-        // internal vector pointers on every solve; slices are copied out immediately.
-        let solution = unsafe {
+    /// Re-solve the already-factored QP in `self.workspace` with updated linear
+    /// objective and right-hand-side / bound vectors, leaving `P`, `A`, and `G`
+    /// untouched so PIQP reuses its symbolic factorization and scaling.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_updated_rhs(
+        &mut self,
+        c: &[f64],
+        b: &[f64],
+        h_l: &[f64],
+        h_u: &[f64],
+        x_l: Option<&[f64]>,
+        x_u: Option<&[f64]>,
+        config: PiqpConfig,
+    ) -> Result<PiqpSolution, Error> {
+        let (n, p, m) = (self.n, self.p, self.m);
+        if self.workspace.is_null()
+            || c.len() != n
+            || b.len() != p
+            || h_l.len() != m
+            || h_u.len() != m
+            || x_l.is_some_and(|v| v.len() != n)
+            || x_u.is_some_and(|v| v.len() != n)
+        {
+            return Err(Error::Model(
+                "inconsistent PIQP RHS update dimensions".into(),
+            ));
+        }
+        if n == 0 {
+            return Ok(PiqpSolution {
+                status: PiqpStatus::Solved,
+                x: Vec::new(),
+                y: vec![0.0; p],
+                z_l: vec![0.0; m],
+                z_u: vec![0.0; m],
+                z_bl: Vec::new(),
+                z_bu: Vec::new(),
+            });
+        }
+        let mut c_copy = c.to_vec();
+        let mut b_copy = b.to_vec();
+        let mut hl_copy = clamp_bounds(h_l);
+        let mut hu_copy = clamp_bounds(h_u);
+        let mut xl_copy = x_l.map(clamp_bounds);
+        let mut xu_copy = x_u.map(clamp_bounds);
+
+        let mut settings = build_settings(config);
+        if self.p_pattern.nnz() == 0 {
+            settings.kkt_solver = ffi::PIQP_SPARSE_LDLT_EQ_COND;
+        }
+        // SAFETY: `self.workspace` is live with dimensions `(n, p, m)` and all
+        // slices outlive `piqp_update_sparse`. Null matrix pointers keep `P`, `A`, `G`.
+        let status_raw = unsafe {
+            ffi::piqp_update_settings(self.workspace, &settings);
+            ffi::piqp_update_sparse(
+                self.workspace,
+                std::ptr::null_mut(),
+                c_copy.as_mut_ptr(),
+                std::ptr::null_mut(),
+                if p > 0 {
+                    b_copy.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                std::ptr::null_mut(),
+                if m > 0 {
+                    hl_copy.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if m > 0 {
+                    hu_copy.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                xl_copy
+                    .as_mut()
+                    .map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
+                xu_copy
+                    .as_mut()
+                    .map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
+            );
+            ffi::piqp_solve(self.workspace)
+        };
+        let status = PiqpStatus::from_raw(status_raw);
+        Ok(self.read_solution(status))
+    }
+
+    fn read_solution(&self, status: PiqpStatus) -> PiqpSolution {
+        let (n, p, m) = (self.n, self.p, self.m);
+        // SAFETY: `self.workspace` is live and `piqp_solve` populates `result`
+        // buffers of lengths `n`, `p`, and `m` matching the active workspace.
+        unsafe {
             let res = &*(*self.workspace).result;
             let read_slice = |ptr: *const f64, len: usize| -> Vec<f64> {
                 if len == 0 || ptr.is_null() {
@@ -511,8 +602,7 @@ impl PiqpSolver {
                 z_bl: read_slice(res.z_bl, n),
                 z_bu: read_slice(res.z_bu, n),
             }
-        };
-        Ok(solution)
+        }
     }
 }
 
@@ -788,5 +878,46 @@ mod tests {
         assert_eq!(sol2.status, PiqpStatus::Solved);
         assert!(sol2.x[0] <= 0.5 + 1e-7);
         assert!((sol2.x[0] - 2.0 * sol2.x[1] - 1.0).abs() < 1e-7);
+
+        // Verify RHS-only update matches a fresh solve with shifted c, b, h_l, h_u, and bounds.
+        let c_new = [-1.5, -3.5];
+        let b_new = [0.6];
+        let hl_new = [f64::NEG_INFINITY, -10.0];
+        let hu_new = [0.4, 1.8];
+        let xu_new = [0.8, f64::INFINITY];
+        let sol_rhs = solver
+            .solve_updated_rhs(
+                &c_new,
+                &b_new,
+                &hl_new,
+                &hu_new,
+                Some(&x_l),
+                Some(&xu_new),
+                PiqpConfig::default(),
+            )
+            .unwrap();
+        let mut fresh = PiqpSolver::new();
+        let sol_fresh = fresh
+            .solve_qp(
+                &p,
+                &c_new,
+                &a,
+                &b_new,
+                &g,
+                &hl_new,
+                &hu_new,
+                &x_l,
+                &xu_new,
+                PiqpConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(sol_rhs.status, PiqpStatus::Solved);
+        assert_eq!(sol_fresh.status, PiqpStatus::Solved);
+        for (a, b) in sol_rhs.x.iter().zip(&sol_fresh.x) {
+            assert!(
+                (a - b).abs() < 1e-7,
+                "solve_updated_rhs mismatch: {a} vs {b}"
+            );
+        }
     }
 }

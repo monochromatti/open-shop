@@ -1456,42 +1456,56 @@ flow. For the larger of tail level and an outlet floor we use the
 symmetric slope $1/2$ at contact and zero curvature. These are numerical
 choices at nonsmooth points. Machine loss $k q^2$ has curvature $2k$.
 
-The local correction uses the same idea as lifted Newton methods~@lifting.
-Write $u$ for retained coordinates and $z$ for coordinates eliminated using
-the independent rows $F(z,u)=0$. The tangent step solves
-$ F_z Delta z = -F - F_u Delta u. $
-At a full trial $(hat(z),hat(u))$ we can reuse the original sparse factors
-for successive triangular solves,
+The second-order correction preserves water conservation and operating limits
+across the whole system. Write $u$ for retained coordinates and $z$ for
+coordinates eliminated using the independent rows $F(z,u)=0$, so the tangent
+step has the form $d = c_0 + T s$. At a full trial $y = x + d$ with nonlinear
+constraint values $g(y)$ above tolerance, we first compute the pivot-only
+increment $delta c$ by reusing the sparse elimination factors on the pivot
+equations,
 $ F_z (z,u) delta z = -F(hat(z),hat(u)). $
-This keeps the trial interfaces fixed. We consider the correction only for
-residuals above tolerance and corrections no larger in maximum norm than
-the original step. We recompute all nonlinear rows and the objective.
-The correction must reduce total violation without increasing its maximum
-before the usual filter test. We repeat only if the largest violation
-at least halves, with the sum of correction norms bounded by the norm
-of the tangent step. Residuals can remain. Independent reconstruction
-and finer replay remain necessary.
+When $delta c$ already satisfies every remaining equality, variable bound, and
+linearized inequality within tolerance, we apply it directly without solving a
+quadratic program. Otherwise we form a Fletcher–Leyffer second-order
+correction in the reduced coordinates: setting $c_"next" = c + delta c$, we
+keep the reduced constraint matrices $A_"red"$ and $G_"red"$ unchanged and
+update only the right-hand sides and linear cost,
+$ b_"soc" = A_"red" s + (r_"eq" - J_"eq" delta c) / sigma, $
+with the corresponding shifts on eliminated-variable bounds and linearized
+inequalities, and reduced gradient $g_"red" + T^top H (c_"next" - c_0)$.
+Re-solving the already-factored elastic QP with right-hand-side updates
+enforces every remaining water balance, bound, and inequality without a new
+matrix factorization. We apply at most four QP corrections per trial, bound the
+cumulative correction norm by the tangent step, and recompute all nonlinear
+rows and the objective. Each correction must reduce total violation without
+increasing its maximum before the filter test, and we repeat only while the
+largest violation at least halves. Residuals can remain. Independent
+reconstruction and finer replay remain necessary.
 
 === Restoring feasibility
 
-From an infeasible start we minimize $norm(d)^2 / 2$ in the remaining
+From an infeasible start we minimize $norm(s)^2 / 2$ in the remaining
 step coordinates, with the same elastic penalties and linearized
-constraints. As in restoration SQP~@kiessling, the change of objective
-separates progress toward feasibility from revenue improvement.
-This normal step measures distance only in the retained
-coordinates. A filter on total constraint violation and negative
+constraints. During economic restoration we weight the diagonal metric by
+$min(1 + abs(g_"red"), 10^6)$ so that feasibility repairs move low-value
+variables before high-value reservoir storage. As in restoration SQP~@kiessling,
+the change of objective separates progress toward feasibility from revenue
+improvement. A filter on total constraint violation and negative
 revenue~@fletcher_leyffer allows progress in either quantity. A trial
 crossing a knot of a storage curve, for example, can temporarily increase
 violation before the new derivatives become available.
 
-When a revenue step leaves the feasible region, we save its origin and
-the radius of the accepted trial. This radius includes any contractions
-during the search. For a backtracked step we use the reduced step length
-after damping, subject to the radius bounds. We then recompute normal
-steps at successive trial points. If correction fails, we return to the
-origin and quarter the saved radius. Using the radius from before the
-search could repeat a step that already failed. We discard restoration
-multipliers and secant history before resuming revenue optimization.
+When a revenue step leaves the feasible region, we save its origin, its
+economic Lagrange multipliers, and the radius of the accepted trial. This
+radius includes any contractions during the search. For a backtracked step we
+use the reduced step length after damping, subject to the radius bounds. We
+then recompute normal steps at successive trial points without re-evaluating
+the Lagrangian Hessian. If correction fails, we return to the origin and
+quarter the saved radius. Using the radius from before the search could repeat
+a step that already failed. When restoration succeeds we discard restoration
+multipliers and secant history and restore the saved economic multipliers
+before resuming revenue optimization, so the next economic step retains
+constraint curvature even when the objective is linear.
 
 Let $a>0$ be the trial gain over the origin and $b$ the gain after
 restoration. We return to the origin if the gain disappears during

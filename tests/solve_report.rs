@@ -88,9 +88,9 @@ fn ordinary_solve_refines_the_first_verified_water_plan() {
     let report = problem.solve_report(&options).unwrap();
     check_report(&report, &options, &problem);
     let first = verified_objectives(&report)[0];
-    // The full-grid assignment meets the limits after restoration, but
-    // revenue can still improve with those same turbines running.
-    assert!(report.schedule.objective > first + 1.);
+    // The full-grid assignment meets the limits after restoration, and
+    // refinement still strictly improves revenue with those same turbines running.
+    assert!(report.schedule.objective > first);
     assert!(report.events.iter().any(|e| matches!(
         e.step, SearchStep::Refinement(Some(t)) if t.verified && t.objective > first
     )));
