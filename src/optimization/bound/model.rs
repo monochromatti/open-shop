@@ -1,7 +1,7 @@
 //! Full-grid master and spatial refinement. Objective values are in
 //! currency outside this module and scaled currency inside SCIP.
 use super::{Relaxation, Search, gates::Gates, hydraulics, relative_gap};
-use crate::numerics::accuracy::{EQUATION, LINEAR, budget};
+use crate::numerics::accuracy::{LINEAR, PHYSICAL, budget};
 use crate::optimization::master::Master;
 use crate::{Error, PreparedProblem, optimization::nlp::linear_expression};
 use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 const OBJECTIVE_SCALE: f64 = 1000.;
 
+/// Income of a schedule that exceeds its limits by as much as replay accepts.
 fn bound_margin(value: f64) -> f64 {
-    EQUATION * value.abs().max(1.)
+    PHYSICAL * value.abs().max(1.)
 }
 
 fn objective_upper_bound(dual: Option<f64>) -> Option<f64> {
@@ -170,7 +171,7 @@ impl PreparedProblem<'_> {
         let rows = hydraulics::MasterRows::new(self, &master);
         let network = hydraulics::Network::new(&rows, &master, &generation, &storage_domains);
         let domains = network.reachable_heads(self)?;
-        master.power_envelopes(self, &model, &domains);
+        master.power_envelopes(self, &model, &domains, &storage_domains);
         let tree = matches!(search, Search::Cold | Search::Improve(..));
         let mut gates = Gates::new(self, &model, &master, &generation.operating.on, &domains)?;
         let energy = network.conserve_energy(self, &model, &master, &mut gates, &domains)?;

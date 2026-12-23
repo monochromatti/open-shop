@@ -25,7 +25,7 @@ impl InflowValues {
     }
 
     /// Sum of absolute multiplier–slack products at the supplied dispatch,
-    /// in thousands of currency units.
+    /// relative to the value of the largest machine's energy in one interval.
     pub fn complementarity_residual(&self) -> f64 {
         self.complementarity_residual
     }
@@ -51,7 +51,7 @@ impl InflowValues {
         let price = |sign| {
             self.tangent
                 .directional(col, sign)
-                .map(|v| self.linear[reservoir] + 1000. * v / self.seconds[interval])
+                .map(|v| self.linear[reservoir] + v / self.seconds[interval])
         };
         Ok((price(-1.)?, price(1.)?))
     }
@@ -105,7 +105,7 @@ impl SchedulingProblem<'_> {
         }
 
         let (dual, stationarity_residual, complementarity_residual) = tangent.adjoint()?;
-        // The dispatch minimizes negative thousands of currency units.
+        // The dispatch minimizes negative income.
         // Linear storage income is expressed via net flux, so its direct
         // inflow derivative must be added back to the balance multipliers.
         let linear = p.data.terminal.linear.clone();
@@ -121,7 +121,7 @@ impl SchedulingProblem<'_> {
             .map(|(r, row)| {
                 row.iter()
                     .enumerate()
-                    .map(|(j, &col)| linear[r] + 1000. * dual[col] / seconds[j])
+                    .map(|(j, &col)| linear[r] + dual[col] / seconds[j])
                     .collect()
             })
             .collect();

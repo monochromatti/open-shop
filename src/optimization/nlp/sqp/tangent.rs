@@ -1,8 +1,11 @@
 //! First-order sensitivity on the active constraints of a fixed dispatch.
 use super::*;
+use crate::optimization::nlp::dimensionless::Dimensionless;
 use std::collections::BTreeMap;
 
 pub(crate) struct Tangent {
+    /// Currency per unit of the scaled objective.
+    income_unit: f64,
     tolerance: f64,
     gradient: Vec<f64>,
     equalities: Vec<EqualityRow>,
@@ -20,9 +23,12 @@ struct Sensitivity {
 
 impl Tangent {
     pub(crate) fn new(
-        model: &mut crate::optimization::constitutive::Nlp,
+        problem: &mut crate::optimization::constitutive::Nlp,
         tol: f64,
     ) -> Result<(Self, Vec<f64>), Error> {
+        let income_unit = problem.income_unit();
+        let mut scaled = Dimensionless::new(problem, income_unit)?;
+        let model = &mut scaled;
         let (s, point) = NlpStructure::from_evaluator(model)?;
         let x = &point[..];
         let mut gradient = vec![0.; s.n];
@@ -102,6 +108,7 @@ impl Tangent {
         }
         Ok((
             Self {
+                income_unit: model.income_unit(),
                 tolerance: tol,
                 gradient,
                 equalities,
@@ -110,7 +117,7 @@ impl Tangent {
                 slack,
                 negative_parts,
             },
-            point,
+            model.point(&point),
         ))
     }
 
@@ -258,12 +265,14 @@ impl Tangent {
         }
     }
 
+    /// Change of the objective in currency per unit of each fixed variable,
+    /// with the residuals of stationarity and complementarity.
     pub(crate) fn adjoint(&self) -> Result<(Vec<f64>, f64, f64), Error> {
         let s = self.solve(None)?;
         Ok((
             self.fixed
                 .iter()
-                .map(|&row| s.lambda.get(row).copied().unwrap_or(0.))
+                .map(|&row| self.income_unit * s.lambda.get(row).copied().unwrap_or(0.))
                 .collect(),
             s.stationarity,
             s.complementarity,
@@ -272,7 +281,7 @@ impl Tangent {
     pub(crate) fn directional(&self, col: usize, sign: f64) -> Result<f64, Error> {
         let s = self.solve(Some((col, sign)))?;
         if s.complementarity <= self.tolerance && s.stationarity <= self.tolerance {
-            Ok(s.lambda[self.fixed[col]])
+            Ok(self.income_unit * s.lambda[self.fixed[col]])
         } else {
             Err(Error::Model(format!(
                 "directional sensitivity failed (stationarity {}, complementarity {})",
@@ -286,6 +295,7 @@ impl Tangent {
 fn stationarity_keeps_the_box_on_dependent_states() {
     // d₂ = 100 d₁. The best unit-box direction has d₁ = 0.01.
     let tangent = Tangent {
+        income_unit: 1.,
         tolerance: 1e-8,
         gradient: vec![-1., 0.],
         equalities: vec![(0, vec![(1, 1.), (0, -100.)], 0.)],

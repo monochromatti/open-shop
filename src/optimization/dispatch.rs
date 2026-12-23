@@ -283,7 +283,7 @@ pub(crate) fn assemble(
         )?;
     revenue = revenue - river_transition_cost;
     revenue = revenue - f.gate_adjustment_cost()?;
-    objective!(m, Max, revenue / 1000.);
+    objective!(m, Max, revenue);
     f.finish(transfer, reserve_capacity)
 }
 
@@ -1767,6 +1767,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             storage_vars,
             protected_interfaces,
         });
+        nlp_problem.set_income_unit(income_unit(problem.case()));
         Ok(Dispatch {
             problem: nlp_problem,
             variables: DispatchVariables {
@@ -1788,6 +1789,19 @@ impl<'a, 'm> Formulation<'a, 'm> {
             },
         })
     }
+}
+
+/// Greatest value of one machine's energy in one interval, in currency:
+/// `max |price| P_max Δt`. Money matters only relative to the value of energy.
+/// The water in a large lake is worth far more than any decision about it.
+fn income_unit(case: &crate::ScheduleCase) -> f64 {
+    let units = case.system.units.iter();
+    let power = units.map(|u| u.power.max.abs()).fold(0., f64::max);
+    let steps = case.prices.iter().zip(case.grid.windows(2));
+    power
+        * steps
+            .map(|(c, h)| c.abs() * (h[1] - h[0]))
+            .fold(0., f64::max)
 }
 
 /// `(time fraction, volume in m³)` vertices of one hydraulic step.

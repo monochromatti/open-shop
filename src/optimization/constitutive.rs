@@ -638,6 +638,7 @@ pub(crate) struct Nlp {
     /// and the entries `(row, column, position)` in block coordinates.
     base_hessian_blocks: Vec<HessianBlock>,
     reduction_hints: Option<crate::optimization::nlp::reduce::ReductionHints>,
+    income_unit: Option<f64>,
 }
 impl Nlp {
     pub fn new(mut base: NlTnlp, equations: Vec<Equation>) -> Result<Self, Error> {
@@ -758,6 +759,7 @@ impl Nlp {
             base_hessian_values: vec![0.; nh],
             base_hessian_blocks: hessian_blocks(&rows, &cols),
             reduction_hints: None,
+            income_unit: None,
         })
     }
     /// Nonzero one-sided discharge corrections by constraint and flow variable.
@@ -831,6 +833,13 @@ impl Nlp {
         Ok(out)
     }
 
+    /// Income in which the solver counts the objective, when positive.
+    pub(crate) fn set_income_unit(&mut self, unit: f64) {
+        self.income_unit = Some(unit).filter(|&v| v > 0.);
+    }
+    pub(crate) fn income_unit(&self) -> Option<f64> {
+        self.income_unit
+    }
     pub(crate) fn set_reduction_hints(
         &mut self,
         hints: crate::optimization::nlp::reduce::ReductionHints,

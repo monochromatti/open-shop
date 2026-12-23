@@ -198,8 +198,8 @@ A feasible plan can still have profitable changes to its continuous controls.
 The stationarity residual measures first-order improvement in scaled
 dispatch coordinates. A nearly binding limit can hide profitable movement
 if its multiplier is large. The complementarity residual sums the absolute
-products of the multipliers and the original slacks, in thousands of
-currency units. If either residual exceeds `options.tolerance`, `prices()`
+products of the multipliers and the original slacks, relative to the most
+that the largest machine earns in one interval. If either residual exceeds `options.tolerance`, `prices()`
 returns `None` and directional queries fail. Each directional solve also
 checks its own stationarity and complementary slackness.
 

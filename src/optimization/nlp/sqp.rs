@@ -44,7 +44,8 @@ use std::{
     time::Instant,
 };
 
-const INF_BOUND: f64 = 1e19;
+/// A bound this large stands for none.
+pub(super) const INF_BOUND: f64 = 1e19;
 
 /// A nearby knot of a piecewise-linear law: the discharge of a turbine table,
 /// or the head of a spillway rating.

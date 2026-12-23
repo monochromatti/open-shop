@@ -1278,7 +1278,7 @@ a volume onto its bound first would change the implied net flow by the
 volume correction divided by the hydraulic step length.
 For each reservoir and operating interval introduce a rate perturbation $u$
 held at zero in the dispatch, repeated on each hydraulic substep. Let $f$
-denote the minimized negative income in thousands, with direct linear
+denote the minimized negative income in units of $m$ from @eq:units-of-dispatch, with direct linear
 inflow income excluded. At the supplied feasible point let $A$ collect the
 equality gradients, including the rows fixing $u$, and let $G$ collect
 outward gradients of binding inequalities and variable bounds.
@@ -1349,10 +1349,10 @@ the supplied point exceeds the dispatch tolerance.
 
 For a rate held over $Delta_t$ hours, the multiplier $y_u$ of its fixing
 equation gives the price per cubic metre
-$ v_i / 10^6 + 1000 y_u / (3600 Delta_t). $
+$ v_i / 10^6 + (m y_u) / (3600 Delta_t). $
 The first term restores direct income from @eq:objective and vanishes
-for reservoirs valued by cuts. The second converts thousands of currency
-units per unit rate to currency per cubic metre.
+for reservoirs valued by cuts. The second converts income per unit rate
+to currency per cubic metre.
 
 At a kink, multipliers can be nonunique. Removing the unit box and
 setting the rate equation's right side to $+1$ and $-1$ in turn yields
@@ -1487,6 +1487,21 @@ than quadratic. A small multiple of the identity makes the reduced matrix
 positive definite. Where a second derivative is infinite, as for some rating
 curves at the crest, the law contributes no curvature and the trust region
 alone limits the step.
+
+The solver sees no physical units. Variable $x_j$ with limits $[l_j, u_j]$
+is counted as a share of its range, row $c_i$ as a share of its largest term
+at the starting point, and income in units of the most that the largest
+machine earns in one interval:
+$
+  x_j = (u_j - l_j) y_j, quad
+  c_i / (max_j abs(partial c_i slash partial x_j) (u_j - l_j)), quad
+  m = max_(g,t) abs(p_t) P_g^max Delta_t.
+$ <eq:units-of-dispatch>
+A trust radius is then the share of its range by which any quantity may move.
+Income is not measured by its own largest derivative, which belongs to the
+water stored in the largest lake. That value exceeds the stake in any
+decision so much that real gains would look negligible.
+A variable without limits keeps the unit of the model.
 
 All accuracies follow from the violation $epsilon$ of a scaled limit that
 replay accepts. Dispatch satisfies its constraints to $epsilon slash 10$ and
@@ -2376,6 +2391,14 @@ $Q h <= Q h_min + Q_max (h - h_min)$ for $0 <= Q <= Q_max$.
 Friction is convex in the discharge, so tangents at a trial flow $x$ give
 
 $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
+
+=== Power limits at the ends of a step
+
+The variable for power is a mean over the step, but its limit holds at every
+instant. The volume ranges are narrowest at the ends of a step, and the
+initial volume is known. Let $a_t$ be the least power per unit of discharge
+over the heads possible at an end $t$. A unit with state $u$ then satisfies
+$ a_t q <= P^max u. $
 
 === Spill forced by the level
 

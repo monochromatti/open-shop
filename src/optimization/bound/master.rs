@@ -1,6 +1,7 @@
 //! Bound-specific parts of the linear master: power envelopes over the
 //! reachable heads, water-plan candidate commands and control extraction.
 
+use super::relaxation::StorageDomains;
 use super::{
     curves,
     gates::{Gates, Position},
@@ -52,13 +53,25 @@ impl<'m> Master<'m> {
         Ok(())
     }
 
+    /// Linear limits on electrical power from the ranges of head.
+    ///
+    /// ```text
+    ///   a q ≤ P ≤ b q       a, b over the heads of the whole step
+    ///   a₀ q ≤ P_max on     a₀ over the heads at one end of the step
+    /// ```
+    ///
+    /// `P` is a mean over the step, but the limit holds at every instant. At
+    /// the ends the volume ranges are narrowest: the first is known exactly.
     pub(super) fn power_envelopes(
         &self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         domains: &[Vec<Bounds>],
+        storage: &StorageDomains,
     ) {
-        let Self { flow, power, .. } = self;
+        let Self {
+            on, flow, power, ..
+        } = self;
         let flow_scale = self.flow_scale;
         let system = &problem.case().system;
         let (topology, operating, mesh) = (
@@ -74,40 +87,33 @@ impl<'m> Master<'m> {
                 let head = problem.unit_head_from_nodes(g, j, domains[t][a], domains[t][b]);
                 let q = flow[[g, t]];
                 let p = power[[g, t]];
-                let mut per_discharge =
-                    crate::hydraulics::machine::power_per_discharge_bounds(unit, limits.flow, head);
-                if let crate::Efficiency::Table(table) = &unit.efficiency
-                    && unit.mode == crate::UnitMode::Generate
-                {
-                    let efficiency = table.efficiency_bounds(limits.flow, head);
-                    let best = efficiency.max.clamp(unit.minimum_efficiency, 1.);
-                    let max_electrical = unit
-                        .generator_efficiency_curve
-                        .as_ref()
-                        .map_or(1., |c| c.values().iter().copied().fold(0., f64::max));
-                    let peak = curves::peak_conversion(table, limits.flow, head, max_electrical);
-                    per_discharge.max = (per_discharge.max * best).min(peak);
-                    let electrical = unit
-                        .generator_efficiency_curve
-                        .as_ref()
-                        .map_or(1., |curve| {
-                            curve.values().iter().copied().fold(1., f64::min)
-                        });
-                    per_discharge.min = (0.00981
-                        * head.min.max(0.)
-                        * efficiency.min.clamp(unit.minimum_efficiency, best)
-                        * electrical)
-                        .max(per_discharge.min);
+                let conversion = conversion_bounds(unit, limits.flow, head);
+                constraint!(model, p >= q * (conversion.min * flow_scale / power_scale));
+                if conversion.max.is_finite() {
+                    constraint!(model, p <= q * (conversion.max * flow_scale / power_scale));
                 }
-                constraint!(
-                    model,
-                    p >= q * (per_discharge.min * flow_scale / power_scale)
-                );
-                if per_discharge.max.is_finite() {
-                    constraint!(
-                        model,
-                        p <= q * (per_discharge.max * flow_scale / power_scale)
-                    );
+                // A pump's discharge is a mean over the step as well.
+                if unit.mode != crate::UnitMode::Generate {
+                    continue;
+                }
+                for end in [t, t + 1] {
+                    let level = |n: usize| {
+                        system.reservoirs.get(n).map_or(domains[t][n], |r| {
+                            let volume = storage.vertex[n][end];
+                            Bounds::new(
+                                r.level.trial_level(volume.min),
+                                r.level.trial_level(volume.max),
+                            )
+                        })
+                    };
+                    let head = problem.unit_head_from_nodes(g, j, level(a), level(b));
+                    let least = conversion_bounds(unit, limits.flow, head).min;
+                    if least * limits.flow.max > limits.power.max && limits.power.max > 0. {
+                        constraint!(
+                            model,
+                            q * (least * flow_scale / limits.power.max) <= on[[g, j]]
+                        );
+                    }
                 }
             }
         }
@@ -217,6 +223,30 @@ impl<'m> Master<'m> {
             classes: interchangeable_units(problem),
         }
     }
+}
+
+/// Range of electrical power per unit of discharge.
+fn conversion_bounds(unit: &crate::Unit, flow: Bounds, head: Bounds) -> Bounds {
+    let mut bounds = crate::hydraulics::machine::power_per_discharge_bounds(unit, flow, head);
+    if let crate::Efficiency::Table(table) = &unit.efficiency
+        && unit.mode == crate::UnitMode::Generate
+    {
+        let efficiency = table.efficiency_bounds(flow, head);
+        let best = efficiency.max.clamp(unit.minimum_efficiency, 1.);
+        let electrical = unit.generator_efficiency_curve.as_ref();
+        let (least, most) = electrical.map_or((1., 1.), |c| {
+            let values = c.values().iter().copied();
+            (values.clone().fold(1., f64::min), values.fold(0., f64::max))
+        });
+        let peak = curves::peak_conversion(table, flow, head, most);
+        bounds.max = (bounds.max * best).min(peak);
+        bounds.min = (0.00981
+            * head.min.max(0.)
+            * efficiency.min.clamp(unit.minimum_efficiency, best)
+            * least)
+            .max(bounds.min);
+    }
+    bounds
 }
 
 /// Decisions to hold fixed and the commands from which dispatch starts.

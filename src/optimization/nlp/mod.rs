@@ -3,6 +3,7 @@
 //! The public expression interfaces avoid a text/file round trip and preserve
 //! variable ordering. Linear conservation rows bypass automatic differentiation.
 
+mod dimensionless;
 pub(crate) mod piqp;
 pub(crate) mod reduce;
 pub(crate) mod sqp;
@@ -325,13 +326,20 @@ pub(crate) fn solve(
 ) -> Result<NlpSolution, Error> {
     options.validate()?;
     let hints = problem.take_reduction_hints();
-    sqp::solve(
-        &mut problem,
+    let income_unit = problem.income_unit();
+    let mut scaled = dimensionless::Dimensionless::new(&mut problem, income_unit)?;
+    let units = scaled.units();
+    let physical = |y: &[f64]| -> Vec<f64> { y.iter().zip(&units).map(|(y, w)| y * w).collect() };
+    let mut check = physical_feasibility.map(|check| |y: &[f64]| check(&physical(y)));
+    let mut solution = sqp::solve(
+        &mut scaled,
         options,
         termination,
-        physical_feasibility,
+        check.as_mut().map(|c| c as &mut PhysicalFeasibility<'_>),
         hints.as_ref(),
-    )
+    )?;
+    solution.x = physical(&solution.x);
+    Ok(solution)
 }
 
 #[cfg(test)]
