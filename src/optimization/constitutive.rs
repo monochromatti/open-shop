@@ -153,10 +153,18 @@ impl PhysicalFunction {
         }
     }
 
-    /// Nearby interior concave discharge knots `(q_knot, jump_coeff)` within `radius_q`
-    /// of `q`. At `q == q_knot`, `jump_coeff` equals `discharge_kink`.
+    /// Nearby interior knots `(knot, jump_coeff)` within `radius_q` of the first
+    /// input: concave discharge knots of a turbine table, where `jump_coeff` at
+    /// `q == q_knot` equals `discharge_kink`, or level knots of an outlet rating.
     fn nearby_discharge_kinks(&self, [q, h, p]: [f64; 3], radius_q: f64) -> Vec<(f64, f64)> {
         use crate::hydraulics::machine::{generator_efficiency, motor_efficiency};
+        if let Self::OutletTable(rating) = self {
+            let opening = h;
+            return rating
+                .nearby_kinks(q, radius_q)
+                .map(|(level, drop)| (level, opening * drop))
+                .collect();
+        }
         let (Self::Production(u) | Self::ShaftPower(u) | Self::Efficiency(u)) = self else {
             return Vec::new();
         };
@@ -814,6 +822,7 @@ impl Nlp {
                             delta,
                             target,
                             coeff,
+                            release: matches!(term.function, PhysicalFunction::OutletTable(_)),
                         });
                     }
                 }

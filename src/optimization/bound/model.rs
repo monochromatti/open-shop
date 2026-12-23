@@ -174,6 +174,7 @@ impl PreparedProblem<'_> {
         let tree = matches!(search, Search::Cold | Search::Improve(..));
         let mut gates = Gates::new(self, &model, &master, &generation.operating.on, &domains)?;
         let energy = network.conserve_energy(self, &model, &master, &mut gates, &domains)?;
+        network.force_spill(self, &model);
         let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
         let (economics, river_on) = network.constrain_economics(self, &model, &target_levels)?;
         value = value - economics;

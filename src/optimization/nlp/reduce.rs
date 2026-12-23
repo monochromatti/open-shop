@@ -161,6 +161,20 @@ pub(crate) struct ReducedQp {
     pub detected_infeasible: bool,
 }
 
+impl ReducedQp {
+    /// Identifiers of the original rows and bounds behind row `r` of `g_mat`.
+    /// They stay the same between linearizations, whatever is eliminated.
+    pub fn origins(&self, r: usize) -> impl Iterator<Item = usize> + '_ {
+        self.ineq_rows[r]
+            .sources
+            .iter()
+            .map(|&(origin, _)| match origin {
+                IneqOrigin::Original { orig_con, .. } => orig_con,
+                IneqOrigin::ElimBound(variable) => usize::MAX - variable,
+            })
+    }
+}
+
 /// Expanded primal step and recovered original-coordinate multipliers.
 pub(crate) struct ExpandedSolution {
     /// Original increment `d = c + T s`.

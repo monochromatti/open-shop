@@ -31,6 +31,7 @@ mod master;
 mod model;
 mod relaxation;
 mod search;
+mod spill;
 mod surface;
 
 pub(crate) use master::Candidate;

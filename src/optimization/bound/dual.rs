@@ -2,7 +2,7 @@
 //! for the continuous master. Only the support-function calculation below
 //! determines their value, independently of LP feasibility or convergence.
 
-use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL, budget};
+use crate::numerics::accuracy::{LINEAR, PHYSICAL, ROUNDING, budget};
 use crate::{
     Bounds,
     optimization::nlp::piqp::{CscMatrix, PiqpConfig, PiqpSolver, PiqpStatus},
@@ -148,7 +148,7 @@ impl Rows {
                 let (l, u) = Row::ends(term, lb, ub);
                 let (j, a) = *term;
                 // Limits of `a x`, padded against rounding.
-                let pad = LINEAR * size;
+                let pad = ROUNDING * size;
                 let high = row.upper - (least - l) + pad;
                 let low = row.lower - (most - u) - pad;
                 let (mut min, mut max) = if a > 0. {
@@ -166,12 +166,12 @@ impl Rows {
                 let width = ub[j] - lb[j];
                 let mut changed = false;
                 // Small gains are not worth another visit.
-                if min > lb[j] + GAIN * width && min <= ub[j] {
-                    lb[j] = min;
+                if min > lb[j] + GAIN * width {
+                    lb[j] = min.min(ub[j]);
                     changed = true;
                 }
-                if max < ub[j] - GAIN * width && max >= lb[j] {
-                    ub[j] = max;
+                if max < ub[j] - GAIN * width {
+                    ub[j] = max.max(lb[j]);
                     changed = true;
                 }
                 if !changed {
@@ -293,7 +293,7 @@ impl Program {
     /// An optimum that keeps a distance above the solver's error from every
     /// limit, so that the resulting schedule respects them.
     pub fn point(&self) -> Option<Vec<f64>> {
-        self.solve(EQUATION).map(|s| s.point)
+        self.solve(PHYSICAL).map(|s| s.point)
     }
 
     pub fn fixed(&self, column: VarId) -> bool {
@@ -302,6 +302,16 @@ impl Program {
 
     /// Solve with every range narrowed by `margin` at both ends. `None` if the
     /// solver proves the rows inconsistent.
+    ///
+    /// Ranges differ by many orders of magnitude: a bypass can be a thousand
+    /// times as wide as a turbine. The solver therefore works with each
+    /// column's position in its range and with rows whose largest term is one,
+    ///
+    /// ```text
+    /// x = l + (u − l) y,   0 ≤ y ≤ 1,   Σ_j s_i a_ij (u_j − l_j) y_j
+    /// ```
+    ///
+    /// so its accuracy and `margin` are shares of what a column or row can do.
     ///
     /// Columns whose range is below the solver's accuracy are constants. A
     /// row that no point within the ranges can violate has zero price. The
@@ -314,6 +324,7 @@ impl Program {
                 (l, u)
             }
         };
+        let width = |j: usize| self.ub[j] - self.lb[j];
         let mut free = Vec::new();
         let mut place = vec![None; self.cost.len()];
         let mut point = vec![0.; self.cost.len()];
@@ -321,6 +332,7 @@ impl Program {
             if u - l > LINEAR {
                 place[j] = Some(free.len());
                 free.push(j);
+                point[j] = l;
             } else {
                 point[j] = 0_f64.clamp(l, u);
             }
@@ -328,7 +340,7 @@ impl Program {
         let mut equalities = vec![vec![]; free.len()];
         let mut inequalities = vec![vec![]; free.len()];
         let (mut rhs, mut lower, mut upper) = (vec![], vec![], vec![]);
-        // Row of each equality and inequality passed to the solver.
+        // Row and scale of each equality and inequality passed to the solver.
         let (mut equal, mut ranged) = (vec![], vec![]);
         for (i, row) in self.rows.rows.iter().enumerate() {
             let (least, most) = row.range(&self.lb, &self.ub);
@@ -338,30 +350,35 @@ impl Program {
                 continue;
             }
             let constant: f64 = row.terms.iter().map(|&(j, a)| a * point[j]).sum();
+            let terms = || {
+                let terms = row.terms.iter();
+                terms.filter_map(|&(j, a)| place[j].map(|c| (c, a * width(j))))
+            };
+            let scale = 1. / terms().fold(0., |largest: f64, (_, a)| largest.max(a.abs()));
             let (columns, k) = if row.equality {
-                rhs.push(row.lower - constant);
-                equal.push(i);
+                rhs.push((row.lower - constant) * scale);
+                equal.push((i, scale));
                 (&mut equalities, rhs.len() - 1)
             } else {
-                let (l, u) = narrow(row.lower - constant, row.upper - constant);
+                let (l, u) = narrow(
+                    (row.lower - constant) * scale,
+                    (row.upper - constant) * scale,
+                );
                 lower.push(l);
                 upper.push(u);
-                ranged.push(i);
+                ranged.push((i, scale));
                 (&mut inequalities, lower.len() - 1)
             };
-            for &(j, a) in &row.terms {
-                if let Some(c) = place[j] {
-                    columns[c].push((k, a));
-                }
+            for (c, a) in terms() {
+                columns[c].push((k, a * scale));
             }
         }
         let mut prices = vec![0.; self.rows.rows.len()];
         if free.is_empty() {
             return Some(Solution { point, prices });
         }
-        let cost: Vec<_> = free.iter().map(|&j| self.cost[j]).collect();
-        let (lb, ub): (Vec<_>, Vec<_>) =
-            free.iter().map(|&j| narrow(self.lb[j], self.ub[j])).unzip();
+        let cost: Vec<_> = free.iter().map(|&j| self.cost[j] * width(j)).collect();
+        let (lb, ub): (Vec<_>, Vec<_>) = free.iter().map(|_| narrow(0., 1.)).unzip();
         let solution = PiqpSolver::new()
             .solve_qp(
                 &CscMatrix::zeros(free.len(), free.len()),
@@ -374,28 +391,28 @@ impl Program {
                 &lb,
                 &ub,
                 PiqpConfig {
-                    // The bound holds for any multipliers.
-                    eps_abs: LINEAR,
-                    eps_rel: LINEAR,
-                    eps_duality_gap_abs: LINEAR,
+                    // The bound holds for any multipliers, and dispatch solves
+                    // the equations of a plan again. Rows need no more than
+                    // the accuracy of the replay.
+                    eps_abs: PHYSICAL,
+                    eps_rel: PHYSICAL,
+                    eps_duality_gap_abs: PHYSICAL,
                     eps_duality_gap_rel: self.accuracy,
-                    // Degenerate long horizons never meet these tolerances, but
-                    // their bound settles within 35 iterations.
-                    max_iter: 40,
+                    max_iter: 200,
                 },
             )
             .ok()?;
         if solution.status == PiqpStatus::PrimalInfeasible {
             return None;
         }
-        for (&j, x) in free.iter().zip(solution.x) {
-            point[j] = x;
+        for (&j, y) in free.iter().zip(solution.x) {
+            point[j] += width(j) * y;
         }
-        for (&i, y) in equal.iter().zip(solution.y) {
-            prices[i] = y;
+        for (&(i, scale), y) in equal.iter().zip(solution.y) {
+            prices[i] = y * scale;
         }
-        for (&i, (hi, lo)) in ranged.iter().zip(solution.z_u.iter().zip(&solution.z_l)) {
-            prices[i] = hi - lo;
+        for (&(i, scale), (hi, lo)) in ranged.iter().zip(solution.z_u.iter().zip(&solution.z_l)) {
+            prices[i] = (hi - lo) * scale;
         }
         Some(Solution { point, prices })
     }

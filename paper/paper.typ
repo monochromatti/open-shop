@@ -1500,6 +1500,12 @@ Whenever a concave turbine efficiency discharge knot lies within the trust
 radius and current multipliers push the epigraph bound tight, we append an
 auxiliary variable $w <= 0$ with the corresponding one-sided linear
 inequality so the quadratic subproblem sees both slopes across the knot.
+The same holds for the level knots of an outlet rating, where spill costs
+more above the crest than below it. A single slope would instead predict
+negative spill for a level that falls past the crest, which creates water.
+Each quadratic program starts from the limits near the current point and
+those that restricted the previous step, and adds violated limits until none
+is left.
 A step that ends where moving to the knot would change income by less than the
 accuracy of the subproblem lands on the knot itself.
 We reject steps for which PIQP reaches
@@ -2370,6 +2376,25 @@ $Q h <= Q h_min + Q_max (h - h_min)$ for $0 <= Q <= Q_max$.
 Friction is convex in the discharge, so tangents at a trial flow $x$ give
 
 $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
+
+=== Spill forced by the level
+
+A spillway with rating $F$ and crest $z_c$ releases $R=F(macron(Z))$ at the
+mean level $macron(Z)$ of a step, so water stored above the crest must spill.
+Without this rule the plan would store water there at no cost. Let $L$ be a
+line below $F(Z(V))$ on the reachable volumes, $V_0$ its root and
+$macron(V)$ the mean volume of the step. Write
+$Z(V)-Z(macron(V))=sigma(V)(V-macron(V))$ with $sigma$ between the smallest
+and largest slope of the level curve. Because $V-macron(V)$ has mean zero,
+
+$ abs(macron(Z)-Z(macron(V))) <= delta =
+  (sigma_max-sigma_min)/2 dot "mean" abs(V-macron(V)), quad
+  R >= L(macron(V)) - delta max F'. $
+
+The row matters only for $macron(V) >= V_0$. A straight path that ends below
+$V_max$ then stays above $2V_0-V_max$, and its mean distance from
+$macron(V)$ is a quarter of its length. The level curve is nearly straight
+there, so $delta$ is small.
 
 === Generation from the energy a unit removes
 

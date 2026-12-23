@@ -39,13 +39,18 @@ use crate::{
     },
 };
 use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, StartingPoint, TNLP};
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Instant,
+};
 
 const INF_BOUND: f64 = 1e19;
 
-/// One nearby interior concave discharge knot of a piecewise-linear turbine table.
+/// A nearby knot of a piecewise-linear law: the discharge of a turbine table,
+/// or the head of a spillway rating.
 ///
-/// For flow variable `x[flow]` at its current value, the knot sits at `target = x[flow] + delta`:
+/// For the variable `x[flow]` at its current value, the knot sits at `target = x[flow] + delta`,
+/// and `coeff` is the left slope less the right slope:
 /// - `delta <= 0`: local Jacobian uses the right slope; crossing left adds
 ///   `coeff * min(d[flow] - delta, 0)` to constraint `row`.
 /// - `delta > 0`: local Jacobian uses the left slope; crossing right adds
@@ -57,9 +62,12 @@ pub(crate) struct DischargeKink {
     pub(crate) delta: f64,
     pub(crate) target: f64,
     pub(crate) coeff: f64,
+    /// Whether the law is a release rating. Its slope can change from zero to
+    /// hundreds of m³/s per metre, and a step that ignores this creates water.
+    pub(crate) release: bool,
 }
 
-/// A concave discharge knot in reach of a step. Stopping within `reach` of
+/// A knot in reach of a step. Stopping within `reach` of
 /// it changes income by less than the accuracy of the quadratic program,
 /// which therefore cannot tell the two points apart.
 #[derive(Clone, Copy, Debug)]
@@ -431,6 +439,10 @@ struct UnifiedQpSolution {
 /// `     h_l <= G s + r_{gl} - r_{gu} <= h_u`,
 /// `     s_l <= s <= s_u`, `r >= 0`.
 ///
+/// Few rows of `G` limit a step. The solve starts from the rows close to
+/// their limit and those that limited the previous step, and adds violated
+/// rows until none is left, which gives the optimum over all rows.
+///
 /// Reuses PIQP's sparse factorization across trust-region retries and
 /// Fletcher–Leyffer second-order corrections whenever the active working set
 /// and penalty matrices are unchanged.
@@ -440,11 +452,13 @@ struct ElasticQp {
     row_map: Vec<usize>,
     slack_c: Vec<f64>,
     g_s: Vec<f64>,
+    /// Rows whose multiplier exceeds their slack at the last optimum.
+    binding: Vec<bool>,
     factored: bool,
 }
 
 impl ElasticQp {
-    fn new(reduced: &ReducedQp, trust_radius: f64) -> Self {
+    fn new(reduced: &ReducedQp, trust_radius: f64, previous: &HashSet<usize>) -> Self {
         let m_g = reduced.h_l.len();
         let mut active = vec![false; m_g];
         let margin = NEARBY * trust_radius;
@@ -452,6 +466,7 @@ impl ElasticQp {
         for (r, is_active) in active.iter_mut().enumerate() {
             if (reduced.h_l[r].is_finite() && reduced.h_l[r] > -margin)
                 || (reduced.h_u[r].is_finite() && reduced.h_u[r] < margin)
+                || reduced.origins(r).any(|row| previous.contains(&row))
             {
                 *is_active = true;
                 n_active += 1;
@@ -466,6 +481,7 @@ impl ElasticQp {
             row_map: vec![usize::MAX; m_g],
             slack_c: Vec::new(),
             g_s: vec![0.0; m_g],
+            binding: vec![false; m_g],
             factored: false,
         }
     }
@@ -493,12 +509,8 @@ impl ElasticQp {
         let m_a = b_red.len();
         let m_g = h_l.len();
 
-        for round in 0..5 {
-            if round == 4 && self.active.iter().any(|&a| !a) {
-                self.active.fill(true);
-                self.factored = false;
-            }
-
+        // Every repetition adds a row, so the loop ends.
+        loop {
             let mut res = if self.factored {
                 let n_ws = self.ws_rows.len();
                 let n_total = n_base + self.slack_c.len();
@@ -596,7 +608,7 @@ impl ElasticQp {
                 .fold(0.0_f64, |acc, v| acc.max(v.abs()));
             let n_ws = self.ws_rows.len();
 
-            if n_ws < m_g && res.status == PiqpStatus::Solved {
+            if res.status == PiqpStatus::Solved {
                 self.g_s.fill(0.0);
                 for col in 0..n_base {
                     let sc = res.x[col];
@@ -648,10 +660,11 @@ impl ElasticQp {
                 res.z_l = full_zl;
                 res.z_u = full_zu;
             }
+            for (r, binding) in self.binding.iter_mut().enumerate() {
+                *binding = res.z_l[r] > self.g_s[r] - h_l[r] || res.z_u[r] > h_u[r] - self.g_s[r];
+            }
             return Ok(UnifiedQpSolution { sol: res, r_inf });
         }
-
-        unreachable!("working-set loop always terminates on round 4 with all rows active")
     }
 }
 
@@ -770,6 +783,8 @@ struct Sqp<'a, 'f> {
     trial: Trial,
     qp_solver: PiqpSolver,
     landings: Vec<Landing>,
+    /// Inequalities that limited the last step.
+    binding: HashSet<usize>,
     iterations: usize,
     previous_step: f64,
     last_iteration_seconds: f64,
@@ -961,6 +976,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             regularization: INITIAL_REGULARIZATION,
             penalty: INITIAL_PENALTY,
             landings: Vec::new(),
+            binding: HashSet::new(),
             trial: Trial {
                 x: vec![0.0; n],
                 g: vec![0.0; m],
@@ -1131,9 +1147,10 @@ impl<'a, 'f> Sqp<'a, 'f> {
         )
     }
 
-    /// Append auxiliary epigraph variables `w <= 0` and inequalities for nearby
-    /// concave turbine discharge knots when the current multipliers push `w`
-    /// tight against the concave upper envelope.
+    /// Append auxiliary variables `w <= 0` and inequalities for nearby knots
+    /// whose slope change costs income, so that the multipliers push `w` tight:
+    /// lower efficiency past a turbine's best point, or spill above a crest.
+    /// Before the first multipliers, spill is taken to be costly.
     fn augment_concave_kinks(
         &mut self,
         grad_qp: &mut Vec<f64>,
@@ -1142,9 +1159,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         equalities: &mut [EqualityRow],
         inequalities: &mut Vec<InequalityRow>,
     ) -> Result<usize, Error> {
-        let Some(lambda) = self.iterate.lambda.as_deref() else {
-            return Ok(0);
-        };
+        let lambda = self.iterate.lambda.as_deref();
         let kinks = self
             .evaluator
             .nearby_discharge_kinks(&self.iterate.x, self.trust_radius)?;
@@ -1159,7 +1174,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         // equations sharing one discharge knot share a single auxiliary `w`.
         let mut groups = BTreeMap::<(usize, bool, u64), (f64, f64, BTreeMap<usize, f64>)>::new();
         for k in kinks {
-            if !eq_pos.contains_key(&k.row) {
+            if !eq_pos.contains_key(&k.row) || (lambda.is_none() && !k.release) {
                 continue;
             }
             let key = (k.flow, k.delta > 0.0, k.target.to_bits());
@@ -1173,11 +1188,13 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let gap = self.program_gap(false);
         let mut added = 0usize;
         for ((flow, is_right, _), (delta, target, row_coeffs)) in groups {
-            let sigma: f64 = row_coeffs
-                .iter()
-                .map(|(&row, &coeff)| lambda[row] * coeff)
-                .sum();
-            if !(sigma < -ROUNDING && sigma.is_finite()) {
+            let sigma = lambda.map_or(f64::NEG_INFINITY, |lambda| {
+                row_coeffs
+                    .iter()
+                    .map(|(&row, &coeff)| lambda[row] * coeff)
+                    .sum()
+            });
+            if sigma.is_nan() || sigma >= -ROUNDING {
                 continue;
             }
             let var = n + added;
@@ -1185,15 +1202,25 @@ impl<'a, 'f> Sqp<'a, 'f> {
             grad_qp.push(0.0);
             d_l.push(-2.0 * self.trust_radius);
             d_u.push(0.0);
+            // A head step can change spill by many times the outlet's capacity.
+            // Then `w = unit v`, where `v` counts in units of the row's other
+            // variables and has the same trust radius.
+            let unit = row_coeffs
+                .iter()
+                .map(|(row, coeff)| {
+                    let terms = equalities[eq_pos[row]].1.iter();
+                    terms.map(|(_, a)| a.abs()).fold(0., f64::max) / coeff.abs()
+                })
+                .fold(1., f64::min);
             for (row, coeff) in row_coeffs {
                 if coeff != 0.0 {
-                    equalities[eq_pos[&row]].1.push((var, coeff));
+                    equalities[eq_pos[&row]].1.push((var, coeff * unit));
                 }
             }
             let (entries, upper) = if is_right {
-                (vec![(var, 1.0), (flow, 1.0)], delta)
+                (vec![(var, unit), (flow, 1.0)], delta)
             } else {
-                (vec![(var, 1.0), (flow, -1.0)], -delta)
+                (vec![(var, unit), (flow, -1.0)], -delta)
             };
             inequalities.push((ineq_id, entries, f64::NEG_INFINITY, upper));
             self.landings.push(Landing {
@@ -1412,7 +1439,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let tol = self.tolerance;
         let mut attempts = 0usize;
         let mut penalty_raised = false;
-        let mut elastic = ElasticQp::new(reduced, self.trust_radius);
+        let mut elastic = ElasticQp::new(reduced, self.trust_radius, &self.binding);
         while attempts < MAX_TRUST_ATTEMPTS && self.trust_radius > model.qp.eps_abs {
             if self.started.elapsed().as_secs_f64() >= self.time_limit {
                 return Ok(Step::Stop(SolverStatus::TimeLimit));
@@ -1463,6 +1490,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 self.trust_radius *= 0.5;
                 continue;
             }
+            let rows = (0..elastic.binding.len()).filter(|&r| elastic.binding[r]);
+            self.binding = rows.flat_map(|r| reduced.origins(r)).collect();
             let s = &qp_sol.x[..reduced.n_red];
             let s_inf = s.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
             let it = &self.iterate;

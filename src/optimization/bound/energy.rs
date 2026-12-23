@@ -322,6 +322,30 @@ impl<'m> Network<'_, 'm> {
         group
     }
 
+    /// Mean volume of reservoir `r` over step `t`, by the rule that also
+    /// averages its level.
+    pub(super) fn mean_volume(
+        &self,
+        problem: &PreparedProblem<'_>,
+        r: usize,
+        t: usize,
+    ) -> Expr<'m> {
+        let v = problem.case().system.reservoirs[r].storage;
+        let path = &problem.routing.storage_shape[r][t];
+        problem.routing.head_rules[r][t].terms(path).fold(
+            self.zero + v.min,
+            |sum, (left, right, weight)| {
+                let f = (path[left].0 + path[right].0) / 2.;
+                let a = linear_expression(&path[left].1, self.columns, self.zero);
+                let b = linear_expression(&path[right].1, self.columns, self.zero);
+                sum + ((self.storage[r][t] * (1. - f) + self.storage[r][t + 1] * f)
+                    * (v.max - v.min)
+                    + (a + b) / 2.)
+                    * weight
+            },
+        )
+    }
+
     /// Mean head of reservoir `r` over part of a step: the average of the
     /// level over a straight volume path lies below any line above a curve.
     fn lake_head(
@@ -427,27 +451,17 @@ impl<'m> Network<'_, 'm> {
         }
         let mut tunnels = Vec::new();
         for (t, &j) in mesh.interval.iter().enumerate() {
-            let volume = |r: usize| {
-                let v = system.reservoirs[r].storage;
-                let path = &problem.routing.storage_shape[r][t];
-                let mean = problem.routing.head_rules[r][t].terms(path).fold(
-                    self.zero,
-                    |sum, (left, right, weight)| {
-                        let f = (path[left].0 + path[right].0) / 2.;
-                        let a = linear_expression(&path[left].1, self.columns, self.zero);
-                        let b = linear_expression(&path[right].1, self.columns, self.zero);
-                        sum + ((self.storage[r][t] * (1. - f) + self.storage[r][t + 1] * f)
-                            * (v.max - v.min)
-                            + (a + b) / 2.)
-                            * weight
-                    },
-                );
-                mean + v.min
-            };
             let head: Vec<Head<'m>> = (0..nodes)
                 .map(|n| {
                     if n < nr {
-                        self.lake_head(problem, model, n, t, volume(n), datum[n])
+                        self.lake_head(
+                            problem,
+                            model,
+                            n,
+                            t,
+                            self.mean_volume(problem, n, t),
+                            datum[n],
+                        )
                     } else {
                         let range =
                             Bounds::new(domains[t][n].min - datum[n], domains[t][n].max - datum[n]);
