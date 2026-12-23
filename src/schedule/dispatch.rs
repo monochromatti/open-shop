@@ -27,7 +27,8 @@ impl PreparedProblem<'_> {
     }
 
     /// Improve dispatch from physical controls. With a `plan`, its decisions
-    /// stay fixed even if the controls need repair to reach them.
+    /// stay fixed even if the controls need repair to reach them, and income is
+    /// optimized once, which leaves the search time to value other plans.
     pub(super) fn refine_until(
         &self,
         controls: &crate::Controls,
@@ -38,6 +39,7 @@ impl PreparedProblem<'_> {
         options.validate()?;
         let started = Instant::now();
         let deadline = Deadline::after(started, options.time_limit);
+        let income_solves = if plan.is_some() { 1 } else { usize::MAX };
         let physical = match self.reconstruct_before(controls, deadline) {
             Ok(s) => s,
             Err(Error::HydraulicStep { .. }) => {
@@ -56,7 +58,14 @@ impl PreparedProblem<'_> {
                 if let Some(plan) = plan
                     && (error.failed_attempt() || matches!(error, Error::Input(_))) =>
             {
-                return self.dispatch_until(plan.clone(), None, options, deadline, found);
+                return self.dispatch_until(
+                    plan.clone(),
+                    None,
+                    options,
+                    income_solves,
+                    deadline,
+                    found,
+                );
             }
             Err(error) => return Err(error),
         };
@@ -85,6 +94,7 @@ impl PreparedProblem<'_> {
             plan.unwrap_or(&start.controls).clone(),
             Some(&start),
             &budget,
+            income_solves,
             deadline,
             found,
         );
@@ -110,14 +120,17 @@ impl PreparedProblem<'_> {
         options: &SolveOptions,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
-        self.dispatch_until(controls, start, options, deadline, &mut |_| {})
+        self.dispatch_until(controls, start, options, usize::MAX, deadline, &mut |_| {})
     }
 
+    /// Optimize income at most `income_solves` times, each from the last
+    /// verified schedule.
     fn dispatch_until(
         &self,
         controls: DiscreteControls,
         start: Option<&StartingPoint>,
         options: &SolveOptions,
+        mut income_solves: usize,
         deadline: Deadline,
         found: &mut dyn FnMut(&Schedule),
     ) -> Result<Schedule, Error> {
@@ -276,13 +289,14 @@ impl PreparedProblem<'_> {
                 excess = f64::INFINITY;
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
                 found(&result);
-                if budget.time_limit <= 0.01 || settled {
+                if budget.time_limit <= 0.01 || settled || income_solves == 0 {
                     return Ok(best.take().unwrap());
                 }
                 let point = StartingPoint::from_schedule(problem, &result)?;
                 // Keep time to check the result on finer steps and to repair
                 // the violations that these expose.
                 budget.time_limit /= 2.;
+                income_solves -= 1;
                 current = match problem.dispatch_on_grid(
                     controls.clone(),
                     Some(&point),

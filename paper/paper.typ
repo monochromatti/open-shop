@@ -2038,8 +2038,9 @@ moving the limits no longer halves the excess.
 
 Each income solve uses at most half of the remaining time, which leaves time to
 check and repair its result. We repeat it from the verified schedule until it
-converges or its verified income no longer rises. This
-coordination of restoration and mesh refinement is related to the
+converges or its verified income no longer rises. During the search over
+commitments each plan gets one income solve, so that other plans are valued in
+the remaining time. This coordination of restoration and mesh refinement is related to the
 optimal-control method of Banihashemi and Kaya~@banihashemi. We retain
 the best verified schedule if a later solve fails or runs out of time.
 
