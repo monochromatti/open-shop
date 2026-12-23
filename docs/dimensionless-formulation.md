@@ -1,181 +1,177 @@
-# Proposal: a dimensionless formulation of the scheduling problem
+# Proposal: a dimensionless formulation from the physical laws
 
 **Status:** for review. Theory only; no code is changed or assumed.
 
 ## Proposal
 
-Measure head, flow, time and price in four characteristic scales taken from the
-watercourse itself. The unit conversions and ρg then disappear from the
-equations, and what remains is a small set of dimensionless parameters that say
-which physics matters. The scales follow fixed rules, so two people given the
-same case obtain the same numbers. No plant is singled out as "the main one".
+Make each physical law dimensionless by comparing the terms *within that law*.
+There is then no reference plant, no system-wide flow or head, and no chosen time
+scale. Each remaining number is a ratio of two like quantities: head lost to head
+available, volume moved to volume stored, or water value to energy value.
 
-## Why four scales, and why the choice is a convention
+## What physics can and cannot supply
 
-The model has four independent dimensions: head, volume, time and money. Head
-and volume are independent because only the reservoir level curves relate them.
-Power is not independent: ρg links it to flow and head.
+The model rests on four statements: water is conserved; head is energy per unit
+weight and is lost only to friction; a machine converts the remaining head to
+work; and energy has a price.
 
-Take any positive factors *a, b, c, d* and transform
+The universal constants here are ρ and g. They link power to flow and head,
+$P = \rho g Q H$, and head to velocity, $U=\sqrt{2gH}$. They contain no length or
+time, so they cannot set the size of anything. That must come from the problem.
+The least we need is what already appears in the equations: the levels of the
+water surfaces, the coefficients of the laws, and the operating limits.
+
+## One law for every resistance
+
+A head loss $\Delta H = r\,Q\lvert Q\rvert$ is Torricelli's law for an opening of
+equivalent area $a$:
 
 ```math
-Q \to aQ,\quad H \to bH,\quad \lambda \to c\lambda,\quad t \to dt,\quad
-V \to ad\,V,\quad P \to ab\,P,\quad \text{money} \to abcd\,\text{money},
+Q = a\sqrt{2g\,\Delta H}, \qquad a = \frac{1}{\sqrt{2gr}} .
 ```
 
-with each coefficient transformed according to its dimensions (for example, a
-loss coefficient $r \to (b/a^2)\,r$). Every equation keeps its form, so
-schedules map to schedules and optima to optima. Two consequences follow:
+Tunnels, penstocks and orifices therefore differ only in area. The loss
+coefficient is a geometric property, and gravity supplies the velocity.
 
-1. Exactly four scales are free. Everything else is a ratio.
-2. Another choice of scales changes the parameter values by known powers, never
-   the physics. As with radius or diameter in a Reynolds number, the choice need
-   not be unique, but it must be fixed and stated.
+## A single reservoir
 
-## Rules for the scales
+Take a reservoir of surface area $A$ and a lossy conduit of equivalent area $a$
+feeding a turbine, with a drop $D$ to the tailwater. The laws define their own
+scales:
 
-A rule is acceptable only if it
+```math
+Q_* = a\sqrt{2gD}, \qquad T_* = \frac{AD}{Q_*} = \frac{A}{a}\sqrt{\frac{D}{2g}} .
+```
 
-- uses case data, not a mesh, starting point or solution;
-- does not depend on names, ordering, or splitting a plant into more units;
-- varies continuously with the data;
-- ignores permissive limits, such as a generous spillway capacity.
+$Q_*$ is the flow at which friction consumes the whole drop. $T_*$ is the time in
+which that flow would lower the surface by $D$. With $q=Q/Q_*$, $x$ = drop$/D$ and
+inflow $i$ in the same units as $q$, all hydraulic coefficients disappear:
 
-"The head of the main plant" fails the third test: when two plants swap rank,
-the scale jumps. A maximum or a mean over all objects does not.
+```math
+T_*\frac{dx}{dt} = i - q, \qquad \frac{P}{\rho g Q_* D} = \eta\, q\,(x - q^2).
+```
 
-| Scale | Definition | Reason |
+Let $\mu$ be the value of one more m³ in the reservoir and $\lambda>0$ the energy
+price. For constant efficiency, the best flow between its limits satisfies
+
+```math
+q = \sqrt{\frac{x - m}{3}}, \qquad m = \frac{\mu}{\eta\,\lambda\rho g D},
+```
+
+and the unit stops when $m \ge x$. One number, water value over energy value,
+decides the dispatch. For free water ($m=0$), one third of the drop goes to
+friction. This follows from the laws alone, whatever the size of the plant.
+
+## A watercourse
+
+**Hydraulic circuits.** Reservoirs and fixed-head boundaries have a free surface,
+which fixes the head there. Cut the network at every free surface. Each remaining
+connected piece of tunnels, junctions and plants is one *hydraulic circuit* $c$.
+Its drop $D_c$ is the highest minus the lowest level attainable at its end
+surfaces: the most energy per unit weight that gravity can supply to it. Every
+tunnel, junction and plant belongs to exactly one circuit.
+
+**Variables.** Each object uses quantities from its own law:
+
+| Variable | Definition | Reference value |
 |---|---|---|
-| Head $H_0$ | total static fall: highest minus lowest level attainable in any reservoir or fixed-head boundary | the drop available to the whole watercourse; needs no reference plant |
-| Flow $Q_0$ | largest plant discharge: the sum of its units' maximum flows, capped by the plant limit | rated capacity, unlike river and spill limits |
-| Time $t_0$ | 24 hours | the daily cycle of demand and price; the horizon becomes a parameter, $T/t_0$ |
-| Price $\lambda_0$ | time-weighted mean of $\lvert\lambda\rvert$ over the horizon | defined for negative prices; not set by a single price spike |
+| Fill | $s_r = (V-V_\text{min})/\Delta V_r$ | usable storage |
+| Head | $x = (H-H_{c,\text{min}})/D_c$ | drop of the circuit; $H_{c,\text{min}}$ is its lowest end level |
+| Tunnel flow | $q_e = Q/Q_e$ | $Q_e = a_e\sqrt{2gD_c}$ |
+| Machine flow | $q_g = Q/Q_g$ | $Q_g$ = its own maximum flow |
+| Orifice, weir flow | $q_e = Q/Q_e$ | $Q_e$ = fully open flow at the greatest depth $d_\text{max}$ over the crest |
+| Power | $p_g = P/(\rho g Q_g D_c)$ | power of $Q_g$ falling through $D_c$ |
 
-The head datum $H_\text{ref}$ is the lowest level used in $H_0$. Generating and pumping
-flows at a reversible plant are summed separately, and the larger is used.
-The remaining scales are derived, in SI units:
-
-```math
-V_0 = Q_0 t_0,\qquad P_0 = \rho g Q_0 H_0,\qquad E_0 = P_0 t_0,\qquad M_0 = \lambda_0 E_0 .
-```
-
-Degenerate cases:
-
-- **No plant:** $Q_0$ is the largest tunnel capacity or, without tunnels, the
-  largest river capacity.
-- **No static fall:** $H_0$ = 1 m.
-- **All prices zero:** $\lambda_0$ is the largest $w/(\rho g H_0)$, where $w$ is
-  a water value per m³. If that is also zero, $\lambda_0$ is one currency unit
-  per MWh. This scale only multiplies the objective.
-
-## Dimensionless equations
-
-Let $\tau = t/t_0$, $q = Q/Q_0$, $h = (H-H_\text{ref})/H_0$, $p = P/P_0$ and
-$\hat\lambda = \lambda/\lambda_0$. Reservoir fill $s \in [0,1]$ is defined by
-$V = V_\text{min} + \Delta V\,s$. Net head is a difference, so it has no datum.
+**Equations.**
 
 ```math
 \begin{aligned}
-\text{maximize}\quad & \int \hat\lambda \sum_g \pm p_g\,d\tau
-   - \sum \chi_g\,(\text{starts}) + \sum_r \omega_r \sigma_r\, s_r(\tau_\text{end}) \\
-\text{reservoir}\quad & \sigma_r \frac{ds_r}{d\tau} = \sum \pm q \quad\text{(including inflow)} \\
-\text{level}\quad & h_r = h_{r,\text{min}} + \Lambda_r\, z_r(s_r), \qquad z_r(0)=0,\; z_r(1)=1 \\
-\text{junction}\quad & 0 = \sum \pm q \\
-\text{river (pure delay)}\quad & q_\text{out}(\tau) = q_\text{in}(\tau-\theta) \\
-\text{tunnel}\quad & h_a - h_b = \varphi\, q\lvert q\rvert \\
-\text{net head, generating}\quad & h_\text{net} = h_\text{up} - h_\text{tail} - \kappa q^2 \\
-\text{power, generating}\quad & p = \eta\, q\, h_\text{net} \\
-\text{weir}\quad & q = \gamma\,(h-h_\text{crest})^{3/2} \\
-\text{orifice}\quad & q = \gamma'\alpha\,(h-h_\text{crest})^{1/2}
+\text{reservoir}\quad & \frac{ds_r}{dt} = \sum_e \pm\frac{q_e(t-\theta_{er})}{T_{re}} + \frac{I_r}{\Delta V_r},
+   \qquad T_{re} = \frac{\Delta V_r}{Q_e} \\
+\text{level}\quad & x_r = x_{r,\text{min}} + \Lambda_{rc}\, z_r(s_r), \qquad \Lambda_{rc} = \Delta Z_r/D_c \\
+\text{junction}\quad & 0 = \sum_e \pm Q_e\, q_e \quad\text{(only the ratios of the } Q_e \text{ matter)} \\
+\text{tunnel}\quad & x_a - x_b = q_e\lvert q_e\rvert \\
+\text{generating unit}\quad & p_g = \eta\, q_g\,(x_\text{up} - x_\text{tail} - \kappa_g q_g^2), \qquad \kappa_g = k_g Q_g^2/D_c \\
+\text{orifice}\quad & q_e = \alpha\,(d/d_\text{max})^{1/2} \\
+\text{weir}\quad & q_e = (d/d_\text{max})^{3/2}
 \end{aligned}
 ```
 
-Here $\alpha \in [0,1]$ is the gate opening. For pumping, $h_\text{net}$ is the
-lift including losses and $p = q\,h_\text{net}/\eta$. Efficiency curves, tailwater
-curves, operating limits, reserves and other travel laws follow the same rule:
-divide each argument and value by the scale of its dimension.
+The level shape $z_r$ rises from 0 to 1. The delay $\theta_{er}$ is zero without a
+river in between; a river that splits multiplies the term by its share. A
+partly closed tunnel gate multiplies the tunnel loss by its resistance relative to
+fully open. A tunnel without friction needs no scale: its end heads are equal,
+and the junction balance gives its flow.
 
-## Dimensionless parameters
+## Time needs no scale
 
-| Parameter | Definition | Meaning |
+Time enters the water balance only as $dt/T_{re}$. $T_{re}$ is the time object
+$e$ needs, at its reference flow, to move the usable volume of reservoir $r$.
+Each pair has its own clock, given by its own data. Over an operating interval,
+
+```math
+\Delta s_r = \sum_e \pm\, \bar q_e\, \frac{\Delta t}{T_{re}} + \frac{\bar I_r\,\Delta t}{\Delta V_r},
+```
+
+where a bar is the interval mean, taken after any delay. Changing the horizon or
+the price pattern changes none of the parameters of the watercourse. Water
+hammer times are absent because the model has no inertia.
+
+## Money needs no scale
+
+Multiplying the objective by a constant does not change the best schedule, so
+only ratios to the energy price matter:
+
+- **Water value:** $m = (\mu_\text{up}-\mu_\text{down})/(\eta\lambda\rho gD_c)$, as above.
+  Equivalently, $\mu/(\eta\rho gD_c)$ is the price at which using the water breaks even.
+- **Startup:** $C/(\lambda\rho g Q_gD_c)$ is a time: how long the unit must run at
+  reference power to repay the start.
+
+## The numbers that matter
+
+| Ratio | Compares | When small |
 |---|---|---|
-| $\sigma$ | $\Delta V/(Q_0 t_0)$ | usable storage / one day of flow $Q_0$ |
-| $\Lambda$ | $\Delta Z/H_0$ | reservoir level range / total fall |
-| $\varphi,\ \kappa$ | $rQ_0^2/H_0,\ kQ_0^2/H_0$ | tunnel and penstock loss at $Q_0$ / total fall |
-| $\theta$ | delay$/t_0$ | river travel time / one day |
-| $\gamma,\ \gamma'$ | $cH_0^{3/2}/Q_0,\ cH_0^{1/2}/Q_0$ | outlet capacity under head $H_0$ / $Q_0$ |
-| $\omega$ | $w/(\rho g H_0\lambda_0)$ | water value / value of its energy over the total fall |
-| $\chi$ | $C/M_0$ | startup cost $C$ / one day's income at $P_0$ and $\lambda_0$ |
+| $q_e^2,\ \kappa_g q_g^2$ | head lost / head available | friction is a correction |
+| $\Delta t/T_{re}$ | volume moved / volume stored | fill hardly changes in one interval |
+| $\Lambda_{rc}$ | level range / drop | storage hardly affects head |
+| $\theta_{er}/T_{re}$ | water in transit / volume stored | the delay hardly affects fill |
+| $m$ | water value / energy value | run near maximum power |
 
-Object sizes also become ratios: $q_g^\text{max} = Q_g^\text{max}/Q_0$, and the
-horizon is $\tau_\text{end} = T/t_0$.
+When $\Delta t/T_{re} \gg 1$, the reservoir cannot absorb an imbalance for a whole
+interval. Its inflows and outflows must nearly cancel, as at a junction.
 
-## What is of order 1
-
-By construction:
-
-- $s$ and $z$ lie in $[0,1]$, as do reservoir and boundary heads.
-- Turbine discharge, net generating head and generated power lie in $[0,1]$.
-- The mean of $\lvert\hat\lambda\rvert$ is 1.
-
-Spill, bypass flow and pumping power can exceed 1. These are upper bounds, not
-typical values: in a cascade of ten equal plants, each has $h_\text{net} \approx 0.1$.
-
-The **parameters** need not be of order 1. Their size is the information:
-
-- $\sigma \ll 1$: the reservoir fills in much less than a day. Away from its
-  storage limits it obeys $\sum \pm q \approx 0$, like a junction.
-- $\sigma \gg \tau_\text{end}$: fill and level barely change over the horizon.
-- $\varphi q^2, \kappa q^2 \ll 1$: friction is a small correction. For one tunnel
-  with fixed end levels and constant efficiency, power peaks where friction
-  consumes one third of the static head.
-- $\Lambda \ll 1$: storage has little effect on head at the scale of the total fall.
-
-No choice of constants removes a wide spread in $\sigma$. It is a real separation
-of time scales, which a numerical method must handle.
-
-## Judging a single object
-
-The global parameters compare an object with the whole watercourse. To classify a
-small side branch, combine them so that $Q_0$ and $H_0$ cancel:
-
-| Question | Ratio | Equal to |
-|---|---|---|
-| Does this reservoir fill quickly? | $\sigma_r/q_r$ | $\Delta V_r/(Q_r t_0)$ |
-| Does friction matter to this unit? | $\kappa_g q_g^2/h_g$ | $k_g Q_g^2/H_g$ |
-
-$Q_r$ is the summed capacity of the units and tunnels connected to the reservoir;
-$Q_g$ and $H_g$ are the unit's own maximum flow and head. Lowercase symbols are
-the same quantities divided by $Q_0$ or $H_0$. Statements about regimes should
-use these ratios, because they do not depend on the choice of $Q_0$ and $H_0$.
+**Order 1.** Fill and end-surface heads lie in $[0,1]$. So do machine flow,
+orifice and weir flow, and generated power. In a circuit without pumping,
+tunnel flow satisfies $\lvert q_e\rvert \le 1$. These bounds hold in each circuit
+separately, so a long cascade does not make its plants look small. The ratios
+above may have any size; that is what they are for.
 
 ## Worked example
 
-For `examples/data/cascade.json`, the highest level is 521 m (Upper A, full) and
-the lowest is 20 m (Sea). The largest plant discharge is 45 m³/s (Lower). Hence
-$H_0$ = 501 m, $Q_0$ = 45 m³/s, $t_0$ = 24 h and $\lambda_0$ = 89.2 per MWh, which
-give $P_0$ = 221 MW and $V_0$ = 3.89 million m³.
+`examples/data/cascade.json` has three circuits:
 
-| Parameter | Upper A | Upper B | Forebay |
+| Circuit | $D_c$ | Friction at full flow / $D_c$ | $\Lambda$ |
 |---|---|---|---|
-| $\sigma$ | 0.77 | 0.77 | 0.00026 |
-| $\Lambda$ | 0.11 | 0.15 | 0.020 |
-| $\omega$ | 0.041 | 0.033 | – |
-| $\sigma_r/q_r$ | 0.63 | 2.3 | 0.00026 |
+| Upper A – tunnels – unit A – Tailwater | 171 m | Main 0.11, Parallel 0.14, penstock 0.011 | 0.33 |
+| Upper B – unit B – Tailwater | 125 m | 0 | 0.60 |
+| Forebay – unit Lower – Sea | 90 m | 0 | 0.11 |
 
-Tunnel friction is $\varphi$ = 0.061 (Main) and 0.24 (Parallel). River delays are
-$\theta$ = 0.010 to 0.052. For unit A, $\kappa$ = 0.0081 and the unit's own loss
-ratio is 0.009. Startup costs give $\chi \approx$ 0.0001 to 0.0002.
+The clocks are 7.8 h (Upper A, Main tunnel), 56 h (Upper B, unit B) and 22 s
+(Forebay, unit Lower). In a one-hour interval $\Delta t/T$ is 0.13, 0.018 and
+162. The forebay is in effect a junction, while the upper reservoirs store water
+between intervals.
 
-The upper reservoirs evolve over about a day. The forebay fills in 22 seconds and
-is effectively a junction. Friction and startup costs are small corrections.
+## What remains a convention
+
+The laws fix the form of every ratio, but some reference values are still
+choices. $D_c$ uses the extreme attainable levels and $Q_g$ the maximum machine
+flow. Using the best-efficiency flow instead would rescale $\kappa_g$ and $T_{rg}$
+by known factors. The maximum is proposed because every unit has exactly one,
+whereas an efficiency curve may be flat or have two peaks.
 
 ## Decisions requested
 
-1. **Head scale.** Total static fall is recommended because it needs no plant data
-   and bounds every reservoir and boundary head. The alternative, the largest
-   plant head, gives values nearer 1 in long cascades but loses that bound.
-2. **Time scale.** A fixed 24 hours is recommended. Using the horizon instead would
-   change every $\sigma$ and $\theta$ whenever the horizon changes.
-3. **Next step.** If the scales and symbols are accepted, add this formulation to
-   the paper. Any implementation should be a separate proposal.
+1. Accept circuits, cut at free surfaces, as the basis for head.
+2. Accept the maximum machine flow as the machine's reference flow.
+3. If both are accepted, add this formulation to the paper. Any implementation
+   should be a separate proposal.
