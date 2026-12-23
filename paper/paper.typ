@@ -1565,8 +1565,8 @@ The same holds for the level knots of an outlet rating, where spill costs
 more above the crest than below it. A single slope would instead predict
 negative spill for a level that falls past the crest, which creates water.
 Each quadratic program starts from the limits near the current point and
-those that restricted the previous step, and adds violated limits until none
-is left.
+those that restricted the previous step. If its solution crosses another
+limit, a second solve includes all of them.
 A step that ends where moving to the knot would change income by less than the
 accuracy of the subproblem lands on the knot itself.
 We reject steps for which PIQP reaches
@@ -1585,6 +1585,13 @@ derivative $2r "sign"(q)$ away from zero. We use zero curvature at zero
 flow. For the larger of tail level and an outlet floor we use the
 symmetric slope $1/2$ at contact and zero curvature. These are numerical
 choices at nonsmooth points. Machine loss $k q^2$ has curvature $2k$.
+
+A linearized law is wrong by an amount that grows with the square of the step.
+After a rejected step of length $Delta$ with total violation $v$, the next
+trust radius is therefore $Delta sqrt(v_"ok" \/ v)$, where $v_"ok"$ is a tenth of
+the largest violation that the filter admits. The new radius is between one
+hundredth and one quarter of $Delta$. A step whose violation exceeds what the
+filter admits is shortened without a correction.
 
 The second-order correction preserves water conservation and operating limits
 across the whole system. Write $u$ for retained coordinates and $z$ for

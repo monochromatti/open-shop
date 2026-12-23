@@ -18,7 +18,8 @@
 //!                  factored elastic QP with shifted right-hand sides so
 //!                  water balances, bounds, and inequalities stay consistent
 //! 7. globalize     Fletcher–Leyffer filter on (‖viol‖₁, f); on rejection,
-//!                  backtrack along d, then shrink Δ and resolve
+//!                  backtrack along d, then shrink Δ to where the
+//!                  linearization error, ∝ Δ², is acceptable, and resolve
 //! ```
 //!
 //! Near the time limit, or when a table kink stalls the violation, a few
@@ -441,8 +442,8 @@ struct UnifiedQpSolution {
 /// `     s_l <= s <= s_u`, `r >= 0`.
 ///
 /// Few rows of `G` limit a step. The solve starts from the rows close to
-/// their limit and those that limited the previous step, and adds violated
-/// rows until none is left, which gives the optimum over all rows.
+/// their limit and those that limited the previous step. If the optimum
+/// crosses another row, a second solve takes all rows.
 ///
 /// Reuses PIQP's sparse factorization across trust-region retries and
 /// Fletcher–Leyffer second-order corrections whenever the active working set
@@ -510,7 +511,7 @@ impl ElasticQp {
         let m_a = b_red.len();
         let m_g = h_l.len();
 
-        // Every repetition adds a row, so the loop ends.
+        // A second pass has all rows, so the loop ends.
         loop {
             let mut res = if self.factored {
                 let n_ws = self.ws_rows.len();
@@ -624,29 +625,11 @@ impl ElasticQp {
                         self.g_s[r] += reduced.g_mat.values[idx] * sc;
                     }
                 }
-                let mut added = 0usize;
-                for r in 0..m_g {
-                    if !self.active[r] {
-                        let lo_viol = if h_l[r].is_finite() {
-                            h_l[r] - self.g_s[r]
-                        } else {
-                            0.0
-                        };
-                        let hi_viol = if h_u[r].is_finite() {
-                            self.g_s[r] - h_u[r]
-                        } else {
-                            0.0
-                        };
-                        if lo_viol > cfg.eps_abs || hi_viol > cfg.eps_abs {
-                            self.active[r] = true;
-                            added += 1;
-                        }
-                    }
-                }
-                if added > 0 {
-                    if n_ws + added >= (3 * m_g) / 4 {
-                        self.active.fill(true);
-                    }
+                let crossed = |r: usize| {
+                    self.g_s[r] < h_l[r] - cfg.eps_abs || self.g_s[r] > h_u[r] + cfg.eps_abs
+                };
+                if (0..m_g).any(|r| !self.active[r] && crossed(r)) {
+                    self.active.fill(true);
                     self.factored = false;
                     continue;
                 }
@@ -1617,12 +1600,15 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
 
             // Contract the trust radius and retry at the same linearization.
-            let next_tr = if s_inf > 0.1 * self.trust_radius {
-                0.25 * s_inf
+            // The error of the linearized laws grows with the square of the
+            // step, `v ≈ C ‖s‖²`, which gives the step with an acceptable one.
+            let radius = if s_inf > 0.1 * self.trust_radius {
+                s_inf
             } else {
-                0.25 * self.trust_radius
+                self.trust_radius
             };
-            self.trust_radius = next_tr;
+            let acceptable = SHARE * self.filter.max_viol;
+            self.trust_radius = radius * (acceptable / vt_l1).sqrt().clamp(SHARE * SHARE, 0.25);
             self.regularization = (self.regularization * 10.0).min(MAX_REGULARIZATION);
         }
         Ok(Step::Rejected)
@@ -1657,7 +1643,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
             return Ok(None);
         };
         let (mut vt_inf, mut vt_l1) = self.structure.violations(&self.trial.x, &self.trial.g);
-        if vt_inf <= tol {
+        // An error beyond the filter's limit calls for a shorter step.
+        if vt_inf <= tol || vt_l1 > self.filter.max_viol {
             return Ok(Some((f_new, vt_inf, vt_l1)));
         }
 
