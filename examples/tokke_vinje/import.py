@@ -42,6 +42,10 @@ RESERVOIR_MINIMUM_FILES = {
 }
 VEST_NAME = "r_Vest_Vassdraget"
 VEST_RIVERS = ("s_Byrtevatn", "b_Byrtevatn", "s_Botnedalsvatn", "b_Botnedalsvatn")
+# The source prices releases above 200 m3/s at 500 or more per (m3/s)h, against
+# about 300 for the water itself, so no schedule benefits from them.
+LARGEST_STEPPED_FLOW = 200.0
+VALUATION_HOURS = 168
 
 
 def yaml_data(path):
@@ -474,7 +478,9 @@ def historical_inputs(source, at, hours):
             break
     if len(env) != 18:
         raise ValueError("unexpected public reservoir inflow mapping")
-    end = at + dt.timedelta(hours=max(hours, 168))
+    # The week after the horizon supplies the price for water left at its end.
+    price_hours = hours + VALUATION_HOURS
+    end = at + dt.timedelta(hours=price_hours)
     prices = {}
     with (
         source / "data/input_data/SEnDHub/Historical_day_ahead_price.csv"
@@ -510,11 +516,10 @@ def historical_inputs(source, at, hours):
                     round(annual / mean * hourly[at + dt.timedelta(hours=t)], 2)
                     for t in range(hours)
                 ]
-    selected_prices = [prices[at + dt.timedelta(hours=t)] for t in range(hours)]
-    next_week = [prices[at + dt.timedelta(hours=t)] for t in range(168)]
+    selected_prices = [prices[at + dt.timedelta(hours=t)] for t in range(price_hours)]
     if any(x < 0 for values in inflows.values() for x in values):
         raise ValueError("negative historical inflow")
-    return selected_prices, inflows, factors, sum(next_week) / 168
+    return selected_prices, inflows, factors
 
 
 def read_seasonal_rule(path):
@@ -663,7 +668,26 @@ def apply_operating_rules(case, source, at, hours, inflows):
     return coverage
 
 
-def compile_case(data, params, levels, prices, inflows, terminal_price, hours, source):
+def river_flow_steps(obj, capacity):
+    """Capacity and usage cost of each part of a river's release.
+
+    A constant cost gives one part. Rising marginal costs give parallel parts;
+    the cheapest fill first, so their sum has the source's convex cost.
+    """
+    curve = obj.get("flow_cost_curve")
+    if curve is None:
+        return [(capacity, float(obj.get("flow_cost_const", 0.0)))]
+    edges, costs = curve["x"], curve["y"]
+    if edges[0] != 0 or any(a > b for a, b in zip(costs, costs[1:])):
+        raise ValueError("river usage cost must start at zero flow and not decrease")
+    return [
+        (min(hi, LARGEST_STEPPED_FLOW) - lo, float(cost))
+        for lo, hi, cost in zip(edges, edges[1:], costs)
+        if lo < LARGEST_STEPPED_FLOW
+    ]
+
+
+def compile_case(data, params, levels, prices, inflows, hours, source):
     model = data["model"]
     edges = data["connections"]
     case = {
@@ -699,9 +723,15 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
     }
     with (source / "data/input_data/SEnDHub/moduledata.csv").open() as stream:
         energy = {
-            r["modnavn"]: float(r["enekv_global"]) * 1000
+            r["modnavn"]: (float(r["enekv_global"]) * 1000, float(r["enekv"]) * 1000)
             for r in csv.DictReader(stream)
         }
+    # NVE's energy equivalents continue to the sea. Water leaving this model
+    # earns nothing, so stored water must not be credited with energy from
+    # plants below Hogga either; otherwise Hogga would be paid to stand still.
+    downstream = energy["HOGGA"][0] - energy["HOGGA"][1]
+    terminal = prices[hours : hours + VALUATION_HOURS]
+    terminal_price = sum(terminal) / len(terminal)
     # A restricted pressurized-tunnel profile avoids unsupported emergence.
     minimum_wet_head = collections.defaultdict(float)
     for name, obj in model["tunnel"].items():
@@ -721,7 +751,10 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
         initial = linear(curve["y"], curve["x"], levels[name])
         lower_head = max(obj["lrl"], minimum_wet_head[name])
         vmin = linear(curve["y"], curve["x"], lower_head)
-        vmax = min(obj["max_vol"], linear(curve["y"], curve["x"], obj["hrl"]))
+        # The curve continues above the highest regulated level (HRL), where
+        # the spillway crest is. Water may rise there and run over the crest.
+        vmax = curve["x"][-1]
+        regulated = min(obj["max_vol"], linear(curve["y"], curve["x"], obj["hrl"]))
         if not vmin <= initial <= vmax:
             raise ValueError(
                 f"{name}: historical storage {initial} outside restricted [{vmin},{vmax}]"
@@ -744,7 +777,9 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
                 "vmin": vmin,
                 "vmax": vmax,
                 "inflow": rates[0],
-                "water_value": terminal_price * energy[origins[name]],
+                "regulated_max": regulated,
+                "water_value": terminal_price
+                * (energy[origins[name]][0] - downstream),
                 "level_curve": {"x": curve["x"], "y": curve["y"]},
             }
         )
@@ -935,7 +970,6 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
                 "source": node,
                 "target": downstream,
                 "pmax": sum(model["generator"][u]["p_max"] for u in members),
-                "ramp": 1e12,
                 "outlet_head_floor": plant["outlet_line"],
             }
             if len(outputs) == 1 and outputs[0]["to_type"] == "river":
@@ -1045,27 +1079,20 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
             cap = max(1.0, obj.get("max_flow_const", 1000.0))
             law = "controlled"
             curve = None
-        river = {
-            "name": name,
-            "source": src,
-            "target": target,
-            "curves": [],
-            "capacity": cap,
-            "law": law,
-            "deterministic_delay": 0.0,
-            "water_value": 0.0,
-            "history_grid": [-1.0, 0.0],
-            "history_release": [0.0],
-            "discharge_curve": curve,
-        }
-        case["rivers"].append(river)
-        if obj.get("max_flow_const") == 0:
-            case["operations"].append(
+        # A bypass the source closes permanently carries no water.
+        steps = [] if obj.get("max_flow_const") == 0 else river_flow_steps(obj, cap)
+        for number, (capacity, cost) in enumerate(steps, 1):
+            case["rivers"].append(
                 {
-                    "object": name,
-                    "attribute": "gate_max",
-                    "times": [0.0],
-                    "values": [0.0],
+                    "name": name if len(steps) == 1 else f"{name}_{number}",
+                    "source": src,
+                    "target": target,
+                    "capacity": capacity,
+                    "law": law,
+                    "flow_cost": cost,
+                    "deterministic_delay": 0.0,
+                    "water_value": 0.0,
+                    "discharge_curve": curve,
                 }
             )
         river_meta.append(
@@ -1074,9 +1101,7 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
                 "source": src,
                 "target": target,
                 "source_attributes": list(obj),
-                "flow_costs_excluded": any(
-                    k in obj for k in ("flow_cost_const", "flow_cost_curve")
-                ),
+                "capacity_and_cost_parts": steps,
                 "source_soft_max_treated_as_hard": "max_flow_const" in obj,
             }
         )
@@ -1102,8 +1127,7 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
     case["rivers"].append({
         "name": VEST_NAME, "source": "auto", "target": "Bandak", "law": "junction",
         "capacity": capacity, "inflow": rates[0], "water_value": 0.0,
-        "deterministic_delay": 0.0, "curves": [],
-        "history_grid": [-1.0, 0.0], "history_release": [0.0],
+        "deterministic_delay": 0.0,
     })
     case["operations"].append({
         "object": VEST_NAME, "attribute": "inflow",
@@ -1121,6 +1145,7 @@ def compile_case(data, params, levels, prices, inflows, terminal_price, hours, s
             {"name": sink_name, "head": model["plant"]["Hogga"]["outlet_line"]}
         )
     return case, {
+        "terminal_price_EUR_MWh": terminal_price,
         "pressurized_domain_restrictions": restrictions,
         "hydraulic_head_bound_provenance": intake_bound_provenance,
         "original_to_compiled_plants": group_map,
@@ -1182,7 +1207,7 @@ def main():
         raise ValueError("reviewed source checkout has modified tracked files")
     data, params, original = topology(args.source)
     levels, level_provenance = level_samples(args.source, at)
-    prices, inflows, stations, terminal_price = historical_inputs(
+    prices, inflows, stations = historical_inputs(
         args.source, at, max(args.hours)
     )
     args.output.mkdir(parents=True, exist_ok=True)
@@ -1198,8 +1223,7 @@ def main():
         "historical_level_provenance": level_provenance,
         "inflow_scaling": stations,
         "terminal_policy": {
-            "method": "next 168-hour mean historical price × NVE DETD enekv_global",
-            "forward_mean_price_EUR_MWh": terminal_price,
+            "method": "mean historical price of the 168 hours after the horizon × energy the water can still produce down to and including Hogga (NVE DETD enekv_global less the part below Hogga); storage above HRL adds no value",
             "unit_conversion": "kWh/m3 × 1000 = MWh/Mm3",
             "equivalence": "explicit reconstruction policy; not SHOP's internal energy_value_input conversion or the upstream filling-percentile policy",
         },
@@ -1212,8 +1236,8 @@ def main():
             "Startup and shutdown costs are preserved; initial commitment is an explicit all-off reconstruction policy with no dwell restrictions because source history is absent.",
             "No physical travel-time attribute is supplied; zero delay is used, not an invented calibrated delay.",
             "The source's r_Vest_Vassdraget reach is retained: Lio discharge, four bypass/spill arrivals and dated local inflow merge before reaching Bandak. Zero delay preserves the earlier eliminated-reach physics.",
-            "Environmental constraints, reserves, river flow costs and source soft-bound penalty semantics are excluded from this generation/hydraulic profile.",
-            "Nominal reservoir volume bounds and source river maximum flows are enforced as hard case restrictions; spillway tables remain but flooding beyond HRL is not allowed.",
+            "Environmental constraints, reserves and source soft-bound penalty semantics are excluded from this generation/hydraulic profile.",
+            "Source river maximum flows are hard. Reservoirs may rise above HRL to the end of the source's extended level curve and spill over the crest at the source's spill cost.",
             "Storage lower bounds are tightened where needed to keep documented inter-reservoir tunnel mouths submerged; unsupported emergence is excluded, not approximated.",
             "No artificial minimum efficiency is imposed; all supplied physical low-efficiency points are retained.",
             "Historical water levels use documented <=31-day interpolation plus Hyljelihyl/Vatjern constants and the Totak-derived Vaamarvatn extension.",
@@ -1222,9 +1246,9 @@ def main():
         ],
         "attribute_coverage": {
             "reservoir": {
-                "max_vol": "hard nominal storage bound, restricted versus SHOP soft/flood behavior",
+                "max_vol": "volume at HRL; storage above it adds no terminal value",
                 "lrl": "minimum storage via inverse vol_head, tightened for submerged mouths where declared",
-                "hrl": "hard nominal maximum via inverse vol_head",
+                "hrl": "spillway crest; limits terminal value, not storage",
                 "vol_head": "preserved source knots plus documented extra flood point; historic-max extension not needed for selected start",
             },
             "plant": {
@@ -1251,8 +1275,8 @@ def main():
             "river": {
                 "upstream_elevation": "bypass-bed domain implicit in source reservoir LRL; spill curve defines crest",
                 "max_flow_const": "treated as hard; source soft-bound semantics excluded",
-                "flow_cost_const": "excluded",
-                "flow_cost_curve": "excluded",
+                "flow_cost_const": "exact usage cost per (m3/s)h",
+                "flow_cost_curve": "exact marginal steps as parallel reaches, up to 200 m3/s in total",
                 "main_river": "metadata only; routing is zero delay",
                 "up_head_flow_curve": "exact supplied piecewise-linear nonnegative discharge curve with zero below crest",
             },
@@ -1287,7 +1311,7 @@ def main():
         "reservoir_level/*.csv": "dated level samples and explicit initial-state reconstruction",
         "environmental_constraints": "excluded: time-varying river minimum flow and minimum/maximum storage",
         "initial_unit_state": "absent from public source; explicit all-off reconstruction policy",
-        "terminal_water_value": "explicit next-week historical mean × public global energy-equivalent reconstruction policy",
+        "terminal_water_value": "mean price of the week after the horizon × energy produced within the model",
         "reserves": "excluded from this profile",
     }
     if args.profile == "operating":
@@ -1296,8 +1320,8 @@ def main():
         )
         metadata["declarations"] = [
             text.replace(
-                "Environmental constraints, reserves, river flow costs and source soft-bound penalty semantics are excluded from this generation/hydraulic profile.",
-                "Current raw environmental minimum flows and storage thresholds are hard constraints; reserves, river flow costs and source soft-bound penalty semantics remain excluded.",
+                "Environmental constraints, reserves and source soft-bound penalty semantics are excluded from this generation/hydraulic profile.",
+                "Current raw environmental minimum flows and storage thresholds are hard constraints; reserves and source soft-bound penalty semantics remain excluded.",
             )
             for text in metadata["declarations"]
         ]
@@ -1335,7 +1359,7 @@ def main():
     ]
     for hours in args.hours:
         case, coverage = compile_case(
-            data, params, levels, prices, inflows, terminal_price, hours, args.source
+            data, params, levels, prices, inflows, hours, args.source
         )
         if args.profile == "operating":
             coverage["operating_rules"] = apply_operating_rules(
