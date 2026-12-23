@@ -19,7 +19,7 @@
 //! The initial relaxation bounds its own grid. Later local models do not.
 //! Each step is recorded with its elapsed time in a `SolveReport`.
 
-use crate::optimization::bound::Purpose;
+use crate::optimization::bound::{Candidate, Purpose};
 use crate::{
     Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, SolverStatus,
     deadline::Deadline,
@@ -275,17 +275,18 @@ impl PreparedProblem<'_> {
     /// determine gate positions. Leave one dispatch allowance for replay.
     fn initial_dispatch(
         &self,
+        known: Option<&Schedule>,
         options: &SolveOptions,
         trace: &mut Trace,
         deadline: Deadline,
-    ) -> Result<Option<Schedule>, Error> {
+    ) -> Result<Option<(Schedule, bool)>, Error> {
         let seconds = deadline.remaining();
-        if seconds <= 0. || !self.gates_follow_withdrawals() {
+        if seconds <= 0. {
             return Ok(None);
         }
         // The search values every plan here, on another thread.
-        let shared = std::sync::Mutex::new((trace, None::<Schedule>));
-        let dispatch = |controls: &Controls, purpose: Purpose| -> Option<f64> {
+        let shared = std::sync::Mutex::new((trace, None::<(Schedule, bool)>));
+        let dispatch = |candidate: &Candidate, purpose: Purpose| -> Option<f64> {
             let mut budget = options.clone();
             budget.time_limit = deadline.remaining();
             if budget.time_limit <= 0.01 {
@@ -297,23 +298,33 @@ impl PreparedProblem<'_> {
                 let (trace, best) = &mut *shared.lock().unwrap();
                 if trial.verified {
                     value = Some(value.map_or(plan.objective, |v| v.max(plan.objective)));
-                    if best.as_ref().is_none_or(|s| plan.objective >= s.objective) {
-                        *best = Some(plan.clone());
+                    if best
+                        .as_ref()
+                        .is_none_or(|(s, _)| plan.objective >= s.objective)
+                    {
+                        *best = Some((plan.clone(), purpose == Purpose::Optimize));
                     }
                 }
                 trace.record(SearchStep::Dispatch(Some(trial)));
             };
-            let result = self.refine_until(controls, &budget, &mut |plan| {
-                consider(plan);
-                purpose == Purpose::Secure && plan.validation.feasible
-            });
+            let result = self.refine_until(
+                &candidate.controls,
+                Some(&candidate.plan),
+                &budget,
+                &mut |plan| {
+                    consider(plan);
+                    purpose == Purpose::Secure && plan.validation.feasible
+                },
+            );
             if let Ok(plan) = result {
                 consider(&plan);
             }
             value
         };
         match self.solve_relaxation(
-            crate::optimization::bound::Search::Cold,
+            known.map_or(crate::optimization::bound::Search::Cold, |plan| {
+                crate::optimization::bound::Search::Improve(plan, crate::BoundScope::Case)
+            }),
             Duration::from_secs_f64(seconds),
             1e-3,
             &dispatch,
@@ -342,13 +353,13 @@ impl PreparedProblem<'_> {
         let mut last = None;
         let mut dispatch_error = None;
         let mut refined = false;
-        if best.is_none()
-            && reference.is_none()
-            && let Some(plan) = self.initial_dispatch(options, trace, deadline)?
+        if let Some((plan, optimized)) =
+            self.initial_dispatch(best.as_ref(), options, trace, deadline)?
+            && best.as_ref().is_none_or(|b| plan.objective > b.objective)
         {
             dispatched.push(Proposal::from_schedule(self, &plan)?.controls);
             best = Some(plan);
-            refined = true;
+            refined = optimized;
         }
         while options.time_limit - started.elapsed().as_secs_f64() > 0.01 {
             let remaining = options.time_limit - started.elapsed().as_secs_f64();

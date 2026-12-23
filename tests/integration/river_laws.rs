@@ -502,10 +502,7 @@ fn the_optimized_gate_setting_follows_the_intermediate_rating() {
                 1e-4,
             )
             .unwrap();
-        let upper = bounded
-            .bound
-            .coupled_upper_bound
-            .expect("coupled gate-rating bound");
+        let upper = bounded.bound.upper_bound;
         assert!(
             upper >= s.objective - 1e-6 && upper - s.objective < 1e-2,
             "{upper} {}",

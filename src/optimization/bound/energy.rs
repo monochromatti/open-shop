@@ -25,8 +25,10 @@
 //! of the master violates the physical law (`violated`).
 
 use super::{
+    gates::{Branch, Gates},
     hydraulics::Network,
     relaxation::storage_residual_bounds,
+    relaxation::tunnel_residual_bounds,
     surface::{Plane, PowerSurface, Reach},
 };
 use crate::{
@@ -80,9 +82,12 @@ struct UnitRows {
     steps: Vec<Option<UnitStep>>,
 }
 
+/// Friction `loss · w² ≥ R|q|³` of the discharge through one gate position,
+/// with `w = 1` where the gate has no choice.
 struct TunnelStep {
     flow: VarId,
     loss: VarId,
+    chosen: Option<VarId>,
     resistance: f64,
     range: Bounds,
 }
@@ -129,7 +134,7 @@ pub(super) struct EnergyRows {
     tunnels: Vec<TunnelStep>,
     pub stores: Vec<Store>,
     flow_scale: f64,
-    energy_scale: f64,
+    pub energy_scale: f64,
 }
 
 fn id(x: Expr<'_>) -> VarId {
@@ -137,11 +142,48 @@ fn id(x: Expr<'_>) -> VarId {
 }
 
 /// One more column, for a quantity that only some steps need.
-fn column<'m>(model: &'m Model, range: Bounds) -> Result<Expr<'m>, Error> {
+pub(super) fn column<'m>(model: &'m Model, range: Bounds) -> Result<Expr<'m>, Error> {
     let next = model.num_variables();
     variable!(model, auxiliary[k in next..=next]);
     model.set_bounds(auxiliary[[next]], range.min, range.max)?;
     Ok(auxiliary[[next]].into())
+}
+
+/// Lines around `h_a − h_b = R Q |Q|` for one gate position. A position not
+/// chosen carries no water and leaves the head difference free.
+fn head_law<'m>(
+    model: &'m Model,
+    branch: &Branch<'m>,
+    source: Head<'m>,
+    target: Head<'m>,
+    zero: Expr<'m>,
+) {
+    let chosen = branch
+        .chosen
+        .map_or(zero + 1., |w| model.variable_handle(w).into());
+    let drop = Bounds::new(
+        source.range.min - target.range.max,
+        source.range.max - target.range.min,
+    );
+    let largest = branch.range.min.abs().max(branch.range.max.abs());
+    for fraction in [0., 0.5, 1.] {
+        let slope = 2. * branch.resistance_max * largest * fraction;
+        let low = tunnel_residual_bounds(branch.range, branch.resistance, slope);
+        let high = tunnel_residual_bounds(branch.range, branch.resistance_max, slope);
+        let residual = Bounds::new(low.min.min(high.min), low.max.max(high.max));
+        let line = branch.flow * (branch.flow_scale * slope);
+        let bound = |law: f64, free: f64| chosen * (law - free) + free;
+        let (most, least) = (source.above - target.below, source.below - target.above);
+        let scale = HEAD_SCALE;
+        constraint!(
+            model,
+            (most - line) / scale >= bound(residual.min, drop.min) / scale - 1e-7
+        );
+        constraint!(
+            model,
+            (least - line) / scale <= bound(residual.max, drop.max) / scale + 1e-7
+        );
+    }
 }
 
 /// Corner planes above `y ≤ q h`.
@@ -315,6 +357,7 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         master: &Master<'m>,
+        gates: &mut Gates<'m>,
         domains: &[Vec<Bounds>],
     ) -> Result<EnergyRows, Error> {
         let system = &problem.case().system;
@@ -523,7 +566,6 @@ impl<'m> Network<'_, 'm> {
                         .iter()
                         .filter(|p| p.opening > 0.)
                 };
-                let least = open().map(|p| p.resistance).fold(f64::INFINITY, f64::min);
                 let largest = open().map(|p| p.resistance_max).fold(0., f64::max);
                 let cube = |q: f64| largest * q.abs().powi(3);
                 model.set_bounds(tunnel_loss[[e, t]], 0., cube(most) / s)?;
@@ -532,13 +574,35 @@ impl<'m> Network<'_, 'm> {
                     let offset = cube(flow.min) - slope * flow.min;
                     constraint!(model, loss / s <= (q * slope + offset) / s);
                 }
-                if least.is_finite() && least > 0. {
-                    tunnels.push(TunnelStep {
-                        flow: id(master.tunnel[[e, t]].into()),
-                        loss: id(tunnel_loss[[e, t]].into()),
-                        resistance: least,
-                        range: flow,
-                    });
+                let branches = &mut gates.branches[e][t];
+                let several = branches.len() > 1;
+                let mut sum = self.zero;
+                let lakes = |n: usize| !(nr..nr + system.junctions.len()).contains(&n);
+                for branch in branches {
+                    // At levels known from storage, discharge and level
+                    // difference determine each other at a given position.
+                    if branch.chosen.is_some() || (lakes(a) && lakes(b)) {
+                        head_law(model, branch, head[a], head[b], self.zero);
+                    }
+                    let share = if several {
+                        column(model, Bounds::new(0., cube(most) / s))?
+                    } else {
+                        tunnel_loss[[e, t]].into()
+                    };
+                    sum = sum + share;
+                    branch.loss = Some(id(share));
+                    if branch.resistance > 0. {
+                        tunnels.push(TunnelStep {
+                            flow: id(branch.flow),
+                            loss: id(share),
+                            chosen: branch.chosen,
+                            resistance: branch.resistance,
+                            range: flow,
+                        });
+                    }
+                }
+                if several {
+                    constraint!(model, sum == tunnel_loss[[e, t]]);
                 }
                 leaving[a] = leaving[a] + x;
                 leaving[b] = leaving[b] - x + loss;
@@ -916,9 +980,13 @@ impl EnergyRows {
     pub(super) fn violated(&self, x: impl Fn(VarId) -> f64, tolerance: f64) -> Vec<Row> {
         let mut rows = Vec::new();
         for step in &self.tunnels {
-            let q = x(step.flow) * self.flow_scale;
+            let share = step.chosen.map_or(1., &x);
+            if share < 1e-6 {
+                continue;
+            }
+            let q = x(step.flow) * self.flow_scale / share;
             let loss = x(step.loss) * self.energy_scale;
-            let law = step.resistance * q.abs().powi(3);
+            let law = share * step.resistance * q.abs().powi(3);
             // One megawatt of lost work is about 102 m³/s · m.
             if loss < law - tolerance / 0.00981 {
                 rows.push(self.loss_tangent(step, q));
@@ -1209,15 +1277,22 @@ impl EnergyRows {
     }
 
     fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Row {
-        // R|Q|³ ≥ 3 R q|q| Q − 2 R |q|³, with equality at Q = q.
+        // R|Q|³ ≥ 3 R q|q| Q − 2 R |q|³, with equality at Q = q. A gate
+        // position not chosen carries no water, which scales the constant.
         let r = step.resistance / self.energy_scale;
-        Row {
-            terms: vec![
-                (step.flow, 3. * r * q * q.abs() * self.flow_scale),
-                (step.loss, -1.),
-            ],
-            upper: 2. * r * q.abs().powi(3),
-        }
+        let constant = 2. * r * q.abs().powi(3);
+        let mut terms = vec![
+            (step.flow, 3. * r * q * q.abs() * self.flow_scale),
+            (step.loss, -1.),
+        ];
+        let upper = match step.chosen {
+            Some(w) => {
+                terms.push((w, -constant));
+                0.
+            }
+            None => constant,
+        };
+        Row { terms, upper }
     }
 }
 

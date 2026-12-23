@@ -1,6 +1,6 @@
 //! Full-grid master and spatial refinement. Objective values are in
 //! currency outside this module and scaled currency inside SCIP.
-use super::{Relaxation, Search, hydraulics, relative_gap};
+use super::{Relaxation, Search, gates::Gates, hydraulics, relative_gap};
 use crate::optimization::master::Master;
 use crate::{Error, PreparedProblem, optimization::nlp::linear_expression};
 use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
@@ -20,7 +20,6 @@ fn objective_upper_bound(dual: Option<f64>) -> Option<f64> {
 
 fn solver_options(
     time_limit: Duration,
-    cold_master: bool,
     feasible: Option<f64>,
     max_relative_gap: f64,
 ) -> ScipOptions {
@@ -30,18 +29,6 @@ fn solver_options(
         .int_param("lp/scaling", 2)
         .heuristics(oximo::ScipSetting::Off)
         .verbose(false);
-    // Depth-first branch and bound reaches integral assignments
-    // without a rounding heuristic. The MIP gap only terminates
-    // this stage. Physical acceptance uses the external gap.
-    let options = if cold_master {
-        options
-            .real_param("limits/gap", max_relative_gap.min(1.))
-            .int_param("nodeselection/dfs/stdpriority", 10_000_000)
-            .int_param("branching/mostinf/priority", 10_000_000)
-            .separating(oximo::ScipSetting::Off)
-    } else {
-        options
-    };
     // SCIP's relative MIP gap uses its own primal solution. Here
     // the verified objective already provides a lower bound. Stop
     // when the dual bound alone meets the requested tolerance.
@@ -145,7 +132,15 @@ impl PreparedProblem<'_> {
         let output = ScipPersistent::new()
             .solve(&model, &options)
             .map_err(|e| Error::Solver(e.to_string()))?;
-        master.controls(self, Search::Cold, &output, generation.reserve, None)
+        let Some(best) = output.best() else {
+            return Ok(None);
+        };
+        let gates = Gates::fixed(self, master.zero);
+        let reserve = generation.reserve.map(|r| r.ids());
+        let columns = master.command_columns(self, &gates, 1., &[], reserve);
+        Ok(Some(
+            columns.candidate(|v| best.value(v).unwrap_or(0.)).controls,
+        ))
     }
 
     pub(crate) fn solve_relaxation(
@@ -163,6 +158,7 @@ impl PreparedProblem<'_> {
         let model = Model::new("hydropower objective bound");
         let mut master = Master::new(self, &model);
         let generation = master.commitment(self, &model, fixed_unit_commitment)?;
+        let reserve_columns = generation.reserve.as_ref().map(|r| r.columns().clone());
         master.routing(self, &model)?;
         let storage_domains = master.water_balance(self, &model, true)?;
         let mut value = generation.energy + generation.value;
@@ -174,13 +170,13 @@ impl PreparedProblem<'_> {
         let network = hydraulics::Network::new(&rows, &master, &generation, &storage_domains);
         let domains = network.reachable_heads(self)?;
         master.power_envelopes(self, &model, &domains);
-        let direct = self.gates_follow_withdrawals();
-        let cold_master = direct && feasible.is_none();
-        let energy = network.conserve_energy(self, &model, &master, &domains)?;
+        let tree = matches!(search, Search::Cold | Search::Improve(..));
+        let mut gates = Gates::new(self, &model, &master, &generation.operating.on, &domains)?;
+        let energy = network.conserve_energy(self, &model, &master, &mut gates, &domains)?;
         let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
-        value = value - network.constrain_economics(self, &model, &target_levels)?;
-        // Gate-movement costs are nonnegative and enter with the exact gate graph.
-        objective!(model, Max, value / OBJECTIVE_SCALE);
+        let (economics, river_on) = network.constrain_economics(self, &model, &target_levels)?;
+        value = value - economics;
+        objective!(model, Max, (value - gates.cost) / OBJECTIVE_SCALE);
         let add = |rows: Vec<super::energy::Row>| {
             for row in rows {
                 let sum = row
@@ -197,18 +193,21 @@ impl PreparedProblem<'_> {
             Search::Tighten(_, prior) => Some(prior),
             _ => None,
         };
-        let columns = master.command_columns(self);
+        let columns = master.command_columns(
+            self,
+            &gates,
+            energy.energy_scale,
+            &river_on,
+            reserve_columns,
+        );
         let searched = std::thread::scope(|scope| -> Result<_, Error> {
-            let mut dispatcher = super::search::Dispatcher::start(scope, dispatch, OBJECTIVE_SCALE);
+            let mut dispatcher =
+                super::search::Dispatcher::start(scope, dispatch, feasible, OBJECTIVE_SCALE);
             let mut last = f64::INFINITY;
             let mut relaxed = None;
             for _ in 0..30 {
                 // The tree continues these cuts, so leave it half of the time.
-                let limit = if cold_master {
-                    allowance / 2
-                } else {
-                    allowance
-                };
+                let limit = if tree { allowance / 2 } else { allowance };
                 if started.elapsed() >= limit {
                     break;
                 }
@@ -223,8 +222,8 @@ impl PreparedProblem<'_> {
                 if feasible.is_none_or(|value| bound >= value) {
                     early = Some(early.map_or(bound, |prior| prior.min(bound)));
                 }
-                if cold_master {
-                    dispatcher.secure(|| columns.controls(|v| solution.point[v.index()]));
+                if tree {
+                    dispatcher.secure(|| columns.candidate(|v| solution.point[v.index()]));
                 }
                 relaxed = Some(solution.point);
                 if rows.is_empty()
@@ -236,40 +235,43 @@ impl PreparedProblem<'_> {
                 last = bound;
                 add(rows);
             }
-            if cold_master && let (Some(point), Some(upper)) = (relaxed, early) {
-                let controls = columns.controls(|v| point[v.index()]);
-                let remaining = allowance.saturating_sub(started.elapsed());
-                let upper_bound = super::search::search(
-                    &model,
-                    energy,
-                    columns,
-                    controls,
-                    dispatcher,
-                    upper,
-                    remaining,
-                    max_relative_gap,
-                    OBJECTIVE_SCALE,
-                )?;
-                return Ok(Some(Relaxation {
-                    proposal: None,
-                    upper_bound,
-                    controls: None,
-                    coupled_upper_bound: None,
-                }));
+            if !tree {
+                return Ok(None);
             }
-            Ok(None)
+            let first = relaxed.map(|point| columns.candidate(|v| point[v.index()]));
+            let upper = early.unwrap_or(f64::INFINITY);
+            super::search::search(
+                &model,
+                energy,
+                columns,
+                first,
+                dispatcher,
+                upper,
+                allowance.saturating_sub(started.elapsed()),
+                max_relative_gap,
+                OBJECTIVE_SCALE,
+            )
+            .map(Some)
         })?;
-        if let Some(relaxation) = searched {
-            return Ok(relaxation);
+        if let Some(upper_bound) = searched {
+            if !upper_bound.is_finite() {
+                return Err(if started.elapsed() >= allowance {
+                    Error::TimeLimit
+                } else {
+                    Error::NoSolution("no plan satisfies the relaxation".into())
+                });
+            }
+            return Ok(Relaxation {
+                upper_bound,
+                coupled_upper_bound: None,
+            });
         }
         let remaining = allowance.saturating_sub(started.elapsed());
         if let (Some(upper_bound), Some(value)) = (early, feasible)
             && (remaining.is_zero() || relative_gap(upper_bound, value) <= max_relative_gap)
         {
             return Ok(Relaxation {
-                proposal: None,
                 upper_bound,
-                controls: None,
                 coupled_upper_bound: None,
             });
         }
@@ -278,7 +280,7 @@ impl PreparedProblem<'_> {
         }
         let mut solver = Scip::new();
         let mut solve = |time_limit| {
-            let options = solver_options(time_limit, cold_master, feasible, max_relative_gap);
+            let options = solver_options(time_limit, feasible, max_relative_gap);
             solver
                 .solve(&model, &options)
                 .map_err(|error| Error::Solver(error.to_string()))
@@ -292,16 +294,13 @@ impl PreparedProblem<'_> {
             upper_bound = Some(upper_bound.map_or(bound, |old| old.min(bound)));
         }
         let mut coupled_upper_bound = None;
-        let mut result = coarse;
-        let mut coupled_controls = None;
-        if !(cold_master && result.has_solution())
-            && allowance.saturating_sub(started.elapsed()).as_secs_f64() > 0.01
+        if allowance.saturating_sub(started.elapsed()).as_secs_f64() > 0.01
             && upper_bound
                 .is_none_or(|b| feasible.is_none_or(|v| relative_gap(b, v) > max_relative_gap))
         {
             let pressure = network.constrain_envelopes(self, &model, &domains)?;
-            let coupled_model = network.constrain(self, &model, &pressure, &target_levels)?;
-            objective!(model, Max, (value - coupled_model.cost) / OBJECTIVE_SCALE);
+            let gate_cost = network.constrain(self, &model, &pressure, &target_levels, &gates)?;
+            objective!(model, Max, (value - gate_cost) / OBJECTIVE_SCALE);
             let remaining = allowance.saturating_sub(started.elapsed());
             if remaining.as_secs_f64() > 0.01 {
                 let coupled = solve(remaining)?;
@@ -310,36 +309,12 @@ impl PreparedProblem<'_> {
                 if let Some(b) = coupled_upper_bound {
                     upper_bound = Some(upper_bound.map_or(b, |old| old.min(b)));
                 }
-                if coupled.has_solution()
-                    && coupled
-                        .objective()
-                        .is_some_and(|x| feasible.is_none_or(|v| x * OBJECTIVE_SCALE > v))
-                {
-                    result = coupled;
-                    coupled_controls = Some((coupled_model, pressure));
-                }
             }
         }
         let upper_bound = upper_bound
             .ok_or_else(|| Error::NoSolution("SCIP returned no finite objective bound".into()))?;
-        let gates_defined = feasible.is_some() || coupled_controls.is_some() || direct;
-        let controls = if gates_defined {
-            master.controls(self, search, &result, generation.reserve, coupled_controls)?
-        } else {
-            None
-        };
-        let proposal = cold_master.then(|| {
-            crate::optimization::proposal::summary(
-                &result,
-                allowance,
-                usize::from(controls.is_some()),
-                OBJECTIVE_SCALE,
-            )
-        });
         Ok(Relaxation {
-            proposal,
             upper_bound,
-            controls,
             coupled_upper_bound,
         })
     }

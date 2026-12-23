@@ -20,18 +20,21 @@
 mod curves;
 mod dual;
 mod energy;
+mod gates;
 mod hydraulics;
 mod intake;
 mod master;
 mod model;
 mod relaxation;
 mod search;
-pub(crate) use search::Purpose;
 mod surface;
+
+pub(crate) use master::Candidate;
+pub(crate) use search::Purpose;
 
 pub(crate) use relaxation::StorageDomains;
 
-use crate::{Controls, Error, Schedule};
+use crate::{Error, Schedule};
 use serde::{Deserialize, Serialize};
 
 /// A cold search needs a complete set of control decisions. A bound-only
@@ -101,9 +104,7 @@ pub struct BoundedSchedule {
 }
 
 pub(crate) struct Relaxation {
-    pub(crate) proposal: Option<crate::SearchStep>,
     pub(crate) upper_bound: f64,
-    pub(crate) controls: Option<Controls>,
     pub(crate) coupled_upper_bound: Option<f64>,
 }
 

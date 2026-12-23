@@ -2278,7 +2278,6 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         .unwrap();
     assert_eq!(interrupted.upper_bound, bound.upper_bound);
     assert!(interrupted.coupled_upper_bound.is_none());
-    assert!(interrupted.controls.is_none());
     // A first pass has no prior dual, even with a verified primal schedule.
     assert!(matches!(
         problem.solve_relaxation(

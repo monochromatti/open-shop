@@ -12,7 +12,7 @@ use model::{OBJECTIVE_SCALE, ProposalModel, Reference};
 use oximo::{ScipOptions, ScipPersistent, prelude::*};
 use std::time::Duration;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DiscreteControls {
     pub unit_on: Vec<Vec<bool>>,
     pub gate_position: Vec<Vec<usize>>,

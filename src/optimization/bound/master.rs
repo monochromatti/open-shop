@@ -1,10 +1,14 @@
 //! Bound-specific parts of the linear master: power envelopes over the
 //! reachable heads, water-plan candidate commands and control extraction.
 
-use super::{Search, curves, hydraulics};
+use super::{
+    curves,
+    gates::{Gates, Position},
+};
 use crate::{
-    Bounds, Controls, Error, PreparedProblem, optimization::master::Master,
-    reserves::ReserveVariables,
+    Bounds, Controls, Error, PreparedProblem,
+    optimization::{master::Master, proposal::DiscreteControls},
+    reserves::CapacityIds,
 };
 use oximo::prelude::*;
 
@@ -114,7 +118,14 @@ impl<'m> Master<'m> {
     }
 
     /// The columns that hold commands, detached from the model.
-    pub(super) fn command_columns(&self, problem: &PreparedProblem<'_>) -> CommandColumns {
+    pub(super) fn command_columns(
+        &self,
+        problem: &PreparedProblem<'_>,
+        gates: &Gates<'_>,
+        energy_scale: f64,
+        river_on: &[Vec<Expr<'_>>],
+        reserve: Option<CapacityIds>,
+    ) -> CommandColumns {
         let system = &problem.case().system;
         let (operating, mesh) = (&problem.data.operating, &problem.mesh);
         let nc = problem.case().prices.len();
@@ -161,158 +172,61 @@ impl<'m> Master<'m> {
                 })
                 .collect(),
             gate: operating.river_gate.clone(),
-            tunnel_opening: operating
-                .tunnels
+            outlets: problem
+                .routing
+                .outlets
                 .iter()
-                .map(|row| row.iter().map(|cell| cell.positions[0].opening).collect())
+                .enumerate()
+                .filter(|&(_, &r)| {
+                    use crate::RiverLaw::{GatedLevel, Level, Orifice};
+                    matches!(
+                        system.rivers[r].law,
+                        Orifice { .. } | Level { .. } | GatedLevel { .. }
+                    )
+                })
+                .map(|(k, &r)| {
+                    let river = &system.rivers[r];
+                    let source = system
+                        .reservoirs
+                        .iter()
+                        .position(|v| v.name == river.source)
+                        .unwrap();
+                    Outlet {
+                        river: r,
+                        law: river.law.clone(),
+                        level: system.reservoirs[source].level.clone(),
+                        storage: system.reservoirs[source].storage,
+                        steps: mesh
+                            .cells
+                            .iter()
+                            .map(|cell| {
+                                let t = cell.start;
+                                (
+                                    id(self.withdrawal[[k, t]].into()),
+                                    id(self.storage[[source, t]].into()),
+                                )
+                            })
+                            .collect(),
+                        flow_scale: self.flow_scale,
+                    }
+                })
                 .collect(),
+            positions: gates.positions.clone(),
+            throttles: throttles(problem, gates, self.flow_scale, energy_scale),
+            river_on: river_on
+                .iter()
+                .map(|row| row.iter().map(|&e| id(e)).collect())
+                .collect(),
+            reserve,
             classes: interchangeable_units(problem),
         }
     }
+}
 
-    /// Convert a master solution to commands held for each operating interval.
-    pub(super) fn controls(
-        &self,
-        problem: &PreparedProblem<'_>,
-        search: Search<'_>,
-        result: &SolverResult,
-        reserve: Option<ReserveVariables<'m>>,
-        coupled_controls: Option<(
-            hydraulics::CoupledNetwork<'m>,
-            hydraulics::PressureVariables<'m>,
-        )>,
-    ) -> Result<Option<Controls>, Error> {
-        let Some(best) = result.best() else {
-            return Ok(None);
-        };
-        let Self {
-            flow,
-            on,
-            withdrawal,
-            ..
-        } = self;
-        let flow_scale = self.flow_scale;
-        let system = &problem.case().system;
-        let (operating, mesh, routing) = (&problem.data.operating, &problem.mesh, &problem.routing);
-        let nc = problem.case().prices.len();
-        let mut controls = match search {
-            Search::Improve(schedule, _) => schedule.controls()?,
-            Search::Bound(..) | Search::Tighten(..) => return Ok(None),
-            Search::Cold => Controls {
-                head_guess: None,
-                reserve_capacity: None,
-                commitment: vec![vec![false; nc]; system.units.len()],
-                unit_flow: vec![vec![0.; nc]; system.units.len()],
-                river_opening: problem
-                    .data
-                    .operating
-                    .river_gate
-                    .iter()
-                    .map(|row| row.iter().map(|b| b.min).collect())
-                    .collect(),
-                tunnel_opening: problem
-                    .data
-                    .operating
-                    .tunnels
-                    .iter()
-                    .map(|row| row.iter().map(|cell| cell.positions[0].opening).collect())
-                    .collect(),
-            },
-        };
-        // A partial solution may still supply a useful dual bound. A
-        // missing primal value must never turn into a command to shut down.
-        let read = |expr: Expr<'_>| best.value(expr.var_id()?).filter(|v| v.is_finite());
-        for g in 0..system.units.len() {
-            for j in 0..nc {
-                let Some(on_value) = read(on[[g, j]].into()) else {
-                    return Ok(None);
-                };
-                let state = on_value > 0.5;
-                controls.commitment[g][j] = state;
-                controls.unit_flow[g][j] = if state {
-                    let limits = operating.units[g][j].flow;
-                    let duration = mesh.duration[j];
-                    let mut mean = 0.;
-                    for t in mesh.cells[j].clone() {
-                        let Some(q) = read(flow[[g, t]].into()) else {
-                            return Ok(None);
-                        };
-                        mean += q * flow_scale * (mesh.dt[t] / duration);
-                    }
-                    mean.clamp(limits.min, limits.max)
-                } else {
-                    0.
-                };
-            }
-        }
-        if coupled_controls.is_none() {
-            for (k, &r) in routing.outlets.iter().enumerate() {
-                if !matches!(system.rivers[r].law, crate::RiverLaw::Controlled) {
-                    continue;
-                }
-                for j in 0..nc {
-                    let net = operating.river_capacity[r][j] - operating.river_inflow[r][j];
-                    if net > 0. {
-                        let gate = operating.river_gate[r][j];
-                        let t = mesh.cells[j].start;
-                        let Some(q) = read(withdrawal[[k, t]].into()) else {
-                            return Ok(None);
-                        };
-                        controls.river_opening[r][j] =
-                            (q * flow_scale / net).clamp(gate.min, gate.max);
-                    }
-                }
-            }
-        }
-        if let Some((coupled, pressure)) = coupled_controls {
-            let evaluate = |expr: Expr<'_>| {
-                result
-                    .value_of(expr)
-                    .ok()
-                    .flatten()
-                    .filter(|v| v.is_finite())
-            };
-            let head = pressure
-                .node
-                .iter()
-                .map(|row| row.iter().map(|&h| evaluate(h)).collect())
-                .collect::<Option<Vec<Vec<_>>>>();
-            if let Some(head) = head {
-                controls.head_guess = Some(crate::HeadGuess {
-                    grid: mesh.grid.clone(),
-                    head,
-                });
-            }
-
-            for (e, row) in coupled.tunnel_opening.iter().enumerate() {
-                for (j, &expr) in row.iter().enumerate() {
-                    let Some(value) = evaluate(expr) else {
-                        return Ok(None);
-                    };
-                    controls.tunnel_opening[e][j] = operating.tunnels[e][j]
-                        .positions
-                        .iter()
-                        .map(|gate| value.clamp(gate.range.min, gate.range.max))
-                        .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
-                        .unwrap();
-                }
-            }
-            for (k, row) in coupled.outlet_opening.iter().enumerate() {
-                let river = routing.outlets[k];
-                for (j, &expr) in row.iter().enumerate() {
-                    let Some(value) = evaluate(expr) else {
-                        return Ok(None);
-                    };
-                    let bounds = operating.river_gate[river][j];
-                    controls.river_opening[river][j] = value.clamp(bounds.min, bounds.max);
-                }
-            }
-        }
-        controls.reserve_capacity = reserve.map(|reserve| {
-            crate::reserves::read_capacity(&reserve.ids(), |id| best.value(id).unwrap_or(f64::NAN))
-        });
-        Ok(Some(controls))
-    }
+/// Decisions to hold fixed and the commands from which dispatch starts.
+pub(crate) struct Candidate {
+    pub plan: DiscreteControls,
+    pub controls: Controls,
 }
 
 /// Where the commands of a schedule are found in a solution of the master.
@@ -325,16 +239,168 @@ pub(super) struct CommandColumns {
     /// River, interval, withdrawal column and gate opening per unit of it.
     release: Vec<(usize, usize, VarId, f64)>,
     gate: Vec<Vec<Bounds>>,
-    tunnel_opening: Vec<Vec<f64>>,
+    outlets: Vec<Outlet>,
+    /// Tunnel, interval, gate position.
+    positions: Vec<Vec<Vec<Position>>>,
+    throttles: Vec<Throttle>,
+    river_on: Vec<Vec<VarId>>,
+    reserve: Option<CapacityIds>,
     /// Interchangeable units, grouped by the pipe that feeds them.
     pub classes: Vec<Vec<Vec<usize>>>,
 }
 
+/// A gated outlet whose discharge depends on the reservoir level.
+#[derive(Clone)]
+struct Outlet {
+    river: usize,
+    law: crate::RiverLaw,
+    level: crate::StorageCurve,
+    storage: Bounds,
+    /// Withdrawal and storage columns at the start of each interval.
+    steps: Vec<(VarId, VarId)>,
+    flow_scale: f64,
+}
+
+impl Outlet {
+    /// Opening that releases the discharge of the master at its level. Every
+    /// law increases with the opening, so bisection encloses it.
+    fn opening(&self, j: usize, gate: Bounds, x: impl Fn(VarId) -> f64) -> f64 {
+        let (withdrawal, storage) = self.steps[j];
+        let target = x(withdrawal) * self.flow_scale;
+        let volume = self.storage.min + x(storage) * (self.storage.max - self.storage.min);
+        let head = self.level.trial_level(volume);
+        let flow = |a| self.law.trial_outlet_flow(head, a, 0., 0.);
+        let (mut low, mut high) = (gate.min, gate.max);
+        for _ in 0..40 {
+            let middle = 0.5 * (low + high);
+            if flow(middle) < target {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        0.5 * (low + high)
+    }
+}
+
+/// An adjustable tunnel gate. Its opening follows from discharge and loss.
+#[derive(Clone)]
+struct Throttle {
+    tunnel: usize,
+    interval: usize,
+    position: usize,
+    flow: VarId,
+    loss: VarId,
+    /// Openings and their resistance.
+    law: std::sync::Arc<Vec<(f64, f64)>>,
+    flow_scale: f64,
+    energy_scale: f64,
+}
+
+impl Throttle {
+    fn opening(&self, x: impl Fn(VarId) -> f64) -> f64 {
+        let flow = (x(self.flow) * self.flow_scale).abs();
+        // Without discharge any opening holds; the widest is listed last.
+        if flow < 1e-6 {
+            return self.law[self.law.len() - 1].0;
+        }
+        // loss = Q (h_a − h_b) = R(b) |Q|³
+        let resistance = x(self.loss) * self.energy_scale / flow.powi(3);
+        let distance = |r: f64| (r - resistance).abs();
+        self.law
+            .iter()
+            .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
+            .unwrap()
+            .0
+    }
+}
+
+fn throttles(
+    problem: &PreparedProblem<'_>,
+    gates: &Gates<'_>,
+    flow_scale: f64,
+    energy_scale: f64,
+) -> Vec<Throttle> {
+    /// Openings compared. Dispatch refines the nearest one.
+    const SAMPLES: u32 = 200;
+    let mut result = Vec::new();
+    for (e, steps) in gates.branches.iter().enumerate() {
+        let tunnel = &problem.case().system.tunnels[e];
+        let Some(range) = tunnel.continuous_opening else {
+            continue;
+        };
+        let law = (0..=SAMPLES)
+            .map(|i| {
+                let b = range.min + (range.max - range.min) * f64::from(i) / f64::from(SAMPLES);
+                (b, crate::operation::data::gate_resistance(tunnel, b))
+            })
+            .collect::<Vec<_>>();
+        let law = std::sync::Arc::new(law);
+        for (j, cell) in problem.mesh.cells.iter().enumerate() {
+            for branch in &steps[cell.start] {
+                let p = gates.positions[e][j][branch.position].range;
+                if let (Some(flow), Some(loss)) = (branch.flow.var_id(), branch.loss)
+                    && p.min < p.max
+                {
+                    result.push(Throttle {
+                        tunnel: e,
+                        interval: j,
+                        position: branch.position,
+                        flow,
+                        loss,
+                        law: std::sync::Arc::clone(&law),
+                        flow_scale,
+                        energy_scale,
+                    });
+                }
+            }
+        }
+    }
+    result
+}
+
 impl CommandColumns {
+    /// Every decision that a plan fixes.
+    pub fn decisions(&self) -> impl Iterator<Item = VarId> + '_ {
+        let positions = self.positions.iter().flatten().flatten();
+        self.on
+            .iter()
+            .flatten()
+            .copied()
+            .chain(positions.filter_map(|p| p.chosen))
+            .chain(self.river_on.iter().flatten().copied())
+    }
+
+    /// The plan at a point where every decision is integral.
+    pub fn plan(&self, x: impl Fn(VarId) -> f64) -> DiscreteControls {
+        let states = |rows: &[Vec<VarId>]| {
+            rows.iter()
+                .map(|row| row.iter().map(|&v| x(v) > 0.5).collect())
+                .collect()
+        };
+        DiscreteControls {
+            unit_on: states(&self.on),
+            gate_position: self
+                .positions
+                .iter()
+                .map(|row| row.iter().map(|cell| likeliest(cell, &x)).collect())
+                .collect(),
+            river_on: states(&self.river_on),
+        }
+    }
+
+    /// Decisions and commands nearest to a point of the master.
+    pub fn candidate(&self, x: impl Fn(VarId) -> f64) -> Candidate {
+        let controls = self.controls(&x);
+        let mut plan = self.plan(x);
+        plan.unit_on.clone_from(&controls.commitment);
+        Candidate { plan, controls }
+    }
+
     /// Commands from a point of the master. The number of running units
     /// among interchangeable ones is rounded, not each unit: a continuous
     /// solution shares a fraction of the same start between all of them.
-    pub fn controls(&self, x: impl Fn(VarId) -> f64) -> Controls {
+    fn controls(&self, x: impl Fn(VarId) -> f64) -> Controls {
         let nc = self.on.first().map_or(0, Vec::len);
         let mut commitment = vec![vec![false; nc]; self.on.len()];
         let mut unit_flow = vec![vec![0.; nc]; self.on.len()];
@@ -367,15 +433,49 @@ impl CommandColumns {
         for &(r, j, q, a) in &self.release {
             river_opening[r][j] = (x(q) * a).clamp(self.gate[r][j].min, self.gate[r][j].max);
         }
+        for outlet in &self.outlets {
+            let r = outlet.river;
+            for (j, opening) in river_opening[r].iter_mut().enumerate() {
+                *opening = outlet.opening(j, self.gate[r][j], &x);
+            }
+        }
+        let mut tunnel_opening: Vec<Vec<f64>> = self
+            .positions
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| {
+                        // The widest opening of an adjustable position.
+                        cell[likeliest(cell, &x)].range.max
+                    })
+                    .collect()
+            })
+            .collect();
+        for gate in &self.throttles {
+            if likeliest(&self.positions[gate.tunnel][gate.interval], &x) == gate.position {
+                tunnel_opening[gate.tunnel][gate.interval] = gate.opening(&x);
+            }
+        }
         Controls {
             head_guess: None,
-            reserve_capacity: None,
+            reserve_capacity: self
+                .reserve
+                .as_ref()
+                .map(|ids| crate::reserves::read_capacity(ids, &x)),
             commitment,
             unit_flow,
             river_opening,
-            tunnel_opening: self.tunnel_opening.clone(),
+            tunnel_opening,
         }
     }
+}
+
+/// The gate position with the largest weight.
+fn likeliest(cell: &[Position], x: impl Fn(VarId) -> f64) -> usize {
+    let weight = |k: usize| cell[k].chosen.map_or(1., &x);
+    (0..cell.len())
+        .max_by(|&a, &b| weight(a).total_cmp(&weight(b)))
+        .unwrap()
 }
 
 /// Sets of units that can trade places in every interval without changing

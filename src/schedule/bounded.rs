@@ -1,12 +1,12 @@
 //! Common-grid reconstruction, continuous recovery and acceptance of bounded plans.
 //! The integer model supplies an upper bound and candidate controls only.
 
-use crate::optimization::bound::Purpose;
+use crate::optimization::bound::{Candidate, Purpose};
 use crate::{
     BoundScope, BoundedSchedule, Controls, Error, ObjectiveBound, PreparedProblem, Schedule,
     SolveOptions, TimeAccuracy,
     deadline::Deadline,
-    optimization::bound::{Search, relative_gap},
+    optimization::bound::{Relaxation, Search, relative_gap},
 };
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -22,8 +22,6 @@ pub enum BoundedOutcome {
         upper_bound: f64,
         hydraulic_grid: Vec<f64>,
         transport_substeps: usize,
-        /// Whether the relaxation supplied commands for physical recovery.
-        controls_available: bool,
     },
 }
 
@@ -97,32 +95,104 @@ impl PreparedProblem<'_> {
         if remaining <= 0.01 {
             return Err(Error::TimeLimit);
         }
-        let mut relaxation = problem.solve_relaxation(
+        let (relaxation, found, _) = problem.search_plans(
             Search::Improve(&best, scope),
-            Duration::from_secs_f64(remaining / 2.),
+            options,
             0.,
-            &|_, _| None,
-        )?;
-        let mut budget = options.clone();
-        budget.time_limit -= started.elapsed().as_secs_f64();
-        if let Some(controls) = relaxation.controls.take()
-            && budget.time_limit > 0.01
-            && let Ok(trial) = problem.refine(&controls, &budget)
-            && trial.validation.feasible
-            && let Ok(controls) = trial.controls()
-            && let Some(mut physical) =
-                problem.verified_dispatch(&controls, &options.time_accuracy, deadline, &mut timings)
-            && physical.objective > best.objective
+            started,
+            &mut timings,
+        );
+        if let Some(found) = found
+            && found.objective > best.objective
         {
-            physical.solver_status = trial.solver_status;
-            physical.iterations = trial.iterations;
-            best = physical;
+            best = found;
         }
-        let bound = ObjectiveBound::new(&best, scope, &relaxation)?;
+        let bound = ObjectiveBound::new(&best, scope, &relaxation?)?;
         Ok(BoundedSchedule {
             schedule: best,
             bound,
         })
+    }
+
+    /// Search the plans of the case on this grid, with each one dispatched
+    /// and replayed. Returns the bound, the best verified schedule here and
+    /// the best one that needed a finer grid.
+    #[allow(clippy::type_complexity)]
+    fn search_plans(
+        &self,
+        search: Search<'_>,
+        options: &SolveOptions,
+        max_relative_gap: f64,
+        started: Instant,
+        timings: &mut BoundedTimings,
+    ) -> (
+        Result<Relaxation, Error>,
+        Option<Schedule>,
+        Option<Schedule>,
+    ) {
+        let deadline = Deadline::after(started, options.time_limit);
+        let allowance = Duration::from_secs_f64(options.time_limit);
+        let remaining = || allowance.saturating_sub(started.elapsed());
+        let accuracy = &options.time_accuracy;
+        let clock = Instant::now();
+        let before = timings.reconstruction + timings.replay + timings.dispatch;
+        // The search values every plan on the bound grid, on another thread.
+        let shared = Mutex::new((&mut *timings, None::<Schedule>, None::<Schedule>));
+        let dispatch = |candidate: &Candidate, purpose: Purpose| -> Option<f64> {
+            let controls = &candidate.controls;
+            let (times, best, adaptive) = &mut *shared.lock().unwrap();
+            let mut value: Option<f64> = None;
+            let mut consider = |c: &Controls, times: &mut BoundedTimings| {
+                if let Some(s) = self.verified_dispatch(c, accuracy, deadline, times) {
+                    times
+                        .first_verified
+                        .get_or_insert_with(|| started.elapsed());
+                    value = Some(value.map_or(s.objective, |v| v.max(s.objective)));
+                    if best.as_ref().is_none_or(|b| s.objective > b.objective) {
+                        *best = Some(s);
+                    }
+                }
+            };
+            let mut budget = options.clone();
+            budget.time_limit = remaining().as_secs_f64();
+            consider(controls, times);
+            if budget.time_limit <= 0.01 {
+                return value;
+            }
+            let clock = Instant::now();
+            let before = times.reconstruction + times.replay;
+            // A dispatch on a refined partition has no objective comparable
+            // with this bound. Only its projection onto the bound grid counts.
+            let trial = self.refine_until(controls, Some(&candidate.plan), &budget, &mut |plan| {
+                if let Ok(c) = plan.controls() {
+                    consider(&c, times);
+                }
+                purpose == Purpose::Secure && plan.validation.feasible
+            });
+            if let Ok(plan) = trial
+                && plan.validation.feasible
+            {
+                if let Ok(refined) = plan.controls() {
+                    consider(&refined, times);
+                }
+                if !(plan.grid == self.mesh.grid
+                    && plan.transport_substeps == self.routing.transport_substeps)
+                    && adaptive
+                        .as_ref()
+                        .is_none_or(|a| plan.objective > a.objective)
+                {
+                    *adaptive = Some(plan);
+                }
+            }
+            let verification = times.reconstruction + times.replay - before;
+            times.dispatch += clock.elapsed().saturating_sub(verification);
+            value
+        };
+        let relaxation = self.solve_relaxation(search, remaining(), max_relative_gap, &dispatch);
+        let (_, found, adaptive) = shared.into_inner().unwrap();
+        let dispatching = timings.reconstruction + timings.replay + timings.dispatch - before;
+        timings.bounding += clock.elapsed().saturating_sub(dispatching);
+        (relaxation, found, adaptive)
     }
 
     /// Start from the case-wide model, without restricting switching times
@@ -160,69 +230,19 @@ impl PreparedProblem<'_> {
                 .first_verified
                 .get_or_insert_with(|| started.elapsed());
         }
-        let clock = Instant::now();
         let search = match &incumbent {
             Some(plan) => Search::Improve(plan, BoundScope::Case),
             None => Search::Cold,
         };
-        let cold = incumbent.is_none();
-        let before = timings.reconstruction + timings.replay + timings.dispatch;
-        // The search values every plan on the bound grid, on another thread.
-        let shared = Mutex::new((&mut *timings, None::<Schedule>, None::<Schedule>));
-        let dispatch = |controls: &Controls, purpose: Purpose| -> Option<f64> {
-            let (times, best, adaptive) = &mut *shared.lock().unwrap();
-            let mut value: Option<f64> = None;
-            let mut consider = |c: &Controls, times: &mut BoundedTimings| {
-                if let Some(s) = problem.verified_dispatch(c, accuracy, deadline, times) {
-                    times
-                        .first_verified
-                        .get_or_insert_with(|| started.elapsed());
-                    value = Some(value.map_or(s.objective, |v| v.max(s.objective)));
-                    if best.as_ref().is_none_or(|b| s.objective > b.objective) {
-                        *best = Some(s);
-                    }
-                }
-            };
-            let mut budget = options.clone();
-            budget.time_limit = remaining().as_secs_f64();
-            consider(controls, times);
-            if budget.time_limit <= 0.01 {
-                return value;
-            }
-            let clock = Instant::now();
-            let before = times.reconstruction + times.replay;
-            // A dispatch on a refined partition has no objective comparable
-            // with this bound. Only its projection onto the bound grid counts.
-            let trial = problem.refine_until(controls, &budget, &mut |plan| {
-                if let Ok(c) = plan.controls() {
-                    consider(&c, times);
-                }
-                purpose == Purpose::Secure && plan.validation.feasible
-            });
-            if let Ok(plan) = trial
-                && plan.validation.feasible
-            {
-                if let Ok(refined) = plan.controls() {
-                    consider(&refined, times);
-                }
-                if !(plan.grid == problem.mesh.grid
-                    && plan.transport_substeps == problem.routing.transport_substeps)
-                    && adaptive
-                        .as_ref()
-                        .is_none_or(|a| plan.objective > a.objective)
-                {
-                    *adaptive = Some(plan);
-                }
-            }
-            let verification = times.reconstruction + times.replay - before;
-            times.dispatch += clock.elapsed().saturating_sub(verification);
-            value
-        };
-        let relaxation = problem.solve_relaxation(search, remaining(), max_relative_gap, &dispatch);
-        let (_, found, adaptive) = shared.into_inner().unwrap();
-        incumbent = incumbent.or(found);
-        let dispatching = timings.reconstruction + timings.replay + timings.dispatch - before;
-        timings.bounding += clock.elapsed().saturating_sub(dispatching);
+        let (relaxation, found, adaptive) =
+            problem.search_plans(search, options, max_relative_gap, started, timings);
+        if let Some(found) = found
+            && incumbent
+                .as_ref()
+                .is_none_or(|b| found.objective > b.objective)
+        {
+            incumbent = Some(found);
+        }
         if incumbent.is_none()
             && let Some(trial) = adaptive
             && remaining().as_secs_f64() > 0.01
@@ -237,7 +257,6 @@ impl PreparedProblem<'_> {
             }
         }
         let mut relaxation = relaxation?;
-        let controls_available = relaxation.controls.is_some();
         let on_bound_grid = |s: &Schedule| {
             s.grid == problem.mesh.grid
                 && s.transport_substeps == problem.routing.transport_substeps
@@ -246,77 +265,16 @@ impl PreparedProblem<'_> {
             on_bound_grid(s)
                 && relative_gap(relaxation.upper_bound, s.objective) <= max_relative_gap
         };
-        if let Some(controls) = relaxation.controls.take() {
-            // The integer search, adaptive dispatch and final replay all submit
-            // controls to the same physical test on the bound grid.
-            let mut consider = |c: &Controls, times: &mut BoundedTimings| {
-                if let Some(s) = problem.verified_dispatch(c, accuracy, deadline, times)
-                    && incumbent.as_ref().is_none_or(|b| s.objective > b.objective)
-                {
-                    times
-                        .first_verified
-                        .get_or_insert_with(|| started.elapsed());
-                    incumbent = Some(s);
-                }
-                incumbent.as_ref().is_some_and(meets_target)
-            };
-            let mut reached = consider(&controls, timings);
-            let mut budget = options.clone();
-            budget.time_limit = remaining().as_secs_f64();
-            if saved.is_none() && !reached && budget.time_limit > 0.01 {
-                let clock = Instant::now();
-                let before = timings.reconstruction + timings.replay;
-                // A dispatch on a refined partition may already meet the gap
-                // after projection. Never compare its own objective to this dual.
-                let trial = problem.refine_until(&controls, &budget, &mut |plan| {
-                    if on_bound_grid(plan) {
-                        return meets_target(plan);
-                    }
-                    reached = plan.controls().is_ok_and(|c| consider(&c, timings));
-                    reached
-                });
-                let verification = timings.reconstruction + timings.replay - before;
-                timings.dispatch += clock.elapsed().saturating_sub(verification);
-                let trial = trial.ok().filter(|s| !reached && s.validation.feasible);
-                if let Some(plan) = &trial
-                    && let Ok(refined) = plan.controls()
-                {
-                    consider(&refined, timings);
-                }
-                if let Some(trial) = trial
-                    && !on_bound_grid(&trial)
-                    && incumbent.is_none()
-                    && remaining().as_secs_f64() > 0.01
-                {
-                    // Try a fresh bound on the adaptive plan's common grid.
-                    // Keep the old dual on its own grid if that search fails.
-                    match self.solve_bounded_case(
-                        Some(&trial),
-                        options,
-                        max_relative_gap,
-                        started,
-                        timings,
-                    ) {
-                        Ok(outcome) => return Ok(outcome),
-                        Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => {
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-        }
         let Some(schedule) = incumbent else {
             return Ok(BoundedOutcome::Unverified {
                 upper_bound: relaxation.upper_bound,
                 hydraulic_grid: problem.mesh.grid.to_vec(),
                 transport_substeps: problem.routing.transport_substeps,
-                controls_available,
             });
         };
         // An integral master can still overestimate generation. With a
         // verified lower bound, resume bounding with the spatial model.
-        if cold
-            && !meets_target(&schedule)
+        if !meets_target(&schedule)
             && remaining().as_secs_f64() > 0.01
             && relaxation.coupled_upper_bound.is_none()
         {

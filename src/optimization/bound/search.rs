@@ -21,9 +21,9 @@
 
 use super::{
     energy::{EnergyRows, Store},
-    master::CommandColumns,
+    master::{Candidate, CommandColumns},
 };
-use crate::{Bounds, Controls, Error};
+use crate::{Bounds, Error, optimization::proposal::DiscreteControls};
 use oximo::{
     ScipOptions, ScipSetting,
     expr::extract_linear,
@@ -64,8 +64,6 @@ const CHORD_GAIN: f64 = 0.2;
 /// Rounds of cuts at one node before branching.
 const CUT_ROUNDS: usize = 4;
 
-type Plan = Vec<Vec<bool>>;
-
 /// What a dispatch is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
@@ -76,32 +74,34 @@ pub(crate) enum Purpose {
 }
 
 /// Value of a plan's verified schedule in currency.
-pub(crate) type Dispatch<'a> = dyn Fn(&Controls, Purpose) -> Option<f64> + Sync + 'a;
+pub(crate) type Dispatch<'a> = dyn Fn(&Candidate, Purpose) -> Option<f64> + Sync + 'a;
 
 /// Nonlinear dispatch on its own thread. Bounding and tree search submit
 /// plans and continue; values arrive when they are ready.
 pub(super) struct Dispatcher {
-    request: Sender<(Controls, Purpose)>,
+    request: Sender<(Candidate, Purpose)>,
     reply: Receiver<Option<f64>>,
-    submitted: HashSet<Plan>,
+    submitted: HashSet<DiscreteControls>,
     pending: usize,
     /// Best dispatched value, scaled as the master's objective.
     best: f64,
 }
 
 impl Dispatcher {
-    /// Dispatch until the returned handle is dropped.
+    /// Dispatch until the returned handle is dropped. A schedule already
+    /// known sets the first value to exceed.
     pub fn start<'scope, 'env>(
         scope: &'scope std::thread::Scope<'scope, 'env>,
         dispatch: &'env Dispatch<'env>,
+        known: Option<f64>,
         scale: f64,
     ) -> Self {
-        let (request, requests) = channel::<(Controls, Purpose)>();
+        let (request, requests) = channel::<(Candidate, Purpose)>();
         let (answer, reply) = channel();
         scope.spawn(move || {
-            for (controls, purpose) in requests {
+            for (candidate, purpose) in requests {
                 if answer
-                    .send(dispatch(&controls, purpose).map(|v| v / scale))
+                    .send(dispatch(&candidate, purpose).map(|v| v / scale))
                     .is_err()
                 {
                     break;
@@ -113,36 +113,36 @@ impl Dispatcher {
             reply,
             submitted: HashSet::new(),
             pending: 0,
-            best: f64::NEG_INFINITY,
+            best: known.map_or(f64::NEG_INFINITY, |v| v / scale),
         }
     }
 
     /// Try to obtain a first schedule from an unfinished relaxation. Its
     /// plan ignores laws not yet added, so it can be submitted again.
-    pub fn secure(&mut self, controls: impl FnOnce() -> Controls) {
+    pub fn secure(&mut self, candidate: impl FnOnce() -> Candidate) {
         self.collect();
         if self.pending == 0
             && self.best == f64::NEG_INFINITY
-            && self.request.send((controls(), Purpose::Secure)).is_ok()
+            && self.request.send((candidate(), Purpose::Secure)).is_ok()
         {
             self.pending += 1;
         }
     }
 
     /// Queue a plan, unless it was submitted before.
-    fn submit(&mut self, controls: Controls) {
-        if self.submitted.insert(controls.commitment.clone())
-            && self.request.send((controls, Purpose::Optimize)).is_ok()
+    fn submit(&mut self, candidate: Candidate) {
+        if self.submitted.insert(candidate.plan.clone())
+            && self.request.send((candidate, Purpose::Optimize)).is_ok()
         {
             self.pending += 1;
         }
     }
 
     /// Use an idle thread for a plan that need not be valued.
-    fn offer(&mut self, controls: impl FnOnce() -> Controls) {
+    fn offer(&mut self, candidate: impl FnOnce() -> Candidate) {
         self.collect();
         if self.pending == 0 {
-            self.submit(controls());
+            self.submit(candidate());
         }
     }
 
@@ -190,10 +190,18 @@ struct State {
     started: Instant,
 }
 
+/// The bound at which a search for the best value may stop.
+fn target(best: f64, gap: f64) -> f64 {
+    if best.is_finite() {
+        best + gap * best.abs()
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
 impl State {
     fn target(&self) -> f64 {
-        let best = self.dispatcher.best;
-        best + self.gap * best.abs()
+        target(self.dispatcher.best, self.gap)
     }
 
     /// Value of the energy a point stores beyond the law of one reservoir.
@@ -321,10 +329,8 @@ impl ScipConstraintHandler for Physics {
         }
         let integral = state
             .columns
-            .on
-            .iter()
-            .flatten()
-            .all(|&v| (x(v) - x(v).round()).abs() < 1e-6);
+            .decisions()
+            .all(|v| (x(v) - x(v).round()).abs() < 1e-6);
         if integral || state.node.1 <= CUT_ROUNDS {
             let rows = state.energy.violated(x, law_tolerance(state.gap));
             let mut added = !rows.is_empty();
@@ -376,9 +382,9 @@ impl ScipConstraintHandler for Physics {
             // Plans seen on the way are valued whether or not their node
             // still overstates the stored energy.
             if integral {
-                state.dispatcher.submit(state.columns.controls(x));
+                state.dispatcher.submit(state.columns.candidate(x));
             } else {
-                state.dispatcher.offer(|| state.columns.controls(x));
+                state.dispatcher.offer(|| state.columns.candidate(x));
             }
             let width = range.max - range.min;
             let at = x(store.volume).clamp(range.min + 0.2 * width, range.max - 0.2 * width);
@@ -404,24 +410,19 @@ impl ScipConstraintHandler for Physics {
             return Ok(ConshdlrResult::Branched);
         }
         if integral {
-            let plan: Plan = state
-                .columns
-                .on
-                .iter()
-                .map(|row| row.iter().map(|&v| x(v) > 0.5).collect())
-                .collect();
-            let mut controls = state.columns.controls(x);
-            controls.commitment.clone_from(&plan);
-            state.dispatcher.submit(controls);
+            let plan = state.columns.plan(x);
+            let mut candidate = state.columns.candidate(x);
+            candidate.controls.commitment.clone_from(&plan.unit_on);
+            candidate.plan = plan;
+            state.dispatcher.submit(candidate);
             state.removed = state.removed.max(bound);
             // Leave this plan and keep its neighbours: at least one state differs.
             let mut terms = Vec::new();
             let mut lower = 1.;
-            for (ids, on) in state.columns.on.iter().zip(&plan) {
-                for (&v, &on) in ids.iter().zip(on) {
-                    terms.push((v, if on { -1. } else { 1. }));
-                    lower -= f64::from(on);
-                }
+            for v in state.columns.decisions() {
+                let on = x(v) > 0.5;
+                terms.push((v, if on { -1. } else { 1. }));
+                lower -= f64::from(on);
             }
             // The bound covers this node's volumes only, so the plan stays
             // possible elsewhere in the tree.
@@ -431,7 +432,7 @@ impl ScipConstraintHandler for Physics {
             return Ok(ConshdlrResult::ConsAdded);
         }
         let columns = &state.columns;
-        state.dispatcher.offer(|| columns.controls(x));
+        state.dispatcher.offer(|| columns.candidate(x));
         Ok(ConshdlrResult::Feasible)
     }
 }
@@ -466,7 +467,7 @@ pub(super) fn search(
     model: &Model,
     energy: EnergyRows,
     columns: CommandColumns,
-    first: Controls,
+    first: Option<Candidate>,
     mut dispatcher: Dispatcher,
     upper: f64,
     allowance: Duration,
@@ -498,8 +499,14 @@ pub(super) fn search(
         (linear.coeffs.to_vec(), linear.constant)
     };
     // A first value decides whether any search is needed.
-    dispatcher.submit(first);
     dispatcher.finish()?;
+    let known = dispatcher.best;
+    if let Some(first) = first
+        && upper / scale > target(known, gap)
+    {
+        dispatcher.submit(first);
+        dispatcher.finish()?;
+    }
     let state = State {
         energy,
         columns,

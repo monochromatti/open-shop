@@ -19,6 +19,10 @@ impl<'a> ReserveVariables<'a> {
         self.total[direction][unit][interval]
     }
 
+    pub fn columns(&self) -> &CapacityIds {
+        &self.ids
+    }
+
     pub fn ids(self) -> CapacityIds {
         self.ids
     }

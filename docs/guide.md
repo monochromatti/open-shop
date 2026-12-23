@@ -265,9 +265,8 @@ without saving anything. Match on `report.outcome`.
   bound, even when `result.bound.relative_gap` exceeds the requested target.
   Verification concerns the physical schedule. Check the gap separately.
 - `BoundedOutcome::Unverified` gives the upper bound and its hydraulic grid
-  and transport resolution. If `controls_available` is true, the relaxation
-  supplied commands but no schedule passed verification within the search.
-  Neither outcome of this flag proves infeasibility.
+  and transport resolution. No schedule passed verification within the
+  search. This does not prove infeasibility.
 
 If an optional tightening pass times out before finding a finite dual bound,
 the search retains its earlier upper bound on the same grid. A change in
@@ -286,11 +285,13 @@ plan on the common grid. For affine outfall networks the cold search first
 looks for water plans with blocks of shared outfall commands. The solver chooses
 these commands without historical targets, then releases the shared-command
 constraints as time permits. Only plans that pass reconstruction and finer
-replay can be used with a bound. Without a verified water plan, branch and
-bound can still supply initial decisions. The compact model can recover
-controlled river openings from net withdrawals.
-Selectable tunnel positions and variable gates with nonlinear outlet laws
-require the spatial model to determine their commands.
+replay can be used with a bound.
+
+One search tree decides unit states, listed gate positions and river
+operating states, and dispatches each plan it finds. An existing plan sets
+the value to exceed. Adjustable gates need no decision of their own: the
+search chooses their discharge, and the opening follows from the discharge
+and the levels. Dispatch then optimizes the opening held in each interval.
 
 If the relaxed controls fail verification and time remains, continuous
 dispatch can restore feasibility and then optimize revenue with those discrete

@@ -74,12 +74,6 @@ pub(crate) struct Network<'a, 'm> {
     pub zero: Expr<'m>,
 }
 
-pub(crate) struct CoupledNetwork<'m> {
-    pub cost: Expr<'m>,
-    pub tunnel_opening: Vec<Vec<Expr<'m>>>,
-    pub outlet_opening: Vec<Vec<Expr<'m>>>,
-}
-
 pub(crate) struct PressureVariables<'m> {
     pub node: Vec<Vec<Expr<'m>>>,
     pub running_unit: Vec<Vec<Expr<'m>>>,
@@ -148,19 +142,16 @@ impl<'m> Network<'_, 'm> {
         model: &'m Model,
         pressure: &PressureVariables<'m>,
         target_levels: &[Vec<Expr<'m>>],
-    ) -> Result<CoupledNetwork<'m>, Error> {
+        gates: &super::gates::Gates<'m>,
+    ) -> Result<Expr<'m>, Error> {
         let head = &pressure.node;
         self.constrain_storage_means(problem, model, head)?;
-        let (tunnel_opening, gate_cost) = self.constrain_tunnels(problem, model, head)?;
+        let gate_cost = self.constrain_tunnels(problem, model, head, gates)?;
         self.constrain_units(problem, model, pressure)?;
-        let outlet_opening = self.constrain_rivers(problem, model, head)?;
+        self.constrain_rivers(problem, model, head)?;
         self.constrain_transfer(problem, model)?;
         self.constrain_operating_limits(problem, model, head, target_levels)?;
-        Ok(CoupledNetwork {
-            cost: gate_cost,
-            tunnel_opening,
-            outlet_opening,
-        })
+        Ok(gate_cost)
     }
 
     fn constrain_storage_means(
@@ -283,19 +274,10 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         head: &[Vec<Expr<'m>>],
-    ) -> Result<(Vec<Vec<Expr<'m>>>, Expr<'m>), Error> {
+        gates: &super::gates::Gates<'m>,
+    ) -> Result<Expr<'m>, Error> {
         let case = problem.case();
         let mesh = &problem.mesh;
-        let count: usize = problem
-            .data
-            .operating
-            .tunnels
-            .iter()
-            .flatten()
-            .filter(|interval| interval.positions.len() > 1)
-            .map(|interval| interval.positions.len())
-            .sum();
-        variable!(model, gate_choice[k in 0..count], Bin);
         let continuous: usize = problem
             .data
             .operating
@@ -308,15 +290,10 @@ impl<'m> Network<'_, 'm> {
         variable!(model, gate_b[k in 0..continuous]);
         variable!(model, gate_r[k in 0..continuous]);
         let next_continuous = std::cell::Cell::new(0);
-        let mut gate_on = Vec::new();
-        let mut openings = Vec::new();
-        let mut next = 0;
         let mut cost = self.zero;
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
             let (a, b) = problem.data.topology.tunnel_nodes[e];
             let tunnel = &case.system.tunnels[e];
-            let mut on = Vec::new();
-            let mut row = Vec::new();
             let mut previous = self.zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
             // A continuous open range has position b and resistance r with
             // the exact link R(b) = r: L / b = r, or L + G(b) = r.
@@ -350,11 +327,9 @@ impl<'m> Network<'_, 'm> {
                         resistance = resistance + r;
                     }
                 } else {
-                    let mut total = self.zero;
-                    for gate in &interval.positions {
-                        let w = gate_choice[[next]];
-                        next += 1;
-                        total = total + w;
+                    // The master holds the choice and its interlocks.
+                    for (gate, position) in interval.positions.iter().zip(&gates.positions[e][j]) {
+                        let w = model.variable_handle(position.chosen.unwrap());
                         let (b, r) = gate_law(gate)?;
                         opening = opening + w * b;
                         if gate.opening > 0. {
@@ -362,10 +337,7 @@ impl<'m> Network<'_, 'm> {
                             resistance = resistance + w * r;
                         }
                     }
-                    constraint!(model, total == 1.);
                 }
-                on.push(open);
-                row.push(opening);
                 if tunnel.gate_adjustment_cost > 0. {
                     cost = cost + (opening - previous).abs() * tunnel.gate_adjustment_cost;
                 }
@@ -384,17 +356,8 @@ impl<'m> Network<'_, 'm> {
                     );
                 }
             }
-            gate_on.push(on);
-            openings.push(row);
         }
-        problem.data.interlocks.constrain(
-            model,
-            self.unit_on,
-            &gate_on,
-            self.zero,
-            case.prices.len(),
-        );
-        Ok((openings, cost))
+        Ok(cost)
     }
 
     fn constrain_units(
@@ -686,7 +649,7 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         head: &[Vec<Expr<'m>>],
-    ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
+    ) -> Result<(), Error> {
         let s = &problem.case().system;
         let mesh = &problem.mesh;
         let outlets = &problem.routing.outlets;
@@ -776,13 +739,7 @@ impl<'m> Network<'_, 'm> {
                 );
             }
         }
-        Ok((0..outlets.len())
-            .map(|k| {
-                (0..problem.case().prices.len())
-                    .map(|j| outlet_gate[[k, j]].into())
-                    .collect()
-            })
-            .collect())
+        Ok(())
     }
 
     fn constrain_operating_limits(
@@ -913,7 +870,7 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         target_levels: &[Vec<Expr<'m>>],
-    ) -> Result<Expr<'m>, Error> {
+    ) -> Result<(Expr<'m>, Vec<Vec<Expr<'m>>>), Error> {
         let nc = problem.case().prices.len();
         let mesh = &problem.mesh;
         let s = &problem.case().system;
@@ -951,7 +908,7 @@ impl<'m> Network<'_, 'm> {
             &problem.observations.observed(self.columns, self.zero),
             self.zero,
         )?;
-        Ok(river_cost + target_cost)
+        Ok((river_cost + target_cost, on))
     }
 
     fn constrain_transfer(

@@ -22,12 +22,15 @@ impl PreparedProblem<'_> {
         controls: &crate::Controls,
         options: &SolveOptions,
     ) -> Result<Schedule, Error> {
-        self.refine_until(controls, options, &mut |_| false)
+        self.refine_until(controls, None, options, &mut |_| false)
     }
 
+    /// Improve dispatch from physical controls. With a `plan`, its decisions
+    /// stay fixed even if the controls need repair to reach them.
     pub(super) fn refine_until(
         &self,
         controls: &crate::Controls,
+        plan: Option<&DiscreteControls>,
         options: &SolveOptions,
         stop: &mut dyn FnMut(&Schedule) -> bool,
     ) -> Result<Schedule, Error> {
@@ -46,6 +49,13 @@ impl PreparedProblem<'_> {
                     deadline,
                 )?
                 .1
+            }
+            // Commands of a relaxation need not have a physical state.
+            Err(error)
+                if let Some(plan) = plan
+                    && (error.failed_attempt() || matches!(error, Error::Input(_))) =>
+            {
+                return self.dispatch_until(plan.clone(), None, options, deadline, stop);
             }
             Err(error) => return Err(error),
         };
@@ -71,7 +81,7 @@ impl PreparedProblem<'_> {
             return Ok(physical);
         }
         let refined = self.dispatch_until(
-            start.controls.clone(),
+            plan.unwrap_or(&start.controls).clone(),
             Some(&start),
             &budget,
             deadline,
@@ -133,6 +143,8 @@ impl PreparedProblem<'_> {
         let mut best: Option<Schedule> = None;
         let mut last = None;
         let mut revenue_optimized = false;
+        // Time steps and limit excess when no local change could restore it.
+        let mut unrestored: Option<(usize, f64)> = None;
         let outcome = (|| loop {
             deadline.check()?;
             let problem = mesh.as_ref().unwrap_or(self);
@@ -191,6 +203,23 @@ impl PreparedProblem<'_> {
                 || result.validation.pressure_balance > 100. * tolerance
             {
                 return Ok(best.take().unwrap_or(result));
+            }
+            if restoring
+                && !result.validation.feasible
+                && result.solver_status == Some(nlp::SolverStatus::LocalInfeasibility)
+            {
+                // An excess caused by the time steps falls at least linearly
+                // with them. Halving steps leaves `2 e' − e` of any other
+                // excess, which no finer partition can remove.
+                let excess = result.validation.operating_limits;
+                let steps = problem.mesh.dt.len();
+                match unrestored {
+                    Some((before, _)) if steps < 2 * before => {}
+                    Some((_, before)) if 2. * excess - before > tolerance => {
+                        return Ok(best.take().unwrap_or(result));
+                    }
+                    _ => unrestored = Some((steps, excess)),
+                }
             }
             if !result.validation.feasible
                 && !restoring
