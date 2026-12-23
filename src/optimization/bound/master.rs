@@ -9,6 +9,7 @@ use super::{
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Bounds, Controls, Error, PreparedProblem,
+    operation::data::opening_at,
     optimization::{master::Master, start::DiscreteControls},
     reserves::CapacityIds,
 };
@@ -347,8 +348,8 @@ struct Throttle {
     position: usize,
     flow: VarId,
     loss: VarId,
-    /// Openings and their resistance.
-    law: std::sync::Arc<Vec<(f64, f64)>>,
+    law: std::sync::Arc<crate::Tunnel>,
+    range: Bounds,
     flow_scale: f64,
     energy_scale: f64,
 }
@@ -356,18 +357,13 @@ struct Throttle {
 impl Throttle {
     fn opening(&self, x: impl Fn(VarId) -> f64) -> f64 {
         let flow = (x(self.flow) * self.flow_scale).abs();
-        // Without discharge any opening holds; the widest is listed last.
+        // Without discharge any opening holds.
         if flow < PHYSICAL * self.flow_scale {
-            return self.law[self.law.len() - 1].0;
+            return self.range.max;
         }
         // loss = Q (h_a − h_b) = R(b) |Q|³
         let resistance = x(self.loss) * self.energy_scale / flow.powi(3);
-        let distance = |r: f64| (r - resistance).abs();
-        self.law
-            .iter()
-            .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
-            .unwrap()
-            .0
+        opening_at(&self.law, self.range, resistance)
     }
 }
 
@@ -377,21 +373,9 @@ fn throttles(
     flow_scale: f64,
     energy_scale: f64,
 ) -> Vec<Throttle> {
-    /// Openings compared. Dispatch refines the nearest one.
-    const SAMPLES: u32 = 200;
     let mut result = Vec::new();
     for (e, steps) in gates.branches.iter().enumerate() {
-        let tunnel = &problem.case().system.tunnels[e];
-        let Some(range) = tunnel.continuous_opening else {
-            continue;
-        };
-        let law = (0..=SAMPLES)
-            .map(|i| {
-                let b = range.min + (range.max - range.min) * f64::from(i) / f64::from(SAMPLES);
-                (b, crate::operation::data::gate_resistance(tunnel, b))
-            })
-            .collect::<Vec<_>>();
-        let law = std::sync::Arc::new(law);
+        let law = std::sync::Arc::new(problem.case().system.tunnels[e].clone());
         for (j, cell) in problem.mesh.cells.iter().enumerate() {
             for branch in &steps[cell.start] {
                 let p = gates.positions[e][j][branch.position].range;
@@ -405,6 +389,7 @@ fn throttles(
                         flow,
                         loss,
                         law: std::sync::Arc::clone(&law),
+                        range: p,
                         flow_scale,
                         energy_scale,
                     });

@@ -77,14 +77,62 @@ pub(super) struct Continuous {
 
 /// `lower ≤ Σ terms ≤ upper`. Subtracting a constant can round two limits
 /// to one value, so an equality is marked as such.
-struct Row {
-    terms: Vec<(usize, f64)>,
-    lower: f64,
-    upper: f64,
+#[derive(Clone)]
+pub(super) struct Row {
+    pub terms: Vec<(usize, f64)>,
+    pub lower: f64,
+    pub upper: f64,
     equality: bool,
 }
 
 impl Row {
+    /// `0 = 0`, to which terms can be added.
+    pub fn zero() -> Self {
+        Self {
+            terms: vec![],
+            lower: 0.,
+            upper: 0.,
+            equality: true,
+        }
+    }
+
+    /// `factor · Σ terms ≤ factor · value`, from `Σ terms = value`.
+    pub fn at_most(mut self, factor: f64) -> Self {
+        for (_, a) in &mut self.terms {
+            *a *= factor;
+        }
+        self.upper *= factor;
+        (self.lower, self.equality) = (f64::NEG_INFINITY, false);
+        self
+    }
+
+    /// `Σ terms − upper` at a point.
+    pub fn excess(&self, point: &[f64]) -> f64 {
+        self.terms.iter().map(|&(j, a)| a * point[j]).sum::<f64>() - self.upper
+    }
+
+    /// Give each column a single term.
+    fn merge(&mut self) {
+        self.terms.sort_unstable_by_key(|&(j, _)| j);
+        self.terms.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                kept.1 += next.1;
+            }
+            same
+        });
+    }
+
+    /// Add `factor (expression − reference)` to the terms.
+    pub fn add_change(&mut self, factor: f64, expression: &LinearTerms<'_>, reference: f64) {
+        let terms = expression.coeffs.iter();
+        self.terms
+            .extend(terms.map(|&(v, a)| (v.index(), a * factor)));
+        let constant = factor * (reference - expression.constant);
+        self.lower += constant;
+        self.upper += constant;
+    }
+
     /// Least and greatest value of one term.
     fn ends(&(j, a): &(usize, f64), lb: &[f64], ub: &[f64]) -> (f64, f64) {
         let (p, q) = (a * lb[j], a * ub[j]);
@@ -95,23 +143,6 @@ impl Row {
     fn range(&self, lb: &[f64], ub: &[f64]) -> (f64, f64) {
         let ends = self.terms.iter().map(|term| Self::ends(term, lb, ub));
         ends.fold((0., 0.), |(least, most), (l, u)| (least + l, most + u))
-    }
-}
-
-/// `Σ terms = value`.
-#[derive(Default)]
-pub(super) struct Equation {
-    pub terms: Vec<(usize, f64)>,
-    pub value: f64,
-}
-
-impl Equation {
-    /// Add `factor (expression − reference)` to the left side.
-    pub fn add_change(&mut self, factor: f64, expression: &LinearTerms<'_>, reference: f64) {
-        let terms = expression.coeffs.iter();
-        self.terms
-            .extend(terms.map(|&(v, a)| (v.index(), a * factor)));
-        self.value += factor * (reference - expression.constant);
     }
 }
 
@@ -365,8 +396,8 @@ impl Program {
         consistent
     }
 
-    /// Add equations and the columns that only they contain.
-    pub fn impose(&mut self, columns: &[Bounds], equations: Vec<Equation>) {
+    /// Add rows and the columns that only they contain.
+    pub fn impose(&mut self, columns: &[Bounds], added: &[Row]) {
         let mut rows = std::mem::take(&mut self.rows.rows);
         let mut whole = std::mem::take(&mut self.rows.whole);
         for range in columns {
@@ -375,12 +406,11 @@ impl Program {
             self.ub.push(range.max);
             whole.push(false);
         }
-        rows.extend(equations.into_iter().map(|e| Row {
-            terms: e.terms,
-            lower: e.value,
-            upper: e.value,
-            equality: true,
-        }));
+        for row in added {
+            let mut row = row.clone();
+            row.merge();
+            rows.push(row);
+        }
         self.work = Propagation::new(rows.len());
         self.rows = Rows::new(rows, whole);
     }

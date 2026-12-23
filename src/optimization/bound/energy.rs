@@ -915,7 +915,7 @@ impl<'m> Network<'_, 'm> {
 }
 
 /// Whether the friction law links the heads at both ends of a tunnel.
-pub(super) fn joined(problem: &PreparedProblem<'_>, e: usize) -> bool {
+fn joined(problem: &PreparedProblem<'_>, e: usize) -> bool {
     let tunnel = &problem.case().system.tunnels[e];
     problem.data.topology.tunnel_outfalls[e].is_none()
         && tunnel.source_mouth.is_none()

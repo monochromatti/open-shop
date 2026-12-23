@@ -1427,21 +1427,30 @@ The first plans come from the program itself, but its rows must hold for
 every schedule and so leave the flow $Q$ of a tunnel a range at given heads
 $h_a$ and $h_b$. Over many days a plan could then count on water that never
 arrives, or fill a reservoir that spills. We therefore simulate the controls
-of the plan nearest to the continuous solution. The simulated flows
-$Q^circle.small$ and heads $h^circle.small$ satisfy
-$R Q abs(Q) = h_a - h_b$, and for the changes from them we add
+of the plan nearest to the continuous solution and write the law
+$R Q abs(Q) = D(h_a, h_b)$ near the simulated heads $h^circle.small$. The
+driving head $D$ is $h_a - h_b$ in a tunnel without mouths. Let
+$D^circle.small$ be its simulated value and $Q^circle.small$ the flow that it
+drives through resistance $R$. The residual for the changes is
 
-$ S (Q - Q^circle.small) = (h_a - h_a^circle.small) - (h_b - h_b^circle.small),
+$ r(R) = D - D^circle.small - S (Q - Q^circle.small),
   quad S = (ell(Q^circle.small + rho) - ell(Q^circle.small - rho)) / (2 rho),
-  quad ell(q) = R q abs(q). $
+  quad ell(q) = R q abs(q), $
 
-The level of a reservoir changes with its volume along the tangent of the
-level curve, and the head of a junction is a free column. The mean slope $S$
-over flows within $rho$, a tenth of the largest flow, equals the tangent away
-from rest. At rest the tangent is zero and would not limit the flow. These
-equations are approximate. They guide the completion of a plan only and never
-enter the bound. Tunnels with a choice of gate position, an adjustable gate
-or a mouth keep the rows of the master.
+with $D$ linear in the heads. The level of a reservoir changes with its volume
+along the tangent of the level curve, and the head of a junction is a free
+column. The mean slope $S$ over flows within $rho$, a tenth of the largest
+flow, equals the tangent away from rest. At rest the tangent is zero and would
+not limit the flow. A tunnel without a gate decision has $r(R) = 0$. In
+general, let $w = 1$ where a gate position is chosen, $sigma$ be the sign of
+$D^circle.small$, and $M$ exceed the residual of a position without flow. The
+widest and narrowest openings then give
+
+$ sigma r(R_min) >= -M (1 - w), quad sigma r(R_max) <= M (1 - w). $
+
+The plan thus chooses the flow through an adjustable gate, and the opening $b$
+follows from $R(b) = D \/ (Q abs(Q))$. These rows are approximate. They guide
+the completion of a plan only and never enter the bound.
 
 To complete a plan we fix the decisions in turn,
 those closest to a whole value first, and tighten the ranges after each. A

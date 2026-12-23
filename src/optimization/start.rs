@@ -22,6 +22,8 @@ pub(crate) struct StartingPoint {
     pub tunnel_flow: Vec<Vec<f64>>,
     pub river_withdrawal: Vec<Vec<f64>>,
     pub river_opening: Vec<Vec<f64>>,
+    /// Tunnel by operating interval.
+    pub tunnel_opening: Vec<Vec<f64>>,
     pub head: Vec<Vec<f64>>,
     pub reserve_capacity: Option<crate::ReserveCapacity>,
 }
@@ -100,7 +102,8 @@ impl StartingPoint {
                     row.iter()
                         .enumerate()
                         .map(|(t, interval)| {
-                            interval.positions[self.controls.gate_position[e][t]].opening
+                            let range = interval.positions[self.controls.gate_position[e][t]].range;
+                            self.tunnel_opening[e][t].clamp(range.min, range.max)
                         })
                         .collect()
                 })
@@ -162,6 +165,7 @@ impl StartingPoint {
             tunnel_flow: result.tunnel_flow.clone(),
             river_withdrawal: result.river_withdrawal.clone(),
             river_opening: result.river_opening.clone(),
+            tunnel_opening: physical_controls.tunnel_opening,
             head: result.head.clone(),
             reserve_capacity: physical_controls.reserve_capacity,
         })
@@ -179,6 +183,7 @@ impl StartingPoint {
             time: time.clone(),
             transport_substeps: self.transport_substeps,
             controls: self.controls.clone(),
+            tunnel_opening: self.tunnel_opening.clone(),
             storage: self
                 .storage
                 .iter()
@@ -221,5 +226,61 @@ impl StartingPoint {
                 .collect::<Result<Vec<_>, _>>()?,
             reserve_capacity: self.reserve_capacity.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Bounds, HydroSystem, PreparedProblem, Reservoir, ScheduleCase, StorageCurve};
+
+    #[test]
+    fn a_starting_point_keeps_the_openings_of_adjustable_gates() {
+        let lake = |name: &str, elevation: f64| Reservoir {
+            name: name.into(),
+            storage: Bounds::new(0., 1e6),
+            initial_storage: 5e5,
+            level: StorageCurve::Polynomial {
+                reference_volume: 0.,
+                elevation,
+                slope: 0.,
+                curvature: 0.,
+            },
+            water_value: 0.,
+            operation: Default::default(),
+        };
+        let mut tunnel = crate::Tunnel::new("Link", "Upper", "Lower", 10., 5.);
+        tunnel.continuous_opening = Some(Bounds::new(0.2, 1.));
+        let case = ScheduleCase {
+            system: HydroSystem {
+                reservoirs: vec![lake("Upper", 100.), lake("Lower", 20.)],
+                tunnels: vec![tunnel],
+                ..Default::default()
+            },
+            grid: vec![0., 1., 2.],
+            prices: vec![0.; 2],
+            transport_substeps: 1,
+            terminal_values: vec![],
+            soft_constraints: vec![],
+            reserve_groups: vec![],
+            flow_requirements: vec![],
+            operations: vec![],
+            inflows: Default::default(),
+            commitment: Default::default(),
+        };
+        let problem = PreparedProblem::new(&case).unwrap();
+        let opening = vec![vec![0.3, 0.75]];
+        let controls = crate::Controls {
+            head_guess: None,
+            reserve_capacity: None,
+            commitment: vec![],
+            unit_flow: vec![],
+            river_opening: vec![],
+            tunnel_opening: opening.clone(),
+        };
+        let schedule = problem.reconstruct(&controls).unwrap();
+        let start = StartingPoint::from_schedule(&problem, &schedule).unwrap();
+        let controls = start.physical_controls(&problem).unwrap();
+        assert_eq!(controls.tunnel_opening, opening);
     }
 }

@@ -3,65 +3,140 @@
 //! The rows of the master must hold for every schedule, so they allow a range
 //! of tunnel flows at given levels. A plan chosen in that range can count on
 //! water that never arrives, or fill a lake that then spills. The simulation
-//! of a plan's controls gives flows `Q°` and heads `h°` that satisfy the law
-//! `R Q|Q| = h_a − h_b`. For the changes from it,
+//! of a plan's controls gives heads `h°` that the plan will nearly have.
 //!
 //! ```text
-//!   tunnel    S (Q − Q°) = (h_a − h_a°) − (h_b − h_b°)
-//!             S = R [ q|q| ] from Q° − ρ to Q° + ρ, over 2ρ
-//!   lake      h − h° = L′(V°) (V̄ − V°),    L(V°) = h°
-//!   junction  h − h° is a column of its own
-//!   outside   h − h° = 0
+//!   law        R q|q| = D(h_a, h_b),       D = h_a − h_b without mouths
+//!   reference  R q°|q°| = D° = D(h_a°, h_b°)
+//!   drive      D − D° = ∂D/∂h_a (h_a − h_a°) + ∂D/∂h_b (h_b − h_b°)
+//!   residual   r(R) = (D − D°) − S (q − q°)
+//!              S = R [ q|q| ] from q° − ρ to q° + ρ, over 2ρ
 //! ```
 //!
-//! `S` is the mean slope of the loss over the flows within `ρ` of `Q°`. The
-//! slope at `Q°` alone is zero in a tunnel at rest and would not limit its
-//! flow. The equations are approximate. They guide the choice of a plan and
-//! never enter the bound.
+//! `S` is the mean slope of the loss over the flows within `ρ` of `q°`. The
+//! slope at `q°` alone is zero in a tunnel at rest and would not limit its
+//! flow. The gate decides which resistances are possible. With `σ` the sign of
+//! `D°` and `w = 1` where a position is chosen,
+//!
+//! ```text
+//!   no choice          r(R) = 0
+//!   widest opening     σ r(R_min) ≥ −M (1 − w)      the least loss
+//!   narrowest opening  σ r(R_max) ≤  M (1 − w)      the greatest loss
+//! ```
+//!
+//! where `M` exceeds the residual of a position that carries no water. The
+//! changes of the heads are
+//!
+//! ```text
+//!   lake      h − h° = L′(V°) (V̄ − V°),    L(V°) = h°
+//!   junction  a column of its own
+//!   outside   0
+//! ```
+//!
+//! The opening `b` of an adjustable gate follows from the plan's flow and heads,
+//! `R(b) = D / (q|q|)`.
+//!
+//! The rows are approximate. They guide the choice of a plan and never enter
+//! the bound.
 
 use super::{
-    dual::Equation,
-    energy::joined,
+    dual::Row,
     gates::{Branch, Gates},
     hydraulics::Network,
 };
 use crate::{
-    Bounds, Error, PreparedProblem, Schedule, StorageCurve,
+    Bounds, Error, PreparedProblem, Schedule, ScheduleCase, StorageCurve,
+    hydraulics::physics::mouth_drive,
     numerics::{accuracy::SHARE, time_grid::TimeDiscretization},
+    operation::data::opening_at,
 };
 use oximo::{
     expr::{LinearTerms, extract_linear},
     prelude::*,
 };
 
-/// Linear equations for the changes from a trajectory.
-pub(super) struct Linearization {
-    /// Ranges of the columns that the equations add to the master's.
+/// Linear rows for the changes from a trajectory.
+pub(super) struct Linearization<'p> {
+    /// Ranges of the columns that the rows add to the master's.
     pub columns: Vec<Bounds>,
-    pub equations: Vec<Equation>,
+    pub rows: Vec<Row>,
+    case: &'p ScheduleCase,
+    throttled: Vec<Throttled>,
 }
 
-/// Tunnels whose flow follows from the heads at their ends, with the columns
-/// of the master in their laws.
+impl Linearization<'_> {
+    /// Set the adjustable gates to the flows and heads at a point of the
+    /// extended program.
+    pub fn set_openings(&self, point: &[f64], opening: &mut [Vec<f64>]) {
+        for gate in &self.throttled {
+            let (e, j) = (gate.tunnel, gate.interval);
+            let chosen = gate.chosen.is_none_or(|w| point[w.index()] > 0.5);
+            if chosen {
+                let terms = gate.flow.coeffs.iter();
+                let q = gate.flow.constant + terms.map(|&(v, a)| a * point[v.index()]).sum::<f64>();
+                let drive = gate.drive.reference + gate.drive.change.excess(point);
+                let resistance = if q * drive > 0. {
+                    drive / (q * q.abs())
+                } else {
+                    // Only the least flow comes near a flow against the drive.
+                    f64::INFINITY
+                };
+                opening[e][j] = opening_at(&self.case.system.tunnels[e], gate.range, resistance);
+            }
+        }
+    }
+}
+
+/// An adjustable gate in one operating interval.
+struct Throttled {
+    tunnel: usize,
+    interval: usize,
+    chosen: Option<VarId>,
+    range: Bounds,
+    flow: LinearTerms<'static>,
+    drive: Drive,
+}
+
+/// The driving head `D` of a tunnel.
+struct Drive {
+    /// `D°`
+    reference: f64,
+    /// `D − D° = 0`
+    change: Row,
+    /// Largest `|D − D°|` at reachable heads.
+    largest: f64,
+}
+
+/// The laws of all open gate positions, with the columns of the master in them.
 pub(super) struct TunnelLaws<'p> {
     problem: &'p PreparedProblem<'p>,
     /// Reachable heads by hydraulic step and node.
     heads: &'p [Vec<Bounds>],
     /// Mean volume by reservoir and hydraulic step.
     volume: Vec<Vec<LinearTerms<'static>>>,
-    links: Vec<Link>,
+    passages: Vec<Passage>,
     /// Number of columns in the master.
     columns: usize,
 }
 
 /// One tunnel at one gate position over one hydraulic step.
-struct Link {
+struct Passage {
     tunnel: usize,
     t: usize,
     flow: LinearTerms<'static>,
-    resistance: f64,
-    /// Distance `ρ` over which the slope of the loss is averaged.
+    /// `w`, absent when the gate has no choice.
+    chosen: Option<VarId>,
+    /// Least and greatest `R`, at the widest and the narrowest opening.
+    resistance: Bounds,
+    /// Openings of an adjustable gate, at the first step of an interval.
+    adjustable: Option<Bounds>,
+    /// `ρ`
     reach: f64,
+}
+
+/// The flow at which the loss `R q|q|` equals `drive`.
+fn flow_at(resistance: f64, drive: f64) -> f64 {
+    drive.signum() * (drive.abs() / resistance).sqrt()
 }
 
 /// `S`, the mean slope of `R q|q|` over flows within `reach` of `q`.
@@ -89,27 +164,28 @@ impl<'p> TunnelLaws<'p> {
         let volume = (0..problem.case().system.reservoirs.len())
             .map(|r| (0..problem.mesh.dt.len()).map(mean(r)).collect())
             .collect::<Option<_>>()?;
-        let link = |tunnel: usize, t: usize, branch: &Branch<'_>| {
-            Some(Link {
+        let passage = |tunnel: usize, t: usize, branch: &Branch<'_>| {
+            let interval = problem.mesh.interval[t];
+            let first = problem.mesh.cells[interval].start == t;
+            let opening = gates.positions[tunnel][interval][branch.position].range;
+            Some(Passage {
                 tunnel,
                 t,
                 flow: terms(branch.flow * branch.flow_scale)?,
-                resistance: branch.resistance,
+                chosen: branch.chosen,
+                resistance: Bounds::new(branch.resistance, branch.resistance_max),
+                adjustable: (first && opening.min < opening.max).then_some(opening),
                 reach: SHARE * branch.range.min.abs().max(branch.range.max.abs()),
             })
         };
-        let mut links = Vec::new();
-        for (e, row) in gates.branches.iter().enumerate() {
-            for (t, branches) in row.iter().enumerate() {
-                // An adjustable or closed gate leaves the heads independent.
-                if let [branch] = branches.as_slice()
-                    && joined(problem, e)
-                    && branch.chosen.is_none()
-                    && branch.resistance == branch.resistance_max
-                    && branch.resistance > 0.
-                    && branch.range.max > branch.range.min
-                {
-                    links.push(link(e, t, branch)?);
+        let mut passages = Vec::new();
+        for (e, steps) in gates.branches.iter().enumerate() {
+            for (t, branches) in steps.iter().enumerate() {
+                for branch in branches {
+                    // An ideal link carries any flow.
+                    if branch.resistance > 0. && branch.range.max > branch.range.min {
+                        passages.push(passage(e, t, branch)?);
+                    }
                 }
             }
         }
@@ -117,31 +193,84 @@ impl<'p> TunnelLaws<'p> {
             problem,
             heads,
             volume,
-            links,
+            passages,
             columns: model.resolved_variables().len(),
         })
     }
 
     /// The laws near a simulated trajectory.
-    pub fn near(&self, trajectory: &Schedule) -> Result<Linearization, Error> {
-        let time = &trajectory.time;
-        let head = self.step_means(&trajectory.head, |n| time.node(n))?;
-        let flow = self.step_means(&trajectory.tunnel_flow, |e| time.tunnel(e))?;
-        let equation = |link: &Link| {
-            let (e, t) = (link.tunnel, link.t);
-            let (a, b) = self.problem.data.topology.tunnel_nodes[e];
-            let slope = mean_slope(link.resistance, flow[e][t], link.reach);
-            // S (Q − Q°) − (h_a − h_a°) + (h_b − h_b°) = 0
-            let mut law = Equation::default();
-            law.add_change(slope, &link.flow, flow[e][t]);
-            self.add_head_change(&mut law, -1., a, t, head[a][t]);
-            self.add_head_change(&mut law, 1., b, t, head[b][t]);
-            law
-        };
+    pub fn near(&self, trajectory: &Schedule) -> Result<Linearization<'p>, Error> {
+        let problem = self.problem;
+        let head = self.step_means(&trajectory.head, |n| trajectory.time.node(n))?;
+        let mut rows = Vec::new();
+        let mut throttled = Vec::new();
+        for passage in &self.passages {
+            let (widest, narrowest) = (passage.resistance.min, passage.resistance.max);
+            if widest == narrowest && passage.chosen.is_none() {
+                rows.push(self.residual(passage, widest, &head).0);
+                continue;
+            }
+            for (resistance, side) in [(widest, -1.), (narrowest, 1.)] {
+                let (residual, sign, most) = self.residual(passage, resistance, &head);
+                // side σ r + M w ≤ M
+                let mut row = residual.at_most(side * sign);
+                if let Some(w) = passage.chosen {
+                    row.terms.push((w.index(), most));
+                    row.upper += most;
+                }
+                rows.push(row);
+            }
+            if let Some(range) = passage.adjustable {
+                throttled.push(Throttled {
+                    tunnel: passage.tunnel,
+                    interval: problem.mesh.interval[passage.t],
+                    chosen: passage.chosen,
+                    range,
+                    flow: passage.flow.clone(),
+                    drive: self.drive(passage, widest, &head),
+                });
+            }
+        }
         Ok(Linearization {
             columns: self.junction_changes(&head),
-            equations: self.links.iter().map(equation).collect(),
+            rows,
+            case: problem.case(),
+            throttled,
         })
+    }
+
+    /// `r(R) = 0` as a row, with `σ` and `M`.
+    fn residual(&self, passage: &Passage, resistance: f64, head: &[Vec<f64>]) -> (Row, f64, f64) {
+        let drive = self.drive(passage, resistance, head);
+        let flow = flow_at(resistance, drive.reference);
+        let slope = mean_slope(resistance, flow, passage.reach);
+        let mut row = drive.change;
+        row.add_change(-slope, &passage.flow, flow);
+        let most = drive.largest + slope * flow.abs();
+        (row, drive.reference.signum(), most)
+    }
+
+    /// The driving head near the heads `h°`. An inlet weir makes it depend on
+    /// the resistance.
+    fn drive(&self, passage: &Passage, resistance: f64, head: &[Vec<f64>]) -> Drive {
+        let (e, t) = (passage.tunnel, passage.t);
+        let tunnel = &self.problem.case().system.tunnels[e];
+        let (a, b) = self.problem.data.topology.tunnel_nodes[e];
+        let (reference, slopes) = num_dual::gradient(
+            |h| mouth_drive(tunnel, resistance, h[0], h[1]),
+            &nalgebra::vector![head[a][t], head[b][t]],
+        );
+        let mut drive = Drive {
+            reference,
+            change: Row::zero(),
+            largest: 0.,
+        };
+        for (n, slope) in [(a, slopes[0]), (b, slopes[1])] {
+            let (h, range) = (head[n][t], self.heads[t][n]);
+            self.add_head_change(&mut drive.change, slope, n, t, h);
+            drive.largest += slope.abs() * (range.max - h).abs().max((h - range.min).abs());
+        }
+        drive
     }
 
     /// Means over the hydraulic steps of rows on their own partitions.
@@ -160,15 +289,15 @@ impl<'p> TunnelLaws<'p> {
     }
 
     /// Add `factor (h − h°)` for node `n` in step `t`.
-    fn add_head_change(&self, law: &mut Equation, factor: f64, n: usize, t: usize, h: f64) {
+    fn add_head_change(&self, row: &mut Row, factor: f64, n: usize, t: usize, h: f64) {
         let system = &self.problem.case().system;
         let (lakes, junctions) = (system.reservoirs.len(), system.junctions.len());
         if let Some(lake) = system.reservoirs.get(n) {
             let (volume, slope) = tangent(&lake.level, h, lake.storage);
-            law.add_change(factor * slope, &self.volume[n][t], volume);
+            row.add_change(factor * slope, &self.volume[n][t], volume);
         } else if n < lakes + junctions {
             let column = self.columns + t * junctions + (n - lakes);
-            law.terms.push((column, factor));
+            row.terms.push((column, factor));
         }
     }
 

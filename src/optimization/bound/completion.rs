@@ -33,16 +33,19 @@ struct Decision {
 /// Complete a point of `program`. `laws` simulates the plan nearest to the
 /// point and returns the laws near its trajectory. `abandon` is asked before
 /// each solve.
-pub(super) fn complete(
+pub(super) fn complete<'p>(
     mut program: Program,
     mut point: Vec<f64>,
     columns: &CommandColumns,
-    laws: impl FnOnce(&Candidate) -> Option<Linearization>,
+    laws: impl FnOnce(&Candidate) -> Option<Linearization<'p>>,
     mut abandon: impl FnMut() -> bool,
 ) -> Option<Candidate> {
     let nearest = columns.candidate(|v| point[v.index()]);
-    if let Some(laws) = laws(&nearest) {
-        program.impose(&laws.columns, laws.equations);
+    let laws = laws(&nearest);
+    if let Some(laws) = &laws {
+        program.impose(&laws.columns, &laws.rows);
+        // The added columns are changes from the trajectory.
+        point.resize(point.len() + laws.columns.len(), 0.);
     }
     loop {
         let x = |v: VarId| point[v.index()];
@@ -55,7 +58,11 @@ pub(super) fn complete(
             })
             .collect();
         if open.is_empty() {
-            return Some(columns.candidate(x));
+            let mut candidate = columns.candidate(x);
+            if let Some(laws) = &laws {
+                laws.set_openings(&point, &mut candidate.controls.tunnel_opening);
+            }
+            return Some(candidate);
         }
         open.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         let mut count = open.len();

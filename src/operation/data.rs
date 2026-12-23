@@ -212,6 +212,41 @@ pub(crate) fn gate_resistance(tunnel: &crate::Tunnel, opening: f64) -> f64 {
     }
 }
 
+/// The widest opening in `range` with resistance `R(b) = resistance`, or the
+/// end of the range whose resistance is nearest. `R` is linear between the
+/// knots of a gate-loss curve and `loss_factor / b` without one.
+pub(crate) fn opening_at(tunnel: &crate::Tunnel, range: Bounds, resistance: f64) -> f64 {
+    let Some(curve) = &tunnel.gate_loss_factor_curve else {
+        return (tunnel.loss_factor / resistance).clamp(range.min, range.max);
+    };
+    let inside = |b: &f64| range.min < *b && *b < range.max;
+    let mut knots = vec![range.min];
+    knots.extend(curve.coordinates().iter().copied().filter(inside));
+    knots.push(range.max);
+    let excess = |b: f64| gate_resistance(tunnel, b) - resistance;
+    for ends in knots.windows(2).rev() {
+        let (narrow, wide) = (excess(ends[0]), excess(ends[1]));
+        if narrow * wide <= 0. {
+            let share = if narrow == wide {
+                1.
+            } else {
+                narrow / (narrow - wide)
+            };
+            return ends[0] + share * (ends[1] - ends[0]);
+        }
+    }
+    // Out of reach on one side: take the end with the greater or lesser loss.
+    let (narrow, wide) = (
+        gate_resistance(tunnel, range.min),
+        gate_resistance(tunnel, range.max),
+    );
+    if (resistance > narrow) == (narrow > wide) {
+        range.min
+    } else {
+        range.max
+    }
+}
+
 impl TunnelInterval {
     /// The selectable position that admits `opening`, if any.
     pub fn position_of(&self, opening: f64) -> Option<usize> {
@@ -1174,5 +1209,28 @@ impl OperatingData {
             river_shutdown_cost,
             river_gate,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_opening_inverts_the_resistance_and_stops_at_the_range() {
+        let range = Bounds::new(0.1, 1.);
+        let plain = crate::Tunnel::new("Gate", "A", "B", 10., 0.02);
+        let mut curved = plain.clone();
+        let losses = vec![5., 0.4, 0.];
+        curved.gate_loss_factor_curve =
+            Some(crate::TableCurve::new(vec![0.1, 0.3, 1.], losses).unwrap());
+        for tunnel in [&plain, &curved] {
+            for opening in [0.1, 0.17, 0.3, 0.62, 1.] {
+                let found = opening_at(tunnel, range, gate_resistance(tunnel, opening));
+                assert!((found - opening).abs() < 1e-12, "{found} {opening}");
+            }
+            assert_eq!(opening_at(tunnel, range, 0.), range.max);
+            assert_eq!(opening_at(tunnel, range, f64::INFINITY), range.min);
+        }
     }
 }

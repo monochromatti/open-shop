@@ -57,7 +57,7 @@ const CUT_ROUNDS: usize = 4;
 pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
 
 /// Tunnel laws near the simulated trajectory of a plan.
-pub(super) type Laws<'a> = dyn Fn(&Candidate) -> Option<Linearization> + Sync + 'a;
+pub(super) type Laws<'a> = dyn Fn(&Candidate) -> Option<Linearization<'a>> + Sync + 'a;
 
 /// A continuous master and its solution.
 pub(super) type Start = Box<(Program, Vec<f64>)>;
