@@ -69,12 +69,6 @@ fn certificate(
     upper.is_finite().then_some(upper)
 }
 
-/// The continuous optimum and a bound that holds whatever its accuracy.
-pub(super) struct Continuous {
-    pub upper: f64,
-    pub point: Vec<f64>,
-}
-
 /// `lower ≤ Σ terms ≤ upper`. Subtracting a constant can round two limits
 /// to one value, so an equality is marked as such.
 #[derive(Clone)]
@@ -314,9 +308,17 @@ pub(super) struct Program {
 }
 
 /// A point and the multiplier of every row.
-struct Solution {
-    point: Vec<f64>,
+pub(super) struct Solution {
+    pub point: Vec<f64>,
     prices: Vec<f64>,
+}
+
+impl Solution {
+    /// An upper bound on `model` within the column ranges, valid whatever the
+    /// accuracy of the solution.
+    pub fn bound(&self, model: &Model, (lb, ub): &(Vec<f64>, Vec<f64>)) -> Option<f64> {
+        certificate(model, lb, ub, self.prices.iter().copied())
+    }
 }
 
 impl Program {
@@ -421,6 +423,11 @@ impl Program {
 
     pub fn restore(&mut self, ranges: (Vec<f64>, Vec<f64>)) {
         (self.lb, self.ub) = ranges;
+    }
+
+    /// The continuous optimum.
+    pub fn optimum(&self) -> Option<Solution> {
+        self.solve(0.)
     }
 
     /// An optimum that keeps a distance above the solver's error from every
@@ -551,15 +558,6 @@ impl Program {
     }
 }
 
-pub(super) fn solve(model: &Model, program: &Program) -> Option<Continuous> {
-    let solution = program.solve(0.)?;
-    let prices = solution.prices.into_iter();
-    Some(Continuous {
-        upper: certificate(model, &program.lb, &program.ub, prices)?,
-        point: solution.point,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,9 +590,9 @@ mod tests {
         constraint!(model, 2. * x == y);
         constraint!(model, z >= -1.);
         objective!(model, Max, 2. * x - z + 5.);
-        let bound = solve(&model, &Program::new(&model, &[], PHYSICAL).unwrap())
-            .unwrap()
-            .upper;
+        let program = Program::new(&model, &[], PHYSICAL).unwrap();
+        let optimum = program.optimum().unwrap();
+        let bound = optimum.bound(&model, &program.ranges()).unwrap();
         assert!((7.5..7.50001).contains(&bound), "{bound}");
     }
 

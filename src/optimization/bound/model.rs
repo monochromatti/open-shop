@@ -254,17 +254,21 @@ impl PreparedProblem<'_> {
                 ) else {
                     break;
                 };
-                let Some(solution) = super::dual::solve(&model, &program) else {
+                let Some(solution) = program.optimum() else {
                     break;
                 };
-                let bound = objective_upper_bound(Some(solution.upper), income_unit).unwrap();
+                let ranges = program.ranges();
+                if tree {
+                    waiting = dispatcher.complete(Box::new((program, solution.point.clone())));
+                }
+                let bound = objective_upper_bound(solution.bound(&model, &ranges), income_unit);
+                let Some(bound) = bound else {
+                    break;
+                };
                 let allowed = budget(max_relative_gap, feasible.unwrap_or(bound));
                 let rows = energy.violated(|v| solution.point[v.index()], allowed);
                 if feasible.is_none_or(|value| bound >= value) {
                     early = Some(early.map_or(bound, |prior| prior.min(bound)));
-                }
-                if tree {
-                    waiting = dispatcher.complete(Box::new((program, solution.point)));
                 }
                 if accuracy <= finest && (rows.is_empty() || (last - bound).abs() <= allowed) {
                     break;
