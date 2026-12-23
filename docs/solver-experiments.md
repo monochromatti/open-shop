@@ -21,7 +21,8 @@ has no gap. Times are in seconds. `elapsed` includes case
 preparation, schedule import and verification. `search` measures only the
 bounded search, `first_verified` is relative to its start, and `bounding`
 sums all relaxation calls. The first verification can precede later bound
-tightening, so these times are not additive.
+tightening, and plans are
+dispatched in parallel beside the search, so these times are not additive.
 
 ```sh
 cargo build --example check_gap --example schedule

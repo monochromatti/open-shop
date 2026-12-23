@@ -1459,8 +1459,8 @@ fixed we solve the program again for flows and storage. If the rows together
 leave no solution, we fix half as many and let the remaining decisions adapt.
 These plans supply an early schedule while the tree is being prepared.
 
-Dispatch runs on a second thread while the tree continues. Its
-starting point is the relaxation's own trajectory, which already respects
+Several plans are dispatched at once, one on each processor besides the one
+that searches the tree. The starting point of a dispatch is the relaxation's own trajectory, which already respects
 friction and the loss of head as reservoirs empty. Each verified income
 raises the value that a node must exceed.
 

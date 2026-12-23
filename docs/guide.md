@@ -75,8 +75,8 @@ A single `solve` call chooses commitments, restores hydraulic feasibility and
 refines income. One search tree covers unit states, listed gate positions
 and river operating states. Its relaxation conserves energy through
 reservoirs, tunnels and units, so it accounts for friction and falling
-levels. Nonlinear dispatch and replay value each complete plan on a second
-thread. A saved schedule sets the value to exceed.
+levels. Nonlinear dispatch and replay value several complete plans at
+once, one on each processor besides the one that searches. A saved schedule sets the value to exceed.
 The search stops at a gap of `time_accuracy.relative_objective`, since time
 steps resolve income no further.
 There is no need to call `refine` separately. That method is for studies
@@ -278,6 +278,8 @@ model construction and any later bound tightening. `water_planning` measures
 candidate construction and local replay for affine outfall networks.
 `reconstruction` and `replay` measure common-grid preparation and verification,
 and `dispatch` measures adaptive continuous recovery including its own checks.
+Several plans are checked and dispatched at once beside the search, so these
+three times are sums over plans and can exceed `timings.elapsed`.
 
 The case-wide bound keeps all operating intervals. It rechecks an existing
 plan on the common grid. For affine outfall networks the cold search first

@@ -242,7 +242,7 @@ impl PreparedProblem<'_> {
         if seconds <= 0. {
             return Ok(None);
         }
-        // The search values every plan here, on another thread.
+        // The search values plans here, on other threads.
         let shared = std::sync::Mutex::new((trace, None::<Schedule>));
         let dispatch = |candidate: &Candidate| -> Option<f64> {
             let mut budget = options.clone();
