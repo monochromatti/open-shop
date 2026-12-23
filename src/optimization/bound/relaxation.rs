@@ -1,5 +1,6 @@
 //! Linear pressure and power envelopes shared by both stages of global search.
 
+use crate::numerics::accuracy::EQUATION;
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve,
     optimization::bound::hydraulics::{HEAD_SCALE, Network, PressureVariables},
@@ -526,7 +527,7 @@ impl StorageDomains {
                 })
                 .collect();
             volume[0] = Bounds::new(initial, initial);
-            let pad = (reservoir.storage.max - reservoir.storage.min) * 1e-8
+            let pad = (reservoir.storage.max - reservoir.storage.min) * EQUATION
                 + 32. * f64::EPSILON * reservoir.storage.min.abs().max(reservoir.storage.max.abs());
             let delta: Vec<_> = (0..nt)
                 .map(|t| {

@@ -3,6 +3,7 @@
 //! The differences are numerical convergence estimates, not rigorous bounds on
 //! continuous-time error. Physical feasibility is checked on the finer replay.
 
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{Error, PreparedProblem, Schedule};
 use crate::{deadline::Deadline, numerics::time_grid::bisect};
 use serde::{Deserialize, Serialize};
@@ -256,10 +257,10 @@ impl PreparedProblem<'_> {
                 let upper = (cell.maximum.1 - bounds.max).max(0.) / scale;
                 excess = excess.max(lower).max(upper);
                 // A violated interior extremum is a natural new integration vertex.
-                if lower > 1e-7 {
+                if lower > PHYSICAL {
                     events.push((r, cell.minimum.0));
                 }
-                if upper > 1e-7 {
+                if upper > PHYSICAL {
                     events.push((r, cell.maximum.0));
                 }
             }
@@ -318,7 +319,7 @@ impl PreparedProblem<'_> {
         }
         // A bound excursion is a physical defect, even when its magnitude
         // is small relative to the discretization tolerances.
-        error.normalized_max = error.normalized_max.max(excess / 1e-7);
+        error.normalized_max = error.normalized_max.max(excess / PHYSICAL);
         Ok(excess)
     }
 }
@@ -451,7 +452,7 @@ impl PreparedProblem<'_> {
                     .iter()
                     .map(|r| r.storage.max.abs().max(r.storage.min.abs()))
                     .fold(0., f64::max);
-                4. * f64::EPSILON * volume / (3600. * super::trajectory::RECONSTRUCTION_TOLERANCE)
+                4. * f64::EPSILON * volume / (3600. * PHYSICAL)
             };
             let events = refinement.event_grids(&self.layout, &old, minimum_spacing);
             if events != old {
@@ -727,7 +728,7 @@ impl PreparedProblem<'_> {
                 deadline,
             )?;
             replay.validation.operating_limits = replay.validation.operating_limits.max(excess);
-            replay.validation.feasible &= excess <= 1e-7;
+            replay.validation.feasible &= excess <= PHYSICAL;
             coarse.as_ref().unwrap_or(self).storage_path_error(
                 schedule,
                 accuracy,

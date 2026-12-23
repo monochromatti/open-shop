@@ -15,6 +15,7 @@
 //! position. Its tangents are added by separation (energy.rs).
 
 use super::energy::column;
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{Bounds, Error, PreparedProblem, optimization::master::Master};
 use oximo::prelude::*;
 
@@ -182,7 +183,7 @@ impl<'m> Gates<'m> {
                             // The level difference alone may drive more water
                             // through this position than the tunnel may carry.
                             let free = discharge_range(Bounds::new(-1e12, 1e12));
-                            let slack = 1e-6 * interval.capacity.max(1.);
+                            let slack = PHYSICAL * interval.capacity.max(1.);
                             if free.min > rated.max + slack || free.max < rated.min - slack {
                                 constraint!(model, w <= 0.);
                             }

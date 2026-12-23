@@ -283,9 +283,13 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
 
     let mut options = SolveOptions::default();
     options.time_accuracy.absolute_storage = 5e-4;
+    // The first solve places the case at the onset of spill. Both solves
+    // are more accurate than the residuals that the price check accepts.
+    let mut accurate = options.clone();
+    accurate.tolerance *= 0.1;
     let base = SchedulingProblem::new(&case)
         .unwrap()
-        .solve(&options)
+        .solve(&accurate)
         .unwrap();
     // Set Lower's inflow so it reaches storage.max (100_000 m³) right at the
     // end of the hour with zero spill (exact spill onset).
@@ -293,7 +297,7 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     case.inflows.insert("Lower".into(), vec![gap / 3600.]);
 
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&options).unwrap();
+    let schedule = problem.solve(&accurate).unwrap();
     assert!(schedule.time.node(0).len() > schedule.time.node(1).len());
     let values = problem.inflow_values(&schedule, &options).unwrap();
     assert!(values.prices().is_some());

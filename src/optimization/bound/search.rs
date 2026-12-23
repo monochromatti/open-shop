@@ -20,9 +20,12 @@
 //! thread and the two exchange messages.
 
 use super::{
+    completion::complete,
+    dual::Program,
     energy::{EnergyRows, Store},
     master::{Candidate, CommandColumns},
 };
+use crate::numerics::accuracy::{INCOME, LINEAR, PHYSICAL, SHARE, budget};
 use crate::{Bounds, Error, optimization::start::DiscreteControls};
 use oximo::{
     ScipOptions, ScipSetting,
@@ -38,50 +41,36 @@ use oximo::{
 };
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     rc::Rc,
     sync::mpsc::{Receiver, Sender, channel},
     time::{Duration, Instant},
 };
 
-/// Megawatts by which a solution may exceed the physical laws, for a
-/// relative gap: 0.01 MW at a gap of one in a thousand.
-pub(super) fn law_tolerance(gap: f64) -> f64 {
-    (10. * gap).clamp(1e-5, 0.01)
-}
-
-/// Replay accepts limits exceeded by a small tolerance, so a verified value
-/// can pass the bound for exact limits by this fraction. A larger excess
-/// would mean an invalid bound and is left for the caller to report.
-const VALUE_TOLERANCE: f64 = 1e-5;
-/// Share of a node's gap above which overstated stored energy at one time
-/// is the first thing to resolve.
-const STORAGE_SHARE: f64 = 0.1;
-/// Overstated energy worth a tighter chord, as a share of the bound, and the
-/// share of it the chord must remove.
-const CHORD_VALUE: f64 = 1e-6;
+/// Share of the overstated energy a tighter chord must remove to be added.
 const CHORD_GAIN: f64 = 0.2;
 /// Rounds of cuts at one node before branching.
 const CUT_ROUNDS: usize = 4;
 
-/// What a dispatch is for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Purpose {
-    /// Any verified schedule.
-    Secure,
-    /// The best schedule of this plan.
-    Optimize,
-}
-
 /// Value of a plan's verified schedule in currency.
-pub(crate) type Dispatch<'a> = dyn Fn(&Candidate, Purpose) -> Option<f64> + Sync + 'a;
+pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
+
+/// A continuous master and its solution.
+pub(super) type Start = Box<(Program, Vec<f64>)>;
+
+/// Work for the dispatch thread.
+enum Request {
+    /// Value a plan.
+    Plan(Box<Candidate>),
+    /// Find a complete plan near a point of the master and value it.
+    Complete(Start),
+}
 
 /// Nonlinear dispatch on its own thread. Bounding and tree search submit
 /// plans and continue; values arrive when they are ready.
 pub(super) struct Dispatcher {
-    request: Sender<(Candidate, Purpose)>,
+    request: Sender<Request>,
     reply: Receiver<Option<f64>>,
-    submitted: HashSet<DiscreteControls>,
     pending: usize,
     /// Best dispatched value, scaled as the master's objective.
     best: f64,
@@ -93,17 +82,39 @@ impl Dispatcher {
     pub fn start<'scope, 'env>(
         scope: &'scope std::thread::Scope<'scope, 'env>,
         dispatch: &'env Dispatch<'env>,
+        columns: CommandColumns,
+        deadline: Instant,
         known: Option<f64>,
         scale: f64,
     ) -> Self {
-        let (request, requests) = channel::<(Candidate, Purpose)>();
+        let (request, requests) = channel();
         let (answer, reply) = channel();
         scope.spawn(move || {
-            for (candidate, purpose) in requests {
-                if answer
-                    .send(dispatch(&candidate, purpose).map(|v| v / scale))
-                    .is_err()
-                {
+            // The same plan can appear in several parts of the tree.
+            let mut dispatched = HashSet::<DiscreteControls>::new();
+            let mut waiting = VecDeque::new();
+            while let Some(request) = waiting.pop_front().or_else(|| requests.recv().ok()) {
+                let candidate = match request {
+                    Request::Plan(candidate) => Some(*candidate),
+                    Request::Complete(start) => {
+                        let (program, point) = *start;
+                        // A complete plan from the tree takes precedence.
+                        let abandon = || {
+                            waiting.extend(requests.try_iter());
+                            waiting.iter().any(|r| matches!(r, Request::Plan(_)))
+                                || Instant::now() >= deadline
+                        };
+                        complete(program, point, &columns, abandon)
+                    }
+                };
+                let value = candidate
+                    .filter(|c| !dispatched.contains(&c.plan))
+                    .and_then(|candidate| {
+                        let value = dispatch(&candidate);
+                        dispatched.insert(candidate.plan);
+                        value
+                    });
+                if answer.send(value.map(|v| v / scale)).is_err() {
                     break;
                 }
             }
@@ -111,31 +122,37 @@ impl Dispatcher {
         Self {
             request,
             reply,
-            submitted: HashSet::new(),
             pending: 0,
             best: known.map_or(f64::NEG_INFINITY, |v| v / scale),
         }
     }
 
-    /// Try to obtain a first schedule from an unfinished relaxation. Its
-    /// plan ignores laws not yet added, so it can be submitted again.
-    pub fn secure(&mut self, candidate: impl FnOnce() -> Candidate) {
+    /// Use an idle thread to complete and value a plan near a point of the
+    /// master.
+    /// Returns the start if the thread is busy.
+    pub fn complete(&mut self, start: Start) -> Option<Start> {
         self.collect();
-        if self.pending == 0
-            && self.best == f64::NEG_INFINITY
-            && self.request.send((candidate(), Purpose::Secure)).is_ok()
-        {
+        if self.pending > 0 {
+            return Some(start);
+        }
+        self.send(Request::Complete(start));
+        None
+    }
+
+    /// Complete and value a plan while the tree is set up.
+    pub fn queue(&mut self, start: Start) {
+        self.send(Request::Complete(start));
+    }
+
+    fn send(&mut self, request: Request) {
+        if self.request.send(request).is_ok() {
             self.pending += 1;
         }
     }
 
-    /// Queue a plan, unless it was submitted before.
+    /// Queue a plan.
     fn submit(&mut self, candidate: Candidate) {
-        if self.submitted.insert(candidate.plan.clone())
-            && self.request.send((candidate, Purpose::Optimize)).is_ok()
-        {
-            self.pending += 1;
-        }
+        self.send(Request::Plan(Box::new(candidate)));
     }
 
     /// Use an idle thread for a plan that need not be valued.
@@ -208,9 +225,21 @@ impl State {
         (x(store.energy) - store.law(x(store.volume))) * store.price / self.scale
     }
 
+    /// Income to which the requested gap refers, at the bound of one node.
+    fn income(&self, bound: f64) -> f64 {
+        if self.dispatcher.best.is_finite() {
+            self.dispatcher.best
+        } else {
+            bound
+        }
+    }
+
+    /// Replay accepts limits exceeded by `PHYSICAL`, so a verified value can
+    /// pass the bound for exact limits by `INCOME`. A larger excess would
+    /// mean an invalid bound and is left for the caller to report.
     fn covering(&self, bound: f64) -> f64 {
         let excess = self.dispatcher.best - bound;
-        if excess > 0. && excess <= VALUE_TOLERANCE * (1e-3 + bound.abs()) {
+        if excess > 0. && excess <= INCOME * (1e-3 + bound.abs()) {
             self.dispatcher.best
         } else {
             bound
@@ -329,16 +358,20 @@ impl ScipConstraintHandler for Physics {
         let integral = state
             .columns
             .decisions()
-            .all(|v| (x(v) - x(v).round()).abs() < 1e-6);
+            .all(|v| (x(v) - x(v).round()).abs() < PHYSICAL);
         if integral || state.node.1 <= CUT_ROUNDS {
-            let rows = state.energy.violated(x, law_tolerance(state.gap));
+            let rows = state
+                .energy
+                .violated(x, budget(state.gap, state.income(bound)) * state.scale);
             let mut added = !rows.is_empty();
             // Propagation may have narrowed a volume since its chord was drawn.
             let here = solver.context.native().focus_node();
+            let stores = state.energy.stores.len().max(1);
+            let part = budget(state.gap, state.income(bound)) / stores as f64;
             for store in &state.energy.stores {
                 let excess = state.excess(store, x);
                 let Some(range) = node_range(&solver.context, store.volume)
-                    .filter(|r| r.max - r.min > 1e-6 && excess > CHORD_VALUE * bound.abs())
+                    .filter(|r| r.max - r.min > PHYSICAL && excess > part)
                 else {
                     continue;
                 };
@@ -369,10 +402,10 @@ impl ScipConstraintHandler for Physics {
         for store in &state.energy.stores {
             let excess = state.excess(store, x);
             // Excess energy too small to matter for this node's gap.
-            if excess > STORAGE_SHARE * gap
+            if excess > SHARE * gap
                 && widest.as_ref().is_none_or(|w| excess > w.0)
                 && let Some(range) = node_range(&solver.context, store.volume)
-                && range.max - range.min > 1e-6
+                && range.max - range.min > PHYSICAL
             {
                 widest = Some((excess, store, range));
             }
@@ -460,13 +493,12 @@ fn add(
     solver.add_constraint(&linear_row(number, terms, lower, upper))
 }
 
-/// Search from a first plan.  The result is an upper bound for the whole case.
+/// Search every plan. The result is an upper bound for the whole case.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search(
     model: &Model,
     energy: EnergyRows,
     columns: CommandColumns,
-    first: Option<Candidate>,
     mut dispatcher: Dispatcher,
     upper: f64,
     allowance: Duration,
@@ -497,15 +529,7 @@ pub(super) fn search(
             .ok_or_else(|| Error::Model("the commitment objective must be linear".into()))?;
         (linear.coeffs.to_vec(), linear.constant)
     };
-    // A first value decides whether any search is needed.
-    dispatcher.finish()?;
-    let known = dispatcher.best;
-    if let Some(first) = first
-        && upper / scale > target(known, gap)
-    {
-        dispatcher.submit(first);
-        dispatcher.finish()?;
-    }
+    dispatcher.collect();
     let state = State {
         energy,
         columns,
@@ -546,7 +570,7 @@ pub(super) fn search(
         .bool_param("presolving/donotaggr", true)
         .bool_param("presolving/donotmultaggr", true)
         // Flows start dispatch at the replay's limits, not beyond them.
-        .real_param("numerics/feastol", 1e-9)
+        .real_param("numerics/feastol", LINEAR)
         .int_param("timing/clocktype", 2)
         // Trial branchings may use at most half the simplex iterations
         // spent on nodes, without SCIP's large allowance at the root.

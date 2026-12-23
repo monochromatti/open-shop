@@ -5,6 +5,7 @@ use super::{
     curves,
     gates::{Gates, Position},
 };
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Bounds, Controls, Error, PreparedProblem,
     optimization::{master::Master, start::DiscreteControls},
@@ -244,6 +245,36 @@ pub(super) struct CommandColumns {
     pub classes: Vec<Vec<Vec<usize>>>,
 }
 
+/// Columns of which a whole number is one: interchangeable units in one
+/// interval, or a single state or gate position.
+pub(super) struct Alternatives {
+    pub columns: Vec<VarId>,
+}
+
+impl Alternatives {
+    /// The nearest whole values and the distance of their sum. Among
+    /// interchangeable units the first ones run.
+    pub fn nearest(&self, x: impl Fn(VarId) -> f64) -> (Vec<(VarId, f64)>, f64) {
+        let sum: f64 = self.columns.iter().map(|&v| x(v)).sum();
+        let count = (sum + 0.5).floor();
+        let values = self.columns.iter().enumerate();
+        (
+            values
+                .map(|(k, &v)| (v, if (k as f64) < count { 1. } else { 0. }))
+                .collect(),
+            (sum - count).abs(),
+        )
+    }
+}
+
+/// Members of a set of interchangeable units, spread over the pipes.
+fn spread(branches: &[Vec<usize>]) -> Vec<usize> {
+    let longest = branches.iter().map(Vec::len).max().unwrap_or(0);
+    (0..longest)
+        .flat_map(|k| branches.iter().filter_map(move |b| b.get(k).copied()))
+        .collect()
+}
+
 /// A gated outlet whose discharge depends on the reservoir level.
 #[derive(Clone)]
 struct Outlet {
@@ -296,7 +327,7 @@ impl Throttle {
     fn opening(&self, x: impl Fn(VarId) -> f64) -> f64 {
         let flow = (x(self.flow) * self.flow_scale).abs();
         // Without discharge any opening holds; the widest is listed last.
-        if flow < 1e-6 {
+        if flow < PHYSICAL * self.flow_scale {
             return self.law[self.law.len() - 1].0;
         }
         // loss = Q (h_a − h_b) = R(b) |Q|³
@@ -366,6 +397,23 @@ impl CommandColumns {
             .chain(self.river_on.iter().flatten().copied())
     }
 
+    /// Every decision with the columns that express it.
+    pub fn alternatives(&self) -> impl Iterator<Item = Alternatives> + '_ {
+        let units = self.classes.iter().flat_map(move |branches| {
+            let class = spread(branches);
+            (0..self.on[class[0]].len())
+                .map(move |j| class.iter().map(|&g| self.on[g][j]).collect())
+        });
+        // Each position is open or not. The sum over one gate is fixed.
+        let positions = self.positions.iter().flatten().flatten();
+        let single = positions
+            .filter_map(|p| p.chosen)
+            .chain(self.river_on.iter().flatten().copied());
+        units
+            .chain(single.map(|v| vec![v]))
+            .map(|columns| Alternatives { columns })
+    }
+
     /// The plan at a point where every decision is integral.
     pub fn plan(&self, x: impl Fn(VarId) -> f64) -> DiscreteControls {
         let states = |rows: &[Vec<VarId>]| {
@@ -400,11 +448,7 @@ impl CommandColumns {
         let mut commitment = vec![vec![false; nc]; self.on.len()];
         let mut unit_flow = vec![vec![0.; nc]; self.on.len()];
         for branches in &self.classes {
-            // Spread running units over the pipes.
-            let longest = branches.iter().map(Vec::len).max().unwrap_or(0);
-            let class: Vec<usize> = (0..longest)
-                .flat_map(|k| branches.iter().filter_map(move |b| b.get(k).copied()))
-                .collect();
+            let class = spread(branches);
             for j in 0..nc {
                 let running: f64 = class.iter().map(|&g| x(self.on[g][j])).sum();
                 let count = ((running + 0.5) as usize).min(class.len());

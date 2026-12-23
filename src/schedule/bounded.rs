@@ -1,7 +1,7 @@
 //! Common-grid reconstruction, continuous recovery and acceptance of bounded plans.
 //! The integer model supplies an upper bound and candidate controls only.
 
-use crate::optimization::bound::{Candidate, Purpose};
+use crate::optimization::bound::Candidate;
 use crate::{
     BoundScope, BoundedSchedule, Controls, Error, ObjectiveBound, PreparedProblem, Schedule,
     SolveOptions, TimeAccuracy,
@@ -70,8 +70,7 @@ impl PreparedProblem<'_> {
             })?;
         let (problem, feasible) = self.bound_model(schedule, Deadline::default())?;
         let relaxation =
-            problem
-                .solve_relaxation(Search::Bound(&feasible, scope), allowance, 0., &|_, _| None)?;
+            problem.solve_relaxation(Search::Bound(&feasible, scope), allowance, 0., &|_| None)?;
         ObjectiveBound::new(&feasible, scope, &relaxation)
     }
 
@@ -138,7 +137,7 @@ impl PreparedProblem<'_> {
         let before = timings.reconstruction + timings.replay + timings.dispatch;
         // The search values every plan on the bound grid, on another thread.
         let shared = Mutex::new((&mut *timings, None::<Schedule>, None::<Schedule>));
-        let dispatch = |candidate: &Candidate, purpose: Purpose| -> Option<f64> {
+        let dispatch = |candidate: &Candidate| -> Option<f64> {
             let controls = &candidate.controls;
             let (times, best, adaptive) = &mut *shared.lock().unwrap();
             let mut value: Option<f64> = None;
@@ -167,7 +166,6 @@ impl PreparedProblem<'_> {
                 if let Ok(c) = plan.controls() {
                     consider(&c, times);
                 }
-                purpose == Purpose::Secure && plan.validation.feasible
             });
             if let Ok(plan) = trial
                 && plan.validation.feasible
@@ -283,7 +281,7 @@ impl PreparedProblem<'_> {
                 Search::Tighten(&schedule, relaxation.upper_bound),
                 remaining(),
                 max_relative_gap,
-                &|_, _| None,
+                &|_| None,
             )?;
             timings.bounding += tightening.elapsed();
             if tighter.upper_bound < relaxation.upper_bound {

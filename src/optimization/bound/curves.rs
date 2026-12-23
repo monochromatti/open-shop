@@ -1,5 +1,6 @@
 //! Algebraic forms of the same interpolants used by physical reconstruction.
 
+use crate::numerics::accuracy::LINEAR;
 use crate::{Bounds, StorageCurve, TableCurve, TurbineTable};
 use oximo::prelude::*;
 
@@ -301,7 +302,7 @@ pub(crate) fn power_planes(
                         for (a, b, c) in &mut planes {
                             let residual = coefficient - *a * q - *b * head;
                             let margin =
-                                1e-9 * (scale + (*a * q).abs() + (*b * head).abs()).max(1.);
+                                LINEAR * (scale + (*a * q).abs() + (*b * head).abs()).max(1.);
                             *c = c.max(residual + margin);
                         }
                     }
@@ -379,7 +380,7 @@ pub(super) fn peak_conversion(
             }
         }
     }
-    0.00981 * electrical_max * (peak + 1e-9 * peak.abs().max(1.))
+    0.00981 * electrical_max * (peak + LINEAR * peak.abs().max(1.))
 }
 
 #[cfg(test)]

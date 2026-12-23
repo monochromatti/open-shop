@@ -5,14 +5,14 @@
 //! 2. initial plan   dispatch a water plan when withdrawals fix the gates
 //! 3. search         branch and bound over unit, gate and river decisions,
 //!                   each complete plan valued by nonlinear dispatch
-//! 4. refine         finish the dispatch of a plan found only in passing
+//! 4. refine         dispatch the saved schedule again if none is better
 //! ```
 //!
 //! Every returned schedule passes independent reconstruction and replay.
 //! The search is that of `optimization::bound`, on the operating grid.
 //! Each step is recorded with its elapsed time in a `SolveReport`.
 
-use crate::optimization::bound::{Candidate, Purpose};
+use crate::optimization::bound::Candidate;
 use crate::{
     Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, SolverStatus,
     deadline::Deadline,
@@ -161,12 +161,11 @@ impl PreparedProblem<'_> {
         };
 
         let mut optimized = false;
-        if let Some((plan, complete)) =
-            self.search_plans_adaptively(best.as_ref(), options, trace, deadline)?
+        if let Some(plan) = self.search_plans_adaptively(best.as_ref(), options, trace, deadline)?
             && best.as_ref().is_none_or(|b| plan.objective > b.objective)
         {
             best = Some(plan);
-            optimized = complete;
+            optimized = true;
         }
         // With every decision prescribed there is nothing to search. Dispatch
         // solves the equations directly, whatever the relaxation concluded.
@@ -230,22 +229,22 @@ impl PreparedProblem<'_> {
     }
 
     /// Search the plans of the case, each dispatched on its own adaptive time
-    /// steps. Returns the best verified schedule and whether its dispatch ran
-    /// to optimality. `known` sets the value to exceed.
+    /// steps. Returns the best verified schedule. `known` sets the value to
+    /// exceed. A gap finer than the time steps can resolve is not sought.
     fn search_plans_adaptively(
         &self,
         known: Option<&Schedule>,
         options: &SolveOptions,
         trace: &mut Trace,
         deadline: Deadline,
-    ) -> Result<Option<(Schedule, bool)>, Error> {
+    ) -> Result<Option<Schedule>, Error> {
         let seconds = deadline.remaining();
         if seconds <= 0. {
             return Ok(None);
         }
         // The search values every plan here, on another thread.
-        let shared = std::sync::Mutex::new((trace, None::<(Schedule, bool)>));
-        let dispatch = |candidate: &Candidate, purpose: Purpose| -> Option<f64> {
+        let shared = std::sync::Mutex::new((trace, None::<Schedule>));
+        let dispatch = |candidate: &Candidate| -> Option<f64> {
             let mut budget = options.clone();
             budget.time_limit = deadline.remaining();
             if budget.time_limit <= 0.01 {
@@ -257,11 +256,8 @@ impl PreparedProblem<'_> {
                 let (trace, best) = &mut *shared.lock().unwrap();
                 if trial.verified {
                     value = Some(value.map_or(plan.objective, |v| v.max(plan.objective)));
-                    if best
-                        .as_ref()
-                        .is_none_or(|(s, _)| plan.objective >= s.objective)
-                    {
-                        *best = Some((plan.clone(), purpose == Purpose::Optimize));
+                    if best.as_ref().is_none_or(|s| plan.objective >= s.objective) {
+                        *best = Some(plan.clone());
                     }
                 }
                 trace.record(SearchStep::Dispatch(Some(trial)));
@@ -272,7 +268,6 @@ impl PreparedProblem<'_> {
                 &budget,
                 &mut |plan| {
                     consider(plan);
-                    purpose == Purpose::Secure && plan.validation.feasible
                 },
             );
             if let Ok(plan) = result {
@@ -285,7 +280,7 @@ impl PreparedProblem<'_> {
                 crate::optimization::bound::Search::Improve(plan, crate::BoundScope::Case)
             }),
             Duration::from_secs_f64(seconds),
-            1e-3,
+            options.time_accuracy.relative_objective,
             &dispatch,
         ) {
             Ok(_) => {}

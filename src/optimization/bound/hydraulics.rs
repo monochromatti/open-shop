@@ -12,6 +12,7 @@
 //!
 //! Every equality is imposed within `EQUATION_RADIUS` after scaling.
 
+use crate::numerics::accuracy::LINEAR;
 use crate::{
     Attribute, Bounds, Efficiency, Error, Object, PreparedProblem, ReferenceLevel, RiverLaw,
     StorageCurve, UnitMode,
@@ -25,7 +26,7 @@ use oximo::prelude::*;
 
 pub(crate) const HEAD_SCALE: f64 = 100.;
 // Applied after scaling, on nonlinear equalities only.
-const EQUATION_RADIUS: f64 = 1e-9;
+const EQUATION_RADIUS: f64 = LINEAR;
 
 /// The driving head of `physics::mouth_drive` in exact positive-part form:
 /// `max(H, z) = z + [H − z]₊`, and `clamp(Δ, −R W_b², R W_a²)` with

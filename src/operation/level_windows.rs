@@ -1,4 +1,5 @@
 //! Reservoir surface ranges over absolute-hour windows, including prior storage.
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{Bounds, Error, ScheduleCase, numerics::LinearForm, river::Routing};
 use serde::{Deserialize, Serialize};
 
@@ -235,7 +236,7 @@ impl LevelEquations {
                 }
             }
             let excess = (high.1 - low.1 - band.max_change).max(0.) / 100.;
-            if excess > 1e-7 {
+            if excess > PHYSICAL {
                 events.extend(
                     [low.0, high.0]
                         .into_iter()

@@ -2059,7 +2059,13 @@ fn full_grid_recovers_one_profitable_hour_with_limited_water() {
 
 #[test]
 fn unmet_case_gap_does_not_install_an_uncertified_plan() {
-    let case = reservoir_case();
+    // Drawdown lowers the income of later hours. The energy bound approaches
+    // this nonlinear loss but does not reach it.
+    let mut case = reservoir_case();
+    case.grid = vec![0., 1., 2., 3.];
+    case.prices = vec![90., 120., 100.];
+    case.commitment.clear();
+    case.system.reservoirs[0].initial_storage = 1.1e6;
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions {
         time_limit: 2.,
@@ -2071,7 +2077,6 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
             Err(Error::Input(_))
         ));
     }
-    // The numerical safety margin on the upper bound prevents zero gap.
     let report = problem.bounded_report(&options, 0.).unwrap();
     let BoundedOutcome::Verified(candidate) = report.outcome else {
         panic!("expected a replayed candidate outside the target");
@@ -2273,7 +2278,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             Search::Tighten(schedule, bound.upper_bound),
             Duration::ZERO,
             0.,
-            &|_, _| None,
+            &|_| None,
         )
         .unwrap();
     assert_eq!(interrupted.upper_bound, bound.upper_bound);
@@ -2284,7 +2289,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             Search::Bound(schedule, BoundScope::Case),
             Duration::ZERO,
             0.,
-            &|_, _| None,
+            &|_| None,
         ),
         Err(Error::TimeLimit)
     ));

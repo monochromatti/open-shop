@@ -145,7 +145,7 @@ impl Default for SolveOptions {
         Self {
             time_limit: 60.0,
             max_iterations: 1000,
-            tolerance: 1e-8,
+            tolerance: numerics::accuracy::EQUATION,
             time_accuracy: TimeAccuracy::default(),
         }
     }

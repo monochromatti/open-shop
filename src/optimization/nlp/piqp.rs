@@ -6,6 +6,7 @@
 //! (CSC) format. No native pointer outlives the owning `PiqpSolver` workspace.
 
 use crate::Error;
+use crate::numerics::accuracy::{EQUATION, LINEAR};
 use std::ffi::c_int;
 
 const PIQP_INF: f64 = 1e30;
@@ -234,10 +235,10 @@ pub(crate) struct PiqpConfig {
 impl Default for PiqpConfig {
     fn default() -> Self {
         Self {
-            eps_abs: 1e-8,
-            eps_rel: 1e-9,
-            eps_duality_gap_abs: 1e-8,
-            eps_duality_gap_rel: 1e-9,
+            eps_abs: EQUATION,
+            eps_rel: LINEAR,
+            eps_duality_gap_abs: EQUATION,
+            eps_duality_gap_rel: LINEAR,
             max_iter: 250,
         }
     }

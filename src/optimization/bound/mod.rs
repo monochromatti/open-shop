@@ -11,7 +11,8 @@
 //! 3. plan search  the relaxation with energy conserved through the pressure
 //!                 network (energy.rs) and gate positions (gates.rs); branch
 //!                 on decisions and reservoir volumes, and value each complete
-//!                 plan by nonlinear dispatch                     (search.rs)
+//!                 plan by nonlinear dispatch                     (search.rs);
+//!                 completion.rs finds first plans near the relaxation
 //! 4. bound only   without dispatch, add pressure envelopes and the coupled
 //!                 hydraulics (hydraulics.rs) and let SCIP branch spatially
 //!                 on the resulting MINLP
@@ -20,6 +21,7 @@
 //! `U` is the smallest bound found. Every row is valid for all feasible
 //! schedules, so `U` holds whatever stage the time limit interrupts.
 
+mod completion;
 mod curves;
 mod dual;
 mod energy;
@@ -32,7 +34,6 @@ mod search;
 mod surface;
 
 pub(crate) use master::Candidate;
-pub(crate) use search::Purpose;
 
 pub(crate) use relaxation::StorageDomains;
 

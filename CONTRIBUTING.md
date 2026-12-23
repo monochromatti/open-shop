@@ -46,7 +46,9 @@ in the header of their model with a method next to the related family.
 
 The numerical core receives a prepared immutable model, not the planning
 session or its saved controls. Remeshing shares the operating-grid data and
-rebuilds only the mesh-dependent equations. Solver coordinates are converted
+rebuilds only the mesh-dependent equations. Take accuracies from
+`numerics/accuracy.rs`, which derives them from the permitted excess over a
+physical limit and from the requested gap in income. Solver coordinates are converted
 at the optimization boundary; JSON and file access stay in the examples.
 
 Test equations and public behavior, not private layout. For stress testing,

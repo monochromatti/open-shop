@@ -16,6 +16,7 @@
 //! commitment model that also holds when the unit is off.
 
 use super::curves;
+use crate::numerics::accuracy::LINEAR;
 use crate::{Bounds, Efficiency, TableCurve, Unit, hydraulics::machine::electrical_power};
 
 /// Rows: powers of the discharge coordinate. Columns: powers of the head
@@ -89,7 +90,7 @@ impl PowerSurface {
                 knots.push(range.min + (range.max - range.min) * i as f64 / count as f64);
             }
             knots.sort_unstable_by(f64::total_cmp);
-            let merge = 1e-9 * (range.max - range.min);
+            let merge = LINEAR * (range.max - range.min);
             knots.dedup_by(|b, a| *b - *a <= merge);
             knots
         };
@@ -191,7 +192,7 @@ impl PowerSurface {
         on.is_finite().then(|| Plane {
             energy,
             flow: slope,
-            on: on + 1e-9 * limit.max(1.),
+            on: on + LINEAR * limit.max(1.),
         })
     }
 }
@@ -283,7 +284,7 @@ fn generator_line(curve: &TableCurve, rating: Bounds, shaft: Bounds) -> (f64, f6
         .filter(|t| (lo..=hi).contains(t))
         .map(|t| output(t) - slope * t)
         .fold(f64::NEG_INFINITY, f64::max);
-    (slope, offset + 1e-9 * hi.max(1.))
+    (slope, offset + LINEAR * hi.max(1.))
 }
 
 #[cfg(test)]

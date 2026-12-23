@@ -77,6 +77,8 @@ and river operating states. Its relaxation conserves energy through
 reservoirs, tunnels and units, so it accounts for friction and falling
 levels. Nonlinear dispatch and replay value each complete plan on a second
 thread. A saved schedule sets the value to exceed.
+The search stops at a gap of `time_accuracy.relative_objective`, since time
+steps resolve income no further.
 There is no need to call `refine` separately. That method is for studies
 where the supplied discrete decisions must remain fixed.
 

@@ -1,6 +1,7 @@
 //! Equipment limits at hydraulic vertices, with controls held over each
 //! operating interval. Instantaneous pressure equations do not advance storage.
 
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Bounds, Error, PreparedProblem, Schedule,
     numerics::LinearForm,
@@ -488,7 +489,7 @@ impl OperatingPoints {
         };
         let mut events = vec![Vec::new(); p.mesh.dt.len()];
         for (point, excess) in full.points.iter().zip(residuals) {
-            if excess > 1e-7 {
+            if excess > PHYSICAL {
                 for (c, &owns) in point.owners.iter().enumerate() {
                     if owns {
                         events[point.interval].push((point.fraction, c));

@@ -36,6 +36,7 @@
 //! Columns follow routing order: unit flows, tunnels, withdrawals, transfers.
 //! Each is stored in scaled form in SCIP and in m³/s in routing expressions.
 
+use crate::numerics::accuracy::LINEAR;
 use crate::{
     Bounds, Error, PreparedProblem,
     operation::equations::{OperatingExpressions, constrain},
@@ -415,7 +416,7 @@ impl<'m> Master<'m> {
                         reference
                     };
                     // Match the residual allowance in the scaled nonlinear transport law.
-                    let pad = 1e-9 * reference.max.max(1.);
+                    let pad = LINEAR * reference.max.max(1.);
                     let range = law.affine_residual_bounds_on(0., domain);
                     let range = Bounds::new((range.min - pad).max(0.), range.max + pad);
                     model.set_bounds(fraction, range.min / flow_scale, range.max / flow_scale)?;

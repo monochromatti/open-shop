@@ -2,11 +2,13 @@
 //! for the continuous master. Only the support-function calculation below
 //! determines their value, independently of LP feasibility or convergence.
 
+use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL, budget};
 use crate::{
     Bounds,
-    optimization::nlp::piqp::{CscMatrix, PiqpConfig, PiqpSolver},
+    optimization::nlp::piqp::{CscMatrix, PiqpConfig, PiqpSolver, PiqpStatus},
 };
-use oximo::{Model, core::ObjectiveSense, expr::extract_linear};
+use oximo::{Model, core::ObjectiveSense, expr::extract_linear, prelude::VarId};
+use std::collections::VecDeque;
 
 /// Evaluate sup_x c'x + c0 - y'(Ax + a) + sup_b y'b for x in its
 /// variable box and b in the row intervals. Integrality can only reduce it.
@@ -68,80 +70,344 @@ pub(super) struct Continuous {
     pub point: Vec<f64>,
 }
 
-pub(super) fn solve(model: &Model, implied_upper: &[(usize, f64)]) -> Option<Continuous> {
-    let vars = model.resolved_variables();
-    let n = vars.len();
-    let (lb, mut ub): (Vec<_>, Vec<_>) = vars.iter().map(|v| (v.lb, v.ub)).unzip();
-    for &(j, max) in implied_upper {
-        ub[j] = ub[j].min(max);
+/// `lower ≤ Σ terms ≤ upper`. Subtracting a constant can round two limits
+/// to one value, so an equality is marked as such.
+struct Row {
+    terms: Vec<(usize, f64)>,
+    lower: f64,
+    upper: f64,
+    equality: bool,
+}
+
+impl Row {
+    /// Least and greatest value of one term.
+    fn ends(&(j, a): &(usize, f64), lb: &[f64], ub: &[f64]) -> (f64, f64) {
+        let (p, q) = (a * lb[j], a * ub[j]);
+        (p.min(q), p.max(q))
     }
-    if lb.iter().chain(&ub).any(|b| !b.is_finite()) {
-        return None;
+
+    /// Least and greatest value of the row.
+    fn range(&self, lb: &[f64], ub: &[f64]) -> (f64, f64) {
+        let ends = self.terms.iter().map(|term| Self::ends(term, lb, ub));
+        ends.fold((0., 0.), |(least, most), (l, u)| (least + l, most + u))
     }
-    let arena = model.arena();
-    let mut cost = vec![0.; n];
-    for &(v, c) in extract_linear(&arena, model.try_objective().ok()?.expr)?
-        .coeffs
-        .iter()
-    {
-        cost[v.index()] -= c;
+}
+
+/// The rows of a program and the rows in which each column occurs.
+struct Rows {
+    rows: Vec<Row>,
+    of_column: Vec<Vec<usize>>,
+    whole: Vec<bool>,
+}
+
+impl Rows {
+    fn new(rows: Vec<Row>, whole: Vec<bool>) -> Self {
+        let mut of_column = vec![vec![]; whole.len()];
+        for (i, row) in rows.iter().enumerate() {
+            for &(j, _) in &row.terms {
+                of_column[j].push(i);
+            }
+        }
+        Self {
+            rows,
+            of_column,
+            whole,
+        }
     }
-    let mut equalities = vec![vec![]; n];
-    let mut inequalities = vec![vec![]; n];
-    let (mut rhs, mut lower, mut upper) = (vec![], vec![], vec![]);
-    let constraints = model.constraints();
-    let rows = constraints.algebraic().iter().filter(|r| r.active);
-    for row in rows.clone() {
-        let linear = extract_linear(&arena, row.lhs)?;
-        let (columns, i) = if row.lower == row.upper {
-            rhs.push(row.lower - linear.constant);
-            (&mut equalities, rhs.len() - 1)
-        } else {
-            lower.push(row.lower - linear.constant);
-            upper.push(row.upper - linear.constant);
-            (&mut inequalities, lower.len() - 1)
+
+    /// Tighten variable ranges from each row alone: in `l ≤ Σ a x ≤ u` every
+    /// term must leave room for the extremes of the others. Ranges of
+    /// whole-valued columns shrink to whole values. A row is examined again
+    /// when the range of one of its columns changes. Every feasible point is
+    /// kept. Returns false if a row leaves none.
+    fn propagate(
+        &self,
+        start: impl IntoIterator<Item = usize>,
+        lb: &mut [f64],
+        ub: &mut [f64],
+    ) -> bool {
+        let mut queue: VecDeque<usize> = start.into_iter().collect();
+        let mut visits = vec![0; self.rows.len()];
+        let mut queued = vec![false; self.rows.len()];
+        for &i in &queue {
+            queued[i] = true;
+        }
+        while let Some(i) = queue.pop_front() {
+            queued[i] = false;
+            visits[i] += 1;
+            let row = &self.rows[i];
+            let (mut least, mut most) = row.range(lb, ub);
+            let size = [least, most, row.lower, row.upper]
+                .into_iter()
+                .filter(|v| v.is_finite())
+                .fold(0., |size: f64, v| size.max(v.abs()));
+            if least > row.upper + PHYSICAL * size || most < row.lower - PHYSICAL * size {
+                return false;
+            }
+            for term in &row.terms {
+                let (l, u) = Row::ends(term, lb, ub);
+                let (j, a) = *term;
+                // Limits of `a x`, padded against rounding.
+                let pad = LINEAR * size;
+                let high = row.upper - (least - l) + pad;
+                let low = row.lower - (most - u) - pad;
+                let (mut min, mut max) = if a > 0. {
+                    (low / a, high / a)
+                } else {
+                    (high / a, low / a)
+                };
+                if self.whole[j] {
+                    min = (min - PHYSICAL).ceil();
+                    max = (max + PHYSICAL).floor();
+                    if min > ub[j] || max < lb[j] {
+                        return false;
+                    }
+                }
+                let width = ub[j] - lb[j];
+                let mut changed = false;
+                // Small gains are not worth another visit.
+                if min > lb[j] + GAIN * width && min <= ub[j] {
+                    lb[j] = min;
+                    changed = true;
+                }
+                if max < ub[j] - GAIN * width && max >= lb[j] {
+                    ub[j] = max;
+                    changed = true;
+                }
+                if !changed {
+                    continue;
+                }
+                let (l1, u1) = Row::ends(term, lb, ub);
+                least += l1 - l;
+                most += u1 - u;
+                for &k in &self.of_column[j] {
+                    if !queued[k] && visits[k] < VISITS {
+                        queued[k] = true;
+                        queue.push_back(k);
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Times that one row may tighten the ranges.
+const VISITS: usize = 20;
+/// Share of its range that a tightening must remove.
+const GAIN: f64 = 0.01;
+
+/// The continuous master as plain rows, which another thread can solve
+/// again with some columns fixed.
+pub(super) struct Program {
+    cost: Vec<f64>,
+    rows: Rows,
+    lb: Vec<f64>,
+    ub: Vec<f64>,
+    /// Relative accuracy of the optimal value.
+    accuracy: f64,
+}
+
+/// A point and the multiplier of every row.
+struct Solution {
+    point: Vec<f64>,
+    prices: Vec<f64>,
+}
+
+impl Program {
+    /// A program whose value serves a search with relative gap `gap`.
+    /// `None` if the model has an unbounded column, a nonlinear row or
+    /// inconsistent rows.
+    pub fn new(model: &Model, implied_upper: &[(usize, f64)], gap: f64) -> Option<Self> {
+        let vars = model.resolved_variables();
+        let n = vars.len();
+        let (mut lb, mut ub): (Vec<_>, Vec<_>) = vars.iter().map(|v| (v.lb, v.ub)).unzip();
+        for &(j, max) in implied_upper {
+            ub[j] = ub[j].min(max);
+        }
+        if lb.iter().chain(&ub).any(|b| !b.is_finite()) {
+            return None;
+        }
+        let arena = model.arena();
+        let mut cost = vec![0.; n];
+        for &(v, c) in extract_linear(&arena, model.try_objective().ok()?.expr)?
+            .coeffs
+            .iter()
+        {
+            cost[v.index()] -= c;
+        }
+        let mut rows = Vec::new();
+        for row in model.constraints().algebraic().iter().filter(|r| r.active) {
+            let linear = extract_linear(&arena, row.lhs)?;
+            rows.push(Row {
+                terms: linear.coeffs.iter().map(|&(v, a)| (v.index(), a)).collect(),
+                lower: row.lower - linear.constant,
+                upper: row.upper - linear.constant,
+                equality: row.lower == row.upper,
+            });
+        }
+        let whole: Vec<_> = vars.iter().map(|v| v.domain.is_integer()).collect();
+        let all = 0..rows.len();
+        let rows = Rows::new(rows, whole);
+        rows.propagate(all, &mut lb, &mut ub).then_some(Self {
+            cost,
+            rows,
+            lb,
+            ub,
+            // Successive bounds are compared to a share of the gap.
+            accuracy: 0.1 * budget(gap, 1.),
+        })
+    }
+
+    /// Fix columns. The other ranges shrink to what the values leave. If that
+    /// is nothing, the ranges stay as they are and the result is false.
+    pub fn fix(&mut self, values: &[(VarId, f64)]) -> bool {
+        let before = self.ranges();
+        let mut start = Vec::new();
+        for &(column, value) in values {
+            let j = column.index();
+            if value < self.lb[j] || value > self.ub[j] {
+                self.restore(before);
+                return false;
+            }
+            (self.lb[j], self.ub[j]) = (value, value);
+            start.extend(&self.rows.of_column[j]);
+        }
+        start.sort_unstable();
+        start.dedup();
+        let consistent = self.rows.propagate(start, &mut self.lb, &mut self.ub);
+        if !consistent {
+            self.restore(before);
+        }
+        consistent
+    }
+
+    pub fn ranges(&self) -> (Vec<f64>, Vec<f64>) {
+        (self.lb.clone(), self.ub.clone())
+    }
+
+    pub fn restore(&mut self, ranges: (Vec<f64>, Vec<f64>)) {
+        (self.lb, self.ub) = ranges;
+    }
+
+    /// An optimum that keeps a distance above the solver's error from every
+    /// limit, so that the resulting schedule respects them.
+    pub fn point(&self) -> Option<Vec<f64>> {
+        self.solve(EQUATION).map(|s| s.point)
+    }
+
+    pub fn fixed(&self, column: VarId) -> bool {
+        self.lb[column.index()] == self.ub[column.index()]
+    }
+
+    /// Solve with every range narrowed by `margin` at both ends. `None` if the
+    /// solver proves the rows inconsistent.
+    ///
+    /// Columns whose range is below the solver's accuracy are constants. A
+    /// row that no point within the ranges can violate has zero price. The
+    /// solver receives neither.
+    fn solve(&self, margin: f64) -> Option<Solution> {
+        let narrow = |l: f64, u: f64| {
+            if u - l > 4. * margin {
+                (l + margin, u - margin)
+            } else {
+                (l, u)
+            }
         };
-        for &(v, a) in linear.coeffs.iter() {
-            columns[v.index()].push((i, a));
+        let mut free = Vec::new();
+        let mut place = vec![None; self.cost.len()];
+        let mut point = vec![0.; self.cost.len()];
+        for (j, (&l, &u)) in self.lb.iter().zip(&self.ub).enumerate() {
+            if u - l > LINEAR {
+                place[j] = Some(free.len());
+                free.push(j);
+            } else {
+                point[j] = 0_f64.clamp(l, u);
+            }
         }
+        let mut equalities = vec![vec![]; free.len()];
+        let mut inequalities = vec![vec![]; free.len()];
+        let (mut rhs, mut lower, mut upper) = (vec![], vec![], vec![]);
+        // Row of each equality and inequality passed to the solver.
+        let (mut equal, mut ranged) = (vec![], vec![]);
+        for (i, row) in self.rows.rows.iter().enumerate() {
+            let (least, most) = row.range(&self.lb, &self.ub);
+            if least >= row.lower && most <= row.upper
+                || row.terms.iter().all(|&(j, _)| place[j].is_none())
+            {
+                continue;
+            }
+            let constant: f64 = row.terms.iter().map(|&(j, a)| a * point[j]).sum();
+            let (columns, k) = if row.equality {
+                rhs.push(row.lower - constant);
+                equal.push(i);
+                (&mut equalities, rhs.len() - 1)
+            } else {
+                let (l, u) = narrow(row.lower - constant, row.upper - constant);
+                lower.push(l);
+                upper.push(u);
+                ranged.push(i);
+                (&mut inequalities, lower.len() - 1)
+            };
+            for &(j, a) in &row.terms {
+                if let Some(c) = place[j] {
+                    columns[c].push((k, a));
+                }
+            }
+        }
+        let mut prices = vec![0.; self.rows.rows.len()];
+        if free.is_empty() {
+            return Some(Solution { point, prices });
+        }
+        let cost: Vec<_> = free.iter().map(|&j| self.cost[j]).collect();
+        let (lb, ub): (Vec<_>, Vec<_>) =
+            free.iter().map(|&j| narrow(self.lb[j], self.ub[j])).unzip();
+        let solution = PiqpSolver::new()
+            .solve_qp(
+                &CscMatrix::zeros(free.len(), free.len()),
+                &cost,
+                &CscMatrix::from_columns(rhs.len(), equalities),
+                &rhs,
+                &CscMatrix::from_columns(lower.len(), inequalities),
+                &lower,
+                &upper,
+                &lb,
+                &ub,
+                PiqpConfig {
+                    // The bound holds for any multipliers.
+                    eps_abs: LINEAR,
+                    eps_rel: LINEAR,
+                    eps_duality_gap_abs: LINEAR,
+                    eps_duality_gap_rel: self.accuracy,
+                    // Degenerate long horizons never meet these tolerances, but
+                    // their bound settles within 35 iterations.
+                    max_iter: 40,
+                },
+            )
+            .ok()?;
+        if solution.status == PiqpStatus::PrimalInfeasible {
+            return None;
+        }
+        for (&j, x) in free.iter().zip(solution.x) {
+            point[j] = x;
+        }
+        for (&i, y) in equal.iter().zip(solution.y) {
+            prices[i] = y;
+        }
+        for (&i, (hi, lo)) in ranged.iter().zip(solution.z_u.iter().zip(&solution.z_l)) {
+            prices[i] = hi - lo;
+        }
+        Some(Solution { point, prices })
     }
-    let solution = PiqpSolver::new()
-        .solve_qp(
-            &CscMatrix::zeros(n, n),
-            &cost,
-            &CscMatrix::from_columns(rhs.len(), equalities),
-            &rhs,
-            &CscMatrix::from_columns(lower.len(), inequalities),
-            &lower,
-            &upper,
-            &lb,
-            &ub,
-            PiqpConfig {
-                // The bound holds for any multipliers. Stop once it agrees
-                // with the value of the point to well below a planning gap.
-                eps_abs: 1e-9,
-                eps_rel: 1e-9,
-                eps_duality_gap_abs: 1e-6,
-                eps_duality_gap_rel: 1e-7,
-                // Degenerate long horizons never meet these tolerances, but
-                // their bound settles within 35 iterations.
-                max_iter: 40,
-            },
-        )
-        .ok()?;
-    let point = solution.x;
-    let mut equality = solution.y.into_iter();
-    let mut inequality = solution.z_u.into_iter().zip(solution.z_l);
-    let prices = rows.map(|row| {
-        if row.lower == row.upper {
-            equality.next().unwrap()
-        } else {
-            let (hi, lo) = inequality.next().unwrap();
-            hi - lo
-        }
-    });
-    let upper = certificate(model, &lb, &ub, prices)?;
-    Some(Continuous { upper, point })
+}
+
+pub(super) fn solve(model: &Model, program: &Program) -> Option<Continuous> {
+    let solution = program.solve(0.)?;
+    let prices = solution.prices.into_iter();
+    Some(Continuous {
+        upper: certificate(model, &program.lb, &program.ub, prices)?,
+        point: solution.point,
+    })
 }
 
 #[cfg(test)]
@@ -169,15 +435,77 @@ mod tests {
     #[test]
     fn continuous_bound_prices_equalities_and_both_inequality_sides() {
         let model = Model::new("fractional optimum");
-        variable!(model, x, Bin);
+        variable!(model, 0. <= x <= 1.);
         variable!(model, 0. <= y <= 2.);
         variable!(model, -2. <= z <= 2.);
         constraint!(model, y <= 1.5);
         constraint!(model, 2. * x == y);
         constraint!(model, z >= -1.);
         objective!(model, Max, 2. * x - z + 5.);
-        let bound = solve(&model, &[]).unwrap().upper;
+        let bound = solve(&model, &Program::new(&model, &[], 0.).unwrap())
+            .unwrap()
+            .upper;
         assert!((7.5..7.50001).contains(&bound), "{bound}");
+    }
+
+    #[test]
+    fn range_tightening_keeps_every_feasible_point_and_fixes_impossible_states() {
+        // A forebay with 5 units of water and a unit that needs 4 per step
+        // when on, up to 6. It cannot run twice; discharge stays below 5.
+        let rows = vec![
+            Row {
+                terms: vec![(0, 1.), (1, 1.)],
+                lower: 0.,
+                upper: 5.,
+                equality: false,
+            },
+            Row {
+                terms: vec![(0, 1.), (2, -4.)],
+                lower: 0.,
+                upper: f64::INFINITY,
+                equality: false,
+            },
+            Row {
+                terms: vec![(0, 1.), (2, -6.)],
+                lower: f64::NEG_INFINITY,
+                upper: 0.,
+                equality: false,
+            },
+            Row {
+                terms: vec![(1, 1.), (3, -7.)],
+                lower: 0.,
+                upper: f64::INFINITY,
+                equality: false,
+            },
+        ];
+        let rows = Rows::new(rows, vec![false, false, true, true]);
+        let (start_lb, start_ub) = ([0.; 4], [6., 6., 1., 1.]);
+        let (mut lb, mut ub) = (start_lb, start_ub);
+        assert!(rows.propagate(0..4, &mut lb, &mut ub));
+        // The second unit needs 7 units of water, which are not there.
+        assert_eq!(ub[3], 0.);
+        assert!(ub[0] < 5.001 && ub[1] < 5.001);
+        // Water for both units at once is not there either.
+        assert!(!rows.propagate(0..4, &mut [0., 0., 1., 1.], &mut start_ub.clone()));
+        for i in 0..=60 {
+            for j in 0..=60 {
+                for states in 0..4 {
+                    let x = [
+                        f64::from(i) / 10.,
+                        f64::from(j) / 10.,
+                        f64::from(states & 1),
+                        f64::from(states >> 1),
+                    ];
+                    let feasible = rows.rows.iter().all(|row| {
+                        let sum: f64 = row.terms.iter().map(|&(k, a)| a * x[k]).sum();
+                        (row.lower..=row.upper).contains(&sum)
+                    });
+                    if feasible {
+                        assert!((0..4).all(|k| lb[k] <= x[k] && x[k] <= ub[k]), "{x:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -195,6 +523,6 @@ mod tests {
             )
             .is_none()
         );
-        assert!(solve(&model, &[]).is_none());
+        assert!(Program::new(&model, &[], 0.).is_none());
     }
 }

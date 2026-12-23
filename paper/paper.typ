@@ -1402,12 +1402,26 @@ program and proceed in one of four ways.
   gap, no plan below the node can improve on that income by more, and we
   discard the node.
 + If its solution violates the friction or turbine laws, we add the tangent
-  planes it violates and solve again.
+  planes it violates and solve again. All these laws together may overstate
+  income by a tenth of the requested gap, divided equally among them.
 + If it overstates the energy stored at some time, we divide the range of
   that reservoir's volume in two. On each part the linear upper bound on
   stored energy is tighter.
 + Otherwise we branch on a fractional decision. When none is left we
   submit the plan to nonlinear dispatch.
+
+Before solving the program we tighten the range of each variable from the
+rows that contain it, as in @belotti2010, and round the range of a decision
+to whole values. This excludes, for example, operating hours for which a
+small forebay cannot hold enough water. Rows that no point within the ranges
+can violate are left out.
+
+The first plans come from the program itself. We fix the decisions in turn,
+those closest to a whole value first, and tighten the ranges after each. A
+decision whose nearest value no longer fits takes the other one. Once all are
+fixed we solve the program again for flows and storage. If the rows together
+leave no solution, we fix half as many and let the remaining decisions adapt.
+These plans supply an early schedule while the tree is being prepared.
 
 Dispatch runs on a second thread while the tree continues. Its
 starting point is the relaxation's own trajectory, which already respects

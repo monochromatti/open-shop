@@ -1,5 +1,6 @@
 //! Project physical trajectories to solver coordinates and decode solver iterates.
 
+use crate::numerics::accuracy::PHYSICAL;
 use crate::optimization::start::{DiscreteControls, StartingPoint};
 use crate::{Error, PreparedProblem, Schedule, Validation, deadline::Deadline};
 use oximo::expr::VarId;
@@ -256,7 +257,7 @@ impl DispatchVariables {
             schedule,
             junction_head,
             reserve_capacity.as_ref(),
-            tolerance.max(1e-7),
+            tolerance.max(PHYSICAL),
         )?;
         schedule.validation.feasible = false;
         Ok(schedule)

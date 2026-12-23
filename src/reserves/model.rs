@@ -2,6 +2,7 @@
 
 use super::{ReserveCapacity, response_allowance};
 use crate::PreparedProblem;
+use crate::numerics::accuracy::EQUATION;
 use crate::{Attribute, Error, Object};
 use oximo::{expr::VarId, prelude::*};
 
@@ -39,7 +40,7 @@ pub(crate) fn read_capacity(ids: &CapacityIds, value: impl Fn(VarId) -> f64) -> 
                         row.iter()
                             .map(|id| {
                                 let value = value(*id);
-                                if (-1e-8..0.).contains(&value) {
+                                if (-EQUATION..0.).contains(&value) {
                                     0.
                                 } else {
                                     value

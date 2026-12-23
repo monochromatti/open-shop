@@ -1,0 +1,36 @@
+//! The accuracy of every calculation, from two quantities.
+//!
+//! **Physical limits.** A schedule may exceed a scaled limit by `PHYSICAL`.
+//! Each calculation is ten times as accurate as the one that uses its
+//! result, so that its error cannot decide the outcome there:
+//!
+//! ```text
+//!   PHYSICAL   replay accepts or rejects a schedule
+//!   EQUATION   dispatch solves the hydraulic equations
+//!   LINEAR     linear and quadratic programs supply its steps and plans
+//! ```
+//!
+//! A distance that must exceed the error of one level is the next level up.
+//!
+//! **Income.** A search is asked for a relative gap. Its approximations are
+//! refined until each kind overstates income by at most `SHARE` of that gap.
+//! The amount is divided equally over the places where the kind occurs.
+
+/// Greatest violation of a scaled limit in an accepted schedule.
+pub(crate) const PHYSICAL: f64 = 1e-7;
+/// Residual of the nonlinear equations in dispatch, by default.
+pub(crate) const EQUATION: f64 = 0.1 * PHYSICAL;
+/// Residual of linear and quadratic programs.
+pub(crate) const LINEAR: f64 = 0.1 * EQUATION;
+/// Income at stake from limits exceeded by `PHYSICAL`, relative to all
+/// income. A scarce resource can be worth many times its share.
+pub(crate) const INCOME: f64 = 100. * PHYSICAL;
+
+/// Share of the requested gap that one kind of approximation may use.
+pub(crate) const SHARE: f64 = 0.1;
+
+/// Income that one kind of approximation may overstate. It cannot be
+/// resolved below the accuracy of the limits.
+pub(crate) fn budget(gap: f64, income: f64) -> f64 {
+    (SHARE * gap).max(PHYSICAL) * income.abs()
+}

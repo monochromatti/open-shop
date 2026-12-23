@@ -1,4 +1,5 @@
 //! Continuous dispatch with fixed discrete decisions, hydraulic restoration and replay.
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Error, PreparedProblem, Schedule, SolveOptions,
     deadline::Deadline,
@@ -22,7 +23,7 @@ impl PreparedProblem<'_> {
         controls: &crate::Controls,
         options: &SolveOptions,
     ) -> Result<Schedule, Error> {
-        self.refine_until(controls, None, options, &mut |_| false)
+        self.refine_until(controls, None, options, &mut |_| {})
     }
 
     /// Improve dispatch from physical controls. With a `plan`, its decisions
@@ -32,7 +33,7 @@ impl PreparedProblem<'_> {
         controls: &crate::Controls,
         plan: Option<&DiscreteControls>,
         options: &SolveOptions,
-        stop: &mut dyn FnMut(&Schedule) -> bool,
+        found: &mut dyn FnMut(&Schedule),
     ) -> Result<Schedule, Error> {
         options.validate()?;
         let started = Instant::now();
@@ -55,7 +56,7 @@ impl PreparedProblem<'_> {
                 if let Some(plan) = plan
                     && (error.failed_attempt() || matches!(error, Error::Input(_))) =>
             {
-                return self.dispatch_until(plan.clone(), None, options, deadline, stop);
+                return self.dispatch_until(plan.clone(), None, options, deadline, found);
             }
             Err(error) => return Err(error),
         };
@@ -85,7 +86,7 @@ impl PreparedProblem<'_> {
             Some(&start),
             &budget,
             deadline,
-            stop,
+            found,
         );
         let accepted = physical.validation.feasible
             && physical.time_error.as_ref().is_some_and(|e| e.converged());
@@ -109,7 +110,7 @@ impl PreparedProblem<'_> {
         options: &SolveOptions,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
-        self.dispatch_until(controls, start, options, deadline, &mut |_| false)
+        self.dispatch_until(controls, start, options, deadline, &mut |_| {})
     }
 
     fn dispatch_until(
@@ -118,7 +119,7 @@ impl PreparedProblem<'_> {
         start: Option<&StartingPoint>,
         options: &SolveOptions,
         deadline: Deadline,
-        stop: &mut dyn FnMut(&Schedule) -> bool,
+        found: &mut dyn FnMut(&Schedule),
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
         // Start optimization on a smaller mesh by merging adjacent hydraulic
@@ -198,7 +199,7 @@ impl PreparedProblem<'_> {
             // Step differences estimate discretization error only after the
             // algebraic water and pressure equations have been solved. A
             // violated operating bound alone does not prevent that estimate.
-            let tolerance = options.tolerance.max(1e-7);
+            let tolerance = options.tolerance.max(PHYSICAL);
             if result.validation.water_balance > tolerance
                 || result.validation.pressure_balance > 100. * tolerance
             {
@@ -268,7 +269,8 @@ impl PreparedProblem<'_> {
                     best = Some(result.clone());
                 }
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
-                if budget.time_limit <= 0.01 || revenue_optimized || stop(&result) {
+                found(&result);
+                if budget.time_limit <= 0.01 || revenue_optimized {
                     return Ok(best.take().unwrap());
                 }
                 let point = StartingPoint::from_schedule(problem, &result)?;
@@ -391,7 +393,7 @@ impl PreparedProblem<'_> {
             {
                 best_feasible = Some(feasible);
             }
-            let tolerance = options.tolerance.max(1e-7);
+            let tolerance = options.tolerance.max(PHYSICAL);
             if termination == nlp::Termination::Optimality
                 && result.validation.water_balance <= tolerance
                 && result.validation.pressure_balance <= 100. * tolerance

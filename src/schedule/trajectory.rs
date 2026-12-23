@@ -1,13 +1,11 @@
 //! Hydraulic reconstruction, electrical production, value and operating residuals.
 
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Controls, Error, ObjectiveComponents, PreparedProblem, Schedule, ScheduleCase, Validation,
     deadline::Deadline, economics::gate_adjustment_cost, hydraulics::hydraulic_heads,
     numerics::time_grid::TimeDiscretization,
 };
-
-/// Water balance is checked as a discharge residual in m³/s.
-pub(super) const RECONSTRUCTION_TOLERANCE: f64 = 1e-7;
 
 /// Original-window quantities used by operating equations. Nonlinear physical
 /// laws are evaluated on hydraulic cells, before these averages are taken.
@@ -1151,7 +1149,7 @@ impl PreparedProblem<'_> {
             schedule,
             junctions,
             controls.reserve_capacity.as_ref(),
-            RECONSTRUCTION_TOLERANCE,
+            PHYSICAL,
         )?;
         deadline.check()?;
         self.routing.complete_columns(&mut columns);
@@ -1175,7 +1173,7 @@ impl PreparedProblem<'_> {
             .residual(self, &physical)?
             .max(path_excess);
         physical.validation.operating_limits = physical.validation.operating_limits.max(excess);
-        physical.validation.feasible &= excess <= 1e-7;
+        physical.validation.feasible &= excess <= PHYSICAL;
         deadline.check()?;
         Ok(physical)
     }

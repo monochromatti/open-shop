@@ -1,5 +1,6 @@
 //! Continue a scheduling horizon from independently reconstructed history.
 
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{Error, PreparedProblem, Schedule, ScheduleCase, SoftTarget, StorageHistory};
 
 /// Execute the prefix of an on/off schedule and return its state and elapsed time.
@@ -101,7 +102,7 @@ impl PreparedProblem<'_> {
             None
         };
         if let Some(paths) = &storage_paths
-            && problem.storage_path_residual(paths, &mut Vec::new()) > 1e-7
+            && problem.storage_path_residual(paths, &mut Vec::new()) > PHYSICAL
         {
             return Err(Error::Input(
                 "restart controls violate interior storage or level limits".into(),

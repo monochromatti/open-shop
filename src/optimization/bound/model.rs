@@ -1,6 +1,7 @@
 //! Full-grid master and spatial refinement. Objective values are in
 //! currency outside this module and scaled currency inside SCIP.
 use super::{Relaxation, Search, gates::Gates, hydraulics, relative_gap};
+use crate::numerics::accuracy::{EQUATION, LINEAR, budget};
 use crate::optimization::master::Master;
 use crate::{Error, PreparedProblem, optimization::nlp::linear_expression};
 use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 const OBJECTIVE_SCALE: f64 = 1000.;
 
 fn bound_margin(value: f64) -> f64 {
-    1e-8 * value.abs().max(1.)
+    EQUATION * value.abs().max(1.)
 }
 
 fn objective_upper_bound(dual: Option<f64>) -> Option<f64> {
@@ -125,7 +126,7 @@ impl PreparedProblem<'_> {
             .threads(1)
             .verbose(false)
             .mip_gap(0.05)
-            .real_param("numerics/feastol", 1e-9)
+            .real_param("numerics/feastol", LINEAR)
             .real_param("heuristics/completesol/maxunknownrate", 1.0)
             .time_limit(Duration::from_secs_f64(remaining));
         // The persistent interface passes the warm commands as a partial start.
@@ -201,35 +202,40 @@ impl PreparedProblem<'_> {
             reserve_columns,
         );
         let searched = std::thread::scope(|scope| -> Result<_, Error> {
-            let mut dispatcher =
-                super::search::Dispatcher::start(scope, dispatch, feasible, OBJECTIVE_SCALE);
+            let mut dispatcher = super::search::Dispatcher::start(
+                scope,
+                dispatch,
+                columns.clone(),
+                started + allowance,
+                feasible,
+                OBJECTIVE_SCALE,
+            );
             let mut last = f64::INFINITY;
-            let mut relaxed = None;
+            let mut waiting = None;
             for _ in 0..30 {
                 // The tree continues these cuts, so leave it half of the time.
                 let limit = if tree { allowance / 2 } else { allowance };
                 if started.elapsed() >= limit {
                     break;
                 }
-                let Some(solution) = super::dual::solve(&model, &generation.implied_upper) else {
+                let Some(program) =
+                    super::dual::Program::new(&model, &generation.implied_upper, max_relative_gap)
+                else {
+                    break;
+                };
+                let Some(solution) = super::dual::solve(&model, &program) else {
                     break;
                 };
                 let bound = objective_upper_bound(Some(solution.upper)).unwrap();
-                let rows = energy.violated(
-                    |v| solution.point[v.index()],
-                    super::search::law_tolerance(max_relative_gap),
-                );
+                let allowed = budget(max_relative_gap, feasible.unwrap_or(bound));
+                let rows = energy.violated(|v| solution.point[v.index()], allowed);
                 if feasible.is_none_or(|value| bound >= value) {
                     early = Some(early.map_or(bound, |prior| prior.min(bound)));
                 }
                 if tree {
-                    dispatcher.secure(|| columns.candidate(|v| solution.point[v.index()]));
+                    waiting = dispatcher.complete(Box::new((program, solution.point)));
                 }
-                relaxed = Some(solution.point);
-                if rows.is_empty()
-                    || (last - bound).abs()
-                        <= (0.02 * max_relative_gap).clamp(1e-7, 2e-5) * bound.abs()
-                {
+                if rows.is_empty() || (last - bound).abs() <= allowed {
                     break;
                 }
                 last = bound;
@@ -238,13 +244,14 @@ impl PreparedProblem<'_> {
             if !tree {
                 return Ok(None);
             }
-            let first = relaxed.map(|point| columns.candidate(|v| point[v.index()]));
+            if let Some(start) = waiting {
+                dispatcher.queue(start);
+            }
             let upper = early.unwrap_or(f64::INFINITY);
             super::search::search(
                 &model,
                 energy,
                 columns,
-                first,
                 dispatcher,
                 upper,
                 allowance.saturating_sub(started.elapsed()),

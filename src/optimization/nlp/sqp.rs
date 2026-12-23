@@ -27,6 +27,7 @@
 
 pub(crate) mod tangent;
 
+use crate::numerics::accuracy::LINEAR;
 use crate::{
     Error, SolveOptions,
     optimization::nlp::{
@@ -243,7 +244,8 @@ impl NlpStructure {
             .is_some_and(|(dual_l1, comp_l1)| dual_l1 <= tol && comp_l1 <= tol)
     }
 
-    /// Snap bound roundoff and exact concave discharge-knot landings.
+    /// Land exactly on a bound or a concave discharge knot that a step misses
+    /// by no more than the error of the quadratic program.
     /// Larger violations belong in the filter.
     fn trial_step(
         &self,
@@ -256,13 +258,13 @@ impl NlpStructure {
         for (j, value) in trial.iter_mut().enumerate() {
             *value = x[j] + alpha * d[j];
             let (lo, hi) = (self.x_l[j], self.x_u[j]);
-            if lo <= hi && *value >= lo - 1e-10 && *value <= hi + 1e-10 {
+            if lo <= hi && *value >= lo - LINEAR && *value <= hi + LINEAR {
                 *value = value.clamp(lo, hi);
             }
         }
         for &(flow, target) in kink_targets {
             let (lo, hi) = (self.x_l[flow], self.x_u[flow]);
-            if (trial[flow] - target).abs() <= 1e-11 && target >= lo && target <= hi {
+            if (trial[flow] - target).abs() <= LINEAR && target >= lo && target <= hi {
                 trial[flow] = target;
             }
         }
@@ -1859,7 +1861,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
             for &(flow, target) in &self.kink_targets {
                 let (lo, hi) = (self.structure.x_l[flow], self.structure.x_u[flow]);
-                if (self.trial.corrected[flow] - target).abs() <= 1e-11
+                if (self.trial.corrected[flow] - target).abs() <= LINEAR
                     && target >= lo
                     && target <= hi
                 {
