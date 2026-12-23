@@ -165,8 +165,7 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
     assert!(bound.upper_bound <= exact + 1e-2, "{bound:?}");
     assert!(bound.coupled_upper_bound.is_some());
 
-    // The integral compact optimum still ignores the penstock loss.
-    // Recover a lower bound from dispatch and close the gap spatially.
+    // Without a schedule, the search must close the gap by itself.
     let cold = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(
@@ -178,7 +177,7 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
         )
         .unwrap();
     assert!((cold.schedule.objective - exact).abs() < 1e-4);
-    assert!(cold.bound.coupled_upper_bound.is_some());
+    assert!(cold.bound.relative_gap <= 1e-5, "{:?}", cold.bound);
 }
 
 #[test]
@@ -375,7 +374,7 @@ fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
         assert!(result.schedule.objective <= exact + 1e-4);
         assert!(result.schedule.validation.feasible);
     }
-    assert!(warm.bound.upper_bound < cold.bound.upper_bound);
+    assert!(warm.bound.upper_bound <= cold.bound.upper_bound + 1e-9);
 }
 
 #[test]

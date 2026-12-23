@@ -2273,6 +2273,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             Search::Tighten(schedule, bound.upper_bound),
             Duration::ZERO,
             0.,
+            &|_| None,
         )
         .unwrap();
     assert_eq!(interrupted.upper_bound, bound.upper_bound);
@@ -2284,6 +2285,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             Search::Bound(schedule, BoundScope::Case),
             Duration::ZERO,
             0.,
+            &|_| None,
         ),
         Err(Error::TimeLimit)
     ));

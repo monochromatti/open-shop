@@ -20,7 +20,7 @@ use pounce_nl::nl_reader::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp, Unary
 use crate::{Error, SolveOptions, deadline::Deadline};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Termination {
     Optimality,
     Feasibility,

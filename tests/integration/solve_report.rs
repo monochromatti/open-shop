@@ -92,6 +92,7 @@ fn ordinary_solve_refines_the_first_verified_water_plan() {
     // refinement still strictly improves revenue with those same turbines running.
     assert!(report.schedule.objective > first);
     assert!(report.events.iter().any(|e| matches!(
-        e.step, SearchStep::Refinement(Some(t)) if t.verified && t.objective > first
+        e.step, SearchStep::Dispatch(Some(t)) | SearchStep::Refinement(Some(t))
+            if t.verified && t.objective > first
     )));
 }

@@ -451,6 +451,12 @@ impl<'m> Master<'m> {
         Ok(())
     }
 
+    /// Flow range of tunnel `e` in hydraulic step `t`, over its gate positions.
+    pub(crate) fn tunnel_bounds(&self, problem: &PreparedProblem<'_>, e: usize, t: usize) -> Bounds {
+        let nt = problem.mesh.dt.len();
+        self.column_bounds[(problem.case().system.units.len() + e) * nt + t]
+    }
+
     /// Project the change in arrival rate onto unit commitments. The original
     /// volume constraints remain in force for the actual flow decisions.
     fn constrain_storage_swings(

@@ -153,6 +153,7 @@ impl PreparedProblem<'_> {
         search: Search<'_>,
         allowance: Duration,
         max_relative_gap: f64,
+        dispatch: &(dyn Fn(&crate::Controls) -> Option<f64> + Sync),
     ) -> Result<Relaxation, Error> {
         let started = Instant::now();
         let (feasible, fixed) = search.reference()?;
@@ -172,36 +173,82 @@ impl PreparedProblem<'_> {
         let rows = hydraulics::MasterRows::new(self, &master);
         let network = hydraulics::Network::new(&rows, &master, &generation, &storage_domains);
         let domains = network.reachable_heads(self)?;
-        let conversion = master.power_envelopes(self, &model, &domains);
+        master.power_envelopes(self, &model, &domains);
         let direct = self.gates_follow_withdrawals();
         let cold_master = direct && feasible.is_none();
-        network.intake_power(self, &model, &domains, &conversion, cold_master);
-        // Preserve the sparse integer search until a physical plan is available.
-        // The level planes couple consecutive storage vertices.
-        if feasible.is_some() {
-            network.reservoir_power(self, &model, &domains);
-        }
+        let energy = network.conserve_energy(self, &model, &master, &domains)?;
         let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
         value = value - network.constrain_economics(self, &model, &target_levels)?;
         // Gate-movement costs are nonnegative and enter with the exact gate graph.
         objective!(model, Max, value / OBJECTIVE_SCALE);
+        let add = |rows: Vec<super::energy::Row>| {
+            for row in rows {
+                let sum = row
+                    .terms
+                    .iter()
+                    .fold(zero, |sum, &(v, a)| sum + model.variable_handle(v) * a);
+                constraint!(model, sum <= row.upper);
+            }
+        };
+        add(energy.initial());
         // 2. Dual bound. Cold search needs integral controls. With a verified
         // objective, a continuous dual alone may already establish the gap.
         let mut early = match search {
             Search::Tighten(_, prior) => Some(prior),
             _ => None,
         };
-        if let Some(value) = feasible
-            && started.elapsed() < allowance
-            && let Some(bound) =
-                objective_upper_bound(super::dual::upper_bound(&model, &generation.implied_upper))
-            && bound >= value
-        {
-            early = Some(early.map_or(bound, |prior| prior.min(bound)));
+        let mut last = f64::INFINITY;
+        let mut relaxed = None;
+        for round in 0..30 {
+            if started.elapsed() >= allowance {
+                break;
+            }
+            let clock = Instant::now();
+            let Some(solution) = super::dual::solve(&model, &generation.implied_upper) else {
+                break;
+            };
+            let lp = clock.elapsed();
+            let bound = objective_upper_bound(Some(solution.upper)).unwrap();
+            let rows = energy.violated(|v| solution.point[v.index()], 0.01);
+            if std::env::var("TRACE").is_ok() {
+                eprintln!(
+                    "round {round} bound {bound:.1} lp {:.2}s cuts {} in {:.2}s total {:.2}s size {}x{}",
+                    lp.as_secs_f64(),
+                    rows.len(),
+                    clock.elapsed().as_secs_f64() - lp.as_secs_f64(),
+                    started.elapsed().as_secs_f64(),
+                    model.num_constraints(),
+                    model.num_variables()
+                );
+            }
+            if feasible.is_none_or(|value| bound >= value) {
+                early = Some(early.map_or(bound, |prior| prior.min(bound)));
+            }
+            relaxed = Some(solution.point);
+            if rows.is_empty() || (last - bound).abs() <= 2e-5 * bound.abs() {
+                break;
+            }
+            last = bound;
+            add(rows);
+        }
+        if cold_master && let (Some(point), Some(upper)) = (relaxed, early) {
+            let columns = master.command_columns(self);
+            let controls = columns.controls(|v| point[v.index()]);
+            let remaining = allowance.saturating_sub(started.elapsed());
+            let upper_bound = super::search::search(
+                &model, energy, columns, controls, dispatch, upper, remaining,
+                max_relative_gap, OBJECTIVE_SCALE,
+            )?;
+            return Ok(Relaxation {
+                proposal: None,
+                upper_bound,
+                controls: None,
+                coupled_upper_bound: None,
+            });
         }
         let remaining = allowance.saturating_sub(started.elapsed());
         if let (Some(upper_bound), Some(value)) = (early, feasible)
-            && (remaining.is_zero() || relative_gap(upper_bound, value) <= max_relative_gap)
+            && (std::env::var("LPONLY").is_ok() || remaining.is_zero() || relative_gap(upper_bound, value) <= max_relative_gap)
         {
             return Ok(Relaxation {
                 proposal: None,

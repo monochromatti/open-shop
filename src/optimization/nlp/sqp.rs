@@ -639,6 +639,11 @@ impl ElasticQp {
 // coordinates; violations are absolute constraint residuals.
 // ---------------------------------------------------------------------------
 
+/// Iterations that must together improve a feasible objective by at least
+/// `PROGRESS (1 + |f|)`. Near a table kink the steps can shrink without
+/// meeting the stationarity test while revenue has settled.
+const PROGRESS_WINDOW: usize = 20;
+const PROGRESS: f64 = 1e-6;
 /// Initial trust radius Δ₀.
 const INITIAL_TRUST_RADIUS: f64 = 0.5;
 /// Largest trust radius after expansion.
@@ -795,7 +800,15 @@ pub(crate) fn solve<'a, 'f>(
     let (mut d_l, mut d_u) = (vec![0.0; n], vec![0.0; n]);
     let max_iterations = options.max_iterations.max(0) as usize;
     let mut restoration: Option<Restoration> = None;
+    let mut milestone = (0, sqp.best_f);
     let status = loop {
+        if sqp.optimality() && restoration.is_none() && sqp.centering.steps_left == 0 {
+            if !(milestone.1 - sqp.best_f <= PROGRESS * (1. + sqp.best_f.abs())) {
+                milestone = (sqp.iterations, sqp.best_f);
+            } else if sqp.iterations - milestone.0 >= PROGRESS_WINDOW {
+                break SolverStatus::Acceptable;
+            }
+        }
         if sqp.iterations >= max_iterations {
             break SolverStatus::IterationLimit;
         }
@@ -901,6 +914,13 @@ pub(crate) fn solve<'a, 'f>(
             Step::Rejected => break SolverStatus::LocalInfeasibility,
         }
         sqp.last_iteration_seconds = iteration_started.elapsed().as_secs_f64();
+        if std::env::var("TRACE").is_ok_and(|v| v == "nlp") {
+            eprintln!(
+                "SQP n={n} m={m} it {} f {:.9} best {:.9} v {:.1e} tr {:.1e} reg {:.1e} restoring {} {:.3}s",
+                sqp.iterations, sqp.iterate.f, sqp.best_f, sqp.iterate.v_inf, sqp.trust_radius,
+                sqp.regularization, restoration.is_some(), started.elapsed().as_secs_f64()
+            );
+        }
     };
     Ok(sqp.solution(status))
 }

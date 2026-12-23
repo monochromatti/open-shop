@@ -19,11 +19,14 @@
 
 mod curves;
 mod dual;
+mod energy;
 mod hydraulics;
 mod intake;
 mod master;
 mod model;
 mod relaxation;
+mod search;
+mod surface;
 
 pub(crate) use relaxation::StorageDomains;
 

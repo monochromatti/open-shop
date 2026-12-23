@@ -52,10 +52,14 @@ fn lake(initial: f64, rates: &[f64], prices: &[f64]) -> ScheduleCase {
     case
 }
 
+/// Differences of incomes for small volumes need more digits than a plan.
 fn income(case: &ScheduleCase) -> f64 {
     let s = SchedulingProblem::new(case)
         .unwrap()
-        .solve(&SolveOptions::default())
+        .solve(&SolveOptions {
+            tolerance: 1e-10,
+            ..Default::default()
+        })
         .unwrap();
     assert!(s.validation.feasible);
     assert_eq!(s.commitment[0], case.commitment["G"]);
@@ -69,7 +73,7 @@ fn check(case: &ScheduleCase, hour: usize, left: f64, right: f64) {
     let mut problem = SchedulingProblem::new(case).unwrap();
     let options = SolveOptions::default();
     let s = problem.solve(&options).unwrap();
-    let base = s.objective;
+    let base = income(case);
     let values = problem.inflow_values(&s, &options).unwrap();
     let (loss, gain) = values.directions(0, hour).unwrap();
     let price = values.prices().unwrap()[0][hour];

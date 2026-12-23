@@ -4,7 +4,7 @@
 
 use crate::{
     Bounds,
-    optimization::nlp::piqp::{CscMatrix, PiqpSolver},
+    optimization::nlp::piqp::{CscMatrix, PiqpConfig, PiqpSolver},
 };
 use oximo::{Model, core::ObjectiveSense, expr::extract_linear};
 
@@ -62,7 +62,13 @@ fn certificate(
     upper.is_finite().then_some(upper)
 }
 
-pub(super) fn upper_bound(model: &Model, implied_upper: &[(usize, f64)]) -> Option<f64> {
+/// The continuous optimum and a bound that holds whatever its accuracy.
+pub(super) struct Continuous {
+    pub upper: f64,
+    pub point: Vec<f64>,
+}
+
+pub(super) fn solve(model: &Model, implied_upper: &[(usize, f64)]) -> Option<Continuous> {
     let vars = model.resolved_variables();
     let n = vars.len();
     let (lb, mut ub): (Vec<_>, Vec<_>) = vars.iter().map(|v| (v.lb, v.ub)).unzip();
@@ -110,9 +116,21 @@ pub(super) fn upper_bound(model: &Model, implied_upper: &[(usize, f64)]) -> Opti
             &upper,
             &lb,
             &ub,
-            Default::default(),
+            PiqpConfig {
+                // The bound holds for any multipliers. Stop once it agrees
+                // with the value of the point to well below a planning gap.
+                eps_abs: 1e-9,
+                eps_rel: 1e-9,
+                eps_duality_gap_abs: 1e-6,
+                eps_duality_gap_rel: 1e-7,
+                max_iter: std::env::var("ITER").map_or(90, |v| v.parse().unwrap()),
+            },
         )
         .ok()?;
+    if std::env::var("TRACE").is_ok() {
+        eprintln!("   {:?} {} equalities", solution.status, rhs.len());
+    }
+    let point = solution.x;
     let mut equality = solution.y.into_iter();
     let mut inequality = solution.z_u.into_iter().zip(solution.z_l);
     let prices = rows.map(|row| {
@@ -123,7 +141,8 @@ pub(super) fn upper_bound(model: &Model, implied_upper: &[(usize, f64)]) -> Opti
             hi - lo
         }
     });
-    certificate(model, &lb, &ub, prices)
+    let upper = certificate(model, &lb, &ub, prices)?;
+    Some(Continuous { upper, point })
 }
 
 #[cfg(test)]
@@ -158,7 +177,7 @@ mod tests {
         constraint!(model, 2. * x == y);
         constraint!(model, z >= -1.);
         objective!(model, Max, 2. * x - z + 5.);
-        let bound = upper_bound(&model, &[]).unwrap();
+        let bound = solve(&model, &[]).unwrap().upper;
         assert!((7.5..7.50001).contains(&bound), "{bound}");
     }
 
@@ -177,6 +196,6 @@ mod tests {
             )
             .is_none()
         );
-        assert!(upper_bound(&model, &[]).is_none());
+        assert!(solve(&model, &[]).is_none());
     }
 }

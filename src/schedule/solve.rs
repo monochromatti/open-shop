@@ -278,49 +278,50 @@ impl PreparedProblem<'_> {
         trace: &mut Trace,
         deadline: Deadline,
     ) -> Result<Option<Schedule>, Error> {
-        let seconds = deadline.remaining() - STEP_SHARE * options.time_limit;
+        let seconds = deadline.remaining();
         if seconds <= 0. || !self.gates_follow_withdrawals() {
             return Ok(None);
         }
-        let master = match self.solve_relaxation(
+        // The search values every plan here, on another thread.
+        let shared = std::sync::Mutex::new((trace, None::<Schedule>));
+        let dispatch = |controls: &Controls| -> Option<f64> {
+            let mut budget = options.clone();
+            budget.time_limit = deadline.remaining();
+            if budget.time_limit <= 0.01 {
+                return None;
+            }
+            let mut value: Option<f64> = None;
+            let mut consider = |plan: &Schedule| {
+                let trial = Trial::of(plan);
+                let (trace, best) = &mut *shared.lock().unwrap();
+                if trial.verified {
+                    value = Some(value.map_or(plan.objective, |v| v.max(plan.objective)));
+                    if best.as_ref().is_none_or(|s| plan.objective >= s.objective) {
+                        *best = Some(plan.clone());
+                    }
+                }
+                trace.record(SearchStep::Dispatch(Some(trial)));
+            };
+            let result = self.refine_until(controls, &budget, &mut |plan| {
+                consider(plan);
+                false
+            });
+            if let Ok(plan) = result {
+                consider(&plan);
+            }
+            value
+        };
+        match self.solve_relaxation(
             crate::optimization::bound::Search::Cold,
             Duration::from_secs_f64(seconds),
-            proposal::COMMITMENT_GAP,
+            1e-3,
+            &dispatch,
         ) {
-            Ok(master) => master,
-            Err(e) if e.failed_attempt() => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.failed_attempt() => {}
             Err(e) => return Err(e),
-        };
-        if let Some(step) = master.proposal {
-            trace.record(step);
         }
-        let Some(controls) = master.controls else {
-            return Ok(None);
-        };
-        let mut budget = options.clone();
-        budget.time_limit = deadline.remaining();
-        deadline.check()?;
-        // Keep a replayed checkpoint even if later corrections exhaust the
-        // deadline. An unsuccessful local trial never cuts off a commitment.
-        let mut best: Option<Schedule> = None;
-        let mut consider = |plan: &Schedule| {
-            let trial = Trial::of(plan);
-            if trial.verified && best.as_ref().is_none_or(|s| plan.objective >= s.objective) {
-                best = Some(plan.clone());
-            }
-            trial
-        };
-        let result = self.refine_until(&controls, &budget, &mut |plan| {
-            trace.record(SearchStep::Dispatch(Some(consider(plan))));
-            false
-        });
-        let trial = match result {
-            Ok(plan) => Some(consider(&plan)),
-            Err(e) if e.failed_replay() || matches!(e, Error::Input(_)) => None,
-            Err(e) => return Err(e),
-        };
-        trace.record(SearchStep::Refinement(trial));
-        Ok(best)
+        Ok(shared.into_inner().unwrap().1)
     }
 
     /// Alternate MILP proposals and nonlinear dispatch until a verified
@@ -348,7 +349,7 @@ impl PreparedProblem<'_> {
             best = Some(plan);
             refined = true;
         }
-        while options.time_limit - started.elapsed().as_secs_f64() > 0.01 {
+        while std::env::var("NOPROP").is_err() && options.time_limit - started.elapsed().as_secs_f64() > 0.01 {
             let remaining = options.time_limit - started.elapsed().as_secs_f64();
             if proposals.is_empty() {
                 // Before the first feasible dispatch, try assignments already

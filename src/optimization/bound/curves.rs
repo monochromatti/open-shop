@@ -312,7 +312,7 @@ pub(crate) fn power_planes(
     planes
 }
 
-fn knots(table: &TurbineTable, flow: Bounds, head: Bounds) -> (Vec<f64>, Vec<f64>) {
+pub(super) fn knots(table: &TurbineTable, flow: Bounds, head: Bounds) -> (Vec<f64>, Vec<f64>) {
     let partition = |domain: Bounds, knots: &mut Vec<f64>| {
         knots.retain(|&x| domain.min < x && x < domain.max);
         knots.sort_unstable_by(f64::total_cmp);
@@ -332,7 +332,7 @@ fn knots(table: &TurbineTable, flow: Bounds, head: Bounds) -> (Vec<f64>, Vec<f64
     (discharge, heads)
 }
 
-fn coefficients(table: &TurbineTable, lower: f64, width: f64, h: f64) -> [f64; 4] {
+pub(super) fn coefficients(table: &TurbineTable, lower: f64, width: f64, h: f64) -> [f64; 4] {
     let (i, j, w) = table.head_weights(h);
     let column = |column| {
         let (origin, span, c) = table.column_polynomial(column, lower + width / 2.);
