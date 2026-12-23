@@ -367,6 +367,7 @@ mod tests {
     use super::*;
     use oximo::prelude::*;
     use pounce_nlp::tnlp::{SparsityRequest, TNLP};
+    use sqp::SqpProblem;
 
     #[test]
     fn intersected_affine_limits_preserve_both_boundaries() {
@@ -514,6 +515,12 @@ mod tests {
             assert!(evaluator.eval_grad_f(&point, true, &mut gradient));
             assert!((gradient[0] - (2. * flow * 1.4 + flow.exp())).abs() < 1e-10);
             assert!((gradient[1] - flow * flow).abs() < 1e-10);
+            let (mut all, mut one) = ([0.; 2], [f64::NAN; 2]);
+            assert!(evaluator.eval_g(&point, true, &mut all));
+            for row in [1, 0] {
+                assert!(evaluator.eval_rows(&point, &[row], &mut one));
+                assert_eq!(one[row], all[row]);
+            }
             let mut jac = vec![0.; rows.len()];
             assert!(evaluator.eval_jac_g(
                 Some(&point),

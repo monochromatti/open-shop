@@ -63,9 +63,15 @@ impl Block {
     }
 }
 
+/// Independent blocks, with all their rows.
+struct Group {
+    rows: Vec<usize>,
+    blocks: Vec<Block>,
+}
+
 pub(super) struct Definitions {
-    /// Blocks in order of solution. Those of one group are independent.
-    groups: Vec<Vec<Block>>,
+    /// In order of solution.
+    groups: Vec<Group>,
     /// Constraint, derivative and column of the variables without an equation.
     free: Vec<(usize, usize, usize)>,
 }
@@ -89,7 +95,7 @@ impl Definitions {
                     single.entry(column).or_insert(row);
                 }
             }
-            let group: Vec<_> = if single.is_empty() {
+            let blocks: Vec<_> = if single.is_empty() {
                 coupled(&equations, unknowns)
                     .into_iter()
                     .filter(|(rows, columns)| rows.len() == columns.len())
@@ -101,12 +107,13 @@ impl Definitions {
                     .map(|(j, i)| Block::new(s, vec![i], vec![j]))
                     .collect()
             };
-            if group.is_empty() {
+            if blocks.is_empty() {
                 break;
             }
-            let columns = group.iter().flat_map(|block| &block.columns);
+            let columns = blocks.iter().flat_map(|block| &block.columns);
             columns.for_each(|&j| known[j] = true);
-            groups.push(group);
+            let rows = blocks.iter().flat_map(|b| &b.rows).copied().collect();
+            groups.push(Group { rows, blocks });
         }
         let free = (0..s.m)
             .flat_map(|row| s.row_jac_map[row].iter().map(move |&(k, j)| (row, k, j)))
@@ -126,11 +133,11 @@ impl Definitions {
         x: &mut [f64],
         g: &mut [f64],
     ) -> Option<()> {
-        problem.eval_g(x, true, g).then_some(())?;
         for _ in 0..MAX_SWEEPS {
             let mut change = 0_f64;
             for group in &self.groups {
-                for block in group {
+                problem.eval_rows(x, &group.rows, g).then_some(())?;
+                for block in &group.blocks {
                     // A flat equation keeps its variables.
                     let Some(step) = block.step(s, jacobian, g) else {
                         continue;
@@ -140,12 +147,12 @@ impl Definitions {
                         change = change.max(dx.abs());
                     }
                 }
-                problem.eval_g(x, true, g).then_some(())?;
             }
             if change <= LINEAR {
                 break;
             }
         }
+        problem.eval_g(x, true, g).then_some(())?;
         // The changes of each free variable that satisfy all its constraints.
         let mut range = BTreeMap::new();
         for &(row, k, j) in &self.free {

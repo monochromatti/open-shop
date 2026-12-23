@@ -80,6 +80,10 @@ pub(crate) trait SqpProblem: TNLP {
     /// derivative is infinite at `x` contributes no curvature.
     fn convex_hessian(&mut self, x: &[f64], lambda: &[f64]) -> Vec<(usize, usize, f64)>;
 
+    /// Write the values of the constraints `rows` at `x` into `g`, and leave the
+    /// other entries as they are. False if one of the values is not finite.
+    fn eval_rows(&mut self, x: &[f64], rows: &[usize], g: &mut [f64]) -> bool;
+
     fn nearby_discharge_kinks(
         &self,
         _x: &[f64],

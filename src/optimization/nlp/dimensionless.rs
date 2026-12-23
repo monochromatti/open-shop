@@ -220,6 +220,12 @@ impl<P: SqpProblem> SqpProblem for Dimensionless<'_, P> {
         }
         entries
     }
+    fn eval_rows(&mut self, y: &[f64], rows: &[usize], g: &mut [f64]) -> bool {
+        self.physical(y);
+        let ok = self.problem.eval_rows(&self.x, rows, g);
+        rows.iter().for_each(|&i| g[i] *= self.rows[i]);
+        ok
+    }
     fn nearby_discharge_kinks(&self, y: &[f64], radius: f64) -> Result<Vec<DischargeKink>, Error> {
         let x = self.point(y);
         let largest = self.units.iter().copied().fold(1., f64::max);

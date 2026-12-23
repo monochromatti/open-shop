@@ -27,7 +27,7 @@ use crate::{
 };
 use nalgebra::{DMatrix, SVector};
 use num_dual::{DualNum, gradient, hessian};
-use pounce_nl::nl_reader::NlTnlp;
+use pounce_nl::nl_reader::{NlTnlp, eval_expr};
 use pounce_nlp::tnlp::{
     BoundsInfo, IndexStyle, IpoptCq, IpoptData, NlpInfo, Solution, SparsityRequest, StartingPoint,
     TNLP,
@@ -620,6 +620,13 @@ struct PreparedEquation {
     linear_jacobian: Vec<(usize, f64)>,
     terms: Vec<PreparedTerm>,
 }
+impl PreparedEquation {
+    fn value(&self, x: &[f64]) -> f64 {
+        let term =
+            |t: &PreparedTerm| t.weight * t.function.value(t.inputs.each_ref().map(|v| v.value(x)));
+        self.linear.value(x) + self.terms.iter().map(term).sum::<f64>()
+    }
+}
 pub(crate) struct Nlp {
     base: NlTnlp,
     base_info: NlpInfo,
@@ -1040,6 +1047,19 @@ impl crate::optimization::nlp::sqp::SqpProblem for Nlp {
         entries
     }
 
+    fn eval_rows(&mut self, x: &[f64], rows: &[usize], g: &mut [f64]) -> bool {
+        let algebraic = self.base.problem();
+        for &i in rows {
+            g[i] = if let Some(k) = i.checked_sub(algebraic.m) {
+                self.equations[k].value(x)
+            } else {
+                let linear = algebraic.con_linear[i].iter().map(|&(j, a)| a * x[j]);
+                linear.sum::<f64>() + eval_expr(&algebraic.con_expr(i), x)
+            };
+        }
+        rows.iter().all(|&i| g[i].is_finite())
+    }
+
     fn nearby_discharge_kinks(
         &self,
         x: &[f64],
@@ -1102,12 +1122,8 @@ impl TNLP for Nlp {
         if !self.base.eval_g(x, new_x, &mut g[..m]) {
             return false;
         }
-        for (k, e) in self.equations.iter().enumerate() {
-            g[m + k] = e.linear.value(x)
-                + e.terms
-                    .iter()
-                    .map(|t| t.weight * t.function.value(t.inputs.each_ref().map(|v| v.value(x))))
-                    .sum::<f64>();
+        for (g, e) in g[m..].iter_mut().zip(&self.equations) {
+            *g = e.value(x);
         }
         g.iter().all(|v| v.is_finite())
     }
