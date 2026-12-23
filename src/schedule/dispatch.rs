@@ -1,5 +1,5 @@
 //! Continuous dispatch with fixed discrete decisions, hydraulic restoration and replay.
-use crate::numerics::accuracy::PHYSICAL;
+use crate::numerics::accuracy::{PHYSICAL, ROUNDING};
 use crate::{
     Error, PreparedProblem, Schedule, SolveOptions,
     deadline::Deadline,
@@ -483,7 +483,7 @@ impl PreparedProblem<'_> {
                             && best.as_ref().is_none_or(|b| {
                                 s.objective >= b.objective
                                     || (point.status == nlp::SolverStatus::Optimal
-                                        && s.objective + 1e-12 * (1.0 + b.objective.abs())
+                                        && s.objective + ROUNDING * (1.0 + b.objective.abs())
                                             >= b.objective)
                             }) =>
                     {

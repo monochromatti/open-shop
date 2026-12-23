@@ -10,6 +10,7 @@ pub(crate) mod machine;
 pub(crate) mod physics;
 pub(crate) mod turbine;
 
+use crate::numerics::accuracy::{EQUATION, LINEAR};
 use crate::{
     Controls, Error, PreparedProblem, Schedule, deadline::Deadline,
     model::time_layout::HydraulicLayout, numerics::time_grid::TimeDiscretization, river::Routing,
@@ -562,7 +563,7 @@ fn newton(step: &HydraulicStep<'_, '_>, x: &mut [f64]) -> Result<usize, Error> {
     let mut jacobian = DMatrix::zeros(n, n);
     for iteration in 0..=100 {
         step.residual(x, &mut w, &mut f);
-        if step.converged(x, &f, 1e-11) {
+        if step.converged(x, &f, LINEAR) {
             return Ok(iteration);
         }
         for start in (0..n).step_by(8) {
@@ -603,7 +604,7 @@ fn newton(step: &HydraulicStep<'_, '_>, x: &mut [f64]) -> Result<usize, Error> {
             }
             step.residual(&trial, &mut w, &mut trial_f);
             let next: f64 = trial_f.iter().map(|r| r * r).sum();
-            if next.is_finite() && (next < merit || step.converged(&trial, &trial_f, 1e-11)) {
+            if next.is_finite() && (next < merit || step.converged(&trial, &trial_f, LINEAR)) {
                 x.copy_from_slice(&trial);
                 accepted = true;
                 break;
@@ -611,7 +612,7 @@ fn newton(step: &HydraulicStep<'_, '_>, x: &mut [f64]) -> Result<usize, Error> {
             alpha *= 0.5;
         }
         if !accepted || iteration == 100 {
-            if step.converged(x, &f, 1e-8) {
+            if step.converged(x, &f, EQUATION) {
                 return Ok(iteration);
             }
             break;

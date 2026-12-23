@@ -1488,10 +1488,20 @@ positive definite. Where a second derivative is infinite, as for some rating
 curves at the crest, the law contributes no curvature and the trust region
 alone limits the step.
 
+All accuracies follow from the violation $epsilon$ of a scaled limit that
+replay accepts. Dispatch satisfies its constraints to $epsilon slash 10$ and
+each quadratic program satisfies its rows to $epsilon slash 100$, so that the
+error of a calculation cannot decide the outcome of the one that uses it. The
+quadratic model itself errs by the square of the step $delta$. Its optimum is
+therefore sought only to $delta^2 slash 100$, but never more accurately than
+its rows.
+
 Whenever a concave turbine efficiency discharge knot lies within the trust
 radius and current multipliers push the epigraph bound tight, we append an
 auxiliary variable $w <= 0$ with the corresponding one-sided linear
 inequality so the quadratic subproblem sees both slopes across the knot.
+A step that ends where moving to the knot would change income by less than the
+accuracy of the subproblem lands on the knot itself.
 We reject steps for which PIQP reaches
 its iteration limit. The first-order test checks primal feasibility,
 projected stationarity and the product of each inequality multiplier
