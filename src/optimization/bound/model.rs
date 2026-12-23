@@ -2,20 +2,18 @@
 //! currency outside this module and scaled currency inside SCIP.
 use super::{Relaxation, Search, gates::Gates, hydraulics, relative_gap};
 use crate::numerics::accuracy::{LINEAR, PHYSICAL, budget};
-use crate::optimization::master::Master;
+use crate::optimization::{commitment, master::Master};
 use crate::{Error, PreparedProblem, optimization::nlp::linear_expression};
 use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
-
-const OBJECTIVE_SCALE: f64 = 1000.;
 
 /// Income of a schedule that exceeds its limits by as much as replay accepts.
 fn bound_margin(value: f64) -> f64 {
     PHYSICAL * value.abs().max(1.)
 }
 
-fn objective_upper_bound(dual: Option<f64>) -> Option<f64> {
-    dual.map(|x| x * OBJECTIVE_SCALE)
+fn objective_upper_bound(dual: Option<f64>, scale: f64) -> Option<f64> {
+    dual.map(|x| x * scale)
         .map(|x| x + bound_margin(x))
         .filter(|x| x.is_finite())
 }
@@ -24,6 +22,7 @@ fn solver_options(
     time_limit: Duration,
     feasible: Option<f64>,
     max_relative_gap: f64,
+    scale: f64,
 ) -> ScipOptions {
     let options = ScipOptions::default()
         .time_limit(time_limit)
@@ -38,7 +37,7 @@ fn solver_options(
         && max_relative_gap > 0.
     {
         let target = value + max_relative_gap * value.abs().max(1.);
-        let limit = (target - bound_margin(target)) / OBJECTIVE_SCALE;
+        let limit = (target - bound_margin(target)) / scale;
         if limit.is_finite() {
             options.real_param("limits/dual", limit)
         } else {
@@ -50,6 +49,12 @@ fn solver_options(
 }
 
 impl PreparedProblem<'_> {
+    /// Currency per unit of the objective in the models here.
+    fn income_unit(&self) -> f64 {
+        let unit = commitment::income_unit(self.case());
+        if unit > 0. { unit } else { 1. }
+    }
+
     /// With fixed tunnel positions, controlled withdrawals determine the
     /// remaining gate decisions by inversion of their linear law.
     pub(crate) fn gates_follow_withdrawals(&self) -> bool {
@@ -76,6 +81,7 @@ impl PreparedProblem<'_> {
         allowance: f64,
     ) -> Result<Option<crate::Controls>, Error> {
         let started = Instant::now();
+        let income_unit = self.income_unit();
         let deadline = crate::deadline::Deadline::after(started, allowance);
         deadline.check()?;
         let model = Model::new("affine river water plan");
@@ -117,7 +123,7 @@ impl PreparedProblem<'_> {
                             * self.mesh.dt[t]);
             }
         }
-        objective!(model, Max, value / OBJECTIVE_SCALE);
+        objective!(model, Max, value / income_unit);
         deadline.check()?;
         let remaining = allowance - started.elapsed().as_secs_f64();
         if remaining <= 0. {
@@ -153,6 +159,7 @@ impl PreparedProblem<'_> {
         dispatch: &super::search::Dispatch<'_>,
     ) -> Result<Relaxation, Error> {
         let started = Instant::now();
+        let income_unit = self.income_unit();
         let (feasible, fixed) = search.reference()?;
         let fixed_unit_commitment = fixed.as_deref();
 
@@ -169,7 +176,13 @@ impl PreparedProblem<'_> {
         value = value + master.inventory_value(self, &model)?;
         value = value - self.observations.cost(&model, columns, zero, None)?;
         let rows = hydraulics::MasterRows::new(self, &master);
-        let network = hydraulics::Network::new(&rows, &master, &generation, &storage_domains);
+        let network = hydraulics::Network::new(
+            &rows,
+            &master,
+            &generation,
+            &storage_domains,
+            commitment::head_unit(self),
+        );
         let domains = network.reachable_heads(self)?;
         master.power_envelopes(self, &model, &domains, &storage_domains);
         let tree = matches!(search, Search::Cold | Search::Improve(..));
@@ -179,7 +192,7 @@ impl PreparedProblem<'_> {
         let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
         let (economics, river_on) = network.constrain_economics(self, &model, &target_levels)?;
         value = value - economics;
-        objective!(model, Max, (value - gates.cost) / OBJECTIVE_SCALE);
+        objective!(model, Max, (value - gates.cost) / income_unit);
         let add = |rows: Vec<super::energy::Row>| {
             for row in rows {
                 let sum = row
@@ -210,7 +223,7 @@ impl PreparedProblem<'_> {
                 columns.clone(),
                 started + allowance,
                 feasible,
-                OBJECTIVE_SCALE,
+                income_unit,
             );
             let mut last = f64::INFINITY;
             let mut waiting = None;
@@ -228,7 +241,7 @@ impl PreparedProblem<'_> {
                 let Some(solution) = super::dual::solve(&model, &program) else {
                     break;
                 };
-                let bound = objective_upper_bound(Some(solution.upper)).unwrap();
+                let bound = objective_upper_bound(Some(solution.upper), income_unit).unwrap();
                 let allowed = budget(max_relative_gap, feasible.unwrap_or(bound));
                 let rows = energy.violated(|v| solution.point[v.index()], allowed);
                 if feasible.is_none_or(|value| bound >= value) {
@@ -258,7 +271,7 @@ impl PreparedProblem<'_> {
                 upper,
                 allowance.saturating_sub(started.elapsed()),
                 max_relative_gap,
-                OBJECTIVE_SCALE,
+                income_unit,
             )
             .map(Some)
         })?;
@@ -289,7 +302,7 @@ impl PreparedProblem<'_> {
         }
         let mut solver = Scip::new();
         let mut solve = |time_limit| {
-            let options = solver_options(time_limit, feasible, max_relative_gap);
+            let options = solver_options(time_limit, feasible, max_relative_gap, income_unit);
             solver
                 .solve(&model, &options)
                 .map_err(|error| Error::Solver(error.to_string()))
@@ -298,7 +311,7 @@ impl PreparedProblem<'_> {
         // the pressure variables and spatial nonlinear constraints. A
         // timeout can leave the continuous bound as the tightest one.
         let coarse = solve(remaining)?;
-        let mut upper_bound = objective_upper_bound(coarse.best_bound);
+        let mut upper_bound = objective_upper_bound(coarse.best_bound, income_unit);
         if let Some(bound) = early {
             upper_bound = Some(upper_bound.map_or(bound, |old| old.min(bound)));
         }
@@ -309,11 +322,11 @@ impl PreparedProblem<'_> {
         {
             let pressure = network.constrain_envelopes(self, &model, &domains)?;
             let gate_cost = network.constrain(self, &model, &pressure, &target_levels, &gates)?;
-            objective!(model, Max, (value - gate_cost) / OBJECTIVE_SCALE);
+            objective!(model, Max, (value - gate_cost) / income_unit);
             let remaining = allowance.saturating_sub(started.elapsed());
             if remaining.as_secs_f64() > 0.01 {
                 let coupled = solve(remaining)?;
-                coupled_upper_bound = objective_upper_bound(coupled.best_bound)
+                coupled_upper_bound = objective_upper_bound(coupled.best_bound, income_unit)
                     .filter(|&b| feasible.is_none_or(|v| b >= v));
                 if let Some(b) = coupled_upper_bound {
                     upper_bound = Some(upper_bound.map_or(b, |old| old.min(b)));

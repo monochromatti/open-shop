@@ -1,5 +1,5 @@
 //! Reservoir surface ranges over absolute-hour windows, including prior storage.
-use crate::numerics::accuracy::PHYSICAL;
+use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{Bounds, Error, ScheduleCase, numerics::LinearForm, river::Routing};
 use serde::{Deserialize, Serialize};
 
@@ -193,7 +193,7 @@ impl LevelEquations {
                     low = low.min(level);
                     high = high.max(level);
                 }
-                (high - low - band.max_change).max(0.) / 100.
+                (high - low - band.max_change).max(0.) / HEAD
             })
             .fold(0., f64::max)
     }
@@ -235,7 +235,7 @@ impl LevelEquations {
                     high = (Some(cell.maximum.0), b);
                 }
             }
-            let excess = (high.1 - low.1 - band.max_change).max(0.) / 100.;
+            let excess = (high.1 - low.1 - band.max_change).max(0.) / HEAD;
             if excess > PHYSICAL {
                 events.extend(
                     [low.0, high.0]

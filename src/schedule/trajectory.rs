@@ -1,6 +1,6 @@
 //! Hydraulic reconstruction, electrical production, value and operating residuals.
 
-use crate::numerics::accuracy::PHYSICAL;
+use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{
     Controls, Error, ObjectiveComponents, PreparedProblem, Schedule, ScheduleCase, Validation,
     deadline::Deadline, economics::gate_adjustment_cost, hydraulics::hydraulic_heads,
@@ -592,7 +592,7 @@ fn validate(
                 dz,
                 level.down.map_or(f64::NEG_INFINITY, |x| -x),
                 level.up.unwrap_or(f64::INFINITY),
-                100.,
+                HEAD,
             ));
         }
         for (t, vertices) in routing.storage_shape[r].iter().enumerate() {
@@ -794,7 +794,7 @@ fn validate(
             if on {
                 result.operating_limits = result
                     .operating_limits
-                    .max((-q * h).max(0.) / (u.flow.max.max(1.) * 100.));
+                    .max((-q * h).max(0.) / (u.flow.max.max(1.) * HEAD));
                 let eta = crate::hydraulics::machine::hydraulic_efficiency(u, q, h);
                 result.operating_limits =
                     result
@@ -808,7 +808,7 @@ fn validate(
                         gross,
                         limits.gross_head_min.unwrap_or(f64::NEG_INFINITY),
                         limits.gross_head_max.unwrap_or(f64::INFINITY),
-                        100.,
+                        HEAD,
                     ));
                     if t == mesh.cells[j].start
                         && u.operation.transitions(&values.controls.commitment[i], j).0
@@ -832,7 +832,7 @@ fn validate(
                             initial,
                             lo,
                             f64::INFINITY,
-                            100.,
+                            HEAD,
                         ));
                     }
                 }
@@ -978,7 +978,7 @@ fn validate(
         .all(|row| row.iter().all(|v| v.is_finite()));
     result.feasible = finite
         && result.water_balance <= tolerance
-        && result.pressure_balance <= 100. * tolerance
+        && result.pressure_balance <= HEAD * tolerance
         && result.operating_limits <= tolerance
         && schedule.objective.is_finite();
     result

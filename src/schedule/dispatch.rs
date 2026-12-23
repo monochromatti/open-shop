@@ -1,5 +1,5 @@
 //! Continuous dispatch with fixed discrete decisions, hydraulic restoration and replay.
-use crate::numerics::accuracy::{PHYSICAL, ROUNDING};
+use crate::numerics::accuracy::{HEAD, PHYSICAL, ROUNDING};
 use crate::{
     Error, PreparedProblem, Schedule, SolveOptions,
     deadline::Deadline,
@@ -201,7 +201,7 @@ impl PreparedProblem<'_> {
             // violated operating bound alone does not prevent that estimate.
             let tolerance = options.tolerance.max(PHYSICAL);
             if result.validation.water_balance > tolerance
-                || result.validation.pressure_balance > 100. * tolerance
+                || result.validation.pressure_balance > HEAD * tolerance
             {
                 return Ok(best.take().unwrap_or(result));
             }
@@ -368,6 +368,7 @@ impl PreparedProblem<'_> {
         let mut best_feasible: Option<Schedule> = None;
         let mut best_trial: Option<Schedule> = None;
         let mut started_verified = false;
+        let mut started_lowest = false;
         loop {
             let mut budget = options.clone();
             budget.time_limit -= started.elapsed().as_secs_f64();
@@ -396,7 +397,7 @@ impl PreparedProblem<'_> {
             let tolerance = options.tolerance.max(PHYSICAL);
             if termination == nlp::Termination::Optimality
                 && result.validation.water_balance <= tolerance
-                && result.validation.pressure_balance <= 100. * tolerance
+                && result.validation.pressure_balance <= HEAD * tolerance
                 && result.objective.is_finite()
                 && best_trial
                     .as_ref()
@@ -416,6 +417,20 @@ impl PreparedProblem<'_> {
             if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
                 return Ok(best_feasible.or(best_trial).unwrap_or(result));
             }
+            // No small change of this water plan reduces its excess, and more
+            // observations only add limits. Approach the limits from the other
+            // side once.
+            if result.solver_status == Some(nlp::SolverStatus::LocalInfeasibility)
+                && best_feasible.is_none()
+                && !started_lowest
+            {
+                started_lowest = true;
+                if let Some(lowest) = self.lowest_discharge(&result, &controls, deadline)? {
+                    warm = Some(lowest);
+                    last = Some(result);
+                    continue;
+                }
+            }
             if let Some(refined) = points.with_violations(self, &result, deadline)? {
                 points = refined;
                 warm = Some(StartingPoint::from_schedule(self, &result)?);
@@ -430,6 +445,29 @@ impl PreparedProblem<'_> {
                 return Ok(best_feasible.or(best_trial).unwrap_or(result));
             }
             last = Some(result);
+        }
+    }
+
+    /// The water plan of `schedule` with every running unit at its lowest
+    /// discharge, where all upper limits on flow and power are slack.
+    fn lowest_discharge(
+        &self,
+        schedule: &Schedule,
+        plan: &DiscreteControls,
+        deadline: Deadline,
+    ) -> Result<Option<StartingPoint>, Error> {
+        let mut controls = schedule.controls()?;
+        for (g, row) in controls.unit_flow.iter_mut().enumerate() {
+            for (t, q) in row.iter_mut().enumerate() {
+                if plan.unit_on[g][t] {
+                    *q = self.data.operating.units[g][t].flow.min;
+                }
+            }
+        }
+        match self.reconstruct_before(&controls, deadline) {
+            Ok(physical) => StartingPoint::from_schedule(self, &physical).map(Some),
+            Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 

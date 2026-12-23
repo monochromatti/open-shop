@@ -1,7 +1,7 @@
 //! Equipment limits at hydraulic vertices, with controls held over each
 //! operating interval. Instantaneous pressure equations do not advance storage.
 
-use crate::numerics::accuracy::PHYSICAL;
+use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{
     Bounds, Error, PreparedProblem, Schedule,
     numerics::LinearForm,
@@ -948,7 +948,7 @@ impl OperatingPoints {
                 let idx = hp[k][r].unwrap();
                 if !initialized_hp[idx] {
                     initialized_hp[idx] = true;
-                    m.set_bounds(hp_flat[[idx]], lo / 100., hi / 100.)?;
+                    m.set_bounds(hp_flat[[idx]], lo, hi)?;
                     let v0 = start.map_or(reservoir.initial_storage, |v| {
                         let (cell, f, _) = &point.storage[r];
                         v.storage[r][*cell] * (1. - *f) + v.storage[r][*cell + 1] * *f
@@ -958,8 +958,7 @@ impl OperatingPoints {
                         initial
                             .as_ref()
                             .map_or_else(|| reservoir.level.trial_level(v0), |v| v.head[r])
-                            .clamp(lo, hi)
-                            / 100.,
+                            .clamp(lo, hi),
                     )?;
                     let v = nlp::linear_form(m, volume)?;
                     laws.push(Equation {
@@ -967,12 +966,12 @@ impl OperatingPoints {
                         terms: vec![Term {
                             function: PhysicalFunction::StorageMean(levels[r].clone()),
                             inputs: [v.clone(), v, Default::default()],
-                            weight: 1. / 100.,
+                            weight: 1.,
                         }],
                         bounds: Bounds::new(0., 0.),
                     });
                 }
-                head[r] = Expr::from(hp_flat[[idx]] * 100.);
+                head[r] = Expr::from(hp_flat[[idx]]);
             }
             for (j, junction) in s.junctions.iter().enumerate() {
                 if !node_active(point, nr + j) {
@@ -980,8 +979,8 @@ impl OperatingPoints {
                 }
                 m.set_bounds(
                     hp_flat[[hp[k][nr + j].unwrap()]],
-                    junction.head.min / 100.,
-                    junction.head.max / 100.,
+                    junction.head.min,
+                    junction.head.max,
                 )?;
                 m.set_initial(
                     hp_flat[[hp[k][nr + j].unwrap()]],
@@ -995,10 +994,9 @@ impl OperatingPoints {
                             },
                             |v| v.head[nr + j],
                         )
-                        .clamp(junction.head.min, junction.head.max)
-                        / 100.,
+                        .clamp(junction.head.min, junction.head.max),
                 )?;
-                head[nr + j] = (hp_flat[[hp[k][nr + j].unwrap()]] * 100.).into();
+                head[nr + j] = hp_flat[[hp[k][nr + j].unwrap()]].into();
             }
             head.extend(s.boundaries.iter().map(|b| mzero + b.head));
             let mut unit_flow = vec![mzero; nu];
@@ -1056,12 +1054,12 @@ impl OperatingPoints {
                         } else {
                             -drop
                         };
-                        let difference = (head[a] - head[b]) / 100.;
+                        let difference = head[a] - head[b];
                         if lower.is_finite() {
-                            constraint!(m, difference >= lower / 100.);
+                            constraint!(m, difference >= lower);
                         }
                         if drop.is_finite() {
-                            constraint!(m, difference <= drop / 100.);
+                            constraint!(m, difference <= drop);
                         }
                     }
                     continue;
@@ -1169,7 +1167,7 @@ impl OperatingPoints {
                                 nlp::linear_form(m, head[receiving])?,
                                 Default::default(),
                             ],
-                            weight: 1. / 100.,
+                            weight: 1.,
                         }],
                         bounds: Bounds::new(0., 0.),
                     });
@@ -1184,8 +1182,11 @@ impl OperatingPoints {
                     let z0 = initial
                         .as_ref()
                         .map_or(curve.reference_levels()[0], |v| v.head[receiving]);
-                    m.set_initial(tw_flat[[idx]], curve.extended_value(q0, z0) / 100.)?;
-                    point_tw[j] = (tw_flat[[idx]] * 100.).into();
+                    let largest = members.iter().map(|&g| s.units[g].flow.max).sum();
+                    let range = curve.range(0., largest);
+                    m.set_bounds(tw_flat[[idx]], range.min, range.max)?;
+                    m.set_initial(tw_flat[[idx]], curve.extended_value(q0, z0))?;
+                    point_tw[j] = tw_flat[[idx]].into();
                 } else if tailwater_curves[j].is_some() {
                     point_tw[j] = tailwater[j][point.rate_cell(p.layout.plant(j))];
                 }
@@ -1201,7 +1202,7 @@ impl OperatingPoints {
                 let (a, b) = p.data.topology.unit_nodes[g];
                 let q = unit_flow[g];
                 let uh_var = uh_flat[[uh[k][g].unwrap()]];
-                m.set_bounds(uh_var, u.head.min / 100., u.head.max / 100.)?;
+                m.set_bounds(uh_var, u.head.min, u.head.max)?;
                 let h0 = initial
                     .as_ref()
                     .map_or((u.head.min + u.head.max) / 2., |v| {
@@ -1216,7 +1217,7 @@ impl OperatingPoints {
                     },
                     |v| v.unit_flow[g],
                 );
-                m.set_initial(uh_var, h0 / 100.)?;
+                m.set_initial(uh_var, h0)?;
                 let guess = u.trial_power(q0, h0);
                 let p0 = if guess.is_finite() {
                     guess.clamp(limits.power.min, limits.power.max)
@@ -1228,7 +1229,7 @@ impl OperatingPoints {
                     constraint!(m, q * uh_var / u.flow.max.max(1.) >= 0.);
                 }
                 let q = nlp::linear_form(m, q)?;
-                let h = LinearForm::variable(uh_var.var_id().unwrap().index(), 100.);
+                let h = LinearForm::variable(uh_var.var_id().unwrap().index(), 1.);
                 laws.push(Equation::machine_head(
                     u,
                     spec.outlet_head_floor,
@@ -1350,11 +1351,11 @@ impl OperatingPoints {
                                 )?,
                                 LinearForm::variable(
                                     uh_flat[[uh[k][g].unwrap()]].var_id().unwrap().index(),
-                                    100.,
+                                    1.,
                                 ),
                                 LinearForm::variable(
                                     uh_flat[[uh[l][g].unwrap()]].var_id().unwrap().index(),
-                                    100.,
+                                    1.,
                                 ),
                             ],
                             weight: 1. / scale,
@@ -1457,8 +1458,8 @@ impl OperatingPoints {
                         range.3 = i;
                     }
                     excess = excess
-                        .max((-q * h).max(0.) / (u.flow.max.max(1.) * 100.))
-                        .max(violation(h, u.head.min, u.head.max, 100.))
+                        .max((-q * h).max(0.) / (u.flow.max.max(1.) * HEAD))
+                        .max(violation(h, u.head.min, u.head.max, HEAD))
                         .max(violation(
                             crate::hydraulics::machine::hydraulic_efficiency(u, q, h),
                             u.minimum_efficiency,
@@ -1538,7 +1539,7 @@ impl OperatingPoints {
                     state.head[s.reservoirs.len() + j],
                     node.head.min,
                     node.head.max,
-                    100.,
+                    HEAD,
                 ));
             }
             residuals[i] = excess;

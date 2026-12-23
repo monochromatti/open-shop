@@ -41,7 +41,6 @@ pub(crate) struct StorageHeadEquation {
     /// Fractional time and affine physical volume (m³), including both endpoints.
     pub vertices: Vec<(f64, LinearForm)>,
     pub head: usize,
-    pub head_scale: f64,
 }
 
 /// Local functions `f(z₀, z₁, z₂)` of up to three affine inputs.
@@ -313,7 +312,7 @@ pub(crate) struct Equation {
     pub bounds: Bounds,
 }
 impl Equation {
-    /// Heads in metres, flow in m³/s. Scale pressure residuals by 100 m.
+    /// Heads in metres, flow in m³/s.
     /// `H_a − H_b = R(b) Q|Q|` with a continuous open gate position `b`.
     pub fn gate_pressure(
         difference: LinearForm,
@@ -322,11 +321,11 @@ impl Equation {
         tunnel: Arc<crate::Tunnel>,
     ) -> Self {
         Self {
-            linear: difference.scaled(0.01),
+            linear: difference,
             terms: vec![Term {
                 function: PhysicalFunction::GateLoss(tunnel),
                 inputs: [flow, opening, LinearForm::default()],
-                weight: -1. / 100.,
+                weight: -1.,
             }],
             bounds: Bounds::new(0., 0.),
         }
@@ -345,7 +344,7 @@ impl Equation {
             terms: vec![Term {
                 function: PhysicalFunction::MouthLaw(tunnel, resistance),
                 inputs: [source, target, flow],
-                weight: 1. / 100.,
+                weight: 1.,
             }],
             bounds: Bounds::new(0., 0.),
         }
@@ -353,12 +352,8 @@ impl Equation {
 
     pub fn tunnel_pressure(difference: LinearForm, flow: LinearForm, resistance: f64) -> Self {
         Self {
-            linear: difference.scaled(0.01),
-            terms: vec![Term::unary(
-                PhysicalFunction::TunnelLoss,
-                flow,
-                -resistance / 100.,
-            )],
+            linear: difference,
+            terms: vec![Term::unary(PhysicalFunction::TunnelLoss, flow, -resistance)],
             bounds: Bounds::new(0., 0.),
         }
     }
@@ -373,8 +368,8 @@ impl Equation {
         downstream: LinearForm,
         flow: &LinearForm,
     ) -> Self {
-        let sign = unit.mode.power_sign() / 100.;
-        let mut linear = head.scaled(0.01);
+        let sign = unit.mode.power_sign();
+        let mut linear = head;
         linear.add_scaled(&upstream_less_tailwater, -sign);
         let mut terms = Vec::new();
         if let Some(floor) = floor {
@@ -575,7 +570,7 @@ impl From<StorageHeadEquation> for Equation {
                         law.vertices[b].1.clone(),
                         LinearForm::default(),
                     ],
-                    weight: weight / law.head_scale,
+                    weight,
                 })
                 .collect(),
             bounds: Bounds::new(0., 0.),
@@ -1654,7 +1649,6 @@ mod tests {
                 ),
             ],
             head: head.var_id().unwrap().index(),
-            head_scale: 1.,
         };
         // A point evaluation sends the same affine form to both inputs.
         // Check the mixed second derivatives along that diagonal as well.
@@ -1668,7 +1662,6 @@ mod tests {
             rule: crate::river::HeadRule::Points(vec![1. / 6., 2. / 3., 1. / 6.]),
             vertices: law.vertices.clone(),
             head: law.head,
-            head_scale: 1.,
         };
         let mut problem =
             crate::optimization::nlp::prepare(&m, vec![law.into(), polynomial.into()]).unwrap();

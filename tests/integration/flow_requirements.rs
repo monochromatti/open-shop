@@ -187,7 +187,7 @@ fn observed_inflow_and_limits_can_change_in_time() {
     let s = solve(&c);
     assert!((s.unit_flow[0][0] - 7.).abs() < 1e-5);
     assert!((s.unit_flow[0][1] - 5.).abs() < 1e-5);
-    assert!(s.observed_flow[0].iter().all(|q| (*q - 10.).abs() < 1e-6));
+    assert!(s.observed_flow[0].iter().all(|q| (*q - 10.).abs() < 1e-5));
 }
 #[test]
 fn missing_history_duplicate_flows_and_unfinished_windows_are_rejected() {

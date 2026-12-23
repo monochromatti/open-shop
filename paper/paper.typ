@@ -1501,7 +1501,17 @@ A trust radius is then the share of its range by which any quantity may move.
 Income is not measured by its own largest derivative, which belongs to the
 water stored in the largest lake. That value exceeds the stake in any
 decision so much that real gains would look negligible.
-A variable without limits keeps the unit of the model.
+The planning model measures income in the same unit $m$, discharge as a
+share of the largest capacity, and head as a share of the drop between the
+highest and lowest free surface. No scale is chosen by hand.
+
+Dispatch can stop where no small change of the water plan reduces its
+violation, although a feasible plan exists. For example, less discharge can
+raise power late in an interval when it keeps the forebay fuller by then.
+Additional operating observations only add constraints and cannot free such
+a point. Dispatch then restarts once with every running machine at its lowest
+discharge, where all upper limits on flow and power are slack, and approaches
+the limits from that side.
 
 All accuracies follow from the violation $epsilon$ of a scaled limit that
 replay accepts. Dispatch satisfies its constraints to $epsilon slash 10$ and

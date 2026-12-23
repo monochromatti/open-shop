@@ -1,6 +1,7 @@
 //! Flow observations and exact time-window integrals of interval averages.
 //!
 //! An observation constrains existing flows; it adds no water or hydraulic node.
+use crate::numerics::accuracy::FLOW;
 use crate::{Bounds, Error, ScheduleCase, numerics::LinearForm, river::Routing};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -191,7 +192,7 @@ impl FlowEquations {
                     data.rows.push(FlowRow {
                         expression: rates[t].clone(),
                         bounds: Bounds::new(lower, f64::INFINITY),
-                        scale: 100.,
+                        scale: FLOW,
                     });
                 }
                 let prior = if t == 0 {
@@ -334,7 +335,7 @@ impl FlowEquations {
                 data.rows.push(FlowRow {
                     expression: rate.clone(),
                     bounds: operating.observed_flow[i][t].bounds,
-                    scale: 100.,
+                    scale: FLOW,
                 });
             }
             let integral = |a: f64, b: f64| {
@@ -432,7 +433,7 @@ impl FlowEquations {
                                 r.down.map_or(f64::NEG_INFINITY, |v| -v),
                                 r.up.unwrap_or(f64::INFINITY),
                             ),
-                            scale: 100.,
+                            scale: FLOW,
                         });
                     }
                 }
@@ -465,7 +466,7 @@ impl FlowEquations {
                             r.down.map_or(f64::NEG_INFINITY, |v| -v),
                             r.up.unwrap_or(f64::INFINITY),
                         ),
-                        scale: 100.,
+                        scale: FLOW,
                     });
                 }
             }

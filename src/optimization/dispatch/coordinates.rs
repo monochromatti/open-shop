@@ -136,7 +136,7 @@ impl DispatchVariables {
         let junction_head: Vec<Vec<f64>> = self
             .junction_head
             .iter()
-            .map(|row| row.iter().map(|i| 100. * x[i.index()]).collect())
+            .map(|row| row.iter().map(|i| x[i.index()]).collect())
             .collect();
         let nr = case.system.reservoirs.len();
         let nj = case.system.junctions.len();

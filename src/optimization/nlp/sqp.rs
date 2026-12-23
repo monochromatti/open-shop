@@ -562,14 +562,15 @@ impl ElasticQp {
                 let mut a_aug = reduced.a_mat.clone();
                 let mut g_aug = reduced.g_mat.select_rows(&self.row_map, n_ws);
                 let mut c_aug = g_red.to_vec();
+                // `scale` converts a slack of the reduced row back to the
+                // violation of the row it came from, which the penalty prices.
                 let mut add_slack = |scale: f64, equality, inequality| {
-                    let w = scale.clamp(1.0, 100.0);
                     let col = c_aug.len();
-                    let lin = mu * w;
+                    let lin = mu * scale;
                     c_aug.push(lin);
                     self.slack_c.push(lin);
                     p_aug.nrows += 1;
-                    p_aug.append_column(Some((col, gamma * w)));
+                    p_aug.append_column(Some((col, gamma * scale)));
                     a_aug.append_column(equality);
                     g_aug.append_column(inequality);
                 };

@@ -2,6 +2,7 @@
 //!
 //! Safety bounds and physical equations remain hard. These limits add only
 //! slack variables to their own named target inequalities.
+use crate::numerics::accuracy::{FLOW, HEAD};
 use crate::{Error, ScheduleCase};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -401,7 +402,7 @@ impl SoftLimits {
                         None
                     };
                     let scale = if is_level {
-                        100.
+                        HEAD
                     } else {
                         (system.reservoirs[r].storage.max - system.reservoirs[r].storage.min)
                             .max(1.)
@@ -479,7 +480,7 @@ impl SoftLimits {
                             power,
                         })
                     };
-                    (target, 100., duration * if power { 1. } else { 3600. })
+                    (target, FLOW, duration * if power { 1. } else { 3600. })
                 }
                 SoftTarget::ObservedFlow {
                     requirement,
@@ -513,7 +514,7 @@ impl SoftLimits {
                                 .collect(),
                         })
                     };
-                    (target, 100., duration * 3600.)
+                    (target, FLOW, duration * 3600.)
                 }
             };
             if !factor.is_finite()

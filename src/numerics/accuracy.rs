@@ -18,6 +18,11 @@
 
 /// Greatest violation of a scaled limit in an accepted schedule.
 pub(crate) const PHYSICAL: f64 = 1e-7;
+/// Quantities to which replay relates `PHYSICAL` where a limit has no range of
+/// its own. They state the accepted errors, a hundredth of a millimetre and a
+/// hundredth of a litre per second, and scale no solver.
+pub(crate) const HEAD: f64 = 100.;
+pub(crate) const FLOW: f64 = 100.;
 /// Residual of the nonlinear equations in dispatch, by default.
 pub(crate) const EQUATION: f64 = 0.1 * PHYSICAL;
 /// Residual of linear and quadratic programs.

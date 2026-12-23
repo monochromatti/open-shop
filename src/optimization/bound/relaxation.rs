@@ -3,7 +3,7 @@
 use crate::numerics::accuracy::EQUATION;
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve,
-    optimization::bound::hydraulics::{HEAD_SCALE, Network, PressureVariables},
+    optimization::bound::hydraulics::{Network, PressureVariables},
     optimization::nlp::linear_expression,
 };
 use oximo::prelude::*;
@@ -38,11 +38,11 @@ impl<'m> Network<'_, 'm> {
                 let error =
                     storage_residual_bounds(&reservoir.level, domain, domain.min, lo, slope);
                 let h = target_level[[k, j]];
-                model.set_bounds(h, lo / HEAD_SCALE, hi / HEAD_SCALE)?;
+                model.set_bounds(h, lo / self.head_unit, hi / self.head_unit)?;
                 let v = self.storage[r][t] * range + (reservoir.storage.min - domain.min);
-                let residual = h - lo / HEAD_SCALE - v * (slope / HEAD_SCALE);
-                constraint!(model, error.min / HEAD_SCALE <= residual <= error.max / HEAD_SCALE);
-                levels[r].push((h * HEAD_SCALE).into());
+                let residual = h - lo / self.head_unit - v * (slope / self.head_unit);
+                constraint!(model, error.min / self.head_unit <= residual <= error.max / self.head_unit);
+                levels[r].push((h * self.head_unit).into());
             }
         }
         Ok(levels)
@@ -187,7 +187,7 @@ impl<'m> Network<'_, 'm> {
         let head: Vec<Vec<Expr<'_>>> = (0..nr + s.junctions.len())
             .map(|n| {
                 (0..nt)
-                    .map(|t| (head_scaled[[n, t]] * HEAD_SCALE).into())
+                    .map(|t| (head_scaled[[n, t]] * self.head_unit).into())
                     .collect()
             })
             .chain(s.boundaries.iter().map(|b| vec![self.zero + b.head; nt]))
@@ -195,15 +195,19 @@ impl<'m> Network<'_, 'm> {
         for n in 0..nr + s.junctions.len() {
             for (t, row) in domains.iter().enumerate() {
                 let b = row[n];
-                model.set_bounds(head_scaled[[n, t]], b.min / HEAD_SCALE, b.max / HEAD_SCALE)?;
+                model.set_bounds(
+                    head_scaled[[n, t]],
+                    b.min / self.head_unit,
+                    b.max / self.head_unit,
+                )?;
             }
         }
         for r in 0..nr {
             for t in 0..nt {
                 let (level, residual) = self.mean_level(problem, r, t);
-                let deviation = head_scaled[[r, t]] - level / HEAD_SCALE;
-                constraint!(model, deviation >= residual.min / HEAD_SCALE);
-                constraint!(model, deviation <= residual.max / HEAD_SCALE);
+                let deviation = head_scaled[[r, t]] - level / self.head_unit;
+                constraint!(model, deviation >= residual.min / self.head_unit);
+                constraint!(model, deviation <= residual.max / self.head_unit);
             }
         }
 
@@ -270,9 +274,9 @@ impl<'m> Network<'_, 'm> {
                         range.max = range.max.max(b.max);
                     }
                     let residual =
-                        (head[a][t] - head[b][t] - self.tunnel[e][t] * slope) / HEAD_SCALE;
-                    constraint!(model, residual >= range.min / HEAD_SCALE);
-                    constraint!(model, residual <= range.max / HEAD_SCALE);
+                        (head[a][t] - head[b][t] - self.tunnel[e][t] * slope) / self.head_unit;
+                    constraint!(model, residual >= range.min / self.head_unit);
+                    constraint!(model, residual <= range.max / self.head_unit);
                 }
             }
         }
@@ -310,11 +314,11 @@ impl<'m> Network<'_, 'm> {
                 let h = on_head[[g, t]];
                 model.set_bounds(
                     h,
-                    bounds.min.min(0.) / HEAD_SCALE,
-                    bounds.max.max(0.) / HEAD_SCALE,
+                    bounds.min.min(0.) / self.head_unit,
+                    bounds.max.max(0.) / self.head_unit,
                 )?;
-                constraint!(model, h >= on * (bounds.min / HEAD_SCALE));
-                constraint!(model, h <= on * (bounds.max / HEAD_SCALE));
+                constraint!(model, h >= on * (bounds.min / self.head_unit));
+                constraint!(model, h <= on * (bounds.max / self.head_unit));
                 if bounds.max <= 0. {
                     continue;
                 }
@@ -359,13 +363,13 @@ impl<'m> Network<'_, 'm> {
                 } else {
                     tail_hi
                 };
-                let gross = (head[source][t] - outlet - tail - loss) * (sign / HEAD_SCALE);
+                let gross = (head[source][t] - outlet - tail - loss) * (sign / self.head_unit);
                 let inactive = if unit.mode == crate::UnitMode::Generate {
                     a.min - true_outlet.max - tail
                 } else {
                     true_outlet.min + tail - a.max
                 };
-                constraint!(model, h <= gross + (1. - on) * (-inactive / HEAD_SCALE));
+                constraint!(model, h <= gross + (1. - on) * (-inactive / self.head_unit));
                 // The complementary head inequality is needed by lower
                 // power bounds, in particular when pumping consumes energy.
                 let low_outlet = if floor >= b.max {
@@ -390,17 +394,17 @@ impl<'m> Network<'_, 'm> {
                     tail_hi
                 };
                 let gross =
-                    (head[source][t] - low_outlet - tail - lower_loss) * (sign / HEAD_SCALE);
+                    (head[source][t] - low_outlet - tail - lower_loss) * (sign / self.head_unit);
                 let inactive = if unit.mode == crate::UnitMode::Generate {
                     a.max - true_outlet.min - tail
                 } else {
                     true_outlet.max + tail - a.min
                 };
-                constraint!(model, h >= gross - (1. - on) * (inactive / HEAD_SCALE));
+                constraint!(model, h >= gross - (1. - on) * (inactive / self.head_unit));
 
                 // The binary perspective of the four bilinear envelope
                 // rows vanishes with the machine's flow and head when off.
-                let (hl, hu) = (bounds.min / HEAD_SCALE, bounds.max / HEAD_SCALE);
+                let (hl, hu) = (bounds.min / self.head_unit, bounds.max / self.head_unit);
                 let (ql, qu) = (limits.flow.min, limits.flow.max);
                 let work = crate::hydraulics::machine::power_per_discharge_bounds(
                     unit,
@@ -432,7 +436,10 @@ impl<'m> Network<'_, 'm> {
                         bounds,
                         electrical_max,
                     ) {
-                        constraint!(model, p <= (q * a + h * (HEAD_SCALE * b) + on * c) / pscale);
+                        constraint!(
+                            model,
+                            p <= (q * a + h * (self.head_unit * b) + on * c) / pscale
+                        );
                     }
                 }
             }

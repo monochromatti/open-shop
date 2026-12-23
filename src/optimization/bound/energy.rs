@@ -45,9 +45,6 @@ use crate::{
 };
 use oximo::prelude::*;
 
-/// Metres, for scaling energy flux as flow scale times this head.
-const HEAD_SCALE: f64 = 100.;
-
 /// Energy flux in m³/s · m, about 0.05 MW, below which a tunnel's loss
 /// waits for separation.
 const INITIAL_LOSS: f64 = 5.;
@@ -170,6 +167,7 @@ fn head_law<'m>(
     source: Head<'m>,
     target: Head<'m>,
     zero: Expr<'m>,
+    scale: f64,
 ) {
     let chosen = branch
         .chosen
@@ -187,7 +185,6 @@ fn head_law<'m>(
         let line = branch.flow * (branch.flow_scale * slope);
         let bound = |law: f64, free: f64| chosen * (law - free) + free;
         let (most, least) = (source.above - target.below, source.below - target.above);
-        let scale = HEAD_SCALE;
         constraint!(
             model,
             (most - line) / scale >= bound(residual.min, drop.min) / scale - EQUATION
@@ -364,12 +361,12 @@ impl<'m> Network<'_, 'm> {
         let above = if let [line] = lines.as_slice() {
             expression(line)
         } else {
-            let level = |v| (lake.level.trial_level(v) - datum) / HEAD_SCALE;
+            let level = |v| (lake.level.trial_level(v) - datum) / self.head_unit;
             let ceiling = column(model, Bounds::new(level(range.min), level(range.max)))?;
             for line in &lines {
-                constraint!(model, ceiling <= expression(line) / HEAD_SCALE);
+                constraint!(model, ceiling <= expression(line) / self.head_unit);
             }
-            ceiling * HEAD_SCALE
+            ceiling * self.head_unit
         };
         let (lo, hi) = (
             lake.level.trial_level(range.min),
@@ -417,7 +414,7 @@ impl<'m> Network<'_, 'm> {
             }
         }
         let datum: Vec<f64> = (0..nodes).map(|n| datum[group[n]]).collect();
-        let s = master.flow_scale * HEAD_SCALE;
+        let s = master.flow_scale * self.head_unit;
 
         variable!(model, unit_energy[g in 0..nu, t in 0..nt]);
         variable!(model, outlet_energy[g in 0..nu, t in 0..nt] >= 0.);
@@ -609,7 +606,7 @@ impl<'m> Network<'_, 'm> {
                     // At levels known from storage, discharge and level
                     // difference determine each other at a given position.
                     if branch.chosen.is_some() || (lakes(a) && lakes(b)) {
-                        head_law(model, branch, head[a], head[b], self.zero);
+                        head_law(model, branch, head[a], head[b], self.zero, self.head_unit);
                     }
                     let share = if several {
                         column(model, Bounds::new(0., cube(most) / s))?
@@ -648,8 +645,7 @@ impl<'m> Network<'_, 'm> {
                 }
             }
             for &junction in &leaving[nr..nr + system.junctions.len()] {
-                let scale = s / 10.;
-                constraint!(model, junction / scale <= 0.);
+                constraint!(model, junction / s <= 0.);
             }
             for r in 0..nr {
                 let arriving = self.arriving_energy(problem, model, master, r, t, datum[r], s)?;
