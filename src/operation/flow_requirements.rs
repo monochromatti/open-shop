@@ -92,6 +92,7 @@ impl FlowRequirement {
         }
     }
 }
+#[derive(Clone)]
 pub(crate) struct FlowInterval {
     pub inflow: f64,
     pub bounds: Bounds,

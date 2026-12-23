@@ -5,7 +5,11 @@
 
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{Error, PreparedProblem, Schedule};
-use crate::{deadline::Deadline, numerics::time_grid::bisect};
+use crate::{
+    deadline::Deadline,
+    numerics::time_grid::bisect,
+    operation::points::{OperatingPoints, OperatingRanges},
+};
 use serde::{Deserialize, Serialize};
 
 pub(super) enum ReplayMode {
@@ -185,8 +189,15 @@ pub(crate) struct TimeRefinement {
     pub transport_defect: f64,
     /// Storage extrema and head interpolation defects not resolved by the mesh.
     pub events: Vec<(usize, f64)>,
+    /// Head-dependent ranges on the finer steps, if that trajectory exceeds a limit.
+    pub ranges: Option<OperatingRanges>,
 }
 impl TimeRefinement {
+    /// The trajectory changes by less than its accuracy on finer steps, and
+    /// no storage extremum lies between them.
+    pub fn resolved(&self) -> bool {
+        self.hydraulic_defect <= 1. && self.transport_defect <= 1. && self.events.is_empty()
+    }
     pub fn event_grids(
         &self,
         layout: &crate::model::time_layout::HydraulicLayout,
@@ -695,6 +706,7 @@ impl PreparedProblem<'_> {
             hydraulic_defect: error.normalized_max,
             transport_defect: 0.,
             events: Vec::new(),
+            ranges: None,
         };
         if self.routing.has_projection {
             // First compare hydraulic partitions at the original projection.
@@ -744,6 +756,10 @@ impl PreparedProblem<'_> {
                 &mut refinement.events,
                 deadline,
             )?;
+        }
+        if !replay.validation.feasible {
+            let ranges = OperatingPoints::operating_ranges(&problem, &replay, deadline)?;
+            refinement.ranges = Some(ranges);
         }
         deadline.check()?;
         Ok((replay, error, refinement))

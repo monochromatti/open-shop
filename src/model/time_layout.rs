@@ -358,6 +358,7 @@ impl ScheduleTime {
 /// Time partitions used by the physical quantities in a watercourse.
 /// Each partition includes the operating boundaries; its interior vertices
 /// are numerical states, not additional operating decisions.
+#[derive(Clone)]
 pub(crate) struct HydraulicLayout {
     pub operating: TimeDiscretization,
     pub components: PressureComponents,

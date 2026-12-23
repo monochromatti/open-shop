@@ -2022,7 +2022,23 @@ Each SQP solve uses a fixed mesh. When starting from a refined trajectory
 we can merge neighboring cells in pairs within each operating interval
 and refine again as replay requires. If refinement preserves feasibility,
 the controls can be accepted on the finer mesh without reoptimizing them.
-A repair that changes the controls resumes revenue optimization. This
+
+Discharge is held over each operating interval, but head depends on the time
+steps, and with it machine power. A plan at a power limit on the coarser steps
+therefore exceeds it slightly on finer ones, and refining the steps only
+reduces that excess. With $P_"fine" = P_"coarse" + delta$, we measure $delta$
+at the operating points where the limit is exceeded and solve again with
+$ P_"coarse" <= P_max - delta, $
+and likewise for least power and plant power. An efficiency table admits a
+range of discharge that depends on head; the new solve uses the range admitted
+on the finer steps. The change in $delta$ between the two solves is of second
+order, so one repair usually suffices. Replay always checks the physical
+limits. We refine the steps only when the integration error requires it or
+moving the limits no longer halves the excess.
+
+Each income solve uses at most half of the remaining time, which leaves time to
+check and repair its result. We repeat it from the verified schedule until it
+converges or its verified income no longer rises. This
 coordination of restoration and mesh refinement is related to the
 optimal-control method of Banihashemi and Kaya~@banihashemi. We retain
 the best verified schedule if a later solve fails or runs out of time.

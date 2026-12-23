@@ -1,10 +1,10 @@
 //! Continuous dispatch with fixed discrete decisions, hydraulic restoration and replay.
-use crate::numerics::accuracy::{HEAD, PHYSICAL};
+use crate::numerics::accuracy::{HEAD, INCOME, PHYSICAL};
 use crate::{
     Error, PreparedProblem, Schedule, SolveOptions,
     deadline::Deadline,
     numerics::time_grid::TimeDiscretization,
-    operation::points::OperatingPoints,
+    operation::{data::OperatingData, points::OperatingPoints},
     optimization::{
         dispatch::{Dispatch, DispatchInitial, build_dispatch},
         nlp,
@@ -139,16 +139,23 @@ impl PreparedProblem<'_> {
                 self.on_components_before(&grids, p.transport_substeps, deadline)
             })
             .transpose()?;
+        // Machine limits moved inward by the excess that finer steps showed,
+        // and the same steps with them. Solves use these limits; the check on
+        // finer steps uses the physical ones.
+        let mut limits: Option<OperatingData> = None;
+        let mut restricted: Option<PreparedProblem<'_>> = None;
+        // Largest limit excess on finer steps since the last verified plan.
+        let mut excess = f64::INFINITY;
         let mut warm = None;
         let mut current: Option<Schedule> = None;
         let mut best: Option<Schedule> = None;
         let mut last = None;
-        let mut revenue_optimized = false;
         // Time steps and limit excess when no local change could restore it.
         let mut unrestored: Option<(usize, f64)> = None;
         let outcome = (|| loop {
             deadline.check()?;
-            let problem = mesh.as_ref().unwrap_or(self);
+            let physics = mesh.as_ref().unwrap_or(self);
+            let problem = restricted.as_ref().unwrap_or(physics);
             let mut budget = options.clone();
             budget.time_limit -= started.elapsed().as_secs_f64();
             let restoring = current.is_none();
@@ -174,12 +181,6 @@ impl PreparedProblem<'_> {
                     .transpose()?;
                 let feasible = physical.as_ref().is_some_and(|s| s.validation.feasible)
                     && projected.as_ref().is_some_and(|p| p.controls == controls);
-                if !feasible {
-                    // Refinement can expose a violated bound. A subsequent
-                    // repair changes controls, so the prior revenue solve no
-                    // longer suffices for the repaired trajectory.
-                    revenue_optimized = false;
-                }
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
                 current = if feasible || budget.time_limit <= 0.01 {
                     physical
@@ -233,7 +234,7 @@ impl PreparedProblem<'_> {
                 continue;
             }
             let mut rejected_component: Option<usize> = None;
-            let replayed = problem.replay_before(&result, &options.time_accuracy, deadline);
+            let replayed = physics.replay_before(&result, &options.time_accuracy, deadline);
             let replay = match replayed {
                 Ok((fine, error, refinement)) => {
                     let converged =
@@ -262,15 +263,20 @@ impl PreparedProblem<'_> {
             let converged = replay.as_ref().is_some_and(|(_, converged, _)| *converged);
 
             if converged {
-                if best
+                // Repeat the income solve, which stops at half the time left,
+                // while its verified income rises.
+                let optimal = result.solver_status == Some(nlp::SolverStatus::Optimal);
+                let gain = best
                     .as_ref()
-                    .is_none_or(|s| result.objective >= s.objective)
-                {
+                    .map_or(f64::INFINITY, |s| result.objective - s.objective);
+                let settled = optimal || gain <= INCOME * result.objective.abs();
+                if gain >= 0. {
                     best = Some(result.clone());
                 }
+                excess = f64::INFINITY;
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
                 found(&result);
-                if budget.time_limit <= 0.01 || revenue_optimized {
+                if budget.time_limit <= 0.01 || settled {
                     return Ok(best.take().unwrap());
                 }
                 let point = StartingPoint::from_schedule(problem, &result)?;
@@ -290,7 +296,6 @@ impl PreparedProblem<'_> {
                     }
                     Err(error) => return Err(error),
                 };
-                revenue_optimized = true;
                 continue;
             }
             // A finite-grid solution is not an accepted time trajectory until
@@ -301,7 +306,18 @@ impl PreparedProblem<'_> {
             {
                 return Ok(best.take().unwrap_or(result));
             }
-            let (grids, transport_substeps) = if let Some(component) = rejected_component {
+            let previous = excess;
+            excess = replay
+                .as_ref()
+                .map_or(f64::INFINITY, |(fine, ..)| fine.validation.operating_limits);
+            let resolved = replay
+                .as_ref()
+                .is_some_and(|(_, _, refinement)| refinement.resolved());
+            let (grids, transport_substeps) = if resolved && excess <= previous / 2. {
+                // The steps resolve the water plan and only its limits remain
+                // exceeded. Moving them inward suffices while that works.
+                (result.time.component_grids(), result.transport_substeps)
+            } else if let Some(component) = rejected_component {
                 let mut grids = result.time.component_grids();
                 if let Some(grid) = grids.get_mut(component) {
                     *grid = crate::numerics::time_grid::bisect(grid);
@@ -317,14 +333,25 @@ impl PreparedProblem<'_> {
                     deadline,
                 )?
             };
-            if grids == result.time.component_grids()
-                && transport_substeps == result.transport_substeps
-            {
+            let same_steps = grids == result.time.component_grids()
+                && transport_substeps == result.transport_substeps;
+            if same_steps && !resolved {
                 return Ok(best.take().unwrap_or(result));
             }
             let initial = replay.as_ref().map_or(&result, |(fine, _, _)| fine);
             warm = Some(StartingPoint::from_schedule(problem, initial)?);
-            mesh = Some(self.on_components_before(&grids, transport_substeps, deadline)?);
+            let steps = self.on_components_before(&grids, transport_substeps, deadline)?;
+            if let Some(fine) = replay.as_ref().and_then(|(_, _, r)| r.ranges.as_ref()) {
+                let coarse = OperatingPoints::operating_ranges(physics, &result, deadline)?;
+                let physical = &self.data.operating;
+                let previous = limits.as_ref().unwrap_or(physical);
+                limits = Some(previous.restricted(physical, &coarse, fine));
+            }
+            restricted = limits
+                .clone()
+                .map(|limits| steps.with_limits(limits, deadline))
+                .transpose()?;
+            mesh = Some(steps);
             last = Some(result);
         })();
         match outcome {
