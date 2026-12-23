@@ -1,7 +1,7 @@
 //! Full-grid master and spatial refinement. Objective values are in
 //! currency outside this module and scaled currency inside SCIP.
 use super::{Relaxation, Search, gates::Gates, hydraulics, relative_gap};
-use crate::numerics::accuracy::{LINEAR, PHYSICAL, budget};
+use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
 use crate::optimization::{commitment, master::Master};
 use crate::{Error, PreparedProblem, optimization::nlp::linear_expression};
 use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
@@ -227,15 +227,22 @@ impl PreparedProblem<'_> {
             );
             let mut last = f64::INFINITY;
             let mut waiting = None;
+            // A linear program between cuts only shows where to cut and which
+            // plan to try, so each is solved ten times as accurately as the
+            // one before. Successive bounds are compared to a share of the gap.
+            let finest = SHARE * budget(max_relative_gap, 1.);
+            let mut accuracy = SHARE * SHARE;
             for _ in 0..30 {
                 // The tree continues these cuts, so leave it half of the time.
                 let limit = if tree { allowance / 2 } else { allowance };
                 if started.elapsed() >= limit {
                     break;
                 }
-                let Some(program) =
-                    super::dual::Program::new(&model, &generation.implied_upper, max_relative_gap)
-                else {
+                let Some(program) = super::dual::Program::new(
+                    &model,
+                    &generation.implied_upper,
+                    accuracy.max(finest),
+                ) else {
                     break;
                 };
                 let Some(solution) = super::dual::solve(&model, &program) else {
@@ -250,9 +257,10 @@ impl PreparedProblem<'_> {
                 if tree {
                     waiting = dispatcher.complete(Box::new((program, solution.point)));
                 }
-                if rows.is_empty() || (last - bound).abs() <= allowed {
+                if accuracy <= finest && (rows.is_empty() || (last - bound).abs() <= allowed) {
                     break;
                 }
+                accuracy *= SHARE;
                 last = bound;
                 add(rows);
             }

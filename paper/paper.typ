@@ -1416,6 +1416,13 @@ to whole values. This excludes, for example, operating hours for which a
 small forebay cannot hold enough water. Rows that no point within the ranges
 can violate are left out.
 
+Before the tree starts we solve the program and add violated tangent planes
+repeatedly. Until the planes are in place, a solution only shows where to cut
+and which plan to try. The first program is therefore solved to a relative
+accuracy of 1%, and each later one ten times as accurately, down to a tenth
+of the requested gap. The bound holds at any accuracy, because it is computed
+from the row prices alone.
+
 The first plans come from the program itself. We fix the decisions in turn,
 those closest to a whole value first, and tighten the ranges after each. A
 decision whose nearest value no longer fits takes the other one. Once all are
@@ -1969,7 +1976,8 @@ measured hydraulic and transport differences to select their respective
 resolutions. A violated storage bound is a physical restriction, not a
 quadrature-error estimate. Its interior extrema enter the hydraulic grid
 rather than increasing the river quadrature merely because a bound was
-violated. An independent coupled replay of the whole horizon still tests
+violated. Apply all the remedies a replay calls for in one round, since each
+new partition can require another dispatch. An independent coupled replay of the whole horizon still tests
 numerical convergence and physical feasibility.
 
 For a smooth second-order approximation, uniformly halving a fixed mesh gives

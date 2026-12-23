@@ -454,21 +454,29 @@ impl PreparedProblem<'_> {
                     .fold(0., f64::max);
                 4. * f64::EPSILON * volume / (3600. * PHYSICAL)
             };
-            let events = refinement.event_grids(&self.layout, &old, minimum_spacing);
-            if events != old {
-                events
-            } else if refinement.transport_defect > 1. {
+            // Each defect has its own remedy. Apply all in one round, because
+            // a new partition can require another dispatch.
+            let mut next = refinement.event_grids(&self.layout, &old, minimum_spacing);
+            let resolved = next == old && refinement.transport_defect <= 1.;
+            if refinement.transport_defect > 1. {
                 substeps = refine_transport(substeps)?;
-                old.clone()
-            } else {
-                self.refined_components(
+            }
+            if refinement.hydraulic_defect > 1. || resolved {
+                let split = self.refined_components(
                     coarse,
                     fine,
                     accuracy,
                     refinement.hydraulic_defect,
                     deadline,
-                )?
+                )?;
+                for (grid, split) in next.iter_mut().zip(split) {
+                    grid.extend(split);
+                    grid.sort_unstable_by(f64::total_cmp);
+                    // An event close to a new vertex is already resolved.
+                    grid.dedup_by(|b, a| *b - *a <= minimum_spacing);
+                }
             }
+            next
         } else {
             old.iter().map(|g| bisect(g)).collect()
         };

@@ -1059,7 +1059,8 @@ impl EnergyRows {
                 }
             }
         }
-        for unit in self.units.iter().flatten() {
+        let planes = |unit: &UnitRows| {
+            let mut rows = Vec::new();
             for (t, step) in unit.steps.iter().enumerate() {
                 let Some(step) = step else { continue };
                 let reach = step.above(unit.outlet[t]);
@@ -1072,7 +1073,19 @@ impl EnergyRows {
                     rows.extend(plane.map(|p| self.plane_row(unit, step, unit.outlet[t], p)));
                 }
             }
-        }
+            rows
+        };
+        std::thread::scope(|scope| {
+            let units: Vec<_> = self
+                .units
+                .iter()
+                .flatten()
+                .map(|unit| scope.spawn(|| planes(unit)))
+                .collect();
+            for unit in units {
+                rows.extend(unit.join().expect("power planes"));
+            }
+        });
         rows
     }
 

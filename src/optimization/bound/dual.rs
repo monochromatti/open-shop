@@ -2,7 +2,7 @@
 //! for the continuous master. Only the support-function calculation below
 //! determines their value, independently of LP feasibility or convergence.
 
-use crate::numerics::accuracy::{LINEAR, PHYSICAL, ROUNDING, budget};
+use crate::numerics::accuracy::{LINEAR, PHYSICAL, ROUNDING};
 use crate::{
     Bounds,
     optimization::nlp::piqp::{CscMatrix, PiqpConfig, PiqpSolver, PiqpStatus},
@@ -119,19 +119,46 @@ impl Rows {
     /// term must leave room for the extremes of the others. Ranges of
     /// whole-valued columns shrink to whole values. A row is examined again
     /// when the range of one of its columns changes. Every feasible point is
-    /// kept. Returns false if a row leaves none.
+    /// kept. Returns false, with the ranges as they were, if a row leaves none.
     fn propagate(
         &self,
         start: impl IntoIterator<Item = usize>,
         lb: &mut [f64],
         ub: &mut [f64],
+        work: &mut Propagation,
     ) -> bool {
+        work.before.clear();
+        let consistent = self.tighten(start, lb, ub, work);
+        for &i in &work.examined {
+            (work.visits[i], work.queued[i]) = (0, false);
+        }
+        work.examined.clear();
+        if !consistent {
+            for &(j, l, u) in work.before.iter().rev() {
+                (lb[j], ub[j]) = (l, u);
+            }
+        }
+        consistent
+    }
+
+    fn tighten(
+        &self,
+        start: impl IntoIterator<Item = usize>,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        work: &mut Propagation,
+    ) -> bool {
+        let Propagation {
+            visits,
+            queued,
+            examined,
+            before,
+        } = work;
         let mut queue: VecDeque<usize> = start.into_iter().collect();
-        let mut visits = vec![0; self.rows.len()];
-        let mut queued = vec![false; self.rows.len()];
         for &i in &queue {
             queued[i] = true;
         }
+        examined.extend(&queue);
         while let Some(i) = queue.pop_front() {
             queued[i] = false;
             visits[i] += 1;
@@ -163,7 +190,8 @@ impl Rows {
                         return false;
                     }
                 }
-                let width = ub[j] - lb[j];
+                let (old_lb, old_ub) = (lb[j], ub[j]);
+                let width = old_ub - old_lb;
                 let mut changed = false;
                 // Small gains are not worth another visit.
                 if min > lb[j] + GAIN * width {
@@ -177,18 +205,41 @@ impl Rows {
                 if !changed {
                     continue;
                 }
+                before.push((j, old_lb, old_ub));
                 let (l1, u1) = Row::ends(term, lb, ub);
                 least += l1 - l;
                 most += u1 - u;
                 for &k in &self.of_column[j] {
                     if !queued[k] && visits[k] < VISITS {
                         queued[k] = true;
+                        examined.push(k);
                         queue.push_back(k);
                     }
                 }
             }
         }
         true
+    }
+}
+
+/// Work arrays of `Rows::propagate`. One call examines few rows, so the
+/// arrays are kept and only the entries used are cleared.
+struct Propagation {
+    visits: Vec<usize>,
+    queued: Vec<bool>,
+    examined: Vec<usize>,
+    /// Earlier range of each column that the last call changed.
+    before: Vec<(usize, f64, f64)>,
+}
+
+impl Propagation {
+    fn new(rows: usize) -> Self {
+        Self {
+            visits: vec![0; rows],
+            queued: vec![false; rows],
+            examined: vec![],
+            before: vec![],
+        }
     }
 }
 
@@ -206,6 +257,7 @@ pub(super) struct Program {
     ub: Vec<f64>,
     /// Relative accuracy of the optimal value.
     accuracy: f64,
+    work: Propagation,
 }
 
 /// A point and the multiplier of every row.
@@ -215,10 +267,10 @@ struct Solution {
 }
 
 impl Program {
-    /// A program whose value serves a search with relative gap `gap`.
+    /// A program solved to relative accuracy `accuracy`.
     /// `None` if the model has an unbounded column, a nonlinear row or
     /// inconsistent rows.
-    pub fn new(model: &Model, implied_upper: &[(usize, f64)], gap: f64) -> Option<Self> {
+    pub fn new(model: &Model, implied_upper: &[(usize, f64)], accuracy: f64) -> Option<Self> {
         let vars = model.resolved_variables();
         let n = vars.len();
         let (mut lb, mut ub): (Vec<_>, Vec<_>) = vars.iter().map(|v| (v.lb, v.ub)).unzip();
@@ -249,35 +301,44 @@ impl Program {
         let whole: Vec<_> = vars.iter().map(|v| v.domain.is_integer()).collect();
         let all = 0..rows.len();
         let rows = Rows::new(rows, whole);
-        rows.propagate(all, &mut lb, &mut ub).then_some(Self {
-            cost,
-            rows,
-            lb,
-            ub,
-            // Successive bounds are compared to a share of the gap.
-            accuracy: 0.1 * budget(gap, 1.),
-        })
+        let mut work = Propagation::new(rows.rows.len());
+        rows.propagate(all, &mut lb, &mut ub, &mut work)
+            .then_some(Self {
+                cost,
+                rows,
+                lb,
+                ub,
+                accuracy,
+                work,
+            })
     }
 
     /// Fix columns. The other ranges shrink to what the values leave. If that
     /// is nothing, the ranges stay as they are and the result is false.
     pub fn fix(&mut self, values: &[(VarId, f64)]) -> bool {
-        let before = self.ranges();
+        if values
+            .iter()
+            .any(|&(v, value)| value < self.lb[v.index()] || value > self.ub[v.index()])
+        {
+            return false;
+        }
         let mut start = Vec::new();
+        let mut before = Vec::new();
         for &(column, value) in values {
             let j = column.index();
-            if value < self.lb[j] || value > self.ub[j] {
-                self.restore(before);
-                return false;
-            }
+            before.push((j, self.lb[j], self.ub[j]));
             (self.lb[j], self.ub[j]) = (value, value);
             start.extend(&self.rows.of_column[j]);
         }
         start.sort_unstable();
         start.dedup();
-        let consistent = self.rows.propagate(start, &mut self.lb, &mut self.ub);
+        let consistent = self
+            .rows
+            .propagate(start, &mut self.lb, &mut self.ub, &mut self.work);
         if !consistent {
-            self.restore(before);
+            for (j, l, u) in before.into_iter().rev() {
+                (self.lb[j], self.ub[j]) = (l, u);
+            }
         }
         consistent
     }
@@ -459,7 +520,7 @@ mod tests {
         constraint!(model, 2. * x == y);
         constraint!(model, z >= -1.);
         objective!(model, Max, 2. * x - z + 5.);
-        let bound = solve(&model, &Program::new(&model, &[], 0.).unwrap())
+        let bound = solve(&model, &Program::new(&model, &[], PHYSICAL).unwrap())
             .unwrap()
             .upper;
         assert!((7.5..7.50001).contains(&bound), "{bound}");
@@ -498,12 +559,18 @@ mod tests {
         let rows = Rows::new(rows, vec![false, false, true, true]);
         let (start_lb, start_ub) = ([0.; 4], [6., 6., 1., 1.]);
         let (mut lb, mut ub) = (start_lb, start_ub);
-        assert!(rows.propagate(0..4, &mut lb, &mut ub));
+        let mut work = Propagation::new(rows.rows.len());
+        assert!(rows.propagate(0..4, &mut lb, &mut ub, &mut work));
         // The second unit needs 7 units of water, which are not there.
         assert_eq!(ub[3], 0.);
         assert!(ub[0] < 5.001 && ub[1] < 5.001);
         // Water for both units at once is not there either.
-        assert!(!rows.propagate(0..4, &mut [0., 0., 1., 1.], &mut start_ub.clone()));
+        assert!(!rows.propagate(
+            0..4,
+            &mut [0., 0., 1., 1.],
+            &mut start_ub.clone(),
+            &mut work
+        ));
         for i in 0..=60 {
             for j in 0..=60 {
                 for states in 0..4 {
