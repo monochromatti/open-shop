@@ -22,9 +22,18 @@ pub(crate) const PHYSICAL: f64 = 1e-7;
 pub(crate) const EQUATION: f64 = 0.1 * PHYSICAL;
 /// Residual of linear and quadratic programs.
 pub(crate) const LINEAR: f64 = 0.1 * EQUATION;
+/// Residual of a linear or quadratic program that serves a calculation with
+/// accuracy `tolerance`.
+pub(crate) fn linear(tolerance: f64) -> f64 {
+    0.1 * tolerance
+}
 /// Income at stake from limits exceeded by `PHYSICAL`, relative to all
 /// income. A scarce resource can be worth many times its share.
 pub(crate) const INCOME: f64 = 100. * PHYSICAL;
+
+/// Relative rounding error of a sum of several terms. Smaller differences
+/// carry no information.
+pub(crate) const ROUNDING: f64 = 64. * f64::EPSILON;
 
 /// Share of the requested gap that one kind of approximation may use.
 pub(crate) const SHARE: f64 = 0.1;

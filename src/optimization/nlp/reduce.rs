@@ -12,6 +12,7 @@
 //! and original-coordinate KKT multipliers after solving the reduced QP.
 
 use super::piqp::CscMatrix;
+use crate::numerics::accuracy::{LINEAR, ROUNDING};
 use std::collections::HashMap;
 
 /// Maximum row length eligible for scalar equality elimination.
@@ -28,6 +29,12 @@ const MAX_ELIM_DEPTH: usize = 4;
 const PIVOT_REL_TOL: f64 = 0.25;
 /// Minimum absolute pivot magnitude.
 const PIVOT_ABS_TOL: f64 = 1e-6;
+/// Share of the trust radius within which a limit out of reach can still
+/// become active. Corrections of a step for curvature reuse its reduced
+/// problem and can leave the linearized range.
+pub(crate) const NEARBY: f64 = 0.01;
+/// Smallest coefficient by which a row is divided.
+const MIN_ROW_SCALE: f64 = 1e-4;
 /// Maximum allowed amplification bound on `|T[var, k]|` to preserve QP conditioning.
 const MAX_COEFF_AMP: f64 = 50.0;
 
@@ -254,9 +261,9 @@ impl FixedVariables {
         let mut fixed_val = vec![0.0; n];
 
         for j in 0..n {
-            if qp.d_l[j] > qp.d_u[j] + 1e-12 {
+            if qp.d_l[j] > qp.d_u[j] + ROUNDING {
                 *detected_infeasible = true;
-            } else if (qp.d_u[j] - qp.d_l[j]).abs() <= 1e-14 && qp.d_l[j].is_finite() {
+            } else if (qp.d_u[j] - qp.d_l[j]).abs() <= ROUNDING && qp.d_l[j].is_finite() {
                 fixed[j] = true;
                 fixed_val[j] = 0.5 * (qp.d_l[j] + qp.d_u[j]);
             }
@@ -371,7 +378,7 @@ impl<'a> Elimination<'a> {
                     i += 1;
                 } else if vj < vi {
                     let val = -mult * cj;
-                    if val.abs() > 1e-15 {
+                    if val.abs() > ROUNDING {
                         merged.push((vj, val));
                         self.eq_col_deg[vj] += 1;
                         self.eq_col_rows[vj].push(tr);
@@ -379,7 +386,7 @@ impl<'a> Elimination<'a> {
                     j += 1;
                 } else {
                     let val = ci - mult * cj;
-                    if val.abs() > 1e-15 {
+                    if val.abs() > ROUNDING {
                         merged.push((vi, val));
                     } else {
                         self.eq_col_deg[vi] = self.eq_col_deg[vi].saturating_sub(1);
@@ -398,7 +405,7 @@ impl<'a> Elimination<'a> {
             while j < row_terms.len() {
                 let (vj, cj) = row_terms[j];
                 let val = -mult * cj;
-                if val.abs() > 1e-15 {
+                if val.abs() > ROUNDING {
                     merged.push((vj, val));
                     self.eq_col_deg[vj] += 1;
                     self.eq_col_rows[vj].push(tr);
@@ -451,8 +458,8 @@ impl<'a> Elimination<'a> {
             }
             compress_row(&mut row);
             let max_abs = row.iter().map(|&(_, c)| c.abs()).fold(0.0_f64, f64::max);
-            if row.is_empty() || max_abs < 1e-14 {
-                if b.abs() > 1e-9 {
+            if row.is_empty() || max_abs < ROUNDING {
+                if b.abs() > LINEAR {
                     *detected_infeasible = true;
                 }
                 eq_active[r] = false;
@@ -640,7 +647,7 @@ impl<'a> Elimination<'a> {
                     }
                     let row_len = self.eq_rows[r].len();
                     if row_len == 0 {
-                        if self.eq_rhs[r].abs() > 1e-9 {
+                        if self.eq_rhs[r].abs() > LINEAR {
                             *detected_infeasible = true;
                         }
                         self.eq_active[r] = false;
@@ -908,18 +915,18 @@ fn remaining_equalities(
             .iter()
             .map(|&(_, v)| v.abs())
             .fold(0.0_f64, f64::max);
-        if row_red.is_empty() || max_abs < 1e-12 {
-            if rhs.abs() > 1e-9 {
+        if row_red.is_empty() || max_abs < ROUNDING {
+            if rhs.abs() > LINEAR {
                 *detected_infeasible = true;
             }
             continue;
         }
-        let row_scale = max_abs.max(1e-4);
+        let row_scale = max_abs.max(MIN_ROW_SCALE);
         let inv = 1.0 / row_scale;
         let red_row_idx = b_red.len();
         for &(k, v) in &row_red {
             let scaled = v * inv;
-            if scaled.abs() >= 1e-14 {
+            if scaled.abs() >= ROUNDING {
                 a_cols[k].push((red_row_idx, scaled));
             }
         }
@@ -1021,8 +1028,8 @@ fn presolve_inequalities(
             .iter()
             .map(|&(_, v)| v.abs())
             .fold(0.0_f64, f64::max);
-        if row_red.is_empty() || max_abs < 1e-12 {
-            if (lo.is_finite() && lo > 1e-9) || (hi.is_finite() && hi < -1e-9) {
+        if row_red.is_empty() || max_abs < ROUNDING {
+            if (lo.is_finite() && lo > LINEAR) || (hi.is_finite() && hi < -LINEAR) {
                 *detected_infeasible = true;
             }
             continue;
@@ -1038,21 +1045,21 @@ fn presolve_inequalities(
     let mut ineq_rows: Vec<MergedRow> = Vec::new();
 
     for (origin, row_red, lo, hi, max_abs) in non_singleton_ineqs {
-        // Normalize row to unit infinity norm (floored at 1e-4 to avoid amplifying tiny
+        // Normalize row to unit infinity norm (floored to avoid amplifying tiny
         // near-zero gradient rows), signed by first significant entry so identical directions
         // share one canonical key.
         let lead_sign = row_red
             .iter()
-            .find(|&&(_, v)| v.abs() >= 1e-14 * max_abs)
+            .find(|&&(_, v)| v.abs() >= ROUNDING * max_abs)
             .map_or(1.0, |&(_, v)| v.signum());
-        let row_scale = max_abs.max(1e-4);
+        let row_scale = max_abs.max(MIN_ROW_SCALE);
         let scale = row_scale * lead_sign;
         let inv = 1.0 / scale;
         let norm_row: Vec<(usize, f64)> = row_red
             .iter()
             .filter_map(|&(k, v)| {
                 let sv = v * inv;
-                (sv.abs() >= 1e-14).then_some((k, sv))
+                (sv.abs() >= ROUNDING).then_some((k, sv))
             })
             .collect();
         let (mut nlo, mut nhi) = if scale > 0.0 {
@@ -1061,7 +1068,9 @@ fn presolve_inequalities(
             (hi * inv, lo * inv)
         };
 
-        // Prune strictly redundant bounds that can never be active for any `s in [s_l, s_u]`.
+        // Prune bounds that no `s in [s_l, s_u]` comes near. Without a trust
+        // radius there are no corrections, only the error of the program.
+        let nearby = qp.trust_radius.map_or(LINEAR, |radius| NEARBY * radius);
         let mut row_min = 0.0;
         let mut row_max = 0.0;
         let mut all_bounded = true;
@@ -1081,8 +1090,8 @@ fn presolve_inequalities(
             }
         }
         if all_bounded {
-            let margin_lo = 1e-4 * (1.0 + row_min.abs());
-            let margin_hi = 1e-4 * (1.0 + row_max.abs());
+            let margin_lo = nearby * (1.0 + row_min.abs());
+            let margin_hi = nearby * (1.0 + row_max.abs());
             if nlo.is_finite() && nlo < row_min - margin_lo {
                 nlo = f64::NEG_INFINITY;
             }
@@ -1098,7 +1107,7 @@ fn presolve_inequalities(
         if let Some(&idx) = merged_map.get(&key) {
             let cand_lo = h_l[idx].max(nlo);
             let cand_hi = h_u[idx].min(nhi);
-            if cand_lo <= cand_hi + 1e-12 {
+            if cand_lo <= cand_hi + ROUNDING {
                 if nlo > h_l[idx] {
                     h_l[idx] = cand_lo;
                     ineq_rows[idx].lower_source = Some((origin, scale));
@@ -1609,7 +1618,7 @@ impl ReducedQp {
         #[cfg(test)]
         {
             let is_fixed: Vec<bool> = (0..self.n_orig)
-                .map(|j| (qp.d_u[j] - qp.d_l[j]).abs() <= 1e-14 && qp.d_l[j].is_finite())
+                .map(|j| (qp.d_u[j] - qp.d_l[j]).abs() <= ROUNDING && qp.d_l[j].is_finite())
                 .collect();
             if is_fixed.iter().any(|&f| f) {
                 let mut is_elim_eq = vec![false; m_orig];
@@ -1657,7 +1666,7 @@ fn compress_row(row: &mut Vec<(usize, f64)>) {
             sum += row[i].1;
             i += 1;
         }
-        if sum.abs() > 1e-15 {
+        if sum.abs() > ROUNDING {
             row[write] = (v, sum);
             write += 1;
         }
