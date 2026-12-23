@@ -619,9 +619,9 @@ impl<'m> Network<'_, 'm> {
                     leaving[target] = leaving[target] - self.flow[g][t] * highest;
                 }
             }
-            for n in nr..nr + system.junctions.len() {
+            for &junction in &leaving[nr..nr + system.junctions.len()] {
                 let scale = s / 10.;
-                constraint!(model, leaving[n] / scale <= 0.);
+                constraint!(model, junction / scale <= 0.);
             }
             for r in 0..nr {
                 let arriving = self.arriving_energy(problem, model, master, r, t, datum[r], s)?;

@@ -4,14 +4,17 @@
 //! ```text
 //! 1. relaxation   linear master (water balance, routing, commitment)
 //!                 + power per discharge over reachable heads   (master.rs)
-//!                 + shared-intake and reservoir power envelopes (intake.rs)
 //!                 + priced target levels and economics          (relaxation.rs)
 //! 2. dual bound   with a verified value v: price the rows with PIQP
 //!                 multipliers and evaluate the support function  (dual.rs);
 //!                 stop if (U − v) / max(1, |v|) meets the target
-//! 3. search       SCIP solves the relaxation; if the gap remains, add
-//!                 pressure envelopes and the coupled hydraulics  (hydraulics.rs)
-//!                 and let SCIP branch spatially on the resulting MINLP
+//! 3. plan search  the relaxation with energy conserved through the pressure
+//!                 network (energy.rs) and gate positions (gates.rs); branch
+//!                 on decisions and reservoir volumes, and value each complete
+//!                 plan by nonlinear dispatch                     (search.rs)
+//! 4. bound only   without dispatch, add pressure envelopes and the coupled
+//!                 hydraulics (hydraulics.rs) and let SCIP branch spatially
+//!                 on the resulting MINLP
 //! ```
 //!
 //! `U` is the smallest bound found. Every row is valid for all feasible
@@ -22,7 +25,6 @@ mod dual;
 mod energy;
 mod gates;
 mod hydraulics;
-mod intake;
 mod master;
 mod model;
 mod relaxation;

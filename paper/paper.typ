@@ -279,9 +279,10 @@ these head equations and the junction balances.
 A continuous gate chooses $b_(e t) in [underline(b)_e, overline(b)_e]$ with
 $underline(b)_e>0$ when open, or $b_(e t)=0$ exactly if closure is listed. The
 open position enters @eq:tunnel directly, so dispatch solves
-$H_v-H_w=K_e (b) Q abs(Q)$ with $b$ as a variable. A linear proposal uses the
-flow range over the resistance extremes
-$[min_b K_e (b), max_b K_e (b)]$, and the global model keeps $b$ and
+$H_v-H_w=K_e (b) Q abs(Q)$ with $b$ as a variable. The commitment search
+chooses the discharge with a loss of at least $min_b K_e (b) abs(Q)^3$.
+The opening follows from the head difference and discharge, as in
+@sec:recovery. The coupled bounding model keeps $b$ and
 $r=K_e (b)$ with the exact link $r b=R_e$ or $r=R_e+G_e (b)$.
 
 Tunnel mouths at elevations $z_v, z_w$ make the ends act at
@@ -623,8 +624,7 @@ volumes directly would give a different travel response.
 
 For each interval, $theta$ is selected using the total entry discharge during
 that interval. Historical releases use their recorded discharges. The nonlinear dispatch,
-global model and physical reconstruction use this same law. A frozen-reference
-MILP proposes commitments but provides no bound for this nonlinear problem.
+global model and physical reconstruction use this same law.
 Physical releases stay within the supplied reference domain;
 endpoint holding in Newton trials and outer-polynomial extensions in nonlinear
 operators are numerical continuations only.
@@ -1368,10 +1368,12 @@ fixed commitment. Neither enters search pruning.
 = Solving the model and checking a schedule
 <sec:solution>
 
-OpenSHOP alternates a mixed-integer proposal with continuous nonlinear
-dispatch. SCIP~@scip selects unit states, river states and tunnel gate
-positions. Dispatch holds these choices fixed and adjusts flows, outlet
-openings and reserve allocations. Independent integration then checks the
+OpenSHOP searches the discrete decisions by branch and bound. SCIP~@scip
+manages a tree over unit states, river states and tunnel gate positions.
+A linear relaxation that conserves energy bounds the income of each
+subtree. Nonlinear dispatch values each complete plan: it holds the
+discrete choices fixed and adjusts flows, outlet openings and reserve
+allocations. Independent integration then checks the
 controls against the physical limits and estimates the time discretization
 error. Only a schedule that passes both checks counts as verified.
 
@@ -1389,39 +1391,43 @@ conversion ranks the plans, and replay determines which can be retained.
 These temporary equalities never restrict the subsequent search or its
 objective bound.
 
-In the absence of a reference trajectory, the same gate conditions
-allow the first dispatch to start from the full operating-grid relaxation
-in @sec:bound. Its power variables satisfy unit ratings and inequalities
-$a q <= P <= b q$ over the admissible range of head and efficiency.
-The inequalities also hold for duration-weighted means. The ordinary
-search reserves one quarter of the total time allowance for nonlinear
-dispatch and replay.
+The search relaxation is a linear program with the integer decisions of
+the operating grid. It contains the water balances, river transport,
+operating limits, reserves and costs. In place of the pressure equations it
+carries the balance of mechanical energy derived in @sec:energy, whose
+inequalities hold for every physical schedule. At each node we solve this
+program and proceed in one of four ways.
 
-Subsequent proposals use the current hydraulic reference. This local
-model also supplies the first proposal when free gates require explicit
-modeling. It ranks generation by the lesser of the revenue at the reference
-conversion and that from the bounded power variable. Every free commitment
-can change on the original operating grid. The 1% relative gap used to
-select an assignment concerns the mixed-integer objective alone.
++ If its value does not exceed the best verified income plus the requested
+  gap, no plan below the node can improve on that income by more, and we
+  discard the node.
++ If its solution violates the friction or turbine laws, we add the tangent
+  planes it violates and solve again.
++ If it overstates the energy stored at some time, we divide the range of
+  that reservoir's volume in two. On each part the linear upper bound on
+  stored energy is tighter.
++ Otherwise we branch on a fractional decision. When none is left we
+  submit the plan to nonlinear dispatch.
 
-Before the first feasible dispatch we may try up to four distinct
-assignments from one local SCIP solution pool. Thereafter we try one
-per solve. A verified improvement supplies the next reference.
+Dispatch runs on a second thread while the tree continues. Its
+starting point is the relaxation's own trajectory, which already respects
+friction and the loss of head as reservoirs empty. Each verified income
+raises the value that a node must exceed.
 
-When a local dispatch fails, we exclude that assignment from subsequent
-local proposals. Let $z$ collect unit and river states and $w_(e t k)$ be the one-hot gate selections.
-Write $(overline(z),overline(k))$ for the unsuccessful states and gate indices.
-The exclusion is
+A dispatched plan leaves its subtree. Let $z$ collect the binary decisions
+and $overline(z)$ their values in the plan. The inequality
 
-$ sum_(j: overline(z)_j=1) (1-z_j) + sum_(j: overline(z)_j=0) z_j
-  + sum_(e,t) (1-w_(e t overline(k)_(e t))) >= 1. $
+$ sum_(j: overline(z)_j=1) (1-z_j) + sum_(j: overline(z)_j=0) z_j >= 1 $
 
-This inequality removes one assignment. A local failure cannot prove
-infeasibility, so the inequality stays out of the global bound. A repeated
-assignment, a feasible dispatch without further gain or the time limit
-ends the search. If time remains, the solver can refine the incumbent
-from its reconstructed controls, skipping a duplicate refinement when
-dispatch has already used that starting point.
+removes that plan alone. Dispatch finds a local optimum, so we cannot
+conclude that no better schedule exists with the same decisions. The
+relaxation value of the node therefore stays in the reported upper bound.
+An unsuccessful dispatch proves nothing about the plan either, and its
+node's value stays in the bound likewise.
+
+The search ends when every node is discarded or the time allowance is
+spent. A schedule verified only as a quick first solution is then
+dispatched to optimality from its reconstructed controls.
 
 == Nonlinear dispatch
 
@@ -1587,7 +1593,7 @@ produce unnecessarily large multipliers during interior-point iterations~@haeser
 
 == Storage constraints between decisions
 
-The relaxation and the local proposal evaluate @eq:excursion at
+The relaxation evaluates @eq:excursion at
 transport knots. Substituting the arrival volumes from @eq:transfer
 bounds storage there without introducing an extra balance equation or
 state variable at each knot. Between knots the polynomial path can
@@ -1596,14 +1602,6 @@ For affine arrival rates this requires only the stationary point of
 a quadratic. The usable storage range caps the absolute tolerances
 on volume and water balance, which is particularly important for
 small forebays.
-
-The local proposal uses the same water balances, routing and operating
-constraints as the linear relaxation on the operating grid. It adds gate
-choices and linearizes outlet laws and levels at the reference trajectory,
-using initial storage if no trajectory is available. Where tunnel pressure
-equations are absent, the admissible heads and gate positions still bound
-the flows. We avoid intersecting these bounds with a secant approximation
-to the pressure law, which could exclude physical flows.
 
 == Evaluating river transport
 
@@ -1999,7 +1997,9 @@ On each reachable discharge range, subtracting a line from the transfer law
 leaves a piecewise quadratic function. Its extrema give the intercepts of
 two lines that enclose the transferred flow. We use the secant slope and the
 derivative at each endpoint to obtain these enclosures.
-If time remains and a tighter bound is needed, we introduce shared head
+The energy balance in @sec:energy and the search in @sec:solution then
+tighten this bound. To bound a supplied schedule without searching for
+better ones, we instead introduce shared head
 variables, the linear envelopes of storage, pressure loss and turbine power,
 and the algebraic hydraulic equations. SCIP can tighten the resulting relaxations and
 branch on discrete choices or continuous variable ranges @scip. A region can
@@ -2306,160 +2306,77 @@ five to zero over an hour needs at least 2250 cubic metres. The volume
 itself may attain its extremum elsewhere, and arrivals can change slope
 within the interval. Reconstruction still checks all represented extrema.
 
-=== Reservoir drawdown in the linear master
+=== Conservation of mechanical energy
+<sec:energy>
 
-Let $H$ be the mean supply reservoir level in a hydraulic step, with
-$l <= H <= u$ and affine upper enclosure $H <= hat(H)$ from the storage
-equations. Consider a generator drawing directly from that reservoir or
-through a junction connected only to that reservoir by passive pipes,
-with no other injection. For positive withdrawal at least one pipe must
-carry water into the junction. Along that pipe head cannot increase in
-the direction of flow. Thus the intake head is at most $H$, even when
-the pipes have different reference orientations. At zero discharge the
-power is zero, so no ordering of disconnected heads is necessary.
+Water drawn from a reservoir lowers its level and thereby the income from
+all later water. Head ranges chosen separately for each step cannot express
+this: they value the same stored water at a high level time after time. An
+energy balance over each pressure network accounts for it.
 
-Write $d$ for a lower bound on the receiving head and $0 <= q <= Q$
-for the machine discharge. With nonnegative net head, a quadratic turbine efficiency bounded
-above by its peak $eta_max$, no electrical efficiency curve and no
-tailwater correction, $P <= k q (H-d)$ where $k=0.00981 eta_max$.
-The two upper McCormick planes~@mccormick give
+Measure heads $h=H-D$ from one datum $D$ below every reachable level of
+the network. A discharge $Q$ at head $h$ carries the energy flux $Q h$. For a reservoir with level curve $Z(V)$,
+let
 
-$ P <= k q (u-d), quad P <= k ((l-d) q + Q (hat(H)-l)). $
+$ Psi(V) = integral_(V_0)^V (Z(v)-D) dif v. $
 
-The second follows from $(Q-q)(H-l) >= 0$. It is exact for the lossless
-product at capacity when the level enclosure is tight. Substitution of
-the affine enclosure introduces no pressure variables. We add these
-rows during bounding with a verified schedule to avoid coupling storage
-vertices to additional power rows during the initial integer search.
+Along any path of volumes, $dif Psi \/ dif t = h (I - W)$ for inflow $I$
+and withdrawal $W$. The withdrawals are constant within a hydraulic step
+of length $T$. With $macron(h)$ the mean head of the step this gives
 
-=== Energy available from drawdown
+$ macron(h) W = (Psi(V_t)-Psi(V_(t+1)))/T + 1/T integral h I dif t. $
 
-The stepwise planes can value the same stored water at a high level on
-successive steps. A single additional inequality per supply reservoir
-couples those steps. Let $S$ be the usable storage range in cubic metres,
-$x_t in [0,1]$ the stored fraction above minimum volume at vertex $t$,
-and $bar(x)_t=(x_t+x_(t+1))/2$. Use the whole storage range to enclose
-the level by $a+b x$ with $b>0$. The line is the endpoint secant shifted
-up by the maximum residual, evaluated at the knots or polynomial extrema.
+This holds with equality for every curve and every storage path. A tunnel
+delivers the flux it receives less friction, so that
 
-Consider a reservoir with prescribed net inflow $I_t$ and storage affine
-within each hydraulic step. Exclude injected unit flows and require that
-each connected pipe leads to an exclusively supplied junction as above.
-Summing the water balances cancels internal pipe flows. Write $Q_t$ for
-total withdrawal in cubic metres per second and $tau_t$ for step length
-in hours. Multiplying the resulting balance by $bar(x)_t$ gives
+$ "delivered" = "entering" - ell, quad ell >= R abs(Q)^3, $
 
-$ tau_t Q_t bar(x)_t = tau_t I_t bar(x)_t
-    + S/7200 (x_t^2 - x_(t+1)^2). $
+and a junction passes on no more than it receives. Summing over a network,
+the units share one account of stored energy, inflow and friction.
 
-For any subset $G$ of the eligible generators above, sum their power
-inequalities and use $sum_(g in G) q_(g t) <= Q_t$. The interior squares
-cancel. Dropping the nonpositive terminal term yields
+Let $E_t$ stand for $Psi(V_t)$. The level increases with volume, so $Psi$ is
+convex. Its tangents bound $E_t$ from below, and the chord over the
+reachable range $[underline(V),overline(V)]$ bounds it from above. The
+chord is exact at both ends. Branching on volume replaces it with
+chords over two shorter ranges, valid only in their own subtree, and the
+largest error falls with the square of the length. Products of a flow and a
+bounded head use the McCormick planes~@mccormick, for example
+$Q h <= Q h_min + Q_max (h - h_min)$ for $0 <= Q <= Q_max$.
 
-$ sum_t tau_t sum_(g in G)
-    (P_(g t)/k_g - (a-d_(g t)) q_(g t))
-  <= b (S/7200 x_0^2 + sum_t tau_t I_t bar(x)_t). $
+Friction is convex in the discharge, so tangents at a trial flow $x$ give
 
-The initial fraction is fixed, so this is a linear inequality with no
-additional unknowns. It applies for arbitrary prices and step lengths.
-For an affine level curve, zero inflow, complete drawdown and lossless
-conversion at peak efficiency with exact receiving heads, equality holds
-when all withdrawals pass through the included generators.
+$ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
 
-=== Power limits for a shared intake
+=== Generation from the energy a unit removes
 
-Before introducing pressure variables we bound the conversion $P/q$ directly.
-Use the union of all discharge knots and split the head range at table
-columns. For each cubic Bernstein ordinate in discharge, let $u,v$ be
-the ordinates of turbine efficiency at the head endpoints $l,r$.
-Multiplication by head gives the quadratic control points
+A unit draws $q$ from a node whose head above its lowest outlet head is $z$,
+and removes the flux $x=q z$. Its net head is $n=z-k q^2$. Let $u$ be
+its state. For any slopes $alpha,a$ define
 
-$ (l,l u), quad ((l+r)/2,(l v+r u)/2), quad (r,r v). $
+$ c = max_(q,n) (P(q,n) - alpha q (n+k q^2) - a q). $
 
-Scale the second coordinates by the gravity and unit conversion factor
-and the maximum electrical efficiency. The convex hull contains the
-conversion graph, including the extrapolated cells. Let $k$ be the highest
-ordinate and $h_star$ the smallest head at that height. For every point
-$(h,y)$ with $h<h_star$ impose $b <= (k-y)/(h_star-h)$. Then for any common
-nonnegative slope satisfying these inequalities for all machines,
+Then $P <= alpha x + a q + c u$ at every operating point, and for the idle
+unit. Between the knots of a turbine table each term is a polynomial in $q$
+and $n$. Its largest Bernstein coefficient bounds the maximum on that cell,
+so $c$ is a bound and not a sample. Given a trial point, we choose the
+slopes that cut it off most deeply. Units of one plant share their head,
+and their planes are combined in the same way.
 
-$ P_g <= q_g (k_g + b (h_g - h_(star,g))). $
+=== Listed gate positions
 
-This includes zero discharge by continuity. Also retain the horizontal
-bound $P_g <= k_g q_g$.
+For a gate with listed positions $k$, let $w_k$ be the binary choice and
+divide the discharge and loss as $Q=sum_k q_k$ and $ell=sum_k ell_k$. With
+$w_k Q_k^"min" <= q_k <= w_k Q_k^"max"$ only the chosen position carries
+water. Its friction satisfies
 
-Consider a tunnel supplying a tree of junctions with only generating units
-as withdrawals. Conservation gives $F=sum_g q_g$ through every layer of
-pipes up to the first withdrawal. In a layer with resistances $R_i$ and
-discharges $F_i$, Hölder's inequality gives
+$ ell_k w_k^2 >= R_k abs(q_k)^3, $
 
-$ sum_i R_i F_i^3 >= F^3 (sum_i 1/sqrt(R_i))^(-2). $
-
-Use the least resistance among open gate positions, taking zero resistance
-by a limit. Sum these equivalent resistances over layers to obtain $R$.
-Other losses are nonnegative. Let $G_g$ be the largest possible source head
-minus the smallest outlet head for unit $g$. Common deviations of the
-source and outlet reservoir levels reduce this difference by $-z$, where
-$-w <= z <= 0$. The affine mean level bounds give $z <= hat(z)$.
-Summing the conversion bounds and counting each pipe loss once per unit of
-water through it gives
-
-$ sum_g (P_g - q_g (k_g + b (G_g - h_(star,g)))) <= b (z F - R F^3). $
-
-For any reference flow $x>=0$ and $R>0$, the maximum over $F>=0$ of
-$(3 R x^2 + z)F - R F^3$ is
-$phi(z) = 2 R max(0,x^2 + z/(3 R))^(3/2)$.
-This function is convex and increasing. Its chord of slope $s$ over
-$[-w,0]$ gives the linear upper bound
-$z F - R F^3 <= 2 R x^3 + s hat(z) - 3 R x^2 F$.
-For constant levels take $s=x$. Each reference flow yields a valid
-inequality over the entire continuous range. Their number affects bound
-strength and computation time. It places no restriction on dispatch.
-
-=== Separating shared loss from intertemporal storage
-
-The storage equations link successive hydraulic steps. Including $hat(z)$ in
-each intake support couples its flow and power to both endpoint storage
-columns and any transport corrections. This also occurs for a single pipe. For the first cold integer
-solve with recoverable gates, project the shared loss inequality onto
-discharge and power using $z <= 0$. Since $F >= 0$ and $b >= 0$,
-
-$ b(z F - R F^3) <= -b R F^3 <= b R (2 x^3 - 3 x^2 F). $
-
-The last inequality is the tangent upper bound for a concave cubic.
-The resulting rows are local to one step. Reachable head ceilings still
-depend on time. Apply this projection to every intake while keeping all
-water balances, transport and commitment equations. This relaxation only enlarges the
-master's feasible set. It can weaken its dual bound. Each later bounding
-pass uses the full level-dependent supports. The projected master can
-therefore finish the search only with a verified trajectory and an
-adequate upper bound on the same grid.
-
-When tightening the bound, retain the level-dependent support and also
-project directly onto commitment and discharge. In this second inequality
-use the larger of the receiving level's lower bound and the plant's
-outlet floor to compute $G_g$. The two constraints cover different
-cases. One captures the effect of drawdown and the other the minimum
-tailwater reference even when the receiving reservoir is low.
-
-A branch may supply just one plant. If that plant is idle,
-the branch carries no water. To use this fact in the same tangent, let
-$c_i = 1 / sqrt(R_i)$ and $C=sum_i c_i$ within a layer. At reference
-flow $x$ the minimum-loss split is $x_i=x c_i / C$. Let $u_i$ be the
-plant state for a branch with a single plant, and one otherwise.
-For $u_i=1$ use the tangent to the convex cubic. For $u_i=0$ both
-sides vanish:
-
-$ R_i F_i^3 >= 3 R_i x_i^2 F_i - 2 R_i x_i^3 u_i. $
-
-Since $R_i x_i^2 = x^2/C^2$, summing preserves the coefficient of $F$.
-Each inactive branch removes $2 x^3 c_i/C^3$ from the layer's upper
-allowance for conversion before scaling by $b$. This inequality also
-holds on convex combinations of commitments. A lossless layer contributes
-zero. We add the projected rows for branching intakes and for plants whose
-outlet floor raises the lower bound. They use the existing plant states
-without any new decision variables. The first cold search retains its
-smaller set of rows.
+which is exact at integer choices and jointly convex for $w_k>0$. The
+tangent at the ratio $x=q_k\/w_k$ is
+$ell_k >= 3 R_k x abs(x) q_k - 2 R_k abs(x)^3 w_k$. For levels known from
+storage, lines enclose $h_v-h_w=R_k q_k abs(q_k)$ over the discharges of
+the position and leave the difference free where $w_k=0$. A position whose
+level difference alone would exceed the tunnel capacity cannot be chosen.
 
 === Pricing the continuous master before branching
 
@@ -2490,7 +2407,8 @@ SCIP bounds still carry their own numerical tolerances. Only a verified
 trajectory supplies the lower bound. If the gap remains open, the
 integer and spatial searches can tighten the upper bound further.
 
-=== Recovering a trajectory from the global relaxation
+=== Commands from the search relaxation
+<sec:recovery>
 
 The division into an integer master and a continuous subproblem follows
 the structure of outer approximation~@duran1986. Here the hydraulic
@@ -2498,23 +2416,23 @@ subproblem is nonconvex. We use only globally valid inequalities for
 the upper bound. A failed local solve supplies neither an infeasibility
 proof nor a cut.
 
+The relaxation chooses discharges. The openings that produce them follow
+from the physical laws. An adjustable tunnel gate with discharge $Q$ and
+loss $ell$ must supply the resistance $ell\/abs(Q)^3$, and we take the
+opening whose $K_e (b)$ is nearest.
+
 For a controlled river with capacity $C_j$, natural inflow $I_j$ and
 gate opening $a_j$ held over operating interval $j$, the reservoir
 withdrawal is $w_t = (C_j-I_j) a_j$ for every hydraulic step $t$ in that
 interval. Equate these withdrawals. With $C_j>I_j$, recover the command
 as $a_j=w_t/(C_j-I_j)$. At equality the withdrawal vanishes for every
-permitted command. A variable gate with a nonlinear law requires the
-coupled model to recover its opening.
+permitted command. For a gate with a nonlinear law we find the opening
+that releases the chosen discharge at the relaxation's reservoir level.
+These openings are starting values. Dispatch optimizes the opening held in
+each interval.
 
-When the compact master determines the commands, the cold search
-branches depth first on a most fractional binary variable. Its dual
-bound ranges over all permitted commitments. The master can stop at
-its own relative gap even when its best integer solution violates the
-nonlinear operating limits.
-
-We dispatch that assignment with its discrete choices fixed. In a search
-with a requested objective gap, we compare each verified value with the
-bound before spending more time on revenue optimization. If dispatch
+In a search with a requested objective gap, we compare each verified value
+with the bound on the same grid. If dispatch
 refined the hydraulic grid, we reconstruct the held controls on the
 master grid and check them by finer replay. If only the new grid passes
 and no incumbent exists, we need a new bound on that grid.

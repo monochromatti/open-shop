@@ -1,34 +1,24 @@
 //! Full-grid unit commitment and dispatch for a planning session.
 //!
-//! The discrete controls `z` (unit states, gate positions, river states) and
-//! the continuous dispatch `x` are found by alternating two models:
-//!
 //! ```text
 //! 1. warm start     reconstruct saved controls and improve them locally
-//! 2. initial plan   dispatch full-grid controls when the gates are determined
-//! 3. search         repeat
-//!                     z ← next MILP proposal, cutting off excluded assignments
-//!                     x ← nonlinear dispatch with z fixed
-//!                     better verified x → incumbent; no gain → stop;
-//!                     failed x → exclude z
-//!                   until a proposal repeats or time runs out
-//! 4. refine         one more dispatch from the result's own controls
+//! 2. initial plan   dispatch a water plan when withdrawals fix the gates
+//! 3. search         branch and bound over unit, gate and river decisions,
+//!                   each complete plan valued by nonlinear dispatch
+//! 4. refine         finish the dispatch of a plan found only in passing
 //! ```
 //!
 //! Every returned schedule passes independent reconstruction and replay.
-//! The initial relaxation bounds its own grid. Later local models do not.
+//! The search is that of `optimization::bound`, on the operating grid.
 //! Each step is recorded with its elapsed time in a `SolveReport`.
 
 use crate::optimization::bound::{Candidate, Purpose};
 use crate::{
     Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, SolverStatus,
     deadline::Deadline,
-    optimization::proposal::{self, DiscreteControls, Proposal},
+    optimization::start::{DiscreteControls, StartingPoint},
 };
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// A schedule from an ordinary solve with the steps that produced it.
 /// Times start after case preparation and include a warm-start replay.
@@ -58,23 +48,7 @@ pub enum SearchStep {
     WarmStart(Option<Trial>),
     /// Water plan from the affine river master.
     InitialPlan(Option<Trial>),
-    /// One SCIP solve of the full-grid relaxation or a local proposal.
-    Proposal {
-        allowance: Duration,
-        solve_time: Duration,
-        /// SCIP termination status.
-        termination: String,
-        /// Solutions in SCIP's pool.
-        solutions: usize,
-        /// Distinct discrete assignments taken for dispatch.
-        assignments: usize,
-        /// Model revenue of the best SCIP solution, in the objective's
-        /// currency; not a bound on the nonlinear objective.
-        estimate: Option<f64>,
-        /// SCIP's dual bound on the proposal objective.
-        dual_bound: Option<f64>,
-    },
-    /// Nonlinear dispatch of one proposed assignment.
+    /// Nonlinear dispatch of one plan of the search.
     Dispatch(Option<Trial>),
     /// Final dispatch from the result's own controls.
     Refinement(Option<Trial>),
@@ -124,26 +98,8 @@ impl Trace {
     }
 }
 
-// Shares of the solve allowance `T`.
-/// Warm start and initial plan finish by `T / 2`.
+/// Warm start and initial plan finish by this share of the allowance.
 const INITIALIZATION_SHARE: f64 = 0.5;
-/// Reserve one quarter for dispatch. Later local proposals and their
-/// dispatch trials each use at most this share.
-const STEP_SHARE: f64 = 0.25;
-/// SQP iteration limit of one dispatch inside the search.
-const DISPATCH_ITERATIONS: i32 = 200;
-/// Proposals taken from one SCIP solution pool before any dispatch is
-/// feasible; afterwards one per MILP.
-const FIRST_PROPOSALS: usize = 4;
-
-/// The state of an exhausted discrete search.
-struct Search {
-    best: Option<Schedule>,
-    last: Option<Schedule>,
-    dispatch_error: Option<Error>,
-    /// Dispatch has already optimized from the incumbent’s physical controls.
-    refined: bool,
-}
 
 impl PreparedProblem<'_> {
     pub(crate) fn solve_schedule(
@@ -192,7 +148,7 @@ impl PreparedProblem<'_> {
         if initial.is_some() {
             trace.record(SearchStep::WarmStart(reference.as_ref().map(Trial::of)));
         }
-        let best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
+        let mut best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
             reference.take()
         } else if initial.is_none() && self.can_plan_water() {
             let plan = self
@@ -204,27 +160,30 @@ impl PreparedProblem<'_> {
             None
         };
 
-        let search = self.search(best, reference.as_ref(), options, trace, deadline)?;
-        // An infeasible linearization does not prove nonlinear infeasibility.
-        // If every discrete control is prescribed, solve those equations directly.
-        if search.best.is_none()
-            && search.last.is_none()
+        let mut optimized = false;
+        if let Some((plan, complete)) =
+            self.search_plans_adaptively(best.as_ref(), options, trace, deadline)?
+            && best.as_ref().is_none_or(|b| plan.objective > b.objective)
+        {
+            best = Some(plan);
+            optimized = complete;
+        }
+        // With every decision prescribed there is nothing to search. Dispatch
+        // solves the equations directly, whatever the relaxation concluded.
+        if best.is_none()
             && let Some(controls) = self.prescribed_controls()
+            && deadline.remaining() > 0.
         {
             let mut budget = options.clone();
-            budget.time_limit -= started.elapsed().as_secs_f64();
-            if budget.time_limit > 0. {
-                let result = self.dispatch(controls, None, &budget, deadline);
-                trace.record(SearchStep::Dispatch(result.as_ref().ok().map(Trial::of)));
-                return result;
-            }
+            budget.time_limit = deadline.remaining();
+            let result = self.dispatch(controls, None, &budget, deadline);
+            trace.record(SearchStep::Dispatch(result.as_ref().ok().map(Trial::of)));
+            return result;
         }
-        let result = search.best.or(search.last).or(reference).ok_or_else(|| {
-            search
-                .dispatch_error
-                .unwrap_or_else(|| Error::NoSolution("no nonlinear dispatch point found".into()))
-        })?;
-        if search.refined {
+        let result = best
+            .or(reference)
+            .ok_or_else(|| Error::NoSolution("no nonlinear dispatch point found".into()))?;
+        if optimized {
             return Ok(result);
         }
         self.refine_final(result, options, trace, deadline)
@@ -270,10 +229,10 @@ impl PreparedProblem<'_> {
         }
     }
 
-    /// Without a reference trajectory, start from the case-wide power
-    /// envelopes. The relaxation supplies controls only when withdrawals
-    /// determine gate positions. Leave one dispatch allowance for replay.
-    fn initial_dispatch(
+    /// Search the plans of the case, each dispatched on its own adaptive time
+    /// steps. Returns the best verified schedule and whether its dispatch ran
+    /// to optimality. `known` sets the value to exceed.
+    fn search_plans_adaptively(
         &self,
         known: Option<&Schedule>,
         options: &SolveOptions,
@@ -336,137 +295,6 @@ impl PreparedProblem<'_> {
         Ok(shared.into_inner().unwrap().1)
     }
 
-    /// Alternate MILP proposals and nonlinear dispatch until a verified
-    /// dispatch brings no gain, proposals repeat or time runs out.
-    fn search(
-        &self,
-        mut best: Option<Schedule>,
-        reference: Option<&Schedule>,
-        options: &SolveOptions,
-        trace: &mut Trace,
-        deadline: Deadline,
-    ) -> Result<Search, Error> {
-        let started = trace.started;
-        let mut excluded = Vec::new();
-        let mut proposals = VecDeque::new();
-        let mut dispatched = Vec::new();
-        let mut last = None;
-        let mut dispatch_error = None;
-        let mut refined = false;
-        if let Some((plan, optimized)) =
-            self.initial_dispatch(best.as_ref(), options, trace, deadline)?
-            && best.as_ref().is_none_or(|b| plan.objective > b.objective)
-        {
-            dispatched.push(Proposal::from_schedule(self, &plan)?.controls);
-            best = Some(plan);
-            refined = optimized;
-        }
-        while options.time_limit - started.elapsed().as_secs_f64() > 0.01 {
-            let remaining = options.time_limit - started.elapsed().as_secs_f64();
-            if proposals.is_empty() {
-                // Before the first feasible dispatch, try assignments already
-                // found by SCIP before spending time on another MILP.
-                let maximum = if best.is_none() { FIRST_PROPOSALS } else { 1 };
-                proposals = match proposal::propose(
-                    self,
-                    best.as_ref().or(reference),
-                    &excluded,
-                    remaining.min(options.time_limit * STEP_SHARE),
-                    maximum,
-                    !dispatched.is_empty(),
-                ) {
-                    Ok((proposals, step)) => {
-                        trace.record(step);
-                        proposals.into()
-                    }
-                    Err(error) if error.failed_replay() && best.is_some() => {
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                };
-            }
-            let Some(mut proposal) = proposals.pop_front() else {
-                break;
-            };
-            // Re-solving an unchanged integer assignment adds no new search
-            // direction. Use the remaining allowance to refine its dispatch.
-            if dispatched.contains(&proposal.controls) {
-                break;
-            }
-            dispatched.push(proposal.controls.clone());
-            let mut budget = options.clone();
-            budget.time_limit = (options.time_limit - started.elapsed().as_secs_f64())
-                .min(options.time_limit * STEP_SHARE);
-            if budget.time_limit <= 0. {
-                break;
-            }
-            budget.max_iterations = options.max_iterations.min(DISPATCH_ITERATIONS);
-            if let Some(previous) = best.as_ref().or(last.as_ref()).or(reference)
-                && (proposal.grid != previous.grid
-                    || proposal.transport_substeps != previous.transport_substeps)
-            {
-                // Retain the hydraulic resolution across changes in commitment.
-                // The proposed flows still initialize each nonlinear dispatch.
-                proposal = proposal.on_time(&previous.grid, &previous.time)?;
-                proposal.transport_substeps = previous.transport_substeps;
-            }
-            let physical_start = if dispatched.len() == 1 {
-                best.as_ref()
-                    .or(reference)
-                    .map(|s| Proposal::from_schedule(self, s))
-                    .transpose()?
-                    .filter(|p| p.controls == proposal.controls)
-            } else {
-                None
-            };
-            let result = match self.dispatch(
-                proposal.controls.clone(),
-                physical_start.as_ref().or(Some(&proposal)),
-                &budget,
-                deadline,
-            ) {
-                Ok(result) => {
-                    trace.record(SearchStep::Dispatch(Some(Trial::of(&result))));
-                    result
-                }
-                Err(error) if error.failed_attempt() => {
-                    trace.record(SearchStep::Dispatch(None));
-                    dispatch_error = Some(error);
-                    excluded.push(proposal.controls);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if result.validation.feasible {
-                // When the proposed discrete decisions match the saved plan,
-                // dispatch already started from that plan's physical controls.
-                // Repeating the same refinement would consume the final budget.
-                let from_incumbent = best.is_some() && physical_start.is_some();
-                if best
-                    .as_ref()
-                    .is_some_and(|s| result.objective <= s.objective)
-                {
-                    refined |= from_incumbent;
-                    break;
-                }
-                refined = from_incumbent;
-                best = Some(result.clone());
-                proposals.clear();
-            } else {
-                // This excludes a failed local trial only from this proposal
-                // search; it is not a proof that the assignment is infeasible.
-                excluded.push(proposal.controls.clone());
-            }
-            last = Some(result);
-        }
-        Ok(Search {
-            best,
-            last,
-            dispatch_error,
-            refined,
-        })
-    }
-
     /// Discrete controls when the input fixes every one of them: unit states
     /// by commitment or forced intervals, single-position gates, and no river
     /// operating states.
@@ -524,7 +352,7 @@ impl PreparedProblem<'_> {
         if remaining <= 0.01 {
             return Ok(result);
         }
-        let start = Proposal::from_schedule(self, &result)?;
+        let start = StartingPoint::from_schedule(self, &result)?;
         let mut budget = options.clone();
         budget.time_limit = remaining;
         let refined = self.dispatch(start.controls.clone(), Some(&start), &budget, deadline);

@@ -540,7 +540,7 @@ impl FlowEquations {
     }
 
     /// On-state flow bounds and exact linear transition equations. The same
-    /// rows accept binary proposal states or prescribed nonlinear states.
+    /// rows accept binary states or prescribed nonlinear states.
     pub fn constrain_states<'a>(
         &self,
         model: &oximo::Model,

@@ -350,24 +350,16 @@ pub(super) fn coefficients(table: &TurbineTable, lower: f64, width: f64, h: f64)
     std::array::from_fn::<_, 4, _>(|k| a[k] + w * (b[k] - a[k]))
 }
 
-/// Supporting lines for electrical power per discharge as a function
-/// of head. Both the horizontal and sloping supports pass through the
-/// highest point of the Bernstein control polygon.
-#[derive(Clone, Copy)]
-pub(super) struct Conversion {
-    pub peak: f64,
-    pub head: f64,
-    pub slope: f64,
-}
-
-pub(super) fn conversion(
+/// Largest electrical power per discharge over the flow and head ranges, MW
+/// per m³/s: the highest point of the Bernstein control polygon.
+pub(super) fn peak_conversion(
     table: &TurbineTable,
     flow: Bounds,
     head: Bounds,
     electrical_max: f64,
-) -> Conversion {
+) -> f64 {
     let (discharge, heads) = knots(table, flow, head);
-    let mut points = Vec::new();
+    let mut peak = f64::NEG_INFINITY;
     for pair in discharge.windows(2) {
         // Efficiency is cubic in discharge and affine in head. Convert
         // the cubic to Bernstein form on this common discharge cell.
@@ -381,28 +373,13 @@ pub(super) fn conversion(
             let right = column(r);
             for (u, v) in left.into_iter().zip(right) {
                 // Multiplication by head raises the degree to two.
-                points.extend([(l, l * u), ((l + r) / 2., (l * v + r * u) / 2.), (r, r * v)]);
+                for w in [l * u, (l * v + r * u) / 2., r * v] {
+                    peak = peak.max(w);
+                }
             }
         }
     }
-    let (head, peak) = points
-        .iter()
-        .copied()
-        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.total_cmp(&a.0)))
-        .unwrap();
-    let slope = points
-        .iter()
-        .filter(|(h, _)| *h < head)
-        .map(|(h, w)| (peak - w) / (head - h))
-        .reduce(f64::min)
-        .unwrap_or(0.);
-    let factor = 0.00981 * electrical_max;
-    let margin = 1e-9 * peak.abs().max(1.);
-    Conversion {
-        peak: factor * (peak + margin),
-        head,
-        slope: factor * slope,
-    }
+    0.00981 * electrical_max * (peak + 1e-9 * peak.abs().max(1.))
 }
 
 #[cfg(test)]
@@ -411,7 +388,7 @@ mod tests {
     use crate::{DischargeInterpolation, Extrapolation, TurbineOptions};
 
     #[test]
-    fn conversion_supports_cover_extrapolated_heads_and_distinct_discharge_knots() {
+    fn peak_conversion_covers_extrapolated_heads_and_distinct_discharge_knots() {
         for interpolation in [
             DischargeInterpolation::Linear,
             DischargeInterpolation::Pchip,
@@ -437,16 +414,13 @@ mod tests {
                 Bounds::new(93., 93.),
                 Bounds::new(87., 98.),
             ] {
-                let line = conversion(&table, flow, head, 0.97);
+                let peak = peak_conversion(&table, flow, head, 0.97);
                 for i in 0..=80 {
                     let h = head.min + (head.max - head.min) * f64::from(i) / 80.;
                     for j in 0..=90 {
                         let q = 1. + f64::from(j) / 10.;
                         let actual = 0.00981 * 0.97 * h * table.efficiency(q, h).unwrap();
-                        assert!(
-                            actual <= line.peak
-                                && actual <= line.peak + line.slope * (h - line.head)
-                        );
+                        assert!(actual <= peak);
                     }
                 }
             }

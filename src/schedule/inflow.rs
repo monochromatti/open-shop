@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     deadline::Deadline,
-    optimization::{dispatch::assemble, nlp::sqp::tangent::Tangent, proposal::Proposal},
+    optimization::{dispatch::assemble, nlp::sqp::tangent::Tangent, start::StartingPoint},
 };
 
 /// Local shadow prices on a fixed hydraulic grid. At a kink the adjoint is
@@ -83,7 +83,7 @@ impl SchedulingProblem<'_> {
         if p.layout.schedule_time(&p.data.topology) != schedule.time {
             return Err(Error::Input("schedule mesh does not match case".into()));
         }
-        let start = Proposal::from_schedule(&p, schedule)?;
+        let start = StartingPoint::from_schedule(&p, schedule)?;
         let mut columns = Vec::new();
         let mut dispatch = assemble(
             &p,

@@ -1,6 +1,6 @@
 //! Project physical trajectories to solver coordinates and decode solver iterates.
 
-use crate::optimization::proposal::{DiscreteControls, Proposal};
+use crate::optimization::start::{DiscreteControls, StartingPoint};
 use crate::{Error, PreparedProblem, Schedule, Validation, deadline::Deadline};
 use oximo::expr::VarId;
 
@@ -32,7 +32,10 @@ pub(crate) struct DispatchInitial {
     pub reserve_capacity: Option<crate::ReserveCapacity>,
 }
 impl DispatchInitial {
-    pub(crate) fn new(p: &crate::PreparedProblem<'_>, start: &Proposal) -> Result<Self, Error> {
+    pub(crate) fn new(
+        p: &crate::PreparedProblem<'_>,
+        start: &StartingPoint,
+    ) -> Result<Self, Error> {
         let controls = start.physical_controls(p)?;
         let projected = start.on_time(&p.mesh.grid, &p.layout.schedule_time(&p.data.topology))?;
         Ok(Self {

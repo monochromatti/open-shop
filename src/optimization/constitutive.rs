@@ -1475,7 +1475,7 @@ mod tests {
             serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json"))
                 .unwrap();
         let prepared = crate::PreparedProblem::new(&case).unwrap();
-        let controls = crate::optimization::proposal::DiscreteControls {
+        let controls = crate::optimization::start::DiscreteControls {
             unit_on: vec![vec![true; case.prices.len()]; case.system.units.len()],
             gate_position: vec![vec![0; case.prices.len()]; case.system.tunnels.len()],
             river_on: vec![],

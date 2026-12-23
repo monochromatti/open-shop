@@ -23,7 +23,7 @@ use super::{
     energy::{EnergyRows, Store},
     master::{Candidate, CommandColumns},
 };
-use crate::{Bounds, Error, optimization::proposal::DiscreteControls};
+use crate::{Bounds, Error, optimization::start::DiscreteControls};
 use oximo::{
     ScipOptions, ScipSetting,
     expr::extract_linear,
@@ -187,7 +187,6 @@ struct State {
     node: (usize, usize),
     visits: usize,
     rows: usize,
-    started: Instant,
 }
 
 /// The bound at which a search for the best value may stop.
@@ -520,7 +519,6 @@ pub(super) fn search(
         node: (0, 0),
         visits: 0,
         rows: 0,
-        started,
     };
     let remaining = allowance.saturating_sub(started.elapsed());
     if remaining.as_secs_f64() < 0.01 || upper / scale <= state.target() {

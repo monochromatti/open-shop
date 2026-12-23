@@ -1,5 +1,5 @@
 //! The linear master: storage, flows, routing, water balance and unit
-//! commitment on the hydraulic grid, shared by the proposal and bound models.
+//! commitment on the hydraulic grid.
 //!
 //! Indices: units `g`, plants `p`, reservoirs `r`, tunnels `e`, outlets `k`,
 //! transfers `f`, hydraulic steps `t` inside operating intervals `j = j(t)`.

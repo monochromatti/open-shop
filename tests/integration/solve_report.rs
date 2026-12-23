@@ -14,7 +14,6 @@ fn verified_objectives(report: &SolveReport) -> Vec<f64> {
             | SearchStep::InitialPlan(trial)
             | SearchStep::Dispatch(trial)
             | SearchStep::Refinement(trial) => trial.filter(|t| t.verified).map(|t| t.objective),
-            SearchStep::Proposal { .. } => None,
         })
         .collect()
 }
@@ -65,7 +64,7 @@ fn cold_and_warm_reports_time_the_returned_verified_schedule() {
     assert!(
         cold.events
             .iter()
-            .any(|e| matches!(e.step, SearchStep::Proposal { .. })),
+            .any(|e| matches!(e.step, SearchStep::Dispatch(Some(_)))),
         "{:#?}",
         cold.events
     );

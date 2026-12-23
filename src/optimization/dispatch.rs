@@ -46,7 +46,7 @@ pub(crate) use coordinates::{DispatchInitial, DispatchVariables};
 use super::constitutive::{Equation, Nlp, PhysicalFunction, StorageHeadEquation, Term};
 use super::{
     commitment, nlp,
-    proposal::{DiscreteControls, Proposal},
+    start::{DiscreteControls, StartingPoint},
 };
 use crate::operation::equations::OperatingExpressions;
 use crate::operation::points::OperatingPoints;
@@ -135,7 +135,7 @@ struct Formulation<'a, 'm> {
 pub(crate) fn build_dispatch(
     problem: &PreparedProblem<'_>,
     controls: &DiscreteControls,
-    start: Option<&Proposal>,
+    start: Option<&StartingPoint>,
     points: &OperatingPoints,
     deadline: Deadline,
 ) -> Result<Dispatch, Error> {
@@ -147,7 +147,7 @@ pub(crate) fn build_dispatch(
 pub(crate) fn assemble(
     problem: &PreparedProblem<'_>,
     controls: &DiscreteControls,
-    start: Option<&Proposal>,
+    start: Option<&StartingPoint>,
     points: &OperatingPoints,
     deadline: Deadline,
     parameters: Option<&mut Vec<Vec<usize>>>,

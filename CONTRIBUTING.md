@@ -29,22 +29,20 @@ The public Rust API is re-exported from `lib.rs`. The implementation is under
 | `hydraulics`, `river` | Physical equations, implicit pressure steps and conservative transport. |
 | `operation`, `reserves` | Operating restrictions and reserve activation equations. |
 | `economics` | Water value and economic accounting. |
-| `optimization` | Linear master, discrete proposals, nonlinear dispatch equations and native solver adapters. |
-| `optimization/bound` | Objective bounds: power envelopes, dual pricing, coupled hydraulics for spatial search and control extraction. |
+| `optimization` | Linear master, nonlinear dispatch equations and native solver adapters. |
+| `optimization/bound` | Commitment search and objective bounds: conserved energy, power planes, gate positions, dual pricing and coupled hydraulics. |
 | `schedule` | Public planning session, solver sequencing, reconstruction, time refinement and continuation. |
 
 Each optimization model states its variables, objective and constraint
-families in its module header. Both integer models start from the linear
+families in its module header. The commitment search starts from the linear
 master in `optimization/master.rs` (storage, flows, routing, water balance,
-commitment, reserves and operating rows). The proposal in
-`optimization/proposal/model.rs` adds discrete gate and river choices and
-linearizations at a reference; the bound in `optimization/bound` adds
-envelopes and, for spatial search, the coupled hydraulics. The nonlinear
+commitment, reserves and operating rows). `optimization/bound` adds the
+energy balance and gate positions, and coupled hydraulics when bounding a
+supplied schedule. The nonlinear
 dispatch in `optimization/dispatch.rs` states the exact laws. A builder
 declares variables, then calls one method per family in the order of the
-header. To add a restriction to both integer models, add it to the master;
-otherwise write its equation in the model's header and add a method next to
-the related family.
+header. Add a linear restriction to the master, and write other equations
+in the header of their model with a method next to the related family.
 
 The numerical core receives a prepared immutable model, not the planning
 session or its saved controls. Remeshing shares the operating-grid data and

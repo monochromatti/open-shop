@@ -622,7 +622,7 @@ impl OperatingPoints {
         river_columns: &[Expr<'_>],
         flow: &[Vec<Expr<'_>>],
         tailwater: &[Vec<Expr<'_>>],
-        controls: &crate::optimization::proposal::DiscreteControls,
+        controls: &crate::optimization::start::DiscreteControls,
         gate: &[Vec<Option<Expr<'_>>>],
         start: Option<&crate::optimization::dispatch::DispatchInitial>,
         laws: &mut Vec<Equation>,

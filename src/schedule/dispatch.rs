@@ -7,7 +7,7 @@ use crate::{
     optimization::{
         dispatch::{Dispatch, DispatchInitial, build_dispatch},
         nlp,
-        proposal::{DiscreteControls, Proposal},
+        start::{DiscreteControls, StartingPoint},
     },
 };
 use std::time::Instant;
@@ -72,7 +72,7 @@ impl PreparedProblem<'_> {
         } else {
             physical
         };
-        let start = Proposal::from_schedule(self, &physical)?;
+        let start = StartingPoint::from_schedule(self, &physical)?;
         let mut budget = options.clone();
         budget.time_limit -= started.elapsed().as_secs_f64();
         if budget.time_limit <= 0.01 {
@@ -105,7 +105,7 @@ impl PreparedProblem<'_> {
     pub(super) fn dispatch(
         &self,
         controls: DiscreteControls,
-        start: Option<&Proposal>,
+        start: Option<&StartingPoint>,
         options: &SolveOptions,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
@@ -115,7 +115,7 @@ impl PreparedProblem<'_> {
     fn dispatch_until(
         &self,
         controls: DiscreteControls,
-        start: Option<&Proposal>,
+        start: Option<&StartingPoint>,
         options: &SolveOptions,
         deadline: Deadline,
         stop: &mut dyn FnMut(&Schedule) -> bool,
@@ -169,7 +169,7 @@ impl PreparedProblem<'_> {
                 };
                 let projected = physical
                     .as_ref()
-                    .map(|s| Proposal::from_schedule(problem, s))
+                    .map(|s| StartingPoint::from_schedule(problem, s))
                     .transpose()?;
                 let feasible = physical.as_ref().is_some_and(|s| s.validation.feasible)
                     && projected.as_ref().is_some_and(|p| p.controls == controls);
@@ -227,7 +227,7 @@ impl PreparedProblem<'_> {
             {
                 // Restore the improved water plan with its current crossing
                 // observations before accepting or discarding its revenue.
-                warm = Some(Proposal::from_schedule(problem, &result)?);
+                warm = Some(StartingPoint::from_schedule(problem, &result)?);
                 last = Some(result);
                 continue;
             }
@@ -271,7 +271,7 @@ impl PreparedProblem<'_> {
                 if budget.time_limit <= 0.01 || revenue_optimized || stop(&result) {
                     return Ok(best.take().unwrap());
                 }
-                let point = Proposal::from_schedule(problem, &result)?;
+                let point = StartingPoint::from_schedule(problem, &result)?;
                 // Revenue solves yield checkpoints while time remains to
                 // reconstruct their controls and restore finer-grid feasibility.
                 budget.time_limit /= 2.;
@@ -321,7 +321,7 @@ impl PreparedProblem<'_> {
                 return Ok(best.take().unwrap_or(result));
             }
             let initial = replay.as_ref().map_or(&result, |(fine, _, _)| fine);
-            warm = Some(Proposal::from_schedule(problem, initial)?);
+            warm = Some(StartingPoint::from_schedule(problem, initial)?);
             mesh = Some(self.on_components_before(&grids, transport_substeps, deadline)?);
             last = Some(result);
         })();
@@ -334,7 +334,7 @@ impl PreparedProblem<'_> {
     pub(super) fn dispatch_on_grid(
         &self,
         controls: DiscreteControls,
-        start: Option<&Proposal>,
+        start: Option<&StartingPoint>,
         options: &SolveOptions,
         termination: nlp::Termination,
         deadline: Deadline,
@@ -416,13 +416,13 @@ impl PreparedProblem<'_> {
             }
             if let Some(refined) = points.with_violations(self, &result, deadline)? {
                 points = refined;
-                warm = Some(Proposal::from_schedule(self, &result)?);
+                warm = Some(StartingPoint::from_schedule(self, &result)?);
                 started_verified = false;
             } else if let Some(verified) = best_feasible.as_ref().filter(|_| !started_verified) {
                 // No crossing is missing: the solve failed to restore the
                 // observed limits from a violating start. A verified schedule
                 // obeys them at every crossing, so start from it instead.
-                warm = Some(Proposal::from_schedule(self, verified)?);
+                warm = Some(StartingPoint::from_schedule(self, verified)?);
                 started_verified = true;
             } else {
                 return Ok(best_feasible.or(best_trial).unwrap_or(result));
@@ -435,7 +435,7 @@ impl PreparedProblem<'_> {
     pub(super) fn dispatch_on_points(
         &self,
         controls: DiscreteControls,
-        start: Option<&Proposal>,
+        start: Option<&StartingPoint>,
         points: &OperatingPoints,
         options: &SolveOptions,
         termination: nlp::Termination,
@@ -455,7 +455,7 @@ impl PreparedProblem<'_> {
                 variables.reconstruct(self, &controls, x, options.tolerance, deadline)
                 && schedule.validation.feasible
                 && (controls.river_on.is_empty()
-                    || Proposal::from_schedule(self, &schedule)
+                    || StartingPoint::from_schedule(self, &schedule)
                         .is_ok_and(|p| p.controls == controls))
             {
                 if verified

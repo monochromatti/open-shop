@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     Bounds, Controls, Error, PreparedProblem,
-    optimization::{master::Master, proposal::DiscreteControls},
+    optimization::{master::Master, start::DiscreteControls},
     reserves::CapacityIds,
 };
 use oximo::prelude::*;
@@ -56,7 +56,7 @@ impl<'m> Master<'m> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         domains: &[Vec<Bounds>],
-    ) -> Vec<Vec<Option<curves::Conversion>>> {
+    ) {
         let Self { flow, power, .. } = self;
         let flow_scale = self.flow_scale;
         let system = &problem.case().system;
@@ -65,9 +65,6 @@ impl<'m> Master<'m> {
             &problem.data.operating,
             &problem.mesh,
         );
-        let nu = system.units.len();
-        let nt = mesh.dt.len();
-        let mut conversion = vec![vec![None; nt]; nu];
         for (g, unit) in system.units.iter().enumerate() {
             let (a, b) = topology.unit_nodes[g];
             let power_scale = unit.power.max.max(1.);
@@ -87,9 +84,8 @@ impl<'m> Master<'m> {
                         .generator_efficiency_curve
                         .as_ref()
                         .map_or(1., |c| c.values().iter().copied().fold(0., f64::max));
-                    let line = curves::conversion(table, limits.flow, head, max_electrical);
-                    per_discharge.max = (per_discharge.max * best).min(line.peak);
-                    conversion[g][t] = Some(line);
+                    let peak = curves::peak_conversion(table, limits.flow, head, max_electrical);
+                    per_discharge.max = (per_discharge.max * best).min(peak);
                     let electrical = unit
                         .generator_efficiency_curve
                         .as_ref()
@@ -114,7 +110,6 @@ impl<'m> Master<'m> {
                 }
             }
         }
-        conversion
     }
 
     /// The columns that hold commands, detached from the model.

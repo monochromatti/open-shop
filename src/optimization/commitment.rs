@@ -1,4 +1,4 @@
-//! Unit commitment rows shared by the proposal model and the bounding master.
+//! Unit commitment rows of the linear master.
 //!
 //! With on state `z ∈ {0, 1}`, start `y ∈ [0, 1]` and the previous state
 //! `z₋`, the startup logic is the convex hull of the transition table:

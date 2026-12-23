@@ -1,17 +1,8 @@
-//! Unit and gate proposals with linearized hydraulics and exact water balance.
-//! These schedules initialize nonlinear dispatch; their objectives are not bounds
-//! on the nonlinear problem. No-good cuts let search change earlier unit and gate decisions.
+//! Discrete decisions and the trajectory from which nonlinear dispatch starts.
 
-mod model;
+use crate::{Error, Schedule};
 
-/// Relative gap for selecting a discrete assignment before hydraulic replay.
-pub(crate) const COMMITMENT_GAP: f64 = 0.01;
-
-use crate::{Error, Schedule, numerics::time_grid::TimeDiscretization};
-use model::{OBJECTIVE_SCALE, ProposalModel, Reference};
-use oximo::{ScipOptions, ScipPersistent, prelude::*};
-use std::time::Duration;
-
+/// Decisions dispatch holds fixed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DiscreteControls {
     pub unit_on: Vec<Vec<bool>>,
@@ -19,8 +10,9 @@ pub(crate) struct DiscreteControls {
     /// Only reaches with a positive on-state minimum, in prepared domain order.
     pub river_on: Vec<Vec<bool>>,
 }
+/// A trajectory from which dispatch starts, on explicit time partitions.
 #[derive(Clone)]
-pub(crate) struct Proposal {
+pub(crate) struct StartingPoint {
     pub grid: Vec<f64>,
     pub time: crate::ScheduleTime,
     pub transport_substeps: usize,
@@ -34,7 +26,7 @@ pub(crate) struct Proposal {
     pub reserve_capacity: Option<crate::ReserveCapacity>,
 }
 
-impl Proposal {
+impl StartingPoint {
     /// Bounded physical control guesses for reconstruction. This initializes a
     /// nonlinear solve; acceptance still checks the original physical limits.
     pub fn physical_controls(
@@ -176,15 +168,6 @@ impl Proposal {
     }
     /// Transfer a starting trajectory onto the desired time partitions.
     /// Rate projection preserves volume and state interpolation retains common vertices.
-    pub fn on_grid(&self, grid: &[f64]) -> Result<std::borrow::Cow<'_, Self>, Error> {
-        use std::borrow::Cow;
-        if self.grid == grid && self.time.common(grid) {
-            return Ok(Cow::Borrowed(self));
-        }
-        Ok(Cow::Owned(
-            self.on_time(grid, &self.time.on_common_grid(grid))?,
-        ))
-    }
     pub fn on_time(&self, grid: &[f64], time: &crate::ScheduleTime) -> Result<Self, Error> {
         use crate::numerics::time_grid::TimeDiscretization;
         let mesh = |g: &[f64]| TimeDiscretization::new(g, g);
@@ -238,120 +221,5 @@ impl Proposal {
                 .collect::<Result<Vec<_>, _>>()?,
             reserve_capacity: self.reserve_capacity.clone(),
         })
-    }
-}
-
-/// Solve the proposal model and return up to `maximum` distinct discrete
-/// assignments from SCIP's solution pool, best first. `excluded` assignments
-/// are cut off. `previous` is the linearization reference, and its discrete
-/// controls are offered to SCIP as a starting solution. With `refining`,
-/// the reference already came from a dispatched proposal, so SCIP stops at
-/// a quarter of the allowance once it has any solution. Also returns the
-/// SCIP outcome as a search step.
-pub(crate) fn propose(
-    problem: &crate::PreparedProblem<'_>,
-    previous: Option<&Schedule>,
-    excluded: &[DiscreteControls],
-    seconds: f64,
-    maximum: usize,
-    refining: bool,
-) -> Result<(Vec<Proposal>, crate::SearchStep), Error> {
-    let case = problem.case();
-    let seed_commitment = previous.is_none()
-        && excluded.is_empty()
-        && case
-            .system
-            .units
-            .iter()
-            .any(|unit| unit.operation.initial_on);
-    let reference = Reference {
-        power: previous
-            .map(|s| {
-                s.unit_power
-                    .iter()
-                    .enumerate()
-                    .map(|(g, row)| {
-                        TimeDiscretization::new(&case.grid, s.time.unit_power(g))?.mean_row(row, 0.)
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?,
-        point: previous
-            .map(|s| {
-                Proposal::from_schedule(problem, s)?
-                    .on_grid(&case.grid)
-                    .map(|p| p.into_owned())
-            })
-            .transpose()?,
-    };
-    let m = Model::new("unit commitment");
-    let model = ProposalModel::build(problem, &m, &reference, excluded, seed_commitment)?;
-
-    // A small gap suffices for the approximate proposal objective. The
-    // independent objective bound uses its own solver settings.
-    let options = ScipOptions::default()
-        .mip_gap(COMMITMENT_GAP)
-        .time_limit(Duration::from_secs_f64(seconds))
-        .threads(1)
-        .real_param("heuristics/completesol/maxunknownrate", 1.0)
-        .verbose(false);
-    // A started solution lets SCIP stop early. A first proposal from an
-    // unrelated reference keeps the full allowance to find a different one.
-    let options = if seed_commitment || refining {
-        options.real_param("limits/softtime", seconds / 4.)
-    } else {
-        options
-    };
-    let result = ScipPersistent::new()
-        .solve(&m, &options)
-        .map_err(|e| Error::Solver(e.to_string()))?;
-
-    let mut proposals: Vec<Proposal> = Vec::new();
-    for point in &result.solutions {
-        let value = |variable| {
-            point
-                .value_of(variable)
-                .map_err(|e| Error::Solver(e.to_string()))?
-                .ok_or_else(|| Error::Solver("SCIP returned an incomplete solution".into()))
-        };
-        let controls = model.controls(problem, value)?;
-        if proposals.iter().any(|p| p.controls == controls) {
-            continue;
-        }
-        proposals.push(model.proposal(
-            problem,
-            reference.point.as_ref(),
-            controls,
-            value,
-            |id| point.value(id).unwrap_or(f64::NAN),
-        )?);
-        if proposals.len() == maximum {
-            break;
-        }
-    }
-    let step = summary(
-        &result,
-        Duration::from_secs_f64(seconds),
-        proposals.len(),
-        OBJECTIVE_SCALE,
-    );
-    Ok((proposals, step))
-}
-
-/// Report SCIP quantities in the same currency for both proposal models.
-pub(crate) fn summary(
-    result: &SolverResult,
-    allowance: Duration,
-    assignments: usize,
-    scale: f64,
-) -> crate::SearchStep {
-    crate::SearchStep::Proposal {
-        allowance,
-        solve_time: result.solve_time,
-        termination: format!("{:?}", result.termination),
-        solutions: result.solutions.len(),
-        assignments,
-        estimate: result.objective().map(|v| v * scale),
-        dual_bound: result.best_bound.map(|v| v * scale),
     }
 }
