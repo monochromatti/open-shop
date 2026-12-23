@@ -31,6 +31,8 @@ pub(crate) struct NlpSolution {
     pub x: Vec<f64>,
     pub status: SolverStatus,
     pub iterations: usize,
+    /// The last iterate whose replay obeys every limit, if not `x` itself.
+    pub verified: Option<Vec<f64>>,
 }
 
 /// How the nonlinear dispatch solver stopped.
@@ -315,14 +317,22 @@ fn lower(arena: &ExprArena, id: ExprId, memo: &mut [Option<Arc<Expr>>]) -> Resul
     Ok(Expr::Cse(result))
 }
 
-/// A physical feasibility check on an iterate in the original variable order.
-pub(crate) type PhysicalFeasibility<'a> = dyn FnMut(&[f64]) -> bool + 'a;
+/// The trajectory that physically follows from the controls of a point.
+pub(crate) struct Replayed {
+    /// Whether it obeys every operating limit.
+    pub feasible: bool,
+    /// Its storages, flows, heads and controls, by variable.
+    pub states: Vec<(usize, f64)>,
+}
+
+/// Replay the controls of a point. `None` when no trajectory follows from them.
+pub(crate) type Replay<'a> = dyn FnMut(&[f64]) -> Option<Replayed> + 'a;
 
 pub(crate) fn solve(
     mut problem: Nlp,
     options: &SolveOptions,
     termination: Termination,
-    physical_feasibility: Option<&mut PhysicalFeasibility<'_>>,
+    replay: Option<&mut Replay<'_>>,
 ) -> Result<NlpSolution, Error> {
     options.validate()?;
     let hints = problem.take_reduction_hints();
@@ -330,15 +340,25 @@ pub(crate) fn solve(
     let mut scaled = dimensionless::Dimensionless::new(&mut problem, income_unit)?;
     let units = scaled.units();
     let physical = |y: &[f64]| -> Vec<f64> { y.iter().zip(&units).map(|(y, w)| y * w).collect() };
-    let mut check = physical_feasibility.map(|check| |y: &[f64]| check(&physical(y)));
+    let mut replay = replay.map(|replay| {
+        |y: &[f64]| {
+            let mut replayed = replay(&physical(y))?;
+            replayed
+                .states
+                .iter_mut()
+                .for_each(|(j, x)| *x /= units[*j]);
+            Some(replayed)
+        }
+    });
     let mut solution = sqp::solve(
         &mut scaled,
         options,
         termination,
-        check.as_mut().map(|c| c as &mut PhysicalFeasibility<'_>),
+        replay.as_mut().map(|r| r as &mut Replay<'_>),
         hints.as_ref(),
     )?;
     solution.x = physical(&solution.x);
+    solution.verified = solution.verified.map(|y| physical(&y));
     Ok(solution)
 }
 

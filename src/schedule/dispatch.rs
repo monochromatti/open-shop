@@ -1,5 +1,5 @@
 //! Continuous dispatch with fixed discrete decisions, hydraulic restoration and replay.
-use crate::numerics::accuracy::{HEAD, PHYSICAL, ROUNDING};
+use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{
     Error, PreparedProblem, Schedule, SolveOptions,
     deadline::Deadline,
@@ -274,8 +274,8 @@ impl PreparedProblem<'_> {
                     return Ok(best.take().unwrap());
                 }
                 let point = StartingPoint::from_schedule(problem, &result)?;
-                // Revenue solves yield checkpoints while time remains to
-                // reconstruct their controls and restore finer-grid feasibility.
+                // Keep time to check the result on finer steps and to repair
+                // the violations that these expose.
                 budget.time_limit /= 2.;
                 current = match problem.dispatch_on_grid(
                     controls.clone(),
@@ -489,60 +489,34 @@ impl PreparedProblem<'_> {
         if budget.time_limit <= 0. {
             return Err(Error::TimeLimit);
         }
-        let mut verified: Option<Schedule> = None;
-        let mut check = |x: &[f64]| {
-            if let Ok(schedule) =
-                variables.reconstruct(self, &controls, x, options.tolerance, deadline)
-                && schedule.validation.feasible
+        let mut replay = |x: &[f64]| {
+            let schedule = variables
+                .replay(self, &controls, x, options.tolerance, deadline)
+                .ok()?;
+            let states = variables.states(self, &schedule);
+            let feasible = schedule.validation.feasible
                 && (controls.river_on.is_empty()
                     || StartingPoint::from_schedule(self, &schedule)
-                        .is_ok_and(|p| p.controls == controls))
-            {
-                if verified
-                    .as_ref()
-                    .is_none_or(|s| s.objective < schedule.objective)
-                {
-                    verified = Some(schedule);
-                }
-                true
-            } else {
-                false
-            }
+                        .is_ok_and(|p| p.controls == controls));
+            Some(nlp::Replayed { feasible, states })
         };
-        let point = nlp::solve(problem, &budget, termination, Some(&mut check));
-        let point = point?;
-        let (mut schedule, fallback) = match (verified, termination) {
-            (Some(s), nlp::Termination::Feasibility) => (s, None),
-            (best, _) => {
-                match variables.reconstruct(self, &controls, &point.x, options.tolerance, deadline)
-                {
-                    Ok(s)
-                        if s.validation.feasible
-                            && best.as_ref().is_none_or(|b| {
-                                s.objective >= b.objective
-                                    || (point.status == nlp::SolverStatus::Optimal
-                                        && s.objective + ROUNDING * (1.0 + b.objective.abs())
-                                            >= b.objective)
-                            }) =>
-                    {
-                        (s, None)
-                    }
-                    // A solution that violates a limit in physical replay shows
-                    // that the problem lacks an operating crossing, whatever
-                    // its revenue. Keep the verified schedule while adding it.
-                    Ok(s)
-                        if (point.status.converged()
-                            || point.status == nlp::SolverStatus::Stalled)
-                            && termination == nlp::Termination::Optimality
-                            && best.is_some()
-                            && !s.validation.feasible =>
-                    {
-                        (s, best)
-                    }
-                    Ok(s) => (best.unwrap_or(s), None),
-                    Err(error) => (best.ok_or(error)?, None),
-                }
+        let point = nlp::solve(problem, &budget, termination, Some(&mut replay))?;
+        // The result of the solve is worth this replay even after the deadline.
+        let schedule = |x: &[f64]| {
+            variables.reconstruct(self, &controls, x, options.tolerance, Deadline::default())
+        };
+        let verified = point.verified.as_deref().map(schedule).transpose()?;
+        let last = schedule(&point.x);
+        let (mut schedule, fallback) = match (last, verified) {
+            // A solution that violates a limit in physical replay shows that
+            // the problem lacks an operating crossing, whatever its revenue.
+            // Keep the verified schedule while adding it.
+            (Ok(s), Some(best)) if !s.validation.feasible && point.status.converged() => {
+                (s, Some(best))
             }
+            (Ok(s), None) => (s, None),
+            (_, Some(best)) => (best, None),
+            (Err(error), None) => return Err(error),
         };
         schedule.solver_status = Some(point.status);
         schedule.iterations = point.iterations;
