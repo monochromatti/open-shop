@@ -1,9 +1,11 @@
 //! Full-grid master and spatial refinement. Objective values are in
 //! currency outside this module and scaled currency inside SCIP.
-use super::{Relaxation, Search, gates::Gates, hydraulics, relative_gap};
+use super::{
+    Candidate, Relaxation, Search, gates::Gates, hydraulics, linearized::TunnelLaws, relative_gap,
+};
 use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
 use crate::optimization::{commitment, master::Master};
-use crate::{Error, PreparedProblem, optimization::nlp::linear_expression};
+use crate::{Error, PreparedProblem, deadline::Deadline, optimization::nlp::linear_expression};
 use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
 
@@ -203,6 +205,12 @@ impl PreparedProblem<'_> {
             }
         };
         add(energy.initial());
+        let deadline = Deadline::after(started, allowance.as_secs_f64());
+        let tunnels = TunnelLaws::new(self, &model, &network, &gates, &domains);
+        let laws = |plan: &Candidate| {
+            let trajectory = self.reconstruct_before(&plan.controls, deadline);
+            tunnels.as_ref()?.near(&trajectory.ok()?).ok()
+        };
         // 2. Dual bound. Cold search needs integral controls. With a verified
         // objective, a continuous dual alone may already establish the gap.
         let mut early = match search {
@@ -220,6 +228,7 @@ impl PreparedProblem<'_> {
             let mut dispatcher = super::search::Dispatcher::start(
                 scope,
                 dispatch,
+                &laws,
                 columns.clone(),
                 started + allowance,
                 feasible,

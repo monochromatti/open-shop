@@ -7,7 +7,12 @@ use crate::{
     Bounds,
     optimization::nlp::piqp::{CscMatrix, PiqpConfig, PiqpSolver, PiqpStatus},
 };
-use oximo::{Model, core::ObjectiveSense, expr::extract_linear, prelude::VarId};
+use oximo::{
+    Model,
+    core::ObjectiveSense,
+    expr::{LinearTerms, extract_linear},
+    prelude::VarId,
+};
 use std::collections::VecDeque;
 
 /// Evaluate sup_x c'x + c0 - y'(Ax + a) + sup_b y'b for x in its
@@ -90,6 +95,23 @@ impl Row {
     fn range(&self, lb: &[f64], ub: &[f64]) -> (f64, f64) {
         let ends = self.terms.iter().map(|term| Self::ends(term, lb, ub));
         ends.fold((0., 0.), |(least, most), (l, u)| (least + l, most + u))
+    }
+}
+
+/// `Σ terms = value`.
+#[derive(Default)]
+pub(super) struct Equation {
+    pub terms: Vec<(usize, f64)>,
+    pub value: f64,
+}
+
+impl Equation {
+    /// Add `factor (expression − reference)` to the left side.
+    pub fn add_change(&mut self, factor: f64, expression: &LinearTerms<'_>, reference: f64) {
+        let terms = expression.coeffs.iter();
+        self.terms
+            .extend(terms.map(|&(v, a)| (v.index(), a * factor)));
+        self.value += factor * (reference - expression.constant);
     }
 }
 
@@ -341,6 +363,26 @@ impl Program {
             }
         }
         consistent
+    }
+
+    /// Add equations and the columns that only they contain.
+    pub fn impose(&mut self, columns: &[Bounds], equations: Vec<Equation>) {
+        let mut rows = std::mem::take(&mut self.rows.rows);
+        let mut whole = std::mem::take(&mut self.rows.whole);
+        for range in columns {
+            self.cost.push(0.);
+            self.lb.push(range.min);
+            self.ub.push(range.max);
+            whole.push(false);
+        }
+        rows.extend(equations.into_iter().map(|e| Row {
+            terms: e.terms,
+            lower: e.value,
+            upper: e.value,
+            equality: true,
+        }));
+        self.work = Propagation::new(rows.len());
+        self.rows = Rows::new(rows, whole);
     }
 
     pub fn ranges(&self) -> (Vec<f64>, Vec<f64>) {

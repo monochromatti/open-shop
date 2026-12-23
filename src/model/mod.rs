@@ -114,6 +114,21 @@ impl StorageCurve {
             Self::Table(c) => c.mean_data(before, after).value,
         }
     }
+    /// The volume within `range` at which the level is `h`, by bisection:
+    /// the level rises with volume.
+    pub(crate) fn volume_at(&self, h: f64, range: Bounds) -> f64 {
+        let (mut low, mut high) = (range.min, range.max);
+        for _ in 0..60 {
+            let middle = 0.5 * (low + high);
+            if self.trial_level(middle) < h {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
     pub(crate) fn mean_data(
         &self,
         before: f64,

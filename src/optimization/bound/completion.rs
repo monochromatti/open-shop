@@ -9,12 +9,17 @@
 //!   solve   the continuous master again for flows and storage
 //! ```
 //!
+//! The master allows a range of tunnel flows at given levels. The plan must not
+//! choose among them, so first add the laws of the tunnels near a simulation of
+//! the plan next to the starting point (linearized.rs).
+//!
 //! A decision without room for its nearest value takes the other one. The
 //! ranges follow from one row at a time, so the rows together can still be
 //! inconsistent. Then fix half as many and let the master adapt the others.
 
 use super::{
     dual::Program,
+    linearized::Linearization,
     master::{Candidate, CommandColumns},
 };
 use oximo::prelude::VarId;
@@ -25,13 +30,20 @@ struct Decision {
     distance: f64,
 }
 
-/// Complete a point of `program`. `abandon` is asked before each solve.
+/// Complete a point of `program`. `laws` simulates the plan nearest to the
+/// point and returns the laws near its trajectory. `abandon` is asked before
+/// each solve.
 pub(super) fn complete(
     mut program: Program,
     mut point: Vec<f64>,
     columns: &CommandColumns,
+    laws: impl FnOnce(&Candidate) -> Option<Linearization>,
     mut abandon: impl FnMut() -> bool,
 ) -> Option<Candidate> {
+    let nearest = columns.candidate(|v| point[v.index()]);
+    if let Some(laws) = laws(&nearest) {
+        program.impose(&laws.columns, laws.equations);
+    }
     loop {
         let x = |v: VarId| point[v.index()];
         let mut open: Vec<Decision> = columns

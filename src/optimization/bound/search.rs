@@ -23,6 +23,7 @@ use super::{
     completion::complete,
     dual::Program,
     energy::{EnergyRows, Store},
+    linearized::Linearization,
     master::{Candidate, CommandColumns},
 };
 use crate::numerics::accuracy::{INCOME, LINEAR, PHYSICAL, SHARE, budget};
@@ -55,6 +56,9 @@ const CUT_ROUNDS: usize = 4;
 /// Value of a plan's verified schedule in currency.
 pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
 
+/// Tunnel laws near the simulated trajectory of a plan.
+pub(super) type Laws<'a> = dyn Fn(&Candidate) -> Option<Linearization> + Sync + 'a;
+
 /// A continuous master and its solution.
 pub(super) type Start = Box<(Program, Vec<f64>)>;
 
@@ -82,6 +86,7 @@ impl Dispatcher {
     pub fn start<'scope, 'env>(
         scope: &'scope std::thread::Scope<'scope, 'env>,
         dispatch: &'env Dispatch<'env>,
+        laws: &'env Laws<'env>,
         columns: CommandColumns,
         deadline: Instant,
         known: Option<f64>,
@@ -104,7 +109,7 @@ impl Dispatcher {
                             waiting.iter().any(|r| matches!(r, Request::Plan(_)))
                                 || Instant::now() >= deadline
                         };
-                        complete(program, point, &columns, abandon)
+                        complete(program, point, &columns, laws, abandon)
                     }
                 };
                 let value = candidate

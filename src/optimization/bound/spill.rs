@@ -41,19 +41,6 @@ struct Line {
 fn forced_release(rating: &TableCurve, level: &StorageCurve, range: Bounds) -> Vec<Line> {
     let height = |v: f64| level.trial_level(v);
     let release = |v: f64| rating.extended_value(height(v)).max(0.);
-    // The level rises with volume, so bisection finds the volume of a knot.
-    let volume = |h: f64| {
-        let (mut low, mut high) = (range.min, range.max);
-        for _ in 0..60 {
-            let middle = 0.5 * (low + high);
-            if height(middle) < h {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        low
-    };
     let mut knots = vec![range.min, range.max];
     let inside = |h: f64| height(range.min) < h && h < height(range.max);
     knots.extend(
@@ -62,7 +49,7 @@ fn forced_release(rating: &TableCurve, level: &StorageCurve, range: Bounds) -> V
             .iter()
             .copied()
             .filter(|&h| inside(h))
-            .map(volume),
+            .map(|h| level.volume_at(h, range)),
     );
     if let StorageCurve::Table(table) = level {
         let within = |v: &f64| range.min < *v && *v < range.max;

@@ -1423,7 +1423,27 @@ accuracy of 1%, and each later one ten times as accurately, down to a tenth
 of the requested gap. The bound holds at any accuracy, because it is computed
 from the row prices alone.
 
-The first plans come from the program itself. We fix the decisions in turn,
+The first plans come from the program itself, but its rows must hold for
+every schedule and so leave the flow $Q$ of a tunnel a range at given heads
+$h_a$ and $h_b$. Over many days a plan could then count on water that never
+arrives, or fill a reservoir that spills. We therefore simulate the controls
+of the plan nearest to the continuous solution. The simulated flows
+$Q^circle.small$ and heads $h^circle.small$ satisfy
+$R Q abs(Q) = h_a - h_b$, and for the changes from them we add
+
+$ S (Q - Q^circle.small) = (h_a - h_a^circle.small) - (h_b - h_b^circle.small),
+  quad S = (ell(Q^circle.small + rho) - ell(Q^circle.small - rho)) / (2 rho),
+  quad ell(q) = R q abs(q). $
+
+The level of a reservoir changes with its volume along the tangent of the
+level curve, and the head of a junction is a free column. The mean slope $S$
+over flows within $rho$, a tenth of the largest flow, equals the tangent away
+from rest. At rest the tangent is zero and would not limit the flow. These
+equations are approximate. They guide the completion of a plan only and never
+enter the bound. Tunnels with a choice of gate position, an adjustable gate
+or a mouth keep the rows of the master.
+
+To complete a plan we fix the decisions in turn,
 those closest to a whole value first, and tighten the ranges after each. A
 decision whose nearest value no longer fits takes the other one. Once all are
 fixed we solve the program again for flows and storage. If the rows together

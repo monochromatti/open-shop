@@ -12,7 +12,8 @@
 //!                 network (energy.rs) and gate positions (gates.rs); branch
 //!                 on decisions and reservoir volumes, and value each complete
 //!                 plan by nonlinear dispatch                     (search.rs);
-//!                 completion.rs finds first plans near the relaxation
+//!                 completion.rs finds first plans near the relaxation,
+//!                 with the tunnel laws near a simulation        (linearized.rs)
 //! 4. bound only   without dispatch, add pressure envelopes and the coupled
 //!                 hydraulics (hydraulics.rs) and let SCIP branch spatially
 //!                 on the resulting MINLP
@@ -27,6 +28,7 @@ mod dual;
 mod energy;
 mod gates;
 mod hydraulics;
+mod linearized;
 mod master;
 mod model;
 mod relaxation;
