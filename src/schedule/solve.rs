@@ -19,6 +19,7 @@
 //! The initial relaxation bounds its own grid. Later local models do not.
 //! Each step is recorded with its elapsed time in a `SolveReport`.
 
+use crate::optimization::bound::Purpose;
 use crate::{
     Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, SolverStatus,
     deadline::Deadline,
@@ -284,7 +285,7 @@ impl PreparedProblem<'_> {
         }
         // The search values every plan here, on another thread.
         let shared = std::sync::Mutex::new((trace, None::<Schedule>));
-        let dispatch = |controls: &Controls| -> Option<f64> {
+        let dispatch = |controls: &Controls, purpose: Purpose| -> Option<f64> {
             let mut budget = options.clone();
             budget.time_limit = deadline.remaining();
             if budget.time_limit <= 0.01 {
@@ -304,7 +305,7 @@ impl PreparedProblem<'_> {
             };
             let result = self.refine_until(controls, &budget, &mut |plan| {
                 consider(plan);
-                false
+                purpose == Purpose::Secure && plan.validation.feasible
             });
             if let Ok(plan) = result {
                 consider(&plan);
@@ -349,7 +350,7 @@ impl PreparedProblem<'_> {
             best = Some(plan);
             refined = true;
         }
-        while std::env::var("NOPROP").is_err() && options.time_limit - started.elapsed().as_secs_f64() > 0.01 {
+        while options.time_limit - started.elapsed().as_secs_f64() > 0.01 {
             let remaining = options.time_limit - started.elapsed().as_secs_f64();
             if proposals.is_empty() {
                 // Before the first feasible dispatch, try assignments already

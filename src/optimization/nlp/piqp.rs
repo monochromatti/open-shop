@@ -372,7 +372,7 @@ impl PiqpSolver {
         let mut xu_copy = clamp_bounds(x_u);
 
         let mut settings = build_settings(config);
-        if p_mat.nnz() == 0 && std::env::var("FULLKKT").is_err() {
+        if p_mat.nnz() == 0 {
             // The tangent LP has no quadratic curvature. Condense the
             // equality multipliers in PIQP's regularized Newton system,
             // retaining the inequality rows and the original tolerances.

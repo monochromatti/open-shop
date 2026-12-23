@@ -26,6 +26,7 @@ mod master;
 mod model;
 mod relaxation;
 mod search;
+pub(crate) use search::Purpose;
 mod surface;
 
 pub(crate) use relaxation::StorageDomains;

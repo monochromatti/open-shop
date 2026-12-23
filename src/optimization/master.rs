@@ -452,7 +452,12 @@ impl<'m> Master<'m> {
     }
 
     /// Flow range of tunnel `e` in hydraulic step `t`, over its gate positions.
-    pub(crate) fn tunnel_bounds(&self, problem: &PreparedProblem<'_>, e: usize, t: usize) -> Bounds {
+    pub(crate) fn tunnel_bounds(
+        &self,
+        problem: &PreparedProblem<'_>,
+        e: usize,
+        t: usize,
+    ) -> Bounds {
         let nt = problem.mesh.dt.len();
         self.column_bounds[(problem.case().system.units.len() + e) * nt + t]
     }

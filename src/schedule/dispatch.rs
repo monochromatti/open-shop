@@ -62,13 +62,6 @@ impl PreparedProblem<'_> {
         } else {
             physical
         };
-        if std::env::var("TRACE").is_ok() {
-            eprintln!(
-                "      start replay feasible {} {:.2}s",
-                physical.validation.feasible,
-                started.elapsed().as_secs_f64()
-            );
-        }
         let start = Proposal::from_schedule(self, &physical)?;
         let mut budget = options.clone();
         budget.time_limit -= started.elapsed().as_secs_f64();
@@ -210,15 +203,7 @@ impl PreparedProblem<'_> {
                 continue;
             }
             let mut rejected_component: Option<usize> = None;
-            let clock = Instant::now();
             let replayed = problem.replay_before(&result, &options.time_accuracy, deadline);
-            if std::env::var("TRACE").is_ok() {
-                eprintln!(
-                    "      replay {:?} {:.2}s",
-                    replayed.as_ref().map(|r| (r.0.validation.feasible, r.1.converged())).ok(),
-                    clock.elapsed().as_secs_f64()
-                );
-            }
             let replay = match replayed {
                 Ok((fine, error, refinement)) => {
                     let converged =
@@ -455,16 +440,7 @@ impl PreparedProblem<'_> {
                 false
             }
         };
-        let clock = Instant::now();
         let point = nlp::solve(problem, &budget, termination, Some(&mut check));
-        if std::env::var("TRACE").is_ok() {
-            eprintln!(
-                "      nlp {termination:?} steps {} {:?} {:.2}s",
-                self.mesh.dt.len(),
-                point.as_ref().map(|p| (p.status, p.iterations)).ok(),
-                clock.elapsed().as_secs_f64()
-            );
-        }
         let point = point?;
         let (mut schedule, fallback) = match (verified, termination) {
             (Some(s), nlp::Termination::Feasibility) => (s, None),

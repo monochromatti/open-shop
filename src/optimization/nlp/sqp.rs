@@ -914,13 +914,6 @@ pub(crate) fn solve<'a, 'f>(
             Step::Rejected => break SolverStatus::LocalInfeasibility,
         }
         sqp.last_iteration_seconds = iteration_started.elapsed().as_secs_f64();
-        if std::env::var("TRACE").is_ok_and(|v| v == "nlp") {
-            eprintln!(
-                "SQP n={n} m={m} it {} f {:.9} best {:.9} v {:.1e} tr {:.1e} reg {:.1e} restoring {} {:.3}s",
-                sqp.iterations, sqp.iterate.f, sqp.best_f, sqp.iterate.v_inf, sqp.trust_radius,
-                sqp.regularization, restoration.is_some(), started.elapsed().as_secs_f64()
-            );
-        }
     };
     Ok(sqp.solution(status))
 }

@@ -561,3 +561,101 @@ fn stored_energy_bounds_partial_load_over_unequal_steps() {
     assert!(result.bound.upper_bound <= exact + 1e-3);
     assert!(result.bound.coupled_upper_bound.is_none());
 }
+
+/// A small lake whose level falls markedly as it is used, a shared tunnel and
+/// two unequal units, so that head, friction and starts all decide the plan.
+fn shallow_lake_case() -> ScheduleCase {
+    let unit = |name: &str, max: f64, best: f64| {
+        let mut unit = Unit::new(
+            name,
+            "Plant",
+            Bounds::new(0.4 * max, max),
+            Bounds::new(0., 100.),
+            Bounds::new(10., 200.),
+            Efficiency::Quadratic {
+                peak: 0.92,
+                best_flow: best,
+                flow_curvature: 0.15 / (best * best),
+                best_head: 0.,
+                head_curvature: 0.,
+            },
+        );
+        unit.operation.startup_cost = 150.;
+        unit.operation.initial_on = false;
+        unit
+    };
+    let mut case = ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![Reservoir {
+                name: "Lake".into(),
+                storage: Bounds::new(0., 3e5),
+                initial_storage: 2.4e5,
+                water_value: 0.006,
+                operation: Default::default(),
+                level: StorageCurve::Polynomial {
+                    reference_volume: 0.,
+                    elevation: 60.,
+                    slope: 1.5e-4,
+                    curvature: 0.,
+                },
+            }],
+            junctions: vec![Junction {
+                name: "Intake".into(),
+                head: Bounds::new(0., 200.),
+            }],
+            boundaries: vec![Boundary {
+                name: "Sea".into(),
+                head: 0.,
+            }],
+            tunnels: vec![Tunnel::new("Headrace", "Lake", "Intake", 40., 0.01)],
+            plants: vec![Plant::new("Plant", "Intake", "Sea")],
+            units: vec![unit("Large", 20., 16.), unit("Small", 12., 9.)],
+            ..Default::default()
+        },
+        vec![0., 1., 2., 3.],
+        vec![42., 60., 45.],
+    );
+    case.inflows.insert("Lake".into(), vec![4.; 3]);
+    case
+}
+
+#[test]
+fn no_commitment_exceeds_the_reported_bound() {
+    let case = shallow_lake_case();
+    let options = SolveOptions::default();
+    let intervals = case.prices.len();
+    let mut best = f64::NEG_INFINITY;
+    let mut solved = 0;
+    for plan in 0_u32..1 << (2 * intervals) {
+        let mut fixed = case.clone();
+        for (g, unit) in case.system.units.iter().enumerate() {
+            let on = (0..intervals).map(|j| plan >> (g * intervals + j) & 1 == 1);
+            fixed.commitment.insert(unit.name.clone(), on.collect());
+        }
+        if let Ok(schedule) = SchedulingProblem::new(&fixed).unwrap().solve(&options) {
+            assert!(schedule.validation.feasible);
+            best = best.max(schedule.objective);
+            solved += 1;
+        }
+    }
+    assert!(solved > 32, "only {solved} plans can run");
+    for gap in [1e-2, 1e-4] {
+        let result = SchedulingProblem::new(&case)
+            .unwrap()
+            .solve_with_gap(&options, gap);
+        let (value, bound) = match result {
+            Ok(r) => (r.schedule.objective, r.bound.upper_bound),
+            // The power envelopes of a complete plan leave some gap.
+            Err(Error::GapNotReached {
+                verified,
+                upper_bound,
+                ..
+            }) => (verified, upper_bound),
+            Err(error) => panic!("{error}"),
+        };
+        assert!(bound >= best - 1e-5 * best, "{bound} below {best}");
+        let allowed = gap.max(5e-3) + 1e-6;
+        assert!(bound <= best * (1. + allowed), "{bound} far above {best}");
+        assert!(value >= best - gap * best, "{value} against {best}");
+    }
+}

@@ -153,7 +153,7 @@ impl PreparedProblem<'_> {
         search: Search<'_>,
         allowance: Duration,
         max_relative_gap: f64,
-        dispatch: &(dyn Fn(&crate::Controls) -> Option<f64> + Sync),
+        dispatch: &super::search::Dispatch<'_>,
     ) -> Result<Relaxation, Error> {
         let started = Instant::now();
         let (feasible, fixed) = search.reference()?;
@@ -197,58 +197,74 @@ impl PreparedProblem<'_> {
             Search::Tighten(_, prior) => Some(prior),
             _ => None,
         };
-        let mut last = f64::INFINITY;
-        let mut relaxed = None;
-        for round in 0..30 {
-            if started.elapsed() >= allowance {
-                break;
-            }
-            let clock = Instant::now();
-            let Some(solution) = super::dual::solve(&model, &generation.implied_upper) else {
-                break;
-            };
-            let lp = clock.elapsed();
-            let bound = objective_upper_bound(Some(solution.upper)).unwrap();
-            let rows = energy.violated(|v| solution.point[v.index()], 0.01);
-            if std::env::var("TRACE").is_ok() {
-                eprintln!(
-                    "round {round} bound {bound:.1} lp {:.2}s cuts {} in {:.2}s total {:.2}s size {}x{}",
-                    lp.as_secs_f64(),
-                    rows.len(),
-                    clock.elapsed().as_secs_f64() - lp.as_secs_f64(),
-                    started.elapsed().as_secs_f64(),
-                    model.num_constraints(),
-                    model.num_variables()
+        let columns = master.command_columns(self);
+        let searched = std::thread::scope(|scope| -> Result<_, Error> {
+            let mut dispatcher = super::search::Dispatcher::start(scope, dispatch, OBJECTIVE_SCALE);
+            let mut last = f64::INFINITY;
+            let mut relaxed = None;
+            for _ in 0..30 {
+                // The tree continues these cuts, so leave it half of the time.
+                let limit = if cold_master {
+                    allowance / 2
+                } else {
+                    allowance
+                };
+                if started.elapsed() >= limit {
+                    break;
+                }
+                let Some(solution) = super::dual::solve(&model, &generation.implied_upper) else {
+                    break;
+                };
+                let bound = objective_upper_bound(Some(solution.upper)).unwrap();
+                let rows = energy.violated(
+                    |v| solution.point[v.index()],
+                    super::search::law_tolerance(max_relative_gap),
                 );
+                if feasible.is_none_or(|value| bound >= value) {
+                    early = Some(early.map_or(bound, |prior| prior.min(bound)));
+                }
+                if cold_master {
+                    dispatcher.secure(|| columns.controls(|v| solution.point[v.index()]));
+                }
+                relaxed = Some(solution.point);
+                if rows.is_empty()
+                    || (last - bound).abs()
+                        <= (0.02 * max_relative_gap).clamp(1e-7, 2e-5) * bound.abs()
+                {
+                    break;
+                }
+                last = bound;
+                add(rows);
             }
-            if feasible.is_none_or(|value| bound >= value) {
-                early = Some(early.map_or(bound, |prior| prior.min(bound)));
+            if cold_master && let (Some(point), Some(upper)) = (relaxed, early) {
+                let controls = columns.controls(|v| point[v.index()]);
+                let remaining = allowance.saturating_sub(started.elapsed());
+                let upper_bound = super::search::search(
+                    &model,
+                    energy,
+                    columns,
+                    controls,
+                    dispatcher,
+                    upper,
+                    remaining,
+                    max_relative_gap,
+                    OBJECTIVE_SCALE,
+                )?;
+                return Ok(Some(Relaxation {
+                    proposal: None,
+                    upper_bound,
+                    controls: None,
+                    coupled_upper_bound: None,
+                }));
             }
-            relaxed = Some(solution.point);
-            if rows.is_empty() || (last - bound).abs() <= 2e-5 * bound.abs() {
-                break;
-            }
-            last = bound;
-            add(rows);
-        }
-        if cold_master && let (Some(point), Some(upper)) = (relaxed, early) {
-            let columns = master.command_columns(self);
-            let controls = columns.controls(|v| point[v.index()]);
-            let remaining = allowance.saturating_sub(started.elapsed());
-            let upper_bound = super::search::search(
-                &model, energy, columns, controls, dispatch, upper, remaining,
-                max_relative_gap, OBJECTIVE_SCALE,
-            )?;
-            return Ok(Relaxation {
-                proposal: None,
-                upper_bound,
-                controls: None,
-                coupled_upper_bound: None,
-            });
+            Ok(None)
+        })?;
+        if let Some(relaxation) = searched {
+            return Ok(relaxation);
         }
         let remaining = allowance.saturating_sub(started.elapsed());
         if let (Some(upper_bound), Some(value)) = (early, feasible)
-            && (std::env::var("LPONLY").is_ok() || remaining.is_zero() || relative_gap(upper_bound, value) <= max_relative_gap)
+            && (remaining.is_zero() || relative_gap(upper_bound, value) <= max_relative_gap)
         {
             return Ok(Relaxation {
                 proposal: None,

@@ -1,13 +1,14 @@
 //! Common-grid reconstruction, continuous recovery and acceptance of bounded plans.
 //! The integer model supplies an upper bound and candidate controls only.
 
-use std::sync::Mutex;
+use crate::optimization::bound::Purpose;
 use crate::{
     BoundScope, BoundedSchedule, Controls, Error, ObjectiveBound, PreparedProblem, Schedule,
     SolveOptions, TimeAccuracy,
     deadline::Deadline,
     optimization::bound::{Search, relative_gap},
 };
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Outcome of a case-wide search, independent of whether the requested gap was met.
@@ -71,7 +72,8 @@ impl PreparedProblem<'_> {
             })?;
         let (problem, feasible) = self.bound_model(schedule, Deadline::default())?;
         let relaxation =
-            problem.solve_relaxation(Search::Bound(&feasible, scope), allowance, 0., &|_| None)?;
+            problem
+                .solve_relaxation(Search::Bound(&feasible, scope), allowance, 0., &|_, _| None)?;
         ObjectiveBound::new(&feasible, scope, &relaxation)
     }
 
@@ -99,7 +101,7 @@ impl PreparedProblem<'_> {
             Search::Improve(&best, scope),
             Duration::from_secs_f64(remaining / 2.),
             0.,
-            &|_| None,
+            &|_, _| None,
         )?;
         let mut budget = options.clone();
         budget.time_limit -= started.elapsed().as_secs_f64();
@@ -167,7 +169,7 @@ impl PreparedProblem<'_> {
         let before = timings.reconstruction + timings.replay + timings.dispatch;
         // The search values every plan on the bound grid, on another thread.
         let shared = Mutex::new((&mut *timings, None::<Schedule>, None::<Schedule>));
-        let dispatch = |controls: &Controls| -> Option<f64> {
+        let dispatch = |controls: &Controls, purpose: Purpose| -> Option<f64> {
             let (times, best, adaptive) = &mut *shared.lock().unwrap();
             let mut value: Option<f64> = None;
             let mut consider = |c: &Controls, times: &mut BoundedTimings| {
@@ -195,7 +197,7 @@ impl PreparedProblem<'_> {
                 if let Ok(c) = plan.controls() {
                     consider(&c, times);
                 }
-                false
+                purpose == Purpose::Secure && plan.validation.feasible
             });
             if let Ok(plan) = trial
                 && plan.validation.feasible
@@ -227,13 +229,8 @@ impl PreparedProblem<'_> {
         {
             // Try a fresh bound on the adaptive plan's common grid.
             // Keep the old dual on its own grid if that search fails.
-            match self.solve_bounded_case(
-                Some(&trial),
-                options,
-                max_relative_gap,
-                started,
-                timings,
-            ) {
+            match self.solve_bounded_case(Some(&trial), options, max_relative_gap, started, timings)
+            {
                 Ok(outcome) => return Ok(outcome),
                 Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => {}
                 Err(error) => return Err(error),
@@ -328,7 +325,7 @@ impl PreparedProblem<'_> {
                 Search::Tighten(&schedule, relaxation.upper_bound),
                 remaining(),
                 max_relative_gap,
-                &|_| None,
+                &|_, _| None,
             )?;
             timings.bounding += tightening.elapsed();
             if tighter.upper_bound < relaxation.upper_bound {

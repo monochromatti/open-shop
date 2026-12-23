@@ -45,6 +45,10 @@ use oximo::prelude::*;
 /// Metres, for scaling energy flux as flow scale times this head.
 const HEAD_SCALE: f64 = 100.;
 
+/// Energy flux in m³/s · m, about 0.05 MW, below which a tunnel's loss
+/// waits for separation.
+const INITIAL_LOSS: f64 = 5.;
+
 /// `Σ terms ≤ upper`, found by separation from a point.
 pub(super) struct Row {
     pub terms: Vec<(VarId, f64)>,
@@ -80,6 +84,41 @@ struct TunnelStep {
     flow: VarId,
     loss: VarId,
     resistance: f64,
+    range: Bounds,
+}
+
+/// The law `E = Ψ(V)` of stored energy at one hydraulic vertex. The linear
+/// rows hold `E` below the chord of the convex `Ψ` over a range of volumes,
+/// which is exact only at the ends of that range.
+pub(super) struct Store {
+    pub volume: VarId,
+    pub energy: VarId,
+    curve: StorageCurve,
+    storage: Bounds,
+    start: f64,
+    datum: f64,
+    unit: f64,
+    /// Highest price of one unit of the energy column.
+    pub price: f64,
+}
+
+impl Store {
+    /// `Ψ` at a storage fraction, in units of the energy column.
+    pub fn law(&self, fraction: f64) -> f64 {
+        let v = self.storage.min + fraction * (self.storage.max - self.storage.min);
+        (v - self.start) * (self.curve.trial_mean_level(self.start, v) - self.datum) / self.unit
+    }
+
+    /// `E ≤` chord of `Ψ` between two storage fractions.
+    pub fn chord(&self, low: f64, high: f64) -> Row {
+        let (a, b) = (self.law(low), self.law(high));
+        let slope = (b - a) / (high - low);
+        let pad = 1e-9 * a.abs().max(b.abs()).max(1.);
+        Row {
+            terms: vec![(self.energy, 1.), (self.volume, -slope)],
+            upper: a - slope * low + pad,
+        }
+    }
 }
 
 /// Columns needed to separate the nonlinear laws.
@@ -88,6 +127,7 @@ pub(super) struct EnergyRows {
     /// Units of one plant, which share its head.
     stations: Vec<Vec<usize>>,
     tunnels: Vec<TunnelStep>,
+    pub stores: Vec<Store>,
     flow_scale: f64,
     energy_scale: f64,
 }
@@ -241,9 +281,7 @@ impl<'m> Network<'_, 'm> {
         let lake = &problem.case().system.reservoirs[r];
         let range = self.storage_domain[r][t];
         let lines = level_lines(&lake.level, range);
-        let expression = |&(v, h, slope): &(f64, f64, f64)| {
-            (mean_volume - v) * slope + (h - datum)
-        };
+        let expression = |&(v, h, slope): &(f64, f64, f64)| (mean_volume - v) * slope + (h - datum);
         let above = if let [line] = lines.as_slice() {
             expression(line)
         } else {
@@ -305,7 +343,7 @@ impl<'m> Network<'_, 'm> {
         variable!(model, outlet_energy[g in 0..nu, t in 0..nt] >= 0.);
         variable!(model, tunnel_energy[e in 0..ne, t in 0..nt]);
         variable!(model, tunnel_loss[e in 0..ne, t in 0..nt] >= 0.);
-        let stored = self.stored_energy(problem, model, &datum, s)?;
+        let (stored, stores) = self.stored_energy(problem, model, master, &datum, s)?;
 
         let mut unit_rows: Vec<Option<UnitRows>> = (0..nu).map(|_| None).collect();
         for (g, unit) in system.units.iter().enumerate() {
@@ -389,15 +427,16 @@ impl<'m> Network<'_, 'm> {
                 let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
                 let lowest = domains[t][target].min.max(floor);
                 let rise = (domains[t][target].max - lowest).max(0.);
-                let tail = topology.tailwater[topology.unit_plants[g]]
-                    .as_ref()
-                    .map_or(Bounds::new(0., 0.), |curve| {
+                let tail = topology.tailwater[topology.unit_plants[g]].as_ref().map_or(
+                    Bounds::new(0., 0.),
+                    |curve| {
                         let total: f64 = topology.plant_units[topology.unit_plants[g]]
                             .iter()
                             .map(|&g| problem.data.operating.units[g][j].flow.max)
                             .sum();
                         curve.range(0., total)
-                    });
+                    },
+                );
                 let y = outlet_energy[[g, t]] * s;
                 model.set_bounds(outlet_energy[[g, t]], 0., flow.max * rise / s)?;
                 if rise > 0. {
@@ -498,6 +537,7 @@ impl<'m> Network<'_, 'm> {
                         flow: id(master.tunnel[[e, t]].into()),
                         loss: id(tunnel_loss[[e, t]].into()),
                         resistance: least,
+                        range: flow,
                     });
                 }
                 leaving[a] = leaving[a] + x;
@@ -506,9 +546,10 @@ impl<'m> Network<'_, 'm> {
             // Water a unit delivers to another node arrives with its head.
             for g in 0..nu {
                 let target = topology.unit_nodes[g].1;
-                let arrives = topology.incidence.get(target).is_some_and(|row| {
-                    row.iter().any(|&(unit, sign)| unit == g && sign > 0.)
-                });
+                let arrives = topology
+                    .incidence
+                    .get(target)
+                    .is_some_and(|row| row.iter().any(|&(unit, sign)| unit == g && sign > 0.));
                 if arrives && (nr..nr + system.junctions.len()).contains(&target) {
                     let highest = head[target].range.max.max(0.);
                     leaving[target] = leaving[target] - self.flow[g][t] * highest;
@@ -536,6 +577,7 @@ impl<'m> Network<'_, 'm> {
             units: unit_rows,
             stations,
             tunnels,
+            stores,
             flow_scale: master.flow_scale,
             energy_scale: s,
         })
@@ -547,11 +589,14 @@ impl<'m> Network<'_, 'm> {
         &self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
+        master: &Master<'m>,
         datum: &[f64],
         s: f64,
-    ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
+    ) -> Result<(Vec<Vec<Expr<'m>>>, Vec<Store>), Error> {
         let system = &problem.case().system;
         let nt = problem.mesh.dt.len();
+        let price = problem.case().prices.iter().copied().fold(0., f64::max);
+        let mut stores = Vec::new();
         variable!(model, energy_content[r in 0..system.reservoirs.len(), t in 0..=nt]);
         for (r, lake) in system.reservoirs.iter().enumerate() {
             let volume = lake.storage;
@@ -562,7 +607,11 @@ impl<'m> Network<'_, 'm> {
             for t in 0..=nt {
                 let range = self.vertex_domain[r][t];
                 let e = energy_content[[r, t]];
-                let pad = 1e-9 * content(range.max).abs().max(content(range.min).abs()).max(unit);
+                let pad = 1e-9
+                    * content(range.max)
+                        .abs()
+                        .max(content(range.min).abs())
+                        .max(unit);
                 model.set_bounds(
                     e,
                     (content(range.min) - pad) / unit,
@@ -571,6 +620,17 @@ impl<'m> Network<'_, 'm> {
                 if range.max <= range.min {
                     continue;
                 }
+                stores.push(Store {
+                    volume: id(master.storage[[r, t]].into()),
+                    energy: id(e.into()),
+                    curve: lake.level.clone(),
+                    storage: volume,
+                    start,
+                    datum: datum[r],
+                    unit,
+                    // One m³ falling one metre yields 0.00981 / 3600 MWh.
+                    price: price * 0.00981 * s,
+                });
                 let v = self.storage[r][t] * (volume.max - volume.min) + volume.min;
                 let chord = (content(range.max) - content(range.min)) / (range.max - range.min);
                 constraint!(
@@ -584,13 +644,14 @@ impl<'m> Network<'_, 'm> {
                 }
             }
         }
-        Ok((0..system.reservoirs.len())
+        let stored = (0..system.reservoirs.len())
             .map(|r| {
                 (0..=nt)
                     .map(|t| (energy_content[[r, t]] * 3600.).into())
                     .collect()
             })
-            .collect())
+            .collect();
+        Ok((stored, stores))
     }
 
     /// Mean of `arrival × head` over a step, above the datum. Withdrawals
@@ -696,8 +757,7 @@ impl<'m> Network<'_, 'm> {
                 + rate.min.abs().max(rate.max.abs())
                 + released.min.abs().max(released.max.abs()))
                 * seconds;
-            let error =
-                steepest(&lake.level, domain) * swing.min(domain.max - domain.min);
+            let error = steepest(&lake.level, domain) * swing.min(domain.max - domain.min);
             let mut head = self.lake_head(problem, model, r, t, mean_volume(&terms), datum)?;
             head.above = head.above + error;
             head.below = head.below - error;
@@ -705,9 +765,8 @@ impl<'m> Network<'_, 'm> {
             pieces.push((arrivals, rate, head, 1.));
         }
         let released = withdrawals.bounds(&master.column_bounds);
-        for (form, bounds, head, weight) in pieces
-            .into_iter()
-            .flat_map(|(rate, bounds, head, weight)| {
+        for (form, bounds, head, weight) in
+            pieces.into_iter().flat_map(|(rate, bounds, head, weight)| {
                 [
                     (rate, bounds, head, weight),
                     (withdrawals.clone(), released, head, weight),
@@ -884,13 +943,26 @@ impl EnergyRows {
     /// each unit, before any solution is known.
     pub(super) fn initial(&self) -> Vec<Row> {
         let mut rows = Vec::new();
+        for step in &self.tunnels {
+            // The tangent at Q meets zero loss at 2Q/3, where the next one
+            // is most useful.
+            for end in [step.range.min, step.range.max] {
+                let mut q = end;
+                for _ in 0..3 {
+                    if step.resistance * q.abs().powi(3) > INITIAL_LOSS {
+                        rows.push(self.loss_tangent(step, q));
+                    }
+                    q *= 2. / 3.;
+                }
+            }
+        }
         for unit in self.units.iter().flatten() {
             for (t, step) in unit.steps.iter().enumerate() {
                 let Some(step) = step else { continue };
                 let reach = step.above(unit.outlet[t]);
                 for load in [0.55, 0.8, 0.98] {
-                    let q = step.reach.flow.min
-                        + load * (step.reach.flow.max - step.reach.flow.min);
+                    let q =
+                        step.reach.flow.min + load * (step.reach.flow.max - step.reach.flow.min);
                     let z = reach.top(q).max(reach.head.min);
                     let (energy, slope) = unit.surface.slopes(q, z, f64::INFINITY);
                     let plane = unit.surface.plane(&reach, step.limit, energy, slope);
@@ -952,8 +1024,7 @@ impl EnergyRows {
                 let top = reach.top(q).max(reach.head.min);
                 (0..=HEADS)
                     .map(|k| {
-                        let z = reach.head.min
-                            + (top - reach.head.min) * k as f64 / HEADS as f64;
+                        let z = reach.head.min + (top - reach.head.min) * k as f64 / HEADS as f64;
                         (z, unit.surface.power(q, z, step.limit))
                     })
                     .collect()
@@ -1058,7 +1129,11 @@ impl EnergyRows {
         let mut by_flow = Vec::with_capacity(n);
         for ((unit, step), (&on, &flow)) in members.iter().zip(on.iter().zip(&flow)) {
             let limits = step.reach.flow;
-            let load = if on > 1e-6 { flow / on } else { limits.min + 0.8 * (limits.max - limits.min) };
+            let load = if on > 1e-6 {
+                flow / on
+            } else {
+                limits.min + 0.8 * (limits.max - limits.min)
+            };
             let margin = 1e-3 * (limits.max - limits.min);
             let q = load.clamp(limits.min + margin, limits.max - margin);
             let (alpha, slope) = unit.surface.slopes(q, z, step.limit);
@@ -1111,13 +1186,19 @@ impl EnergyRows {
         if power <= ceiling + tolerance {
             return None;
         }
-        let scale: f64 = members.iter().map(|(u, _)| u.power_scale).fold(1., f64::max);
+        let scale: f64 = members
+            .iter()
+            .map(|(u, _)| u.power_scale)
+            .fold(1., f64::max);
         let mut terms = Vec::with_capacity(4 * n);
         for (i, (unit, step)) in members.iter().enumerate() {
             terms.extend([
                 (step.power, unit.power_scale / scale),
                 (step.energy, -alpha * self.energy_scale / scale),
-                (step.flow, -(slopes[i] - alpha * outlet) * self.flow_scale / scale),
+                (
+                    step.flow,
+                    -(slopes[i] - alpha * outlet) * self.flow_scale / scale,
+                ),
                 (step.on, -each[i] / scale),
             ]);
         }
@@ -1195,7 +1276,10 @@ fn covering_line(on: &[f64], cover: &[(usize, f64)]) -> (Vec<f64>, f64) {
     let miss = cover
         .iter()
         .map(|&&(running, value)| {
-            let sum: f64 = (0..n).filter(|i| running >> i & 1 == 1).map(|i| line[i]).sum();
+            let sum: f64 = (0..n)
+                .filter(|i| running >> i & 1 == 1)
+                .map(|i| line[i])
+                .sum();
             value - sum - common
         })
         .fold(0., f64::max);

@@ -457,7 +457,10 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
             && topology.plant_commitment[q].is_empty()
             && left.len() == right.len()
             && left.len() == topology.plant_units[p].len()
-            && left.iter().chain(right).all(|&(g, sign)| sign < 0. && twins(a, g))
+            && left
+                .iter()
+                .chain(right)
+                .all(|&(g, sign)| sign < 0. && twins(a, g))
     };
     let mut classes: Vec<Vec<Vec<usize>>> = Vec::new();
     for g in 0..system.units.len() {

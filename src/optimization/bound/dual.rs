@@ -123,13 +123,12 @@ pub(super) fn solve(model: &Model, implied_upper: &[(usize, f64)]) -> Option<Con
                 eps_rel: 1e-9,
                 eps_duality_gap_abs: 1e-6,
                 eps_duality_gap_rel: 1e-7,
-                max_iter: std::env::var("ITER").map_or(90, |v| v.parse().unwrap()),
+                // Degenerate long horizons never meet these tolerances, but
+                // their bound settles within 35 iterations.
+                max_iter: 40,
             },
         )
         .ok()?;
-    if std::env::var("TRACE").is_ok() {
-        eprintln!("   {:?} {} equalities", solution.status, rhs.len());
-    }
     let point = solution.x;
     let mut equality = solution.y.into_iter();
     let mut inequality = solution.z_u.into_iter().zip(solution.z_l);

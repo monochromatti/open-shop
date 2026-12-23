@@ -343,7 +343,9 @@ mod tests {
                 let e = 1e-4;
                 let energy = (power(qc, zc + e) - power(qc, zc - e)) / (2. * e) / qc;
                 let slope = (power(qc + e, zc) - power(qc - e, zc)) / (2. * e) - energy * zc;
-                let plane = surface.plane(&reach, unit.power.max, energy, slope).unwrap();
+                let plane = surface
+                    .plane(&reach, unit.power.max, energy, slope)
+                    .unwrap();
                 let mut nearest = f64::INFINITY;
                 for i in 0..=110 {
                     let q = 8. + 0.2 * f64::from(i);
