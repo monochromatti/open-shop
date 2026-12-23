@@ -25,10 +25,12 @@ pub enum BoundedOutcome {
     },
 }
 
-/// Wall times since entering the bounded search, excluding case preparation.
+/// Times since entering the bounded search, excluding case preparation.
+/// Several plans are dispatched at once, beside the search. The times of
+/// reconstruction, replay and dispatch are sums over them.
 #[derive(Debug, Default)]
 pub struct BoundedTimings {
-    /// Cumulative time constructing and solving relaxations, including tightening.
+    /// Wall time constructing and solving relaxations, including tightening.
     pub bounding: Duration,
     /// Candidate water planning and local replay with unaveraged transport.
     pub water_planning: Duration,
@@ -134,16 +136,20 @@ impl PreparedProblem<'_> {
         let remaining = || allowance.saturating_sub(started.elapsed());
         let accuracy = &options.time_accuracy;
         let clock = Instant::now();
-        let before = timings.reconstruction + timings.replay + timings.dispatch;
-        // The search values every plan on the bound grid, on another thread.
+        // The search values plans on this grid, on other threads.
         let shared = Mutex::new((&mut *timings, None::<Schedule>, None::<Schedule>));
         let dispatch = |candidate: &Candidate| -> Option<f64> {
             let controls = &candidate.controls;
-            let (times, best, adaptive) = &mut *shared.lock().unwrap();
             let mut value: Option<f64> = None;
-            let mut consider = |c: &Controls, times: &mut BoundedTimings| {
-                if let Some(s) = self.verified_dispatch(c, accuracy, deadline, times) {
-                    times
+            let mut consider = |c: &Controls| {
+                let mut times = BoundedTimings::default();
+                let verified = self.verified_dispatch(c, accuracy, deadline, &mut times);
+                let checking = times.reconstruction + times.replay;
+                let (timings, best, _) = &mut *shared.lock().unwrap();
+                timings.reconstruction += times.reconstruction;
+                timings.replay += times.replay;
+                if let Some(s) = verified {
+                    timings
                         .first_verified
                         .get_or_insert_with(|| started.elapsed());
                     value = Some(value.map_or(s.objective, |v| v.max(s.objective)));
@@ -151,45 +157,43 @@ impl PreparedProblem<'_> {
                         *best = Some(s);
                     }
                 }
+                checking
             };
             let mut budget = options.clone();
             budget.time_limit = remaining().as_secs_f64();
-            consider(controls, times);
+            consider(controls);
             if budget.time_limit <= 0.01 {
                 return value;
             }
             let clock = Instant::now();
-            let before = times.reconstruction + times.replay;
+            let mut checking = Duration::ZERO;
             // A dispatch on a refined partition has no objective comparable
             // with this bound. Only its projection onto the bound grid counts.
             let trial = self.refine_until(controls, Some(&candidate.plan), &budget, &mut |plan| {
                 if let Ok(c) = plan.controls() {
-                    consider(&c, times);
+                    checking += consider(&c);
                 }
             });
-            if let Ok(plan) = trial
-                && plan.validation.feasible
-            {
-                if let Ok(refined) = plan.controls() {
-                    consider(&refined, times);
-                }
-                if !(plan.grid == self.mesh.grid
-                    && plan.transport_substeps == self.routing.transport_substeps)
-                    && adaptive
-                        .as_ref()
-                        .is_none_or(|a| plan.objective > a.objective)
-                {
-                    *adaptive = Some(plan);
-                }
+            let plan = trial.ok().filter(|plan| plan.validation.feasible);
+            if let Some(refined) = plan.as_ref().and_then(|plan| plan.controls().ok()) {
+                checking += consider(&refined);
             }
-            let verification = times.reconstruction + times.replay - before;
-            times.dispatch += clock.elapsed().saturating_sub(verification);
+            let (timings, _, adaptive) = &mut *shared.lock().unwrap();
+            timings.dispatch += clock.elapsed().saturating_sub(checking);
+            if let Some(plan) = plan
+                && !(plan.grid == self.mesh.grid
+                    && plan.transport_substeps == self.routing.transport_substeps)
+                && adaptive
+                    .as_ref()
+                    .is_none_or(|a| plan.objective > a.objective)
+            {
+                *adaptive = Some(plan);
+            }
             value
         };
         let relaxation = self.solve_relaxation(search, remaining(), max_relative_gap, &dispatch);
         let (_, found, adaptive) = shared.into_inner().unwrap();
-        let dispatching = timings.reconstruction + timings.replay + timings.dispatch - before;
-        timings.bounding += clock.elapsed().saturating_sub(dispatching);
+        timings.bounding += clock.elapsed();
         (relaxation, found, adaptive)
     }
 
