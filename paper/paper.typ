@@ -1565,12 +1565,13 @@ discharge, where all upper limits on flow and power are slack, and approaches
 the limits from that side.
 
 All accuracies follow from the violation $epsilon$ of a scaled limit that
-replay accepts. Dispatch satisfies its constraints to $epsilon slash 10$ and
-each quadratic program satisfies its rows to $epsilon slash 100$, so that the
-error of a calculation cannot decide the outcome of the one that uses it. The
-quadratic model itself errs by the square of the step $delta$. Its optimum is
-therefore sought only to $delta^2 slash 100$, but never more accurately than
-its rows.
+replay accepts. Dispatch satisfies its constraints to $epsilon slash 10$. Each
+quadratic program satisfies its rows to $epsilon slash 1000$, because a storage
+sums the errors of hundreds of water balances and must still obey its limits.
+The error of a calculation then cannot decide the outcome of the one that uses
+it. The quadratic model itself errs by the square of the step $delta$. Its
+optimum is therefore sought only to $delta^2 slash 100$, but never more
+accurately than $epsilon slash 100$.
 
 Whenever a concave turbine efficiency discharge knot lies within the trust
 radius and current multipliers push the epigraph bound tight, we append an
@@ -1582,6 +1583,9 @@ negative spill for a level that falls past the crest, which creates water.
 Each quadratic program starts from the limits near the current point and
 those that restricted the previous step. If its solution crosses another
 limit, a second solve includes all of them.
+The first program of a solve has no multipliers yet, so its Hessian lacks the
+curvature of the constraints. It only provides them, and a second program at
+the same point gives the first step.
 A step that misses a bound or such a knot by no more than the error of the
 subproblem lands on it exactly.
 We reject steps for which PIQP reaches
@@ -1621,8 +1625,24 @@ shifted by their error at $y$,
 $ l <= c(y) + nabla c(x) (d^+ - (y - x)) <= u, $
 and replay $x + d^+$. Its matrices are unchanged, so no new derivatives are
 needed. Each repetition reduces the violation by a factor proportional to
-$norm(d)$. A step that needs more than five is too long for its linearization
-and is retried within a smaller radius.
+$norm(d)$. Replay can still exceed a limit slightly although the program obeyed
+it. The next repetition then moves that limit inward by the excess. A step that
+needs more than five repetitions is too long for its linearization and is
+retried within a smaller radius. A repetition also recovers income: water that
+replay moved elsewhere returns to where the program wants it.
+
+The pressure equation of an adjustable gate also holds only to first order, and
+either its flow or its position must take the error. Another flow moves water,
+which other limits and income feel. Another position costs nothing. Before each
+replay we therefore set the position of each gate to the one that passes the
+planned flows $Q_t$ under the heads of the hydraulic steps for which it is
+held,
+$ R(b) sum_t Q_t^2 = sum_t "sign"(Q_t) (Delta H)_t. $
+In the quadratic program the pressure equation reads $Delta H slash R(b) = Q
+abs(Q)$. Without a gate-loss curve its left side is linear in $b$. The
+equivalent $Delta H = R(b) Q abs(Q)$, linearized at $b$, would give a
+negative resistance for a position beyond $2 b$, and with it flow towards the
+higher head.
 
 From a feasible point we accept a trial only if it obeys every constraint and
 gains a fair part of the income that the model predicts. Income changes below
@@ -2051,11 +2071,22 @@ order, so one repair usually suffices. Replay always checks the physical
 limits. We refine the steps only when the integration error requires it or
 moving the limits no longer halves the excess.
 
-Each income solve uses at most half of the remaining time, which leaves time to
-check and repair its result. We repeat it from the verified schedule until it
-converges or its verified income no longer rises. During the search over
-commitments each plan gets one income solve, so that other plans are valued in
-the remaining time. This coordination of restoration and mesh refinement is related to the
+Income is optimized only as accurately as its use needs. The gain that the
+quadratic model predicts is a concave function of the radius $Delta$ and zero at
+$Delta = 0$. If the step for the radius $Delta$ gains $m(Delta)$, a step within
+the initial radius $Delta_0 >= Delta$ thus gains at most
+$ m(Delta_0) <= (Delta_0) / Delta m(Delta), $
+and no more than $m(Delta)$ if the radius did not limit the step. A solve stops
+when this bound falls to a requested share of income. It bounds the gain of the
+local model, not of the nonlinear problem. During the search over commitments,
+a plan is first solved to the accuracy required of the time steps. If finer
+steps then show a smaller error, a second solve goes to that error. Below it,
+two plans cannot be told apart. The best plan found is last solved to the
+first-order conditions. A repair can cost income, so we repeat it and the solve
+while that raises income.
+
+A solve can use at most half of the remaining time, so that a time limit leaves
+room to check and repair its result. This coordination of restoration and mesh refinement is related to the
 optimal-control method of Banihashemi and Kaya~@banihashemi. We retain
 the best verified schedule if a later solve fails or runs out of time.
 

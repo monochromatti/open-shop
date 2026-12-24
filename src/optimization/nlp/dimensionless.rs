@@ -226,6 +226,17 @@ impl<P: SqpProblem> SqpProblem for Dimensionless<'_, P> {
         rows.iter().for_each(|&i| g[i] *= self.rows[i]);
         ok
     }
+    fn position_gates(&self, y: &mut [f64], lower: &[f64], upper: &[f64]) {
+        let mut x = self.point(y);
+        let planned = x.clone();
+        self.problem
+            .position_gates(&mut x, &self.point(lower), &self.point(upper));
+        for (j, y) in y.iter_mut().enumerate() {
+            if x[j] != planned[j] {
+                *y = x[j] / self.units[j];
+            }
+        }
+    }
     fn nearby_discharge_kinks(&self, y: &[f64], radius: f64) -> Result<Vec<DischargeKink>, Error> {
         let x = self.point(y);
         let largest = self.units.iter().copied().fold(1., f64::max);

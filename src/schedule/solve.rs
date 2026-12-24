@@ -160,12 +160,10 @@ impl PreparedProblem<'_> {
             None
         };
 
-        let mut optimized = false;
         if let Some(plan) = self.search_plans_adaptively(best.as_ref(), options, trace, deadline)?
             && best.as_ref().is_none_or(|b| plan.objective > b.objective)
         {
             best = Some(plan);
-            optimized = true;
         }
         // With every decision prescribed there is nothing to search. Dispatch
         // solves the equations directly, whatever the relaxation concluded.
@@ -182,9 +180,7 @@ impl PreparedProblem<'_> {
         let result = best
             .or(reference)
             .ok_or_else(|| Error::NoSolution("no nonlinear dispatch point found".into()))?;
-        if optimized {
-            return Ok(result);
-        }
+        // The search values plans only as accurately as it needs to compare them.
         self.refine_final(result, options, trace, deadline)
     }
 

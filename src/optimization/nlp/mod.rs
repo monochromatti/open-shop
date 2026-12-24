@@ -21,9 +21,12 @@ use pounce_nl::nl_reader::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp, Unary
 use crate::{Error, SolveOptions, deadline::Deadline};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Termination {
-    Optimality,
+    /// Maximize income until a step can raise it by no more than the share
+    /// `gain`, as far as the local model shows.
+    Optimality { gain: f64 },
+    /// Obey all limits.
     Feasibility,
 }
 
@@ -382,7 +385,7 @@ mod tests {
             let point = solve(
                 prepare(&m, vec![]).unwrap(),
                 &SolveOptions::default(),
-                Termination::Optimality,
+                Termination::Optimality { gain: 0. },
                 None,
             )
             .unwrap();
@@ -412,7 +415,7 @@ mod tests {
                     time_limit: 3.,
                     ..Default::default()
                 },
-                Termination::Optimality,
+                Termination::Optimality { gain: 0. },
                 None,
             )
             .unwrap();
@@ -440,7 +443,7 @@ mod tests {
                 max_iterations: 1,
                 ..Default::default()
             },
-            Termination::Optimality,
+            Termination::Optimality { gain: 0. },
             None,
         )
         .unwrap();
@@ -597,7 +600,7 @@ mod tests {
                     time_limit: 3.,
                     ..Default::default()
                 },
-                Termination::Optimality,
+                Termination::Optimality { gain: 0. },
                 None,
             )
             .unwrap();

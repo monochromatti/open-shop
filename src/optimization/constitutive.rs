@@ -48,7 +48,7 @@ pub(crate) enum PhysicalFunction {
     /// Signed tunnel loss `q |q|` of flow `q`.
     TunnelLoss,
     /// Signed gate loss `R(b) q |q|` of flow `q` and open gate position `b`.
-    GateLoss(Arc<crate::Tunnel>),
+    GateDrive(Arc<crate::Tunnel>),
     /// Pressure residual `D(H_a, H_b) − R q|q|` of a tunnel with mouths.
     MouthLaw(Arc<crate::Tunnel>, f64),
     /// Machine loss `q²`.
@@ -196,9 +196,7 @@ impl PhysicalFunction {
     fn value(&self, x: [f64; 3]) -> f64 {
         match self {
             Self::TunnelLoss => x[0] * x[0].abs(),
-            Self::GateLoss(t) => {
-                crate::operation::data::gate_resistance(t, x[1]) * x[0] * x[0].abs()
-            }
+            Self::GateDrive(t) => x[0] / crate::operation::data::gate_resistance(t, x[1]),
             Self::MouthLaw(t, r) => {
                 crate::hydraulics::physics::mouth_drive(t, *r, x[0], x[1]) - r * x[2] * x[2].abs()
             }
@@ -247,26 +245,26 @@ impl PhysicalFunction {
                     hessian: [[second, 0., 0.], [0.; 3], [0.; 3]],
                 }
             }
-            Self::GateLoss(t) => {
-                // R(b) is L / b, or L + G(b) with piecewise-linear G.
-                let (q, b) = (x[0], x[1]);
-                let r = crate::operation::data::gate_resistance(t, b);
-                let (dr, ddr) = match &t.gate_loss_factor_curve {
-                    None => (-t.loss_factor / (b * b), 2. * t.loss_factor / (b * b * b)),
+            Self::GateDrive(t) => {
+                // k(b) = 1 / R(b) is b / L, or 1 / (L + G(b)) with
+                // piecewise-linear G.
+                let (drop, b) = (x[0], x[1]);
+                let (k, dk, ddk) = match &t.gate_loss_factor_curve {
+                    None => (b / t.loss_factor, 1. / t.loss_factor, 0.),
                     Some(c) => {
-                        let k = c.coordinates();
-                        let i = k
+                        let knots = c.coordinates();
+                        let i = knots
                             .partition_point(|v| *v <= b)
                             .saturating_sub(1)
-                            .min(k.len() - 2);
-                        ((c.values()[i + 1] - c.values()[i]) / (k[i + 1] - k[i]), 0.)
+                            .min(knots.len() - 2);
+                        let slope = (c.values()[i + 1] - c.values()[i]) / (knots[i + 1] - knots[i]);
+                        let k = 1. / crate::operation::data::gate_resistance(t, b);
+                        (k, -slope * k * k, 2. * slope * slope * k * k * k)
                     }
                 };
-                let sign = if q == 0. { 0. } else { q.signum() };
-                let (s, ds, dds) = (q * q.abs(), 2. * q.abs(), 2. * sign);
                 Derivatives {
-                    gradient: [r * ds, dr * s, 0.],
-                    hessian: [[r * dds, dr * ds, 0.], [dr * ds, ddr * s, 0.], [0.; 3]],
+                    gradient: [k, dk * drop, 0.],
+                    hessian: [[0., dk, 0.], [dk, ddk * drop, 0.], [0.; 3]],
                 }
             }
             Self::Transfer(c) => c.data(x[0]).into(),
@@ -313,7 +311,11 @@ pub(crate) struct Equation {
 }
 impl Equation {
     /// Heads in metres, flow in m³/s.
-    /// `H_a − H_b = R(b) Q|Q|` with a continuous open gate position `b`.
+    /// `(H_a − H_b) / R(b) = Q|Q|` with a continuous open gate position `b`.
+    ///
+    /// A gate without a loss curve has `R(b) = L / b`, so the left side is
+    /// linear in `b`. The linearization of `R(b) Q|Q|` would instead give a
+    /// negative resistance, and flow towards the higher head, once `b` doubles.
     pub fn gate_pressure(
         difference: LinearForm,
         flow: LinearForm,
@@ -321,12 +323,15 @@ impl Equation {
         tunnel: Arc<crate::Tunnel>,
     ) -> Self {
         Self {
-            linear: difference,
-            terms: vec![Term {
-                function: PhysicalFunction::GateLoss(tunnel),
-                inputs: [flow, opening, LinearForm::default()],
-                weight: -1.,
-            }],
+            linear: LinearForm::default(),
+            terms: vec![
+                Term {
+                    function: PhysicalFunction::GateDrive(tunnel),
+                    inputs: [difference, opening, LinearForm::default()],
+                    weight: 1.,
+                },
+                Term::unary(PhysicalFunction::TunnelLoss, flow, -1.),
+            ],
             bounds: Bounds::new(0., 0.),
         }
     }
@@ -764,6 +769,33 @@ impl Nlp {
             income_unit: None,
         })
     }
+    /// Set each gate position `b` to the one that passes the flows of `x` under
+    /// its heads. A position holds for several hydraulic steps `t`, so
+    ///
+    /// ```text
+    /// R(b) Σ Qₜ² = Σ sign(Qₜ) (H_a − H_b)ₜ.
+    /// ```
+    fn position_gates(&self, x: &mut [f64], lower: &[f64], upper: &[f64]) {
+        let mut gates = BTreeMap::<usize, (&crate::Tunnel, f64, f64)>::new();
+        for equation in &self.equations {
+            if let [drive, loss] = equation.terms.as_slice()
+                && let PhysicalFunction::GateDrive(tunnel) = &drive.function
+                && let [(position, _)] = drive.inputs[1].coefficients[..]
+            {
+                let (difference, q) = (drive.inputs[0].value(x), loss.inputs[0].value(x));
+                let (_, drop, square) = gates.entry(position).or_insert((tunnel, 0., 0.));
+                *drop += q.signum() * difference;
+                *square += q * q;
+            }
+        }
+        for (j, (tunnel, drop, square)) in gates {
+            if drop > 0. && square > 0. {
+                let range = Bounds::new(lower[j], upper[j]);
+                x[j] = crate::operation::data::opening_at(tunnel, range, drop / square);
+            }
+        }
+    }
+
     /// Nonzero one-sided discharge corrections by constraint and flow variable.
     pub(crate) fn discharge_kinks(
         &self,
@@ -1058,6 +1090,10 @@ impl crate::optimization::nlp::sqp::SqpProblem for Nlp {
             };
         }
         rows.iter().all(|&i| g[i].is_finite())
+    }
+
+    fn position_gates(&self, x: &mut [f64], lower: &[f64], upper: &[f64]) {
+        Nlp::position_gates(self, x, lower, upper);
     }
 
     fn nearby_discharge_kinks(
@@ -1398,7 +1434,7 @@ mod tests {
             bounds: Bounds::new(0., 0.),
             terms: vec![
                 term(
-                    PhysicalFunction::GateLoss(Arc::new(tunnel)),
+                    PhysicalFunction::GateDrive(Arc::new(tunnel)),
                     [input(&[(0, 1.), (1, -2.)]), input(&[(3, 1.)]), zero()],
                     0.3,
                 ),
@@ -1432,7 +1468,7 @@ mod tests {
     }
 
     #[test]
-    fn gate_loss_derivatives_match_differences_in_flow_and_position() {
+    fn gate_drive_derivatives_match_differences_in_head_and_position() {
         let mut plain = crate::Tunnel::new("Gate", "A", "B", 10., 5.);
         let mut curved = plain.clone();
         curved.loss_factor = 1.;
@@ -1440,7 +1476,7 @@ mod tests {
             Some(TableCurve::new(vec![0., 0.5, 1.], vec![100., 10., 0.]).unwrap());
         plain.continuous_opening = Some(Bounds::new(0.2, 1.));
         for tunnel in [plain, curved] {
-            let f = PhysicalFunction::GateLoss(Arc::new(tunnel));
+            let f = PhysicalFunction::GateDrive(Arc::new(tunnel));
             for x in [[3., 0.6, 0.], [-2., 0.3, 0.], [1.5, 0.8, 0.]] {
                 let d = f.data(x);
                 for j in 0..2 {
@@ -1459,6 +1495,35 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_held_gate_position_passes_the_mean_planned_flow_in_either_direction() {
+        let (loss, planned) = (2., 0.5);
+        let mut tunnel = crate::Tunnel::new("Gate", "A", "B", 10., loss);
+        tunnel.continuous_opening = Some(Bounds::new(0.1, 1.));
+        let tunnel = Arc::new(tunnel);
+        // One position holds for two hydraulic steps with their own heads.
+        for flows in [[1., 1.5], [-1., -1.5]] {
+            let m = Model::new("held gate");
+            // Two head differences, two flows and the position.
+            variable!(m, -9.0 <= v[i in 0..5] <= 9.0);
+            objective!(m, Max, v[4] + 0.0);
+            let form = |i: usize| LinearForm::variable(v[i].var_id().unwrap().index(), 1.);
+            let laws = (0..2)
+                .map(|t| Equation::gate_pressure(form(t), form(2 + t), form(4), tunnel.clone()))
+                .collect();
+            let nlp = crate::optimization::nlp::prepare(&m, laws).unwrap();
+            let mut x = vec![0.; 5];
+            for t in 0..2 {
+                x[t] = loss / planned * flows[t] * f64::abs(flows[t]);
+                x[2 + t] = flows[t];
+            }
+            SqpProblem::position_gates(&nlp, &mut x, &[0.1; 5], &[1.; 5]);
+            assert!((x[4] - planned).abs() < 1e-12);
+            SqpProblem::position_gates(&nlp, &mut x, &[0.1; 5], &[0.4; 5]);
+            assert_eq!(x[4], 0.4);
         }
     }
 

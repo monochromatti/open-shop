@@ -13,6 +13,16 @@ use crate::{
 };
 use std::time::Instant;
 
+/// What a dispatch of fixed on/off decisions is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    /// To compare the decisions with others, as accurately as the time steps
+    /// allow.
+    Value,
+    /// To find the best dispatch.
+    Optimum,
+}
+
 impl PreparedProblem<'_> {
     /// Improve continuous dispatch from physical controls while holding unit
     /// commitments, river flow states and selectable tunnel positions fixed. A feasible supplied
@@ -28,7 +38,7 @@ impl PreparedProblem<'_> {
 
     /// Improve dispatch from physical controls. With a `plan`, its decisions
     /// stay fixed even if the controls need repair to reach them, and income is
-    /// optimized once, which leaves the search time to value other plans.
+    /// optimized only as far as the comparison with other plans needs.
     pub(super) fn refine_until(
         &self,
         controls: &crate::Controls,
@@ -39,7 +49,11 @@ impl PreparedProblem<'_> {
         options.validate()?;
         let started = Instant::now();
         let deadline = Deadline::after(started, options.time_limit);
-        let income_solves = if plan.is_some() { 1 } else { usize::MAX };
+        let purpose = if plan.is_some() {
+            Purpose::Value
+        } else {
+            Purpose::Optimum
+        };
         let physical = match self.reconstruct_before(controls, deadline) {
             Ok(s) => s,
             Err(Error::HydraulicStep { .. }) => {
@@ -58,14 +72,7 @@ impl PreparedProblem<'_> {
                 if let Some(plan) = plan
                     && (error.failed_attempt() || matches!(error, Error::Input(_))) =>
             {
-                return self.dispatch_until(
-                    plan.clone(),
-                    None,
-                    options,
-                    income_solves,
-                    deadline,
-                    found,
-                );
+                return self.dispatch_until(plan.clone(), None, options, purpose, deadline, found);
             }
             Err(error) => return Err(error),
         };
@@ -94,7 +101,7 @@ impl PreparedProblem<'_> {
             plan.unwrap_or(&start.controls).clone(),
             Some(&start),
             &budget,
-            income_solves,
+            purpose,
             deadline,
             found,
         );
@@ -120,17 +127,24 @@ impl PreparedProblem<'_> {
         options: &SolveOptions,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
-        self.dispatch_until(controls, start, options, usize::MAX, deadline, &mut |_| {})
+        self.dispatch_until(
+            controls,
+            start,
+            options,
+            Purpose::Optimum,
+            deadline,
+            &mut |_| {},
+        )
     }
 
-    /// Optimize income at most `income_solves` times, each from the last
-    /// verified schedule.
+    /// Optimize income repeatedly, each time from the last verified schedule and
+    /// more accurately, as far as `purpose` needs.
     fn dispatch_until(
         &self,
         controls: DiscreteControls,
         start: Option<&StartingPoint>,
         options: &SolveOptions,
-        mut income_solves: usize,
+        purpose: Purpose,
         deadline: Deadline,
         found: &mut dyn FnMut(&Schedule),
     ) -> Result<Schedule, Error> {
@@ -159,6 +173,8 @@ impl PreparedProblem<'_> {
         let mut restricted: Option<PreparedProblem<'_>> = None;
         // Largest limit excess on finer steps since the last verified plan.
         let mut excess = f64::INFINITY;
+        // Share of income that the last income solve may have left.
+        let mut remaining = f64::INFINITY;
         let mut warm = None;
         let mut current: Option<Schedule> = None;
         let mut best: Option<Schedule> = None;
@@ -276,32 +292,47 @@ impl PreparedProblem<'_> {
             let converged = replay.as_ref().is_some_and(|(_, converged, _)| *converged);
 
             if converged {
-                // Repeat the income solve, which stops at half the time left,
-                // while its verified income rises.
-                let optimal = result.solver_status == Some(nlp::SolverStatus::Optimal);
+                // Value a plan first as accurately as time steps must be, then
+                // to the error that finer steps showed. Plans cannot be told
+                // apart below that error.
+                let income = result.objective.abs().max(1.);
+                let accuracy = match (purpose, &result.time_error) {
+                    (Purpose::Optimum, _) => 0.,
+                    (Purpose::Value, Some(error)) if remaining.is_finite() => {
+                        error.objective_difference / income
+                    }
+                    (Purpose::Value, _) => options.time_accuracy.relative_objective,
+                };
                 let gain = best
                     .as_ref()
                     .map_or(f64::INFINITY, |s| result.objective - s.objective);
-                let settled = optimal || gain <= INCOME * result.objective.abs();
+                // A repair costs income, so its result is not as accurate as the
+                // solve before it. Repeat both while that raises income.
+                let settled = result.solver_status == Some(nlp::SolverStatus::Optimal)
+                    || if restoring {
+                        gain <= accuracy.max(INCOME) * income
+                    } else {
+                        remaining <= 2. * accuracy
+                    };
+                remaining = accuracy;
                 if gain >= 0. {
                     best = Some(result.clone());
                 }
                 excess = f64::INFINITY;
                 budget.time_limit = options.time_limit - started.elapsed().as_secs_f64();
                 found(&result);
-                if budget.time_limit <= 0.01 || settled || income_solves == 0 {
+                if budget.time_limit <= 0.01 || settled {
                     return Ok(best.take().unwrap());
                 }
                 let point = StartingPoint::from_schedule(problem, &result)?;
-                // Keep time to check the result on finer steps and to repair
-                // the violations that these expose.
+                // Near the time limit, keep time to check the result on finer
+                // steps and to repair the violations that these expose.
                 budget.time_limit /= 2.;
-                income_solves -= 1;
                 current = match problem.dispatch_on_grid(
                     controls.clone(),
                     Some(&point),
                     &budget,
-                    nlp::Termination::Optimality,
+                    nlp::Termination::Optimality { gain: remaining },
                     deadline,
                 ) {
                     Ok(s) => Some(s),
@@ -436,7 +467,7 @@ impl PreparedProblem<'_> {
                 best_feasible = Some(feasible);
             }
             let tolerance = options.tolerance.max(PHYSICAL);
-            if termination == nlp::Termination::Optimality
+            if termination != nlp::Termination::Feasibility
                 && result.validation.water_balance <= tolerance
                 && result.validation.pressure_balance <= HEAD * tolerance
                 && result.objective.is_finite()
