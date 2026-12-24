@@ -403,6 +403,34 @@ Eight synthetic weeks with delayed rivers, tunnels and tables kept or slightly
 raised their income within 15 seconds. With flexible gates (`flex-168`), 1 of
 39 plans ended without a schedule instead of 23 of 27.
 
+## Why does the first schedule take longer over fourteen days?
+
+Twice the days should cost about twice the time. Finding the first verified
+schedule of a plan from its proposed flows took 22.5 seconds over fourteen days
+and 8.6 over seven, a factor of 2.6. The quadratic programs take 60% and 45% of
+it. One iteration costs 2.3 times as much, close to the factor of two in size.
+The rest is 18 programs instead of 15, with 49 iterations each instead of 38.
+Before that, the first two linear programs take 9 to 11 seconds over fourteen
+days and about 4.5 over seven.
+
+Each of these changes was measured in alternating runs on three saved plans per
+horizon. None was adopted.
+
+| Change | Effect |
+| --- | --- |
+| Reach the limits first, ignoring income | A schedule after 4 instead of 24 seconds, but with 12 to 17% less income. Two of three fourteen-day plans did not recover within 40 seconds |
+| The same, with flows weighted by their value | No better |
+| Accept 1% instead of 0.1% error in the first solve | 0 to 3 seconds earlier over fourteen days, up to 0.05% less income |
+| No separate program for the first multipliers | 0 to 8 seconds later, mostly with slightly more income |
+| Keep the active limits of the previous step | No consistent difference |
+| The same, and accept steps that cross a few other limits | Over fourteen days 4 to 6 seconds earlier on two plans and 4 later on the third |
+| All limits in every program | 7 to 9 seconds later over fourteen days |
+| Scale prices to a common size | As many iterations, and some programs stall |
+| Fewer rows for stored energy and unit power (−15%) | The first linear program takes as long as before |
+
+A fourteen-day case on this machine therefore needs more than sixty seconds for
+several plans. The remaining cost is that of solving the physics.
+
 ## What could better on/off decisions still earn?
 
 The reported gap to the upper bound is about 0.9% on Tokke–Vinje. To see how
@@ -425,3 +453,27 @@ these prices the best pattern of each unit follows from a dynamic program. They
 promised 1%, but dispatching the 14 patterns one at a time lowered the income
 in 13 cases and raised it by 40 in one. A price holds for small changes of
 flow. Switching a unit for many hours changes the price itself.
+
+Small changes were tried directly. In the best verified seven-day plan of two
+cases, one start or stop moved by an hour, or one short run was removed, or one
+short stop was filled. Dispatch then started from the known flows with full
+physics and up to 12 seconds.
+
+| Case | Change | Raised income | Largest gain | Largest loss |
+| --- | --- | ---: | ---: | ---: |
+| no choice | start or stop by an hour | 0 of 20 | | 1,724 |
+| no choice | 24 shortest runs and stops | 2 of 24 | 193 | 6,543 |
+| listed gates, shifted | start or stop by an hour | 0 of 9 | | 1,325 |
+| listed gates, shifted | 15 shortest runs and stops | 8 of 15 | 443 | 1,210 |
+
+Income is about 5.8 million, so the largest gain is 0.008%. The eight gains of
+the last row add up to 0.03%. The same plan dispatched twice under a time limit
+differed by 0.009%. Such a search would thus mostly follow the error of its own
+measurements, at about ten seconds for each change, and was not added.
+
+Planning again with the laws near the verified schedule did not help either.
+The planning model values the schedule's own plan within 0.1% of its verified
+income. But completing the new fractional solution lost more than the solution
+had gained, and the plans it gave earned 0.01 to 0.07% less. Far from the
+schedule, after about a hundred changed hours, the laws of the tunnels no longer
+hold and the model undervalued a plan by more than 80%.
