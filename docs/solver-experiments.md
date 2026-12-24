@@ -321,12 +321,12 @@ four cores:
 
 | Days | Gates | First verified (s) | Returned (s) | Objective |
 | --- | --- | ---: | ---: | ---: |
-| 14 | listed | 19.3 → 52.6 | 61.2 → 62.1 | 12,312,251 → 12,677,604 |
+| 14 | no choice | 19.3 → 52.6 | 61.2 → 62.1 | 12,312,251 → 12,677,604 |
 | 14 | adjustable | 19.8 → 38.2 | 61.7 → 63.0 | 11,890,116 → 12,653,918 |
-| 14 | no choice | 17.2 → 43.6 | 63.4 → 61.7 | 9,444,386 → 12,678,466 |
-| 7 | listed | 7.3 → 15.4 | 45.6 → 45.7 | 5,775,521 → 5,773,994 |
+| 14 | listed | 17.2 → 43.6 | 63.4 → 61.7 | 9,444,386 → 12,678,466 |
+| 7 | no choice | 7.3 → 15.4 | 45.6 → 45.7 | 5,775,521 → 5,773,994 |
 | 7 | adjustable | 6.9 → 22.8 | 45.5 → 46.4 | 5,771,950 → 5,775,042 |
-| 7 | no choice | 6.9 → 13.7 | 45.6 → 45.8 | 5,768,070 → 5,775,703 |
+| 7 | listed | 6.9 → 13.7 | 45.6 → 45.8 | 5,768,070 → 5,775,703 |
 
 The first schedule arrives later but is worth nearly as much as the final one.
 Applying the same objective to the later repairs after refinement was tried
