@@ -179,8 +179,6 @@ impl PreparedProblem<'_> {
         let mut current: Option<Schedule> = None;
         let mut best: Option<Schedule> = None;
         let mut last = None;
-        // Time steps and limit excess when no local change could restore it.
-        let mut unrestored: Option<(usize, f64)> = None;
         let outcome = (|| loop {
             deadline.check()?;
             let physics = mesh.as_ref().unwrap_or(self);
@@ -240,23 +238,6 @@ impl PreparedProblem<'_> {
                 || result.validation.pressure_balance > HEAD * tolerance
             {
                 return Ok(best.take().unwrap_or(result));
-            }
-            if restoring
-                && !result.validation.feasible
-                && result.solver_status == Some(nlp::SolverStatus::LocalInfeasibility)
-            {
-                // An excess caused by the time steps falls at least linearly
-                // with them. Halving steps leaves `2 e' − e` of any other
-                // excess, which no finer partition can remove.
-                let excess = result.validation.operating_limits;
-                let steps = problem.mesh.dt.len();
-                match unrestored {
-                    Some((before, _)) if steps < 2 * before => {}
-                    Some((_, before)) if 2. * excess - before > tolerance => {
-                        return Ok(best.take().unwrap_or(result));
-                    }
-                    _ => unrestored = Some((steps, excess)),
-                }
             }
             if !result.validation.feasible
                 && !restoring
@@ -442,17 +423,13 @@ impl PreparedProblem<'_> {
         let mut warm = None;
         let mut last = None;
         let mut best_feasible: Option<Schedule> = None;
-        let mut best_trial: Option<Schedule> = None;
         let mut started_verified = false;
         let mut started_lowest = false;
         loop {
             let mut budget = options.clone();
             budget.time_limit -= started.elapsed().as_secs_f64();
             if budget.time_limit <= 0. {
-                return best_feasible
-                    .or(best_trial)
-                    .or(last)
-                    .ok_or(Error::TimeLimit);
+                return best_feasible.or(last).ok_or(Error::TimeLimit);
             }
             deadline.check()?;
             let (result, verified) = self.dispatch_on_points(
@@ -470,19 +447,6 @@ impl PreparedProblem<'_> {
             {
                 best_feasible = Some(feasible);
             }
-            let tolerance = options.tolerance.max(PHYSICAL);
-            if result.validation.water_balance <= tolerance
-                && result.validation.pressure_balance <= HEAD * tolerance
-                && result.objective.is_finite()
-                && best_trial
-                    .as_ref()
-                    .is_none_or(|s| result.objective > s.objective)
-            {
-                // Keep a useful water plan for restoration if a later solve
-                // with added crossing observations is interrupted. Its physical
-                // validation remains unchanged; this does not accept the trial.
-                best_trial = Some(result.clone());
-            }
             if result.validation.feasible {
                 return Ok(match best_feasible {
                     Some(b) if b.objective > result.objective => b,
@@ -490,7 +454,7 @@ impl PreparedProblem<'_> {
                 });
             }
             if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
-                return Ok(best_feasible.or(best_trial).unwrap_or(result));
+                return Ok(best_feasible.unwrap_or(result));
             }
             // No small change of this water plan reduces its excess, and more
             // observations only add limits. Approach the limits from the other
@@ -517,7 +481,7 @@ impl PreparedProblem<'_> {
                 warm = Some(StartingPoint::from_schedule(self, verified)?);
                 started_verified = true;
             } else {
-                return Ok(best_feasible.or(best_trial).unwrap_or(result));
+                return Ok(best_feasible.unwrap_or(result));
             }
             last = Some(result);
         }
