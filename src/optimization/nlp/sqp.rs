@@ -50,9 +50,6 @@ use std::{
     time::Instant,
 };
 
-/// A bound this large stands for none.
-pub(super) const INF_BOUND: f64 = 1e19;
-
 /// A nearby knot of a piecewise-linear law: the discharge of a turbine table,
 /// or the head of a spillway rating.
 ///
@@ -127,17 +124,6 @@ impl NlpStructure {
             g_u: &mut g_u,
         }) {
             return Err(Error::Model("invalid nonlinear bounds".into()));
-        }
-        // Normalize large finite sentinels (>= 1e19) to true infinities.
-        for v in x_l.iter_mut().chain(g_l.iter_mut()) {
-            if *v <= -INF_BOUND {
-                *v = f64::NEG_INFINITY;
-            }
-        }
-        for v in x_u.iter_mut().chain(g_u.iter_mut()) {
-            if *v >= INF_BOUND {
-                *v = f64::INFINITY;
-            }
         }
         let is_eq: Vec<bool> = (0..m)
             .map(|i| {

@@ -15,7 +15,7 @@
 //! of what it can do, which is what a trust radius should mean. A variable
 //! without bounds, or with equal ones, keeps the unit of the model.
 
-use super::sqp::{DischargeKink, INF_BOUND, SqpProblem};
+use super::sqp::{DischargeKink, SqpProblem};
 use crate::{Error, numerics::accuracy::LINEAR};
 use pounce_nlp::tnlp::{
     BoundsInfo, IpoptCq, IpoptData, NlpInfo, Solution, SparsityRequest, StartingPoint, TNLP,
@@ -54,7 +54,7 @@ impl<'a, P: SqpProblem> Dimensionless<'a, P> {
             .iter()
             .zip(&x_u)
             .map(|(l, u)| u - l)
-            .map(|w| if w > LINEAR && w < INF_BOUND { w } else { 1. })
+            .map(|w| if w > LINEAR && w.is_finite() { w } else { 1. })
             .collect();
         let (mut x, mut zl, mut zu, mut lambda) =
             (vec![0.; n], vec![0.; n], vec![0.; n], vec![0.; m]);

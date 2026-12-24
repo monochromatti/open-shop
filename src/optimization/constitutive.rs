@@ -34,6 +34,9 @@ use pounce_nlp::tnlp::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+/// The base problem writes ±1e19 for an absent bound.
+const NO_BOUND: f64 = 1e19;
+
 /// Mean reservoir level over a hydraulic step, in metres.
 pub(crate) struct StorageHeadEquation {
     pub rule: crate::river::HeadRule,
@@ -1130,12 +1133,24 @@ impl TNLP for Nlp {
             b.g_l[m + k] = e.bounds.min;
             b.g_u[m + k] = e.bounds.max;
         }
-        self.base.get_bounds_info(BoundsInfo {
-            x_l: b.x_l,
-            x_u: b.x_u,
+        let ok = self.base.get_bounds_info(BoundsInfo {
+            x_l: &mut *b.x_l,
+            x_u: &mut *b.x_u,
             g_l: &mut b.g_l[..m],
             g_u: &mut b.g_u[..m],
-        })
+        });
+        // Scaling a row would turn the large number into an ordinary bound.
+        for v in b.x_l.iter_mut().chain(&mut *b.g_l) {
+            if *v <= -NO_BOUND {
+                *v = f64::NEG_INFINITY;
+            }
+        }
+        for v in b.x_u.iter_mut().chain(&mut *b.g_u) {
+            if *v >= NO_BOUND {
+                *v = f64::INFINITY;
+            }
+        }
+        ok
     }
     fn get_starting_point(&mut self, s: StartingPoint<'_>) -> bool {
         let m = self.base_info.m as usize;

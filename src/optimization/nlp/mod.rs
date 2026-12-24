@@ -384,7 +384,7 @@ pub(crate) fn solve(
 mod tests {
     use super::*;
     use oximo::prelude::*;
-    use pounce_nlp::tnlp::{SparsityRequest, TNLP};
+    use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, TNLP};
     use sqp::SqpProblem;
 
     #[test]
@@ -410,6 +410,26 @@ mod tests {
             let expected = if sense > 0. { 2. } else { 3. };
             assert!((release - expected).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn a_scaled_row_without_a_limit_stays_without_one() {
+        // Its slope of 1000 divides both limits of the row.
+        let m = Model::new("one-sided limit");
+        variable!(m, 0. <= x <= 1., initial = 0.5);
+        constraint!(m, 1000. * x + x.square() >= 1.);
+        objective!(m, Min, x);
+        let mut problem = prepare(&m, vec![]).unwrap();
+        let mut scaled = dimensionless::Dimensionless::new(&mut problem, None).unwrap();
+        let [mut x_l, mut x_u, mut g_l, mut g_u] = [[0.]; 4];
+        assert!(scaled.get_bounds_info(BoundsInfo {
+            x_l: &mut x_l,
+            x_u: &mut x_u,
+            g_l: &mut g_l,
+            g_u: &mut g_u,
+        }));
+        assert!(g_l[0].is_finite());
+        assert_eq!(g_u[0], f64::INFINITY);
     }
 
     #[test]
