@@ -7,8 +7,10 @@
 //! of `k` equations `c_B(x) = l_B` has `k` unknowns `x_B`, they are solved by
 //!
 //! ```text
-//! x_B ← x_B + (∂c_B/∂x_B)⁻¹ (l_B − c_B(x)).
+//! x_B ← x_B + (∂c_B/∂x_B)⁻¹ (l_B − c_B(x)),
 //! ```
+//!
+//! with derivatives at the current point (Newton's method).
 //!
 //! What then remains violated is an operating limit. Variables without an
 //! equation, such as the shortfall of a soft limit, keep their value unless a
@@ -17,11 +19,13 @@
 use super::{NlpStructure, SqpProblem};
 use crate::numerics::accuracy::LINEAR;
 use nalgebra::{DMatrix, DVector};
+use pounce_nlp::tnlp::SparsityRequest;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Largest number of iterations through all equations. Their derivatives come
-/// from a nearby point, so that few are needed.
-const MAX_SWEEPS: usize = 6;
+/// Largest number of iterations through all equations. Close to a solution
+/// each doubles the correct digits. Far from one, a flow that follows from a
+/// friction loss `r q |q|` approaches it by half the distance each time.
+const MAX_SWEEPS: usize = 30;
 
 /// Equations that together determine as many variables.
 struct Block {
@@ -122,18 +126,19 @@ impl Definitions {
         Self { groups, free }
     }
 
-    /// Solve for the variables that replay does not give, with the constraint
-    /// derivatives of a nearby point. `None` when a function has no finite
-    /// value there.
+    /// Solve for the variables that replay does not give. `jacobian` is a
+    /// buffer. `None` when a function has no finite value there.
     pub fn complete(
         &self,
         problem: &mut dyn SqpProblem,
         s: &NlpStructure,
-        jacobian: &[f64],
+        jacobian: &mut [f64],
         x: &mut [f64],
         g: &mut [f64],
     ) -> Option<()> {
         for _ in 0..MAX_SWEEPS {
+            let values = SparsityRequest::Values { values: jacobian };
+            problem.eval_jac_g(Some(x), true, values).then_some(())?;
             let mut change = 0_f64;
             for group in &self.groups {
                 problem.eval_rows(x, &group.rows, g).then_some(())?;

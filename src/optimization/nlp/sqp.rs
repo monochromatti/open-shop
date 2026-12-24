@@ -665,6 +665,8 @@ struct Derivatives {
 struct Trial {
     x: Vec<f64>,
     g: Vec<f64>,
+    /// Nonzeros of `∇c` while its replay is completed.
+    jac: Vec<f64>,
     physical: bool,
 }
 
@@ -742,10 +744,7 @@ pub(crate) fn solve<'a, 'f>(
         grad: vec![0.0; n],
         jac: vec![0.0; sqp.structure.jac_rows.len()],
     };
-    if !sqp.differentiate(&mut derivatives) {
-        return Ok(sqp.solution(SolverStatus::EvaluationError));
-    }
-    sqp.simulate_start(&derivatives);
+    sqp.simulate_start();
     let (mut d_l, mut d_u) = (vec![0.0; n], vec![0.0; n]);
     let max_iterations = options.max_iterations.max(0) as usize;
     let status = loop {
@@ -882,6 +881,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             trial: Trial {
                 x: vec![0.0; n],
                 g: vec![0.0; m],
+                jac: vec![0.0; structure.jac_rows.len()],
                 physical: false,
             },
             qp_solver: PiqpSolver::new(),
@@ -901,9 +901,9 @@ impl<'a, 'f> Sqp<'a, 'f> {
 
     /// Move the starting point to the trajectory that follows from its controls.
     /// A point without one stays, and the first step has to restore it.
-    fn simulate_start(&mut self, derivatives: &Derivatives) {
+    fn simulate_start(&mut self) {
         self.trial.x.copy_from_slice(&self.iterate.x);
-        if let Some(merit) = self.evaluate_trial(derivatives) {
+        if let Some(merit) = self.evaluate_trial() {
             self.move_to_trial(merit);
         }
         self.funnel = self.iterate.v_l1.max(1.);
@@ -979,7 +979,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
     /// The step obeys the pressure equation of a gate only to first order. A
     /// position that differs a little costs nothing, but a flow that differs
     /// moves water, so the position takes the error.
-    fn evaluate_trial(&mut self, derivatives: &Derivatives) -> Option<Merit> {
+    fn evaluate_trial(&mut self) -> Option<Merit> {
         let (trial, s) = (&mut self.trial, &self.structure);
         trial.physical = false;
         if let Some(replay) = self.replay.as_deref_mut() {
@@ -992,8 +992,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
             for (j, value) in replayed.states {
                 trial.x[j] = value;
             }
-            let (x, g) = (&mut trial.x, &mut trial.g);
-            definitions.complete(self.evaluator, s, &derivatives.jac, x, g)?;
+            let Trial { x, g, jac, .. } = trial;
+            definitions.complete(self.evaluator, s, jac, x, g)?;
         }
         let f = self.evaluator.eval_f(&trial.x, true);
         let f = f.filter(|f| f.is_finite())?;
@@ -1328,7 +1328,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             let rows = (0..elastic.binding.len()).filter(|&r| elastic.binding[r]);
             self.binding = rows.flat_map(|r| reduced.origins(r)).collect();
             let s = &sol.x[..reduced.n_red];
-            let s_inf = s.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            let s_inf = reduced.step_length(qp, s);
             let mut expanded = reduced.expand_and_recover_duals(
                 qp,
                 m,
@@ -1363,7 +1363,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             let d = &expanded.d[..self.structure.n];
             self.structure
                 .trial_step(&it.x, d, &self.knots, &mut self.trial.x);
-            let Some(merit) = self.evaluate_trial(derivatives) else {
+            let Some(merit) = self.evaluate_trial() else {
                 self.trust_radius = 0.25 * s_inf;
                 continue;
             };
@@ -1572,33 +1572,93 @@ mod tests {
         // Two tunnels from levels 3 and 2 meet at pressure h. Replay gives
         // only their total flow q, so h and both flows follow from three
         // coupled equations. The best q balances its value against q²/2.
-        let m = Model::new("merging tunnels");
-        variable!(m, 0.0 <= q <= 3.0, initial = 1.5);
-        variable!(m, 0.1 <= a <= 3.0, initial = 1.0);
-        variable!(m, 0.1 <= b <= 3.0, initial = 0.5);
-        variable!(m, 0.0 <= h <= 3.0, initial = 2.0);
-        constraint!(m, a + b == q);
-        constraint!(m, h + a.square() == 3.0);
-        constraint!(m, h + b.square() == 2.0);
-        objective!(m, Max, 2.0 * q - 0.5 * q.square());
-        let [iq, ia, ib, ih] = [q, a, b, h].map(|v| v.var_id().unwrap().index());
+        // The second start is far from the flows that q implies.
+        for [q0, a0, b0] in [[1.5, 1.0, 0.5], [3.0, 0.1, 0.1]] {
+            let m = Model::new("merging tunnels");
+            variable!(m, 0.0 <= q <= 3.0, initial = q0);
+            variable!(m, 0.1 <= a <= 3.0, initial = a0);
+            variable!(m, 0.1 <= b <= 3.0, initial = b0);
+            variable!(m, 0.0 <= h <= 3.0, initial = 2.0);
+            constraint!(m, a + b == q);
+            constraint!(m, h + a.square() == 3.0);
+            constraint!(m, h + b.square() == 2.0);
+            objective!(m, Max, 2.0 * q - 0.5 * q.square());
+            let [iq, ia, ib, ih] = [q, a, b, h].map(|v| v.var_id().unwrap().index());
+            let mut replay = |x: &[f64]| {
+                Some(Replayed {
+                    feasible: true,
+                    states: vec![(iq, x[iq])],
+                })
+            };
+            let point = solve_nlp(
+                prepare(&m, vec![]).unwrap(),
+                &SolveOptions {
+                    max_iterations: 10,
+                    ..Default::default()
+                },
+                0.,
+                Some(&mut replay),
+            )
+            .unwrap();
+            let [q, a, b, h] = [iq, ia, ib, ih].map(|i| point.x[i]);
+            assert!((q - 2.).abs() < 1e-3, "{q} {:?}", point.status);
+            assert!((a + b - q).abs() < 1e-7);
+            assert!((h + a * a - 3.).abs() < 1e-7 && (h + b * b - 2.).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn an_overfilled_pond_returns_to_its_limits_in_a_few_steps() {
+        // Each hour a flow of 1 moves 1000 times the volume of the pond.
+        // Starting with inflow only, it ends 4000 volumes above its limit.
+        let m = Model::new("small pond");
+        variable!(m, 0.2 <= inflow[t in 0..4_usize] <= 1.0);
+        variable!(m, 0.0 <= outflow[t in 0..4_usize] <= 1.0);
+        variable!(m, 0.0 <= volume[t in 0..4_usize] <= 1.0);
+        let mut value = 0.0 * inflow[0];
+        for (t, price) in [1.0, 3.0, 2.0, 4.0].into_iter().enumerate() {
+            for (variable, start) in [(inflow[t], 1.), (outflow[t], 0.), (volume[t], 1.)] {
+                m.set_initial(variable, start).unwrap();
+            }
+            let net = 1000.0 * inflow[t] - 1000.0 * outflow[t];
+            if t == 0 {
+                constraint!(m, volume[0] == 0.5 + net);
+            } else {
+                constraint!(m, volume[t] == volume[t - 1] + net);
+            }
+            value = value + price * outflow[t] - 2.5 * inflow[t];
+        }
+        objective!(m, Max, value);
+        let index =
+            |t: usize| [inflow[t], outflow[t], volume[t]].map(|v| v.var_id().unwrap().index());
+        let hours: Vec<_> = (0..4).map(index).collect();
         let mut replay = |x: &[f64]| {
-            Some(Replayed {
-                feasible: true,
-                states: vec![(iq, x[iq])],
-            })
+            let mut volume = 0.5;
+            let mut states = Vec::new();
+            for &[inflow, outflow, end] in &hours {
+                volume += 1000. * (x[inflow] - x[outflow]);
+                states.push((end, volume));
+            }
+            let feasible = states.iter().all(|(_, v)| (-1e-7..=1. + 1e-7).contains(v));
+            Some(Replayed { feasible, states })
         };
         let point = solve_nlp(
             prepare(&m, vec![]).unwrap(),
-            &SolveOptions::default(),
+            &SolveOptions {
+                max_iterations: 10,
+                ..Default::default()
+            },
             0.,
             Some(&mut replay),
         )
         .unwrap();
-        let [q, a, b, h] = [iq, ia, ib, ih].map(|i| point.x[i]);
-        assert!((q - 2.).abs() < 1e-3, "{q} {:?}", point.status);
-        assert!((a + b - q).abs() < 1e-7);
-        assert!((h + a * a - 3.).abs() < 1e-7 && (h + b * b - 2.).abs() < 1e-7);
+        // The pond holds next to nothing, so the inflow runs at its most
+        // where the price exceeds its cost, and at its least elsewhere.
+        for (&[inflow, outflow, _], best) in hours.iter().zip([0.2, 1., 0.2, 1.]) {
+            let [inflow, outflow] = [inflow, outflow].map(|i| point.x[i]);
+            assert!((inflow - best).abs() < 2e-3, "{inflow} {:?}", point.status);
+            assert!((outflow - best).abs() < 2e-3, "{outflow}");
+        }
     }
 
     #[test]

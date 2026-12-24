@@ -1556,7 +1556,8 @@ $
   c_i / (max_j abs(partial c_i slash partial x_j) (u_j - l_j)), quad
   m = max_(g,t) abs(p_t) P_g^max Delta_t.
 $ <eq:units-of-dispatch>
-A trust radius is then the share of its range by which any quantity may move.
+Within its limits, any quantity may then move by the trust radius as a share of its
+range.
 Income is not measured by its own largest derivative, which belongs to the
 water stored in the largest lake. That value exceeds the stake in any
 decision so much that real gains would look negligible.
@@ -1616,9 +1617,11 @@ determine a trajectory, which hydraulic replay computes. The remaining
 variables, such as power and the heads and flows at operating observations,
 follow from their own equations. We order these equations into blocks
 $c_B (x) = l_B$ with as many unknowns $x_B$ as equations and solve each by
-$ x_B <- x_B + ((partial c_B) / (partial x_B))^(-1) (l_B - c_B (x)). $
+$ x_B <- x_B + ((partial c_B) / (partial x_B))^(-1) (l_B - c_B (x)) $
+with derivatives at the current $x$, which is Newton's method.
 Most blocks are a single equation. Tunnels that meet at a junction form
-larger ones.
+larger ones. The controls of $x + d$ are first moved into their own limits, so
+that the simulation always describes something the operator can do.
 
 The starting point is simulated in the same way. Every point the solver
 compares is thus a physical trajectory. Its violation $v(x)$, the sum by which
@@ -1656,7 +1659,13 @@ convergence from any start, either to a point that satisfies the first-order
 conditions or to one where the violation is locally smallest. Their proof does
 not cover the simulation of each step.
 
-The radius starts at 1, the whole range of every quantity. It doubles when a
+The radius $Delta$ is a share of the distance that a quantity may have to cover.
+For a quantity that exceeds its limits by $e$ of its ranges we allow steps up to
+$Delta (1 + e)$. Such excesses are large. A pond that holds the flow of one
+minute ends a week with unequal inflow and outflow thousands of times its volume
+beyond its limits, although the water balance is linear and one step can restore
+it. The radius starts at 1, where every quantity can reach any value within its
+limits from wherever it starts. It doubles when a
 step at the radius realizes at least three quarters of the prediction, and
 shrinks to a quarter of the step after a rejection or below one quarter. If
 the limits cannot be restored from where an earning step left them, we return

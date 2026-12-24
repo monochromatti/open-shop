@@ -529,9 +529,7 @@ impl PreparedProblem<'_> {
             return Err(Error::TimeLimit);
         }
         let mut replay = |x: &[f64]| {
-            let schedule = variables
-                .replay(self, &controls, x, options.tolerance, deadline)
-                .ok()?;
+            let schedule = variables.replay(self, &controls, x, deadline).ok()?;
             let states = variables.states(self, &schedule);
             let feasible = schedule.validation.feasible
                 && (controls.river_on.is_empty()

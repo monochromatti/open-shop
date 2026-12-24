@@ -959,16 +959,25 @@ fn remaining_equalities(
     }
 }
 
-/// Box on the reduced step: the trust radius and the physical bounds. A bound
-/// that the current point exceeds is left out and becomes a row, whose slack
-/// can take up the excess. No step at all is thus always allowed.
+/// The distance that a retained variable may have to cover: its range, which
+/// is 1, and the excess over its limits. A pond that a wrong flow filled for a
+/// week can be thousands of ranges away. The value of an auxiliary variable is
+/// the distance to a knot of another variable, on either side.
+fn travel(qp: &QpProblem<'_>, j: usize) -> f64 {
+    if j < qp.n - qp.n_aux {
+        1. + qp.d_l[j].max(-qp.d_u[j]).max(0.)
+    } else {
+        2.
+    }
+}
+
+/// Box on the reduced step: a share `radius` of the distance that each variable
+/// may have to cover, and the physical bounds. A bound that the current point
+/// exceeds is left out and becomes a row, whose slack can take up the excess.
+/// No step at all is thus always allowed.
 fn step_box(qp: &QpProblem<'_>, retained_vars: &[usize], radius: f64) -> (Vec<f64>, Vec<f64>) {
     let limits = retained_vars.iter().map(|&j| {
-        let radius = if j < qp.n - qp.n_aux {
-            radius
-        } else {
-            2. * radius
-        };
+        let radius = radius * travel(qp, j);
         let (lo, hi) = (qp.d_l[j], qp.d_u[j]);
         (
             if lo <= 0. { lo.max(-radius) } else { -radius },
@@ -1258,6 +1267,14 @@ impl ReducedQp {
     /// Allow reduced steps up to `radius` only.
     pub(crate) fn limit_step(&mut self, qp: &QpProblem<'_>, radius: f64) {
         (self.s_l, self.s_u) = step_box(qp, &self.retained_vars, radius);
+    }
+
+    /// The smallest radius that allows the reduced step `s`.
+    pub(crate) fn step_length(&self, qp: &QpProblem<'_>, s: &[f64]) -> f64 {
+        let shares = self.retained_vars.iter().zip(s);
+        shares
+            .map(|(&j, s)| s.abs() / travel(qp, j))
+            .fold(0., f64::max)
     }
 
     /// Expand a reduced step `s` to `d = c + T s`.

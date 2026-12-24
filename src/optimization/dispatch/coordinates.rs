@@ -124,10 +124,9 @@ impl DispatchVariables {
         problem: &PreparedProblem<'_>,
         controls: &DiscreteControls,
         x: &[f64],
-        tolerance: f64,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
-        let controls = self.physical_controls(problem, controls, x, tolerance, deadline)?;
+        let controls = self.physical_controls(problem, controls, x, deadline)?;
         problem.reconstruct_before(&controls, deadline)
     }
 
@@ -136,22 +135,14 @@ impl DispatchVariables {
         problem: &PreparedProblem<'_>,
         controls: &DiscreteControls,
         x: &[f64],
-        tolerance: f64,
         deadline: Deadline,
     ) -> Result<crate::Controls, Error> {
         deadline.check()?;
         let (case, routing) = (problem.case(), &problem.routing);
         let layout = &problem.layout;
         let river_mesh = |r| layout.outlet(r).unwrap_or_else(|| layout.river_base());
-        // Project only solver-sized bound roundoff in the physical controls.
-        // Independent reconstruction then checks all equations and restrictions.
-        let roundoff_to_bounds = |x: f64, bounds: crate::Bounds, scale: f64| {
-            if x >= bounds.min - tolerance * scale && x <= bounds.max + tolerance * scale {
-                x.clamp(bounds.min, bounds.max)
-            } else {
-                x
-            }
-        };
+        // A control can always be chosen within its limits. What the solver may
+        // still exceed is a limit on what follows from the controls.
         let unit_flow: Vec<Vec<f64>> = self
             .flow
             .iter()
@@ -161,12 +152,10 @@ impl DispatchVariables {
                     .enumerate()
                     .map(|(t, i)| {
                         if controls.unit_on[g][layout.unit_flow(g).interval[t]] {
-                            roundoff_to_bounds(
-                                self.unit_flow_scale[g] * x[i.index()],
-                                problem.data.operating.units[g][layout.unit_flow(g).interval[t]]
-                                    .flow,
-                                self.unit_flow_scale[g],
-                            )
+                            let limits = problem.data.operating.units[g]
+                                [layout.unit_flow(g).interval[t]]
+                                .flow;
+                            (self.unit_flow_scale[g] * x[i.index()]).clamp(limits.min, limits.max)
                         } else {
                             0.
                         }
@@ -203,11 +192,8 @@ impl DispatchVariables {
                 .iter()
                 .enumerate()
                 .map(|(t, cells)| {
-                    roundoff_to_bounds(
-                        x[self.river_opening[k][cells.start].index()],
-                        problem.data.operating.river_gate[river][t],
-                        1.,
-                    )
+                    let limits = problem.data.operating.river_gate[river][t];
+                    x[self.river_opening[k][cells.start].index()].clamp(limits.min, limits.max)
                 })
                 .collect();
         }
@@ -256,8 +242,7 @@ impl DispatchVariables {
         let (case, routing) = (problem.case(), &problem.routing);
         let layout = &problem.layout;
         let river_mesh = |r| layout.outlet(r).unwrap_or_else(|| layout.river_base());
-        let physical_controls =
-            self.physical_controls(problem, controls, x, tolerance, deadline)?;
+        let physical_controls = self.physical_controls(problem, controls, x, deadline)?;
         // The hydraulic reconstruction needs controls, not the optimizer's
         // storage/flow trajectory. Materialize the latter only when the
         // reconstruction fails, as a point from which restoration may resume.
