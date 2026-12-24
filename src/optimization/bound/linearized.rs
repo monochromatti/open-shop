@@ -1,4 +1,5 @@
-//! Tunnel laws near a simulated trajectory, for the completion of a plan.
+//! Tunnel and unit laws near a simulated trajectory, for the completion of a
+//! plan.
 //!
 //! The rows of the master must hold for every schedule, so they allow a range
 //! of tunnel flows at given levels. A plan chosen in that range can count on
@@ -36,6 +37,17 @@
 //! The opening `b` of an adjustable gate follows from the plan's flow and heads,
 //! `R(b) = D / (q|q|)`.
 //!
+//! The master also overstates the power of a unit, most of all at partial load.
+//! At the simulated head `n°` power is a curve in the discharge alone. While
+//! the unit runs, it is at most the upper concave envelope of that curve,
+//! moved by the changes of the heads:
+//!
+//! ```text
+//!   P ≤ s q + c on + ∂P/∂n (Δh_source − Δh_outlet) + M (1 − on)
+//! ```
+//!
+//! for every line `s q + c` of the envelope. `M` exceeds the head term.
+//!
 //! The rows are approximate. They guide the choice of a plan and never enter
 //! the bound.
 
@@ -45,7 +57,7 @@ use super::{
     hydraulics::Network,
 };
 use crate::{
-    Bounds, Error, PreparedProblem, Schedule, ScheduleCase, StorageCurve,
+    Bounds, Error, PreparedProblem, Schedule, ScheduleCase, StorageCurve, UnitMode,
     hydraulics::physics::mouth_drive,
     numerics::{accuracy::SHARE, time_grid::TimeDiscretization},
     operation::data::opening_at,
@@ -107,14 +119,15 @@ struct Drive {
     largest: f64,
 }
 
-/// The laws of all open gate positions, with the columns of the master in them.
-pub(super) struct TunnelLaws<'p> {
+/// The laws of all open gate positions and generating units, with the columns of the master in them.
+pub(super) struct LocalLaws<'p> {
     problem: &'p PreparedProblem<'p>,
     /// Reachable heads by hydraulic step and node.
     heads: &'p [Vec<Bounds>],
     /// Mean volume by reservoir and hydraulic step.
     volume: Vec<Vec<LinearTerms<'static>>>,
     passages: Vec<Passage>,
+    machines: Vec<Machine>,
     /// Number of columns in the master.
     columns: usize,
 }
@@ -134,6 +147,71 @@ struct Passage {
     reach: f64,
 }
 
+/// A generating unit over one hydraulic step.
+struct Machine {
+    unit: usize,
+    t: usize,
+    flow: LinearTerms<'static>,
+    power: LinearTerms<'static>,
+    on: LinearTerms<'static>,
+}
+
+/// Discharges at which a unit's power is evaluated, less one.
+const FLOWS: usize = 16;
+
+/// `P = slope q + constant` over a part of the discharge range.
+struct Line {
+    slope: f64,
+    constant: f64,
+    /// Middle of that part.
+    middle: f64,
+}
+
+/// The points of a curve on its upper concave envelope. The abscissas do not
+/// decrease.
+fn upper_envelope(curve: impl Iterator<Item = (f64, f64)>) -> Vec<(f64, f64)> {
+    let mut hull: Vec<(f64, f64)> = Vec::new();
+    for c in curve {
+        while let Some(&b) = hull.last() {
+            let keep = match hull.len().checked_sub(2) {
+                // `b` lies above the line from the point before it to `c`.
+                Some(k) => {
+                    let a = hull[k];
+                    (b.1 - a.1) * (c.0 - a.0) > (c.1 - a.1) * (b.0 - a.0)
+                }
+                None => b.0 < c.0,
+            };
+            if keep {
+                break;
+            }
+            hull.pop();
+        }
+        hull.push(c);
+    }
+    hull
+}
+
+/// The lines through neighbouring points, or a level one through a single point.
+fn lines(points: &[(f64, f64)]) -> Vec<Line> {
+    if let &[(q, p)] = points {
+        return vec![Line {
+            slope: 0.,
+            constant: p,
+            middle: q,
+        }];
+    }
+    let line = |ends: &[(f64, f64)]| {
+        let ((q0, p0), (q1, p1)) = (ends[0], ends[1]);
+        let slope = (p1 - p0) / (q1 - q0);
+        Line {
+            slope,
+            constant: p0 - slope * q0,
+            middle: 0.5 * (q0 + q1),
+        }
+    };
+    points.windows(2).map(line).collect()
+}
+
 /// The flow at which the loss `R q|q|` equals `drive`.
 fn flow_at(resistance: f64, drive: f64) -> f64 {
     drive.signum() * (drive.abs() / resistance).sqrt()
@@ -151,7 +229,7 @@ fn tangent(level: &StorageCurve, h: f64, range: Bounds) -> (f64, f64) {
     (v, level.mean_data(v, v).gradient.iter().sum())
 }
 
-impl<'p> TunnelLaws<'p> {
+impl<'p> LocalLaws<'p> {
     pub fn new(
         problem: &'p PreparedProblem<'p>,
         model: &Model,
@@ -189,7 +267,25 @@ impl<'p> TunnelLaws<'p> {
                 }
             }
         }
+        let mut machines = Vec::new();
+        for (g, unit) in problem.case().system.units.iter().enumerate() {
+            if unit.mode != UnitMode::Generate {
+                continue;
+            }
+            for (t, &j) in problem.mesh.interval.iter().enumerate() {
+                if problem.data.operating.units[g][j].flow.max > 0. {
+                    machines.push(Machine {
+                        unit: g,
+                        t,
+                        flow: terms(network.flow[g][t])?,
+                        power: terms(network.power[g][t])?,
+                        on: terms(network.unit_on[g][j])?,
+                    });
+                }
+            }
+        }
         Some(Self {
+            machines,
             problem,
             heads,
             volume,
@@ -231,11 +327,61 @@ impl<'p> TunnelLaws<'p> {
                 });
             }
         }
+        let plant = |g: usize| trajectory.time.plant(problem.data.topology.unit_plants[g]);
+        let net_head = self.step_means(&trajectory.unit_head, plant)?;
+        let flow = self.step_means(&trajectory.unit_flow, |g| trajectory.time.unit_flow(g))?;
+        for machine in &self.machines {
+            let (g, t) = (machine.unit, machine.t);
+            rows.extend(self.power_rows(machine, flow[g][t], net_head[g][t], &head));
+        }
         Ok(Linearization {
             columns: self.junction_changes(&head),
             rows,
             case: problem.case(),
             throttled,
+        })
+    }
+
+    /// The planes above the power of one unit near a simulated discharge and
+    /// net head.
+    fn power_rows<'a>(
+        &'a self,
+        machine: &'a Machine,
+        flow: f64,
+        net_head: f64,
+        head: &'a [Vec<f64>],
+    ) -> impl Iterator<Item = Row> + 'a {
+        let (g, t) = (machine.unit, machine.t);
+        let unit = &self.problem.case().system.units[g];
+        let limits = &self.problem.data.operating.units[g][self.problem.mesh.interval[t]];
+        // The head before the loss in the unit's own waterway.
+        let gross = net_head + unit.loss_factor * flow * flow;
+        let power = move |q: f64, gross: f64| {
+            unit.trial_power(q, (gross - unit.loss_factor * q * q).max(0.))
+        };
+        let (range, most) = (limits.flow, limits.power.max);
+        let curve = (0..=FLOWS).map(|i| {
+            let q = range.min + (range.max - range.min) * i as f64 / FLOWS as f64;
+            (q, power(q, gross).min(most))
+        });
+        let step = SHARE * SHARE * gross.abs().max(1.);
+        let (a, b) = self.problem.data.topology.unit_nodes[g];
+        lines(&upper_envelope(curve)).into_iter().map(move |line| {
+            let rise = power(line.middle, gross + step) - power(line.middle, gross - step);
+            let by_head = (rise / (2. * step)).max(0.);
+            let mut change = Row::zero();
+            let mut largest = 0.;
+            for (n, sign) in [(a, 1.), (b, -1.)] {
+                let (h, reachable) = (head[n][t], self.heads[t][n]);
+                self.add_head_change(&mut change, -sign * by_head, n, t, h);
+                largest += by_head * (reachable.max - h).abs().max((h - reachable.min).abs());
+            }
+            change.add_change(1., &machine.power, 0.);
+            change.add_change(-line.slope, &machine.flow, 0.);
+            change.add_change(largest - line.constant, &machine.on, 0.);
+            let mut row = change.at_most(1.);
+            row.upper += largest;
+            row
         })
     }
 
@@ -331,6 +477,36 @@ mod tests {
         }
         let at_rest = mean_slope(resistance, 0., reach);
         assert!((at_rest - resistance * reach).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_envelope_lies_above_the_curve_and_touches_it() {
+        // Zero at rest, a dip, a best point and a fall beyond it.
+        let curve = [
+            (0., 0.),
+            (1., 0.2),
+            (2., 1.5),
+            (3., 2.),
+            (4., 2.2),
+            (5., 2.1),
+        ];
+        let lines = lines(&upper_envelope(curve.into_iter()));
+        let above = |q: f64| {
+            let values = lines.iter().map(|l| l.slope * q + l.constant);
+            values.fold(f64::INFINITY, f64::min)
+        };
+        for (q, p) in curve {
+            assert!(above(q) >= p - 1e-12);
+        }
+        assert!((above(3.) - 2.).abs() < 1e-12);
+        assert!((above(1.) - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_fixed_discharge_has_one_power() {
+        let lines = lines(&upper_envelope([(7., 3.); 4].into_iter()));
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].slope, lines[0].constant), (0., 3.));
     }
 
     #[test]

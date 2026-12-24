@@ -59,7 +59,7 @@ const CUT_ROUNDS: usize = 4;
 /// Value of a plan's verified schedule in currency.
 pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
 
-/// Tunnel laws near the simulated trajectory of a plan.
+/// Tunnel and unit laws near the simulated trajectory of a plan.
 pub(super) type Laws<'a> = dyn Fn(&Candidate) -> Option<Linearization<'a>> + Sync + 'a;
 
 /// A continuous master and its solution.

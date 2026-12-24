@@ -9,9 +9,10 @@
 //!   solve   the continuous master again for flows and storage
 //! ```
 //!
-//! The master allows a range of tunnel flows at given levels. The plan must not
-//! choose among them, so first add the laws of the tunnels near a simulation of
-//! the plan next to the starting point (linearized.rs).
+//! The master allows a range of tunnel flows at given levels and overstates
+//! power at partial load. The plan must not count on either, so first add the
+//! laws of the tunnels and units near a simulation of the plan next to the
+//! starting point (linearized.rs).
 //!
 //! A decision without room for its nearest value takes the other one. The
 //! ranges follow from one row at a time, so the rows together can still be

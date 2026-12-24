@@ -1449,8 +1449,23 @@ widest and narrowest openings then give
 $ sigma r(R_min) >= -M (1 - w), quad sigma r(R_max) <= M (1 - w). $
 
 The plan thus chooses the flow through an adjustable gate, and the opening $b$
-follows from $R(b) = D \/ (Q abs(Q))$. These rows are approximate. They guide
-the completion of a plan only and never enter the bound.
+follows from $R(b) = D \/ (Q abs(Q))$.
+
+The program also overstates the power of a unit, most of all at partial load.
+At the simulated heads the power is a curve $P(q)$ in the discharge alone. We
+bound it by the lines $s q + c$ of its upper concave envelope over the
+operating range, and move them with the net head $n$,
+
+$ P <= s q + c u + (partial P) / (partial n) (Delta h_"source" - Delta h_"outlet")
+  + M (1 - u), $
+
+where $Delta h$ are the changes from the simulated heads and $u = 1$ while the
+unit runs. Here $M$ exceeds the head term, so the rows do not limit the heads
+while the unit rests. A running unit pays for the head that its own flow and
+that of its neighbours remove.
+
+The rows for tunnels and units are approximate. They guide the completion of a
+plan only and never enter the bound.
 
 To complete a plan we fix the decisions in turn,
 those closest to a whole value first, and tighten the ranges after each. A

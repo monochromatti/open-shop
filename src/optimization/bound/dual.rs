@@ -105,7 +105,7 @@ impl Row {
         self.terms.iter().map(|&(j, a)| a * point[j]).sum::<f64>() - self.upper
     }
 
-    /// Give each column a single term.
+    /// Give each column a single term, and none where it has no effect.
     fn merge(&mut self) {
         self.terms.sort_unstable_by_key(|&(j, _)| j);
         self.terms.dedup_by(|next, kept| {
@@ -115,6 +115,7 @@ impl Row {
             }
             same
         });
+        self.terms.retain(|&(_, a)| a != 0.);
     }
 
     /// Add `factor (expression − reference)` to the terms.

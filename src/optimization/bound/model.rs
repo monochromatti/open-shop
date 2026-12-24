@@ -1,7 +1,7 @@
 //! Full-grid master and spatial refinement. Objective values are in
 //! currency outside this module and scaled currency inside SCIP.
 use super::{
-    Candidate, Relaxation, Search, gates::Gates, hydraulics, linearized::TunnelLaws, relative_gap,
+    Candidate, Relaxation, Search, gates::Gates, hydraulics, linearized::LocalLaws, relative_gap,
 };
 use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
 use crate::optimization::{commitment, master::Master};
@@ -206,10 +206,10 @@ impl PreparedProblem<'_> {
         };
         add(energy.initial());
         let deadline = Deadline::after(started, allowance.as_secs_f64());
-        let tunnels = TunnelLaws::new(self, &model, &network, &gates, &domains);
+        let local = LocalLaws::new(self, &model, &network, &gates, &domains);
         let laws = |plan: &Candidate| {
             let trajectory = self.reconstruct_before(&plan.controls, deadline);
-            tunnels.as_ref()?.near(&trajectory.ok()?).ok()
+            local.as_ref()?.near(&trajectory.ok()?).ok()
         };
         // 2. Dual bound. Cold search needs integral controls. With a verified
         // objective, a continuous dual alone may already establish the gap.
