@@ -12,7 +12,7 @@
 //! The search is that of `optimization::bound`, on the operating grid.
 //! Each step is recorded with its elapsed time in a `SolveReport`.
 
-use crate::optimization::bound::Candidate;
+use crate::optimization::bound::{Candidate, Search};
 use crate::{
     Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, SolverStatus,
     deadline::Deadline,
@@ -77,13 +77,21 @@ impl Trial {
 }
 
 /// Events recorded while solving.
-struct Trace {
+pub(super) struct Trace {
     started: Instant,
     events: Vec<SearchEvent>,
     first_verified: Option<Duration>,
 }
 
 impl Trace {
+    pub(super) fn new(started: Instant) -> Self {
+        Self {
+            started,
+            events: vec![],
+            first_verified: None,
+        }
+    }
+
     fn record(&mut self, step: SearchStep) {
         let elapsed = self.started.elapsed();
         if let SearchStep::WarmStart(Some(trial))
@@ -99,7 +107,7 @@ impl Trace {
 }
 
 /// Warm start and initial plan finish by this share of the allowance.
-const INITIALIZATION_SHARE: f64 = 0.5;
+pub(super) const INITIALIZATION_SHARE: f64 = 0.5;
 
 impl PreparedProblem<'_> {
     pub(crate) fn solve_schedule(
@@ -109,11 +117,7 @@ impl PreparedProblem<'_> {
         initial_mesh: Option<(&ScheduleTime, usize)>,
     ) -> Result<SolveReport, Error> {
         options.validate()?;
-        let mut trace = Trace {
-            started: Instant::now(),
-            events: Vec::new(),
-            first_verified: None,
-        };
+        let mut trace = Trace::new(Instant::now());
         let schedule = self.search_schedule(options, initial, initial_mesh, &mut trace)?;
         Ok(SolveReport {
             schedule,
@@ -160,7 +164,10 @@ impl PreparedProblem<'_> {
             None
         };
 
-        if let Some(plan) = self.search_plans_adaptively(best.as_ref(), options, trace, deadline)?
+        let search = best.as_ref().map_or(Search::Cold, |plan| {
+            Search::Improve(plan, crate::BoundScope::Case)
+        });
+        if let Some(plan) = self.search_plans_adaptively(search, options, trace, deadline)?
             && best.as_ref().is_none_or(|b| plan.objective > b.objective)
         {
             best = Some(plan);
@@ -225,11 +232,11 @@ impl PreparedProblem<'_> {
     }
 
     /// Search the plans of the case, each dispatched on its own adaptive time
-    /// steps. Returns the best verified schedule. `known` sets the value to
-    /// exceed. A gap finer than the time steps can resolve is not sought.
-    fn search_plans_adaptively(
+    /// steps. Returns the best verified schedule. A gap finer than the time
+    /// steps can resolve is not sought.
+    pub(super) fn search_plans_adaptively(
         &self,
-        known: Option<&Schedule>,
+        search: Search<'_>,
         options: &SolveOptions,
         trace: &mut Trace,
         deadline: Deadline,
@@ -272,9 +279,7 @@ impl PreparedProblem<'_> {
             value
         };
         match self.solve_relaxation(
-            known.map_or(crate::optimization::bound::Search::Cold, |plan| {
-                crate::optimization::bound::Search::Improve(plan, crate::BoundScope::Case)
-            }),
+            search,
             Duration::from_secs_f64(seconds),
             options.time_accuracy.relative_objective,
             &dispatch,

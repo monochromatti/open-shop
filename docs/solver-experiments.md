@@ -68,36 +68,49 @@ Both fixed-cascade checks rejected the requested gap. The weekly plan
 missed it and the fortnight had no verified incumbent. These results
 do not limit the separate ordinary solve below.
 
-## Ordinary search compared with main
+## Comparison with the previous search
 
-We built `examples/schedule.rs` from a clean archive of main at
-`1cf5feb` and from the milestone using the same toolchain, native
-libraries and profile. Each column gives elapsed seconds and the returned
-objective. A dash means no verified schedule was returned.
+The previous version (commit `027d57c`) proposed on/off plans with a linear
+model and dispatched them one after another. Both versions were built with the
+same toolchain and profile and ran one at a time on four cores, on the same
+input files.
 
-| Case | Allowance (s) | Main (s) | Main value | Milestone (s) | Milestone value |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Tokke–Vinje 168 h | 30 | 30.26 | 5,726,763 | 30.39 | 5,729,571 |
-| Fixed cascade 168 h | 15 | 3.84 | — | 6.93 | 435,532 |
-| Fixed cascade 336 h | 15 | 3.99 | — | 8.56 | 751,905 |
-| Distributed cascade 168 h | 15 | 15.19 | — | 15.10 | 356,144 |
-| Distributed cascade 336 h | 15 | 15.12 | — | 13.65 | 616,406 |
-| Tokke–Vinje 24 h, first pair | 10 | 10.04 | 691,661 | 10.05 | — |
-| Tokke–Vinje 24 h, isolated repeat | 10 | 9.67 | 677,466 | 7.93 | 713,467 |
+`examples/schedule.rs`, income of the returned verified schedule. A dash means
+that no verified schedule was returned.
 
-The first daily candidate run overlapped the test build and returned an
-infeasible trajectory. We discarded its objective. Running both builds
-again without concurrent work produced feasible schedules. The ordinary
-search remains sensitive to short allowances.
+| Case | Allowance (s) | Previous | Now | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Tokke–Vinje, 7 days, previous import | 45 | 5,930,290 | 5,992,333 | +1.0% |
+| Tokke–Vinje, 7 days | 45 | 4,448,779 | 5,775,273 | +30% |
+| The same, listed gate positions | 45 | 3,832,320 | 5,776,254 | +51% |
+| Tokke–Vinje, 14 days | 60 | 8,085,098 | 12,682,606 | +57% |
+| The same, listed gate positions | 60 | — | 12,678,317 | |
+| Two joined lakes, 7 days | 15 | 442,519 | 445,215 | +0.6% |
+| One lake with a tunnel and four units, 7 days | 15 | 446,858 | 450,008 | +0.7% |
+| Adjustable gates, 7 days | 15 | 536,608 | 547,110 | +2.0% |
+| Cascade with fixed delay, 7 days | 15 | 435,533 | 435,486 | −0.01% |
+| Cascade with spread-out delay, 7 days | 15 | 417,808 | 417,807 | 0.00% |
 
-The comparison records when a verified schedule becomes available to
-the caller. To isolate earlier internal acceptance we also ran temporary
-instrumentation during development. In a 30 s release-profile trial,
-main first verified the original week at 14.63 s and returned at 30.21 s.
-An intermediate development revision first verified the fixed week at
-2.06 s and the fortnight at 2.00 s, returning at 12.70 and 12.74 s.
-These instrumented times belong to different builds and are excluded
-from the paired comparison above.
+The first row uses the file from the previous importer. The other Tokke–Vinje
+files include spillways, bypasses, transfer costs and nominal efficiency
+curves. The previous search returned poor schedules for them.
+
+The previous search stopped by itself after 2 to 11 seconds on the five synthetic
+cases. The present one continues until the bound proves 0.1% or the time is up.
+
+`examples/check_gap.rs` with a target of 0.1%, verified gap to the upper bound:
+
+| Case | Allowance (s) | Previous | Now |
+| --- | ---: | ---: | ---: |
+| Tokke–Vinje, 7 days | 45 | — | 1.06% |
+| Two joined lakes, 7 days | 15 | 5.77% | 1.07% |
+| One lake with a tunnel and four units, 7 days | 15 | 28.1% | 0.59% |
+| Three lakes joined by rivers, 7 days | 15 | 4.81% | 0.43% |
+| Adjustable gates, 7 days | 15 | 5.36% | 1.34% |
+| Cascade with fixed delay, 7 days | 15 | 8.44% | 5.20% |
+| Cascade with spread-out delay, 7 days | 15 | 17.3% | 14.7% |
+
+The two delayed cascades still have loose bounds.
 
 ## Numerical design decisions
 

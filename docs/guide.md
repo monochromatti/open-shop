@@ -287,16 +287,19 @@ these commands without historical targets, then releases the shared-command
 constraints as time permits. Only plans that pass reconstruction and finer
 replay can be used with a bound.
 
+A bound holds only for the time steps on which it was computed, and a plan can
+need finer steps than the case. Without a plan, the search therefore first finds
+one verified schedule, within half of the allowance. Its time steps become the
+common grid for the search and the bound.
+
 One search tree decides unit states, listed gate positions and river
 operating states, and dispatches each plan it finds. An existing plan sets
 the value to exceed. Adjustable gates need no decision of their own: the
 search chooses their discharge, and the opening follows from the discharge
 and the levels. Dispatch then optimizes the opening held in each interval.
 
-If the relaxed controls fail verification and time remains, continuous
-dispatch can restore feasibility and then optimize revenue with those discrete
-decisions. The upper bound still covers all permitted commitments. A failure
-to find a plan within the allowance does not establish infeasibility.
+The upper bound covers all permitted commitments, whichever plans were tried. A
+failure to find a plan within the allowance does not establish infeasibility.
 
 The gap is numerical and applies only to the finite common grid.
 A loose upper bound alone says little about actual lost revenue.

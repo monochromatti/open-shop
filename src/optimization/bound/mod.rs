@@ -47,6 +47,8 @@ use serde::{Deserialize, Serialize};
 /// request can discard the primal solution, including any gate decisions.
 pub(crate) enum Search<'a> {
     Cold,
+    /// Stop at the first verified plan. The bound may be loose.
+    First,
     Improve(&'a Schedule, BoundScope),
     Bound(&'a Schedule, BoundScope),
     /// Optional second pass on the same case grid, with its existing upper bound.
@@ -61,7 +63,7 @@ impl Search<'_> {
     /// the bound is restricted to the schedule's unit commitment.
     fn reference(&self) -> Result<(Option<f64>, Option<Commitment>), Error> {
         Ok(match *self {
-            Search::Cold => (None, None),
+            Search::Cold | Search::First => (None, None),
             Search::Tighten(plan, _) => (Some(plan.objective), None),
             Search::Improve(plan, scope) | Search::Bound(plan, scope) => (
                 Some(plan.objective),

@@ -659,3 +659,33 @@ fn no_commitment_exceeds_the_reported_bound() {
         assert!(value >= best - gap * best, "{value} against {best}");
     }
 }
+
+#[test]
+fn a_plan_with_finer_steps_than_the_case_is_bounded_on_its_own_steps() {
+    let case: ScheduleCase =
+        serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
+    // A thousandth of the default errors needs steps that the case lacks.
+    let default = TimeAccuracy::default();
+    let options = SolveOptions {
+        time_limit: 3.,
+        time_accuracy: TimeAccuracy {
+            absolute_storage: 1e-3 * default.absolute_storage,
+            relative_storage: 1e-3 * default.relative_storage,
+            level: 1e-3 * default.level,
+            relative_objective: 1e-3 * default.relative_objective,
+        },
+        ..Default::default()
+    };
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let report = problem.bounded_report(&options, 0.).unwrap();
+    let BoundedOutcome::Verified(result) = report.outcome else {
+        panic!("no verified schedule: {:?}", report.timings);
+    };
+    assert!(result.schedule.grid.len() > case.grid.len());
+    assert_eq!(result.schedule.grid, result.bound.hydraulic_grid);
+    assert!(result.bound.upper_bound >= result.schedule.objective);
+    let (fine, error) = problem
+        .validate_replay(&result.schedule, &options.time_accuracy)
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+}

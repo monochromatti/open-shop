@@ -238,8 +238,13 @@ impl Dispatcher {
         }
     }
 
+    /// Whether a plan gave a verified schedule.
+    pub fn found(&self) -> bool {
+        self.best.is_finite()
+    }
+
     /// Wait for every submitted plan.
-    fn finish(&mut self) -> Result<(), Error> {
+    pub fn finish(&mut self) -> Result<(), Error> {
         while self.pending > 0 {
             let value = self
                 .reply

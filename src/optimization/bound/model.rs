@@ -187,7 +187,8 @@ impl PreparedProblem<'_> {
         );
         let domains = network.reachable_heads(self)?;
         master.power_envelopes(self, &model, &domains, &storage_domains);
-        let tree = matches!(search, Search::Cold | Search::Improve(..));
+        let first = matches!(search, Search::First);
+        let tree = first || matches!(search, Search::Cold | Search::Improve(..));
         let mut gates = Gates::new(self, &model, &master, &generation.operating.on, &domains)?;
         let energy = network.conserve_energy(self, &model, &master, &mut gates, &domains)?;
         network.force_spill(self, &model);
@@ -265,6 +266,13 @@ impl PreparedProblem<'_> {
                 let Some(bound) = bound else {
                     break;
                 };
+                if first {
+                    // Try the next plan only if this one gives no schedule.
+                    dispatcher.finish()?;
+                    if dispatcher.found() {
+                        return Ok(Some(bound));
+                    }
+                }
                 let allowed = budget(max_relative_gap, feasible.unwrap_or(bound));
                 let rows = energy.violated(|v| solution.point[v.index()], allowed);
                 if feasible.is_none_or(|value| bound >= value) {
@@ -279,6 +287,9 @@ impl PreparedProblem<'_> {
             }
             if !tree {
                 return Ok(None);
+            }
+            if first {
+                return Err(Error::NoSolution("no plan gave a schedule".into()));
             }
             if let Some(start) = waiting {
                 dispatcher.queue(start);
