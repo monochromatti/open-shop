@@ -1680,7 +1680,8 @@ the smallest change that obeys them. Since the laws are linearized anew at each
 point, every such step leaves a violation of the order of the previous one
 squared, and one or two suffice. A time limit also starts the landing, while
 there is time for it. When finer time steps move the limits of a dispatched
-schedule slightly, the solve lands without earning first.
+schedule slightly, or replay finds a violated limit that the program did not
+contain, the next solve lands without earning first.
 
 If a point satisfies every constraint but replay finds a violated limit, the
 program lacks an operating observation at that crossing. We return the point

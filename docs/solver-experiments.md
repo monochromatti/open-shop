@@ -357,3 +357,61 @@ The three plans still without a schedule reached the time limit, two of them
 within six seconds of their start. Unchanged code ran up to a
 quarter slower in the later run, so times differ by that much without cause.
 Compare versions by alternating runs on the same saved plans.
+
+## Does the result depend on settings or on the start?
+
+Each internal constant of the dispatch was multiplied and divided by four, on
+three saved seven-day plans with 20 seconds each: the weight of the proximal
+term, the price of a violation, the time kept for landing, the accepted share
+of the predicted gain, the accuracy of the quadratic programs, the first trust
+radius, its contraction, the margin for nearby limits and the first bound on
+the violation. Every plan still gave a verified schedule. Income changed by
+−0.043% to +0.018%. In the previous solver a quarter of the first radius cost
+5.9% on one plan, and four times that radius left another without a schedule.
+
+The same plans were then started from other flows: every running unit at its
+lowest, middle or highest. The violation at such a start is up to 800,000
+times the range of a quantity, mostly in small ponds. At first none of nine
+seven-day runs reached a schedule. They do since the trust radius is a share of
+the distance to cover, simulated points are completed by Newton's method, and
+controls stay within their limits. Difference in income from the planner's own
+start, after 30 seconds (7 days) and 60 seconds (14 days, against 45 seconds
+for the planner's start):
+
+| Days | Case | Lowest | Middle | Highest |
+| --- | --- | ---: | ---: | ---: |
+| 7 | no choice | 0.00% | +0.02% | −0.46% |
+| 7 | listed gates | −0.04% | −0.02% | −0.02% |
+| 7 | no choice, shifted | −0.04% | −0.01% | −0.01% |
+| 14 | no choice | −0.06% | | +0.01% |
+| 14 | listed gates | | −0.01% | |
+
+The run with −0.46% found its first schedule after 28.6 of 30 seconds. With 60
+seconds it ends 0.01% below.
+
+Eight synthetic weeks with delayed rivers, tunnels and tables kept or slightly
+raised their income within 15 seconds. With flexible gates (`flex-168`), 1 of
+39 plans ended without a schedule instead of 23 of 27.
+
+## What could better on/off decisions still earn?
+
+The reported gap to the upper bound is about 0.9% on Tokke–Vinje. To see how
+much of it is due to on/off decisions, every unit was allowed to run at any
+fraction of an hour: no least flow, the best efficiency below the best point
+and no start costs. Dispatch then needs no discrete decision.
+
+| Days | Bound of this case | Verified income | Difference |
+| --- | ---: | ---: | ---: |
+| 7 | 5,859,867 | 5,814,142 | 0.79% |
+| 14 | 12,854,321 | 12,762,439 | 0.72% |
+
+The bound is thus 0.7 to 0.8% above it without any discrete decision, because
+its physics is simplified. If it is as loose for the real cases, better on/off
+decisions could add about 0.14% over seven and 0.18% over fourteen days. This
+is an estimate, not a bound. Start costs alone are 0.40% of the weekly income.
+
+Prices from the multipliers of the dispatch were also tried as a guide. At
+these prices the best pattern of each unit follows from a dynamic program. They
+promised 1%, but dispatching the 14 patterns one at a time lowered the income
+in 13 cases and raised it by 40 in one. A price holds for small changes of
+flow. Switching a unit for many hours changes the price itself.

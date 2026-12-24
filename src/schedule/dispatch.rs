@@ -425,6 +425,7 @@ impl PreparedProblem<'_> {
         let mut best_feasible: Option<Schedule> = None;
         let mut started_verified = false;
         let mut started_lowest = false;
+        let mut remaining = gain;
         loop {
             let mut budget = options.clone();
             budget.time_limit -= started.elapsed().as_secs_f64();
@@ -437,7 +438,7 @@ impl PreparedProblem<'_> {
                 warm.as_ref().or(start),
                 &points,
                 &budget,
-                gain,
+                remaining,
                 deadline,
             )?;
             if let Some(feasible) = verified
@@ -466,19 +467,24 @@ impl PreparedProblem<'_> {
                 started_lowest = true;
                 if let Some(lowest) = self.lowest_discharge(&result, &controls, deadline)? {
                     warm = Some(lowest);
+                    remaining = gain;
                     last = Some(result);
                     continue;
                 }
             }
             if let Some(refined) = points.with_violations(self, &result, deadline)? {
+                // The new observations add limits to a plan that has its income.
+                // Only return to them.
                 points = refined;
                 warm = Some(StartingPoint::from_schedule(self, &result)?);
+                remaining = f64::INFINITY;
                 started_verified = false;
             } else if let Some(verified) = best_feasible.as_ref().filter(|_| !started_verified) {
                 // No crossing is missing: the solve failed to restore the
                 // observed limits from a violating start. A verified schedule
                 // obeys them at every crossing, so start from it instead.
                 warm = Some(StartingPoint::from_schedule(self, verified)?);
+                remaining = gain;
                 started_verified = true;
             } else {
                 return Ok(best_feasible.unwrap_or(result));

@@ -36,6 +36,9 @@ gate positions and power, `y = F(u)`. The solver finds
    scaled. No large number stands for it.
 8. **Time steps are a separate question.** The solver works on given steps.
    Refining them and the independent replay use its result, not its state.
+9. **Limits found later do not reopen the plan.** Finer steps or a replay can
+   show a violated limit that the solve did not know. The next solve makes the
+   smallest change that obeys it, and does not search for income again.
 
 ## Tests of the rules
 
