@@ -612,8 +612,8 @@ pub(super) fn search(
         visits: 0,
         rows: 0,
     };
-    let remaining = allowance.saturating_sub(started.elapsed());
-    if remaining.as_secs_f64() < 0.01 || upper / scale <= state.target() {
+    let remaining = move || allowance.saturating_sub(started.elapsed()).as_secs_f64();
+    if remaining() < 0.01 || upper / scale <= state.target() {
         return Ok(state.covering(upper / scale) * scale);
     }
     let state = Rc::new(RefCell::new(state));
@@ -622,10 +622,15 @@ pub(super) fn search(
         let mut options = ScipPluginOptions::new("hydropower physics");
         // Ahead of integrality, to see every node's solution.
         options.priority = 1_000_000;
-        registry.constraint_handler(options, Physics(Rc::clone(&shared)))
+        registry.constraint_handler(options, Physics(Rc::clone(&shared)))?;
+        // SCIP's clock starts here, after it has copied the model.
+        let (native, _) = registry.native();
+        *native = std::mem::take(native)
+            .set_real_param("limits/time", remaining())
+            .map_err(|e| SolverError::Backend(format!("SCIP time limit: {e:?}")))?;
+        Ok(())
     });
     let options = ScipOptions::default()
-        .time_limit(remaining)
         .threads(1)
         .heuristics(ScipSetting::Off)
         .separating(ScipSetting::Off)
