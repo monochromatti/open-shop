@@ -308,3 +308,27 @@ delay curves increased the existing nonlinear fork and merge test from
 0.26 to 15.33 seconds. Keep the shared columns for those expressions.
 The analytical three-unit test checks a binding and a redundant downstream
 capacity at one, eight and 32 transport subdivisions.
+
+## Income during the first restoration
+
+The simulation of a plan violates some limits. The first dispatch used to
+move to the nearest point within them, and only then raised income. On
+fourteen days of Tokke–Vinje with nominal efficiency curves this lost up to a
+quarter of the income, which the time limit left no room to regain. The first
+dispatch now raises income while it restores the limits. The limit of five
+corrections per step was also replaced by a convergence test. Single runs on
+four cores:
+
+| Days | Gates | First verified (s) | Returned (s) | Objective |
+| --- | --- | ---: | ---: | ---: |
+| 14 | listed | 19.3 → 52.6 | 61.2 → 62.1 | 12,312,251 → 12,677,604 |
+| 14 | adjustable | 19.8 → 38.2 | 61.7 → 63.0 | 11,890,116 → 12,653,918 |
+| 14 | no choice | 17.2 → 43.6 | 63.4 → 61.7 | 9,444,386 → 12,678,466 |
+| 7 | listed | 7.3 → 15.4 | 45.6 → 45.7 | 5,775,521 → 5,773,994 |
+| 7 | adjustable | 6.9 → 22.8 | 45.5 → 46.4 | 5,771,950 → 5,775,042 |
+| 7 | no choice | 6.9 → 13.7 | 45.6 → 45.8 | 5,768,070 → 5,775,703 |
+
+The first schedule arrives later but is worth nearly as much as the final one.
+Applying the same objective to the later repairs after refinement was tried
+and dropped: they then left limits violated on finer steps, and no schedule
+was verified in 45 to 60 seconds.

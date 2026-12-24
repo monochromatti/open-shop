@@ -1636,9 +1636,10 @@ $ l <= c(y) + nabla c(x) (d^+ - (y - x)) <= u, $
 and replay $x + d^+$. Its matrices are unchanged, so no new derivatives are
 needed. Each repetition reduces the violation by a factor proportional to
 $norm(d)$. Replay can still exceed a limit slightly although the program obeyed
-it. The next repetition then moves that limit inward by the excess. A step that
-needs more than five repetitions is too long for its linearization and is
-retried within a smaller radius. A repetition also recovers income: water that
+it. The next repetition then moves that limit inward by the excess. We repeat
+while this converges. When two repetitions in a row fail to halve the
+violation, the step is too long for its linearization and is retried within a
+smaller radius. A repetition also recovers income: water that
 replay moved elsewhere returns to where the program wants it.
 
 The pressure equation of an adjustable gate also holds only to first order, and
@@ -1664,9 +1665,16 @@ fourfold below one quarter. This is the feasible trust-region method of Wright
 and Tenny~@wright_tenny, with replay in the role of their projection. Related
 methods repeat the linearized problem in the same way~@kiessling.
 
-From an infeasible start we first minimize $norm(s)^2 / 2$ in the remaining
-step coordinates, with the same elastic penalties and linearized constraints.
-If the limits are out of reach within the radius, a step is accepted when it
+The plan for a new commitment comes from linear equations, so its simulation
+violates some limits. We start from it with the same quadratic program, whose
+objective is income, and stop at the first point that satisfies every
+constraint. The nearest feasible point can cost much of the planned income,
+which later steps within the limits would have to regain. When finer time steps
+or new observations show a small violation of an already dispatched schedule,
+we instead repair it with the smallest change. We then minimize
+$norm(s)^2 / 2$ in the remaining step coordinates, with the same elastic
+penalties and linearized constraints. In both cases,
+if the limits are out of reach within the radius, a step is accepted when it
 reduces the total violation, and the radius follows the ratio of the realized
 to the predicted reduction.
 

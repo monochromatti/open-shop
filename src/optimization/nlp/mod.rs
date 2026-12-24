@@ -26,8 +26,10 @@ pub(crate) enum Termination {
     /// Maximize income until a step can raise it by no more than the share
     /// `gain`, as far as the local model shows.
     Optimality { gain: f64 },
-    /// Obey all limits.
+    /// Raise income until a point obeys all limits.
     Feasibility,
+    /// Obey all limits with the smallest change.
+    Repair,
 }
 
 pub(crate) struct NlpSolution {
@@ -480,7 +482,7 @@ mod tests {
                 time_limit: 3.,
                 ..Default::default()
             },
-            Termination::Feasibility,
+            Termination::Repair,
             None,
         )
         .unwrap();

@@ -666,9 +666,6 @@ const INITIAL_PENALTY: f64 = 1e2;
 const MAX_PENALTY: f64 = 1e6;
 /// Sufficient-decrease fraction (Armijo constant) of the model reduction.
 const ARMIJO: f64 = 1e-4;
-/// Corrections of a trial that violates limits. A step that needs more is
-/// too long for its linearization.
-const MAX_CORRECTIONS: usize = 5;
 /// PIQP iteration limit per subproblem.
 const QP_MAX_ITERATIONS: i32 = 250;
 /// Current point `x` with objective `f`, constraint values `g = c(x)`, the
@@ -933,11 +930,17 @@ impl<'a, 'f> Sqp<'a, 'f> {
         })
     }
 
-    fn optimality(&self) -> bool {
-        self.termination != Termination::Feasibility
+    /// Whether the solve ends at the first point within the limits.
+    fn ends_feasible(&self) -> bool {
+        !matches!(self.termination, Termination::Optimality { .. })
     }
 
-    /// Record a feasible starting point. A feasibility solve ends there.
+    /// Whether steps raise income.
+    fn optimality(&self) -> bool {
+        self.termination != Termination::Repair
+    }
+
+    /// Record a feasible starting point, where some solves end.
     fn feasible_start(&mut self) -> Option<SolverStatus> {
         if !self.iterate.feasible(self.tolerance) {
             return None;
@@ -947,7 +950,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         {
             self.verified = Some(self.iterate.x.clone());
         }
-        (self.termination == Termination::Feasibility).then_some(SolverStatus::Optimal)
+        self.ends_feasible().then_some(SolverStatus::Optimal)
     }
 
     /// Stop at the time limit, or one half iteration before it when another
@@ -1289,7 +1292,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
     /// which trial points must satisfy.
     fn program_gap(&self) -> f64 {
         let accuracy = linear(self.tolerance);
-        if self.termination == Termination::Feasibility {
+        if self.termination == Termination::Repair {
             accuracy
         } else {
             (0.01 * self.previous_step.powi(2))
@@ -1298,8 +1301,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
         }
     }
 
-    /// Regularized reduced Hessian and PIQP accuracy. A feasibility solve
-    /// takes the minimum-norm step (`P = I`, `g = 0`). Optimization keeps the
+    /// Regularized reduced Hessian and PIQP accuracy. A repair
+    /// takes the minimum-norm step (`P = I`, `g = 0`). Other solves keep the
     /// convex curvature model with a diagonal floor, raised after rejected steps.
     fn local_model(&mut self, reduced: &mut ReducedQp, derivatives: &Derivatives) -> LocalModel {
         let tol = self.tolerance;
@@ -1309,7 +1312,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             .chain(&reduced.g_red)
             .map(|v| v.abs())
             .fold(0.0_f64, f64::max);
-        let hessian = if self.termination == Termination::Feasibility {
+        let hessian = if self.termination == Termination::Repair {
             reduced.g_red.fill(0.0);
             CscMatrix::from_columns_keep_pattern(
                 reduced.n_red,
@@ -1318,7 +1321,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         } else {
             add_diagonal(&reduced.p_upper, self.regularization)
         };
-        let min_penalty = if self.termination == Termination::Feasibility {
+        let min_penalty = if self.termination == Termination::Repair {
             10.0 * INITIAL_PENALTY
         } else {
             INITIAL_PENALTY.max(10.0 * (1.0 + grad_norm))
@@ -1462,7 +1465,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 && s_inf < 0.5 * self.trust_radius
                 && d_inf <= 10.0 * tol
                 && pred_red <= tol * (1.0 + it.f.abs())
-                && (self.termination == Termination::Feasibility
+                && (self.termination == Termination::Repair
                     || self.stationary(&it.x, &it.g, &expanded.lambda, derivatives))
             {
                 return Ok(Step::Stop(SolverStatus::Optimal));
@@ -1473,7 +1476,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             let tiny_step = d_inf * model.slope <= linear(tol);
             if tiny_step {
                 if it.feasible(tol) {
-                    let stationary = self.termination == Termination::Feasibility
+                    let stationary = self.termination == Termination::Repair
                         || self.stationary(&it.x, &it.g, &expanded.lambda, derivatives);
                     return Ok(Step::Stop(if stationary {
                         SolverStatus::Optimal
@@ -1554,7 +1557,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
     /// l ≤ c(x + d') + ∇c(x) (d − d') ≤ u,
     /// ```
     ///
-    /// until the replay obeys them. `d − d'` starts with the change `δ` of the
+    /// until the replay obeys them, or two corrections in a row no longer
+    /// halve the violation. `d − d'` starts with the change `δ` of the
     /// eliminated variables that restores their equations. A limit that the
     /// replay exceeds although the last program obeyed it moves inward by the
     /// excess. Corrections also recover income: water that the replay moves
@@ -1576,9 +1580,12 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let mut d = d.to_vec();
         let mut delta = vec![0.; qp.n];
         let mut inward = vec![(0., 0.); reduced.h_l.len()];
-        for correction in 0..MAX_CORRECTIONS {
+        let mut least = merit.v_inf;
+        // Corrections since the violation last fell by half.
+        let mut stalled = 0;
+        for correction in 0.. {
             let elapsed = self.started.elapsed().as_secs_f64();
-            if merit.v_inf <= self.tolerance || elapsed >= self.time_limit {
+            if merit.v_inf <= self.tolerance || stalled == 2 || elapsed >= self.time_limit {
                 break;
             }
             let s = &self.structure;
@@ -1633,6 +1640,11 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 return Ok(None);
             };
             merit = corrected;
+            if merit.v_inf <= 0.5 * least {
+                (least, stalled) = (merit.v_inf, 0);
+            } else {
+                stalled += 1;
+            }
         }
         Ok(Some(merit))
     }
@@ -1668,9 +1680,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
         }
         self.regularization = (self.regularization * 0.5).max(MIN_REGULARIZATION);
 
-        let feasibility = self.termination == Termination::Feasibility;
         let feasible = self.iterate.feasible(tol);
-        if feasibility && feasible {
+        if feasible && self.ends_feasible() {
             Step::Stop(SolverStatus::Optimal)
         } else if self.replay.is_some() && feasible && !self.trial.physical {
             // The iterate satisfies every constraint of this problem but
@@ -1687,9 +1698,10 @@ impl<'a, 'f> Sqp<'a, 'f> {
     fn solution(self, status: SolverStatus) -> NlpSolution {
         // A feasibility subproblem has no economic optimality target.
         let status = match (self.termination, status) {
-            (Termination::Feasibility, SolverStatus::Optimal | SolverStatus::Acceptable) => {
-                SolverStatus::Feasible
-            }
+            (
+                Termination::Feasibility | Termination::Repair,
+                SolverStatus::Optimal | SolverStatus::Acceptable,
+            ) => SolverStatus::Feasible,
             _ => status,
         };
         let x = self.iterate.x;

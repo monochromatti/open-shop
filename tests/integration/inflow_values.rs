@@ -179,7 +179,12 @@ fn feasible_but_profitable_release_is_not_stationary() {
 fn tabulated_cascade_prices_match_independent_one_cubic_metre_additions() {
     let mut case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
-    let options = SolveOptions::default();
+    // Income is known to the solver tolerance times its scale of 7,500. A
+    // cubic metre earns so little that the default would hide it.
+    let options = SolveOptions {
+        tolerance: 1e-10,
+        ..Default::default()
+    };
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&options).unwrap();
     let values = problem.inflow_values(&schedule, &options).unwrap();

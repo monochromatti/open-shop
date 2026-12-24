@@ -218,7 +218,13 @@ impl PreparedProblem<'_> {
                         controls.clone(),
                         projected.as_ref().or(initial),
                         &budget,
-                        nlp::Termination::Feasibility,
+                        // The plan decides the first water plan. Later ones
+                        // only repair what finer steps showed.
+                        if warm.is_none() {
+                            nlp::Termination::Feasibility
+                        } else {
+                            nlp::Termination::Repair
+                        },
                         deadline,
                     )?)
                 };
@@ -467,7 +473,7 @@ impl PreparedProblem<'_> {
                 best_feasible = Some(feasible);
             }
             let tolerance = options.tolerance.max(PHYSICAL);
-            if termination != nlp::Termination::Feasibility
+            if matches!(termination, nlp::Termination::Optimality { .. })
                 && result.validation.water_balance <= tolerance
                 && result.validation.pressure_balance <= HEAD * tolerance
                 && result.objective.is_finite()
