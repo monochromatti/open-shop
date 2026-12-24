@@ -393,9 +393,14 @@ struct UnifiedQpSolution {
 /// `     h_l <= G s + r_{gl} - r_{gu} <= h_u`,
 /// `     s_l <= s <= s_u`, `r >= 0`.
 ///
+/// From a feasible iterate `s = 0` obeys every row. The program then has a
+/// solution with `r = 0`, and it is solved without the slacks. They return if
+/// the solver finds none, as can happen once a correction has shifted `h`.
+///
 /// Few rows of `G` limit a step. The solve starts from the rows close to
-/// their limit and those that limited the previous step. If the optimum
-/// crosses another row, a second solve takes all rows.
+/// their limit and those that limited the previous step. While the optimum
+/// crosses another row, the rows close to their limit there are added. The
+/// result is the optimum for all rows.
 ///
 /// Reuses PIQP's sparse factorization across trust-region retries and
 /// Fletcher–Leyffer second-order corrections whenever the active working set
@@ -408,11 +413,20 @@ struct ElasticQp {
     g_s: Vec<f64>,
     /// Rows whose multiplier exceeds their slack at the last optimum.
     binding: Vec<bool>,
+    /// Distance to a limit that counts as close.
+    margin: f64,
+    /// Whether the rows have slacks.
+    slack: bool,
     factored: bool,
 }
 
 impl ElasticQp {
-    fn new(reduced: &ReducedQp, trust_radius: f64, previous: &HashSet<usize>) -> Self {
+    fn new(
+        reduced: &ReducedQp,
+        trust_radius: f64,
+        previous: &HashSet<usize>,
+        feasible: bool,
+    ) -> Self {
         let m_g = reduced.h_l.len();
         let mut active = vec![false; m_g];
         let margin = NEARBY * trust_radius;
@@ -436,6 +450,8 @@ impl ElasticQp {
             slack_c: Vec::new(),
             g_s: vec![0.0; m_g],
             binding: vec![false; m_g],
+            margin,
+            slack: !feasible,
             factored: false,
         }
     }
@@ -463,7 +479,7 @@ impl ElasticQp {
         let m_a = b_red.len();
         let m_g = h_l.len();
 
-        // A second pass has all rows, so the loop ends.
+        // Each pass adds the slacks or a row, so the loop ends.
         loop {
             let mut res = if self.factored {
                 let n_ws = self.ws_rows.len();
@@ -527,12 +543,17 @@ impl ElasticQp {
                     a_aug.append_column(equality);
                     g_aug.append_column(inequality);
                 };
-                for row in 0..m_a {
+                let (equalities, inequalities) = if self.slack {
+                    (m_a, &self.ws_rows[..])
+                } else {
+                    (0, &[][..])
+                };
+                for row in 0..equalities {
                     for sign in [1., -1.] {
                         add_slack(reduced.eq_row_scales[row], Some((row, sign)), None);
                     }
                 }
-                for (row, &original) in self.ws_rows.iter().enumerate() {
+                for (row, &original) in inequalities.iter().enumerate() {
                     let scale = reduced.ineq_scales[original];
                     if reduced.h_l[original].is_finite() {
                         add_slack(scale, None, Some((row, 1.)));
@@ -557,6 +578,11 @@ impl ElasticQp {
                 sol
             };
 
+            if res.status != PiqpStatus::Solved && !self.slack {
+                self.slack = true;
+                self.factored = false;
+                continue;
+            }
             let slacks = &res.x[n_base..];
             let r_inf = slacks.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
             let r_l1 = slacks.iter().map(|v| v.abs()).sum();
@@ -580,7 +606,11 @@ impl ElasticQp {
                     self.g_s[r] < h_l[r] - cfg.eps_abs || self.g_s[r] > h_u[r] + cfg.eps_abs
                 };
                 if (0..m_g).any(|r| !self.active[r] && crossed(r)) {
-                    self.active.fill(true);
+                    // The next optimum may cross rows close to this one.
+                    for (r, active) in self.active.iter_mut().enumerate() {
+                        let distance = (self.g_s[r] - h_l[r]).min(h_u[r] - self.g_s[r]);
+                        *active |= distance < self.margin;
+                    }
                     self.factored = false;
                     continue;
                 }
@@ -1327,7 +1357,12 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let tol = self.tolerance;
         let mut attempts = 0usize;
         let mut penalty_raised = false;
-        let mut elastic = ElasticQp::new(reduced, self.trust_radius, &self.binding);
+        let mut elastic = ElasticQp::new(
+            reduced,
+            self.trust_radius,
+            &self.binding,
+            self.iterate.feasible(tol),
+        );
         while attempts < MAX_TRUST_ATTEMPTS && self.trust_radius > linear(tol) {
             if self.started.elapsed().as_secs_f64() >= self.time_limit {
                 return Ok(Step::Stop(SolverStatus::TimeLimit));

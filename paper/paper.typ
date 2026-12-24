@@ -1504,6 +1504,16 @@ in the linearized constraints with linear and quadratic terms.
 PIQP~@piqp solves the resulting sparse quadratic program. Back-substitution
 recovers the full step and the multipliers of the eliminated equations.
 
+From a point that satisfies every constraint the zero step is allowed, so the
+program has a solution in which every slack is zero. We then solve it without
+slacks and add them only if no solution is found, which can happen after a
+correction has shifted the limits. Few operating limits restrict a step. The
+solve starts from the limits near the current point and those that restricted
+the previous step. While its solution crosses another limit, we add the limits
+near that solution and solve again. A solution that crosses no omitted limit
+is optimal for the program with all of them, because omitting limits can only
+enlarge the set of allowed steps.
+
 For a step $d=c+T s$, the reduced quadratic model has constant term
 $nabla f^top c + c^top H c / 2$, where $H$ is the convex model of the
 Lagrangian Hessian described next.
