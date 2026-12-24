@@ -14,6 +14,10 @@ synthetic cases use the bundled cascade. The unpublished synthetic inputs
 in [issue 101](https://github.com/monochromatti/open-shop/issues/101)
 were unavailable. Those timings cannot be compared directly with ours.
 
+The Tokke–Vinje results below predate a correction of the imported turbine
+efficiency, which no longer depends on head. Incomes and gaps from the
+current importer are not comparable with them.
+
 Build once and run the example directly. The last argument defaults to
 0.05. An unmet gap exits unsuccessfully. When a finite bound is available, the example
 prints the objective, upper bound and gap even on a miss. A missing objective

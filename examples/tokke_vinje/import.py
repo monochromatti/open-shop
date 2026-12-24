@@ -330,37 +330,16 @@ def topology(source):
                     ) * math.exp(-0.001 * (age % params["refurbishment_interval"]))
                     flows = [qmax * x / 100 for x in base["x"]]
                     efficiency = [y * degradation for y in base["y"]]
-                    curves = [
+                    # Upstream also scales this curve by 0.95 at the lowest
+                    # reservoir head, over as little as 3.5 m and without
+                    # friction. That is no measured response to head.
+                    obj["turb_eff_curves"] = [
                         {
                             "ref": nominal,
                             "x": [round(x, 2) for x in flows],
                             "y": [round(y, 2) for y in efficiency],
                         }
                     ]
-                    lo, hi = params["min_head"], params["max_head"]
-                    if lo != nominal:
-                        start = 1 if params["efficiency_type"] == 1 else 0
-                        curves.append(
-                            {
-                                "ref": lo,
-                                "x": [round(x, 2) for x in flows[start:]],
-                                "y": [round(0.95 * y, 2) for y in efficiency[start:]],
-                            }
-                        )
-                    if hi != nominal:
-                        scale = (
-                            1.0
-                            if nominal == lo
-                            else 1 - (hi - nominal) / (nominal - lo) * 0.05
-                        )
-                        curves.append(
-                            {
-                                "ref": hi,
-                                "x": [round(x, 2) for x in flows],
-                                "y": [round(scale * y, 2) for y in efficiency],
-                            }
-                        )
-                    obj["turb_eff_curves"] = sorted(curves, key=lambda c: c["ref"])
                     obj["p_min"] = round(
                         obj["p_max"]
                         * base["y"][0]
@@ -977,13 +956,10 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
             case["plants"].append(plant_case)
             for unit in members:
                 obj = model["generator"][unit]
-                curves = obj["turb_eff_curves"]
-                discharges = sorted({x for curve in curves for x in curve["x"]})
-                efficiencies = [
-                    [linear(c["x"], c["y"], q) / 100 for c in curves]
-                    for q in discharges
-                ]
-                if not all(0 < eta <= 1 for row in efficiencies for eta in row):
+                [curve] = obj["turb_eff_curves"]
+                discharges = curve["x"]
+                efficiencies = [y / 100 for y in curve["y"]]
+                if not all(0 < eta <= 1 for eta in efficiencies):
                     raise ValueError(f"invalid reconstructed efficiency {unit}")
                 electrical = obj["gen_eff_curve"]
                 ex = list(electrical["x"])
@@ -1009,13 +985,13 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                         "startup": obj["startcost_const"],
                         "shutdown": obj["stopcost_const"],
                         "turbine_table": {
-                            "heads": [c["ref"] for c in curves],
+                            "heads": [curve["ref"]],
                             "discharge": discharges,
-                            "efficiency": efficiencies,
-                            "qmin": [c["x"][0] for c in curves],
-                            "qmax": [c["x"][-1] for c in curves],
-                            "interpolation": "bilinear",
-                            "head_extrapolation": "linear",
+                            "efficiency": [[eta] for eta in efficiencies],
+                            "qmin": [discharges[0]],
+                            "qmax": [discharges[-1]],
+                            "interpolation": "linear",
+                            "head_extrapolation": "constant",
                         },
                         "generator_efficiency_curve": {"x": ex, "y": ey},
                     }
@@ -1229,8 +1205,8 @@ def main():
         },
         "declarations": [
             "All 17 documented reservoirs, 14 physical generating units and 5 documented tunnels are retained.",
-            "Turbine efficiency curves are reconstructed from the upstream documented heuristic; they are not measured plant efficiency data.",
-            "Supplied turbine knots are preserved on a union discharge grid using piecewise-linear discharge/head interpolation; SHOP spline semantics are not claimed.",
+            "Turbine efficiency curves are reconstructed from the upstream documented heuristic at nominal head; they are not measured plant efficiency data. Efficiency does not depend on head: the upstream curves at other heads are a fixed 5% penalty at the lowest reservoir head, however narrow the head range.",
+            "Nominal turbine knots are preserved with piecewise-linear interpolation in discharge; SHOP spline semantics are not claimed.",
             "All source main losses and shared penstocks are compiled into exact quadratic tunnel/junction blocks; per-penstock plant groups preserve the sum of original unit power limits.",
             "Source outlet_line is represented by the exact outlet_head_floor field of OpenSHOP.",
             "Startup and shutdown costs are preserved; initial commitment is an explicit all-off reconstruction policy with no dwell restrictions because source history is absent.",
@@ -1264,7 +1240,7 @@ def main():
                 "startcost_const": "exact startup",
                 "stopcost_const": "exact shutdown",
                 "gen_eff_curve": "on-domain points preserved; linear numerical extension added at zero MW",
-                "turb_eff_curves": "preserved reconstructed knots; bilinear interpolation policy explicitly selected",
+                "turb_eff_curves": "reconstructed nominal-head knots, linear in discharge and independent of head; curves at other heads omitted",
             },
             "tunnel": {
                 "length": "unused by steady-state pressure equation, metadata only",
@@ -1284,14 +1260,11 @@ def main():
         "cases": [],
     }
     metadata["declarations"].append(
-        "Turbine reference heads are not operating limits. Head bounds use positive head and a conservative upstream-HRL minus minimum outlet bound; values outside reference heads use explicit linear extrapolation, whose equivalence to SHOP interpolation is not claimed."
+        "Turbine reference heads are not operating limits. Head bounds use positive head and a conservative upstream-HRL minus minimum outlet bound."
     )
     metadata["declarations"].append(
         "Shared main and penstock intake bounds propagate H_intake = H_source - k*Q^2 with 0 <= Q <= sum(unit qmax): lower = source_lower - k*Qmax^2, upper = source_upper. Exact equations and feasible physical domain are preserved; every interval and formula is recorded."
     )
-    metadata["attribute_coverage"]["generator"][
-        "turb_eff_curves"
-    ] += "; linear extrapolation outside reference heads, positive physical operating-head domain"
     # Classification is exhaustive for the reconstructed static attributes.
     # A newly introduced upstream field must be reviewed before proceeding.
     metadata["source_object_attribute_inventory"] = {}

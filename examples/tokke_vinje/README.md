@@ -24,9 +24,13 @@ uses the Rust case schema, with storage in cubic metres.
 
 The reconstruction uses historical prices, scaled historical inflows and
 initial reservoir levels. Shared intakes and penstocks are explicit pressure
-links. Turbine knots are preserved with bilinear interpolation and declared
-linear head extrapolation. Missing commitment history uses an all-off initial
-policy.
+links. Missing commitment history uses an all-off initial policy.
+
+Each turbine uses its efficiency curve at nominal head for every head. The
+source also gives curves at the lowest and highest head, but these are not
+measurements: efficiency falls by 5% at the lowest reservoir head, however
+narrow the range. At Tokke that range is 3.5 m and leaves out about 13 m of
+friction, so the plant would run far below its table at 71–79% efficiency.
 
 Water left at the end is worth the energy it can still produce in the modelled
 plants, at the mean price of the week after the horizon. NVE's energy
