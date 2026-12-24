@@ -332,3 +332,28 @@ The first schedule arrives later but is worth nearly as much as the final one.
 Applying the same objective to the later repairs after refinement was tried
 and dropped: they then left limits violated on finer steps, and no schedule
 was verified in 45 to 60 seconds.
+
+## One loop for income and limits
+
+A plan's first dispatch often ended without a schedule: on fourteen days of
+Tokke–Vinje, 14 of 30 plans. Two errors explained most of them. The starting
+point was not simulated, so its violation could not be compared with that of a
+simulated step. And missing limits, stored as 10¹⁹, became real ones when a row
+was scaled. The solver now follows the [dispatch rules](dispatch-rules.md): one
+loop raises income and restores limits, with fresh derivatives in every step.
+
+Twenty cases with nominal efficiency curves, 45 and 60 seconds, four cores:
+the original data and four variants with prices and inflows shifted by about
+1%. Income is a share of the upper bound that each case reached.
+
+| Days | Gates | Plans without a schedule | Median share (%) | Lowest share (%) | Median first verified (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 7 | no choice | 3 of 18 → 1 of 20 | 99.092 → 99.094 | 99.046 → 99.066 | 13.4 → 15.0 |
+| 7 | listed | 1 of 16 → 0 of 17 | 99.064 → 99.095 | 99.037 → 99.047 | 14.8 → 17.2 |
+| 14 | no choice | 7 of 15 → 1 of 15 | 99.036 → 99.057 | 98.865 → 99.014 | 33.5 → 45.0 |
+| 14 | listed | 7 of 15 → 1 of 16 | 98.953 → 98.984 | 98.944 → 98.962 | 40.8 → 39.9 |
+
+The three plans still without a schedule reached the time limit, two of them
+within six seconds of their start. Unchanged code ran up to a
+quarter slower in the later run, so times differ by that much without cause.
+Compare versions by alternating runs on the same saved plans.

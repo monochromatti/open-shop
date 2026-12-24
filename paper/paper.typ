@@ -1504,15 +1504,13 @@ in the linearized constraints with linear and quadratic terms.
 PIQP~@piqp solves the resulting sparse quadratic program. Back-substitution
 recovers the full step and the multipliers of the eliminated equations.
 
-From a point that satisfies every constraint the zero step is allowed, so the
-program has a solution in which every slack is zero. We then solve it without
-slacks and add them only if no solution is found, which can happen after a
-correction has shifted the limits. Few operating limits restrict a step. The
-solve starts from the limits near the current point and those that restricted
-the previous step. While its solution crosses another limit, we add the limits
-near that solution and solve again. A solution that crosses no omitted limit
-is optimal for the program with all of them, because omitting limits can only
-enlarge the set of allowed steps.
+When every limit can be met within the radius we solve the program without
+slacks, and add them only if no solution is found. Few operating limits
+restrict a step. The solve starts from the limits near the current point and
+those that restricted the previous step. While its solution crosses another
+limit, we add the limits near that solution and solve again. A solution that
+crosses no omitted limit is optimal for the program with all of them, because
+omitting limits can only enlarge the set of allowed steps.
 
 For a step $d=c+T s$, the reduced quadratic model has constant term
 $nabla f^top c + c^top H c / 2$, where $H$ is the convex model of the
@@ -1579,9 +1577,8 @@ replay accepts. Dispatch satisfies its constraints to $epsilon slash 10$. Each
 quadratic program satisfies its rows to $epsilon slash 1000$, because a storage
 sums the errors of hundreds of water balances and must still obey its limits.
 The error of a calculation then cannot decide the outcome of the one that uses
-it. The quadratic model itself errs by the square of the step $delta$. Its
-optimum is therefore sought only to $delta^2 slash 100$, but never more
-accurately than $epsilon slash 100$.
+it. The objective of a quadratic program needs only a tenth of the accuracy that
+is asked of the income, because its prediction decides when the solve ends.
 
 Whenever a concave turbine efficiency discharge knot lies within the trust
 radius and current multipliers push the epigraph bound tight, we append an
@@ -1590,9 +1587,6 @@ inequality so the quadratic subproblem sees both slopes across the knot.
 The same holds for the level knots of an outlet rating, where spill costs
 more above the crest than below it. A single slope would instead predict
 negative spill for a level that falls past the crest, which creates water.
-Each quadratic program starts from the limits near the current point and
-those that restricted the previous step. If its solution crosses another
-limit, a second solve includes all of them.
 The first program of a solve has no multipliers yet, so its Hessian lacks the
 curvature of the constraints. It only provides them, and a second program at
 the same point gives the first step.
@@ -1601,11 +1595,9 @@ subproblem lands on it exactly.
 We reject steps for which PIQP reaches
 its iteration limit. The first-order test checks primal feasibility,
 projected stationarity and the product of each inequality multiplier
-with its slack. Termination on a small step alone can leave a feasible
-dispatch that fails this test. If the trust-region search exhausts its
-attempts at a feasible point without accepting a step, we report a stall.
-Repeated failures of the quadratic solver provide no evidence that the
-remaining economic gain is small.
+with its slack. A solve that ends without passing it is reported as acceptable,
+not optimal. If no step of any length helps at a point within the limits, we
+report a stall.
 
 For interval means and operating observations, the dispatch evaluator
 uses the same sparse chain rule for tunnel and machine heads. The signed
@@ -1615,7 +1607,7 @@ flow. For the larger of tail level and an outlet floor we use the
 symmetric slope $1/2$ at contact and zero curvature. These are numerical
 choices at nonsmooth points. Machine loss $k q^2$ has curvature $2k$.
 
-=== Feasible steps
+=== Simulated steps
 
 A step $d$ of the quadratic program satisfies the linearized equations. The
 nonlinear ones then hold only up to an error of order $norm(d)^2$. We remove
@@ -1628,19 +1620,11 @@ $ x_B <- x_B + ((partial c_B) / (partial x_B))^(-1) (l_B - c_B (x)). $
 Most blocks are a single equation. Tunnels that meet at a junction form
 larger ones.
 
-At the resulting point $y$ every equation holds. Only operating limits can be
-violated, again by an amount of order $norm(d)^2$. When they are, we solve the
-quadratic program once more with the same derivatives and with the limits
-shifted by their error at $y$,
-$ l <= c(y) + nabla c(x) (d^+ - (y - x)) <= u, $
-and replay $x + d^+$. Its matrices are unchanged, so no new derivatives are
-needed. Each repetition reduces the violation by a factor proportional to
-$norm(d)$. Replay can still exceed a limit slightly although the program obeyed
-it. The next repetition then moves that limit inward by the excess. We repeat
-while this converges. When two repetitions in a row fail to halve the
-violation, the step is too long for its linearization and is retried within a
-smaller radius. A repetition also recovers income: water that
-replay moved elsewhere returns to where the program wants it.
+The starting point is simulated in the same way. Every point the solver
+compares is thus a physical trajectory. Its violation $v(x)$, the sum by which
+it exceeds scaled operating limits, has the same meaning at all of them. A plan
+from linear equations that was not simulated would hide its error in the
+equations, and an honest first step would look like a deterioration.
 
 The pressure equation of an adjustable gate also holds only to first order, and
 either its flow or its position must take the error. Another flow moves water,
@@ -1655,28 +1639,39 @@ equivalent $Delta H = R(b) Q abs(Q)$, linearized at $b$, would give a
 negative resistance for a position beyond $2 b$, and with it flow towards the
 higher head.
 
-From a feasible point we accept a trial only if it obeys every constraint and
-gains a fair part of the income that the model predicts. Income changes below
-the accuracy of the constraints count as no change. All iterates are then
-physically consistent schedules of increasing income, and a time limit can
-interrupt the solve anywhere without losing its gain. The radius doubles when
-the realized gain is at least three quarters of the predicted one and contracts
-fourfold below one quarter. This is the feasible trust-region method of Wright
-and Tenny~@wright_tenny, with replay in the role of their projection. Related
-methods repeat the linearized problem in the same way~@kiessling.
+=== Income and limits
 
-The plan for a new commitment comes from linear equations, so its simulation
-violates some limits. We start from it with the same quadratic program, whose
-objective is income, and stop at the first point that satisfies every
-constraint. The nearest feasible point can cost much of the planned income,
-which later steps within the limits would have to regain. When finer time steps
-or new observations show a small violation of an already dispatched schedule,
-we instead repair it with the smallest change. We then minimize
-$norm(s)^2 / 2$ in the remaining step coordinates, with the same elastic
-penalties and linearized constraints. In both cases,
-if the limits are out of reach within the radius, a step is accepted when it
-reduces the total violation, and the radius follows the ratio of the realized
-to the predicted reduction.
+Let $m$ be the income that the quadratic model predicts for a step from $x$ to
+the simulated point $y$, and $f$ negative income. One loop raises income and
+restores limits. A single comparison decides which of the two a step does:
++ If $m > v(x)$, the step _earns_. We accept it if it realizes a tenth of the
+  prediction, $f(x) - f(y) >= m slash 10$, and $v(y) <= omega$.
++ Otherwise it _restores_. We accept it if it realizes a tenth of the
+  predicted reduction of $v$. Then $omega <- min(omega, (v(x) + v(y)) slash 2)$.
+The bound $omega$ starts at $max(1, v(x_0))$, where 1 is the whole range of one
+quantity. An earning step may thus leave the limits for a while, but each
+restoring step narrows how far. This is the funnel method of
+Kiessling et al.~@funnel. For a trust-region solver with this rule they prove
+convergence from any start, either to a point that satisfies the first-order
+conditions or to one where the violation is locally smallest. Their proof does
+not cover the simulation of each step.
+
+The radius starts at 1, the whole range of every quantity. It doubles when a
+step at the radius realizes at least three quarters of the prediction, and
+shrinks to a quarter of the step after a rejection or below one quarter. If
+the limits cannot be restored from where an earning step left them, we return
+to the last point within them, halve $omega$ and shorten the step. A solve
+therefore never ends with less than its best schedule.
+
+The solve is _settled_ when the best step would change income and violation
+together by no more than the requested accuracy, or when the step is shorter
+than the error of the equations. It then _lands_: we minimize $norm(s)^2 slash 2$
+in the remaining step coordinates under the same linearized limits. This makes
+the smallest change that obeys them. Since the laws are linearized anew at each
+point, every such step leaves a violation of the order of the previous one
+squared, and one or two suffice. A time limit also starts the landing, while
+there is time for it. When finer time steps move the limits of a dispatched
+schedule slightly, the solve lands without earning first.
 
 If a point satisfies every constraint but replay finds a violated limit, the
 program lacks an operating observation at that crossing. We return the point

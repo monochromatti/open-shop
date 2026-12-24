@@ -88,10 +88,10 @@ pub(crate) struct QpProblem<'a> {
 /// Origin of a pre-presolve reduced inequality row.
 #[derive(Clone, Copy, Debug)]
 enum IneqOrigin {
-    /// Original NLP inequality row `(orig_con_idx, index_in_qp_inequalities)`.
-    Original { orig_con: usize, ineq_idx: usize },
-    /// Physical box bound on an eliminated variable `orig_var_idx`.
-    ElimBound(usize),
+    /// Inequality of the original problem.
+    Original(usize),
+    /// Physical bound on a variable that is eliminated or exceeds it.
+    Bound(usize),
 }
 
 /// Records a merged reduced inequality row (one or more original rows sharing the same
@@ -169,8 +169,8 @@ impl ReducedQp {
             .sources
             .iter()
             .map(|&(origin, _)| match origin {
-                IneqOrigin::Original { orig_con, .. } => orig_con,
-                IneqOrigin::ElimBound(variable) => usize::MAX - variable,
+                IneqOrigin::Original(row) => row,
+                IneqOrigin::Bound(variable) => usize::MAX - variable,
             })
     }
 }
@@ -208,7 +208,8 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
     } = elimination;
     let expansion = Expansion::new(&fixed, &eliminated, &pivots);
     let equalities = remaining_equalities(qp, &eq_active, &expansion, &mut detected_infeasible);
-    let (s_l, s_u) = step_box(qp, &expansion.retained_vars);
+    let radius = qp.trust_radius.unwrap_or(f64::INFINITY);
+    let (s_l, s_u) = step_box(qp, &expansion.retained_vars, radius);
     let inequalities = presolve_inequalities(
         qp,
         &pivots,
@@ -958,24 +959,23 @@ fn remaining_equalities(
     }
 }
 
-/// Box on the reduced step: physical bounds, intersected with the trust radius.
-fn step_box(qp: &QpProblem<'_>, retained_vars: &[usize]) -> (Vec<f64>, Vec<f64>) {
-    let n_red = retained_vars.len();
-    // Initialize reduced variable box bounds (including optional trust-region bounds on retained vars).
-    let mut s_l = vec![f64::NEG_INFINITY; n_red];
-    let mut s_u = vec![f64::INFINITY; n_red];
-    for (k, &orig_var) in retained_vars.iter().enumerate() {
-        let mut lo = qp.d_l[orig_var];
-        let mut hi = qp.d_u[orig_var];
-        if let Some(radius) = qp.trust_radius {
-            lo = lo.max(-radius);
-            hi = hi.min(radius);
-        }
-        s_l[k] = lo;
-        s_u[k] = hi;
-    }
-
-    (s_l, s_u)
+/// Box on the reduced step: the trust radius and the physical bounds. A bound
+/// that the current point exceeds is left out and becomes a row, whose slack
+/// can take up the excess. No step at all is thus always allowed.
+fn step_box(qp: &QpProblem<'_>, retained_vars: &[usize], radius: f64) -> (Vec<f64>, Vec<f64>) {
+    let limits = retained_vars.iter().map(|&j| {
+        let radius = if j < qp.n - qp.n_aux {
+            radius
+        } else {
+            2. * radius
+        };
+        let (lo, hi) = (qp.d_l[j], qp.d_u[j]);
+        (
+            if lo <= 0. { lo.max(-radius) } else { -radius },
+            if hi >= 0. { hi.min(radius) } else { radius },
+        )
+    });
+    limits.unzip()
 }
 
 /// Inequality rows after presolve, with the origin of each merged bound.
@@ -996,39 +996,35 @@ fn presolve_inequalities(
 ) -> ReducedInequalities {
     let Expansion {
         n_red,
+        retained_vars,
         expand_c,
         expand_t,
-        ..
     } = expansion;
     let n_red = *n_red;
-    // Collect reduced inequality rows: original inequalities + physical bounds on eliminated variables.
+    // Collect reduced inequality rows: original inequalities + physical bounds on eliminated variables
+    // and exceeded ones on retained variables.
     let mut raw_ineqs: Vec<(IneqOrigin, SparseRow, f64, f64)> =
         Vec::with_capacity(qp.inequalities.len() + pivots.len());
-    for (ineq_idx, &(orig_con, ref entries, lo, hi)) in qp.inequalities.iter().enumerate() {
+    for &(row, ref entries, lo, hi) in qp.inequalities {
         if !lo.is_finite() && !hi.is_finite() {
             continue;
         }
         let (row_red, shift) = substitute_linear(entries, expand_c, expand_t);
-        raw_ineqs.push((
-            IneqOrigin::Original { orig_con, ineq_idx },
-            row_red,
-            lo - shift,
-            hi - shift,
-        ));
+        raw_ineqs.push((IneqOrigin::Original(row), row_red, lo - shift, hi - shift));
     }
-    for step in pivots {
-        let p = step.pivot_var;
-        let lo = qp.d_l[p];
-        let hi = qp.d_u[p];
-        if !lo.is_finite() && !hi.is_finite() {
-            continue;
+    let exceeded = |&j: &usize| qp.d_l[j] > 0. || qp.d_u[j] < 0.;
+    let bounded = pivots.iter().map(|step| step.pivot_var);
+    for j in bounded.chain(retained_vars.iter().copied().filter(exceeded)) {
+        let (lo, hi) = (qp.d_l[j], qp.d_u[j]);
+        if lo.is_finite() || hi.is_finite() {
+            let shift = expand_c[j];
+            raw_ineqs.push((
+                IneqOrigin::Bound(j),
+                expand_t[j].clone(),
+                lo - shift,
+                hi - shift,
+            ));
         }
-        raw_ineqs.push((
-            IneqOrigin::ElimBound(p),
-            expand_t[p].clone(),
-            lo - expand_c[p],
-            hi - expand_c[p],
-        ));
     }
 
     // Presolve inequalities: drop constant rows (flagging contradictions), normalize each row,
@@ -1259,241 +1255,9 @@ fn reduced_objective(qp: &QpProblem<'_>, expansion: &Expansion) -> (CscMatrix, V
 }
 
 impl ReducedQp {
-    /// Solve the pivot equations with retained increments fixed at zero.
-    pub(crate) fn particular_correction(
-        &self,
-        values: &[f64],
-        targets: &[f64],
-        correction: &mut [f64],
-    ) {
-        correction.fill(0.);
-        for p in &self.pivots {
-            correction[p.pivot_var] = (targets[p.orig_con] - values[p.orig_con]) / p.row_scale;
-        }
-        for &(target, source, multiplier) in &self.l_ops {
-            correction[self.pivots[target].pivot_var] -=
-                multiplier * correction[self.pivots[source].pivot_var];
-        }
-        for p in self.pivots.iter().rev() {
-            let rest = p
-                .row_terms
-                .iter()
-                .map(|&(col, a)| a * correction[col])
-                .sum::<f64>();
-            correction[p.pivot_var] = (correction[p.pivot_var] - rest) / p.pivot_val;
-        }
-    }
-
-    /// Expand a reduced step `s` to `d = c + T s` using a given particular vector `c`.
-    pub(crate) fn expand_with_particular(&self, c: &[f64], s: &[f64], out: &mut [f64]) {
-        out.copy_from_slice(c);
-        for (j, t_row) in self.expand_t.iter().enumerate() {
-            let mut sum = out[j];
-            for &(k, v) in t_row {
-                sum += v * s[k];
-            }
-            out[j] = sum;
-        }
-    }
-
-    /// Compute the shifted reduced-QP right-hand sides `(b_soc, hl_soc, hu_soc)`
-    /// for a Fletcher-Leyffer second-order correction from current trial
-    /// `(y = x + d_cur, g_y)` with `d_cur = c_cur + T s_cur` and pivot increment
-    /// `dc` (`c_next = c_cur + dc`).
-    ///
-    /// Preserves the exact matrices `A_red` and `G_red` so PIQP reuses its
-    /// sparse factorization while conserving water across every remaining
-    /// equality and respecting eliminated bounds and linearized inequalities.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn shifted_rhs(
-        &self,
-        qp: &QpProblem<'_>,
-        g_y: &[f64],
-        g_l: &[f64],
-        g_u: &[f64],
-        s_cur: &[f64],
-        c_next: &[f64],
-        dc: &[f64],
-    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let m_a = self.b_red.len();
-        let m_g = self.h_l.len();
-
-        // Compute `a_s = A_red * s_cur`.
-        let mut b_soc = vec![0.0; m_a];
-        for (col, &sc) in s_cur.iter().enumerate() {
-            if sc == 0.0 {
-                continue;
-            }
-            let start = self.a_mat.col_ptr[col] as usize;
-            let end = self.a_mat.col_ptr[col + 1] as usize;
-            for idx in start..end {
-                b_soc[self.a_mat.row_idx[idx] as usize] += self.a_mat.values[idx] * sc;
-            }
-        }
-        for ((&row_idx, &scale), b_val) in self
-            .remaining_rows
-            .iter()
-            .zip(&self.eq_row_scales)
-            .zip(&mut b_soc)
-        {
-            let (orig_con, entries, _) = &qp.equalities[row_idx];
-            let j_dc: f64 = entries.iter().map(|&(v, c)| c * dc[v]).sum();
-            *b_val += ((g_l[*orig_con] - g_y[*orig_con]) - j_dc) / scale;
-        }
-
-        // Compute `g_s = G_red * s_cur`.
-        let mut g_s = vec![0.0; m_g];
-        for (col, &sc) in s_cur.iter().enumerate() {
-            if sc == 0.0 {
-                continue;
-            }
-            let start = self.g_mat.col_ptr[col] as usize;
-            let end = self.g_mat.col_ptr[col + 1] as usize;
-            for idx in start..end {
-                g_s[self.g_mat.row_idx[idx] as usize] += self.g_mat.values[idx] * sc;
-            }
-        }
-
-        let mut hl_soc = vec![f64::NEG_INFINITY; m_g];
-        let mut hu_soc = vec![f64::INFINITY; m_g];
-        for (r, meta) in self.ineq_rows.iter().enumerate() {
-            let need_lo = self.h_l[r].is_finite();
-            let need_hi = self.h_u[r].is_finite();
-            let mut lo = f64::NEG_INFINITY;
-            let mut hi = f64::INFINITY;
-            let gs = g_s[r];
-            for &(origin, scale) in &meta.sources {
-                let inv = 1.0 / scale;
-                let (nlo, nhi) = match origin {
-                    IneqOrigin::ElimBound(p) => {
-                        let a = if qp.d_l[p].is_finite() {
-                            qp.d_l[p] - c_next[p]
-                        } else {
-                            f64::NEG_INFINITY
-                        };
-                        let b = if qp.d_u[p].is_finite() {
-                            qp.d_u[p] - c_next[p]
-                        } else {
-                            f64::INFINITY
-                        };
-                        if scale > 0.0 {
-                            (a * inv, b * inv)
-                        } else {
-                            (b * inv, a * inv)
-                        }
-                    }
-                    IneqOrigin::Original { orig_con, ineq_idx } if orig_con >= g_y.len() => {
-                        let (_, entries, q_lo, q_hi) = &qp.inequalities[ineq_idx];
-                        let c_dot: f64 = entries.iter().map(|&(v, c)| c * c_next[v]).sum();
-                        let a = if q_lo.is_finite() {
-                            *q_lo - c_dot
-                        } else {
-                            f64::NEG_INFINITY
-                        };
-                        let b = if q_hi.is_finite() {
-                            *q_hi - c_dot
-                        } else {
-                            f64::INFINITY
-                        };
-                        if scale > 0.0 {
-                            (a * inv, b * inv)
-                        } else {
-                            (b * inv, a * inv)
-                        }
-                    }
-                    IneqOrigin::Original { orig_con, ineq_idx } => {
-                        let entries = &qp.inequalities[ineq_idx].1;
-                        let j_dc: f64 = entries.iter().map(|&(v, c)| c * dc[v]).sum();
-                        let a = if g_l[orig_con].is_finite() {
-                            g_l[orig_con] - g_y[orig_con] - j_dc
-                        } else {
-                            f64::NEG_INFINITY
-                        };
-                        let b = if g_u[orig_con].is_finite() {
-                            g_u[orig_con] - g_y[orig_con] - j_dc
-                        } else {
-                            f64::INFINITY
-                        };
-                        if scale > 0.0 {
-                            (
-                                if a.is_finite() {
-                                    gs + a * inv
-                                } else {
-                                    f64::NEG_INFINITY
-                                },
-                                if b.is_finite() {
-                                    gs + b * inv
-                                } else {
-                                    f64::INFINITY
-                                },
-                            )
-                        } else {
-                            (
-                                if b.is_finite() {
-                                    gs + b * inv
-                                } else {
-                                    f64::NEG_INFINITY
-                                },
-                                if a.is_finite() {
-                                    gs + a * inv
-                                } else {
-                                    f64::INFINITY
-                                },
-                            )
-                        }
-                    }
-                };
-                if need_lo {
-                    lo = lo.max(nlo);
-                }
-                if need_hi {
-                    hi = hi.min(nhi);
-                }
-            }
-            if need_lo && need_hi && lo > hi {
-                let mid = 0.5 * (lo + hi);
-                lo = mid;
-                hi = mid;
-            }
-            if need_lo {
-                hl_soc[r] = lo;
-            }
-            if need_hi {
-                hu_soc[r] = hi;
-            }
-        }
-        (b_soc, hl_soc, hu_soc)
-    }
-
-    /// Compute the shifted reduced objective gradient `g_red + T^T H (c_next - c_0)`
-    /// for a Fletcher-Leyffer second-order correction.
-    pub(crate) fn shifted_grad(&self, qp: &QpProblem<'_>, c_next: &[f64]) -> Vec<f64> {
-        let mut g_soc = self.g_red.clone();
-        if qp.hessian.is_empty() {
-            return g_soc;
-        }
-        let mut w = vec![0.0; self.n_orig];
-        for &(i, j, val) in qp.hessian {
-            if val == 0.0 {
-                continue;
-            }
-            let dci = c_next[i] - self.expand_c[i];
-            let dcj = c_next[j] - self.expand_c[j];
-            if i == j {
-                w[i] += val * dci;
-            } else {
-                w[i] += val * dcj;
-                w[j] += val * dci;
-            }
-        }
-        for (j, &wj) in w.iter().enumerate() {
-            if wj != 0.0 {
-                for &(k, t_jk) in &self.expand_t[j] {
-                    g_soc[k] += wj * t_jk;
-                }
-            }
-        }
-        g_soc
+    /// Allow reduced steps up to `radius` only.
+    pub(crate) fn limit_step(&mut self, qp: &QpProblem<'_>, radius: f64) {
+        (self.s_l, self.s_u) = step_box(qp, &self.retained_vars, radius);
     }
 
     /// Expand a reduced step `s` to `d = c + T s`.
@@ -1553,8 +1317,8 @@ impl ReducedQp {
             {
                 let contrib = zu / scale;
                 match origin {
-                    IneqOrigin::Original { orig_con, .. } => lambda[orig_con] += contrib,
-                    IneqOrigin::ElimBound(v) => z_box[v] += contrib,
+                    IneqOrigin::Original(row) => lambda[row] += contrib,
+                    IneqOrigin::Bound(v) => z_box[v] += contrib,
                 }
             }
             if zl != 0.0
@@ -1562,8 +1326,8 @@ impl ReducedQp {
             {
                 let contrib = -zl / scale;
                 match origin {
-                    IneqOrigin::Original { orig_con, .. } => lambda[orig_con] += contrib,
-                    IneqOrigin::ElimBound(v) => z_box[v] += contrib,
+                    IneqOrigin::Original(row) => lambda[row] += contrib,
+                    IneqOrigin::Bound(v) => z_box[v] += contrib,
                 }
             }
         }
@@ -2120,60 +1884,6 @@ mod tests {
             .unwrap();
         assert_eq!(red_sol.status, PiqpStatus::Solved);
 
-        // Verify Fletcher-Leyffer second-order correction via shifted_rhs /
-        // shifted_grad and factorization reuse (`solve_updated_rhs`): perturb
-        // both pivot rows and the remaining water-balance row and confirm the
-        // corrected step satisfies every equality and the interior bound d[9] <= 0.08.
-        let targets = [0.02, -0.03, 0.04, 1., 4., 7., 2., -5., 8., 3.];
-        let mut g_y = vec![0.0; 10];
-        let mut d_cur = vec![0.0; n];
-        reduced.expand_with_particular(&reduced.expand_c, &red_sol.x, &mut d_cur);
-        for &(i, ref entries, _) in &equalities {
-            let lhs: f64 = entries.iter().map(|&(j, a)| a * d_cur[j]).sum();
-            g_y[i] = lhs;
-        }
-        // Inject a nonlinear defect on a pivot row and on the remaining row.
-        g_y[3] += 0.015;
-        g_y[0] -= 0.012;
-        let mut dc = vec![0.0; n];
-        reduced.particular_correction(&g_y, &targets, &mut dc);
-        let c_next: Vec<f64> = reduced
-            .expand_c
-            .iter()
-            .zip(&dc)
-            .map(|(a, b)| a + b)
-            .collect();
-        let (b_soc, hl_soc, hu_soc) =
-            reduced.shifted_rhs(&qp, &g_y, &targets, &targets, &red_sol.x, &c_next, &dc);
-        let g_soc = reduced.shifted_grad(&qp, &c_next);
-        let soc_sol = solver
-            .solve_updated_rhs(
-                &g_soc,
-                &b_soc,
-                &hl_soc,
-                &hu_soc,
-                None,
-                None,
-                PiqpConfig::default(),
-            )
-            .unwrap();
-        assert_eq!(soc_sol.status, PiqpStatus::Solved);
-        let mut d_soc = vec![0.0; n];
-        reduced.expand_with_particular(&c_next, &soc_sol.x, &mut d_soc);
-        let delta: Vec<f64> = d_soc.iter().zip(&d_cur).map(|(a, b)| a - b).collect();
-        for &(i, ref entries, _) in &equalities {
-            let linearized = g_y[i] + entries.iter().map(|&(j, a)| a * delta[j]).sum::<f64>();
-            assert!(
-                (linearized - targets[i]).abs() < 1e-8,
-                "SOC violated equality {i}: {linearized} vs {}",
-                targets[i]
-            );
-        }
-        assert!(
-            d_soc[9] <= 0.08 + 1e-7,
-            "SOC violated eliminated substep bound d[9]: {}",
-            d_soc[9]
-        );
         let expanded = reduced.expand_and_recover_duals(
             &qp,
             10,

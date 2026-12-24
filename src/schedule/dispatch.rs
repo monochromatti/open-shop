@@ -174,7 +174,7 @@ impl PreparedProblem<'_> {
         // Largest limit excess on finer steps since the last verified plan.
         let mut excess = f64::INFINITY;
         // Share of income that the last income solve may have left.
-        let mut remaining = f64::INFINITY;
+        let mut remaining = options.time_accuracy.relative_objective;
         let mut warm = None;
         let mut current: Option<Schedule> = None;
         let mut best: Option<Schedule> = None;
@@ -218,12 +218,12 @@ impl PreparedProblem<'_> {
                         controls.clone(),
                         projected.as_ref().or(initial),
                         &budget,
-                        // The plan decides the first water plan. Later ones
-                        // only repair what finer steps showed.
+                        // Finer steps changed the limits, not the plan. Only
+                        // return to them, so that the steps can settle.
                         if warm.is_none() {
-                            nlp::Termination::Feasibility
+                            remaining
                         } else {
-                            nlp::Termination::Repair
+                            f64::INFINITY
                         },
                         deadline,
                     )?)
@@ -304,9 +304,7 @@ impl PreparedProblem<'_> {
                 let income = result.objective.abs().max(1.);
                 let accuracy = match (purpose, &result.time_error) {
                     (Purpose::Optimum, _) => 0.,
-                    (Purpose::Value, Some(error)) if remaining.is_finite() => {
-                        error.objective_difference / income
-                    }
+                    (Purpose::Value, Some(error)) => error.objective_difference / income,
                     (Purpose::Value, _) => options.time_accuracy.relative_objective,
                 };
                 let gain = best
@@ -338,7 +336,7 @@ impl PreparedProblem<'_> {
                     controls.clone(),
                     Some(&point),
                     &budget,
-                    nlp::Termination::Optimality { gain: remaining },
+                    remaining,
                     deadline,
                 ) {
                     Ok(s) => Some(s),
@@ -416,7 +414,7 @@ impl PreparedProblem<'_> {
         controls: DiscreteControls,
         start: Option<&StartingPoint>,
         options: &SolveOptions,
-        termination: nlp::Termination,
+        gain: f64,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
         let started = Instant::now();
@@ -462,7 +460,7 @@ impl PreparedProblem<'_> {
                 warm.as_ref().or(start),
                 &points,
                 &budget,
-                termination,
+                gain,
                 deadline,
             )?;
             if let Some(feasible) = verified
@@ -473,8 +471,7 @@ impl PreparedProblem<'_> {
                 best_feasible = Some(feasible);
             }
             let tolerance = options.tolerance.max(PHYSICAL);
-            if matches!(termination, nlp::Termination::Optimality { .. })
-                && result.validation.water_balance <= tolerance
+            if result.validation.water_balance <= tolerance
                 && result.validation.pressure_balance <= HEAD * tolerance
                 && result.objective.is_finite()
                 && best_trial
@@ -556,7 +553,7 @@ impl PreparedProblem<'_> {
         start: Option<&StartingPoint>,
         points: &OperatingPoints,
         options: &SolveOptions,
-        termination: nlp::Termination,
+        gain: f64,
         deadline: Deadline,
     ) -> Result<(Schedule, Option<Schedule>), Error> {
         deadline.check()?;
@@ -578,7 +575,7 @@ impl PreparedProblem<'_> {
                         .is_ok_and(|p| p.controls == controls));
             Some(nlp::Replayed { feasible, states })
         };
-        let point = nlp::solve(problem, &budget, termination, Some(&mut replay))?;
+        let point = nlp::solve(problem, &budget, gain, Some(&mut replay))?;
         // The result of the solve is worth this replay even after the deadline.
         let schedule = |x: &[f64]| {
             variables.reconstruct(self, &controls, x, options.tolerance, Deadline::default())

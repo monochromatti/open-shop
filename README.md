@@ -44,8 +44,9 @@ libclang.
    complete plan, the discrete choices are fixed. A trust-region sequential quadratic
    programming solver eliminates fixed variables and local sparse equalities
    (collapsing intermediate river-transport chains onto coarse flow variables),
-   solves a single always-feasible exact-penalty quadratic subproblem with
-   sparse PIQP, and recovers full Karush–Kuhn–Tucker multipliers. First
+   and solves sparse quadratic subproblems with PIQP. Every step is replaced by
+   a simulation of its controls, so all points it compares are physical
+   trajectories. One loop raises income and restores operating limits. First
    derivatives are exact; each physical law contributes the positive
    semidefinite part of its exact second derivative, which keeps every
    subproblem convex. It adjusts continuous discharges,

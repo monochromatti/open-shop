@@ -152,13 +152,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         Deadline::default(),
     )
     .unwrap();
-    let result = nlp::solve(
-        dispatch.problem,
-        &SolveOptions::default(),
-        nlp::Termination::Optimality { gain: 0. },
-        None,
-    )
-    .unwrap();
+    let result = nlp::solve(dispatch.problem, &SolveOptions::default(), 0., None).unwrap();
     let variables = dispatch.variables;
     let returned = variables
         .reconstruct(&problem, &discrete, &result.x, 1e-7, Deadline::default())
@@ -229,7 +223,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
             discrete,
             None,
             &SolveOptions::default(),
-            nlp::Termination::Optimality { gain: 0. },
+            0.,
             Deadline::default(),
         )
         .unwrap();
@@ -390,7 +384,7 @@ fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
                 time_limit: 3.,
                 ..Default::default()
             },
-            nlp::Termination::Optimality { gain: 0. },
+            0.,
             Deadline::default(),
         )
         .unwrap();

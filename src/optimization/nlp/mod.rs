@@ -21,17 +21,6 @@ use pounce_nl::nl_reader::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp, Unary
 use crate::{Error, SolveOptions, deadline::Deadline};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Termination {
-    /// Maximize income until a step can raise it by no more than the share
-    /// `gain`, as far as the local model shows.
-    Optimality { gain: f64 },
-    /// Raise income until a point obeys all limits.
-    Feasibility,
-    /// Obey all limits with the smallest change.
-    Repair,
-}
-
 pub(crate) struct NlpSolution {
     pub x: Vec<f64>,
     pub status: SolverStatus,
@@ -44,16 +33,14 @@ pub(crate) struct NlpSolution {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SolverStatus {
-    /// The feasibility phase reached its target without optimizing income.
-    Feasible,
     /// Feasible, and the first-order optimality (KKT) conditions hold to
     /// the tolerance.
     Optimal,
-    /// Feasible, but stationarity is not established: the step, or both the
-    /// predicted and realized objective changes, became negligible.
+    /// Feasible, and the local model predicts no more income than the accuracy
+    /// asked for. Stationarity is not established.
     Acceptable,
-    /// The trust-region search exhausted its retries or contracted to its
-    /// minimum radius at a feasible iterate without establishing convergence.
+    /// No step from a feasible point gained what the local model predicts,
+    /// however short.
     Stalled,
     /// The iteration limit was reached.
     IterationLimit,
@@ -346,10 +333,13 @@ pub(crate) struct Replayed {
 /// Replay the controls of a point. `None` when no trajectory follows from them.
 pub(crate) type Replay<'a> = dyn FnMut(&[f64]) -> Option<Replayed> + 'a;
 
+/// Maximize income until at most the share `gain` of it is left, as far as the
+/// local model shows. With an infinite `gain`, make the smallest change that
+/// obeys the limits.
 pub(crate) fn solve(
     mut problem: Nlp,
     options: &SolveOptions,
-    termination: Termination,
+    gain: f64,
     replay: Option<&mut Replay<'_>>,
 ) -> Result<NlpSolution, Error> {
     options.validate()?;
@@ -371,7 +361,7 @@ pub(crate) fn solve(
     let mut solution = sqp::solve(
         &mut scaled,
         options,
-        termination,
+        gain,
         replay.as_mut().map(|r| r as &mut Replay<'_>),
         hints.as_ref(),
     )?;
@@ -401,7 +391,7 @@ mod tests {
             let point = solve(
                 prepare(&m, vec![]).unwrap(),
                 &SolveOptions::default(),
-                Termination::Optimality { gain: 0. },
+                0.,
                 None,
             )
             .unwrap();
@@ -451,7 +441,7 @@ mod tests {
                     time_limit: 3.,
                     ..Default::default()
                 },
-                Termination::Optimality { gain: 0. },
+                0.,
                 None,
             )
             .unwrap();
@@ -479,7 +469,7 @@ mod tests {
                 max_iterations: 1,
                 ..Default::default()
             },
-            Termination::Optimality { gain: 0. },
+            0.,
             None,
         )
         .unwrap();
@@ -490,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn feasibility_termination_returns_a_point_satisfying_original_nonlinear_rows() {
+    fn an_infeasible_start_reaches_the_nearest_point_within_the_limits() {
         let m = Model::new("nearest feasible controls");
         variable!(m, 0.1 <= x <= 10., initial = 0.2);
         variable!(m, 0.1 <= y <= 10., initial = 0.2);
@@ -502,16 +492,15 @@ mod tests {
                 time_limit: 3.,
                 ..Default::default()
             },
-            Termination::Repair,
+            0.,
             None,
         )
         .unwrap();
-        assert_eq!(result.status, SolverStatus::Feasible);
-        assert!(!result.status.converged());
+        assert!(result.status.converged(), "{:?}", result.status);
         let a = result.x[x.var_id().unwrap().index()];
         let b = result.x[y.var_id().unwrap().index()];
         assert!(a * b >= 1. - 1e-8);
-        assert!((0.1..=10.).contains(&a) && (0.1..=10.).contains(&b));
+        assert!((a - 1.).abs() < 1e-4 && (b - 1.).abs() < 1e-4, "{a} {b}");
     }
 
     #[test]
@@ -636,7 +625,7 @@ mod tests {
                     time_limit: 3.,
                     ..Default::default()
                 },
-                Termination::Optimality { gain: 0. },
+                0.,
                 None,
             )
             .unwrap();

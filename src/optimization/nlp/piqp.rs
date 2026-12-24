@@ -33,21 +33,6 @@ impl CscMatrix {
         }
     }
 
-    /// The product with a vector.
-    pub(crate) fn times(&self, x: &[f64]) -> Vec<f64> {
-        let mut product = vec![0.; self.nrows];
-        for (ends, x) in self.col_ptr.windows(2).zip(x) {
-            let column = ends[0] as usize..ends[1] as usize;
-            for (&row, a) in self.row_idx[column.clone()]
-                .iter()
-                .zip(&self.values[column])
-            {
-                product[row as usize] += a * x;
-            }
-        }
-        product
-    }
-
     /// Append an empty or singleton column without rebuilding existing columns.
     pub(crate) fn append_column(&mut self, entry: Option<(usize, f64)>) {
         if let Some((row, value)) = entry {
