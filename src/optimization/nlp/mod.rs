@@ -125,7 +125,7 @@ pub(crate) fn prepare_before(
     let mut con_names = Vec::new();
     let mut g_l: Vec<f64> = Vec::new();
     let mut g_u: Vec<f64> = Vec::new();
-    let mut affine_rows = std::collections::HashMap::<_, usize>::new();
+    let mut affine_rows = std::collections::HashMap::<_, (usize, f64)>::new();
     for row in rows.algebraic().iter().filter(|row| row.active) {
         deadline.check()?;
         let (linear, residual) = split_linear(&arena, row.lhs);
@@ -150,32 +150,36 @@ pub(crate) fn prepare_before(
         {
             continue;
         }
-        let lo = row.lower - linear.constant;
-        let hi = row.upper - linear.constant;
-        if residual.is_empty() {
-            // Equal coefficient vectors constrain the same quantity. Their
-            // intersection has the same feasible set and needs one solver row.
-            let key: Vec<_> = linear
+        let limits = (row.lower - linear.constant, row.upper - linear.constant);
+        if residual.is_empty()
+            && let Some(&(_, lead)) = linear.coeffs.iter().find(|(_, c)| *c != 0.)
+        {
+            // Rows with proportional coefficients constrain the same quantity.
+            // Kept apart, they can leave no interior, as when a minimum
+            // release equals the capacity, and their multipliers are then
+            // unbounded. The intersection of their limits has the same
+            // feasible set and needs one solver row.
+            let direction: Vec<_> = linear
                 .coeffs
                 .iter()
-                .map(|(v, c)| (v.index(), c.to_bits()))
+                .map(|(v, c)| (v.index(), (c / lead).to_bits()))
                 .collect();
-            if let Some(&previous) = affine_rows.get(&key) {
-                let intersection = (lo.max(g_l[previous]), hi.min(g_u[previous]));
-                if intersection.0 <= intersection.1 {
-                    g_l[previous] = intersection.0;
-                    g_u[previous] = intersection.1;
+            if let Some(&(previous, scale)) = affine_rows.get(&direction) {
+                let (lower, upper) = times(limits, scale / lead);
+                let both = (lower.max(g_l[previous]), upper.min(g_u[previous]));
+                if both.0 <= both.1 {
+                    (g_l[previous], g_u[previous]) = both;
                     continue;
                 }
             } else {
-                affine_rows.insert(key, constraints.len());
+                affine_rows.insert(direction, (constraints.len(), lead));
             }
         }
         constraints.push(lower_residual(&arena, residual, &mut expressions)?);
         con_linear.push(linear.coeffs.iter().map(|(v, c)| (v.index(), *c)).collect());
         con_names.push(row.name.to_string());
-        g_l.push(lo);
-        g_u.push(hi);
+        g_l.push(limits.0);
+        g_u.push(limits.1);
     }
     let (linear, residual) = split_linear(&arena, objective.expr);
     let mut problem = NlProblem::from_expressions(NlProblemParts {
@@ -209,6 +213,15 @@ pub(crate) fn prepare_before(
     let base = NlTnlp::try_new(problem).map_err(Error::Model)?;
     deadline.check()?;
     Nlp::new(base, laws)
+}
+
+/// Lower and upper limits of `factor` times a quantity.
+fn times((lower, upper): (f64, f64), factor: f64) -> (f64, f64) {
+    if factor > 0. {
+        (lower * factor, upper * factor)
+    } else {
+        (upper * factor, lower * factor)
+    }
 }
 
 fn lower_residual(
@@ -379,7 +392,8 @@ mod tests {
             variable!(m, 0. <= upstream <= 5., initial = 1.);
             variable!(m, 0. <= downstream <= 5., initial = 1.);
             constraint!(m, upstream + downstream >= 2.);
-            constraint!(m, upstream + downstream + 1. <= 4.);
+            // At most 3, written in another unit and direction.
+            constraint!(m, -20. * upstream - 20. * downstream - 10. >= -70.);
             constraint!(m, upstream + downstream <= 4.);
             objective!(m, Min, sense * (upstream + downstream));
             let point = solve(

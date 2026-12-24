@@ -1694,6 +1694,13 @@ transfer weights already imply them. Positive environmental requirements,
 capacity limits and signed channel bounds remain in the model. These are
 algebraic reductions of the same physical problem.
 
+Limits on the same quantity can also come from different parts of the model,
+such as a minimum release and the capacity of the river below. If the two are
+equal, the pair $R>=ell$ and $R<=ell$ has no interior and its multipliers can
+grow without limit while their difference stays the same. We therefore
+intersect the limits of rows with proportional coefficients before dispatch.
+Equal limits then become one equation with one finite multiplier.
+
 An outlet can also be dry throughout an operating interval. Suppose
 the maximum permitted level $Z_max$ is the spill crest and the rating
 curve is nonnegative and nondecreasing. Then $F(Z_max)=0$ implies
