@@ -358,15 +358,25 @@ within six seconds of their start. Unchanged code ran up to a
 quarter slower in the later run, so times differ by that much without cause.
 Compare versions by alternating runs on the same saved plans.
 
+The same cases ran again with the version that reaches the limits from any
+start (next section). Median shares were 99.093, 99.086, 99.043 and 98.975%.
+Over fourteen days, 6 of 30 plans had no schedule at 60 seconds, against 2 of 30
+an hour earlier with nearly the same code. The machine had become slower: the
+time to the first upper bound, whose code had not changed, rose from 7.9 to 9.3
+seconds (median), and to 13 in alternating runs, where both versions did
+equally well. In every run the first schedule came after about five times that
+time. Sixty seconds are thus barely enough for fourteen days on this machine,
+and a slower one loses plans.
+
 ## Does the result depend on settings or on the start?
 
 Each internal constant of the dispatch was multiplied and divided by four, on
-three saved seven-day plans with 20 seconds each: the weight of the proximal
+three saved seven-day plans with 25 seconds each: the weight of the proximal
 term, the price of a violation, the time kept for landing, the accepted share
 of the predicted gain, the accuracy of the quadratic programs, the first trust
 radius, its contraction, the margin for nearby limits and the first bound on
-the violation. Every plan still gave a verified schedule. Income changed by
-−0.043% to +0.018%. In the previous solver a quarter of the first radius cost
+the violation. All 54 runs gave a verified schedule. Income changed by −0.037%
+to +0.039%. In the previous solver a quarter of the first radius cost
 5.9% on one plan, and four times that radius left another without a schedule.
 
 The same plans were then started from other flows: every running unit at its
