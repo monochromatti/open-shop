@@ -29,9 +29,8 @@ const MAX_ELIM_DEPTH: usize = 4;
 const PIVOT_REL_TOL: f64 = 0.25;
 /// Minimum absolute pivot magnitude.
 const PIVOT_ABS_TOL: f64 = 1e-6;
-/// Share of the trust radius within which a limit out of reach can still
-/// become active. Corrections of a step for curvature reuse its reduced
-/// problem and can leave the linearized range.
+/// Share of the trust radius that counts as close to a limit. A shorter step
+/// reuses the reduced problem, so rows this far out of reach stay in it.
 pub(crate) const NEARBY: f64 = 0.01;
 /// Smallest coefficient by which a row is divided.
 const MIN_ROW_SCALE: f64 = 1e-4;
@@ -101,7 +100,7 @@ struct MergedRow {
     /// `(origin, scale)` where `normalized_row = orig_row / scale`.
     lower_source: Option<(IneqOrigin, f64)>,
     upper_source: Option<(IneqOrigin, f64)>,
-    /// All original rows merged into this normalized direction (for exact SOC bound shifts).
+    /// All original rows merged into this normalized direction.
     sources: Vec<(IneqOrigin, f64)>,
 }
 

@@ -189,80 +189,60 @@ impl NlpStructure {
         ))
     }
 
-    /// Compute the Lagrangian gradient `grad + J^T * lambda`.
-    fn lagrangian_gradient(&self, grad: &[f64], jac_vals: &[f64], lambda: &[f64]) -> Vec<f64> {
-        let mut grad_lag = grad.to_vec();
-        for (k, &val) in jac_vals.iter().enumerate() {
-            let r = self.jac_rows[k] as usize;
-            let c = self.jac_cols[k] as usize;
-            grad_lag[c] += val * lambda[r];
+    /// `∇f + ∇cᵀ λ`
+    fn lagrangian_gradient(&self, derivatives: &Derivatives, lambda: &[f64]) -> Vec<f64> {
+        let mut gradient = derivatives.grad.clone();
+        let entries = self.jac_rows.iter().zip(&self.jac_cols);
+        for ((&row, &column), a) in entries.zip(&derivatives.jac) {
+            gradient[column as usize] += a * lambda[row as usize];
         }
-        grad_lag
+        gradient
     }
 
-    /// Compute unscaled L1 `(dual_l1, comp_l1)` KKT residuals at `(x, g_val, lambda)`,
-    /// matching `InflowValues::prices`. Returns `None` if any value is non-finite or
-    /// an active inequality multiplier corresponds to an infinite bound.
-    #[allow(clippy::too_many_arguments)]
-    fn kkt_residuals(
+    /// Sums of the stationarity and complementarity residuals, as in
+    /// `InflowValues::prices`. `kinks` is the range of the gradient below a
+    /// change of slope. `None` if a value is not finite or a multiplier
+    /// belongs to an absent limit.
+    fn optimality_residuals(
         &self,
-        x: &[f64],
-        g_val: &[f64],
+        it: &Iterate,
         lambda: &[f64],
-        grad: &[f64],
-        jac_vals: &[f64],
-        kink_slacks: &[f64],
-        tol: f64,
+        derivatives: &Derivatives,
+        kinks: &[f64],
+        tolerance: f64,
     ) -> Option<(f64, f64)> {
-        let mut comp_l1 = 0.0_f64;
+        let (mut stationarity, mut complementarity) = (0., 0.);
         for (i, &multiplier) in lambda.iter().enumerate() {
             if !multiplier.is_finite() {
                 return None;
             }
             if !self.is_eq[i] {
-                comp_l1 += complementary_gap(g_val[i], self.g_l[i], self.g_u[i], multiplier)?;
+                complementarity +=
+                    complementary_gap(it.g[i], self.g_l[i], self.g_u[i], multiplier)?;
             }
         }
-        let grad_lag = self.lagrangian_gradient(grad, jac_vals, lambda);
-        let mut dual_l1 = 0.0_f64;
-        for j in 0..self.n {
-            if (self.x_u[j] - self.x_l[j]).abs() <= ROUNDING {
+        let gradient = self.lagrangian_gradient(derivatives, lambda);
+        for (j, slope) in gradient.into_iter().enumerate() {
+            let (x, lo, hi) = (it.x[j], self.x_l[j], self.x_u[j]);
+            if (hi - lo).abs() <= ROUNDING {
                 continue;
             }
-            let gl = grad_lag[j];
-            if !gl.is_finite() {
+            if !slope.is_finite() {
                 return None;
             }
-            let slack = kink_slacks.get(j).copied().unwrap_or(0.0);
-            if gl > 0.0 && self.x_l[j].is_finite() && (x[j] - self.x_l[j]).abs() <= tol {
-                comp_l1 += (gl * (x[j] - self.x_l[j])).abs();
-            } else if gl < 0.0 && self.x_u[j].is_finite() && (self.x_u[j] - x[j]).abs() <= tol {
-                comp_l1 += (gl * (self.x_u[j] - x[j])).abs();
-            } else if slack > 0.0 && gl > 0.0 {
-                dual_l1 += (gl - slack).max(0.0);
+            let kink = kinks.get(j).copied().unwrap_or(0.);
+            // The multiplier of an active bound balances the slope.
+            if slope > 0. && (x - lo).abs() <= tolerance {
+                complementarity += (slope * (x - lo)).abs();
+            } else if slope < 0. && (hi - x).abs() <= tolerance {
+                complementarity += (slope * (hi - x)).abs();
+            } else if slope > 0. {
+                stationarity += (slope - kink).max(0.);
             } else {
-                dual_l1 += gl.abs();
+                stationarity += slope.abs();
             }
         }
-        Some((dual_l1, comp_l1))
-    }
-
-    /// Test the original nonlinear rows even when the regularized QP step is tiny.
-    /// Uses L1 stationarity and complementarity norms against `tol`, matching
-    /// `InflowValues::prices`.
-    #[allow(clippy::too_many_arguments)]
-    fn stationary_and_complementary(
-        &self,
-        x: &[f64],
-        g_val: &[f64],
-        lambda: &[f64],
-        grad: &[f64],
-        jac_vals: &[f64],
-        kink_slacks: &[f64],
-        tol: f64,
-    ) -> bool {
-        self.kkt_residuals(x, g_val, lambda, grad, jac_vals, kink_slacks, tol)
-            .is_some_and(|(dual_l1, comp_l1)| dual_l1 <= tol && comp_l1 <= tol)
+        Some((stationarity, complementarity))
     }
 
     /// The point `x + d`, exactly on a bound or knot that it misses by no more
@@ -282,24 +262,15 @@ impl NlpStructure {
         }
     }
 
+    /// Largest violation of a bound or constraint, and the sum of all.
     fn violations(&self, x: &[f64], g: &[f64]) -> (f64, f64) {
-        let mut v_inf = 0.0_f64;
-        let mut v_l1 = 0.0_f64;
-        for (j, &xj) in x.iter().enumerate().take(self.n) {
-            let v = (self.x_l[j] - xj).max(xj - self.x_u[j]).max(0.0);
-            v_inf = v_inf.max(v);
-            v_l1 += v;
-        }
-        for (i, &gi) in g.iter().enumerate().take(self.m) {
-            let v = if self.is_eq[i] {
-                (gi - self.g_l[i]).abs()
-            } else {
-                (self.g_l[i] - gi).max(gi - self.g_u[i]).max(0.0)
-            };
-            v_inf = v_inf.max(v);
-            v_l1 += v;
-        }
-        (v_inf, v_l1)
+        let bounds = x.iter().zip(&self.x_l).zip(&self.x_u);
+        let rows = g.iter().zip(&self.g_l).zip(&self.g_u);
+        let outside = |((v, lo), hi): ((&f64, &f64), &f64)| (lo - v).max(v - hi).max(0.);
+        bounds
+            .chain(rows)
+            .map(outside)
+            .fold((0., 0.), |(largest, sum), v| (v.max(largest), sum + v))
     }
 }
 
@@ -339,11 +310,6 @@ fn complementary_gap(value: f64, lower: f64, upper: f64, multiplier: f64) -> Opt
     bound
         .is_finite()
         .then(|| (multiplier * (value - bound)).abs())
-}
-
-#[cfg(test)]
-fn complementary(value: f64, lower: f64, upper: f64, multiplier: f64, tolerance: f64) -> bool {
-    complementary_gap(value, lower, upper, multiplier).is_some_and(|gap| gap <= tolerance)
 }
 
 /// Evaluate quadratic form `0.5 s^T P s` for upper-triangular CSC `P`.
@@ -448,116 +414,74 @@ impl ElasticQp {
         }
     }
 
+    /// `P`, `A` and `G` for the active rows, with a column for each slack.
+    fn assemble(&mut self, reduced: &ReducedQp, model: &LocalModel) -> [CscMatrix; 3] {
+        let (mu, gamma) = (model.penalty, 2. * model.penalty);
+        self.ws_rows.clear();
+        self.row_map.fill(usize::MAX);
+        for r in (0..self.active.len()).filter(|&r| self.active[r]) {
+            self.row_map[r] = self.ws_rows.len();
+            self.ws_rows.push(r);
+        }
+        self.slack_c.clear();
+        let mut p = model.hessian.clone();
+        let mut a = reduced.a_mat.clone();
+        let mut g = reduced.g_mat.select_rows(&self.row_map, self.ws_rows.len());
+        if !self.slack {
+            return [p, a, g];
+        }
+        // `scale` converts a slack of the reduced row back to the violation of
+        // the row it came from, which the penalty prices.
+        let mut add_slack = |scale: f64, equality, inequality| {
+            let column = reduced.n_red + self.slack_c.len();
+            self.slack_c.push(mu * scale);
+            p.nrows += 1;
+            p.append_column(Some((column, gamma * scale)));
+            a.append_column(equality);
+            g.append_column(inequality);
+        };
+        for (row, &scale) in reduced.eq_row_scales.iter().enumerate() {
+            for sign in [1., -1.] {
+                add_slack(scale, Some((row, sign)), None);
+            }
+        }
+        for (row, &r) in self.ws_rows.iter().enumerate() {
+            let scale = reduced.ineq_scales[r];
+            for (limit, sign) in [(reduced.h_l[r], 1.), (reduced.h_u[r], -1.)] {
+                if limit.is_finite() {
+                    add_slack(scale, None, Some((row, sign)));
+                }
+            }
+        }
+        [p, a, g]
+    }
+
     fn solve(
         &mut self,
         solver: &mut PiqpSolver,
         reduced: &ReducedQp,
         model: &LocalModel,
     ) -> Result<UnifiedQpSolution, Error> {
-        let (p_psd, cfg) = (&model.hessian, model.qp);
-        let (g_red, b_red) = (&reduced.g_red, &reduced.b_red);
+        let (n_base, b_red, cfg) = (reduced.n_red, &reduced.b_red, model.qp);
         let (h_l, h_u) = (&reduced.h_l, &reduced.h_u);
-        let (mu, gamma) = (model.penalty, 2. * model.penalty);
-        let n_base = reduced.n_red;
-        let m_a = b_red.len();
         let m_g = h_l.len();
 
         // Each pass adds the slacks or a row, so the loop ends.
         loop {
-            let mut res = if self.factored {
-                let n_ws = self.ws_rows.len();
-                let n_total = n_base + self.slack_c.len();
-                let mut c_aug = Vec::with_capacity(n_total);
-                c_aug.extend_from_slice(g_red);
-                c_aug.extend_from_slice(&self.slack_c);
-                let mut hl_ws = Vec::with_capacity(n_ws);
-                let mut hu_ws = Vec::with_capacity(n_ws);
-                for &original in &self.ws_rows {
-                    hl_ws.push(h_l[original]);
-                    hu_ws.push(h_u[original]);
-                }
-                let mut x_l = reduced.s_l.clone();
-                x_l.resize(n_total, 0.0);
-                let mut x_u = reduced.s_u.clone();
-                x_u.resize(n_total, f64::INFINITY);
-                solver.solve_updated_rhs(
-                    &c_aug,
-                    b_red,
-                    &hl_ws,
-                    &hu_ws,
-                    Some(&x_l),
-                    Some(&x_u),
-                    cfg,
-                )?
+            let matrices = (!self.factored).then(|| self.assemble(reduced, model));
+            let limits = |h: &[f64]| -> Vec<f64> { self.ws_rows.iter().map(|&r| h[r]).collect() };
+            let (hl_ws, hu_ws) = (limits(h_l), limits(h_u));
+            let cost = [&reduced.g_red[..], &self.slack_c].concat();
+            let (mut x_l, mut x_u) = (reduced.s_l.clone(), reduced.s_u.clone());
+            x_l.resize(cost.len(), 0.0);
+            x_u.resize(cost.len(), f64::INFINITY);
+            let mut res = if let Some([p, a, g]) = matrices {
+                solver.solve_qp(&p, &cost, &a, b_red, &g, &hl_ws, &hu_ws, &x_l, &x_u, cfg)?
             } else {
-                self.ws_rows.clear();
-                self.row_map.fill(usize::MAX);
-                for (r, &is_act) in self.active.iter().enumerate() {
-                    if is_act {
-                        self.row_map[r] = self.ws_rows.len();
-                        self.ws_rows.push(r);
-                    }
-                }
-                let n_ws = self.ws_rows.len();
-                self.slack_c.clear();
-
-                let mut hl_ws = Vec::with_capacity(n_ws);
-                let mut hu_ws = Vec::with_capacity(n_ws);
-                for &original in &self.ws_rows {
-                    hl_ws.push(h_l[original]);
-                    hu_ws.push(h_u[original]);
-                }
-
-                let mut p_aug = p_psd.clone();
-                let mut a_aug = reduced.a_mat.clone();
-                let mut g_aug = reduced.g_mat.select_rows(&self.row_map, n_ws);
-                let mut c_aug = g_red.to_vec();
-                // `scale` converts a slack of the reduced row back to the
-                // violation of the row it came from, which the penalty prices.
-                let mut add_slack = |scale: f64, equality, inequality| {
-                    let col = c_aug.len();
-                    let lin = mu * scale;
-                    c_aug.push(lin);
-                    self.slack_c.push(lin);
-                    p_aug.nrows += 1;
-                    p_aug.append_column(Some((col, gamma * scale)));
-                    a_aug.append_column(equality);
-                    g_aug.append_column(inequality);
-                };
-                let (equalities, inequalities) = if self.slack {
-                    (m_a, &self.ws_rows[..])
-                } else {
-                    (0, &[][..])
-                };
-                for row in 0..equalities {
-                    for sign in [1., -1.] {
-                        add_slack(reduced.eq_row_scales[row], Some((row, sign)), None);
-                    }
-                }
-                for (row, &original) in inequalities.iter().enumerate() {
-                    let scale = reduced.ineq_scales[original];
-                    if reduced.h_l[original].is_finite() {
-                        add_slack(scale, None, Some((row, 1.)));
-                    }
-                    if reduced.h_u[original].is_finite() {
-                        add_slack(scale, None, Some((row, -1.)));
-                    }
-                }
-                let n_total = c_aug.len();
-
-                let mut x_l_aug = Vec::with_capacity(n_total);
-                x_l_aug.extend_from_slice(&reduced.s_l);
-                x_l_aug.resize(n_total, 0.0);
-                let mut x_u_aug = Vec::with_capacity(n_total);
-                x_u_aug.extend_from_slice(&reduced.s_u);
-                x_u_aug.resize(n_total, f64::INFINITY);
-
-                let sol = solver.solve_qp(
-                    &p_aug, &c_aug, &a_aug, b_red, &g_aug, &hl_ws, &hu_ws, &x_l_aug, &x_u_aug, cfg,
-                )?;
-                self.factored = true;
-                sol
+                let (x_l, x_u) = (Some(&x_l[..]), Some(&x_u[..]));
+                solver.solve_updated_rhs(&cost, b_red, &hl_ws, &hu_ws, x_l, x_u, cfg)?
             };
+            self.factored = true;
 
             if res.status != PiqpStatus::Solved && !self.slack {
                 self.slack = true;
@@ -634,6 +558,7 @@ const PENALTY: f64 = 10.;
 const LANDING_STEPS: f64 = 3.;
 /// PIQP iteration limit per subproblem.
 const QP_MAX_ITERATIONS: i32 = 250;
+
 /// Current point `x` with objective `f`, constraint values `g = c(x)`, the
 /// ∞- and 1-norms of the bound and constraint violation, and the constraint
 /// multipliers `λ` of the last accepted step.
@@ -668,6 +593,16 @@ struct Trial {
     /// Nonzeros of `∇c` while its replay is completed.
     jac: Vec<f64>,
     physical: bool,
+}
+
+impl Trial {
+    /// `None` where a function has no finite value.
+    fn evaluate(&mut self, problem: &mut dyn SqpProblem, s: &NlpStructure) -> Option<Merit> {
+        let f = problem.eval_f(&self.x, true).filter(|f| f.is_finite())?;
+        let evaluated = problem.eval_g(&self.x, false, &mut self.g);
+        let (v_inf, v_l1) = s.violations(&self.x, &self.g);
+        evaluated.then_some(Merit { f, v_inf, v_l1 })
+    }
 }
 
 /// Objective of a trial point and the ∞- and 1-norms of its violation.
@@ -745,7 +680,6 @@ pub(crate) fn solve<'a, 'f>(
         jac: vec![0.0; sqp.structure.jac_rows.len()],
     };
     sqp.simulate_start();
-    let (mut d_l, mut d_u) = (vec![0.0; n], vec![0.0; n]);
     let max_iterations = options.max_iterations.max(0) as usize;
     let status = loop {
         if sqp.iterations >= max_iterations {
@@ -764,9 +698,11 @@ pub(crate) fn solve<'a, 'f>(
 
         // 2. Linearize: min ∇fᵀd + ½dᵀHd  s.t.  l ≤ c + ∇c d ≤ u,  x_l ≤ x + d ≤ x_u,
         //    plus exact concave epigraph variables for nearby turbine discharge knots.
-        d_l.resize(n, 0.0);
-        d_u.resize(n, 0.0);
-        sqp.step_bounds(&mut d_l, &mut d_u);
+        let to = |bound: &[f64]| -> Vec<f64> {
+            let x = &sqp.iterate.x;
+            bound.iter().zip(x).map(|(b, x)| b - x).collect()
+        };
+        let (mut d_l, mut d_u) = (to(&sqp.structure.x_l), to(&sqp.structure.x_u));
         let (mut equalities, mut inequalities) = sqp.linearized_rows(&derivatives.jac);
         let mut grad_qp = derivatives.grad.clone();
         sqp.knots.clear();
@@ -995,11 +931,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             let Trial { x, g, jac, .. } = trial;
             definitions.complete(self.evaluator, s, jac, x, g)?;
         }
-        let f = self.evaluator.eval_f(&trial.x, true);
-        let f = f.filter(|f| f.is_finite())?;
-        let evaluated = self.evaluator.eval_g(&trial.x, false, &mut trial.g);
-        let (v_inf, v_l1) = s.violations(&trial.x, &trial.g);
-        evaluated.then_some(Merit { f, v_inf, v_l1 })
+        trial.evaluate(self.evaluator, s)
     }
 
     /// Evaluate `∇f` and `∇c`. False when a derivative is not finite.
@@ -1058,18 +990,13 @@ impl<'a, 'f> Sqp<'a, 'f> {
 
     /// Whether the iterate meets the first-order optimality conditions.
     fn stationary(&self, derivatives: &Derivatives) -> bool {
-        let it = &self.iterate;
-        it.lambda.as_ref().is_some_and(|lambda| {
-            self.structure.stationary_and_complementary(
-                &it.x,
-                &it.g,
-                lambda,
-                &derivatives.grad,
-                &derivatives.jac,
-                &self.exact_kink_slacks(&it.x, lambda),
-                self.tolerance,
-            )
-        })
+        let (it, tolerance) = (&self.iterate, self.tolerance);
+        let residuals = it.lambda.as_ref().and_then(|lambda| {
+            let kinks = self.exact_kink_slacks(&it.x, lambda);
+            let s = &self.structure;
+            s.optimality_residuals(it, lambda, derivatives, &kinks, tolerance)
+        });
+        residuals.is_some_and(|(s, c)| s <= tolerance && c <= tolerance)
     }
 
     /// Append auxiliary variables `w <= 0` and inequalities for nearby knots
@@ -1153,112 +1080,50 @@ impl<'a, 'f> Sqp<'a, 'f> {
         Ok(added)
     }
 
-    /// Box bounds on the step: `x_l − x ≤ d ≤ x_u − x`.
-    fn step_bounds(&self, d_l: &mut [f64], d_u: &mut [f64]) {
-        let (s, x) = (&self.structure, &self.iterate.x);
-        for j in 0..s.n {
-            d_l[j] = if s.x_l[j].is_finite() {
-                s.x_l[j] - x[j]
-            } else {
-                f64::NEG_INFINITY
-            };
-            d_u[j] = if s.x_u[j].is_finite() {
-                s.x_u[j] - x[j]
-            } else {
-                f64::INFINITY
-            };
-        }
-    }
-
     /// Linearized constraint rows `l − c(x) ≤ ∇cᵢ d ≤ u − c(x)`.
     fn linearized_rows(&self, jac: &[f64]) -> (Vec<EqualityRow>, Vec<InequalityRow>) {
         let s = &self.structure;
-        let mut equalities = Vec::new();
-        let mut inequalities = Vec::new();
-        for (i, &gi) in self.iterate.g.iter().enumerate().take(s.m) {
-            let row_entries: Vec<(usize, f64)> = s.row_jac_map[i]
-                .iter()
-                .filter_map(|&(k, col)| {
-                    let v = jac[k];
-                    (v != 0.0).then_some((col, v))
-                })
-                .collect();
+        let (mut equalities, mut inequalities) = (Vec::new(), Vec::new());
+        for (i, &value) in self.iterate.g.iter().enumerate() {
+            let entries = s.row_jac_map[i].iter().map(|&(k, column)| (column, jac[k]));
+            let entries = entries.filter(|&(_, a)| a != 0.).collect();
+            let (lo, hi) = (s.g_l[i] - value, s.g_u[i] - value);
             if s.is_eq[i] {
-                equalities.push((i, row_entries, s.g_l[i] - gi));
+                equalities.push((i, entries, lo));
             } else {
-                let lo = if s.g_l[i].is_finite() {
-                    s.g_l[i] - gi
-                } else {
-                    f64::NEG_INFINITY
-                };
-                let hi = if s.g_u[i].is_finite() {
-                    s.g_u[i] - gi
-                } else {
-                    f64::INFINITY
-                };
-                inequalities.push((i, row_entries, lo, hi));
+                inequalities.push((i, entries, lo, hi));
             }
         }
         (equalities, inequalities)
     }
 
-    /// The reduction fixed every coordinate, so the step is determined. Take
-    /// it if it reduces the violation. Returns `None` to iterate again.
+    /// The reduction fixed every coordinate, so the step `d` solves the
+    /// linearized equations. Take the longest of `d, d/2, d/4, …` that reduces
+    /// the violation. Returns `None` to iterate again.
     fn determined_step(&mut self, reduced: &ReducedQp) -> Option<SolverStatus> {
+        const HALVINGS: i32 = 12;
         let tol = self.tolerance;
         let d = reduced.expand_primal(&[]);
-        let it = &mut self.iterate;
-        let trial = &mut self.trial;
-        // Halve the Newton step of the determined system until it reduces
-        // the violation; the full step is tried first. Below 2⁻¹² of the
-        // Newton step the system is treated as locally infeasible.
-        let mut alpha = 1.;
-        for _ in 0..12 {
-            for ((value, &xj), &dj) in trial.x.iter_mut().zip(&it.x).zip(&d) {
-                *value = xj + alpha * dj;
+        let length = d.iter().fold(0.0_f64, |max, v| max.max(v.abs()));
+        self.trial.physical = false;
+        for alpha in (0..HALVINGS).map(|k| 0.5_f64.powi(k)) {
+            let point = self.iterate.x.iter().zip(&d);
+            for (value, (x, d)) in self.trial.x.iter_mut().zip(point) {
+                *value = x + alpha * d;
             }
-            let reduces = self
-                .evaluator
-                .eval_f(&trial.x, true)
-                .filter(|v| v.is_finite())
-                .is_some_and(|f_new| {
-                    self.evaluator.eval_g(&trial.x, false, &mut trial.g) && {
-                        let (vt_inf, _) = self.structure.violations(&trial.x, &trial.g);
-                        vt_inf < it.v_inf || (vt_inf <= tol && f_new < it.f)
-                    }
-                });
-            if reduces {
-                break;
-            }
-            alpha *= 0.5;
-        }
-        // The last trial point is `alpha` times the step unless every halving failed.
-        let alpha = if alpha < 2f64.powi(-11) {
-            2. * alpha
-        } else {
-            alpha
-        };
-        let d_inf = alpha * d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        if let Some(f_new) = self
-            .evaluator
-            .eval_f(&trial.x, true)
-            .filter(|v| v.is_finite())
-            && self.evaluator.eval_g(&trial.x, false, &mut trial.g)
-        {
-            let (vt_inf, vt_l1) = self.structure.violations(&trial.x, &trial.g);
-            if vt_inf < it.v_inf || (vt_inf <= tol && f_new < it.f) {
-                it.x.copy_from_slice(&trial.x);
-                it.g.copy_from_slice(&trial.g);
-                it.f = f_new;
-                it.v_inf = vt_inf;
-                it.v_l1 = vt_l1;
+            let merit = self.trial.evaluate(self.evaluator, &self.structure);
+            let it = &self.iterate;
+            let better = |m: &Merit| m.v_inf < it.v_inf || (m.v_inf <= tol && m.f < it.f);
+            if let Some(merit) = merit.filter(better) {
+                self.move_to_trial(merit);
                 self.iterations += 1;
-                if it.v_inf > tol && d_inf > tol * 0.1 {
+                if merit.v_inf > tol && alpha * length > tol * 0.1 {
                     return None;
                 }
+                break;
             }
         }
-        Some(if it.v_inf <= tol {
+        Some(if self.iterate.feasible(tol) {
             SolverStatus::Optimal
         } else {
             SolverStatus::LocalInfeasibility
@@ -1432,13 +1297,12 @@ mod tests {
 
     #[test]
     fn signed_multipliers_require_the_corresponding_active_bound() {
-        let tol = 1e-6;
-        assert!(complementary(1., 1., 3., -2., tol));
-        assert!(complementary(3., 1., 3., 2., tol));
-        assert!(!complementary(1., 1., 3., 2., tol));
-        assert!(!complementary(2., 1., 3., -2., tol));
-        assert!(!complementary(1., 1., f64::INFINITY, 2., tol));
-        assert!(complementary(2., 1., f64::INFINITY, 0., tol));
+        assert_eq!(complementary_gap(1., 1., 3., -2.), Some(0.));
+        assert_eq!(complementary_gap(3., 1., 3., 2.), Some(0.));
+        assert_eq!(complementary_gap(1., 1., 3., 2.), Some(4.));
+        assert_eq!(complementary_gap(2., 1., 3., -2.), Some(2.));
+        assert_eq!(complementary_gap(1., 1., f64::INFINITY, 2.), None);
+        assert_eq!(complementary_gap(2., 1., f64::INFINITY, 0.), Some(0.));
     }
 
     #[test]

@@ -8,7 +8,8 @@ use super::{
 };
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
-    Bounds, Controls, Error, PreparedProblem,
+    Bounds, Controls, Error, Object, Plant, PreparedProblem, ScheduleCase, SoftTarget, Tunnel,
+    Unit,
     operation::data::opening_at,
     optimization::{master::Master, start::DiscreteControls},
     reserves::CapacityIds,
@@ -120,7 +121,8 @@ impl<'m> Master<'m> {
         }
     }
 
-    /// The columns that hold commands, detached from the model.
+    /// The columns that hold commands, detached from the model. With
+    /// `interchange`, equal units are decided together.
     pub(super) fn command_columns(
         &self,
         problem: &PreparedProblem<'_>,
@@ -128,6 +130,7 @@ impl<'m> Master<'m> {
         energy_scale: f64,
         river_on: &[Vec<Expr<'_>>],
         reserve: Option<CapacityIds>,
+        interchange: bool,
     ) -> CommandColumns {
         let system = &problem.case().system;
         let (operating, mesh) = (&problem.data.operating, &problem.mesh);
@@ -221,7 +224,11 @@ impl<'m> Master<'m> {
                 .map(|row| row.iter().map(|&e| id(e)).collect())
                 .collect(),
             reserve,
-            classes: interchangeable_units(problem),
+            classes: if interchange {
+                interchangeable_units(problem)
+            } else {
+                (0..system.units.len()).map(|g| vec![vec![g]]).collect()
+            },
         }
     }
 }
@@ -532,14 +539,43 @@ fn likeliest(cell: &[Position], x: impl Fn(VarId) -> f64) -> usize {
         .unwrap()
 }
 
+/// Every rule of the case that names units or plants, as the names it contains.
+fn naming_rules<'a>(case: &'a ScheduleCase) -> Vec<Vec<&'a str>> {
+    let names = |list: &'a [String]| list.iter().map(String::as_str).collect();
+    let mut rules: Vec<Vec<&str>> = Vec::new();
+    rules.extend(case.commitment.keys().map(|unit| vec![unit.as_str()]));
+    rules.extend(case.operations.iter().filter_map(|o| match &o.object {
+        Object::Unit(name) | Object::Plant(name) => Some(vec![name.as_str()]),
+        _ => None,
+    }));
+    rules.extend(
+        case.soft_constraints
+            .iter()
+            .filter_map(|c| match &c.target {
+                SoftTarget::UnitPower { unit: name, .. }
+                | SoftTarget::UnitDischarge { unit: name, .. }
+                | SoftTarget::PlantPower { plant: name, .. }
+                | SoftTarget::PlantDischarge { plant: name, .. } => Some(vec![name.as_str()]),
+                _ => None,
+            }),
+    );
+    rules.extend(case.reserve_groups.iter().map(|g| names(&g.units)));
+    rules.extend(case.flow_requirements.iter().map(|f| names(&f.units)));
+    let exclusions = case.system.commitment_exclusions.iter();
+    rules.extend(exclusions.flat_map(|x| x.groups.iter().map(|g| names(g))));
+    rules
+}
+
 /// Sets of units that can trade places in every interval without changing
-/// feasibility or value: equal data and state, no rule that names one of
+/// feasibility or value: equal data and state, no rule that names only one of
 /// them or links its intervals, and equal pipes from one node. Units on the
 /// same pipe form one group within the set.
 fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> {
     let system = &problem.case().system;
     let topology = &problem.data.topology;
     let nr = system.reservoirs.len();
+    let rules = naming_rules(problem.case());
+    let treated_alike = |a: &str, b: &str| rules.iter().all(|r| r.contains(&a) == r.contains(&b));
     // The single pipe that feeds a junction with no other connection.
     let pipe = |n: usize| {
         let feeds = topology.tunnel_incidence.get(n)?;
@@ -555,41 +591,36 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
             if a == n { b } else { a }
         })
     };
-    let same_pipe = |a: Option<usize>, b: Option<usize>| match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => {
-            let mut other = system.tunnels[b].clone();
-            other.name.clone_from(&system.tunnels[a].name);
-            other.source.clone_from(&system.tunnels[a].source);
-            other.target.clone_from(&system.tunnels[a].target);
-            same(&system.tunnels[a], &other)
-                && problem.data.operating.tunnels[a]
-                    .iter()
-                    .zip(&problem.data.operating.tunnels[b])
-                    .all(|(x, y)| {
-                        x.capacity == y.capacity && x.positions.len() == 1 && y.positions.len() == 1
-                    })
-        }
-        _ => false,
-    };
-    let named = |name: &str| {
-        problem.case().commitment.contains_key(name)
-            || problem
-                .case()
-                .operations
-                .iter()
-                .any(|o| format!("{:?}", o.object).contains(&format!("{name:?}")))
+    let equal_pipes = |a: Option<usize>, b: Option<usize>| {
+        let (Some(a), Some(b)) = (a, b) else {
+            return a == b;
+        };
+        let (first, second) = (&system.tunnels[a], &system.tunnels[b]);
+        let renamed = Tunnel {
+            name: first.name.clone(),
+            source: first.source.clone(),
+            target: first.target.clone(),
+            ..second.clone()
+        };
+        let limits = &problem.data.operating.tunnels;
+        renamed == *first
+            && limits[a].iter().zip(&limits[b]).all(|(x, y)| {
+                x.capacity == y.capacity && x.positions.len() == 1 && y.positions.len() == 1
+            })
     };
     let twins = |a: usize, b: usize| {
-        let mut other = system.units[b].clone();
-        other.name.clone_from(&system.units[a].name);
-        other.plant.clone_from(&system.units[a].plant);
-        same(&system.units[a], &other)
-            && [a, b].iter().all(|&g| {
-                topology.unit_commitment[g].is_empty()
-                    && !named(&system.units[g].name)
-                    && !named(&system.units[g].plant)
-            })
+        let (first, second) = (&system.units[a], &system.units[b]);
+        let renamed = Unit {
+            name: first.name.clone(),
+            plant: first.plant.clone(),
+            ..second.clone()
+        };
+        renamed == *first
+            && treated_alike(&first.name, &second.name)
+            && treated_alike(&first.plant, &second.plant)
+            && [a, b]
+                .iter()
+                .all(|&g| topology.unit_commitment[g].is_empty())
     };
     // A plant at the end of its own pipe can trade places with another one
     // when both have the same units.
@@ -599,14 +630,17 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
         if p == q {
             return true;
         }
-        let mut other = system.plants[q].clone();
-        other.name.clone_from(&system.plants[p].name);
-        other.source.clone_from(&system.plants[p].source);
+        let (first, second) = (&system.plants[p], &system.plants[q]);
+        let renamed = Plant {
+            name: first.name.clone(),
+            source: first.source.clone(),
+            ..second.clone()
+        };
         let (left, right) = (&topology.incidence[na], &topology.incidence[nb]);
-        same(&system.plants[p], &other)
+        renamed == *first
             && root(a) == root(b)
             && pipe(na).is_some()
-            && same_pipe(pipe(na), pipe(nb))
+            && equal_pipes(pipe(na), pipe(nb))
             && topology.plant_commitment[p].is_empty()
             && topology.plant_commitment[q].is_empty()
             && left.len() == right.len()
@@ -635,8 +669,4 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
         }
     }
     classes
-}
-
-fn same<T: std::fmt::Debug>(a: &T, b: &T) -> bool {
-    format!("{a:?}") == format!("{b:?}")
 }

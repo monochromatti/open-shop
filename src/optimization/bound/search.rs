@@ -272,6 +272,8 @@ struct State {
     /// Largest bound of a complete plan that left the tree for dispatch.
     removed: f64,
     gap: f64,
+    /// Whether any verified plan ends the search.
+    first: bool,
     /// Currency per unit of the master's objective.
     scale: f64,
     node: (usize, usize),
@@ -279,18 +281,17 @@ struct State {
     rows: usize,
 }
 
-/// The bound at which a search for the best value may stop.
-fn target(best: f64, gap: f64) -> f64 {
-    if best.is_finite() {
-        best + gap * best.abs()
-    } else {
-        f64::NEG_INFINITY
-    }
-}
-
 impl State {
+    /// The bound at which the search may stop.
     fn target(&self) -> f64 {
-        target(self.dispatcher.best, self.gap)
+        let best = self.dispatcher.best;
+        if !self.dispatcher.found() {
+            f64::NEG_INFINITY
+        } else if self.first {
+            f64::INFINITY
+        } else {
+            best + self.gap * best.abs()
+        }
     }
 
     /// Value of the energy a point stores beyond the law of one reservoir.
@@ -577,6 +578,7 @@ pub(super) fn search(
     allowance: Duration,
     gap: f64,
     scale: f64,
+    first: bool,
 ) -> Result<f64, Error> {
     let started = Instant::now();
     for branches in &columns.classes {
@@ -612,6 +614,7 @@ pub(super) fn search(
         dispatcher,
         removed: f64::NEG_INFINITY,
         gap,
+        first,
         scale,
         node: (0, 0),
         visits: 0,
@@ -647,6 +650,8 @@ pub(super) fn search(
         // Keep the ranges of volumes readable at every node.
         .bool_param("presolving/donotaggr", true)
         .bool_param("presolving/donotmultaggr", true)
+        // This presolver substitutes volumes in spite of the two settings above.
+        .int_param("presolving/milp/maxrounds", 0)
         // Flows start dispatch at the replay's limits, not beyond them.
         .real_param("numerics/feastol", LINEAR)
         .int_param("timing/clocktype", 2)
@@ -657,6 +662,9 @@ pub(super) fn search(
         .solve(model, &options)
         .map_err(|e| Error::Solver(e.to_string()))?;
     let state = &mut *state.borrow_mut();
+    if first && state.dispatcher.found() {
+        return Ok(upper);
+    }
     state.dispatcher.finish()?;
     let open = match result.best_bound {
         Some(b) if b.is_finite() => b,

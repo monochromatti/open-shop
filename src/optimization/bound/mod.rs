@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 /// request can discard the primal solution, including any gate decisions.
 pub(crate) enum Search<'a> {
     Cold,
-    /// Stop at the first verified plan. The bound may be loose.
+    /// Stop at the first verified plan, whatever the bound.
     First,
     Improve(&'a Schedule, BoundScope),
     Bound(&'a Schedule, BoundScope),

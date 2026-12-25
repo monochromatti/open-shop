@@ -11,7 +11,7 @@ pub(crate) mod soft_constraints;
 use crate::Error;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RampRates {
     /// Rate increase per hour; None leaves that direction unrestricted.
@@ -19,7 +19,7 @@ pub struct RampRates {
     pub down: Option<f64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UnitOperation {
     pub initial_on: bool,
@@ -60,7 +60,7 @@ impl Default for UnitOperation {
 
 /// Aggregate operating history and restrictions. Initial on/off state follows
 /// the member units; explicit output history overrides their aggregate.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlantOperation {
     pub minimum_up_time: f64,

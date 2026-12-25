@@ -147,7 +147,7 @@ impl PreparedProblem<'_> {
         };
         let gates = Gates::fixed(self, master.zero);
         let reserve = generation.reserve.map(|r| r.ids());
-        let columns = master.command_columns(self, &gates, 1., &[], reserve);
+        let columns = master.command_columns(self, &gates, 1., &[], reserve, true);
         Ok(Some(
             columns.candidate(|v| best.value(v).unwrap_or(0.)).controls,
         ))
@@ -224,6 +224,8 @@ impl PreparedProblem<'_> {
             energy.energy_scale,
             &river_on,
             reserve_columns,
+            // A given commitment tells equal units apart.
+            fixed.is_none(),
         );
         let searched = std::thread::scope(|scope| -> Result<_, Error> {
             let mut dispatcher = super::search::Dispatcher::start(
@@ -288,9 +290,6 @@ impl PreparedProblem<'_> {
             if !tree {
                 return Ok(None);
             }
-            if first {
-                return Err(Error::NoSolution("no plan gave a schedule".into()));
-            }
             if let Some(start) = waiting {
                 dispatcher.queue(start);
             }
@@ -304,6 +303,7 @@ impl PreparedProblem<'_> {
                 allowance.saturating_sub(started.elapsed()),
                 max_relative_gap,
                 income_unit,
+                first,
             )
             .map(Some)
         })?;

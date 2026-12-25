@@ -689,3 +689,97 @@ fn a_plan_with_finer_steps_than_the_case_is_bounded_on_its_own_steps() {
         .unwrap();
     assert!(fine.validation.feasible && error.converged());
 }
+
+/// Two equal units at a lake with a constant level of 100 m and enough water
+/// for one unit at full load during one hour. Each start costs 10.
+fn equal_units_case() -> ScheduleCase {
+    let unit = |name: &str| {
+        let mut unit = Unit::new(
+            name,
+            "Plant",
+            Bounds::new(4., 10.),
+            Bounds::new(0., 20.),
+            Bounds::new(100., 100.),
+            Efficiency::constant(0.9),
+        );
+        unit.operation.startup_cost = 10.;
+        unit.operation.initial_on = false;
+        unit
+    };
+    ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![Reservoir {
+                name: "Lake".into(),
+                storage: Bounds::new(0., 1e5),
+                initial_storage: 3.6e4,
+                water_value: 0.,
+                level: StorageCurve::Polynomial {
+                    reference_volume: 0.,
+                    elevation: 100.,
+                    slope: 0.,
+                    curvature: 0.,
+                },
+                operation: Default::default(),
+            }],
+            boundaries: vec![Boundary {
+                name: "Sea".into(),
+                head: 0.,
+            }],
+            plants: vec![Plant::new("Plant", "Lake", "Sea")],
+            units: vec![unit("First"), unit("Second")],
+            ..Default::default()
+        },
+        vec![0., 1.],
+        vec![100.],
+    )
+}
+
+/// The search lets equal units start in one fixed order. A rule or a given
+/// plan that concerns only the second one must still be possible.
+#[test]
+fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let full = 100. * 0.00981 * 100. * 0.9 * 10. - 10.;
+
+    let free = equal_units_case();
+    let problem = SchedulingProblem::new(&free).unwrap();
+    let plan = problem
+        .reconstruct(&Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![vec![false], vec![true]],
+            unit_flow: vec![vec![0.], vec![5.]],
+            river_opening: vec![],
+            tunnel_opening: vec![],
+        })
+        .unwrap();
+    let improved = problem
+        .improve_with_bound(&plan, BoundScope::ScheduleUnitCommitment, &options)
+        .unwrap();
+    assert!(
+        improved.bound.upper_bound >= full - 1e-4,
+        "{:?}",
+        improved.bound
+    );
+    assert!((improved.schedule.objective - full).abs() < 1e-4);
+
+    let mut reserve = equal_units_case();
+    let group = serde_json::json!({
+        "name": "Reserve", "units": ["Second"], "down_requirement": 3., "response_hours": 0.25
+    });
+    reserve.reserve_groups = vec![serde_json::from_value(group).unwrap()];
+    let mut flow = equal_units_case();
+    let requirement = serde_json::json!({ "name": "Cooling", "units": ["Second"], "min_flow": 4. });
+    flow.flow_requirements = vec![serde_json::from_value(requirement).unwrap()];
+    for case in [reserve, flow] {
+        let result = SchedulingProblem::new(&case)
+            .unwrap()
+            .solve_with_gap(&options, 1e-4)
+            .unwrap();
+        assert_eq!(result.schedule.commitment, [[false], [true]]);
+        assert!((result.schedule.objective - full).abs() < 1e-4 * full);
+    }
+}

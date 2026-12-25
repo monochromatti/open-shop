@@ -53,7 +53,7 @@ impl ReserveGroup {
 }
 
 /// Per-unit spinning reserve availability and qualified energy in MWh.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReserveQualification {
     pub available: bool,

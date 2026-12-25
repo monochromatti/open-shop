@@ -92,6 +92,10 @@ impl PowerSurface {
             knots.sort_unstable_by(f64::total_cmp);
             let merge = LINEAR * (range.max - range.min);
             knots.dedup_by(|b, a| *b - *a <= merge);
+            // A single head or discharge is a cell too.
+            if let [only] = knots[..] {
+                knots.push(only);
+            }
             knots
         };
         let (flows, heads) = match &unit.efficiency {
@@ -320,6 +324,27 @@ mod tests {
                 Some(TableCurve::new(vec![0., 10., 40.], vec![0.93, 0.975, 0.985]).unwrap());
         }
         unit
+    }
+
+    #[test]
+    fn a_unit_at_a_fixed_head_and_discharge_has_a_plane_through_its_power() {
+        let unit = table_unit(false);
+        let (flow, head) = (Bounds::new(20., 20.), Bounds::new(100., 100.));
+        let surface = PowerSurface::new(&unit, flow, head);
+        let gross = 100. + unit.loss_factor * 400.;
+        let reach = Reach {
+            flow,
+            head: Bounds::new(gross, gross),
+            resistance: 0.,
+            others: 0.,
+        };
+        let power = surface.power(20., gross, unit.power.max);
+        let plane = surface.plane(&reach, unit.power.max, 0., 0.).unwrap();
+        assert!(
+            (0. ..1e-6).contains(&(plane.on - power)),
+            "{} {power}",
+            plane.on
+        );
     }
 
     /// Every operating point lies below every plane, and planes with the
