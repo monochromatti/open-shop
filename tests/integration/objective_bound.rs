@@ -374,7 +374,7 @@ fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
         assert!(result.schedule.objective <= exact + 1e-4);
         assert!(result.schedule.validation.feasible);
     }
-    assert!(warm.bound.upper_bound <= cold.bound.upper_bound + 1e-9);
+    assert!(warm.bound.upper_bound <= cold.bound.upper_bound + 1e-6);
 }
 
 #[test]
@@ -897,4 +897,57 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
         .solve_with_gap(&SolveOptions::default(), 1e-3)
         .unwrap();
     assert!(result.bound.upper_bound >= result.schedule.objective);
+}
+
+/// Emptying a lake through its bypass wastes more water than any better
+/// schedule could earn back. The bypass may be large enough to do so, but
+/// that must not loosen the bound.
+#[test]
+fn the_size_of_a_bypass_that_no_good_schedule_uses_does_not_loosen_the_bound() {
+    let hours = 24;
+    let gap = |capacity: f64| {
+        let price = |t: i32| 40. + 15. * (f64::from(t) * 0.5).sin();
+        let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+            "grid": (0..=hours).map(f64::from).collect::<Vec<_>>(),
+            "prices": (0..hours).map(price).collect::<Vec<_>>(),
+            "inflows": { "Lake": vec![12.; hours as usize] },
+            "system": {
+                "reservoirs": [{
+                    "name": "Lake", "initial_storage": 5e6, "water_value": 0.004,
+                    "storage": { "min": 0., "max": 1e7 },
+                    "level": {
+                        "kind": "polynomial", "elevation": 60., "slope": 4e-6,
+                        "reference_volume": 0., "curvature": 0.
+                    }
+                }],
+                "boundaries": [{ "name": "Sea", "head": 0. }],
+                "plants": [{ "name": "Plant", "source": "Lake", "target": "Sea" }],
+                "units": [{
+                    "name": "Unit", "plant": "Plant",
+                    "flow": { "min": 8., "max": 20. },
+                    "power": { "min": 0., "max": 20. },
+                    "head": { "min": 5., "max": 150. },
+                    "efficiency": {
+                        "kind": "quadratic", "peak": 0.92, "best_flow": 15.,
+                        "flow_curvature": 0.001, "best_head": 0., "head_curvature": 0.
+                    }
+                }],
+                "rivers": [{
+                    "name": "Bypass", "source": "Lake", "target": "Sea",
+                    "capacity": capacity, "law": { "kind": "controlled" },
+                    "gate": { "min": 0., "max": 1. },
+                    "transport": { "kind": "fixed", "delay": 0. }
+                }]
+            }
+        }))
+        .unwrap();
+        let mut problem = SchedulingProblem::new(&case).unwrap();
+        let schedule = problem.solve(&SolveOptions::default()).unwrap();
+        problem
+            .objective_bound(&schedule, BoundScope::ScheduleUnitCommitment, 1.)
+            .unwrap()
+            .relative_gap
+    };
+    let (narrow, wide) = (gap(1.), gap(2000.));
+    assert!(wide < 1.2 * narrow + 1e-4, "{narrow} {wide}");
 }

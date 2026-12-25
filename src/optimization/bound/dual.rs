@@ -15,14 +15,23 @@ use oximo::{
 };
 use std::collections::VecDeque;
 
+/// The end of a column's range that the row prices favour, the other end,
+/// and the income lost per unit away from the first.
+pub(super) struct Priced {
+    pub best: f64,
+    pub worst: f64,
+    pub loss: f64,
+}
+
 /// Evaluate sup_x c'x + c0 - y'(Ax + a) + sup_b y'b for x in its
 /// variable box and b in the row intervals. Integrality can only reduce it.
+/// The columns say how much less a point away from the supremum earns.
 fn certificate(
     model: &Model,
     lb: &[f64],
     ub: &[f64],
     multipliers: impl Iterator<Item = f64>,
-) -> Option<f64> {
+) -> Option<(f64, Vec<Priced>)> {
     let arena = model.arena();
     let objective = model.try_objective().ok()?;
     if objective.sense != ObjectiveSense::Maximize {
@@ -55,6 +64,7 @@ fn certificate(
             *r = r.add_scaled(-y, Bounds::new(a, a));
         }
     }
+    let mut columns = Vec::with_capacity(residual.len());
     for (j, r) in residual.iter().enumerate() {
         if !r.min.is_finite() || !r.max.is_finite() || !lb[j].is_finite() || !ub[j].is_finite() {
             return None;
@@ -65,8 +75,18 @@ fn certificate(
             .add_scaled(r.min, domain)
             .max
             .max(sum.add_scaled(r.max, domain).max);
+        let (best, worst) = if r.min > 0. {
+            (ub[j], lb[j])
+        } else {
+            (lb[j], ub[j])
+        };
+        columns.push(Priced {
+            best,
+            worst,
+            loss: r.min.max(-r.max).max(0.),
+        });
     }
-    upper.is_finite().then_some(upper)
+    upper.is_finite().then_some((upper, columns))
 }
 
 /// `lower ≤ Σ terms ≤ upper`. Subtracting a constant can round two limits
@@ -317,7 +337,16 @@ pub(super) struct Solution {
 impl Solution {
     /// An upper bound on `model` within the column ranges, valid whatever the
     /// accuracy of the solution.
-    pub fn bound(&self, model: &Model, (lb, ub): &(Vec<f64>, Vec<f64>)) -> Option<f64> {
+    pub fn bound(&self, model: &Model, ranges: &(Vec<f64>, Vec<f64>)) -> Option<f64> {
+        self.priced(model, ranges).map(|(upper, _)| upper)
+    }
+
+    /// The same bound with the income each column loses away from its best end.
+    pub fn priced(
+        &self,
+        model: &Model,
+        (lb, ub): &(Vec<f64>, Vec<f64>),
+    ) -> Option<(f64, Vec<Priced>)> {
         certificate(model, lb, ub, self.prices.iter().copied())
     }
 }
@@ -575,7 +604,7 @@ mod tests {
         // x=-2, y=1 attains 11. Neither price vector is stationary.
         for prices in [[0., 0.], [0.25, -0.5], [3., -4.]] {
             let bound = certificate(&model, &[-3., 0.], &[-1., 1.], prices.into_iter()).unwrap();
-            assert!(bound >= 11.);
+            assert!(bound.0 >= 11.);
         }
         assert!(certificate(&model, &[-3., 0.], &[-1., 1.], [-1., 0.].into_iter()).is_none());
         assert!(certificate(&model, &[-3., 0.], &[-1., 1.], [0., f64::NAN].into_iter()).is_none());

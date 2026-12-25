@@ -2609,6 +2609,31 @@ SCIP bounds still carry their own numerical tolerances. Only a verified
 trajectory supplies the lower bound. If the gap remains open, the
 integer and spatial searches can tighten the upper bound further.
 
+=== Volumes that a better schedule can reach
+
+The products of flow and head in @sec:energy are only as close as the range of
+heads. River capacities would let a lake fill or empty within hours, so the
+ranges from water balance alone are wide. Most of them cost more water than a
+better schedule can afford. Let $U$ be the bound for the prices $y$, let
+$d = c - A^T y$, and let $f_j$ be the end of the range of $x_j$ where
+$d_j x_j$ is largest. The same calculation gives for every schedule $x$
+
+$ "income"(x) <= U - sum_j abs(d_j) abs(x_j - f_j). $
+
+A schedule that earns at least the verified income $L$ therefore satisfies
+$sum_j abs(d_j) abs(x_j - f_j) <= U - L$. The volume of a lake at time $t$ is a
+sum $V_0 + sum_j a_j x_j$ over earlier flows. Its largest value under this one
+budget follows without a linear program: start from $x = f$ and move the flows
+to their other end in the order of $abs(a_j) \/ abs(d_j)$, the volume gained
+per unit of income, until the budget is spent. The smallest value follows in
+the same way.
+
+This is the reduced-cost form of optimality-based bounds
+tightening~@belotti2010. The argument holds for any prices, so a rough
+solution of the first linear program suffices. We then build the relaxation
+again with the narrower ranges. Its bound covers every schedule that earns
+more than $L$, and the larger of the two values bounds all schedules.
+
 === Commands from the search relaxation
 <sec:recovery>
 

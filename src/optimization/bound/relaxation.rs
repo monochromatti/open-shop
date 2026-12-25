@@ -511,13 +511,18 @@ pub(super) fn tunnel_residual_bounds(flow: Bounds, resistance: f64, slope: f64) 
 
 /// Reservoir volumes reachable from the initial state and permitted endpoints.
 /// The calculation allows flows to vary independently within their boxes.
+/// `known` holds narrower ranges found otherwise.
 pub(crate) struct StorageDomains {
     pub vertex: Vec<Vec<Bounds>>,
     pub cell: Vec<Vec<Bounds>>,
 }
 
 impl StorageDomains {
-    pub fn new(problem: &PreparedProblem<'_>, flow: &[Bounds]) -> Result<Self, Error> {
+    pub fn new(
+        problem: &PreparedProblem<'_>,
+        flow: &[Bounds],
+        known: Option<&[Vec<Bounds>]>,
+    ) -> Result<Self, Error> {
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
         let system = &problem.case().system;
@@ -536,6 +541,10 @@ impl StorageDomains {
             volume[0] = Bounds::new(initial, initial);
             let pad = (reservoir.storage.max - reservoir.storage.min) * EQUATION
                 + 32. * f64::EPSILON * reservoir.storage.min.abs().max(reservoir.storage.max.abs());
+            for (range, known) in volume.iter_mut().zip(known.iter().flat_map(|k| &k[r])) {
+                range.min = range.min.max(known.min - pad);
+                range.max = range.max.min(known.max + pad);
+            }
             let delta: Vec<_> = (0..nt)
                 .map(|t| {
                     let inflow = limits.inflow[mesh.interval[t]];

@@ -518,6 +518,7 @@ impl<'m> Master<'m> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         sample_interior_storage: bool,
+        volumes: Option<&[Vec<Bounds>]>,
     ) -> Result<StorageDomains, Error> {
         let Self {
             storage,
@@ -539,7 +540,7 @@ impl<'m> Master<'m> {
         let nr = system.reservoirs.len();
         let nc = case.prices.len();
         let nt = mesh.dt.len();
-        let storage_domains = StorageDomains::new(problem, column_bounds)?;
+        let storage_domains = StorageDomains::new(problem, column_bounds, volumes)?;
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
             let base = reservoir.storage.min;
             let range = reservoir.storage.max - base;
