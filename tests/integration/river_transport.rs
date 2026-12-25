@@ -335,6 +335,8 @@ fn restart_preserves_polynomial_releases_and_water_already_in_transit() {
 fn dispersed_cascade() -> ScheduleCase {
     let mut case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/cascade.json")).unwrap();
+    // Without a spillway, every arrival must pass the lower unit.
+    case.system.rivers.retain(|r| r.name != "Forebay spillway");
     for river in &mut case.system.rivers {
         let RiverTransport::Fixed { delay } = river.transport else {
             unreachable!()

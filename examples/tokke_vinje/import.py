@@ -46,6 +46,8 @@ VEST_RIVERS = ("s_Byrtevatn", "b_Byrtevatn", "s_Botnedalsvatn", "b_Botnedalsvatn
 # about 300 for the water itself, so no schedule benefits from them.
 LARGEST_STEPPED_FLOW = 200.0
 VALUATION_HOURS = 168
+# Manning's n (s/m^(1/3)) of an unlined rock tunnel, for estimated mouth widths.
+ROCK_ROUGHNESS = 0.033
 
 
 def yaml_data(path):
@@ -477,8 +479,11 @@ def historical_inputs(source, at, hours):
         with path.open() as stream:
             for row in csv.DictReader(stream):
                 time = timestamp(row["date"])
+                # Scale the series that is used. The source notebook divides by
+                # the DETD mean instead, which is 11% lower at Horte and made
+                # Bandak's long-term inflow exceed its published volume.
                 if 1991 <= time.year <= 2020:
-                    sums[time.year] += 0.0036 * float(row["DETD inflow (m3/s)"] or 0.0)
+                    sums[time.year] += 0.0036 * float(row["Combined inflow (m3/s)"] or 0.0)
                 if (
                     at <= time < at + dt.timedelta(hours=hours)
                     and row["Combined inflow (m3/s)"]
@@ -486,7 +491,7 @@ def historical_inputs(source, at, hours):
                     hourly[time] = float(row["Combined inflow (m3/s)"])
         mean = sum(sums.values()) / len(sums)
         factors[station] = {
-            "mean_annual_DETD_Mm3_1991_2020": mean,
+            "mean_annual_combined_Mm3_1991_2020": mean,
             "source_file": str(path.relative_to(source)),
         }
         for name, (annual, mapped_station) in env.items():
@@ -666,6 +671,19 @@ def river_flow_steps(obj, capacity):
     ]
 
 
+def mouth_weir_coefficient(tunnel):
+    """Inlet weir coefficient C (m^1.5/s) of a tunnel mouth, Q = C h^1.5.
+
+    The source gives no mouth width. The width is taken as the diameter D of a
+    circular tunnel with the source's length L and loss factor R under Manning
+    friction, R = 10.29 n^2 L / D^(16/3), and C = 1.7 D for a broad crest.
+    """
+    diameter = (
+        10.29 * ROCK_ROUGHNESS**2 * tunnel["length"] / tunnel["loss_factor"]
+    ) ** (3 / 16)
+    return round(1.7 * diameter, 2)
+
+
 def compile_case(data, params, levels, prices, inflows, hours, source):
     model = data["model"]
     edges = data["connections"]
@@ -711,10 +729,14 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
     downstream = energy["HOGGA"][0] - energy["HOGGA"][1]
     terminal = prices[hours : hours + VALUATION_HOURS]
     terminal_price = sum(terminal) / len(terminal)
-    # A restricted pressurized-tunnel profile avoids unsupported emergence.
+    # Lakes that start above their tunnel mouths are kept above them.
+    # A lake that starts below a mouth cannot keep it submerged: it gets the
+    # full storage range, and the tunnel end an explicit mouth law instead.
     minimum_wet_head = collections.defaultdict(float)
+    dry_starts = {}
     for name, obj in model["tunnel"].items():
         for side, height in (("from", obj["start_height"]), ("to", obj["end_height"])):
+            end = "source_mouth" if side == "from" else "target_mouth"
             matching = [
                 e
                 for e in edges
@@ -723,7 +745,18 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                 and e[side + "_type"] == "reservoir"
             ]
             for edge in matching:
-                minimum_wet_head[edge[side]] = max(minimum_wet_head[edge[side]], height)
+                lake = edge[side]
+                curve = model["reservoir"][lake]["vol_head"]
+                # Compare volumes, as the storage bound does: levels are rounded.
+                if linear(curve["y"], curve["x"], levels[lake]) < linear(
+                    curve["y"], curve["x"], height
+                ):
+                    dry_starts[name, end] = {
+                        "elevation": height,
+                        "weir_coefficient": mouth_weir_coefficient(obj),
+                    }
+                else:
+                    minimum_wet_head[lake] = max(minimum_wet_head[lake], height)
     restrictions = []
     for name, obj in model["reservoir"].items():
         curve = obj["vol_head"]
@@ -745,7 +778,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                     "attribute": "vmin",
                     "source_lrl_m": obj["lrl"],
                     "restricted_min_head_m": lower_head,
-                    "reason": "keep documented tunnel mouths submerged; emergence is not modeled",
+                    "reason": "keep documented tunnel mouths submerged",
                 }
             )
         rates = inflows[name][:hours]
@@ -803,7 +836,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
         )
         return name
 
-    def tunnel(name, a, b, loss, cap):
+    def tunnel(name, a, b, loss, cap, mouths=None):
         case["tunnels"].append(
             {
                 "name": name,
@@ -812,6 +845,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                 "resistance": loss,
                 "capacity": cap,
                 "opening": 1.0,
+                **(mouths or {}),
             }
         )
 
@@ -1020,10 +1054,22 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
             j = next(j for j in case["junctions"] if j["name"] == node)
             return j["hmin"], j["hmax"]
 
-        alo, ahi = head_range(a)
-        blo, bhi = head_range(b)
+        mouths = {
+            end: dry_starts[name, end]
+            for end in ("source_mouth", "target_mouth")
+            if (name, end) in dry_starts
+        }
+        # A dry end acts at its mouth elevation, not at the lower lake level.
+        alo, ahi = (
+            max(h, mouths.get("source_mouth", {"elevation": h})["elevation"])
+            for h in head_range(a)
+        )
+        blo, bhi = (
+            max(h, mouths.get("target_mouth", {"elevation": h})["elevation"])
+            for h in head_range(b)
+        )
         cap = math.sqrt(max(abs(ahi - blo), abs(bhi - alo)) / obj["loss_factor"]) + 1e-6
-        tunnel(name, a, b, obj["loss_factor"], cap)
+        tunnel(name, a, b, obj["loss_factor"], cap, mouths)
     sink_name = "__downstream_river_boundary"
     river_meta = []
     for name, obj in model["river"].items():
@@ -1123,6 +1169,10 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
     return case, {
         "terminal_price_EUR_MWh": terminal_price,
         "pressurized_domain_restrictions": restrictions,
+        "dry_tunnel_mouths": [
+            {"tunnel": name, "end": end, **mouth}
+            for (name, end), mouth in dry_starts.items()
+        ],
         "hydraulic_head_bound_provenance": intake_bound_provenance,
         "original_to_compiled_plants": group_map,
         "river_coverage": river_meta,
@@ -1214,7 +1264,7 @@ def main():
             "The source's r_Vest_Vassdraget reach is retained: Lio discharge, four bypass/spill arrivals and dated local inflow merge before reaching Bandak. Zero delay preserves the earlier eliminated-reach physics.",
             "Environmental constraints, reserves and source soft-bound penalty semantics are excluded from this generation/hydraulic profile.",
             "Source river maximum flows are hard. Reservoirs may rise above HRL to the end of the source's extended level curve and spill over the crest at the source's spill cost.",
-            "Storage lower bounds are tightened where needed to keep documented inter-reservoir tunnel mouths submerged; unsupported emergence is excluded, not approximated.",
+            "Storage lower bounds are tightened where needed to keep documented inter-reservoir tunnel mouths submerged. A lake that starts below a mouth keeps its full storage range, and that tunnel end follows a wet/dry mouth law with an estimated inlet width (dry_tunnel_mouths).",
             "No artificial minimum efficiency is imposed; all supplied physical low-efficiency points are retained.",
             "Historical water levels use documented <=31-day interpolation plus Hyljelihyl/Vatjern constants and the Totak-derived Vaamarvatn extension.",
             "The dataset's final output_data is gitignored; topology is independently reconstructed from literal public notebook configuration without licensed SHOP.",
@@ -1243,9 +1293,9 @@ def main():
                 "turb_eff_curves": "reconstructed nominal-head knots, linear in discharge and independent of head; curves at other heads omitted",
             },
             "tunnel": {
-                "length": "unused by steady-state pressure equation, metadata only",
-                "start_height": "pressurized-domain restriction",
-                "end_height": "pressurized-domain restriction",
+                "length": "only for the estimated width of explicit mouths",
+                "start_height": "storage bound, or explicit mouth where the lake starts below it",
+                "end_height": "storage bound, or explicit mouth where the lake starts below it",
                 "loss_factor": "exact q|q| loss equation",
             },
             "river": {
@@ -1280,7 +1330,7 @@ def main():
             )
     metadata["time_series_coverage"] = {
         "Historical_day_ahead_price.csv": "exact dated hourly price samples",
-        "combined_DETD_Sildre.csv": "documented station assignment and annual inflow scaling",
+        "combined_DETD_Sildre.csv": "documented station assignment; annual volumes scaled by the 1991-2020 mean of the same combined series",
         "reservoir_level/*.csv": "dated level samples and explicit initial-state reconstruction",
         "environmental_constraints": "excluded: time-varying river minimum flow and minimum/maximum storage",
         "initial_unit_state": "absent from public source; explicit all-off reconstruction policy",

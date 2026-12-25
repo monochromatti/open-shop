@@ -49,9 +49,23 @@ Reservoirs may rise above HRL, to the end of the source's level curve, and then
 spill. Bypasses that the source closes permanently are left out.
 
 Conditional environmental waivers, reserve products and source soft-bound
-penalties are outside this reconstruction. River capacities are hard. Tunnel mouths must remain submerged, and the dataset
-supplies no calibrated river delays. Invalid initial storage fails instead of
-being clipped. Generated `metadata.json` records provenance, mappings and
+penalties are outside this reconstruction. River capacities are hard, and the
+dataset supplies no calibrated river delays. Invalid initial storage fails
+instead of being clipped.
+
+Lakes that start above their tunnel mouths are kept above them. In winter and
+spring Førsvatn and Våmarvatn often start below: then the lake keeps its full
+storage range and that end of the tunnel follows the wet and dry mouth law. Its
+inlet width is an estimate from the tunnel's length and friction. The solver
+does not yet find a schedule for every winter start; see the
+[solver benchmarks](../../docs/solver-experiments.md#current-inputs).
+
+Inflows scale each gauge's flow by the published annual volume over the
+gauge's own 1991–2020 mean. The source notebook divides by the mean of another
+series, which overstates Bandak's inflow by 12%. The first week of September
+2024 contains the highest hourly flow on record at the gauge used for Bandak,
+so treat that week as a flood case. The source gives the Venemo–Totak tunnel no
+gate, so Venemo drains faster in the model than its measured levels show. Generated `metadata.json` records provenance, mappings and
 exclusions; consult it before interpreting a result as an operating schedule.
 
 Synthetic importer tests need no external data:

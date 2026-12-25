@@ -6,6 +6,7 @@ The integration check reads the pinned external source.
 """
 import argparse
 import copy
+import csv
 import importlib.util
 import pathlib
 import sys
@@ -164,6 +165,14 @@ class RuleTests(unittest.TestCase):
                 )
 
 
+    def test_mouth_width_reproduces_the_tunnel_friction(self):
+        tunnel = {"length": 8688, "loss_factor": 0.001555}
+        diameter = IMPORTER.mouth_weir_coefficient(tunnel) / 1.7
+        area = 3.141592653589793 * diameter**2 / 4
+        # Manning: head loss per (m3/s)^2 of a full circular tunnel.
+        loss = (0.033 / (area * (diameter / 4) ** (2 / 3))) ** 2 * tunnel["length"]
+        self.assertAlmostEqual(loss / tunnel["loss_factor"], 1, delta=0.01)
+
     def test_rising_river_cost_becomes_parallel_parts(self):
         curve = {"flow_cost_curve": {"x": [0, 40, 100, 200, 400], "y": [1, 65, 239, 590, 590]}}
         self.assertEqual(IMPORTER.river_flow_steps(curve, 1000.0),
@@ -175,6 +184,46 @@ class RuleTests(unittest.TestCase):
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_lakes_below_their_tunnel_mouths_get_explicit_mouths(self):
+        if SOURCE is None:
+            self.skipTest("pass --source for the external-data integration check")
+        data, params, _ = IMPORTER.topology(SOURCE)
+        names = [*data["model"]["reservoir"], IMPORTER.VEST_NAME]
+        for start, dry in (
+            ("2024-03-15T00:00Z", {"Foersvatn", "Vaamarvatn"}),
+            ("2024-09-01T00:00Z", set()),
+        ):
+            with self.subTest(start=start):
+                levels, _ = IMPORTER.level_samples(SOURCE, IMPORTER.timestamp(start))
+                case, _ = IMPORTER.compile_case(
+                    data, params, levels, [50.0] * 169, {n: [1.0] for n in names}, 1, SOURCE
+                )
+                system = IMPORTER.schedule_case(case)["system"]
+                lakes = {r["name"]: r for r in system["reservoirs"]}
+                mouths = {t["target"]: t["target_mouth"] for t in system["tunnels"]
+                          if "target_mouth" in t}
+                self.assertEqual(set(mouths), dry)
+                self.assertFalse(any("source_mouth" in t for t in system["tunnels"]))
+                for name in ("Foersvatn", "Vaamarvatn"):
+                    self.assertEqual(lakes[name]["storage"]["min"] == 0, name in dry)
+                if dry:
+                    self.assertEqual(mouths["Foersvatn"]["elevation"], 852)
+                    self.assertEqual(mouths["Vaamarvatn"]["elevation"], 680)
+
+    def test_scaled_inflow_keeps_the_published_annual_volume(self):
+        if SOURCE is None:
+            self.skipTest("pass --source for the external-data integration check")
+        # One year of the series that is scaled, against its reported mean.
+        at = IMPORTER.timestamp("2019-01-01T00:00Z")
+        _, inflows, factors = IMPORTER.historical_inputs(SOURCE, at, 8760)
+        gauge = 0.0
+        with (SOURCE / factors["horte"]["source_file"]).open() as stream:
+            for row in csv.DictReader(stream):
+                if row["date"].startswith("2019"):
+                    gauge += 0.0036 * float(row["Combined inflow (m3/s)"])
+        mean = factors["horte"]["mean_annual_combined_Mm3_1991_2020"]
+        self.assertAlmostEqual(0.0036 * sum(inflows["Bandak"]), 514.8 * gauge / mean, delta=0.5)
+
     def test_real_initial_states_and_seasonal_crossing(self):
         if SOURCE is None:
             self.skipTest("pass --source for the external-data integration check")

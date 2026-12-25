@@ -25,6 +25,42 @@ search or for a saved schedule. It exits unsuccessfully when the gap exceeds
 its last argument. Plans are dispatched in parallel beside the search, so the
 times it prints do not add up to `elapsed`.
 
+## Current inputs
+
+Results with the inputs that the repository now generates. The gap is that of
+`check_gap` with a target of 0.1%.
+
+| Case, 7 days | Allowance (s) | Income | Gap | First schedule (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Tokke–Vinje, 1 September 2024 | 45 | 5,762,759 | 0.72% | 10.9 |
+| `fixed` | 15 | 493,749 | 1.22% | 0.4 |
+| `distributed` | 15 | 493,280 | 1.27% | 1.7 |
+| `joined-lakes` | 15 | 462,267 | 0.12% | 0.2 |
+| `shared-tunnel` | 15 | 967,775 | 0.07% | 0.4 |
+| `river-lakes` | 15 | 539,783 | 0.76% | 0.4 |
+| `adjustable-gates` | 15 | 599,010 | 2.42% | 0.3 |
+| `small-forebay` | 15 | 435,485 | 3.99% | 0.3 |
+| `small-forebay-distributed` | 15 | 417,807 | 14.2% | 0.2 |
+
+Two weaknesses show on Tokke–Vinje:
+
+- Over fourteen days from 1 September, `schedule` earns 12,684,024 in 90
+  seconds and has its first schedule after 22, but `check_gap` finds none in
+  90 seconds. With the inflows of the previous import, which differ mainly by
+  12% at Bandak, it reached 0.89%.
+- Seven days from 15 January or 15 March 2024 give no schedule in 100 seconds.
+  March works up to four days. January fails even over two days, also without
+  minimum releases or dry tunnel mouths. Whether it is feasible is not proven.
+  Seven days from 15 April 2020, 15 April 2021 and 15 May 2022 give schedules,
+  with gaps of 23% (45 seconds), 59% and 2.1% (20 seconds each).
+
+The sections below were measured before these inputs changed. Their
+Tokke–Vinje cases have the previous inflow scaling, and their two cascades are
+the present `small-forebay` cases. The files of the other four synthetic cases
+were not kept, so those rows cannot be reproduced. The present
+`joined-lakes`, `shared-tunnel`, `river-lakes` and `adjustable-gates` cases
+have the same kinds of watercourse but other data.
+
 ## Comparison with the previous search
 
 The previous version (commit `027d57c`) proposed on/off plans with a linear
