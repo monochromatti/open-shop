@@ -310,7 +310,7 @@ impl<'m> Network<'_, 'm> {
                 let (b, r) = (gate_b[[k]], gate_r[[k]]);
                 model.set_bounds(b, gate.range.min, gate.range.max)?;
                 model.set_bounds(r, gate.resistance, gate.resistance_max)?;
-                match &tunnel.gate_loss_factor_curve {
+                match tunnel.gate_loss.as_ref().map(crate::GateLoss::opening_curve) {
                     None => equation(model, (r * b - tunnel.loss_factor).into()),
                     Some(curve) => equation(
                         model,

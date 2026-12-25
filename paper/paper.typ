@@ -295,6 +295,35 @@ The right side is continuous in both heads, zero for a dry supplying mouth,
 and equal to @eq:tunnel when both ends are submerged and the weirs do not bind.
 The global model writes the maxima and the clamp with exact positive parts.
 
+A tunnel can also run partly full. Let its floor be horizontal at the sill
+elevation $z$, and let $kappa(d) in [0,1]$ be the conveyance at water depth $d$
+relative to flowing full. It is nondecreasing and equals one at the roof and
+above. Slowly varying flow in a uniform tunnel, without inertia, loses head at
+a rate proportional to $Q abs(Q) \/ kappa^2$. Integrating along the tunnel gives
+a difference of the potential
+
+$ Psi^"cv" (H) = integral_z^(max(H, z)) kappa(h - z)^2 dif h. $ <eq:conveyance>
+
+A gate with a share $lambda$ of the friction on its source side has levels
+$H_1$ and $H_2$ on its source and target sides. Its loss factor
+$G_e (b, H^"up")$ may depend on the level $H^"up"$ on its supplying side, which
+is $H_1$ for $Q_e >= 0$ and $H_2$ otherwise. The three losses act in series:
+
+$ Psi^"cv" (H_v) - Psi^"cv" (H_1) &= lambda R_e Q_e abs(Q_e), \
+  H_1 - H_2 &= G_e (b, H^"up") Q_e abs(Q_e), \
+  Psi^"cv" (H_2) - Psi^"cv" (H_w) &= (1 - lambda) R_e Q_e abs(Q_e), $ <eq:partlyfull>
+
+with $H_1, H_2 >= z$. Above the roof $Psi^"cv"$ has slope one, and the sum is
+@eq:tunnel with $K_e = R_e + G_e$. Eliminating $H_1$ and $H_2$ leaves the residual
+$F(Q_e) = H_1 - H_2 - G_e Q_e abs(Q_e)$. For $R_e > 0$, $H_1$ decreases and
+$H_2$ increases with $Q_e$. If $Q_e^2 partial G_e \/ partial H <= 1$ up to
+capacity, which we require of the data, then $F$ is strictly decreasing, so the
+end heads and the opening determine at most one flow within capacity. Its sign
+is that of $max(H_v, z) - max(H_w, z)$: an end below the sill supplies nothing.
+We use $kappa >= 0.01$ at positive depth to keep the inverse of $Psi^"cv"$
+well-conditioned. Reconstruction and replay solve this law with prescribed gate
+positions. The optimization models below do not include it.
+
 A closed gate permits a head difference while stopping flow:
 
 $ b_(e t) = 0 ==> Q_(e t) = 0, quad
@@ -530,7 +559,7 @@ river connections must be physically applicable over the operating range.
 Transport conservation does not enforce downhill flow or a gravitational
 energy balance along a routed reach. A plant or tunnel's hydraulic outlet
 reference must also represent its actual outfall head. Tunnel connections
-assume submerged entrances and exits.
+assume submerged entrances and exits unless they have mouths or a free surface.
 
 #block(breakable: false)[
 At a zero-storage river node, incoming water is distributed among outgoing

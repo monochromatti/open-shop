@@ -106,7 +106,8 @@ fn gate_resistance_curves_remain_physical_during_position_optimization() {
     let mut c = case();
     let e = &mut c.system.tunnels[0];
     e.gate_positions = vec![0., 0.5, 1.];
-    e.gate_loss_factor_curve = Some(TableCurve::new(vec![0., 0.5, 1.], vec![15., 5., 0.]).unwrap());
+    let losses = TableCurve::new(vec![0., 0.5, 1.], vec![15., 5., 0.]).unwrap();
+    e.gate_loss = Some(GateLoss::of_opening(losses).unwrap());
     let s = solve(&c);
     assert_eq!(s.tunnel_opening[0], vec![1., 1.]);
     assert!((s.objective - 278.).abs() < 1e-4);
@@ -180,7 +181,7 @@ fn continuous(curve: Option<TableCurve>, flow: Vec<f64>) -> ScheduleCase {
     e.gate_adjustment_cost = 0.;
     if let Some(curve) = curve {
         e.loss_factor = 1.;
-        e.gate_loss_factor_curve = Some(curve);
+        e.gate_loss = Some(GateLoss::of_opening(curve).unwrap());
     }
     c.system.reservoirs[1].water_value = 0.;
     c.system.reservoirs[0].water_value = 0.01;

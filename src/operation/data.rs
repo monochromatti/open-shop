@@ -2,7 +2,8 @@
 //! Name lookup and input interpretation stop at this preparation boundary.
 
 use crate::{
-    Bounds, Error, RampRates, ScheduleCase, model::Topology, operation::points::OperatingRanges,
+    Bounds, Error, RampRates, ScheduleCase, model::Topology, numerics::accuracy::ROUNDING,
+    operation::points::OperatingRanges,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -211,11 +212,45 @@ impl TunnelPosition {
     }
 }
 
-/// Resistance `R(b)` of an open gate, s²/m⁵: `loss_factor / b` without a
-/// gate-loss curve, else `loss_factor + G(b)`.
+/// Gate state over the openings in `range`, with the extremes of its resistance
+/// `loss_factor / b` or `loss_factor + G(b, H)`. A gate loss may rise with the
+/// supplying level only so fast that heads determine one discharge up to
+/// capacity: `Q² ∂G/∂H ≤ 1`.
+fn tunnel_position(tunnel: &crate::Tunnel, range: Bounds) -> Result<TunnelPosition, Error> {
+    let friction = tunnel.loss_factor;
+    let resistance = match &tunnel.gate_loss {
+        _ if range.max == 0. => Bounds::new(friction, friction),
+        None => Bounds::new(friction / range.max, friction / range.min),
+        Some(loss) => {
+            if loss.steepest_rise(range) * tunnel.capacity.powi(2) > 1. + ROUNDING {
+                return Err(Error::Input(format!(
+                    "{}: at full capacity the gate loss may rise at most 1 m per metre of water level",
+                    tunnel.name
+                )));
+            }
+            let gate = loss.extremes(range);
+            Bounds::new(friction + gate.min, friction + gate.max)
+        }
+    };
+    if !resistance.min.is_finite() || !resistance.max.is_finite() {
+        return Err(Error::Input(format!(
+            "{}: nonfinite tunnel resistance",
+            tunnel.name
+        )));
+    }
+    Ok(TunnelPosition {
+        opening: range.max,
+        resistance: resistance.min,
+        range,
+        resistance_max: resistance.max,
+    })
+}
+
+/// Resistance `R(b)` of an open gate, s²/m⁵: `loss_factor / b` without a gate
+/// loss, else `loss_factor + G(b)`. The loss must not depend on water level.
 pub(crate) fn gate_resistance(tunnel: &crate::Tunnel, opening: f64) -> f64 {
-    match &tunnel.gate_loss_factor_curve {
-        Some(c) => tunnel.loss_factor + c.extended_value(opening),
+    match &tunnel.gate_loss {
+        Some(g) => tunnel.loss_factor + g.opening_curve().extended_value(opening),
         None => tunnel.loss_factor / opening,
     }
 }
@@ -224,7 +259,11 @@ pub(crate) fn gate_resistance(tunnel: &crate::Tunnel, opening: f64) -> f64 {
 /// end of the range whose resistance is nearest. `R` is linear between the
 /// knots of a gate-loss curve and `loss_factor / b` without one.
 pub(crate) fn opening_at(tunnel: &crate::Tunnel, range: Bounds, resistance: f64) -> f64 {
-    let Some(curve) = &tunnel.gate_loss_factor_curve else {
+    let Some(curve) = tunnel
+        .gate_loss
+        .as_ref()
+        .map(crate::GateLoss::opening_curve)
+    else {
         return (tunnel.loss_factor / resistance).clamp(range.min, range.max);
     };
     let inside = |b: &f64| range.min < *b && *b < range.max;
@@ -1028,45 +1067,10 @@ impl OperatingData {
                     };
                 let mut positions = Vec::new();
                 for opening in permitted {
-                    let resistance = if opening == 0. {
-                        tunnel.loss_factor
-                    } else {
-                        if let Some(c) = &tunnel.gate_loss_factor_curve {
-                            c.value(opening)?;
-                        }
-                        gate_resistance(tunnel, opening)
-                    };
-                    if !resistance.is_finite() {
-                        return Err(Error::Input(format!(
-                            "{}: nonfinite tunnel resistance",
-                            tunnel.name
-                        )));
-                    }
-                    positions.push(TunnelPosition {
-                        opening,
-                        resistance,
-                        range: Bounds::new(opening, opening),
-                        resistance_max: resistance,
-                    });
+                    positions.push(tunnel_position(tunnel, Bounds::new(opening, opening))?);
                 }
                 if let (Some(range), None) = (tunnel.continuous_opening, prescribed) {
-                    // Extremes of R over the range: its ends and interior knots.
-                    let (lo, hi) = tunnel
-                        .gate_loss_factor_curve
-                        .iter()
-                        .flat_map(|c| c.coordinates().iter().copied())
-                        .filter(|&b| range.min < b && b < range.max)
-                        .chain([range.min, range.max])
-                        .map(|b| gate_resistance(tunnel, b))
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
-                            (lo.min(r), hi.max(r))
-                        });
-                    positions.push(TunnelPosition {
-                        opening: range.max,
-                        resistance: lo,
-                        range,
-                        resistance_max: hi,
-                    });
+                    positions.push(tunnel_position(tunnel, range)?);
                 }
                 intervals.push(TunnelInterval {
                     capacity,
@@ -1313,9 +1317,9 @@ mod tests {
         let range = Bounds::new(0.1, 1.);
         let plain = crate::Tunnel::new("Gate", "A", "B", 10., 0.02);
         let mut curved = plain.clone();
-        let losses = vec![5., 0.4, 0.];
-        curved.gate_loss_factor_curve =
-            Some(crate::TableCurve::new(vec![0.1, 0.3, 1.], losses).unwrap());
+        let losses = vec![6., 5., 0.4, 0.];
+        let losses = crate::TableCurve::new(vec![0., 0.1, 0.3, 1.], losses).unwrap();
+        curved.gate_loss = Some(crate::GateLoss::of_opening(losses).unwrap());
         for tunnel in [&plain, &curved] {
             for opening in [0.1, 0.17, 0.3, 0.62, 1.] {
                 let found = opening_at(tunnel, range, gate_resistance(tunnel, opening));

@@ -51,6 +51,7 @@ impl PreparedProblem<'_> {
         deadline: Deadline<'_>,
         found: &mut dyn FnMut(&Schedule),
     ) -> Result<Schedule, Error> {
+        self.require_optimizable_tunnels()?;
         options.validate()?;
         let started = Instant::now();
         let purpose = if plan.is_some() {

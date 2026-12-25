@@ -8,6 +8,7 @@
 pub(crate) mod head_limits;
 pub(crate) mod machine;
 pub(crate) mod physics;
+pub(crate) mod tunnel;
 pub(crate) mod turbine;
 
 use crate::numerics::accuracy::{EQUATION, HEAD, LINEAR};
@@ -175,7 +176,8 @@ struct HydraulicStep<'a, 'b> {
     duration: f64,
     routing: StepRouting<'a>,
     pumps: Vec<usize>,
-    resistance: Vec<Option<f64>>,
+    /// Opening of each tunnel in the domain, or none if it is closed.
+    opening: Vec<Option<f64>>,
     scales: Vec<f64>,
     rows: Vec<f64>,
     nonnegative: Vec<usize>,
@@ -430,9 +432,9 @@ impl HydraulicStep<'_, '_> {
         for (k, &e) in domain.tunnels.iter().enumerate() {
             let (a, b) = topology.tunnel_nodes[e];
             let q = x[tunnel + k] * self.scales[tunnel + k];
-            f[tunnel + k] = if let Some(r) = self.resistance[k] {
-                let drive = physics::mouth_drive(&s.tunnels[e], r, w.head[a], w.head[b]);
-                (drive - q * q.abs() * r) / self.rows[tunnel + k]
+            f[tunnel + k] = if let Some(opening) = self.opening[k] {
+                tunnel::head_residual(&s.tunnels[e], opening, w.head[a], w.head[b], q)
+                    / self.rows[tunnel + k]
             } else {
                 q / self.rows[tunnel + k]
             };
@@ -672,6 +674,13 @@ fn pressure_references(
             anchored[b] = true;
         }
     }
+    for (e, &(a, b)) in p.data.topology.tunnel_nodes.iter().enumerate() {
+        // A sill or rated level fixes elevations: a head shift changes the loss.
+        if controls.tunnel_opening[e][j] > 0. && tunnel::has_level_dependent_loss(&s.tunnels[e]) {
+            anchored[component[a]] = true;
+            anchored[component[b]] = true;
+        }
+    }
     for (root, &is_anchored) in anchored.iter().enumerate() {
         if is_anchored {
             continue;
@@ -783,18 +792,11 @@ impl<'a> PressureSystems<'a> {
             for &e in &pressure.explicit_tunnels {
                 let opening = controls.tunnel_opening[e][j];
                 if opening > 0. {
-                    let resistance =
-                        crate::operation::data::gate_resistance(&s.tunnels[e], opening);
                     let (a, b) = p.data.topology.tunnel_nodes[e];
-                    let dh = physics::mouth_drive(
-                        &s.tunnels[e],
-                        resistance,
-                        state.head[a],
-                        state.head[b],
-                    );
-                    // Invert R Q |Q| = Δh without clipping capacity or
+                    // Invert the head loss without clipping capacity or
                     // direction; operating-limit residuals test those bounds.
-                    state.tunnel_flow[e] = dh.signum() * (dh.abs().sqrt() / resistance.sqrt());
+                    state.tunnel_flow[e] =
+                        tunnel::discharge(&s.tunnels[e], opening, state.head[a], state.head[b]);
                 }
             }
             if domain.junctions.is_empty()
@@ -884,12 +886,12 @@ fn hydraulic_step_in_domain(
         }))
         .chain(s.boundaries.iter().map(|b| b.head))
         .collect();
-    let resistance: Vec<_> = domain
+    let opening: Vec<_> = domain
         .tunnels
         .iter()
         .map(|&e| {
             let a = controls.tunnel_opening[e][j];
-            (a > 0.).then(|| crate::operation::data::gate_resistance(&s.tunnels[e], a))
+            (a > 0.).then_some(a)
         })
         .collect();
     let mut x = Vec::new();
@@ -929,14 +931,9 @@ fn hydraulic_step_in_domain(
     for (k, &e) in domain.tunnels.iter().enumerate() {
         let (a, b) = topology.tunnel_nodes[e];
         let scale = s.tunnels[e].capacity.max(1.);
-        let q = resistance[k].map_or(0., |r| {
-            let dh = physics::mouth_drive(&s.tunnels[e], r, head[a], head[b]);
-            // An ideal link takes its flow from conservation; start at rest.
-            let physical = if r > 0. {
-                dh.signum() * (dh.abs() / r).sqrt()
-            } else {
-                0.
-            };
+        let q = opening[k].map_or(0., |opening| {
+            let dh = tunnel::head_residual(&s.tunnels[e], opening, head[a], head[b], 0.);
+            let physical = tunnel::discharge(&s.tunnels[e], opening, head[a], head[b]);
             reference.map_or(physical, |v| {
                 let q = v.tunnel_flow[e];
                 if q.signum() == dh.signum() && q != 0. {
@@ -948,7 +945,7 @@ fn hydraulic_step_in_domain(
         });
         x.push(q / scale);
         scales.push(scale);
-        rows.push(if resistance[k].is_some() { HEAD } else { scale });
+        rows.push(if opening[k].is_some() { HEAD } else { scale });
         if topology.tunnel_outfalls[e].is_some() {
             nonnegative.push(nr + nj + k);
         }
@@ -1033,7 +1030,7 @@ fn hydraulic_step_in_domain(
         duration,
         routing,
         pumps,
-        resistance,
+        opening,
         scales,
         rows,
         nonnegative,

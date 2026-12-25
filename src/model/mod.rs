@@ -265,9 +265,16 @@ pub struct Tunnel {
     pub initial_opening: Option<f64>,
     #[serde(default)]
     pub gate_adjustment_cost: f64,
-    /// Additional signed-flow resistance as a function of gate position.
+    /// Additional signed-flow resistance of the gate.
     #[serde(default)]
-    pub gate_loss_factor_curve: Option<crate::TableCurve>,
+    pub gate_loss: Option<crate::GateLoss>,
+    /// Share of the friction resistance on the source side of the gate. It
+    /// matters where the loss of head depends on the water level.
+    #[serde(default)]
+    pub gate_location: f64,
+    /// Lets the tunnel run partly full; without it the tunnel flows full.
+    #[serde(default)]
+    pub free_surface: Option<crate::FreeSurface>,
     /// Mouth at the source end; without it the end is always submerged.
     #[serde(default)]
     pub source_mouth: Option<TunnelMouth>,
@@ -307,7 +314,9 @@ impl Tunnel {
             continuous_opening: None,
             initial_opening: None,
             gate_adjustment_cost: 0.,
-            gate_loss_factor_curve: None,
+            gate_loss: None,
+            gate_location: 0.,
+            free_surface: None,
             discharge_river: None,
             source_mouth: None,
             target_mouth: None,

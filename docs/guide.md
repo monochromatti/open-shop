@@ -517,8 +517,10 @@ Tunnel positions are normalized to [0,1]. They are not actuator travel, area,
 or an inferred gate height. For signed discharge Q, the pressure loss is
 `H_source − H_target = R Q |Q|`. For an open gate, R is
 `loss_factor / opening` without a gate-loss curve, or
-`loss_factor + G(opening)` with `gate_loss_factor_curve`. The supplied curve
-adds resistance (s²/m⁵), is nonnegative and covers [0,1].
+`loss_factor + G(opening)` with `gate_loss: Some(GateLoss::of_opening(curve)?)`.
+The supplied curve adds resistance (s²/m⁵), is nonnegative and covers [0,1].
+In JSON it is `"gate_loss": {"curves": [{"x": [0, 1], "y": [0.2, 0]}]}`. The loss
+can also depend on water level; see [Partly full tunnels](#partly-full-tunnels).
 A closed gate imposes zero flow, not equal heads.
 
 `loss_factor` may be zero for an ideal connector. When open with zero total
@@ -562,6 +564,52 @@ uses the target mouth's weir. Mouths need positive friction and a fixed or
 listed gate. The law applies in dispatch, reconstruction and replay on the
 hydraulic partition, so a crossing inside a decision interval is resolved
 there.
+
+## Partly full tunnels
+
+`free_surface: Some(FreeSurface::new(sill, conveyance)?)` lets a tunnel run partly
+full or dry. `sill` is the highest elevation of its floor in metres. `conveyance`
+maps water depth, from 0 m to the tunnel height, to the carrying capacity κ
+relative to flowing full: nonnegative, nondecreasing and 1 at the roof. A wide
+rectangular section has κ ≈ (depth/height)^{5/3}. With
+
+`Ψ(H) = ∫ κ² dh` from the sill to level `H`,
+
+slowly varying flow obeys `R Q|Q| = Ψ(H_source) − Ψ(H_target)`, where R is
+`loss_factor`. An end below the sill supplies nothing and receives a free
+outfall. When both ends are above the roof the ordinary tunnel law holds.
+
+The gate stands at `gate_location`, the share of the friction on its source side
+(0 at the source, 1 at the target). `GateLoss::new(levels, curves)` gives its loss
+factor `G(b, H)`: one curve of opening per water level on the supplying side of
+the gate, linear between levels, with the nearest curve outside them. The three
+losses act in series, with levels H₁ and H₂ on either side of the gate:
+
+```text
+Ψ(H_source) − Ψ(H₁) = gate_location · R Q|Q|
+H₁ − H₂             = G(b, H₁ or H₂) Q|Q|
+Ψ(H₂) − Ψ(H_target) = (1 − gate_location) · R Q|Q|
+```
+
+Without a gate loss, `G = R (1/b − 1)`. Fixed, listed and continuous positions
+and exact closure work as for other tunnels. At `capacity`, the gate loss may
+rise by at most 1 m per metre of water level (`capacity² ∂G/∂H ≤ 1`); the heads
+then determine one discharge, and a steeper table is rejected. A level-dependent
+gate loss may also be used without a free surface.
+
+```json
+"free_surface": {"sill": 100, "conveyance": {"x": [0, 1, 2.5, 5], "y": [0, 0.07, 0.31, 1]}},
+"gate_location": 0.4,
+"gate_loss": {"levels": [101, 104], "curves": [
+  {"x": [0, 0.5, 1], "y": [0.02, 0.003, 0]},
+  {"x": [0, 0.5, 1], "y": [0.02, 0.0032, 0]}]}
+```
+
+These tunnels need positive friction and cannot have tunnel mouths. **They are
+supported in `reconstruct` and `validate_replay` with prescribed controls only.**
+Every optimization call returns an input error. Relative conveyance below 1%
+counts as 1%, which slightly overstates flow at very small depth. Water stored
+in the tunnel is not modeled; include it in the reservoir curves if it matters.
 
 ## Tunnel outfalls
 

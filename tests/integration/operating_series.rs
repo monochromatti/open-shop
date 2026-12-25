@@ -198,7 +198,9 @@ fn scheduled_gate_closure_disconnects_heads() {
         continuous_opening: None,
         initial_opening: None,
         gate_adjustment_cost: 0.,
-        gate_loss_factor_curve: None,
+        gate_loss: None,
+        gate_location: 0.,
+        free_surface: None,
         source_mouth: None,
         target_mouth: None,
     });

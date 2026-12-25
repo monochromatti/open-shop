@@ -252,7 +252,7 @@ impl PhysicalFunction {
                 // k(b) = 1 / R(b) is b / L, or 1 / (L + G(b)) with
                 // piecewise-linear G.
                 let (drop, b) = (x[0], x[1]);
-                let (k, dk, ddk) = match &t.gate_loss_factor_curve {
+                let (k, dk, ddk) = match t.gate_loss.as_ref().map(crate::GateLoss::opening_curve) {
                     None => (b / t.loss_factor, 1. / t.loss_factor, 0.),
                     Some(c) => {
                         let knots = c.coordinates();
@@ -1487,8 +1487,8 @@ mod tests {
         let mut plain = crate::Tunnel::new("Gate", "A", "B", 10., 5.);
         let mut curved = plain.clone();
         curved.loss_factor = 1.;
-        curved.gate_loss_factor_curve =
-            Some(TableCurve::new(vec![0., 0.5, 1.], vec![100., 10., 0.]).unwrap());
+        let losses = TableCurve::new(vec![0., 0.5, 1.], vec![100., 10., 0.]).unwrap();
+        curved.gate_loss = Some(crate::GateLoss::of_opening(losses).unwrap());
         plain.continuous_opening = Some(Bounds::new(0.2, 1.));
         for tunnel in [plain, curved] {
             let f = PhysicalFunction::GateDrive(Arc::new(tunnel));

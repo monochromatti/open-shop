@@ -68,6 +68,7 @@ impl SchedulingProblem<'_> {
         schedule: &Schedule,
         options: &SolveOptions,
     ) -> Result<InflowValues, Error> {
+        self.problem.require_optimizable_tunnels()?;
         options.validate()?;
         self.objective_components(schedule)?;
         if schedule.transport_substeps == 0 {

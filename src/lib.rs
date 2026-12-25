@@ -23,6 +23,7 @@ use model::prepared::PreparedProblem;
 
 pub use economics::{ObjectiveComponents, energy_conversion_factor, volume_water_value};
 pub use hydraulics::machine::PumpCharacteristic;
+pub use hydraulics::tunnel::{FreeSurface, GateLoss};
 pub use hydraulics::turbine::{
     DischargeInterpolation, Extrapolation, TurbineOptions, TurbineTable,
 };

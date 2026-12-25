@@ -448,13 +448,12 @@ impl ScheduleCase {
                     )));
                 }
             }
-            if let Some(curve) = &tunnel.gate_loss_factor_curve
-                && (curve.coordinates()[0] > 0.
-                    || *curve.coordinates().last().unwrap() < 1.
-                    || curve.values().iter().any(|v| *v < 0.))
+            if !(0. ..=1.).contains(&tunnel.gate_location)
+                || (crate::hydraulics::tunnel::has_level_dependent_loss(tunnel)
+                    && (tunnel.loss_factor == 0. || mouths.iter().any(Option::is_some)))
             {
                 return Err(Error::Input(format!(
-                    "{}: gate resistance table must cover [0,1] and be nonnegative",
+                    "{}: a gate location must lie in [0,1]; a free surface or a level-dependent gate loss needs positive friction and no tunnel mouths",
                     tunnel.name
                 )));
             }
@@ -511,9 +510,9 @@ impl ScheduleCase {
         for (tunnel, &(a, b)) in s.tunnels.iter().zip(&tunnel_nodes) {
             let ideal = tunnel.loss_factor == 0.
                 && tunnel
-                    .gate_loss_factor_curve
+                    .gate_loss
                     .as_ref()
-                    .is_none_or(|c| c.values().contains(&0.));
+                    .is_none_or(|g| g.opening_curve().values().contains(&0.));
             if !ideal {
                 continue;
             }
