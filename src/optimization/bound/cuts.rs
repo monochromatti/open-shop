@@ -21,12 +21,12 @@ use oximo::expr::VarId;
 const INITIAL_LOSS: f64 = 5.;
 
 /// `Σ terms ≤ upper`, found by separation from a point.
-pub(super) struct Row {
+pub(super) struct Cut {
     pub terms: Vec<(VarId, f64)>,
     pub upper: f64,
 }
 
-impl Row {
+impl Cut {
     /// `Σ terms − upper` at a point.
     pub fn excess(&self, x: impl Fn(VarId) -> f64) -> f64 {
         self.terms.iter().map(|&(v, a)| a * x(v)).sum::<f64>() - self.upper
@@ -85,11 +85,11 @@ impl Store {
     }
 
     /// `E ≤` chord of `Ψ` between two storage fractions.
-    pub fn chord(&self, low: f64, high: f64) -> Row {
+    pub fn chord(&self, low: f64, high: f64) -> Cut {
         let (a, b) = (self.law(low), self.law(high));
         let slope = (b - a) / (high - low);
         let pad = LINEAR * a.abs().max(b.abs()).max(1.);
-        Row {
+        Cut {
             terms: vec![(self.energy, 1.), (self.volume, -slope)],
             upper: a - slope * low + pad,
         }
@@ -119,7 +119,7 @@ impl EnergyRows {
     /// The laws may together overstate income by `budget`. With equal parts,
     /// one law may be exceeded by the power that is worth its part at the
     /// highest price.
-    pub(super) fn violated(&self, x: impl Fn(VarId) -> f64, budget: f64) -> Vec<Row> {
+    pub(super) fn violated(&self, x: impl Fn(VarId) -> f64, budget: f64) -> Vec<Cut> {
         let mut rows = Vec::new();
         let steps = self.hours.len();
         let units = self.units.iter().flatten().count() + self.stations.len();
@@ -156,7 +156,7 @@ impl EnergyRows {
 
     /// Tangents at the capacity and part loads, and planes at three loads of
     /// each unit, before any solution is known.
-    pub(super) fn initial(&self) -> Vec<Row> {
+    pub(super) fn initial(&self) -> Vec<Cut> {
         let mut rows = Vec::new();
         for step in &self.tunnels {
             // The tangent at Q meets zero loss at 2Q/3, where the next one
@@ -202,10 +202,10 @@ impl EnergyRows {
     }
 
     /// `P ≤ α (x − outlet q) + a q + c · on`, with heads above the outlet.
-    fn plane_row(&self, unit: &UnitRows, step: &UnitStep, outlet: f64, plane: Plane) -> Row {
+    fn plane_row(&self, unit: &UnitRows, step: &UnitStep, outlet: f64, plane: Plane) -> Cut {
         let s = unit.power_scale;
         let slope = plane.flow - plane.energy * outlet;
-        Row {
+        Cut {
             terms: vec![
                 (step.power, 1.),
                 (step.energy, -plane.energy * self.energy_scale / s),
@@ -226,7 +226,7 @@ impl EnergyRows {
         outlet: f64,
         x: impl Fn(VarId) -> f64,
         tolerance: f64,
-    ) -> Option<Row> {
+    ) -> Option<Cut> {
         const FLOWS: usize = 40;
         const HEADS: usize = 12;
         let on = x(step.on);
@@ -317,7 +317,7 @@ impl EnergyRows {
         t: usize,
         x: impl Fn(VarId) -> f64,
         tolerance: f64,
-    ) -> Option<Row> {
+    ) -> Option<Cut> {
         const BINS: usize = 48;
         let members: Vec<_> = units
             .iter()
@@ -430,13 +430,13 @@ impl EnergyRows {
                 (step.on, -each[i] / scale),
             ]);
         }
-        Some(Row {
+        Some(Cut {
             terms,
             upper: (common + margin) / scale,
         })
     }
 
-    fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Row {
+    fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Cut {
         // R|Q|³ ≥ 3 R q|q| Q − 2 R |q|³, with equality at Q = q. A gate
         // position not chosen carries no water, which scales the constant.
         let r = step.resistance / self.energy_scale;
@@ -452,7 +452,7 @@ impl EnergyRows {
             }
             None => constant,
         };
-        Row { terms, upper }
+        Cut { terms, upper }
     }
 }
 

@@ -17,10 +17,10 @@
 //! upper bound.
 
 use super::{
-    cuts::{EnergyRows, Row, Store},
+    cuts::{Cut, EnergyRows, Store},
     dispatcher::Dispatcher,
-    dual::Program,
     master::CommandColumns,
+    program::Program,
 };
 use crate::numerics::accuracy::{INCOME, LINEAR, PHYSICAL, SHARE, budget};
 use crate::{Bounds, Error, deadline::Deadline};
@@ -197,7 +197,7 @@ fn native_call(status: ffi::SCIP_RETCODE) -> Result<(), SolverError> {
 /// Add a row that holds in the subtree of `node` only. It is declared so to
 /// SCIP, which otherwise draws conclusions from it for the whole tree; the
 /// safe wrappers have no such declaration.
-fn add_below(context: &ScipContext<'_>, node: &Node, law: &Row) -> Result<(), SolverError> {
+fn add_below(context: &ScipContext<'_>, node: &Node, law: &Cut) -> Result<(), SolverError> {
     let mut columns = Vec::with_capacity(law.terms.len());
     let mut values = Vec::with_capacity(law.terms.len());
     for &(v, a) in &law.terms {
@@ -270,13 +270,13 @@ fn divide(
 }
 
 /// At least one decision differs from the plan at `x`.
-fn another_plan(columns: &CommandColumns, x: impl Fn(VarId) -> f64) -> Row {
+fn another_plan(columns: &CommandColumns, x: impl Fn(VarId) -> f64) -> Cut {
     let terms: Vec<_> = columns
         .decisions()
         .map(|v| (v, if x(v) > 0.5 { 1. } else { -1. }))
         .collect();
     let on = terms.iter().filter(|(_, a)| *a > 0.).count();
-    Row {
+    Cut {
         terms,
         upper: on as f64 - 1.,
     }
@@ -333,8 +333,10 @@ impl ScipConstraintHandler for Physics {
         // overstates the stored energy.
         if integral {
             dispatcher.submit(columns.exact(x));
-        } else if let Some(program) = program {
-            dispatcher.offer(|| Box::new((program.clone(), point.clone())));
+        } else if let Some(program) = program
+            && dispatcher.idle()
+        {
+            dispatcher.complete(Box::new((program.clone(), point.clone())));
         }
         let gap = bound - state.target();
         if let Some((store, range)) = state.overstated(&solver.context, x, gap) {

@@ -66,9 +66,9 @@
 
 use super::{
     curves::upper_envelope,
-    dual::Row,
     gates::{Branch, Gates},
     hydraulics::Network,
+    ranges::Row,
 };
 use crate::{
     Bounds, Error, PreparedProblem, Schedule, ScheduleCase, StorageCurve, UnitMode,

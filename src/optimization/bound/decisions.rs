@@ -18,7 +18,10 @@
 //! programming" (2007). There are finitely many such sets, so the search ends
 //! with a plan or with the proof that the program has none.
 
-use super::dual::{Change, Program, Propagation, Row};
+use super::{
+    program::Program,
+    ranges::{Change, Propagation, Row},
+};
 use oximo::prelude::VarId;
 use std::{cmp::Reverse, collections::BTreeSet};
 
@@ -61,7 +64,7 @@ impl Decisions {
             level: 0,
             blamed: vec![0; program.lb.len()],
             learned: 0,
-            work: Propagation::new(program.rows.rows.len()),
+            work: Propagation::new(program.rows.list.len()),
             program,
         }
     }
@@ -195,7 +198,7 @@ impl Decisions {
     /// Add a row and shrink the ranges to what it leaves.
     fn add(&mut self, row: Row) -> Result<(), Row> {
         let i = self.program.rows.push(row);
-        self.work = Propagation::new(i + 1);
+        self.work.grow(i + 1);
         self.follow(vec![i])
     }
 
@@ -209,7 +212,7 @@ impl Decisions {
         for change in std::mem::take(&mut self.work.changes) {
             self.record(change);
         }
-        result.map_err(|i| self.program.rows.rows[i].clone())
+        result.map_err(|i| self.program.rows.list[i].clone())
     }
 
     fn record(&mut self, change: Change) {
@@ -267,7 +270,7 @@ impl Decisions {
                 kept.push(k);
                 continue;
             };
-            let terms = &self.program.rows.rows[reason].terms;
+            let terms = &self.program.rows.list[reason].terms;
             let (_, a) = terms
                 .iter()
                 .find(|t| t.0 == change.column)
@@ -377,7 +380,7 @@ mod tests {
             };
             assert!(plans.contains(&std::array::from_fn(|i| found[i].round())));
             for plan in &plans {
-                for row in &decisions.program.rows.rows {
+                for row in &decisions.program.rows.list {
                     let value: f64 = row.terms.iter().map(|&(j, a)| a * plan[j]).sum();
                     assert!(value <= row.upper + 1e-9 && value >= row.lower - 1e-9);
                 }
@@ -407,7 +410,7 @@ mod tests {
             assert!(decisions.decide(VarId(state), 1.));
         }
         let plan = [1., 0., 1., 1., 0., 5., 5., 10.];
-        for row in &decisions.program.rows.rows {
+        for row in &decisions.program.rows.list {
             let value: f64 = row.terms.iter().map(|&(j, a)| a * plan[j]).sum();
             assert!(
                 value <= row.upper + 1e-9 && value >= row.lower - 1e-9,

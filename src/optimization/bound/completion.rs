@@ -28,9 +28,9 @@
 
 use super::{
     decisions::{Decisions, Outcome},
-    dual::Program,
     linearized::Linearization,
     master::{Candidate, CommandColumns},
+    program::Program,
 };
 use crate::Controls;
 use oximo::prelude::VarId;

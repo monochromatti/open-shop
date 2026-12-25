@@ -4,9 +4,9 @@
 
 use super::{
     completion::complete,
-    dual::Program,
     linearized::Linearization,
     master::{Candidate, CommandColumns},
+    program::Program,
 };
 use crate::{Controls, Error, deadline::Deadline, optimization::start::DiscreteControls};
 use std::{
@@ -164,38 +164,25 @@ impl Dispatcher {
         }
     }
 
-    /// Use an idle thread to complete and value a plan near a point of the
-    /// master. Returns the start if every thread is busy.
-    pub fn complete(&mut self, start: Start) -> Option<Start> {
-        self.collect();
-        if self.pending >= self.threads {
-            return Some(start);
-        }
-        self.send(Request::Complete(start));
-        None
+    /// Queue a plan to be valued.
+    pub fn submit(&mut self, candidate: Candidate) {
+        self.send(Request::Plan(Box::new(candidate)));
     }
 
-    /// Complete and value a plan while the tree is set up.
-    pub fn queue(&mut self, start: Start) {
+    /// Queue a point of the master, near which to complete and value a plan.
+    pub fn complete(&mut self, start: Start) {
         self.send(Request::Complete(start));
+    }
+
+    /// Whether a thread has nothing to do.
+    pub fn idle(&mut self) -> bool {
+        self.collect();
+        self.pending < self.threads
     }
 
     fn send(&mut self, request: Request) {
         self.work.add(request);
         self.pending += 1;
-    }
-
-    /// Queue a plan.
-    pub fn submit(&mut self, candidate: Candidate) {
-        self.send(Request::Plan(Box::new(candidate)));
-    }
-
-    /// Use an idle thread for a start that need not be completed.
-    pub fn offer(&mut self, start: impl FnOnce() -> Start) {
-        self.collect();
-        if self.pending < self.threads {
-            self.send(Request::Complete(start()));
-        }
     }
 
     fn receive(&mut self, answer: Answer) {

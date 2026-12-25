@@ -2,13 +2,14 @@
 //! currency outside this module and scaled currency inside SCIP.
 use super::{
     Candidate, Relaxation, Search,
-    cuts::{EnergyRows, Row},
+    cuts::{Cut, EnergyRows},
     dispatcher::{Dispatch, Dispatcher, Laws, Start},
-    dual::{Priced, Program},
+    dual::Priced,
     gates::Gates,
     hydraulics,
     linearized::LocalLaws,
     master::CommandColumns,
+    program::Program,
     relative_gap,
     search::search,
 };
@@ -125,17 +126,12 @@ impl PreparedProblem<'_> {
         value = value - economics;
         objective!(model, Max, (value - gates.cost) / income_unit);
 
-        let incumbent = match search {
-            Search::Improve(plan, _) => Some(Candidate::from_schedule(self, plan)?),
-            _ => None,
-        };
         let cuts = Cuts {
             model: &model,
             implied_upper: &generation.implied_upper,
             energy,
             income_unit,
             feasible,
-            incumbent,
             gap: max_relative_gap,
         };
         cuts.add(cuts.energy.initial());
@@ -151,7 +147,6 @@ impl PreparedProblem<'_> {
             return self.relax(search, deadline, max_relative_gap, dispatch, known);
         }
         let known = known.map(|k| k.upper_bound);
-        let first = matches!(search, Search::First);
         let prior = match search {
             Search::Tighten(_, bound) => Some(bound),
             Search::Bound(..) => None,
@@ -170,8 +165,15 @@ impl PreparedProblem<'_> {
                     let trajectory = self.reconstruct_before(controls, deadline);
                     local.as_ref()?.near(&trajectory.ok()?).ok()
                 };
+                let aim = match search {
+                    Search::First => Aim::AnyPlan,
+                    Search::Improve(plan, _) => {
+                        Aim::Better(Box::new(Candidate::from_schedule(self, plan)?))
+                    }
+                    _ => Aim::Best,
+                };
                 let upper_bound =
-                    cuts.search_plans(columns, dispatch, &laws, deadline, known, first)?;
+                    cuts.search_plans(columns, dispatch, &laws, deadline, known, aim)?;
                 return Ok(Relaxation {
                     upper_bound,
                     coupled_upper_bound: None,
@@ -225,6 +227,14 @@ fn smallest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     a.into_iter().chain(b).reduce(f64::min)
 }
 
+/// What a search for plans is after.
+enum Aim {
+    AnyPlan,
+    Best,
+    /// A better plan than this verified one, which may still have better flows.
+    Better(Box<Candidate>),
+}
+
 /// The linear relaxation, to which each solution adds the energy laws it
 /// violates.
 struct Cuts<'a> {
@@ -234,13 +244,11 @@ struct Cuts<'a> {
     income_unit: f64,
     /// Verified objective.
     feasible: Option<f64>,
-    /// Verified plan to improve. It may still have better flows.
-    incumbent: Option<Candidate>,
     gap: f64,
 }
 
 impl Cuts<'_> {
-    fn add(&self, rows: Vec<Row>) {
+    fn add(&self, rows: Vec<Cut>) {
         for row in rows {
             let terms = row
                 .terms
@@ -312,15 +320,15 @@ impl Cuts<'_> {
     }
 
     /// Dispatch plans near the solutions of the linear programs, then search
-    /// every plan. `first` tries them one by one, because any will do.
+    /// every plan.
     fn search_plans<'d>(
-        mut self,
+        self,
         columns: CommandColumns,
         dispatch: &'d Dispatch<'d>,
         laws: &'d Laws<'d>,
         deadline: Deadline<'d>,
         known: Option<f64>,
-        first: bool,
+        aim: Aim,
     ) -> Result<f64, Error> {
         let bound = std::thread::scope(|scope| {
             let mut dispatcher = Dispatcher::start(
@@ -332,21 +340,28 @@ impl Cuts<'_> {
                 self.feasible,
                 self.income_unit,
             );
-            if let Some(plan) = self.incumbent.take() {
-                dispatcher.submit(plan);
+            // Any plan will do, so try them one by one.
+            let one_by_one = matches!(aim, Aim::AnyPlan);
+            if let Aim::Better(plan) = aim {
+                dispatcher.submit(*plan);
             }
             // The tree continues these cuts, so leave it half of the time.
             let half = deadline.within(Instant::now(), deadline.remaining() / 2.);
             let mut waiting = None;
             let upper = self.tighten(half, |start| {
-                waiting = dispatcher.complete(start);
-                if first {
+                if dispatcher.idle() {
+                    dispatcher.complete(start);
+                    waiting = None;
+                } else {
+                    waiting = Some(start);
+                }
+                if one_by_one {
                     dispatcher.finish()?;
                 }
                 Ok(deadline.stopped())
             })?;
             if let Some(start) = waiting {
-                dispatcher.queue(start);
+                dispatcher.complete(start);
             }
             let accuracy = SHARE * budget(self.gap, 1.);
             let program = Program::new(self.model, self.implied_upper, accuracy);

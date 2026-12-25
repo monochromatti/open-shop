@@ -1601,8 +1601,8 @@ The planning model measures income in the same unit $m$, discharge as a
 share of the largest capacity, and head as a share of the drop between the
 highest and lowest free surface. No scale is chosen by hand.
 
-Dispatch can stop where no small change of the water plan reduces its
-violation, although a feasible plan exists. For example, less discharge can
+Dispatch can stop where no small change of the schedule reduces its
+violation, although a feasible schedule exists. For example, less discharge can
 raise power late in an interval when it keeps the forebay fuller by then.
 Additional operating observations only add constraints and cannot free such
 a point. Dispatch then reports a local infeasibility, and the search continues
