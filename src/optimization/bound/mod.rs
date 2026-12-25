@@ -24,6 +24,7 @@
 
 mod completion;
 mod curves;
+mod dispatcher;
 mod dual;
 mod energy;
 mod gates;

@@ -783,3 +783,66 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
         assert!((result.schedule.objective - full).abs() < 1e-4 * full);
     }
 }
+
+/// Two units of fixed discharge cannot both run without drawing a lake below
+/// its lowest level, and the plans of the highest bounds exceed the limits.
+#[test]
+fn the_search_goes_on_until_a_plan_keeps_its_limits() {
+    let lake = |name, elevation, start, slope, value| {
+        serde_json::json!({
+            "name": name, "initial_storage": start, "water_value": value,
+            "storage": { "min": 0., "max": 2e5 },
+            "level": {
+                "kind": "polynomial", "elevation": elevation, "slope": slope,
+                "reference_volume": 0., "curvature": 0.
+            }
+        })
+    };
+    let pipe = |name, source| {
+        serde_json::json!({
+            "name": name, "source": source, "target": "Intake",
+            "capacity": 60., "loss_factor": 0.0028, "opening": 1.
+        })
+    };
+    let unit = |name| {
+        serde_json::json!({
+            "name": name, "plant": "Plant",
+            "flow": { "min": 8.9, "max": 8.9 },
+            "power": { "min": 0., "max": 20. },
+            "head": { "min": 5., "max": 300. },
+            "efficiency": {
+                "kind": "quadratic", "peak": 0.9, "best_flow": 7.,
+                "flow_curvature": 0.0019, "best_head": 0., "head_curvature": 0.
+            },
+            "operation": { "startup_cost": 73., "initial_on": true }
+        })
+    };
+    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+        "grid": [0., 1., 2., 3.],
+        "prices": [26., 22., 72.],
+        "inflows": { "Lake": [10.5, 13., 2.4] },
+        "system": {
+            "reservoirs": [
+                lake("Lake", 60., 4.5e4, 8.4e-5, 0.007),
+                lake("Side", 69.2, 5.1e4, 1.3e-4, 0.01)
+            ],
+            "junctions": [{ "name": "Intake", "head": { "min": 0., "max": 300. } }],
+            "boundaries": [{ "name": "Sea", "head": 2. }],
+            "tunnels": [pipe("Lake tunnel", "Lake"), pipe("Side tunnel", "Side")],
+            "plants": [{ "name": "Plant", "source": "Intake", "target": "Sea" }],
+            "units": [unit("First"), unit("Second")]
+        }
+    }))
+    .unwrap();
+    let result = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve_with_gap(
+            &SolveOptions {
+                time_limit: 10.,
+                ..Default::default()
+            },
+            2.,
+        )
+        .unwrap();
+    assert!(result.schedule.validation.feasible);
+}

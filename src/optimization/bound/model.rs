@@ -1,13 +1,25 @@
 //! Full-grid master and spatial refinement. Objective values are in
 //! currency outside this module and scaled currency inside SCIP.
 use super::{
-    Candidate, Relaxation, Search, gates::Gates, hydraulics, linearized::LocalLaws, relative_gap,
+    Candidate, Relaxation, Search,
+    dispatcher::{Dispatch, Dispatcher, Laws, Start},
+    dual::Program,
+    energy::{EnergyRows, Row},
+    gates::Gates,
+    hydraulics,
+    linearized::LocalLaws,
+    master::CommandColumns,
+    relative_gap,
+    search::{Goal, search},
 };
 use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
 use crate::optimization::{commitment, master::Master};
 use crate::{Error, PreparedProblem, deadline::Deadline, optimization::nlp::linear_expression};
 use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
+
+/// Most linear programs solved before the tree or SCIP takes over.
+const CUT_ROUNDS: usize = 30;
 
 /// Income of a schedule that exceeds its limits by as much as replay accepts.
 fn bound_margin(value: f64) -> f64 {
@@ -153,223 +165,246 @@ impl PreparedProblem<'_> {
         ))
     }
 
+    /// Upper bound of the case, or of a schedule's commitment. A search also
+    /// passes the plans it finds to `dispatch`.
     pub(crate) fn solve_relaxation(
         &self,
         search: Search<'_>,
         allowance: Duration,
         max_relative_gap: f64,
-        dispatch: &super::search::Dispatch<'_>,
+        dispatch: &Dispatch<'_>,
     ) -> Result<Relaxation, Error> {
         let started = Instant::now();
+        let deadline = started + allowance;
         let income_unit = self.income_unit();
         let (feasible, fixed) = search.reference()?;
-        let fixed_unit_commitment = fixed.as_deref();
 
-        // 1. Linear relaxation.
+        // Conservation of water, commitment and income.
         let model = Model::new("hydropower objective bound");
         let mut master = Master::new(self, &model);
-        let generation = master.commitment(self, &model, fixed_unit_commitment)?;
-        let reserve_columns = generation.reserve.as_ref().map(|r| r.columns().clone());
+        let generation = master.commitment(self, &model, fixed.as_deref())?;
         master.routing(self, &model)?;
-        let storage_domains = master.water_balance(self, &model, true)?;
-        let mut value = generation.energy + generation.value;
-        let (zero, columns) = (master.zero, &master.columns);
-        self.observations.constrain(&model, columns, zero);
-        value = value + master.inventory_value(self, &model)?;
-        value = value - self.observations.cost(&model, columns, zero, None)?;
+        let storage = master.water_balance(self, &model, true)?;
+        let (zero, flows) = (master.zero, &master.columns);
+        self.observations.constrain(&model, flows, zero);
+        let mut value =
+            generation.energy + generation.value + master.inventory_value(self, &model)?
+                - self.observations.cost(&model, flows, zero, None)?;
+
+        // Heads, energy and gate positions.
         let rows = hydraulics::MasterRows::new(self, &master);
-        let network = hydraulics::Network::new(
-            &rows,
-            &master,
-            &generation,
-            &storage_domains,
-            commitment::head_unit(self),
-        );
-        let domains = network.reachable_heads(self)?;
-        master.power_envelopes(self, &model, &domains, &storage_domains);
-        let first = matches!(search, Search::First);
-        let tree = first || matches!(search, Search::Cold | Search::Improve(..));
-        let mut gates = Gates::new(self, &model, &master, &generation.operating.on, &domains)?;
-        let energy = network.conserve_energy(self, &model, &master, &mut gates, &domains)?;
+        let head_unit = commitment::head_unit(self);
+        let network = hydraulics::Network::new(&rows, &master, &generation, &storage, head_unit);
+        let heads = network.reachable_heads(self)?;
+        master.power_envelopes(self, &model, &heads, &storage);
+        let mut gates = Gates::new(self, &model, &master, &generation.operating.on, &heads)?;
+        let energy = network.conserve_energy(self, &model, &master, &mut gates, &heads)?;
         network.force_spill(self, &model);
-        let target_levels = network.constrain_target_levels(self, &model, &storage_domains)?;
+        let target_levels = network.constrain_target_levels(self, &model, &storage)?;
         let (economics, river_on) = network.constrain_economics(self, &model, &target_levels)?;
         value = value - economics;
         objective!(model, Max, (value - gates.cost) / income_unit);
-        let add = |rows: Vec<super::energy::Row>| {
-            for row in rows {
-                let sum = row
-                    .terms
-                    .iter()
-                    .fold(zero, |sum, &(v, a)| sum + model.variable_handle(v) * a);
-                constraint!(model, sum <= row.upper);
+
+        let cuts = Cuts {
+            model: &model,
+            implied_upper: &generation.implied_upper,
+            energy,
+            income_unit,
+            feasible,
+            gap: max_relative_gap,
+        };
+        cuts.add(cuts.energy.initial());
+        let first = matches!(search, Search::First);
+        let prior = match search {
+            Search::Tighten(_, bound) => Some(bound),
+            Search::Bound(..) => None,
+            Search::Cold | Search::First | Search::Improve(..) => {
+                let columns = master.command_columns(
+                    self,
+                    &gates,
+                    cuts.energy.energy_scale,
+                    &river_on,
+                    generation.reserve.as_ref().map(|r| r.columns().clone()),
+                    // A given commitment tells equal units apart.
+                    fixed.is_none(),
+                );
+                let local = LocalLaws::new(self, &model, &network, &gates, &heads);
+                let laws = |plan: &Candidate| {
+                    let limit = Deadline::after(started, allowance.as_secs_f64());
+                    let trajectory = self.reconstruct_before(&plan.controls, limit);
+                    local.as_ref()?.near(&trajectory.ok()?).ok()
+                };
+                let upper_bound = cuts.search_plans(columns, dispatch, &laws, deadline, first)?;
+                return Ok(Relaxation {
+                    upper_bound,
+                    coupled_upper_bound: None,
+                });
             }
         };
-        add(energy.initial());
-        let deadline = Deadline::after(started, allowance.as_secs_f64());
-        let local = LocalLaws::new(self, &model, &network, &gates, &domains);
-        let laws = |plan: &Candidate| {
-            let trajectory = self.reconstruct_before(&plan.controls, deadline);
-            local.as_ref()?.near(&trajectory.ok()?).ok()
+
+        // Without plans to dispatch, SCIP may solve the relaxation alone and
+        // branch on heads and flows of the coupled equations.
+        let smallest = |a: Option<f64>, b| a.into_iter().chain(b).reduce(f64::min);
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let linear = cuts.tighten(deadline, |_| Ok(false))?;
+        let mut upper_bound = smallest(prior, linear);
+        let mut coupled_upper_bound = None;
+        let closed = |bound: Option<f64>| matches!((bound, feasible), (Some(b), Some(v)) if relative_gap(b, v) <= max_relative_gap);
+        let mut solver = Scip::new();
+        let mut solve = || -> Result<Option<f64>, Error> {
+            let options = solver_options(remaining(), feasible, max_relative_gap, income_unit);
+            let result = solver
+                .solve(&model, &options)
+                .map_err(|error| Error::Solver(error.to_string()))?;
+            Ok(objective_upper_bound(result.best_bound, income_unit))
         };
-        // 2. Dual bound. Cold search needs integral controls. With a verified
-        // objective, a continuous dual alone may already establish the gap.
-        let mut early = match search {
-            Search::Tighten(_, prior) => Some(prior),
-            _ => None,
-        };
-        let columns = master.command_columns(
-            self,
-            &gates,
-            energy.energy_scale,
-            &river_on,
-            reserve_columns,
-            // A given commitment tells equal units apart.
-            fixed.is_none(),
-        );
-        let searched = std::thread::scope(|scope| -> Result<_, Error> {
-            let mut dispatcher = super::search::Dispatcher::start(
+        if !closed(upper_bound) && !remaining().is_zero() {
+            upper_bound = smallest(upper_bound, solve()?);
+            if !closed(upper_bound) && remaining().as_secs_f64() > 0.01 {
+                let pressure = network.constrain_envelopes(self, &model, &heads)?;
+                let gate_cost =
+                    network.constrain(self, &model, &pressure, &target_levels, &gates)?;
+                objective!(model, Max, (value - gate_cost) / income_unit);
+                if remaining().as_secs_f64() > 0.01 {
+                    coupled_upper_bound =
+                        solve()?.filter(|&b| feasible.is_none_or(|value| b >= value));
+                    upper_bound = smallest(upper_bound, coupled_upper_bound);
+                }
+            }
+        }
+        Ok(Relaxation {
+            upper_bound: upper_bound.ok_or(Error::TimeLimit)?,
+            coupled_upper_bound,
+        })
+    }
+}
+
+/// The linear relaxation, to which each solution adds the energy laws it
+/// violates.
+struct Cuts<'a> {
+    model: &'a Model,
+    implied_upper: &'a [(usize, f64)],
+    energy: EnergyRows,
+    income_unit: f64,
+    /// Verified objective.
+    feasible: Option<f64>,
+    gap: f64,
+}
+
+impl Cuts<'_> {
+    fn add(&self, rows: Vec<Row>) {
+        for row in rows {
+            let terms = row
+                .terms
+                .iter()
+                .map(|&(v, a)| self.model.variable_handle(v) * a);
+            if let Some(sum) = terms.reduce(|a, b| a + b) {
+                constraint!(self.model, sum <= row.upper);
+            }
+        }
+    }
+
+    /// Solve and cut until no law is violated by more than the gap allows or
+    /// the bound settles. `visit` receives each linear program with its
+    /// solution and says whether to stop. Returns the smallest bound.
+    fn tighten(
+        &self,
+        limit: Instant,
+        mut visit: impl FnMut(Start) -> Result<bool, Error>,
+    ) -> Result<Option<f64>, Error> {
+        let mut smallest = None;
+        let mut last = f64::INFINITY;
+        // A linear program between cuts only shows where to cut and which
+        // plan to try, so each is solved ten times as accurately as the one
+        // before. Successive bounds are compared to a share of the gap.
+        let finest = SHARE * budget(self.gap, 1.);
+        let mut accuracy = SHARE * SHARE;
+        for _ in 0..CUT_ROUNDS {
+            if Instant::now() >= limit {
+                break;
+            }
+            let program = Program::new(self.model, self.implied_upper, accuracy.max(finest));
+            let Some((program, solution)) = program.and_then(|p| {
+                let solution = p.optimum()?;
+                Some((p, solution))
+            }) else {
+                break;
+            };
+            let bound = solution.bound(self.model, &program.ranges());
+            let stop = visit(Box::new((program, solution.point.clone())))?;
+            let Some(bound) = objective_upper_bound(bound, self.income_unit) else {
+                break;
+            };
+            if self.feasible.is_none_or(|value| bound >= value) {
+                smallest = Some(smallest.map_or(bound, |b: f64| b.min(bound)));
+            }
+            let allowed = budget(self.gap, self.feasible.unwrap_or(bound));
+            let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
+            let settled = rows.is_empty() || (last - bound).abs() <= allowed;
+            if stop || (accuracy <= finest && settled) {
+                break;
+            }
+            self.add(rows);
+            accuracy *= SHARE;
+            last = bound;
+        }
+        Ok(smallest)
+    }
+
+    /// Dispatch plans near the solutions of the linear programs, then search
+    /// every plan. `first` stops at any verified plan.
+    fn search_plans<'d>(
+        self,
+        columns: CommandColumns,
+        dispatch: &'d Dispatch<'d>,
+        laws: &'d Laws<'d>,
+        deadline: Instant,
+        first: bool,
+    ) -> Result<f64, Error> {
+        let bound = std::thread::scope(|scope| {
+            let mut dispatcher = Dispatcher::start(
                 scope,
                 dispatch,
-                &laws,
+                laws,
                 columns.clone(),
-                started + allowance,
-                feasible,
-                income_unit,
+                deadline,
+                self.feasible,
+                self.income_unit,
             );
-            let mut last = f64::INFINITY;
+            // The tree continues these cuts, so leave it half of the time.
+            let now = Instant::now();
+            let half = now + deadline.saturating_duration_since(now) / 2;
             let mut waiting = None;
-            // A linear program between cuts only shows where to cut and which
-            // plan to try, so each is solved ten times as accurately as the
-            // one before. Successive bounds are compared to a share of the gap.
-            let finest = SHARE * budget(max_relative_gap, 1.);
-            let mut accuracy = SHARE * SHARE;
-            for _ in 0..30 {
-                // The tree continues these cuts, so leave it half of the time.
-                let limit = if tree { allowance / 2 } else { allowance };
-                if started.elapsed() >= limit {
-                    break;
-                }
-                let Some(program) = super::dual::Program::new(
-                    &model,
-                    &generation.implied_upper,
-                    accuracy.max(finest),
-                ) else {
-                    break;
-                };
-                let Some(solution) = program.optimum() else {
-                    break;
-                };
-                let ranges = program.ranges();
-                if tree {
-                    waiting = dispatcher.complete(Box::new((program, solution.point.clone())));
-                }
-                let bound = objective_upper_bound(solution.bound(&model, &ranges), income_unit);
-                let Some(bound) = bound else {
-                    break;
-                };
+            let upper = self.tighten(half, |start| {
+                waiting = dispatcher.complete(start);
                 if first {
                     // Try the next plan only if this one gives no schedule.
                     dispatcher.finish()?;
-                    if dispatcher.found() {
-                        return Ok(Some(bound));
-                    }
                 }
-                let allowed = budget(max_relative_gap, feasible.unwrap_or(bound));
-                let rows = energy.violated(|v| solution.point[v.index()], allowed);
-                if feasible.is_none_or(|value| bound >= value) {
-                    early = Some(early.map_or(bound, |prior| prior.min(bound)));
-                }
-                if accuracy <= finest && (rows.is_empty() || (last - bound).abs() <= allowed) {
-                    break;
-                }
-                accuracy *= SHARE;
-                last = bound;
-                add(rows);
-            }
-            if !tree {
-                return Ok(None);
-            }
+                Ok(first && dispatcher.found())
+            })?;
             if let Some(start) = waiting {
                 dispatcher.queue(start);
             }
-            let upper = early.unwrap_or(f64::INFINITY);
-            super::search::search(
-                &model,
-                energy,
+            search(
+                self.model,
+                self.energy,
                 columns,
                 dispatcher,
-                upper,
-                allowance.saturating_sub(started.elapsed()),
-                max_relative_gap,
-                income_unit,
-                first,
+                upper.unwrap_or(f64::INFINITY),
+                deadline,
+                Goal {
+                    gap: self.gap,
+                    first,
+                },
             )
-            .map(Some)
         })?;
-        if let Some(upper_bound) = searched {
-            if !upper_bound.is_finite() {
-                return Err(if started.elapsed() >= allowance {
-                    Error::TimeLimit
-                } else {
-                    Error::NoSolution("no plan satisfies the relaxation".into())
-                });
-            }
-            return Ok(Relaxation {
-                upper_bound,
-                coupled_upper_bound: None,
-            });
+        if bound.is_finite() {
+            Ok(bound)
+        } else if Instant::now() >= deadline {
+            Err(Error::TimeLimit)
+        } else {
+            Err(Error::NoSolution("no plan satisfies the relaxation".into()))
         }
-        let remaining = allowance.saturating_sub(started.elapsed());
-        if let (Some(upper_bound), Some(value)) = (early, feasible)
-            && (remaining.is_zero() || relative_gap(upper_bound, value) <= max_relative_gap)
-        {
-            return Ok(Relaxation {
-                upper_bound,
-                coupled_upper_bound: None,
-            });
-        }
-        if remaining.is_zero() {
-            return Err(Error::TimeLimit);
-        }
-        let mut solver = Scip::new();
-        let mut solve = |time_limit| {
-            let options = solver_options(time_limit, feasible, max_relative_gap, income_unit);
-            solver
-                .solve(&model, &options)
-                .map_err(|error| Error::Solver(error.to_string()))
-        };
-        // 3. Search. Solve the water balance and power envelopes before allocating
-        // the pressure variables and spatial nonlinear constraints. A
-        // timeout can leave the continuous bound as the tightest one.
-        let coarse = solve(remaining)?;
-        let mut upper_bound = objective_upper_bound(coarse.best_bound, income_unit);
-        if let Some(bound) = early {
-            upper_bound = Some(upper_bound.map_or(bound, |old| old.min(bound)));
-        }
-        let mut coupled_upper_bound = None;
-        if allowance.saturating_sub(started.elapsed()).as_secs_f64() > 0.01
-            && upper_bound
-                .is_none_or(|b| feasible.is_none_or(|v| relative_gap(b, v) > max_relative_gap))
-        {
-            let pressure = network.constrain_envelopes(self, &model, &domains)?;
-            let gate_cost = network.constrain(self, &model, &pressure, &target_levels, &gates)?;
-            objective!(model, Max, (value - gate_cost) / income_unit);
-            let remaining = allowance.saturating_sub(started.elapsed());
-            if remaining.as_secs_f64() > 0.01 {
-                let coupled = solve(remaining)?;
-                coupled_upper_bound = objective_upper_bound(coupled.best_bound, income_unit)
-                    .filter(|&b| feasible.is_none_or(|v| b >= v));
-                if let Some(b) = coupled_upper_bound {
-                    upper_bound = Some(upper_bound.map_or(b, |old| old.min(b)));
-                }
-            }
-        }
-        let upper_bound = upper_bound
-            .ok_or_else(|| Error::NoSolution("SCIP returned no finite objective bound".into()))?;
-        Ok(Relaxation {
-            upper_bound,
-            coupled_upper_bound,
-        })
     }
 }

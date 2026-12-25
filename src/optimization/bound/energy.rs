@@ -55,6 +55,13 @@ pub(super) struct Row {
     pub upper: f64,
 }
 
+impl Row {
+    /// `Σ terms − upper` at a point.
+    pub fn excess(&self, x: impl Fn(VarId) -> f64) -> f64 {
+        self.terms.iter().map(|&(v, a)| a * x(v)).sum::<f64>() - self.upper
+    }
+}
+
 /// A head above the datum: linear upper and lower estimates and its range.
 #[derive(Clone, Copy)]
 struct Head<'m> {

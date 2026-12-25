@@ -462,6 +462,14 @@ impl CommandColumns {
         Candidate { plan, controls }
     }
 
+    /// The plan at a point where every decision is integral, with commands
+    /// for exactly that plan.
+    pub fn exact(&self, x: impl Fn(VarId) -> f64) -> Candidate {
+        let (plan, mut controls) = (self.plan(&x), self.controls(&x));
+        controls.commitment.clone_from(&plan.unit_on);
+        Candidate { plan, controls }
+    }
+
     /// Commands from a point of the master. The number of running units
     /// among interchangeable ones is rounded, not each unit: a continuous
     /// solution shares a fraction of the same start between all of them.
