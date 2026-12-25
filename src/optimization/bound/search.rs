@@ -17,8 +17,8 @@
 //! upper bound.
 
 use super::{
+    cuts::{EnergyRows, Row, Store},
     dispatcher::Dispatcher,
-    energy::{EnergyRows, Row, Store},
     master::CommandColumns,
 };
 use crate::numerics::accuracy::{INCOME, LINEAR, PHYSICAL, SHARE, budget};

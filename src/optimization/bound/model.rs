@@ -2,9 +2,9 @@
 //! currency outside this module and scaled currency inside SCIP.
 use super::{
     Candidate, Relaxation, Search,
+    cuts::{EnergyRows, Row},
     dispatcher::{Dispatch, Dispatcher, Laws, Start},
     dual::Program,
-    energy::{EnergyRows, Row},
     gates::Gates,
     hydraulics,
     linearized::LocalLaws,

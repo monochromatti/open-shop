@@ -24,7 +24,7 @@
 //! above `2 V₀ − V_max`, and its mean distance from `V̄` is a quarter of its
 //! length. Other paths may use the whole reachable range.
 
-use super::hydraulics::Network;
+use super::{curves::upper_envelope, hydraulics::Network};
 use crate::{Bounds, PreparedProblem, RiverLaw, StorageCurve, TableCurve, river::HeadRule};
 use oximo::prelude::*;
 
@@ -69,25 +69,16 @@ fn forced_release(rating: &TableCurve, level: &StorageCurve, range: Bounds) -> V
         fine.push(range.max);
         knots = fine;
     }
-    let mut hull: Vec<(f64, f64)> = Vec::new();
-    for v in knots {
-        let y = release(v) - excess;
-        while let [.., a, b] = hull.as_slice()
-            && (b.1 - a.1) * (v - b.0) >= (y - b.1) * (b.0 - a.0)
-        {
-            hull.pop();
-        }
-        if hull.last().is_none_or(|last| v > last.0) {
-            hull.push((v, y));
-        }
-    }
+    // The lower hull is the upper one upside down.
+    let hull = upper_envelope(knots.into_iter().map(|v| (v, excess - release(v))));
     hull.windows(2)
-        .filter(|w| w[1].1 > w[0].1 && w[1].1 > 0.)
-        .map(|w| {
-            let slope = (w[1].1 - w[0].1) / (w[1].0 - w[0].0);
+        .map(|w| ((w[0].0, -w[0].1), (w[1].0, -w[1].1)))
+        .filter(|(low, high)| high.1 > low.1 && high.1 > 0.)
+        .map(|(low, high)| {
+            let slope = (high.1 - low.1) / (high.0 - low.0);
             Line {
                 slope,
-                root: w[0].0 - w[0].1 / slope,
+                root: low.0 - low.1 / slope,
             }
         })
         .collect()

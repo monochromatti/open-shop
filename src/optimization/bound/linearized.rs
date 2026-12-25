@@ -52,6 +52,7 @@
 //! the bound.
 
 use super::{
+    curves::upper_envelope,
     dual::Row,
     gates::{Branch, Gates},
     hydraulics::Network,
@@ -165,30 +166,6 @@ struct Line {
     constant: f64,
     /// Middle of that part.
     middle: f64,
-}
-
-/// The points of a curve on its upper concave envelope. The abscissas do not
-/// decrease.
-fn upper_envelope(curve: impl Iterator<Item = (f64, f64)>) -> Vec<(f64, f64)> {
-    let mut hull: Vec<(f64, f64)> = Vec::new();
-    for c in curve {
-        while let Some(&b) = hull.last() {
-            let keep = match hull.len().checked_sub(2) {
-                // `b` lies above the line from the point before it to `c`.
-                Some(k) => {
-                    let a = hull[k];
-                    (b.1 - a.1) * (c.0 - a.0) > (c.1 - a.1) * (b.0 - a.0)
-                }
-                None => b.0 < c.0,
-            };
-            if keep {
-                break;
-            }
-            hull.pop();
-        }
-        hull.push(c);
-    }
-    hull
 }
 
 /// The lines through neighbouring points, or a level one through a single point.
