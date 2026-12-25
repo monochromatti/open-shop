@@ -840,24 +840,26 @@ impl Nlp {
         let mut out = Vec::new();
         for (i, eq) in self.equations.iter().enumerate() {
             for term in &eq.terms {
-                let [(column, scale)] = term.inputs[0].coefficients.as_slice() else {
-                    continue;
-                };
-                if *scale <= 0.0 {
+                let input = &term.inputs[0];
+                // Change of the input per unit step in every column.
+                let scale: f64 = input.coefficients.iter().map(|(_, a)| a.abs()).sum();
+                if scale == 0. {
                     continue;
                 }
                 let inputs = term.inputs.each_ref().map(|v| v.value(x));
-                let kinks = term
-                    .function
-                    .nearby_discharge_kinks(inputs, radius * *scale);
+                let kinks = term.function.nearby_discharge_kinks(inputs, radius * scale);
                 for (q_knot, jump) in kinks {
-                    let target = (q_knot - term.inputs[0].constant) / *scale;
-                    let delta = target - x[*column];
-                    let coeff = term.weight * *scale * jump;
+                    let target = (q_knot - input.constant) / scale;
+                    let delta = (q_knot - inputs[0]) / scale;
+                    let coeff = term.weight * scale * jump;
                     if coeff != 0.0 && coeff.is_finite() && delta.is_finite() {
                         out.push(crate::optimization::nlp::sqp::DischargeKink {
                             row: self.base_info.m as usize + i,
-                            flow: *column,
+                            input: input
+                                .coefficients
+                                .iter()
+                                .map(|&(j, a)| (j, a / scale))
+                                .collect(),
                             delta,
                             target,
                             coeff,

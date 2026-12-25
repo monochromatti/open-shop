@@ -11,7 +11,6 @@ fn verified_objectives(report: &SolveReport) -> Vec<f64> {
         .iter()
         .filter_map(|event| match &event.step {
             SearchStep::WarmStart(trial)
-            | SearchStep::InitialPlan(trial)
             | SearchStep::Dispatch(trial)
             | SearchStep::Refinement(trial) => trial.filter(|t| t.verified).map(|t| t.objective),
         })
@@ -38,7 +37,7 @@ fn check_report(report: &SolveReport, options: &SolveOptions, problem: &Scheduli
         .iter()
         .find(|e| {
             matches!(&e.step,
-            SearchStep::WarmStart(Some(t)) | SearchStep::InitialPlan(Some(t))
+            SearchStep::WarmStart(Some(t))
             | SearchStep::Dispatch(Some(t)) | SearchStep::Refinement(Some(t)) if t.verified)
         })
         .unwrap();
@@ -79,7 +78,7 @@ fn cold_and_warm_reports_time_the_returned_verified_schedule() {
 }
 
 #[test]
-fn ordinary_solve_refines_the_first_verified_water_plan() {
+fn ordinary_solve_improves_on_its_first_verified_schedule() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
@@ -87,8 +86,6 @@ fn ordinary_solve_refines_the_first_verified_water_plan() {
     let report = problem.solve_report(&options).unwrap();
     check_report(&report, &options, &problem);
     let first = verified_objectives(&report)[0];
-    // The full-grid assignment meets the limits after restoration, and
-    // refinement still strictly improves revenue with those same turbines running.
     assert!(report.schedule.objective > first);
     assert!(report.events.iter().any(|e| matches!(
         e.step, SearchStep::Dispatch(Some(t)) | SearchStep::Refinement(Some(t))

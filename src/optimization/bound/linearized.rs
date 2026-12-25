@@ -50,6 +50,17 @@
 //!
 //! for every line `s q + c` of the envelope. `M` exceeds the head term.
 //!
+//! The master limits storage at the ends of the hydraulic steps only. A small
+//! lake can overflow in between when water arrives unevenly. Its volume over
+//! a step is a piecewise polynomial, which lies between its Bernstein
+//! coefficients, so limit these too:
+//!
+//! ```text
+//!   V_min ≤ (1 − f) V_t + f V_{t+1} + c_f(flows) ≤ V_max
+//! ```
+//!
+//! This is sufficient, not necessary.
+//!
 //! The rows are approximate. They guide the choice of a plan and never enter
 //! the bound.
 
@@ -61,9 +72,11 @@ use super::{
 };
 use crate::{
     Bounds, Error, PreparedProblem, Schedule, ScheduleCase, StorageCurve, UnitMode,
+    deadline::Deadline,
     hydraulics::physics::mouth_drive,
     numerics::{accuracy::SHARE, time_grid::TimeDiscretization},
     operation::data::opening_at,
+    optimization::nlp::linear_expression,
 };
 use oximo::{
     expr::{LinearTerms, extract_linear},
@@ -131,6 +144,8 @@ pub(super) struct LocalLaws<'p> {
     volume: Vec<Vec<LinearTerms<'static>>>,
     passages: Vec<Passage>,
     machines: Vec<Machine>,
+    /// Limits of storage within the steps.
+    storage: Vec<Row>,
     /// Number of columns in the master.
     columns: usize,
 }
@@ -215,6 +230,7 @@ impl<'p> LocalLaws<'p> {
         network: &Network<'_, '_>,
         gates: &Gates<'_>,
         heads: &'p [Vec<Bounds>],
+        deadline: Deadline<'_>,
     ) -> Option<Self> {
         let terms = |x: Expr<'_>| extract_linear(&model.arena(), x.id).map(LinearTerms::into_owned);
         let mean = |r: usize| move |t: usize| terms(network.mean_volume(problem, r, t));
@@ -263,8 +279,32 @@ impl<'p> LocalLaws<'p> {
                 }
             }
         }
-        Some(Self {
+        let mut storage = Vec::new();
+        let mut linear = true;
+        problem
+            .routing
+            .paths
+            .storage_control_points(&problem.layout, deadline, |r, t, f, change| {
+                let volume = problem.case().system.reservoirs[r].storage;
+                let limits =
+                    problem.data.operating.reservoirs[r].interval_storage[problem.mesh.interval[t]];
+                let range = volume.max - volume.min;
+                let ends = &network.storage[r];
+                let share = ends[t] * (1. - f)
+                    + ends[t + 1] * f
+                    + linear_expression(change, network.columns, network.zero) / range;
+                let Some(share) = terms(share) else {
+                    linear = false;
+                    return;
+                };
+                let limit = |v: f64| (v - volume.min) / range - share.constant;
+                let row = share.coeffs.iter().map(|&(v, a)| (v.index(), a)).collect();
+                storage.push(Row::between(row, limit(limits.min), limit(limits.max)));
+            })
+            .ok()?;
+        linear.then_some(Self {
             machines,
+            storage,
             problem,
             heads,
             volume,
@@ -277,7 +317,7 @@ impl<'p> LocalLaws<'p> {
     pub fn near(&self, trajectory: &Schedule) -> Result<Linearization<'p>, Error> {
         let problem = self.problem;
         let head = self.step_means(&trajectory.head, |n| trajectory.time.node(n))?;
-        let mut rows = Vec::new();
+        let mut rows = self.storage.clone();
         let mut throttled = Vec::new();
         for passage in &self.passages {
             let (widest, narrowest) = (passage.resistance.min, passage.resistance.max);

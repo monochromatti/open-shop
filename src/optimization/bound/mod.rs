@@ -28,6 +28,7 @@
 mod completion;
 mod curves;
 mod cuts;
+mod decisions;
 mod dispatcher;
 mod dual;
 mod energy;

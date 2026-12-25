@@ -242,7 +242,13 @@ impl<P: SqpProblem> SqpProblem for Dimensionless<'_, P> {
         let largest = self.units.iter().copied().fold(1., f64::max);
         let mut kinks = self.problem.nearby_discharge_kinks(&x, radius * largest)?;
         kinks.retain_mut(|k| {
-            let w = self.units[k.flow];
+            for (j, a) in &mut k.input {
+                *a *= self.units[*j];
+            }
+            let w: f64 = k.input.iter().map(|(_, a)| a.abs()).sum();
+            for (_, a) in &mut k.input {
+                *a /= w;
+            }
             k.delta /= w;
             k.target /= w;
             k.coeff *= w * self.rows[k.row];

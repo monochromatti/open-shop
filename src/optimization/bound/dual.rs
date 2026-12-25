@@ -5,7 +5,7 @@
 use crate::numerics::accuracy::{LINEAR, PHYSICAL, ROUNDING};
 use crate::{
     Bounds,
-    optimization::nlp::piqp::{CscMatrix, PiqpConfig, PiqpSolver, PiqpStatus},
+    optimization::nlp::piqp::{CscMatrix, PiqpConfig, PiqpSolver, PiqpStatus, QUICK_PROOF},
 };
 use oximo::{
     Model,
@@ -120,6 +120,23 @@ impl Row {
         self
     }
 
+    /// `Σ a x ≤ limit`.
+    pub fn below(terms: Vec<(usize, f64)>, limit: f64) -> Self {
+        Self::between(terms, f64::NEG_INFINITY, limit)
+    }
+
+    /// `lower ≤ Σ a x ≤ upper`.
+    pub fn between(terms: Vec<(usize, f64)>, lower: f64, upper: f64) -> Self {
+        let mut row = Self {
+            terms,
+            lower,
+            upper,
+            equality: false,
+        };
+        row.merge();
+        row
+    }
+
     /// `Σ terms − upper` at a point.
     pub fn excess(&self, point: &[f64]) -> f64 {
         self.terms.iter().map(|&(j, a)| a * point[j]).sum::<f64>() - self.upper
@@ -155,7 +172,7 @@ impl Row {
     }
 
     /// Least and greatest value of the row.
-    fn range(&self, lb: &[f64], ub: &[f64]) -> (f64, f64) {
+    pub fn range(&self, lb: &[f64], ub: &[f64]) -> (f64, f64) {
         let ends = self.terms.iter().map(|term| Self::ends(term, lb, ub));
         ends.fold((0., 0.), |(least, most), (l, u)| (least + l, most + u))
     }
@@ -163,10 +180,10 @@ impl Row {
 
 /// The rows of a program and the rows in which each column occurs.
 #[derive(Clone)]
-struct Rows {
-    rows: Vec<Row>,
-    of_column: Vec<Vec<usize>>,
-    whole: Vec<bool>,
+pub(super) struct Rows {
+    pub rows: Vec<Row>,
+    pub of_column: Vec<Vec<usize>>,
+    pub whole: Vec<bool>,
 }
 
 impl Rows {
@@ -188,26 +205,22 @@ impl Rows {
     /// term must leave room for the extremes of the others. Ranges of
     /// whole-valued columns shrink to whole values. A row is examined again
     /// when the range of one of its columns changes. Every feasible point is
-    /// kept. Returns false, with the ranges as they were, if a row leaves none.
-    fn propagate(
+    /// kept. If a row leaves none, that row is the error. `work.changes` lists
+    /// the changes in order.
+    pub fn propagate(
         &self,
         start: impl IntoIterator<Item = usize>,
         lb: &mut [f64],
         ub: &mut [f64],
         work: &mut Propagation,
-    ) -> bool {
-        work.before.clear();
-        let consistent = self.tighten(start, lb, ub, work);
+    ) -> Result<(), usize> {
+        work.changes.clear();
+        let result = self.tighten(start, lb, ub, work);
         for &i in &work.examined {
             (work.visits[i], work.queued[i]) = (0, false);
         }
         work.examined.clear();
-        if !consistent {
-            for &(j, l, u) in work.before.iter().rev() {
-                (lb[j], ub[j]) = (l, u);
-            }
-        }
-        consistent
+        result
     }
 
     fn tighten(
@@ -216,12 +229,12 @@ impl Rows {
         lb: &mut [f64],
         ub: &mut [f64],
         work: &mut Propagation,
-    ) -> bool {
+    ) -> Result<(), usize> {
         let Propagation {
             visits,
             queued,
             examined,
-            before,
+            changes,
         } = work;
         let mut queue: VecDeque<usize> = start.into_iter().collect();
         for &i in &queue {
@@ -238,7 +251,7 @@ impl Rows {
                 .filter(|v| v.is_finite())
                 .fold(0., |size: f64, v| size.max(v.abs()));
             if least > row.upper + PHYSICAL * size || most < row.lower - PHYSICAL * size {
-                return false;
+                return Err(i);
             }
             for term in &row.terms {
                 let (l, u) = Row::ends(term, lb, ub);
@@ -256,7 +269,7 @@ impl Rows {
                     min = (min - PHYSICAL).ceil();
                     max = (max + PHYSICAL).floor();
                     if min > ub[j] || max < lb[j] {
-                        return false;
+                        return Err(i);
                     }
                 }
                 let (old_lb, old_ub) = (lb[j], ub[j]);
@@ -274,7 +287,12 @@ impl Rows {
                 if !changed {
                     continue;
                 }
-                before.push((j, old_lb, old_ub));
+                changes.push(Change {
+                    column: j,
+                    before: (old_lb, old_ub),
+                    after: (lb[j], ub[j]),
+                    row: Some(i),
+                });
                 let (l1, u1) = Row::ends(term, lb, ub);
                 least += l1 - l;
                 most += u1 - u;
@@ -287,28 +305,48 @@ impl Rows {
                 }
             }
         }
-        true
+        Ok(())
     }
+
+    /// Add a row and return its index.
+    pub fn push(&mut self, row: Row) -> usize {
+        let i = self.rows.len();
+        for &(j, _) in &row.terms {
+            self.of_column[j].push(i);
+        }
+        self.rows.push(row);
+        i
+    }
+}
+
+/// A smaller range of one column, and the row it follows from. A decision
+/// follows from none.
+#[derive(Clone, Copy)]
+pub(super) struct Change {
+    pub column: usize,
+    pub before: (f64, f64),
+    pub after: (f64, f64),
+    pub row: Option<usize>,
 }
 
 /// Work arrays of `Rows::propagate`. One call examines few rows, so the
 /// arrays are kept and only the entries used are cleared.
 #[derive(Clone)]
-struct Propagation {
+pub(super) struct Propagation {
     visits: Vec<usize>,
     queued: Vec<bool>,
     examined: Vec<usize>,
-    /// Earlier range of each column that the last call changed.
-    before: Vec<(usize, f64, f64)>,
+    /// Changes of the last call.
+    pub changes: Vec<Change>,
 }
 
 impl Propagation {
-    fn new(rows: usize) -> Self {
+    pub fn new(rows: usize) -> Self {
         Self {
             visits: vec![0; rows],
             queued: vec![false; rows],
             examined: vec![],
-            before: vec![],
+            changes: vec![],
         }
     }
 }
@@ -323,12 +361,11 @@ const GAIN: f64 = 0.01;
 #[derive(Clone)]
 pub(super) struct Program {
     cost: Vec<f64>,
-    rows: Rows,
-    lb: Vec<f64>,
-    ub: Vec<f64>,
+    pub rows: Rows,
+    pub lb: Vec<f64>,
+    pub ub: Vec<f64>,
     /// Relative accuracy of the optimal value.
     accuracy: f64,
-    work: Propagation,
 }
 
 /// A point and the multiplier of every row.
@@ -390,45 +427,14 @@ impl Program {
         let all = 0..rows.len();
         let rows = Rows::new(rows, whole);
         let mut work = Propagation::new(rows.rows.len());
-        rows.propagate(all, &mut lb, &mut ub, &mut work)
-            .then_some(Self {
-                cost,
-                rows,
-                lb,
-                ub,
-                accuracy,
-                work,
-            })
-    }
-
-    /// Fix columns. The other ranges shrink to what the values leave. If that
-    /// is nothing, the ranges stay as they are and the result is false.
-    pub fn fix(&mut self, values: &[(VarId, f64)]) -> bool {
-        if values
-            .iter()
-            .any(|&(v, value)| value < self.lb[v.index()] || value > self.ub[v.index()])
-        {
-            return false;
-        }
-        let mut start = Vec::new();
-        let mut before = Vec::new();
-        for &(column, value) in values {
-            let j = column.index();
-            before.push((j, self.lb[j], self.ub[j]));
-            (self.lb[j], self.ub[j]) = (value, value);
-            start.extend(&self.rows.of_column[j]);
-        }
-        start.sort_unstable();
-        start.dedup();
-        let consistent = self
-            .rows
-            .propagate(start, &mut self.lb, &mut self.ub, &mut self.work);
-        if !consistent {
-            for (j, l, u) in before.into_iter().rev() {
-                (self.lb[j], self.ub[j]) = (l, u);
-            }
-        }
-        consistent
+        rows.propagate(all, &mut lb, &mut ub, &mut work).ok()?;
+        Some(Self {
+            cost,
+            rows,
+            lb,
+            ub,
+            accuracy,
+        })
     }
 
     /// Add rows and the columns that only they contain.
@@ -446,7 +452,6 @@ impl Program {
             row.merge();
             rows.push(row);
         }
-        self.work = Propagation::new(rows.len());
         self.rows = Rows::new(rows, whole);
     }
 
@@ -454,45 +459,50 @@ impl Program {
         (self.lb.clone(), self.ub.clone())
     }
 
-    pub fn restore(&mut self, ranges: (Vec<f64>, Vec<f64>)) {
-        (self.lb, self.ub) = ranges;
-    }
-
-    /// The continuous optimum.
+    /// The continuous optimum, as near as the solver came.
     pub fn optimum(&self) -> Option<Solution> {
-        self.solve(0.)
+        self.solve(0., QUICK_PROOF).map(|(solution, _)| solution)
     }
 
     /// An optimum that keeps a distance above the solver's error from every
-    /// limit, so that the resulting schedule respects them.
-    pub fn point(&self) -> Option<Vec<f64>> {
-        self.solve(PHYSICAL).map(|s| s.point)
+    /// limit, so that the resulting schedule respects them. If the ranges leave
+    /// no point, the error is a row that shows it, when the solver found one.
+    pub fn point(&self) -> Result<Vec<f64>, Option<Row>> {
+        // Small errors in every column can outweigh a contradiction, so a
+        // quick proof need not hold.
+        for proof in [QUICK_PROOF, PHYSICAL] {
+            let (solution, solved) = self.solve(PHYSICAL, proof).ok_or(None)?;
+            if solved {
+                return Ok(solution.point);
+            }
+            if let Some(row) = self.contradiction(&solution.prices) {
+                return Err(Some(row));
+            }
+        }
+        Err(None)
     }
 
-    /// Whether a point obeys every row and range.
-    pub fn holds(&self, point: &[f64]) -> bool {
-        let ranges = self.lb.iter().zip(&self.ub);
-        let obeyed = |v: f64, lower: f64, upper: f64, size: f64| {
-            let margin = PHYSICAL * size.max(v.abs());
-            v >= lower - margin && v <= upper + margin
-        };
-        point
-            .iter()
-            .zip(ranges)
-            .all(|(&v, (&l, &u))| obeyed(v, l, u, l.abs().max(u.abs())))
-            && self.rows.rows.iter().all(|row| {
-                let terms = row.terms.iter().map(|&(j, a)| a * point[j]);
-                let size = terms.clone().fold(0., |size: f64, v| size.max(v.abs()));
-                obeyed(terms.sum(), row.lower, row.upper, size)
-            })
+    /// The point with states nearest to those of a plan,
+    /// `min Σ_{on} (1 − x) + Σ_{off} x`.
+    pub fn nearest(&mut self, plan: &[(VarId, f64)]) -> Option<Vec<f64>> {
+        let mut distance = vec![0.; self.cost.len()];
+        for &(state, value) in plan {
+            distance[state.index()] = 1. - 2. * value;
+        }
+        let cost = std::mem::replace(&mut self.cost, distance);
+        let point = self.point();
+        self.cost = cost;
+        point.ok()
     }
 
     pub fn fixed(&self, column: VarId) -> bool {
         self.lb[column.index()] == self.ub[column.index()]
     }
 
-    /// Solve with every range narrowed by `margin` at both ends. `None` if the
-    /// solver proves the rows inconsistent.
+    /// Solve with every range narrowed by `margin` at both ends. Also says
+    /// whether the solver reached the optimum. Without one, the prices are
+    /// multipliers that may show why. `proof` is the error at which the solver
+    /// takes them for a proof.
     ///
     /// Ranges differ by many orders of magnitude: a bypass can be a thousand
     /// times as wide as a turbine. The solver therefore works with each
@@ -507,7 +517,7 @@ impl Program {
     /// Columns whose range is below the solver's accuracy are constants. A
     /// row that no point within the ranges can violate has zero price. The
     /// solver receives neither.
-    fn solve(&self, margin: f64) -> Option<Solution> {
+    fn solve(&self, margin: f64, proof: f64) -> Option<(Solution, bool)> {
         let narrow = |l: f64, u: f64| {
             if u - l > 4. * margin {
                 (l + margin, u - margin)
@@ -566,7 +576,7 @@ impl Program {
         }
         let mut prices = vec![0.; self.rows.rows.len()];
         if free.is_empty() {
-            return Some(Solution { point, prices });
+            return Some((Solution { point, prices }, true));
         }
         let cost: Vec<_> = free.iter().map(|&j| self.cost[j] * width(j)).collect();
         let (lb, ub): (Vec<_>, Vec<_>) = free.iter().map(|_| narrow(0., 1.)).unzip();
@@ -589,13 +599,12 @@ impl Program {
                     eps_rel: PHYSICAL,
                     eps_duality_gap_abs: PHYSICAL,
                     eps_duality_gap_rel: self.accuracy,
+                    eps_infeasible: proof,
                     max_iter: 200,
                 },
             )
             .ok()?;
-        if solution.status == PiqpStatus::PrimalInfeasible {
-            return None;
-        }
+        let solved = solution.status == PiqpStatus::Solved;
         for (&j, y) in free.iter().zip(solution.x) {
             point[j] += width(j) * y;
         }
@@ -605,7 +614,31 @@ impl Program {
         for (&(i, scale), (hi, lo)) in ranged.iter().zip(solution.z_u.iter().zip(&solution.z_l)) {
             prices[i] = (hi - lo) * scale;
         }
-        Some(Solution { point, prices })
+        Some((Solution { point, prices }, solved))
+    }
+
+    /// The rows added up with the multipliers `y` of an infeasible solve,
+    ///
+    /// ```text
+    /// Σ_i y_i row_i ≤ Σ_i y_i limit_i     upper limit if y_i > 0, else lower
+    /// ```
+    ///
+    /// Every point of the program obeys this row for any `y` (Farkas). It is
+    /// returned only if no point within the present ranges does.
+    fn contradiction(&self, multipliers: &[f64]) -> Option<Row> {
+        let largest = multipliers.iter().fold(0., |m: f64, y| m.max(y.abs()));
+        let (mut terms, mut limit) = (vec![], 0.);
+        for (row, y) in self.rows.rows.iter().zip(multipliers) {
+            let y = y / largest;
+            let side = if y > 0. { row.upper } else { row.lower };
+            if y != 0. && side.is_finite() {
+                limit += y * side;
+                terms.extend(row.terms.iter().map(|&(j, a)| (j, a * y)));
+            }
+        }
+        let sum = Row::below(terms, limit);
+        let (least, _) = sum.range(&self.lb, &self.ub);
+        (least > sum.upper).then_some(sum)
     }
 }
 
@@ -681,17 +714,18 @@ mod tests {
         let (start_lb, start_ub) = ([0.; 4], [6., 6., 1., 1.]);
         let (mut lb, mut ub) = (start_lb, start_ub);
         let mut work = Propagation::new(rows.rows.len());
-        assert!(rows.propagate(0..4, &mut lb, &mut ub, &mut work));
+        assert!(rows.propagate(0..4, &mut lb, &mut ub, &mut work).is_ok());
         // The second unit needs 7 units of water, which are not there.
         assert_eq!(ub[3], 0.);
         assert!(ub[0] < 5.001 && ub[1] < 5.001);
         // Water for both units at once is not there either.
-        assert!(!rows.propagate(
+        let both = rows.propagate(
             0..4,
             &mut [0., 0., 1., 1.],
             &mut start_ub.clone(),
-            &mut work
-        ));
+            &mut work,
+        );
+        assert!(both.is_err());
         for i in 0..=60 {
             for j in 0..=60 {
                 for states in 0..4 {

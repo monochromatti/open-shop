@@ -284,27 +284,13 @@ fn another_plan(columns: &CommandColumns, x: impl Fn(VarId) -> f64) -> Row {
 struct Physics(Rc<RefCell<State>>);
 
 impl ScipConstraintHandler for Physics {
-    /// SCIP's own searches for a plan end here. Only a dispatched schedule has
-    /// a value, so a plan goes to dispatch and the relaxation never supplies
-    /// an accepted solution. SCIP asks before it checks the linear rows.
+    /// Only a dispatched schedule has a value, so the relaxation never
+    /// supplies an accepted solution.
     fn check(
         &mut self,
         _: &mut ScipContext<'_>,
-        point: &rustc_hash::FxHashMap<VarId, f64>,
+        _: &rustc_hash::FxHashMap<VarId, f64>,
     ) -> Result<bool, SolverError> {
-        let state = &mut *self.0.borrow_mut();
-        let point: Vec<f64> = (0..state.count)
-            .map(|i| VarId(u32::try_from(i).unwrap()))
-            .map(|id| point.get(&id).copied().unwrap_or(0.))
-            .collect();
-        let x = |v: VarId| point[v.index()];
-        let possible = |program: &Program| program.holds(&point);
-        if state.whole(x)
-            && state.value(x) > state.target()
-            && state.program.as_ref().is_some_and(possible)
-        {
-            state.dispatcher.submit(state.columns.exact(x));
-        }
         Ok(false)
     }
 
@@ -438,16 +424,10 @@ pub(super) fn search(
             .map_err(|e| SolverError::Backend(format!("SCIP time limit: {e:?}")))?;
         Ok(())
     });
-    // Without a schedule, any plan helps. With one, SCIP's searches for plans
-    // would only delay the bound and the answer to better schedules.
-    let heuristics = if state.borrow().dispatcher.found() {
-        ScipSetting::Off
-    } else {
-        ScipSetting::Default
-    };
     let options = ScipOptions::default()
         .threads(1)
-        .heuristics(heuristics)
+        // A solution of the relaxation is not a schedule.
+        .heuristics(ScipSetting::Off)
         .separating(ScipSetting::Off)
         // The handler's laws are unknown to SCIP's presolver, so it may
         // not discard solutions on grounds of optimality.

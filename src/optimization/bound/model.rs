@@ -12,13 +12,10 @@ use super::{
     relative_gap,
     search::search,
 };
-use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
+use crate::numerics::accuracy::{PHYSICAL, SHARE, budget};
 use crate::optimization::{commitment, master::Master};
-use crate::{
-    Bounds, Controls, Error, PreparedProblem, deadline::Deadline,
-    optimization::nlp::linear_expression,
-};
-use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
+use crate::{Bounds, Controls, Error, PreparedProblem, deadline::Deadline};
+use oximo::{ScipOptions, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
 
 /// Most linear programs solved before the tree or SCIP takes over.
@@ -73,102 +70,6 @@ impl PreparedProblem<'_> {
     fn income_unit(&self) -> f64 {
         let unit = commitment::income_unit(self.case());
         if unit > 0. { unit } else { 1. }
-    }
-
-    /// With fixed tunnel positions, controlled withdrawals determine the
-    /// remaining gate decisions by inversion of their linear law.
-    pub(crate) fn gates_follow_withdrawals(&self) -> bool {
-        let operating = &self.data.operating;
-        operating
-            .tunnels
-            .iter()
-            .flatten()
-            .all(|t| t.positions.len() == 1)
-            && self.routing.outlets.iter().all(|&r| {
-                matches!(
-                    self.case().system.rivers[r].law,
-                    crate::RiverLaw::Controlled
-                ) || operating.river_gate[r].iter().all(|b| b.min == b.max)
-            })
-    }
-
-    /// A water-plan search on a restricted control partition, not an objective
-    /// bound. Only independent hydraulic reconstruction can accept its commands.
-    pub(crate) fn water_candidate(
-        &self,
-        cuts: &[usize],
-        warm: Option<&crate::Controls>,
-        allowance: f64,
-    ) -> Result<Option<crate::Controls>, Error> {
-        let started = Instant::now();
-        let income_unit = self.income_unit();
-        let deadline = crate::deadline::Deadline::after(started, allowance);
-        deadline.check()?;
-        let model = Model::new("affine river water plan");
-        let mut master = Master::new(self, &model);
-        let generation = master.commitment(self, &model, None)?;
-        master.routing(self, &model)?;
-        master.water_balance(self, &model, false, None)?;
-        master.candidate_controls(self, &model, cuts, warm)?;
-        self.observations
-            .constrain(&model, &master.columns, master.zero);
-        self.routing
-            .paths
-            .storage_control_points(&self.layout, deadline, |r, t, f, c| {
-                let domain = self.case().system.reservoirs[r].storage;
-                let scale = domain.max - domain.min;
-                let bounds =
-                    self.data.operating.reservoirs[r].interval_storage[self.mesh.interval[t]];
-                let storage = master.storage[[r, t]] * (1. - f)
-                    + master.storage[[r, t + 1]] * f
-                    + linear_expression(c, &master.columns, master.zero) / scale;
-                constraint!(model, storage >= (bounds.min - domain.min) / scale);
-                constraint!(model, storage <= (bounds.max - domain.min) / scale);
-            })?;
-        let mut value = master.inventory_value(self, &model)?;
-        for (g, unit) in self.case().system.units.iter().enumerate() {
-            for (t, &j) in self.mesh.interval.iter().enumerate() {
-                let flow = self.data.operating.units[g][j].flow;
-                let q = (flow.min + flow.max) * 0.5;
-                if q <= 0. {
-                    continue;
-                }
-                let head = self.unit_head_bounds(g, j);
-                let nominal_conversion = unit.trial_power(q, (head.min + head.max) * 0.5) / q;
-                value = value
-                    + generation.flow[g][t]
-                        * (nominal_conversion
-                            * unit.mode.power_sign()
-                            * self.case().prices[j]
-                            * self.mesh.dt[t]);
-            }
-        }
-        objective!(model, Max, value / income_unit);
-        deadline.check()?;
-        let remaining = allowance - started.elapsed().as_secs_f64();
-        if remaining <= 0. {
-            return Ok(None);
-        }
-        let options = ScipOptions::default()
-            .threads(1)
-            .verbose(false)
-            .mip_gap(0.05)
-            .real_param("numerics/feastol", LINEAR)
-            .real_param("heuristics/completesol/maxunknownrate", 1.0)
-            .time_limit(Duration::from_secs_f64(remaining));
-        // The persistent interface passes the warm commands as a partial start.
-        let output = ScipPersistent::new()
-            .solve(&model, &options)
-            .map_err(|e| Error::Solver(e.to_string()))?;
-        let Some(best) = output.best() else {
-            return Ok(None);
-        };
-        let gates = Gates::fixed(self, master.zero);
-        let reserve = generation.reserve.map(|r| r.ids());
-        let columns = master.command_columns(self, &gates, 1., &[], reserve, true);
-        Ok(Some(
-            columns.candidate(|v| best.value(v).unwrap_or(0.)).controls,
-        ))
     }
 
     /// Upper bound of the case, or of a schedule's commitment. A search also
@@ -265,7 +166,7 @@ impl PreparedProblem<'_> {
                     // A given commitment tells equal units apart.
                     fixed.is_none(),
                 );
-                let local = LocalLaws::new(self, &model, &network, &gates, &heads);
+                let local = LocalLaws::new(self, &model, &network, &gates, &heads, deadline);
                 let laws = |controls: &Controls| {
                     let trajectory = self.reconstruct_before(controls, deadline);
                     local.as_ref()?.near(&trajectory.ok()?).ok()

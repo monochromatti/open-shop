@@ -124,8 +124,29 @@ far beyond its size, and no plan obeyed the laws written near such levels.
 
 Another pond must keep the unit above it running, because the water of the last
 half hour would arrive after the pond is empty. Fixing one decision after the
-other never finds this. SCIP's own searches for plans do, within a second or
-two.
+other never finds this. SCIP's own searches for plans did, within a second or
+two, and a separate planner for water alone found plans for the spread-out
+delays. Both are gone. The completion of a plan now
+[learns from each contradiction](https://doi.org/10.1016/j.disopt.2006.10.006),
+which serves every watercourse in the same way. After a contradiction it
+continues from the point nearest to the failed plan, as the
+[feasibility pump](https://doi.org/10.1007/s10107-004-0570-3) does. Continuing
+from the best income instead took up to 27 seconds to the first schedule.
+
+The table compares both on the pond of 1,000 m³ with spread-out delays, over
+seven days and with 15 seconds for each run. Five cases have random prices and
+inflows. The first schedule comes later than from the planner, but earns more.
+
+| Prices and inflows | Income before | Income now | First schedule before | now |
+| --- | --- | --- | --- | --- |
+| Original | 417,807 | 443,314 | 0.5 s | 3.2 s |
+| Random 1 | 413,284 | 424,412 | 0.6 s | 2.3 s |
+| Random 2 | 379,414 | 390,274 | 0.7 s | 5.4 s |
+| Random 3 | 388,146 | 405,210 | 0.7 s | 2.5 s |
+| Random 4 | 460,111 | 481,355 | 0.6 s | 4.8 s |
+| Random 5 | 418,152 | 437,496 | 0.7 s | 4.3 s |
+
+Over six days with the original prices, income is 0.4% lower than before.
 
 ## Where the gap comes from
 
@@ -164,7 +185,6 @@ about ten seconds.
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
-Three parts look like special cases but are needed. Without the restart from
+Two parts look like special cases but are needed. Without the restart from
 the lowest discharge, or without the restart from a verified schedule, some
-dispatches miss limits that depend on the level. Without the separate water
-planner, the cascade with spread-out delays gets no schedule in 15 seconds.
+dispatches miss limits that depend on the level.

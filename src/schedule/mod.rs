@@ -103,10 +103,8 @@ impl<'a> SchedulingProblem<'a> {
     /// The gap applies only to the returned common hydraulic grid. It is
     /// (upper bound - verified value) / max(1, |verified value|).
     ///
-    /// Uses the current verified schedule if present. On affine outfall
-    /// networks, a cold search first tries water plans with blocks of shared
-    /// commands. Otherwise it finds one verified schedule first. Its time
-    /// steps, divided further if its accuracy requires, become the common
+    /// Uses the current verified schedule if present, and otherwise
+    /// finds one first. Its time steps, divided further if its accuracy requires, become the common
     /// grid. Reconstruction, replay, bounding and dispatch share the
     /// cooperative time limit in `options`.
     pub fn solve_with_gap(

@@ -36,8 +36,6 @@ pub enum BoundedOutcome {
 pub struct BoundedTimings {
     /// Wall time constructing and solving relaxations, including tightening.
     pub bounding: Duration,
-    /// Candidate water planning and local replay with unaveraged transport.
-    pub water_planning: Duration,
     /// Preparing the common grid and reconstructing physical operating states on it.
     pub reconstruction: Duration,
     /// Independent finer replay of candidates on the common grid.
@@ -255,8 +253,6 @@ impl PreparedProblem<'_> {
         // need finer steps than the case, so find one before bounding.
         let initial = if let Some(saved) = saved {
             Some(self.verify_bound_model(saved, accuracy, deadline, timings)?)
-        } else if self.can_plan_water() {
-            self.water_incumbent(options, started, timings)
         } else {
             None
         };
@@ -324,113 +320,6 @@ impl PreparedProblem<'_> {
             schedule,
             bound,
         })))
-    }
-
-    pub(super) fn can_plan_water(&self) -> bool {
-        self.routing.has_dispersion
-            && self.routing.transfers.is_empty()
-            && self.data.topology.unit_outfalls.iter().any(Option::is_some)
-            && self.gates_follow_withdrawals()
-    }
-
-    /// Progressively release equalities between adjacent outfall commands.
-    /// Neither the partition nor an unsuccessful solve restricts the bound.
-    pub(super) fn water_incumbent(
-        &self,
-        options: &SolveOptions,
-        started: Instant,
-        timings: &mut BoundedTimings,
-    ) -> Option<(PreparedProblem<'_>, Schedule)> {
-        let recovery_seconds = options.time_limit * 0.5;
-        let recovery = Deadline::after(started, recovery_seconds);
-        let problem = self.on_mesh_before(&self.mesh.grid, 1, recovery).ok()?;
-        let n = self.case().prices.len();
-        let grid = &self.case().grid;
-        let span = problem.routing.paths.longest_delay;
-        let mut required = Vec::new();
-        for row in self.case().commitment.values() {
-            for (j, state) in row.windows(2).enumerate() {
-                if state[0] == state[1] {
-                    continue;
-                }
-                let t = grid[j + 1];
-                let a = grid.partition_point(|&s| s < t - span);
-                let b = grid.partition_point(|&s| s <= t + span);
-                required.extend(a..b);
-            }
-        }
-        let mut best: Option<(PreparedProblem<'_>, Schedule)> = None;
-        let mut warm = None;
-        let levels: Vec<_> = [1, 2, 8, 32]
-            .into_iter()
-            .filter(|&p| p < n)
-            .chain([n])
-            .collect();
-        for (i, &parts) in levels.iter().enumerate() {
-            let left = recovery_seconds - started.elapsed().as_secs_f64();
-            if left <= 0.01 {
-                break;
-            }
-            let now = Instant::now();
-            // Give the first coarse plan room to finish, but keep time for
-            // another partition and independent replay.
-            let slice = if i + 1 == levels.len() {
-                left
-            } else {
-                left * 0.5
-            };
-            // Finish checking the first water plan before spending more on
-            // larger partitions. Once there is an incumbent, cap each
-            // optional improvement's replay as well as its integer solve.
-            let trial = if best.is_none() {
-                recovery
-            } else {
-                Deadline::after(now, slice)
-            };
-            let mut cuts: Vec<_> = (0..=parts)
-                .map(|k| k * n / parts)
-                .chain(required.iter().copied())
-                .collect();
-            cuts.sort_unstable();
-            cuts.dedup();
-            let candidate = problem
-                .water_candidate(&cuts, warm.as_ref(), slice * 0.5)
-                .ok()
-                .flatten()
-                .and_then(|controls| {
-                    let result = problem.reconstruct_before(&controls, trial).ok()?;
-                    if !result.validation.feasible {
-                        return None;
-                    }
-                    problem
-                        .integrate_controls(
-                            result,
-                            &controls,
-                            &options.time_accuracy,
-                            trial,
-                            super::refinement::ReplayMode::UntilViolation,
-                        )
-                        .ok()
-                });
-            timings.water_planning += now.elapsed();
-            if let Some(schedule) = candidate.filter(|s| {
-                s.validation.feasible && s.time_error.as_ref().is_some_and(|e| e.converged())
-            }) && let Ok((p, verified)) =
-                self.verify_bound_model(&schedule, &options.time_accuracy, trial, timings)
-            {
-                timings
-                    .first_verified
-                    .get_or_insert_with(|| started.elapsed());
-                if best
-                    .as_ref()
-                    .is_none_or(|(_, old)| verified.objective > old.objective)
-                {
-                    warm = verified.controls().ok();
-                    best = Some((p, verified));
-                }
-            }
-        }
-        best
     }
 
     fn bound_model(

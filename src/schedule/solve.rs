@@ -2,10 +2,9 @@
 //!
 //! ```text
 //! 1. warm start     reconstruct saved controls and improve them locally
-//! 2. initial plan   dispatch a water plan when withdrawals fix the gates
-//! 3. search         branch and bound over unit, gate and river decisions,
+//! 2. search         branch and bound over unit, gate and river decisions,
 //!                   each complete plan valued by nonlinear dispatch
-//! 4. refine         dispatch the saved schedule again if none is better
+//! 3. refine         dispatch the saved schedule again if none is better
 //! ```
 //!
 //! Every returned schedule passes independent reconstruction and replay.
@@ -47,8 +46,6 @@ pub struct SearchEvent {
 pub enum SearchStep {
     /// Saved controls reconstructed with the current inputs.
     WarmStart(Option<Trial>),
-    /// Water plan from the affine river master.
-    InitialPlan(Option<Trial>),
     /// Nonlinear dispatch of one plan of the search.
     Dispatch(Option<Trial>),
     /// Final dispatch from the result's own controls.
@@ -96,7 +93,6 @@ impl Trace {
     fn record(&mut self, step: SearchStep) {
         let elapsed = self.started.elapsed();
         if let SearchStep::WarmStart(Some(trial))
-        | SearchStep::InitialPlan(Some(trial))
         | SearchStep::Dispatch(Some(trial))
         | SearchStep::Refinement(Some(trial)) = &step
             && trial.verified
@@ -107,7 +103,7 @@ impl Trace {
     }
 }
 
-/// Warm start and initial plan finish by this share of the allowance.
+/// The warm start finishes by this share of the allowance.
 const INITIALIZATION_SHARE: f64 = 0.5;
 
 impl PreparedProblem<'_> {
@@ -155,12 +151,6 @@ impl PreparedProblem<'_> {
         }
         let mut best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
             reference.take()
-        } else if initial.is_none() && self.can_plan_water() {
-            let plan = self
-                .water_incumbent(options, started, &mut super::BoundedTimings::default())
-                .map(|(_, schedule)| schedule);
-            trace.record(SearchStep::InitialPlan(plan.as_ref().map(Trial::of)));
-            plan
         } else {
             None
         };

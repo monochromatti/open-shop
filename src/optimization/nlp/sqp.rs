@@ -46,7 +46,7 @@ use crate::{
     deadline::Deadline,
     optimization::nlp::{
         NlpSolution, Replay, SolverStatus,
-        piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus},
+        piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus, QUICK_PROOF},
         reduce::{
             EqualityRow, InequalityRow, NEARBY, QpProblem, ReducedQp, ReductionHints, reduce_qp,
         },
@@ -62,16 +62,18 @@ use std::{
 /// A nearby knot of a piecewise-linear law: the discharge of a turbine table,
 /// or the head of a spillway rating.
 ///
-/// For the variable `x[flow]` at its current value, the knot sits at `target = x[flow] + delta`,
-/// and `coeff` is the left slope less the right slope:
+/// The law's input `z = Σ a x + constant` is one variable, or a combination such
+/// as the mean level over a step. The knot sits at `Σ a x = target`, which is
+/// `delta` above the current value, and `coeff` is the left slope less the right slope:
 /// - `delta <= 0`: local Jacobian uses the right slope; crossing left adds
-///   `coeff * min(d[flow] - delta, 0)` to constraint `row`.
+///   `coeff * min(Σ a d - delta, 0)` to constraint `row`.
 /// - `delta > 0`: local Jacobian uses the left slope; crossing right adds
-///   `coeff * min(delta - d[flow], 0)` to constraint `row`.
-#[derive(Clone, Copy, Debug)]
+///   `coeff * min(delta - Σ a d, 0)` to constraint `row`.
+#[derive(Clone, Debug)]
 pub(crate) struct DischargeKink {
     pub(crate) row: usize,
-    pub(crate) flow: usize,
+    /// Columns and `a`, with `Σ |a| = 1`.
+    pub(crate) input: Vec<(usize, f64)>,
     pub(crate) delta: f64,
     pub(crate) target: f64,
     pub(crate) coeff: f64,
@@ -959,8 +961,11 @@ impl<'a, 'f> Sqp<'a, 'f> {
         }
         let mut by_flow_row = BTreeMap::<(usize, usize), f64>::new();
         for k in kinks {
-            if k.delta == 0.0 && k.row < lambda.len() {
-                *by_flow_row.entry((k.flow, k.row)).or_default() += k.coeff;
+            if let [(flow, 1.)] = k.input[..]
+                && k.delta == 0.0
+                && k.row < lambda.len()
+            {
+                *by_flow_row.entry((flow, k.row)).or_default() += k.coeff;
             }
         }
         let mut slacks = vec![0.0; self.structure.n];
@@ -1007,23 +1012,33 @@ impl<'a, 'f> Sqp<'a, 'f> {
         for (idx, (orig_row, _, _)) in equalities.iter().enumerate() {
             eq_pos.insert(*orig_row, idx);
         }
-        // Group kinks by `(flow, is_right, target_bits)` so multiple cells or
-        // equations sharing one discharge knot share a single auxiliary `w`.
-        let mut groups = BTreeMap::<(usize, bool, u64), (f64, f64, BTreeMap<usize, f64>)>::new();
+        // Cells or equations that share one knot share a single auxiliary `w`.
+        struct Group {
+            input: Vec<(usize, f64)>,
+            delta: f64,
+            target: f64,
+            rows: BTreeMap<usize, f64>,
+        }
+        let mut groups = BTreeMap::<(Vec<(usize, u64)>, bool, u64), Group>::new();
         for k in kinks {
             if !eq_pos.contains_key(&k.row) || (lambda.is_none() && !k.release) {
                 continue;
             }
-            let key = (k.flow, k.delta > 0.0, k.target.to_bits());
-            let entry = groups
-                .entry(key)
-                .or_insert_with(|| (k.delta, k.target, BTreeMap::new()));
-            *entry.2.entry(k.row).or_default() += k.coeff;
+            let input = k.input.iter().map(|&(j, a)| (j, a.to_bits())).collect();
+            let key = (input, k.delta > 0.0, k.target.to_bits());
+            let group = groups.entry(key).or_insert_with(|| Group {
+                input: k.input,
+                delta: k.delta,
+                target: k.target,
+                rows: BTreeMap::new(),
+            });
+            *group.rows.entry(k.row).or_default() += k.coeff;
         }
         let n = self.structure.n;
         let m = self.structure.m;
         let mut added = 0usize;
-        for ((flow, is_right, _), (delta, target, row_coeffs)) in groups {
+        for ((_, is_right, _), group) in groups {
+            let row_coeffs = group.rows;
             let sigma = lambda.map_or(f64::NEG_INFINITY, |lambda| {
                 row_coeffs
                     .iter()
@@ -1053,13 +1068,13 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     equalities[eq_pos[&row]].1.push((var, coeff * unit));
                 }
             }
-            let (entries, upper) = if is_right {
-                (vec![(var, unit), (flow, 1.0)], delta)
-            } else {
-                (vec![(var, unit), (flow, -1.0)], -delta)
-            };
-            inequalities.push((ineq_id, entries, f64::NEG_INFINITY, upper));
-            self.knots.push((flow, target));
+            let side = if is_right { 1. } else { -1. };
+            let mut entries = vec![(var, unit)];
+            entries.extend(group.input.iter().map(|&(j, a)| (j, side * a)));
+            inequalities.push((ineq_id, entries, f64::NEG_INFINITY, side * group.delta));
+            if let [(column, 1.)] = group.input[..] {
+                self.knots.push((column, group.target));
+            }
             added += 1;
         }
         Ok(added)
@@ -1146,6 +1161,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 eps_rel: accuracy,
                 eps_duality_gap_abs: gap,
                 eps_duality_gap_rel: gap,
+                eps_infeasible: QUICK_PROOF,
                 max_iter: QP_MAX_ITERATIONS,
             },
         }

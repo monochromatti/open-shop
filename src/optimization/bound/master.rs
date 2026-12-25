@@ -20,44 +20,6 @@ use crate::{
 use oximo::prelude::*;
 
 impl<'m> Master<'m> {
-    /// Tie only outfall commands, and only within the current candidate blocks.
-    pub(super) fn candidate_controls(
-        &self,
-        problem: &PreparedProblem<'_>,
-        model: &Model,
-        cuts: &[usize],
-        warm: Option<&Controls>,
-    ) -> Result<(), Error> {
-        let nc = problem.mesh.cells.len();
-        for (g, outfall) in problem.data.topology.unit_outfalls.iter().enumerate() {
-            if outfall.is_some() {
-                for w in cuts.windows(2) {
-                    let first = w[0];
-                    for j in first + 1..w[1] {
-                        constraint!(model, self.on[[g, j]] == self.on[[g, first]]);
-                        constraint!(
-                            model,
-                            self.flow[[g, problem.mesh.cells[j].start]]
-                                == self.flow[[g, problem.mesh.cells[first].start]]
-                        );
-                    }
-                }
-            }
-            if let Some(warm) = warm {
-                for j in 0..nc {
-                    model.set_initial(self.on[[g, j]], f64::from(warm.commitment[g][j]))?;
-                    for t in problem.mesh.cells[j].clone() {
-                        model.set_initial(
-                            self.flow[[g, t]],
-                            warm.unit_flow[g][j] / self.flow_scale,
-                        )?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Linear limits on electrical power from the ranges of head.
     ///
     /// ```text

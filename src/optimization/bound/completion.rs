@@ -4,33 +4,36 @@
 //! run times or the energy account. Instead, repeat
 //!
 //! ```text
-//!   fix     the decisions in turn, those closest to a whole value first;
-//!           after each, shrink the ranges of all columns to what it leaves
-//!   solve   the continuous master again for flows and storage
+//!   decide  every state in turn, shrinking the ranges of all columns to
+//!           what each decision leaves
+//!   solve   the continuous master for flows and storage
 //! ```
+//!
+//! until the master agrees with the decisions. Contradictions teach new rows
+//! (decisions.rs). The next starting point obeys these rows and is the nearest
+//! to the rejected plan, which so changes only where it has to. This is the
+//! feasibility pump of Fischetti, Glover and Lodi, "The feasibility pump"
+//! (2005). It can return to a rejected plan, but learned rows exclude that, so
+//! this ends with a plan if there is one.
+//!
+//! States closest to a whole value are decided first, since the master is
+//! surest of them. States that took part in a contradiction come before all
+//! others, the latest first, while there is still room to choose around them.
 //!
 //! The master allows a range of tunnel flows at given levels and overstates
 //! power at partial load. The plan must not count on either, so first add the
 //! laws of the tunnels and units near a simulation of the starting point
 //! (linearized.rs).
-//!
-//! A decision without room for its nearest value takes the other one. The
-//! ranges follow from one row at a time, so the rows together can still be
-//! inconsistent. Then fix half as many and let the master adapt the others.
 
 use super::{
+    decisions::Decisions,
     dual::Program,
     linearized::Linearization,
     master::{Candidate, CommandColumns},
 };
 use crate::Controls;
 use oximo::prelude::VarId;
-
-/// The columns of one decision with their nearest whole values.
-struct Decision {
-    values: Vec<(VarId, f64)>,
-    distance: f64,
-}
+use std::cmp::Reverse;
 
 /// Complete a point of `program`. `laws` simulates its flows and returns the
 /// laws near that trajectory. `abandon` is asked before each solve.
@@ -47,45 +50,46 @@ pub(super) fn complete<'p>(
         // The added columns are changes from the trajectory.
         point.resize(point.len() + laws.columns.len(), 0.);
     }
+    let mut decisions = Decisions::new(program);
     loop {
         let x = |v: VarId| point[v.index()];
-        let mut open: Vec<Decision> = columns
-            .alternatives()
-            .filter(|group| group.columns.iter().any(|&v| !program.fixed(v)))
-            .map(|group| {
-                let (values, distance) = group.nearest(x);
-                Decision { values, distance }
-            })
-            .collect();
-        if open.is_empty() {
-            let mut candidate = columns.candidate(x);
-            if let Some(laws) = &laws {
-                laws.set_openings(&point, &mut candidate.controls.tunnel_opening);
-            }
-            return Some(candidate);
-        }
-        open.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-        let mut count = open.len();
-        point = loop {
-            if abandon() {
-                return None;
-            }
-            let before = program.ranges();
-            let consistent = open[..count].iter().all(|d| fix(&mut program, &d.values));
-            if let Some(next) = consistent.then(|| program.point()).flatten() {
-                break next;
-            }
-            if count == 1 {
-                return None;
-            }
-            program.restore(before);
-            count /= 2;
+        let mut nearest: Vec<_> = columns.alternatives().map(|g| g.nearest(x)).collect();
+        nearest.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+        let states: Vec<_> = nearest.into_iter().flat_map(|(values, _)| values).collect();
+        // `states` breaks ties. Learning withdraws decisions and moves others
+        // to the front, so look at all of them each time.
+        let open = |decisions: &Decisions| {
+            let open = states
+                .iter()
+                .filter(|(state, _)| !decisions.program.fixed(*state));
+            open.min_by_key(|(state, _)| Reverse(decisions.blamed[state.index()]))
+                .copied()
         };
+        while let Some((state, value)) = open(&decisions) {
+            if abandon() || !decisions.decide(state, value) {
+                return None;
+            }
+        }
+        if abandon() {
+            return None;
+        }
+        match decisions.program.point() {
+            Ok(point) => {
+                let mut candidate = columns.candidate(|v| point[v.index()]);
+                if let Some(laws) = &laws {
+                    laws.set_openings(&point, &mut candidate.controls.tunnel_opening);
+                }
+                return Some(candidate);
+            }
+            Err(contradiction) => {
+                let decided =
+                    |&(state, _): &(VarId, f64)| (state, decisions.program.lb[state.index()]);
+                let rejected: Vec<_> = states.iter().map(decided).collect();
+                if abandon() || !decisions.reject(contradiction) {
+                    return None;
+                }
+                point = decisions.program.nearest(&rejected)?;
+            }
+        }
     }
-}
-
-/// Fix one decision at its nearest values, or a single state at the other.
-fn fix(program: &mut Program, values: &[(VarId, f64)]) -> bool {
-    program.fix(values)
-        || matches!(*values, [(state, value)] if program.fix(&[(state, 1. - value)]))
 }

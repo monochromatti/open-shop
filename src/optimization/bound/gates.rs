@@ -54,29 +54,6 @@ pub(super) struct Gates<'m> {
 }
 
 impl<'m> Gates<'m> {
-    /// Gates without a choice of position.
-    pub fn fixed(problem: &PreparedProblem<'_>, zero: Expr<'m>) -> Self {
-        let position = |p: &crate::operation::data::TunnelPosition| Position {
-            chosen: None,
-            range: Bounds::new(p.opening, p.opening),
-        };
-        Self {
-            positions: problem
-                .data
-                .operating
-                .tunnels
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|cell| cell.positions.iter().map(position).collect())
-                        .collect()
-                })
-                .collect(),
-            branches: Vec::new(),
-            cost: zero,
-        }
-    }
-
     pub fn new(
         problem: &PreparedProblem<'_>,
         model: &'m Model,

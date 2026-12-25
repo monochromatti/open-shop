@@ -1145,10 +1145,10 @@ fn a_tiny_forebay_below_a_slow_river_gets_a_schedule() {
 
 /// Water needs half an hour to the pond, and decisions last an hour. Stopping
 /// the upper unit from its least flow leaves the pond short of 14,400 m³,
-/// more than it holds, so the unit must run throughout. Nothing in a single
-/// hour shows this.
+/// more than it holds, so the unit cannot pause. It can only stop for good when
+/// the lower unit is about to stop too. Nothing in a single hour shows this.
 #[test]
-fn a_pond_too_small_for_a_stop_keeps_the_unit_above_it_running() {
+fn a_pond_too_small_for_a_pause_keeps_the_unit_above_it_running() {
     let (grid, prices) = hourly(48, |t| {
         45. + 25. * (std::f64::consts::PI * (t - 8.) / 12.).sin()
     });
@@ -1194,5 +1194,7 @@ fn a_pond_too_small_for_a_stop_keeps_the_unit_above_it_running() {
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&options).unwrap();
     assert!(schedule.validation.feasible);
-    assert!(schedule.commitment[0].iter().all(|&on| on));
+    let on = &schedule.commitment[0];
+    assert!(on[..46].iter().all(|&on| on));
+    assert!(on.is_sorted_by(|before, after| before >= after));
 }
