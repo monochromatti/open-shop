@@ -43,6 +43,7 @@ pub(crate) mod tangent;
 use crate::numerics::accuracy::{INCOME, LINEAR, ROUNDING, SHARE, linear};
 use crate::{
     Error, SolveOptions,
+    deadline::Deadline,
     optimization::nlp::{
         NlpSolution, Replay, SolverStatus,
         piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus},
@@ -641,8 +642,7 @@ struct Sqp<'a, 'f> {
     /// Share of income that the solve may leave.
     gain: f64,
     tolerance: f64,
-    time_limit: f64,
-    started: Instant,
+    deadline: Deadline<'a>,
     iterate: Iterate,
     /// `Δ`, a share of the range of each variable.
     trust_radius: f64,
@@ -669,11 +669,12 @@ struct Sqp<'a, 'f> {
 pub(crate) fn solve<'a, 'f>(
     evaluator: &'a mut dyn SqpProblem,
     options: &SolveOptions,
+    deadline: Deadline<'a>,
     gain: f64,
     replay: Option<&'a mut Replay<'f>>,
     hints: Option<&ReductionHints>,
 ) -> Result<NlpSolution, Error> {
-    let mut sqp = Sqp::new(evaluator, options, gain, replay)?;
+    let mut sqp = Sqp::new(evaluator, options, deadline, gain, replay)?;
     let (n, m) = (sqp.structure.n, sqp.structure.m);
     let mut derivatives = Derivatives {
         grad: vec![0.0; n],
@@ -776,6 +777,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
     fn new(
         evaluator: &'a mut dyn SqpProblem,
         options: &SolveOptions,
+        deadline: Deadline<'a>,
         gain: f64,
         replay: Option<&'a mut Replay<'f>>,
     ) -> Result<Self, Error> {
@@ -806,8 +808,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             definitions: None,
             gain,
             tolerance: options.tolerance,
-            time_limit: options.time_limit,
-            started,
+            deadline: deadline.within(started, options.time_limit),
             trust_radius: 1.,
             funnel: f64::INFINITY,
             landing: gain.is_infinite().then_some(SolverStatus::Acceptable),
@@ -875,7 +876,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
     /// Whether to stop for time. Lands while that is still possible, and starts
     /// no iteration that could not be half finished.
     fn out_of_time(&mut self) -> bool {
-        let left = self.time_limit - self.started.elapsed().as_secs_f64();
+        let left = self.deadline.remaining();
         let feasible = self.iterate.feasible(self.tolerance);
         if !feasible && self.landing.is_none() && left < LANDING_STEPS * self.iteration_seconds {
             self.landing = Some(SolverStatus::TimeLimit);
@@ -1180,7 +1181,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let within_reach = self.iterate.v_inf <= self.trust_radius;
         let mut elastic = ElasticQp::new(reduced, self.trust_radius, &self.binding, within_reach);
         while self.trust_radius > linear(tol) {
-            if self.started.elapsed().as_secs_f64() >= self.time_limit {
+            if self.deadline.check().is_err() {
                 return Ok(Step::Stop(SolverStatus::TimeLimit));
             }
             reduced.limit_step(qp, self.trust_radius);
@@ -1318,6 +1319,7 @@ mod tests {
         let point = solve_nlp(
             prepare(&m, vec![]).unwrap(),
             &SolveOptions::default(),
+            Deadline::default(),
             0.,
             None,
         )
@@ -1336,6 +1338,7 @@ mod tests {
         let point = solve_nlp(
             prepare(&m, vec![]).unwrap(),
             &SolveOptions::default(),
+            Deadline::default(),
             0.,
             None,
         )
@@ -1361,6 +1364,7 @@ mod tests {
                 tolerance: 1e-11,
                 ..Default::default()
             },
+            Deadline::default(),
             0.,
             None,
         )
@@ -1388,6 +1392,7 @@ mod tests {
         let point = solve_nlp(
             prepare(&m, vec![]).unwrap(),
             &SolveOptions::default(),
+            Deadline::default(),
             0.,
             None,
         )
@@ -1420,6 +1425,7 @@ mod tests {
         let point = solve_nlp(
             prepare(&m, vec![]).unwrap(),
             &SolveOptions::default(),
+            Deadline::default(),
             0.,
             Some(&mut replay),
         )
@@ -1460,6 +1466,7 @@ mod tests {
                     max_iterations: 10,
                     ..Default::default()
                 },
+                Deadline::default(),
                 0.,
                 Some(&mut replay),
             )
@@ -1512,6 +1519,7 @@ mod tests {
                 max_iterations: 10,
                 ..Default::default()
             },
+            Deadline::default(),
             0.,
             Some(&mut replay),
         )
@@ -1545,7 +1553,14 @@ mod tests {
             tolerance: 1e-8,
             ..Default::default()
         };
-        let sol = solve_nlp(prepare(&m, vec![]).unwrap(), &opts, 0., None).unwrap();
+        let sol = solve_nlp(
+            prepare(&m, vec![]).unwrap(),
+            &opts,
+            Deadline::default(),
+            0.,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(sol.status, SolverStatus::Optimal);
         let (xs, ys) = (sol.x[ix], sol.x[iy]);
@@ -1597,6 +1612,7 @@ mod tests {
                 tolerance: 1e-8,
                 ..Default::default()
             },
+            Deadline::default(),
             0.,
             None,
         )

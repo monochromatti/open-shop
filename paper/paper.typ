@@ -2101,10 +2101,14 @@ at the operating points where the limit is exceeded and solve again with
 $ P_"coarse" <= P_max - delta, $
 and likewise for least power and plant power. An efficiency table admits a
 range of discharge that depends on head; the new solve uses the range admitted
-on the finer steps. The change in $delta$ between the two solves is of second
+on the finer steps. Activated reserve depends on head in the same way. Where a
+unit's power after activation misses its target by $delta$ on the finer steps,
+the new solve must reach the reserve and $delta$ more. The change in $delta$
+between the two solves is of second
 order, so one repair usually suffices. Replay always checks the physical
 limits. We refine the steps only when the integration error requires it or
-moving the limits no longer halves the excess.
+moving the limits no longer halves the excess. If the steps are resolved and no
+limit moves, neither can remove the excess, and the dispatch ends.
 
 Income is optimized only as accurately as its use needs. The gain that the
 quadratic model predicts is a concave function of the radius $Delta$ and zero at
@@ -2395,6 +2399,21 @@ $[a,b]$ intersect the target range with $[L_i-b,U_i-a]$ and the source
 range with $[L_j+a,U_j+b]$. Each intersection preserves all feasible
 heads. Since every drop interval contains zero, repeating a cycle cannot
 improve a path bound. At most $n-1$ passes are needed on $n$ nodes.
+
+A capacity can far exceed what the units draw, and $D$ is then loose. A
+junction stores no water, so its tunnels must supply exactly the net draw $q$
+of its units. At junction head $H$ and heads $h_e$ at the other ends the supply is
+
+$ Q(H) = sum_e "sign"(h_e-H) sqrt(abs(h_e-H) \/ R_e). $
+
+It falls with $H$ and rises with every $h_e$. Let $Q^"min" (H)$ be its smallest
+value, with $h_e$ at its lower bound, the largest resistance of an inflowing
+tunnel and the smallest of an outflowing one, and $Q^"max" (H)$ the opposite.
+Heads with $Q^"min" (H) > q^"max"$ or $Q^"max" (H) < q^"min"$ cannot occur. We
+bisect for the two limits and keep the excluded side of each. A gate that can
+close has infinite largest resistance, so it needs no exception, and each flow
+stays within its capacity. We skip junctions with an outfall or a tunnel mouth.
+Each pass includes this step.
 Apply the resulting ranges to the turbine head and power bounds.
 
 Water balance and equipment capacities bound the volumes that each reservoir
@@ -2609,6 +2628,31 @@ SCIP bounds still carry their own numerical tolerances. Only a verified
 trajectory supplies the lower bound. If the gap remains open, the
 integer and spatial searches can tighten the upper bound further.
 
+=== Volumes that a better schedule can reach
+
+The products of flow and head in @sec:energy are only as close as the range of
+heads. River capacities would let a lake fill or empty within hours, so the
+ranges from water balance alone are wide. Most of them cost more water than a
+better schedule can afford. Let $U$ be the bound for the prices $y$, let
+$d = c - A^T y$, and let $f_j$ be the end of the range of $x_j$ where
+$d_j x_j$ is largest. The same calculation gives for every schedule $x$
+
+$ "income"(x) <= U - sum_j abs(d_j) abs(x_j - f_j). $
+
+A schedule that earns at least the verified income $L$ therefore satisfies
+$sum_j abs(d_j) abs(x_j - f_j) <= U - L$. The volume of a lake at time $t$ is a
+sum $V_0 + sum_j a_j x_j$ over earlier flows. Its largest value under this one
+budget follows without a linear program: start from $x = f$ and move the flows
+to their other end in the order of $abs(a_j) \/ abs(d_j)$, the volume gained
+per unit of income, until the budget is spent. The smallest value follows in
+the same way.
+
+This is the reduced-cost form of optimality-based bounds
+tightening~@belotti2010. The argument holds for any prices, so a rough
+solution of the first linear program suffices. We then build the relaxation
+again with the narrower ranges. Its bound covers every schedule that earns
+more than $L$, and the larger of the two values bounds all schedules.
+
 === Commands from the search relaxation
 <sec:recovery>
 
@@ -2635,9 +2679,22 @@ each interval.
 
 A bound holds for one hydraulic grid only, and a plan can need finer steps
 than the operating grid. A search with a requested gap therefore first finds
-one verified schedule, and takes its steps as the common grid for the search
-and the bound. Where dispatch refines the grid of a later plan, we reconstruct
-its controls on the common grid and check them by finer replay.
+one verified schedule. Its steps form the common grid for the search and the
+bound. Hydraulic systems can have separate steps, and their errors then add up
+on the common ones. We divide the common steps until the replay with finer steps
+agrees with the schedule to the stated accuracy.
+
+Where dispatch refines the grid of a later plan, we reconstruct
+its controls on the common grid and check them by finer replay. A plan can fail
+there and still be verified on finer common steps, with income $z'$. Let $z$ be
+the best income on the present ones. Let $epsilon$ be the requested relative
+gap, or the relative accuracy of income on the time steps if that is larger.
+If $z' - z > epsilon max(1, abs(z))$, a bound on the present steps says too
+little about the best schedule. The search then starts again from the better
+plan on its steps. Every such start raises the verified income by more than
+$epsilon$, and income is bounded, so there are finitely many. If time runs
+out before the finer steps have a bound, the last pair of schedule and bound
+on the same steps is returned.
 
 #block(breakable: false)[
   #bibliography("references.bib", style: "ieee", title: "References")

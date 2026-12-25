@@ -12,12 +12,13 @@
 //! The search is that of `optimization::bound`, on the operating grid.
 //! Each step is recorded with its elapsed time in a `SolveReport`.
 
-use crate::optimization::bound::{Candidate, Search};
+use crate::optimization::bound::{Candidate, Relaxation, Search};
 use crate::{
     Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, SolverStatus,
     deadline::Deadline,
     optimization::start::{DiscreteControls, StartingPoint},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// A schedule from an ordinary solve with the steps that produced it.
@@ -107,7 +108,7 @@ impl Trace {
 }
 
 /// Warm start and initial plan finish by this share of the allowance.
-pub(super) const INITIALIZATION_SHARE: f64 = 0.5;
+const INITIALIZATION_SHARE: f64 = 0.5;
 
 impl PreparedProblem<'_> {
     pub(crate) fn solve_schedule(
@@ -167,7 +168,12 @@ impl PreparedProblem<'_> {
         let search = best.as_ref().map_or(Search::Cold, |plan| {
             Search::Improve(plan, crate::BoundScope::Case)
         });
-        if let Some(plan) = self.search_plans_adaptively(search, options, trace, deadline)?
+        let (relaxation, found) = self.search_plans_adaptively(search, options, trace, deadline);
+        match relaxation {
+            Err(e) if !e.failed_attempt() => return Err(e),
+            _ => {}
+        }
+        if let Some(plan) = found
             && best.as_ref().is_none_or(|b| plan.objective > b.objective)
         {
             best = Some(plan);
@@ -240,16 +246,16 @@ impl PreparedProblem<'_> {
         options: &SolveOptions,
         trace: &mut Trace,
         deadline: Deadline,
-    ) -> Result<Option<Schedule>, Error> {
-        let seconds = deadline.remaining();
-        if seconds <= 0. {
-            return Ok(None);
-        }
+    ) -> (Result<Relaxation, Error>, Option<Schedule>) {
+        // Once a first plan is verified, every other dispatch may stop.
+        let first = matches!(search, Search::First);
+        let found = AtomicBool::new(false);
+        let dispatching = deadline.or(&found);
         // The search values plans here, on other threads.
         let shared = std::sync::Mutex::new((trace, None::<Schedule>));
         let dispatch = |candidate: &Candidate| -> Option<f64> {
             let mut budget = options.clone();
-            budget.time_limit = deadline.remaining();
+            budget.time_limit = dispatching.remaining();
             if budget.time_limit <= 0.01 {
                 return None;
             }
@@ -258,6 +264,7 @@ impl PreparedProblem<'_> {
                 let trial = Trial::of(plan);
                 let (trace, best) = &mut *shared.lock().unwrap();
                 if trial.verified {
+                    found.fetch_or(first, Ordering::Relaxed);
                     value = Some(value.map_or(plan.objective, |v| v.max(plan.objective)));
                     if best.as_ref().is_none_or(|s| plan.objective >= s.objective) {
                         *best = Some(plan.clone());
@@ -269,26 +276,21 @@ impl PreparedProblem<'_> {
                 &candidate.controls,
                 Some(&candidate.plan),
                 &budget,
-                &mut |plan| {
-                    consider(plan);
-                },
+                dispatching,
+                &mut consider,
             );
             if let Ok(plan) = result {
                 consider(&plan);
             }
             value
         };
-        match self.solve_relaxation(
+        let relaxation = self.solve_relaxation(
             search,
-            Duration::from_secs_f64(seconds),
+            dispatching,
             options.time_accuracy.relative_objective,
             &dispatch,
-        ) {
-            Ok(_) => {}
-            Err(e) if e.failed_attempt() => {}
-            Err(e) => return Err(e),
-        }
-        Ok(shared.into_inner().unwrap().1)
+        );
+        (relaxation, shared.into_inner().unwrap().1)
     }
 
     /// Discrete controls when the input fixes every one of them: unit states

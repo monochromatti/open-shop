@@ -50,7 +50,8 @@ impl<'m> Network<'_, 'm> {
 
     /// Hydraulic-cell by node, in metres. An open tunnel limits the
     /// absolute head difference to R times capacity squared. Propagate
-    /// these difference inequalities along paths in either direction.
+    /// these difference inequalities along paths in either direction, and
+    /// limit the head of each junction by its water balance.
     pub(super) fn reachable_heads(
         &self,
         problem: &PreparedProblem<'_>,
@@ -123,6 +124,19 @@ impl<'m> Network<'_, 'm> {
                                 h.validate("reachable head")?;
                                 changed = true;
                             }
+                        }
+                    }
+                    for n in system.reservoirs.len()..count - system.boundaries.len() {
+                        let range = junction_heads(problem, n, j, &heads);
+                        if range.min > range.max {
+                            return Err(Error::NoSolution(format!(
+                                "no head balances junction {} in interval {j}",
+                                system.junctions[n - system.reservoirs.len()].name
+                            )));
+                        }
+                        if range.min > heads[n].min || range.max < heads[n].max {
+                            heads[n] = range;
+                            changed = true;
                         }
                     }
                     if !changed {
@@ -509,15 +523,103 @@ pub(super) fn tunnel_residual_bounds(flow: Bounds, resistance: f64, slope: f64) 
     })
 }
 
+/// Heads at which a junction can balance its water. Tunnels supply
+///
+/// ```text
+///   Q(H) = Σ_e sign(h_e − H) √(|h_e − H| / R_e),
+/// ```
+///
+/// which falls with `H`, and must equal what the units draw. The least
+/// supply, from the lowest heads `h_e` through the narrowest openings, thus
+/// bounds `H` from below, and the greatest supply from above.
+fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bounds]) -> Bounds {
+    let topology = &problem.data.topology;
+    let mut drawn = Bounds::new(0., 0.);
+    for &(g, sign) in &topology.incidence[n] {
+        let flow = Bounds::new(0., problem.data.operating.units[g][j].flow.max.max(0.));
+        drawn = drawn.add_scaled(-sign, flow);
+    }
+    let mut supplies = Vec::new();
+    for &(e, _) in &topology.tunnel_incidence[n] {
+        let spec = &problem.case().system.tunnels[e];
+        if topology.tunnel_outfalls[e].is_some()
+            || spec.source_mouth.is_some()
+            || spec.target_mouth.is_some()
+        {
+            return heads[n];
+        }
+        let (a, b) = topology.tunnel_nodes[e];
+        let positions = &problem.data.operating.tunnels[e][j].positions;
+        let open = positions.iter().filter(|p| p.opening > 0.);
+        let least = open.map(|p| p.resistance).fold(f64::INFINITY, f64::min);
+        // A closed gate resists without limit.
+        let greatest = positions
+            .iter()
+            .map(|p| match p.opening {
+                0. => f64::INFINITY,
+                _ => p.resistance_max,
+            })
+            .fold(0., f64::max);
+        let capacity = problem.data.operating.tunnels[e][j].capacity;
+        supplies.push((
+            heads[if a == n { b } else { a }],
+            [least, greatest],
+            capacity,
+        ));
+    }
+    let flow = |drop: f64, resistance: f64| match drop {
+        0. => 0.,
+        _ => drop.signum() * (drop.abs() / resistance).sqrt(),
+    };
+    let supply = |h: f64, most: bool| -> f64 {
+        let through = |&(head, [least, greatest], capacity): &(Bounds, [f64; 2], f64)| {
+            let drop = if most { head.max } else { head.min } - h;
+            // Less resistance brings more water in, or takes more out.
+            let resistance = if (drop > 0.) == most { least } else { greatest };
+            flow(drop, resistance).clamp(-capacity, capacity)
+        };
+        supplies.iter().map(through).sum()
+    };
+    let mut range = heads[n];
+    if supplies.is_empty() {
+        return range;
+    }
+    // Halve the interval between a head that is excluded and one that is not.
+    let limit = |excluded: f64, allowed: f64, reachable: &dyn Fn(f64) -> bool| {
+        let (mut excluded, mut allowed) = (excluded, allowed);
+        if reachable(excluded) {
+            return excluded;
+        }
+        for _ in 0..40 {
+            let middle = 0.5 * (excluded + allowed);
+            if reachable(middle) {
+                allowed = middle;
+            } else {
+                excluded = middle;
+            }
+        }
+        excluded
+    };
+    let (low, high) = (range.min, range.max);
+    range.min = limit(low, high, &|h| supply(h, false) <= drawn.max);
+    range.max = limit(high, low, &|h| supply(h, true) >= drawn.min);
+    range
+}
+
 /// Reservoir volumes reachable from the initial state and permitted endpoints.
 /// The calculation allows flows to vary independently within their boxes.
+/// `known` holds narrower ranges found otherwise.
 pub(crate) struct StorageDomains {
     pub vertex: Vec<Vec<Bounds>>,
     pub cell: Vec<Vec<Bounds>>,
 }
 
 impl StorageDomains {
-    pub fn new(problem: &PreparedProblem<'_>, flow: &[Bounds]) -> Result<Self, Error> {
+    pub fn new(
+        problem: &PreparedProblem<'_>,
+        flow: &[Bounds],
+        known: Option<&[Vec<Bounds>]>,
+    ) -> Result<Self, Error> {
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
         let system = &problem.case().system;
@@ -536,6 +638,10 @@ impl StorageDomains {
             volume[0] = Bounds::new(initial, initial);
             let pad = (reservoir.storage.max - reservoir.storage.min) * EQUATION
                 + 32. * f64::EPSILON * reservoir.storage.min.abs().max(reservoir.storage.max.abs());
+            for (range, known) in volume.iter_mut().zip(known.iter().flat_map(|k| &k[r])) {
+                range.min = range.min.max(known.min - pad);
+                range.max = range.max.min(known.max + pad);
+            }
             let delta: Vec<_> = (0..nt)
                 .map(|t| {
                     let inflow = limits.inflow[mesh.interval[t]];

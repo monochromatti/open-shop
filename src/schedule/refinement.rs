@@ -351,7 +351,12 @@ impl PreparedProblem<'_> {
         let grids = coarse.time.component_grids();
         let mut defects = self.local_time_defects(fine, accuracy, deadline)?;
         for g in 0..self.case().system.units.len() {
-            let mesh = TimeDiscretization::new(coarse.time.unit_power(g), fine.time.unit_power(g))?;
+            // Compare energy on the coarser partition. This is that of `fine`
+            // where common steps divide the operating intervals.
+            let (old, new) = (coarse.time.unit_power(g), fine.time.unit_power(g));
+            let shared = if old.len() <= new.len() { old } else { new };
+            let mesh = TimeDiscretization::new(shared, new)?;
+            let before = TimeDiscretization::new(shared, old)?;
             let (a, b) = self.data.topology.unit_nodes[g];
             let components = [self.layout.component(a), self.layout.component(b)];
             for (t, cells) in mesh.cells.iter().enumerate() {
@@ -359,7 +364,10 @@ impl PreparedProblem<'_> {
                     .clone()
                     .map(|k| fine.unit_power[g][k] * mesh.dt[k])
                     .sum();
-                let old = coarse.unit_power[g][t] * mesh.duration[t];
+                let old: f64 = before.cells[t]
+                    .clone()
+                    .map(|k| coarse.unit_power[g][k] * before.dt[k])
+                    .sum();
                 let j = self.layout.operating.cell_at(mesh.grid[cells.start]);
                 let defect = ((energy - old) * self.case().prices[j]).abs()
                     / (accuracy.relative_objective * coarse.objective.abs().max(1.));

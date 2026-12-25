@@ -105,6 +105,15 @@ impl<'a> PreparedProblem<'a> {
         self.on_layout_before(mesh, layout, transport_substeps, deadline)
     }
 
+    /// Every time in the operating grid and in the given ones.
+    pub fn common_grid(&self, grids: &[Vec<f64>]) -> Vec<f64> {
+        let mut common = self.case().grid.clone();
+        common.extend(grids.iter().flatten());
+        common.sort_unstable_by(f64::total_cmp);
+        common.dedup();
+        common
+    }
+
     pub fn on_components_before(
         &self,
         grids: &[Vec<f64>],
@@ -113,13 +122,7 @@ impl<'a> PreparedProblem<'a> {
     ) -> Result<Self, Error> {
         deadline.check()?;
         let layout = HydraulicLayout::local(self.case(), &self.data.topology, grids)?;
-        let mut observation = self.case().grid.clone();
-        for grid in grids {
-            observation.extend_from_slice(grid);
-        }
-        observation.sort_unstable_by(f64::total_cmp);
-        observation.dedup();
-        let mesh = TimeDiscretization::new(&self.case().grid, &observation)?;
+        let mesh = TimeDiscretization::new(&self.case().grid, &self.common_grid(grids))?;
         self.on_layout_before(mesh, layout, transport_substeps, deadline)
     }
 

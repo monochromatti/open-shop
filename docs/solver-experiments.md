@@ -56,13 +56,15 @@ Gap to the upper bound, with a target of 0.1%:
 
 | Case | Allowance (s) | Previous | Now |
 | --- | ---: | ---: | ---: |
-| Tokke–Vinje, 7 days | 45 | no schedule | 0.95% |
-| Two joined lakes, 7 days | 15 | 5.77% | 1.07% |
-| One lake with a tunnel and four units, 7 days | 15 | 28.1% | 0.59% |
+| Tokke–Vinje, 7 days | 45 | no schedule | 0.62% |
+| Two joined lakes, 7 days | 15 | 5.77% | 0.78% |
+| One lake with a tunnel and four units, 7 days | 15 | 28.1% | 0.36% |
 | Three lakes joined by rivers, 7 days | 15 | 4.81% | 0.43% |
-| Adjustable gates, 7 days | 15 | 5.36% | 1.34% |
-| Cascade with fixed delay, 7 days | 15 | 8.44% | 5.22% |
-| Cascade with spread-out delay, 7 days | 15 | 17.3% | 15.1% |
+| Adjustable gates, 7 days | 15 | 5.36% | 1.37% |
+| Cascade with fixed delay, 7 days | 15 | 8.44% | 4.31% |
+| Cascade with spread-out delay, 7 days | 15 | 17.3% | 14.2% |
+
+Tokke–Vinje over fourteen days reaches a gap of 1.51% in 90 seconds.
 
 ## Robustness
 
@@ -86,9 +88,14 @@ the planner's own start, except one run that found its first schedule after
 
 **Upper bound.** In 427 random cases with two or three units and two or three
 hours, every on/off plan was also dispatched on its own. No plan earned more
-than the bound. `solve_with_gap` always returned a schedule, but within two
-seconds it missed the best plan by more than 0.2% in 14 cases, by up to a
-third. The gap was still open in all of them.
+than the bound. Within two seconds, `solve_with_gap` missed the best plan by
+more than 0.2% in 14 cases, by up to a third.
+
+The present version was run on 132 such cases. All gave a schedule, and none
+earned more than the bound. Two missed the best plan by more than 0.2%, by 1.6%
+and 2.5%. In the first, dispatch of the same on/off plan ended in another local
+optimum. The second did not try the best plan in time, and its bound was too
+loose to point there. With ten seconds one of two runs found it.
 
 ## Time
 
@@ -104,6 +111,18 @@ Most of the gap on Tokke–Vinje is due to the simplified physics of the bound,
 not to on/off decisions. When every unit may run for any fraction of an hour
 and starts cost nothing, no discrete decision is left, and the bound is still
 0.79% above the verified income over seven days and 0.72% over fourteen.
+
+Much of it comes from the ranges of lake levels. The bound treats flow times
+head more loosely the wider the range is, and river capacities would let some
+lakes fill or empty within hours. Restricting every level to 3 m around a
+schedule, which is not a valid bound, lowered the gap over seven days from
+1.05% to 0.60%, and 1 m to 0.48%. The ranges that a better schedule can afford
+are provable from row prices. Bounding on these lowers the gap from 1.11% to
+0.81% in 45 seconds. A second narrowing gained less than 0.01%.
+
+Tunnel capacities allow far larger head losses than the units ever cause. Head
+ranges of tunnel junctions that follow from their water balance lower the gap
+further to 0.74%, and that of the two joined lakes from 1.07% to 0.78%.
 
 Better decisions are hard to find by small changes. Moving a start or stop by
 an hour, or removing one short run or stop, raised the income of the best

@@ -265,7 +265,7 @@ without saving anything. Match on `report.outcome`.
   Verification concerns the physical schedule. Check the gap separately.
 - `BoundedOutcome::Unverified` gives the upper bound and its hydraulic grid
   and transport resolution. No schedule passed verification within the
-  search. This does not prove infeasibility.
+  search, and the grid is that of the case. This does not prove infeasibility.
 
 If an optional tightening pass times out before finding a finite dual bound,
 the search retains its earlier upper bound on the same grid. A change in
@@ -290,8 +290,9 @@ replay can be used with a bound.
 
 A bound holds only for the time steps on which it was computed, and a plan can
 need finer steps than the case. Without a plan, the search therefore first finds
-one verified schedule, within half of the allowance. Its time steps become the
-common grid for the search and the bound.
+one verified schedule. Its time steps, divided further if its accuracy requires,
+become the common grid for the search and the bound. If a better plan needs finer
+steps still, the search continues from that plan on its steps.
 
 One search tree decides unit states, listed gate positions and river
 operating states, and dispatches each plan it finds. An existing plan sets

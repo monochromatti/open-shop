@@ -8,6 +8,9 @@
 //! 2. dual bound   with a verified value v: price the rows with PIQP
 //!                 multipliers and evaluate the support function  (dual.rs);
 //!                 stop if (U − v) / max(1, |v|) meets the target
+//!                 the prices also limit the volumes that a better schedule
+//!                 can reach, and the relaxation is built again on these
+//!                 (volumes.rs)
 //! 3. plan search  the relaxation with energy conserved through the pressure
 //!                 network (energy.rs) and gate positions (gates.rs); branch
 //!                 on decisions and reservoir volumes, and value each complete
@@ -37,6 +40,7 @@ mod relaxation;
 mod search;
 mod spill;
 mod surface;
+mod volumes;
 
 pub(crate) use master::Candidate;
 
@@ -61,19 +65,26 @@ pub(crate) enum Search<'a> {
 type Commitment = Vec<Vec<bool>>;
 
 impl Search<'_> {
-    /// The verified objective to beat, and the commitment to hold fixed when
-    /// the bound is restricted to the schedule's unit commitment.
-    fn reference(&self) -> Result<(Option<f64>, Option<Commitment>), Error> {
-        Ok(match *self {
-            Search::Cold | Search::First => (None, None),
-            Search::Tighten(plan, _) => (Some(plan.objective), None),
-            Search::Improve(plan, scope) | Search::Bound(plan, scope) => (
-                Some(plan.objective),
-                (scope == BoundScope::ScheduleUnitCommitment)
-                    .then(|| plan.controls().map(|c| c.commitment))
-                    .transpose()?,
-            ),
-        })
+    /// The verified objective to beat.
+    pub(crate) fn value(&self) -> Option<f64> {
+        match *self {
+            Search::Cold | Search::First => None,
+            Search::Tighten(plan, _) | Search::Improve(plan, _) | Search::Bound(plan, _) => {
+                Some(plan.objective)
+            }
+        }
+    }
+
+    /// The commitment to hold fixed when the bound is restricted to the
+    /// schedule's unit commitment.
+    fn fixed_commitment(&self) -> Result<Option<Commitment>, Error> {
+        match *self {
+            Search::Improve(plan, BoundScope::ScheduleUnitCommitment)
+            | Search::Bound(plan, BoundScope::ScheduleUnitCommitment) => {
+                plan.controls().map(|c| Some(c.commitment))
+            }
+            _ => Ok(None),
+        }
     }
 }
 

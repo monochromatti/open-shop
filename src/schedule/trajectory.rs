@@ -198,12 +198,12 @@ pub(crate) fn evaluate(
     schedule.unit_power = machines.power;
     schedule.plant_flow = machines.plant_flow;
     schedule.plant_power = machines.plant_power;
-    let (reserves, reserve_error) =
-        problem
-            .data
-            .reserves
-            .assess(problem, &schedule, reserve_capacity)?;
-    schedule.reserves = reserves;
+    let reserves = problem
+        .data
+        .reserves
+        .assess(problem, &schedule, reserve_capacity)?;
+    let reserve_error = reserves.violation;
+    schedule.reserves = reserves.schedule;
     let values = OperatingValues::new(&schedule)?;
     let (slacks, penalty_cost, soft_excess) = problem.data.soft_limits.assess(
         case,

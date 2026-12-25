@@ -126,6 +126,9 @@ pub(crate) struct MachineInterval {
     pub startup_gross_head_min: Option<f64>,
     pub flow_change: ChangeLimit,
     pub power_change: ChangeLimit,
+    /// Power in MW that activation must reach beyond the reserve, upward and
+    /// downward. Zero, but for a solve on coarser steps than its check.
+    pub reserve_margin: [f64; 2],
 }
 #[derive(Clone)]
 pub(crate) struct PlantInterval {
@@ -306,32 +309,45 @@ impl OperatingData {
     /// Limits for a new solve on coarser time steps, after the plan of the last
     /// one exceeded the `physical` limits on `fine` steps. Discharge is held
     /// over each operating interval, but head depends on the time steps, and
-    /// with it power and the discharges that the efficiency tables admit.
+    /// with it power, the discharges that the efficiency tables admit and the
+    /// power that activated reserves reach. `None` if no limit moves.
     pub fn restricted(
         &self,
         physical: &Self,
         coarse: &OperatingRanges,
         fine: &OperatingRanges,
-    ) -> Self {
+    ) -> Option<Self> {
         let mut out = self.clone();
+        let mut moved = false;
         for (g, row) in out.units.iter_mut().enumerate() {
             for (t, limits) in row.iter_mut().enumerate() {
+                let before = (limits.power, limits.flow, limits.reserve_margin);
                 let power = physical.units[g][t].power;
                 let (coarse_power, fine_power) = (coarse.unit_power[g][t], fine.unit_power[g][t]);
                 move_inward(&mut limits.power, power, coarse_power, fine_power);
                 let (flow, admitted) = (&mut limits.flow, fine.unit_flow[g][t]);
                 flow.min = flow.min.max(admitted.min).min(flow.max);
                 flow.max = flow.max.min(admitted.max).max(flow.min);
+                for (margin, missing) in limits
+                    .reserve_margin
+                    .iter_mut()
+                    .zip(fine.reserve_shortfall[g][t])
+                {
+                    *margin += missing;
+                }
+                moved |= before != (limits.power, limits.flow, limits.reserve_margin);
             }
         }
         for (i, row) in out.plants.iter_mut().enumerate() {
             for (t, limits) in row.iter_mut().enumerate() {
+                let before = limits.power;
                 let power = physical.plants[i][t].power;
                 let (coarse_power, fine_power) = (coarse.plant_power[i][t], fine.plant_power[i][t]);
                 move_inward(&mut limits.power, power, coarse_power, fine_power);
+                moved |= before != limits.power;
             }
         }
-        out
+        moved.then_some(out)
     }
 }
 type SeriesMap<'a> = HashMap<Attribute, &'a OperationalSeries>;
@@ -750,6 +766,7 @@ impl OperatingData {
                         up: change(m, PowerRampUp, a, b, u.operation.power_ramp.up),
                         down: change(m, PowerRampDown, a, b, u.operation.power_ramp.down),
                     },
+                    reserve_margin: [0.; 2],
                 });
             }
             units.push(intervals);

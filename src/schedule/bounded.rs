@@ -1,7 +1,7 @@
 //! Common-grid reconstruction, continuous recovery and acceptance of bounded plans.
 //! The integer model supplies an upper bound and candidate controls only.
 
-use super::solve::{INITIALIZATION_SHARE, Trace};
+use super::solve::Trace;
 use crate::optimization::bound::Candidate;
 use crate::{
     BoundScope, BoundedSchedule, Controls, Error, ObjectiveBound, PreparedProblem, Schedule,
@@ -9,7 +9,10 @@ use crate::{
     deadline::Deadline,
     optimization::bound::{Relaxation, Search, relative_gap},
 };
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 /// Outcome of a case-wide search, independent of whether the requested gap was met.
@@ -71,9 +74,15 @@ impl PreparedProblem<'_> {
             .ok_or_else(|| {
                 Error::Input("objective bound needs a positive finite allowance".into())
             })?;
-        let (problem, feasible) = self.bound_model(schedule, Deadline::default())?;
+        let (problem, feasible) = self.bound_model(
+            schedule,
+            &schedule.grid,
+            schedule.transport_substeps,
+            Deadline::default(),
+        )?;
+        let deadline = Deadline::after(Instant::now(), allowance.as_secs_f64());
         let relaxation =
-            problem.solve_relaxation(Search::Bound(&feasible, scope), allowance, 0., &|_| None)?;
+            problem.solve_relaxation(Search::Bound(&feasible, scope), deadline, 0., &|_| None)?;
         ObjectiveBound::new(&feasible, scope, &relaxation)
     }
 
@@ -91,33 +100,56 @@ impl PreparedProblem<'_> {
         let started = Instant::now();
         let deadline = Deadline::after(started, options.time_limit);
         let mut timings = BoundedTimings::default();
-        let (problem, mut best) =
+        let known =
             self.verify_bound_model(incumbent, &options.time_accuracy, deadline, &mut timings)?;
-        let remaining = options.time_limit - started.elapsed().as_secs_f64();
-        if remaining <= 0.01 {
-            return Err(Error::TimeLimit);
+        deadline.check()?;
+        let (_, schedule, relaxation) =
+            self.improve(known, scope, options, 0., started, &mut timings)?;
+        let bound = ObjectiveBound::new(&schedule, scope, &relaxation)?;
+        Ok(BoundedSchedule { schedule, bound })
+    }
+
+    /// Search for better plans than a verified one. A bound holds only for
+    /// the time steps it was computed on, and a better plan can need finer
+    /// ones. The search then starts again from that plan and its steps. Each
+    /// start raises the verified income, so there are finitely many.
+    fn improve<'p>(
+        &'p self,
+        (mut problem, mut best): (PreparedProblem<'p>, Schedule),
+        scope: BoundScope,
+        options: &SolveOptions,
+        max_relative_gap: f64,
+        started: Instant,
+        timings: &mut BoundedTimings,
+    ) -> Result<(PreparedProblem<'p>, Schedule, Relaxation), Error> {
+        let deadline = Deadline::after(started, options.time_limit);
+        let mut bounded = None;
+        loop {
+            let search = Search::Improve(&best, scope);
+            let (relaxation, found, finer) =
+                problem.search_plans(search, options, max_relative_gap, started, timings);
+            best = found.unwrap_or(best);
+            // Without a bound on the finer steps, the last ones count.
+            let next = finer.and_then(|plan| {
+                self.verify_bound_model(&plan, &options.time_accuracy, deadline, timings)
+                    .ok()
+            });
+            match (relaxation, next) {
+                (Ok(relaxation), Some(next)) => {
+                    bounded = Some((problem, best, relaxation));
+                    (problem, best) = next;
+                }
+                (Err(_), Some(next)) => (problem, best) = next,
+                (Ok(relaxation), None) => return Ok((problem, best, relaxation)),
+                (Err(error), None) => return bounded.ok_or(error),
+            }
         }
-        let (relaxation, found) = problem.search_plans(
-            Search::Improve(&best, scope),
-            options,
-            0.,
-            started,
-            &mut timings,
-        );
-        if let Some(found) = found
-            && found.objective > best.objective
-        {
-            best = found;
-        }
-        let bound = ObjectiveBound::new(&best, scope, &relaxation?)?;
-        Ok(BoundedSchedule {
-            schedule: best,
-            bound,
-        })
     }
 
     /// Search the plans of the case on this grid, with each one dispatched
-    /// and replayed. Returns the bound and the best verified schedule.
+    /// and replayed. Returns the bound, the best schedule verified on this
+    /// grid if it improves the known one, and one that needs finer steps if
+    /// it is better still. Such a schedule ends the search.
     fn search_plans(
         &self,
         search: Search<'_>,
@@ -125,14 +157,21 @@ impl PreparedProblem<'_> {
         max_relative_gap: f64,
         started: Instant,
         timings: &mut BoundedTimings,
-    ) -> (Result<Relaxation, Error>, Option<Schedule>) {
+    ) -> (
+        Result<Relaxation, Error>,
+        Option<Schedule>,
+        Option<Schedule>,
+    ) {
         let deadline = Deadline::after(started, options.time_limit);
-        let allowance = Duration::from_secs_f64(options.time_limit);
-        let remaining = || allowance.saturating_sub(started.elapsed());
+        let superseded = AtomicBool::new(false);
+        let deadline = deadline.or(&superseded);
         let accuracy = &options.time_accuracy;
+        let known = search.value().unwrap_or(f64::NEG_INFINITY);
+        // The time steps resolve no smaller improvement.
+        let resolution = max_relative_gap.max(accuracy.relative_objective);
         let clock = Instant::now();
         // The search values plans on this grid, on other threads.
-        let shared = Mutex::new((&mut *timings, None::<Schedule>));
+        let shared = Mutex::new((&mut *timings, None::<Schedule>, None::<Schedule>));
         let dispatch = |candidate: &Candidate| -> Option<f64> {
             let controls = &candidate.controls;
             let mut value: Option<f64> = None;
@@ -140,7 +179,7 @@ impl PreparedProblem<'_> {
                 let mut times = BoundedTimings::default();
                 let verified = self.verified_dispatch(c, accuracy, deadline, &mut times);
                 let checking = times.reconstruction + times.replay;
-                let (timings, best) = &mut *shared.lock().unwrap();
+                let (timings, best, _) = &mut *shared.lock().unwrap();
                 timings.reconstruction += times.reconstruction;
                 timings.replay += times.replay;
                 if let Some(s) = verified {
@@ -148,38 +187,56 @@ impl PreparedProblem<'_> {
                         .first_verified
                         .get_or_insert_with(|| started.elapsed());
                     value = Some(value.map_or(s.objective, |v| v.max(s.objective)));
-                    if best.as_ref().is_none_or(|b| s.objective > b.objective) {
+                    if s.objective > best.as_ref().map_or(known, |b| b.objective) {
                         *best = Some(s);
                     }
                 }
                 checking
             };
             let mut budget = options.clone();
-            budget.time_limit = remaining().as_secs_f64();
+            budget.time_limit = deadline.remaining();
             consider(controls);
             if budget.time_limit <= 0.01 {
                 return value;
             }
             let clock = Instant::now();
             let mut checking = Duration::ZERO;
-            // A dispatch on a refined partition has no objective comparable
-            // with this bound. Only its projection onto the bound grid counts.
-            let trial = self.refine_until(controls, Some(&candidate.plan), &budget, &mut |plan| {
-                if let Ok(c) = plan.controls() {
-                    checking += consider(&c);
-                }
-            });
+            // Dispatch may refine the steps. The bound concerns this grid, so
+            // only the value of the controls on it counts.
+            let trial = self.refine_until(
+                controls,
+                Some(&candidate.plan),
+                &budget,
+                deadline,
+                &mut |plan| {
+                    if let Ok(c) = plan.controls() {
+                        checking += consider(&c);
+                    }
+                },
+            );
             let plan = trial.ok().filter(|plan| plan.validation.feasible);
             if let Some(refined) = plan.as_ref().and_then(|plan| plan.controls().ok()) {
                 checking += consider(&refined);
             }
-            shared.lock().unwrap().0.dispatch += clock.elapsed().saturating_sub(checking);
+            let (timings, best, finer) = &mut *shared.lock().unwrap();
+            timings.dispatch += clock.elapsed().saturating_sub(checking);
+            // If the plan is better on finer steps by more than the gap, this
+            // grid cannot reach the gap.
+            let best = best.as_ref().map_or(known, |b| b.objective);
+            if finer.is_none()
+                && let Some(plan) = plan.filter(|p| relative_gap(p.objective, best) > resolution)
+                && let Ok((_, plan)) = self.verify_bound_model(&plan, accuracy, deadline, timings)
+                && relative_gap(plan.objective, best) > resolution
+            {
+                *finer = Some(plan);
+                superseded.store(true, Ordering::Relaxed);
+            }
             value
         };
-        let relaxation = self.solve_relaxation(search, remaining(), max_relative_gap, &dispatch);
-        let (_, found) = shared.into_inner().unwrap();
+        let relaxation = self.solve_relaxation(search, deadline, max_relative_gap, &dispatch);
+        let (_, found, finer) = shared.into_inner().unwrap();
         timings.bounding += clock.elapsed();
-        (relaxation, found)
+        (relaxation, found, finer)
     }
 
     /// Start from the case-wide model, without restricting switching times
@@ -193,49 +250,49 @@ impl PreparedProblem<'_> {
         timings: &mut BoundedTimings,
     ) -> Result<BoundedOutcome, Error> {
         let deadline = Deadline::after(started, options.time_limit);
-        let allowance = Duration::from_secs_f64(options.time_limit);
-        let remaining = || allowance.saturating_sub(started.elapsed());
         let accuracy = &options.time_accuracy;
         // A bound holds only for the time steps it was computed on. A plan can
         // need finer steps than the case, so find one before bounding.
         let initial = if let Some(saved) = saved {
             Some(self.verify_bound_model(saved, accuracy, deadline, timings)?)
+        } else if self.can_plan_water() {
+            self.water_incumbent(options, started, timings)
         } else {
-            let water = self
-                .can_plan_water()
-                .then(|| self.water_incumbent(options, started, timings));
-            water
-                .flatten()
-                .or_else(|| self.first_plan(options, started, timings))
+            None
         };
-        let (problem, mut incumbent) = if let Some((problem, schedule)) = initial {
-            (problem, Some(schedule))
+        let known = if let Some(initial) = initial {
+            initial
         } else {
             let clock = Instant::now();
-            let problem =
-                self.on_mesh_before(&self.mesh.grid, self.routing.transport_substeps, deadline)?;
-            timings.reconstruction += clock.elapsed();
-            (problem, None)
+            let mut trace = Trace::new(started);
+            let (relaxation, plan) =
+                self.search_plans_adaptively(Search::First, options, &mut trace, deadline);
+            timings.dispatch += clock.elapsed();
+            // A plan that breaks a limit on the common steps is not verified.
+            let verified = plan.and_then(|plan| {
+                self.verify_bound_model(&plan, accuracy, deadline, timings)
+                    .ok()
+            });
+            let Some(verified) = verified else {
+                return Ok(BoundedOutcome::Unverified {
+                    upper_bound: relaxation?.upper_bound,
+                    hydraulic_grid: self.mesh.grid.to_vec(),
+                    transport_substeps: self.routing.transport_substeps,
+                });
+            };
+            verified
         };
-        if incumbent.is_some() {
-            timings
-                .first_verified
-                .get_or_insert_with(|| started.elapsed());
-        }
-        let search = match &incumbent {
-            Some(plan) => Search::Improve(plan, BoundScope::Case),
-            None => Search::Cold,
-        };
-        let (relaxation, found) =
-            problem.search_plans(search, options, max_relative_gap, started, timings);
-        if let Some(found) = found
-            && incumbent
-                .as_ref()
-                .is_none_or(|b| found.objective > b.objective)
-        {
-            incumbent = Some(found);
-        }
-        let mut relaxation = relaxation?;
+        timings
+            .first_verified
+            .get_or_insert_with(|| started.elapsed());
+        let (problem, schedule, mut relaxation) = self.improve(
+            known,
+            BoundScope::Case,
+            options,
+            max_relative_gap,
+            started,
+            timings,
+        )?;
         let on_bound_grid = |s: &Schedule| {
             s.grid == problem.mesh.grid
                 && s.transport_substeps == problem.routing.transport_substeps
@@ -244,23 +301,16 @@ impl PreparedProblem<'_> {
             on_bound_grid(s)
                 && relative_gap(relaxation.upper_bound, s.objective) <= max_relative_gap
         };
-        let Some(schedule) = incumbent else {
-            return Ok(BoundedOutcome::Unverified {
-                upper_bound: relaxation.upper_bound,
-                hydraulic_grid: problem.mesh.grid.to_vec(),
-                transport_substeps: problem.routing.transport_substeps,
-            });
-        };
         // An integral master can still overestimate generation. With a
         // verified lower bound, resume bounding with the spatial model.
         if !meets_target(&schedule)
-            && remaining().as_secs_f64() > 0.01
+            && deadline.remaining() > 0.01
             && relaxation.coupled_upper_bound.is_none()
         {
             let tightening = Instant::now();
             let tighter = problem.solve_relaxation(
                 Search::Tighten(&schedule, relaxation.upper_bound),
-                remaining(),
+                deadline,
                 max_relative_gap,
                 &|_| None,
             )?;
@@ -274,28 +324,6 @@ impl PreparedProblem<'_> {
             schedule,
             bound,
         })))
-    }
-
-    /// The first verified plan of the search on its own time steps, with the
-    /// model on these steps.
-    fn first_plan(
-        &self,
-        options: &SolveOptions,
-        started: Instant,
-        timings: &mut BoundedTimings,
-    ) -> Option<(PreparedProblem<'_>, Schedule)> {
-        let clock = Instant::now();
-        let share = |s: f64| Deadline::after(started, options.time_limit * s);
-        let mut trace = Trace::new(started);
-        let plan = self.search_plans_adaptively(
-            Search::First,
-            options,
-            &mut trace,
-            share(INITIALIZATION_SHARE),
-        );
-        timings.dispatch += clock.elapsed();
-        self.verify_bound_model(&plan.ok()??, &options.time_accuracy, share(1.), timings)
-            .ok()
     }
 
     pub(super) fn can_plan_water(&self) -> bool {
@@ -408,6 +436,8 @@ impl PreparedProblem<'_> {
     fn bound_model(
         &self,
         schedule: &Schedule,
+        grid: &[f64],
+        transport_substeps: usize,
         deadline: Deadline,
     ) -> Result<(PreparedProblem<'_>, Schedule), Error> {
         if schedule.operating_grid != self.case().grid {
@@ -415,7 +445,7 @@ impl PreparedProblem<'_> {
                 "schedule operating grid does not match the case".into(),
             ));
         }
-        let problem = self.on_mesh_before(&schedule.grid, schedule.transport_substeps, deadline)?;
+        let problem = self.on_mesh_before(grid, transport_substeps, deadline)?;
         let feasible = problem.reconstruct_before(&schedule.controls()?, deadline)?;
         if !feasible.validation.feasible || !feasible.objective.is_finite() {
             return Err(Error::Input(
@@ -425,6 +455,9 @@ impl PreparedProblem<'_> {
         Ok((problem, feasible))
     }
 
+    /// The model on common time steps that resolve the controls of `plan`,
+    /// and its schedule there. Errors of separate hydraulic systems can add
+    /// up on their common steps, which are then divided further.
     fn verify_bound_model(
         &self,
         plan: &Schedule,
@@ -432,12 +465,28 @@ impl PreparedProblem<'_> {
         deadline: Deadline,
         timings: &mut BoundedTimings,
     ) -> Result<(PreparedProblem<'_>, Schedule), Error> {
-        let clock = Instant::now();
-        let model = self.bound_model(plan, deadline);
-        timings.reconstruction += clock.elapsed();
-        let (problem, schedule) = model?;
-        let verified = problem.verify_replay(schedule, accuracy, deadline, timings)?;
-        Ok((problem, verified))
+        let (mut grid, mut substeps) = (plan.grid.clone(), plan.transport_substeps);
+        loop {
+            let clock = Instant::now();
+            let model = self.bound_model(plan, &grid, substeps, deadline);
+            timings.reconstruction += clock.elapsed();
+            let (problem, mut schedule) = model?;
+            let clock = Instant::now();
+            let replay = problem.replay_before(&schedule, accuracy, deadline);
+            timings.replay += clock.elapsed();
+            let (fine, error, refinement) = replay?;
+            if error.converged() {
+                if !fine.validation.feasible {
+                    return Err(Error::Input("schedule failed common-grid replay".into()));
+                }
+                schedule.time_error = Some(error);
+                return Ok((problem, schedule));
+            }
+            let finer = Some((&fine, &refinement));
+            let (grids, next) =
+                problem.next_time_partitions(&schedule, finer, accuracy, deadline)?;
+            (grid, substeps) = (self.common_grid(&grids), next);
+        }
     }
 
     /// Accept only controls that pass reconstruction and independent step doubling.

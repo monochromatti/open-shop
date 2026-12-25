@@ -22,7 +22,7 @@ use super::{
     master::CommandColumns,
 };
 use crate::numerics::accuracy::{INCOME, LINEAR, PHYSICAL, SHARE, budget};
-use crate::{Bounds, Error};
+use crate::{Bounds, Error, deadline::Deadline};
 use oximo::{
     ScipOptions, ScipSetting,
     expr::extract_linear,
@@ -35,20 +35,16 @@ use oximo::{
     solver::SolverError,
     solvers::Scip,
 };
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 /// Share of the overstated energy a tighter chord must remove to be added.
 const CHORD_GAIN: f64 = 0.2;
 /// Rounds of cuts at one node before branching.
 const CUT_ROUNDS: usize = 4;
-
-/// When the search may stop.
-pub(super) struct Goal {
-    /// Gap relative to the best verified value.
-    pub gap: f64,
-    /// Any verified plan is enough.
-    pub first: bool,
-}
 
 /// Objective values here are in units of the master's objective.
 struct State {
@@ -60,7 +56,8 @@ struct State {
     dispatcher: Dispatcher,
     /// Largest bound of a complete plan that left the tree for dispatch.
     removed: f64,
-    goal: Goal,
+    /// Gap relative to the best verified value at which to stop.
+    gap: f64,
     /// The node visited last and how often its relaxation was solved.
     node: usize,
     rounds: usize,
@@ -70,12 +67,12 @@ impl State {
     /// The bound at which the search may stop.
     fn target(&self) -> f64 {
         let best = self.dispatcher.best;
-        if !self.dispatcher.found() {
-            f64::NEG_INFINITY
-        } else if self.goal.first {
+        if self.dispatcher.stopped {
             f64::INFINITY
+        } else if !self.dispatcher.found() {
+            f64::NEG_INFINITY
         } else {
-            best + self.goal.gap * best.abs()
+            best + self.gap * best.abs()
         }
     }
 
@@ -86,7 +83,7 @@ impl State {
         } else {
             bound
         };
-        budget(self.goal.gap, income)
+        budget(self.gap, income)
     }
 
     /// Value of the energy a point stores beyond the law of one reservoir.
@@ -366,8 +363,8 @@ pub(super) fn search(
     columns: CommandColumns,
     mut dispatcher: Dispatcher,
     upper: f64,
-    deadline: Instant,
-    goal: Goal,
+    deadline: Deadline<'_>,
+    gap: f64,
 ) -> Result<f64, Error> {
     order_equal_units(model, &columns);
     let (cost, cost_offset) = {
@@ -388,18 +385,15 @@ pub(super) fn search(
         count: model.num_variables(),
         dispatcher,
         removed: f64::NEG_INFINITY,
-        goal,
+        gap,
         node: 0,
         rounds: 0,
     };
     let scale = state.dispatcher.scale;
-    let remaining = move || {
-        let left = deadline.saturating_duration_since(Instant::now());
-        left.as_secs_f64()
-    };
-    if remaining() < 0.01 || upper / scale <= state.target() {
+    if deadline.remaining() < 0.01 || upper / scale <= state.target() {
         return Ok(state.covering(upper / scale) * scale);
     }
+    let end = Instant::now() + Duration::from_secs_f64(deadline.remaining());
     let state = Rc::new(RefCell::new(state));
     let shared = Rc::clone(&state);
     let mut solver = Scip::new().with_plugins(move |registry| {
@@ -410,7 +404,7 @@ pub(super) fn search(
         // SCIP's clock starts here, after it has copied the model.
         let (native, _) = registry.native();
         *native = std::mem::take(native)
-            .set_real_param("limits/time", remaining())
+            .set_real_param("limits/time", (end - Instant::now()).as_secs_f64())
             .map_err(|e| SolverError::Backend(format!("SCIP time limit: {e:?}")))?;
         Ok(())
     });
@@ -438,8 +432,8 @@ pub(super) fn search(
         .solve(model, &options)
         .map_err(|e| Error::Solver(e.to_string()))?;
     let state = &mut *state.borrow_mut();
-    if state.goal.first && state.dispatcher.found() {
-        return Ok(upper);
+    if deadline.stopped() {
+        return Ok(state.covering(upper / scale) * scale);
     }
     state.dispatcher.finish()?;
     let open = match result.best_bound {

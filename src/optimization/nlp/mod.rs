@@ -339,6 +339,7 @@ pub(crate) type Replay<'a> = dyn FnMut(&[f64]) -> Option<Replayed> + 'a;
 pub(crate) fn solve(
     mut problem: Nlp,
     options: &SolveOptions,
+    deadline: Deadline,
     gain: f64,
     replay: Option<&mut Replay<'_>>,
 ) -> Result<NlpSolution, Error> {
@@ -361,6 +362,7 @@ pub(crate) fn solve(
     let mut solution = sqp::solve(
         &mut scaled,
         options,
+        deadline,
         gain,
         replay.as_mut().map(|r| r as &mut Replay<'_>),
         hints.as_ref(),
@@ -391,6 +393,7 @@ mod tests {
             let point = solve(
                 prepare(&m, vec![]).unwrap(),
                 &SolveOptions::default(),
+                Deadline::default(),
                 0.,
                 None,
             )
@@ -441,6 +444,7 @@ mod tests {
                     time_limit: 3.,
                     ..Default::default()
                 },
+                Deadline::default(),
                 0.,
                 None,
             )
@@ -469,6 +473,7 @@ mod tests {
                 max_iterations: 1,
                 ..Default::default()
             },
+            Deadline::default(),
             0.,
             None,
         )
@@ -492,6 +497,7 @@ mod tests {
                 time_limit: 3.,
                 ..Default::default()
             },
+            Deadline::default(),
             0.,
             None,
         )
@@ -625,6 +631,7 @@ mod tests {
                     time_limit: 3.,
                     ..Default::default()
                 },
+                Deadline::default(),
                 0.,
                 None,
             )
