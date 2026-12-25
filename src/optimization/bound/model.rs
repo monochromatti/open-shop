@@ -42,6 +42,9 @@ fn solver_options(
         .time_limit(time_limit)
         .threads(1)
         .int_param("lp/scaling", 2)
+        // Presolving after a restart reports a dual bound below the optimum,
+        // which the limit below would accept.
+        .int_param("presolving/maxrestarts", 0)
         .heuristics(oximo::ScipSetting::Off)
         .verbose(false);
     // SCIP's relative MIP gap uses its own primal solution. Here

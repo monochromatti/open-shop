@@ -63,10 +63,10 @@ physical validation separately.
 `first_verified`, the time at which a step first produced a schedule that
 passed reconstruction and finer replay, and `elapsed`. Both start after case
 preparation. `report.events` lists each finished step with its elapsed time:
-`WarmStart`, `InitialPlan` (water plan), `Dispatch` and `Refinement`. A step without a schedule carries `None`;
-otherwise a `Trial` gives `verified`, objective, iterations and
-`solver_status`. Use the
-verified schedule for income and the case-wide bound for a numerical gap.
+`WarmStart`, `InitialPlan` (water plan), `Dispatch` and `Refinement`. A step
+without a schedule carries `None`; otherwise a `Trial` gives `verified`,
+objective, iterations and `solver_status`. Use the verified schedule for
+income and the case-wide bound for a numerical gap.
 The JSON example prints these steps and a
 `solve first_verified=… elapsed=… objective=…` line to standard error.
 
@@ -74,8 +74,9 @@ A single `solve` call chooses commitments, restores hydraulic feasibility and
 refines income. One search tree covers unit states, listed gate positions
 and river operating states. Its relaxation conserves energy through
 reservoirs, tunnels and units, so it accounts for friction and falling
-levels. Nonlinear dispatch and replay value several complete plans at
-once, one on each processor besides the one that searches. A saved schedule sets the value to exceed.
+levels. Nonlinear dispatch and replay value several complete plans at once, one
+on each processor besides the one that searches. A saved schedule sets the
+value to exceed.
 The search stops at a gap of `time_accuracy.relative_objective`, since time
 steps resolve income no further.
 There is no need to call `refine` separately. That method is for studies

@@ -40,19 +40,12 @@ libclang.
    water and energy, including tunnel friction, falling reservoir levels
    and turbine efficiency, and is tightened wherever its solution violates
    a physical law.
-2. **Structure-exploiting SQP solves the nonlinear dispatch.** For each
-   complete plan, the discrete choices are fixed. A trust-region sequential quadratic
-   programming solver eliminates fixed variables and local sparse equalities
-   (collapsing intermediate river-transport chains onto coarse flow variables),
-   and solves sparse quadratic subproblems with PIQP. Every step is replaced by
-   a simulation of its controls, so all points it compares are physical
-   trajectories. One loop raises income and restores operating limits. First
-   derivatives are exact; each physical law contributes the positive
-   semidefinite part of its exact second derivative, which keeps every
-   subproblem convex. It adjusts continuous discharges,
-   reservoir volumes, and hydraulic heads under the nonlinear equations for
-   tunnel pressure losses, river routing, and turbine production, adding fine
-   pressure observations when reconstruction exposes a violated limit.
+2. **Nonlinear dispatch optimizes the amounts.** With the on/off plan fixed, a
+   sequential quadratic programming method chooses flows, reservoir volumes
+   and gate openings under the full equations for tunnel friction, river
+   routing and turbine output. Every point it compares is a simulation, and
+   one loop raises income and restores operating limits. The
+   [dispatch rules](docs/dispatch-rules.md) state what it guarantees.
 3. **OpenSHOP checks the schedule and continues the search.** It reconstructs
    the hydraulics independently and replays the same controls on finer time
    grids. Refinement adds steps where the hydraulics need them, without

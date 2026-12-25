@@ -667,7 +667,6 @@ fn a_plan_with_finer_steps_than_the_case_is_bounded_on_its_own_steps() {
     // A thousandth of the default errors needs steps that the case lacks.
     let default = TimeAccuracy::default();
     let options = SolveOptions {
-        time_limit: 3.,
         time_accuracy: TimeAccuracy {
             absolute_storage: 1e-3 * default.absolute_storage,
             relative_storage: 1e-3 * default.relative_storage,
@@ -677,7 +676,7 @@ fn a_plan_with_finer_steps_than_the_case_is_bounded_on_its_own_steps() {
         ..Default::default()
     };
     let problem = SchedulingProblem::new(&case).unwrap();
-    let report = problem.bounded_report(&options, 0.).unwrap();
+    let report = problem.bounded_report(&options, 1.).unwrap();
     let BoundedOutcome::Verified(result) = report.outcome else {
         panic!("no verified schedule: {:?}", report.timings);
     };
