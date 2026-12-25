@@ -10,7 +10,7 @@ use super::{
     linearized::LocalLaws,
     master::CommandColumns,
     relative_gap,
-    search::{Goal, search},
+    search::search,
 };
 use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
 use crate::optimization::{commitment, master::Master};
@@ -175,11 +175,10 @@ impl PreparedProblem<'_> {
     pub(crate) fn solve_relaxation(
         &self,
         search: Search<'_>,
-        allowance: Duration,
+        deadline: Deadline<'_>,
         max_relative_gap: f64,
         dispatch: &Dispatch<'_>,
     ) -> Result<Relaxation, Error> {
-        let deadline = Instant::now() + allowance;
         self.relax(search, deadline, max_relative_gap, dispatch, None)
     }
 
@@ -188,13 +187,13 @@ impl PreparedProblem<'_> {
     fn relax(
         &self,
         search: Search<'_>,
-        deadline: Instant,
+        deadline: Deadline<'_>,
         max_relative_gap: f64,
         dispatch: &Dispatch<'_>,
         known: Option<Known>,
     ) -> Result<Relaxation, Error> {
         let income_unit = self.income_unit();
-        let (feasible, fixed) = search.reference()?;
+        let (feasible, fixed) = (search.value(), search.fixed_commitment()?);
 
         // Conservation of water, commitment and income.
         let model = Model::new("hydropower objective bound");
@@ -233,7 +232,7 @@ impl PreparedProblem<'_> {
         };
         cuts.add(cuts.energy.initial());
         if known.is_none()
-            && Instant::now() < deadline
+            && deadline.remaining() > 0.
             && let Some((upper_bound, columns, budget)) = cuts.priced()
         {
             let volumes = master.affordable_volumes(self, &model, &columns, budget);
@@ -260,9 +259,7 @@ impl PreparedProblem<'_> {
                 );
                 let local = LocalLaws::new(self, &model, &network, &gates, &heads);
                 let laws = |plan: &Candidate| {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    let limit = Deadline::after(Instant::now(), left.as_secs_f64());
-                    let trajectory = self.reconstruct_before(&plan.controls, limit);
+                    let trajectory = self.reconstruct_before(&plan.controls, deadline);
                     local.as_ref()?.near(&trajectory.ok()?).ok()
                 };
                 let upper_bound =
@@ -276,7 +273,7 @@ impl PreparedProblem<'_> {
 
         // Without plans to dispatch, SCIP may solve the relaxation alone and
         // branch on heads and flows of the coupled equations.
-        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let remaining = || Duration::from_secs_f64(deadline.remaining());
         let linear = cuts.tighten(deadline, |_| Ok(false))?;
         let mut upper_bound = smallest(smallest(prior, known), linear);
         let mut coupled_upper_bound = None;
@@ -362,7 +359,7 @@ impl Cuts<'_> {
     /// solution and says whether to stop. Returns the smallest bound.
     fn tighten(
         &self,
-        limit: Instant,
+        limit: Deadline<'_>,
         mut visit: impl FnMut(Start) -> Result<bool, Error>,
     ) -> Result<Option<f64>, Error> {
         let mut smallest = None;
@@ -373,7 +370,7 @@ impl Cuts<'_> {
         let finest = SHARE * budget(self.gap, 1.);
         let mut accuracy = SHARE * SHARE;
         for _ in 0..CUT_ROUNDS {
-            if Instant::now() >= limit {
+            if limit.check().is_err() {
                 break;
             }
             let program = Program::new(self.model, self.implied_upper, accuracy.max(finest));
@@ -405,13 +402,13 @@ impl Cuts<'_> {
     }
 
     /// Dispatch plans near the solutions of the linear programs, then search
-    /// every plan. `first` stops at any verified plan.
+    /// every plan. `first` tries them one by one, because any will do.
     fn search_plans<'d>(
         self,
         columns: CommandColumns,
         dispatch: &'d Dispatch<'d>,
         laws: &'d Laws<'d>,
-        deadline: Instant,
+        deadline: Deadline<'d>,
         known: Option<f64>,
         first: bool,
     ) -> Result<f64, Error> {
@@ -426,16 +423,14 @@ impl Cuts<'_> {
                 self.income_unit,
             );
             // The tree continues these cuts, so leave it half of the time.
-            let now = Instant::now();
-            let half = now + deadline.saturating_duration_since(now) / 2;
+            let half = deadline.within(Instant::now(), deadline.remaining() / 2.);
             let mut waiting = None;
             let upper = self.tighten(half, |start| {
                 waiting = dispatcher.complete(start);
                 if first {
-                    // Try the next plan only if this one gives no schedule.
                     dispatcher.finish()?;
                 }
-                Ok(first && dispatcher.found())
+                Ok(deadline.stopped())
             })?;
             if let Some(start) = waiting {
                 dispatcher.queue(start);
@@ -447,15 +442,12 @@ impl Cuts<'_> {
                 dispatcher,
                 smallest(known, upper).unwrap_or(f64::INFINITY),
                 deadline,
-                Goal {
-                    gap: self.gap,
-                    first,
-                },
+                self.gap,
             )
         })?;
         if bound.is_finite() {
             Ok(bound)
-        } else if Instant::now() >= deadline {
+        } else if deadline.check().is_err() {
             Err(Error::TimeLimit)
         } else {
             Err(Error::NoSolution("no plan satisfies the relaxation".into()))

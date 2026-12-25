@@ -34,8 +34,13 @@ impl<'a> Deadline<'a> {
         Self { end, ..self }
     }
 
+    /// Whether the result is no longer needed, however much time is left.
+    pub fn stopped(self) -> bool {
+        self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
+
     pub fn remaining(self) -> f64 {
-        if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+        if self.stopped() {
             return 0.;
         }
         self.end.map_or(f64::INFINITY, |end| {

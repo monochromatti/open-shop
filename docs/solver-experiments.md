@@ -56,13 +56,13 @@ Gap to the upper bound, with a target of 0.1%:
 
 | Case | Allowance (s) | Previous | Now |
 | --- | ---: | ---: | ---: |
-| Tokke–Vinje, 7 days | 45 | no schedule | 0.74% |
+| Tokke–Vinje, 7 days | 45 | no schedule | 0.62% |
 | Two joined lakes, 7 days | 15 | 5.77% | 0.78% |
 | One lake with a tunnel and four units, 7 days | 15 | 28.1% | 0.36% |
 | Three lakes joined by rivers, 7 days | 15 | 4.81% | 0.43% |
 | Adjustable gates, 7 days | 15 | 5.36% | 1.37% |
 | Cascade with fixed delay, 7 days | 15 | 8.44% | 4.31% |
-| Cascade with spread-out delay, 7 days | 15 | 17.3% | 14.6% |
+| Cascade with spread-out delay, 7 days | 15 | 17.3% | 14.2% |
 
 Tokke–Vinje over fourteen days reaches a gap of 1.51% in 90 seconds.
 
@@ -89,10 +89,13 @@ the planner's own start, except one run that found its first schedule after
 **Upper bound.** In 427 random cases with two or three units and two or three
 hours, every on/off plan was also dispatched on its own. No plan earned more
 than the bound. Within two seconds, `solve_with_gap` missed the best plan by
-more than 0.2% in 14 cases, by up to a third. The gap was still open in all of
-them. After the ranges of volumes were narrowed as described below, 266 cases
-were bounded, 74 of them new, and none exceeded the bound. One of the
-new cases gave no schedule within two seconds, with or without the change.
+more than 0.2% in 14 cases, by up to a third.
+
+The present version was run on 132 such cases. All gave a schedule, and none
+earned more than the bound. Two missed the best plan by more than 0.2%, by 1.6%
+and 2.5%. In the first, dispatch of the same on/off plan ended in another local
+optimum. The second did not try the best plan in time, and its bound was too
+loose to point there. With ten seconds one of two runs found it.
 
 ## Time
 

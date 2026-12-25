@@ -1056,6 +1056,39 @@ fn the_bound_uses_the_head_that_balances_an_intake() {
     assert!(!result.schedule.commitment[0].contains(&true));
 }
 
+/// Two lakes at the same level rest while the unit is idle, and one step per
+/// interval resolves that. A running unit draws them down unequally and needs
+/// finer steps, which must not rule out its plan.
+#[test]
+fn a_better_plan_may_need_finer_steps_than_the_known_one() {
+    let mut case = joined_case(
+        &[("Near", 100.), ("Far", 100.)],
+        &[("Unit", 5., 20., 30.)],
+        vec![0., 4., 8.],
+        vec![50.; 2],
+    );
+    case.system.tunnels[1].loss_factor *= 4.;
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let idle = Controls {
+        reserve_capacity: None,
+        head_guess: None,
+        commitment: vec![vec![false; 2]],
+        unit_flow: vec![vec![0.; 2]],
+        river_opening: vec![],
+        tunnel_opening: vec![vec![1.; 2]; 2],
+    };
+    let idle = problem.reconstruct(&idle).unwrap();
+    let options = SolveOptions {
+        time_limit: 4.,
+        ..Default::default()
+    };
+    let better = problem
+        .improve_with_bound(&idle, BoundScope::Case, &options)
+        .unwrap();
+    assert!(better.schedule.commitment[0].iter().all(|&on| on));
+    assert!(better.schedule.grid.len() > idle.grid.len());
+}
+
 /// Lowering its power on request, a unit must stay above its least flow. That
 /// is hardest at the end of the hour, when the lake is lowest, and any plan
 /// that just meets it on coarse steps misses it on finer ones.

@@ -8,14 +8,13 @@ use super::{
     linearized::Linearization,
     master::{Candidate, CommandColumns},
 };
-use crate::{Error, optimization::start::DiscreteControls};
+use crate::{Error, deadline::Deadline, optimization::start::DiscreteControls};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
         mpsc::{Receiver, channel},
     },
-    time::Instant,
 };
 
 /// Value of a plan's verified schedule in currency.
@@ -78,6 +77,11 @@ impl Work {
     }
 }
 
+struct Answer {
+    value: Option<f64>,
+    stop: bool,
+}
+
 /// Closes the queue if its thread panics, so that no one waits for its answer.
 struct Worker(Arc<Work>);
 
@@ -94,13 +98,15 @@ impl Drop for Worker {
 /// are ready.
 pub(super) struct Dispatcher {
     work: Arc<Work>,
-    reply: Receiver<Option<f64>>,
+    reply: Receiver<Answer>,
     threads: usize,
     pending: usize,
     /// Currency per unit of the master's objective.
     pub scale: f64,
     /// Best dispatched value in units of the master's objective.
     pub best: f64,
+    /// Whether a dispatch made the rest of the search unnecessary.
+    pub stopped: bool,
 }
 
 impl Dispatcher {
@@ -112,7 +118,7 @@ impl Dispatcher {
         dispatch: &'env Dispatch<'env>,
         laws: &'env Laws<'env>,
         columns: CommandColumns,
-        deadline: Instant,
+        deadline: Deadline<'env>,
         known: Option<f64>,
         scale: f64,
     ) -> Self {
@@ -133,13 +139,15 @@ impl Dispatcher {
                         Request::Complete(start) => {
                             let (program, point) = *start;
                             // A complete plan from the tree takes precedence.
-                            let abandon = || work.plan_waits() || Instant::now() >= deadline;
+                            let abandon = || work.plan_waits() || deadline.check().is_err();
                             complete(program, point, &columns, laws, abandon)
                         }
                     };
                     let new = |c: &Candidate| dispatched.lock().unwrap().insert(c.plan.clone());
                     let value = candidate.filter(new).and_then(|c| dispatch(&c));
-                    if answer.send(value.map(|v| v / scale)).is_err() {
+                    let value = value.map(|v| v / scale);
+                    let stop = deadline.stopped();
+                    if answer.send(Answer { value, stop }).is_err() {
                         break;
                     }
                 }
@@ -152,6 +160,7 @@ impl Dispatcher {
             pending: 0,
             scale,
             best: known.map_or(f64::NEG_INFINITY, |v| v / scale),
+            stopped: false,
         }
     }
 
@@ -189,16 +198,17 @@ impl Dispatcher {
         }
     }
 
-    fn receive(&mut self, value: Option<f64>) {
+    fn receive(&mut self, answer: Answer) {
         self.pending -= 1;
-        if let Some(v) = value {
+        self.stopped |= answer.stop;
+        if let Some(v) = answer.value {
             self.best = self.best.max(v);
         }
     }
 
     pub fn collect(&mut self) {
-        while let Ok(value) = self.reply.try_recv() {
-            self.receive(value);
+        while let Ok(answer) = self.reply.try_recv() {
+            self.receive(answer);
         }
     }
 
@@ -210,11 +220,11 @@ impl Dispatcher {
     /// Wait for every submitted plan.
     pub fn finish(&mut self) -> Result<(), Error> {
         while self.pending > 0 {
-            let value = self
+            let answer = self
                 .reply
                 .recv()
                 .map_err(|_| Error::Solver("a dispatch thread ended".into()))?;
-            self.receive(value);
+            self.receive(answer);
         }
         Ok(())
     }

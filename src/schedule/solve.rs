@@ -286,7 +286,7 @@ impl PreparedProblem<'_> {
         };
         let relaxation = self.solve_relaxation(
             search,
-            Duration::from_secs_f64(deadline.remaining()),
+            dispatching,
             options.time_accuracy.relative_objective,
             &dispatch,
         );

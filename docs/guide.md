@@ -291,7 +291,8 @@ replay can be used with a bound.
 A bound holds only for the time steps on which it was computed, and a plan can
 need finer steps than the case. Without a plan, the search therefore first finds
 one verified schedule. Its time steps, divided further if its accuracy requires,
-become the common grid for the search and the bound.
+become the common grid for the search and the bound. If a better plan needs finer
+steps still, the search continues from that plan on its steps.
 
 One search tree decides unit states, listed gate positions and river
 operating states, and dispatches each plan it finds. An existing plan sets

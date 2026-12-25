@@ -2305,7 +2305,7 @@ fn expired_bounded_search_does_not_restart_the_clock_for_a_saved_plan() {
 #[test]
 fn interrupted_tightening_keeps_the_existing_case_bound() {
     use crate::optimization::bound::Search;
-    use std::time::Duration;
+    use std::time::Instant;
     let case = reservoir_case();
     let mut session = SchedulingProblem::new(&case).unwrap();
     let result = session
@@ -2318,10 +2318,11 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         .unwrap();
     let schedule = &result.schedule;
     // An expired allowance must not discard a prior same-grid bound.
+    let expired = Deadline::after(Instant::now(), 0.);
     let interrupted = problem
         .solve_relaxation(
             Search::Tighten(schedule, bound.upper_bound),
-            Duration::ZERO,
+            expired,
             0.,
             &|_| None,
         )
@@ -2332,7 +2333,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
     assert!(matches!(
         problem.solve_relaxation(
             Search::Bound(schedule, BoundScope::Case),
-            Duration::ZERO,
+            expired,
             0.,
             &|_| None,
         ),

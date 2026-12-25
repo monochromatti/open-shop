@@ -2682,8 +2682,19 @@ than the operating grid. A search with a requested gap therefore first finds
 one verified schedule. Its steps form the common grid for the search and the
 bound. Hydraulic systems can have separate steps, and their errors then add up
 on the common ones. We divide the common steps until the replay with finer steps
-agrees with the schedule to the stated accuracy. Where dispatch refines the grid of a later plan, we reconstruct
-its controls on the common grid and check them by finer replay.
+agrees with the schedule to the stated accuracy.
+
+Where dispatch refines the grid of a later plan, we reconstruct
+its controls on the common grid and check them by finer replay. A plan can fail
+there and still be verified on finer common steps, with income $z'$. Let $z$ be
+the best income on the present ones. Let $epsilon$ be the requested relative
+gap, or the relative accuracy of income on the time steps if that is larger.
+If $z' - z > epsilon max(1, abs(z))$, a bound on the present steps says too
+little about the best schedule. The search then starts again from the better
+plan on its steps. Every such start raises the verified income by more than
+$epsilon$, and income is bounded, so there are finitely many. If time runs
+out before the finer steps have a bound, the last pair of schedule and bound
+on the same steps is returned.
 
 #block(breakable: false)[
   #bibliography("references.bib", style: "ieee", title: "References")
