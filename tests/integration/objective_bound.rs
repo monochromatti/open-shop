@@ -845,3 +845,56 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
         .unwrap();
     assert!(result.schedule.validation.feasible);
 }
+
+/// Three equal units at a fixed discharge, of which one holds reserve. SCIP
+/// once restarted on this case and reported a bound below the best plan.
+#[test]
+fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
+    let unit = |name: &str| {
+        serde_json::json!({
+            "name": name, "plant": "Plant",
+            "flow": { "min": 14.3753, "max": 14.3753 },
+            "power": { "min": 0., "max": 12.957 },
+            "head": { "min": 5., "max": 300. },
+            "efficiency": {
+                "kind": "quadratic", "peak": 0.92, "best_flow": 10.,
+                "flow_curvature": 0.00053, "best_head": 0., "head_curvature": 0.
+            },
+            "operation": { "startup_cost": 90., "initial_on": false }
+        })
+    };
+    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+        "grid": [0., 1., 2.],
+        "prices": [71., 1.],
+        "inflows": { "Lake": [14., 3.] },
+        "reserve_groups": [{
+            "name": "Reserve", "units": ["Second"], "down_requirement": 0.3,
+            "response_hours": 0.2, "shortfall_cost": 80.
+        }],
+        "system": {
+            "reservoirs": [{
+                "name": "Lake", "initial_storage": 280_984.437_889_532_6,
+                "water_value": 0.00792,
+                "storage": { "min": 0., "max": 360_000. },
+                "level": {
+                    "kind": "polynomial", "elevation": 60., "slope": 3.7919e-5,
+                    "reference_volume": 0., "curvature": 0.
+                }
+            }],
+            "tunnels": [{
+                "name": "Tunnel", "source": "Lake", "target": "Intake",
+                "capacity": 60., "loss_factor": 0.0072, "opening": 1.
+            }],
+            "junctions": [{ "name": "Intake", "head": { "min": 0., "max": 300. } }],
+            "boundaries": [{ "name": "Sea", "head": 0.2 }],
+            "plants": [{ "name": "Plant", "source": "Intake", "target": "Sea" }],
+            "units": [unit("First"), unit("Second"), unit("Third")]
+        }
+    }))
+    .unwrap();
+    let result = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve_with_gap(&SolveOptions::default(), 1e-3)
+        .unwrap();
+    assert!(result.bound.upper_bound >= result.schedule.objective);
+}

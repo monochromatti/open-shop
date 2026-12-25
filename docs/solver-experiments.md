@@ -84,11 +84,11 @@ unit at its lowest, middle or highest. Income differed by at most 0.06% from
 the planner's own start, except one run that found its first schedule after
 28.6 of 30 seconds and lost 0.46%. With 60 seconds it lost 0.01%.
 
-**Upper bound.** In 216 random cases with two or three units and two or three
+**Upper bound.** In 427 random cases with two or three units and two or three
 hours, every on/off plan was also dispatched on its own. No plan earned more
 than the bound. `solve_with_gap` always returned a schedule, but within two
-seconds it missed the best plan by more than 0.2% in four cases, where the
-bound was loose.
+seconds it missed the best plan by more than 0.2% in 14 cases, by up to a
+third. The gap was still open in all of them.
 
 ## Time
 
