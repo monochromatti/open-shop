@@ -286,9 +286,9 @@ impl<'m> Network<'_, 'm> {
             for &junction in &step.leaving[junctions.clone()] {
                 constraint!(model, junction / account.s <= 0.);
             }
-            for r in 0..nr {
+            for (r, stored) in stored.iter().enumerate() {
                 let arriving = account.arriving_energy(r, t)?;
-                let released = (stored[r][t] - stored[r][t + 1]) / (3600. * mesh.dt[t]);
+                let released = (stored[t] - stored[t + 1]) / (3600. * mesh.dt[t]);
                 constraint!(
                     model,
                     step.leaving[r] / account.s <= released + arriving / account.s

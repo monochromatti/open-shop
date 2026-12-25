@@ -1416,6 +1416,11 @@ to whole values. This excludes, for example, operating hours for which a
 small forebay cannot hold enough water. Rows that no point within the ranges
 can violate are left out.
 
+Equal units of one plant can trade places without changing income, so a tree
+would examine the same plan several times. We let them start in one fixed
+order, as long as every rule and reserve group treats them alike, and proceed
+in the same way with equal plants on equal pipes.
+
 Before the tree starts we solve the program and add violated tangent planes
 repeatedly. Until the planes are in place, a solution only shows where to cut
 and which plan to try. The first program is therefore solved to a relative
@@ -2576,8 +2581,9 @@ level difference alone would exceed the tunnel capacity cannot be chosen.
 
 === Pricing the continuous master before branching
 
-Given a verified trajectory, we can compare its value with a bound
-before the integer solver completes its root linear program. Let the
+Any prices for the rows of the continuous relaxation give a bound on income,
+even if they are not optimal. We can thus compare a verified schedule with a
+bound before the integer solver completes its root linear program. Let the
 scaled affine objective be $c_0 + c^T x$, the variable box be $X$, and
 the row constraints be $A x + a in B$, where $B$ is a product of
 intervals. Unit flow and power have finite upper bounds even before
@@ -2627,11 +2633,11 @@ that releases the chosen discharge at the relaxation's reservoir level.
 These openings are starting values. Dispatch optimizes the opening held in
 each interval.
 
-In a search with a requested objective gap, we compare each verified value
-with the bound on the same grid. If dispatch
-refined the hydraulic grid, we reconstruct the held controls on the
-master grid and check them by finer replay. If only the new grid passes
-and no incumbent exists, we need a new bound on that grid.
+A bound holds for one hydraulic grid only, and a plan can need finer steps
+than the operating grid. A search with a requested gap therefore first finds
+one verified schedule, and takes its steps as the common grid for the search
+and the bound. Where dispatch refines the grid of a later plan, we reconstruct
+its controls on the common grid and check them by finer replay.
 
 #block(breakable: false)[
   #bibliography("references.bib", style: "ieee", title: "References")

@@ -56,13 +56,13 @@ Gap to the upper bound, with a target of 0.1%:
 
 | Case | Allowance (s) | Previous | Now |
 | --- | ---: | ---: | ---: |
-| Tokke–Vinje, 7 days | 45 | no schedule | 1.06% |
+| Tokke–Vinje, 7 days | 45 | no schedule | 0.95% |
 | Two joined lakes, 7 days | 15 | 5.77% | 1.07% |
 | One lake with a tunnel and four units, 7 days | 15 | 28.1% | 0.59% |
 | Three lakes joined by rivers, 7 days | 15 | 4.81% | 0.43% |
 | Adjustable gates, 7 days | 15 | 5.36% | 1.34% |
-| Cascade with fixed delay, 7 days | 15 | 8.44% | 5.20% |
-| Cascade with spread-out delay, 7 days | 15 | 17.3% | 14.7% |
+| Cascade with fixed delay, 7 days | 15 | 8.44% | 5.22% |
+| Cascade with spread-out delay, 7 days | 15 | 17.3% | 15.1% |
 
 ## Robustness
 
