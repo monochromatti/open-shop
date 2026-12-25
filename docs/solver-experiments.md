@@ -56,13 +56,15 @@ Gap to the upper bound, with a target of 0.1%:
 
 | Case | Allowance (s) | Previous | Now |
 | --- | ---: | ---: | ---: |
-| Tokke–Vinje, 7 days | 45 | no schedule | 0.81% |
-| Two joined lakes, 7 days | 15 | 5.77% | 1.07% |
-| One lake with a tunnel and four units, 7 days | 15 | 28.1% | 0.40% |
+| Tokke–Vinje, 7 days | 45 | no schedule | 0.74% |
+| Two joined lakes, 7 days | 15 | 5.77% | 0.78% |
+| One lake with a tunnel and four units, 7 days | 15 | 28.1% | 0.36% |
 | Three lakes joined by rivers, 7 days | 15 | 4.81% | 0.43% |
-| Adjustable gates, 7 days | 15 | 5.36% | 1.34% |
-| Cascade with fixed delay, 7 days | 15 | 8.44% | 5.01% |
-| Cascade with spread-out delay, 7 days | 15 | 17.3% | 14.7% |
+| Adjustable gates, 7 days | 15 | 5.36% | 1.37% |
+| Cascade with fixed delay, 7 days | 15 | 8.44% | 4.31% |
+| Cascade with spread-out delay, 7 days | 15 | 17.3% | 14.6% |
+
+Tokke–Vinje over fourteen days reaches a gap of 1.51% in 90 seconds.
 
 ## Robustness
 
@@ -114,6 +116,10 @@ schedule, which is not a valid bound, lowered the gap over seven days from
 1.05% to 0.60%, and 1 m to 0.48%. The ranges that a better schedule can afford
 are provable from row prices. Bounding on these lowers the gap from 1.11% to
 0.81% in 45 seconds. A second narrowing gained less than 0.01%.
+
+Tunnel capacities allow far larger head losses than the units ever cause. Head
+ranges of tunnel junctions that follow from their water balance lower the gap
+further to 0.74%, and that of the two joined lakes from 1.07% to 0.78%.
 
 Better decisions are hard to find by small changes. Moving a start or stop by
 an hour, or removing one short run or stop, raised the income of the best

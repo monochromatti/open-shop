@@ -2101,10 +2101,14 @@ at the operating points where the limit is exceeded and solve again with
 $ P_"coarse" <= P_max - delta, $
 and likewise for least power and plant power. An efficiency table admits a
 range of discharge that depends on head; the new solve uses the range admitted
-on the finer steps. The change in $delta$ between the two solves is of second
+on the finer steps. Activated reserve depends on head in the same way. Where a
+unit's power after activation misses its target by $delta$ on the finer steps,
+the new solve must reach the reserve and $delta$ more. The change in $delta$
+between the two solves is of second
 order, so one repair usually suffices. Replay always checks the physical
 limits. We refine the steps only when the integration error requires it or
-moving the limits no longer halves the excess.
+moving the limits no longer halves the excess. If the steps are resolved and no
+limit moves, neither can remove the excess, and the dispatch ends.
 
 Income is optimized only as accurately as its use needs. The gain that the
 quadratic model predicts is a concave function of the radius $Delta$ and zero at
@@ -2395,6 +2399,21 @@ $[a,b]$ intersect the target range with $[L_i-b,U_i-a]$ and the source
 range with $[L_j+a,U_j+b]$. Each intersection preserves all feasible
 heads. Since every drop interval contains zero, repeating a cycle cannot
 improve a path bound. At most $n-1$ passes are needed on $n$ nodes.
+
+A capacity can far exceed what the units draw, and $D$ is then loose. A
+junction stores no water, so its tunnels must supply exactly the net draw $q$
+of its units. At junction head $H$ and heads $h_e$ at the other ends the supply is
+
+$ Q(H) = sum_e "sign"(h_e-H) sqrt(abs(h_e-H) \/ R_e). $
+
+It falls with $H$ and rises with every $h_e$. Let $Q^"min" (H)$ be its smallest
+value, with $h_e$ at its lower bound, the largest resistance of an inflowing
+tunnel and the smallest of an outflowing one, and $Q^"max" (H)$ the opposite.
+Heads with $Q^"min" (H) > q^"max"$ or $Q^"max" (H) < q^"min"$ cannot occur. We
+bisect for the two limits and keep the excluded side of each. A gate that can
+close has infinite largest resistance, so it needs no exception, and each flow
+stays within its capacity. We skip junctions with an outfall or a tunnel mouth.
+Each pass includes this step.
 Apply the resulting ranges to the turbine head and power bounds.
 
 Water balance and equipment capacities bound the volumes that each reservoir
@@ -2660,8 +2679,10 @@ each interval.
 
 A bound holds for one hydraulic grid only, and a plan can need finer steps
 than the operating grid. A search with a requested gap therefore first finds
-one verified schedule, and takes its steps as the common grid for the search
-and the bound. Where dispatch refines the grid of a later plan, we reconstruct
+one verified schedule. Its steps form the common grid for the search and the
+bound. Hydraulic systems can have separate steps, and their errors then add up
+on the common ones. We divide the common steps until the replay with finer steps
+agrees with the schedule to the stated accuracy. Where dispatch refines the grid of a later plan, we reconstruct
 its controls on the common grid and check them by finer replay.
 
 #block(breakable: false)[

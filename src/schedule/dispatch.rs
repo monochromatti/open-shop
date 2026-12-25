@@ -35,22 +35,24 @@ impl PreparedProblem<'_> {
         controls: &crate::Controls,
         options: &SolveOptions,
     ) -> Result<Schedule, Error> {
-        self.refine_until(controls, None, options, &mut |_| {})
+        let deadline = Deadline::after(Instant::now(), options.time_limit);
+        self.refine_until(controls, None, options, deadline, &mut |_| {})
     }
 
     /// Improve dispatch from physical controls. With a `plan`, its decisions
     /// stay fixed even if the controls need repair to reach them, and income is
     /// optimized only as far as the comparison with other plans needs.
+    /// `found` receives each verified schedule.
     pub(super) fn refine_until(
         &self,
         controls: &crate::Controls,
         plan: Option<&DiscreteControls>,
         options: &SolveOptions,
+        deadline: Deadline<'_>,
         found: &mut dyn FnMut(&Schedule),
     ) -> Result<Schedule, Error> {
         options.validate()?;
         let started = Instant::now();
-        let deadline = Deadline::after(started, options.time_limit);
         let purpose = if plan.is_some() {
             Purpose::Value
         } else {
@@ -85,7 +87,7 @@ impl PreparedProblem<'_> {
                 physical,
                 controls,
                 &options.time_accuracy,
-                Deadline::after(started, options.time_limit * 0.5),
+                deadline.within(started, options.time_limit * 0.5),
                 super::refinement::ReplayMode::UntilViolation,
             )?
         } else {
@@ -341,7 +343,7 @@ impl PreparedProblem<'_> {
                         .is_ok_and(|p| p.controls == controls));
             Some(nlp::Replayed { feasible, states })
         };
-        let point = nlp::solve(problem, &budget, gain, Some(&mut replay))?;
+        let point = nlp::solve(problem, &budget, deadline, gain, Some(&mut replay))?;
         // The result of the solve is worth this replay even after the deadline.
         let schedule = |x: &[f64]| {
             variables.reconstruct(self, &controls, x, options.tolerance, Deadline::default())
@@ -378,7 +380,7 @@ struct Improvement<'a, 'c> {
     controls: DiscreteControls,
     options: &'a SolveOptions,
     purpose: Purpose,
-    deadline: Deadline,
+    deadline: Deadline<'a>,
     started: Instant,
     /// The case on the present steps, unless they are its own.
     steps: Option<PreparedProblem<'c>>,
@@ -416,7 +418,8 @@ impl Improvement<'_, '_> {
     }
 
     fn remaining(&self) -> f64 {
-        self.options.time_limit - self.started.elapsed().as_secs_f64()
+        let own = self.options.time_limit - self.started.elapsed().as_secs_f64();
+        own.min(self.deadline.remaining())
     }
 
     fn out_of_time(&self) -> bool {
@@ -644,7 +647,12 @@ impl Improvement<'_, '_> {
             let coarse = OperatingPoints::operating_ranges(self.physics(), result, self.deadline)?;
             let physical = &self.case.data.operating;
             let previous = self.limits.as_ref().unwrap_or(physical);
-            self.limits = Some(previous.restricted(physical, &coarse, fine));
+            let restricted = previous.restricted(physical, &coarse, fine);
+            // Neither the steps nor any limit explains the excess.
+            if resolved && restricted.is_none() {
+                return Ok(None);
+            }
+            self.limits = restricted.or(self.limits.take());
         }
         self.restricted = self
             .limits

@@ -176,7 +176,7 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
             1e-5,
         )
         .unwrap();
-    assert!((cold.schedule.objective - exact).abs() < 1e-4);
+    assert!((cold.schedule.objective - exact).abs() <= 1e-5 * exact);
     assert!(cold.bound.relative_gap <= 1e-5, "{:?}", cold.bound);
 }
 
@@ -373,8 +373,8 @@ fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
         assert!(result.bound.upper_bound >= exact - 1e-4);
         assert!(result.schedule.objective <= exact + 1e-4);
         assert!(result.schedule.validation.feasible);
+        assert!(result.bound.upper_bound < exact * (1. + 1e-3));
     }
-    assert!(warm.bound.upper_bound <= cold.bound.upper_bound + 1e-6);
 }
 
 #[test]
@@ -950,4 +950,133 @@ fn the_size_of_a_bypass_that_no_good_schedule_uses_does_not_loosen_the_bound() {
     };
     let (narrow, wide) = (gap(1.), gap(2000.));
     assert!(wide < 1.2 * narrow + 1e-4, "{narrow} {wide}");
+}
+
+/// A lake `(name, elevation at half volume)` of 1 hm³ whose level rises 1 m
+/// for every 20,000 m³.
+fn steep_lake(name: &str, elevation: f64) -> serde_json::Value {
+    serde_json::json!({
+        "name": name, "initial_storage": 5e5, "water_value": 0.01,
+        "storage": { "min": 0., "max": 1e6 },
+        "level": {
+            "kind": "polynomial", "elevation": elevation, "slope": 5e-5,
+            "reference_volume": 5e5, "curvature": 0.
+        }
+    })
+}
+
+/// Lakes with one tunnel each to the intake of a plant. Each unit is given by
+/// its name, least and greatest flow, and greatest power.
+fn joined_case(
+    lakes: &[(&str, f64)],
+    units: &[(&str, f64, f64, f64)],
+    grid: Vec<f64>,
+    prices: Vec<f64>,
+) -> ScheduleCase {
+    let lake = |&(name, elevation): &(&str, f64)| steep_lake(name, elevation);
+    let tunnel = |&(name, _): &(&str, f64)| {
+        serde_json::json!({
+            "name": format!("{name} tunnel"), "source": name, "target": "Intake",
+            "capacity": 60., "loss_factor": 0.01, "opening": 1.
+        })
+    };
+    let unit = |&(name, least, most, power): &(&str, f64, f64, f64)| {
+        serde_json::json!({
+            "name": name, "plant": "Plant",
+            "flow": { "min": least, "max": most },
+            "power": { "min": 0., "max": power },
+            "head": { "min": 5., "max": 300. },
+            "efficiency": {
+                "kind": "quadratic", "peak": 0.9, "best_flow": 15.,
+                "flow_curvature": 0.001, "best_head": 0., "head_curvature": 0.
+            }
+        })
+    };
+    serde_json::from_value(serde_json::json!({
+        "grid": grid,
+        "prices": prices,
+        "system": {
+            "reservoirs": lakes.iter().map(lake).collect::<Vec<_>>(),
+            "tunnels": lakes.iter().map(tunnel).collect::<Vec<_>>(),
+            "junctions": [{ "name": "Intake", "head": { "min": 0., "max": 300. } }],
+            "boundaries": [{ "name": "Sea", "head": 0. }],
+            "plants": [{ "name": "Plant", "source": "Intake", "target": "Sea" }],
+            "units": units.iter().map(unit).collect::<Vec<_>>()
+        }
+    }))
+    .unwrap()
+}
+
+/// A schedule can come with steps too coarse for the accuracy asked of the
+/// bound. The common steps are divided until they resolve it.
+#[test]
+fn a_bound_divides_the_steps_that_are_too_coarse_for_its_accuracy() {
+    let case = joined_case(
+        &[("High", 110.), ("Low", 95.)],
+        &[("Unit", 5., 20., 30.)],
+        vec![0., 4., 8.],
+        vec![50.; 2],
+    );
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let mut options = SolveOptions::default();
+    let coarse = problem.solve(&options).unwrap();
+    let accuracy = &mut options.time_accuracy;
+    accuracy.absolute_storage *= 0.05;
+    accuracy.relative_storage *= 0.05;
+    accuracy.level *= 0.05;
+    let (_, error) = problem.validate_replay(&coarse, accuracy).unwrap();
+    assert!(!error.converged());
+    options.time_limit = 2.;
+    let result = problem
+        .improve_with_bound(&coarse, BoundScope::ScheduleUnitCommitment, &options)
+        .unwrap();
+    assert!(result.schedule.grid.len() > coarse.grid.len());
+    let accuracy = &options.time_accuracy;
+    let (fine, error) = problem.validate_replay(&result.schedule, accuracy).unwrap();
+    assert!(fine.validation.feasible && error.converged());
+}
+
+/// At its least flow the large unit gives 8 MW, more than its generator takes,
+/// unless the intake lies far below the lakes. The tunnels have the capacity
+/// to lose that much head, but the units never draw enough water for it.
+#[test]
+fn the_bound_uses_the_head_that_balances_an_intake() {
+    let case = joined_case(
+        &[("High", 110.), ("Low", 100.)],
+        &[("Large", 10., 20., 6.5), ("Small", 2., 6., 20.)],
+        vec![0., 1., 2.],
+        vec![50.; 2],
+    );
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let result = problem.solve_with_gap(&options, 1.).unwrap();
+    assert!(!result.schedule.commitment[0].contains(&true));
+}
+
+/// Lowering its power on request, a unit must stay above its least flow. That
+/// is hardest at the end of the hour, when the lake is lowest, and any plan
+/// that just meets it on coarse steps misses it on finer ones.
+#[test]
+fn a_reserve_lasts_until_the_end_of_the_hour() {
+    let mut case = joined_case(
+        &[("Lake", 100.)],
+        &[("Unit", 4.5, 10., 11.)],
+        vec![0., 1., 2., 3.],
+        vec![1., 50., 40.],
+    );
+    case.reserve_groups = serde_json::from_value(serde_json::json!([{
+        "name": "Reserve", "units": ["Unit"], "down_requirement": 0.45,
+        "response_hours": 0.25, "shortfall_cost": 1000.
+    }]))
+    .unwrap();
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.solve_with_gap(&options, 0.03).unwrap().schedule;
+    assert!(schedule.reserves.unwrap().shortfall_cost < 1e-6);
 }

@@ -112,16 +112,22 @@ impl ReserveData {
         problem: &PreparedProblem<'_>,
         schedule: &crate::Schedule,
         capacity: Option<&ReserveCapacity>,
-    ) -> Result<(Option<ReserveSchedule>, f64), Error> {
+    ) -> Result<ReserveCheck, Error> {
         let case = problem.case();
+        let nt = case.prices.len();
+        let mut shortfall = vec![vec![[0.; 2]; nt]; case.system.units.len()];
+        let none = ReserveCheck {
+            schedule: None,
+            violation: 0.,
+            shortfall: shortfall.clone(),
+        };
         if self.groups.is_empty() && capacity.is_none() {
-            return Ok((None, 0.));
+            return Ok(none);
         }
         let capacity = self.capacity(case, capacity)?;
         if self.groups.is_empty() {
-            return Ok((None, 0.));
+            return Ok(none);
         }
-        let nt = case.prices.len();
         let market = self.market_assessment(case, &capacity)?;
         let mut error = market.violation;
         let layout = &problem.layout;
@@ -197,7 +203,7 @@ impl ReserveData {
                         let object = Object::Unit(unit.name.clone());
                         let q = flow[g][t];
                         let r = power[g][j];
-                        let p = schedule.unit_power[g][t] + sign * r;
+                        let p = schedule.unit_power[g][t] + sign * (r + limits.reserve_margin[d]);
                         let response = response_allowance(
                             case,
                             &object,
@@ -228,10 +234,9 @@ impl ReserveData {
                         ) {
                             error = error.max((r - max) / unit.power.max.max(1.));
                         }
-                        error = error.max(
-                            (limits.power.min - p).max(p - limits.power.max)
-                                / unit.power.max.max(1.),
-                        );
+                        let excess = (limits.power.min - p).max(p - limits.power.max);
+                        error = error.max(excess / unit.power.max.max(1.));
+                        shortfall[g][j][d] = excess.max(shortfall[g][j][d]);
                         units.push(g);
                         nominal.push(q);
                         requested_power.push(p);
@@ -281,6 +286,13 @@ impl ReserveData {
                         requested_power,
                     };
                     let flows = point.solve(&nominal, &bounds);
+                    for (&g, miss) in units.iter().zip(point.residual(&flows)) {
+                        // Smaller misses are errors of the equation solver.
+                        if miss.is_finite() && miss.abs() > EQUATION {
+                            let miss = miss.abs() * s.units[g].power.max.max(1.);
+                            shortfall[g][j][d] = miss.max(shortfall[g][j][d]);
+                        }
+                    }
                     error = error.max(point.violation(&flows));
                     let total: f64 = flows.iter().sum();
                     let delta = sign * (total - nominal.iter().sum::<f64>());
@@ -305,8 +317,8 @@ impl ReserveData {
         }
         let [up_flow, down_flow] = activated;
         let [up_shortfall, down_shortfall] = market.shortfall;
-        Ok((
-            Some(ReserveSchedule {
+        Ok(ReserveCheck {
+            schedule: Some(ReserveSchedule {
                 capacity: capacity.into_owned(),
                 up_flow,
                 down_flow,
@@ -315,9 +327,19 @@ impl ReserveData {
                 revenue: market.revenue,
                 shortfall_cost: market.cost,
             }),
-            error,
-        ))
+            violation: error,
+            shortfall,
+        })
     }
+}
+
+pub(crate) struct ReserveCheck {
+    pub schedule: Option<ReserveSchedule>,
+    /// Largest relative excess of any limit.
+    pub violation: f64,
+    /// Power that activation lacks, MW, by unit, operating interval and
+    /// direction, up and down.
+    pub shortfall: Vec<Vec<[f64; 2]>>,
 }
 
 struct StationResponse<'a> {

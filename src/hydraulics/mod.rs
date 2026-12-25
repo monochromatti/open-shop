@@ -1088,22 +1088,21 @@ impl PreparedProblem<'_> {
         let mut defects: Vec<_> = (0..self.layout.components.count)
             .map(|c| vec![0.; self.layout.component_mesh(c).dt.len()])
             .collect();
+        // The finer replay holds releases by operating interval, where common
+        // steps divide them.
+        let mean = |row: &[f64], grid: &[f64], target: &TimeDiscretization| {
+            TimeDiscretization::new(&self.case().grid, grid)?.project_rates(row, target)
+        };
         let mut columns = Vec::new();
         for (g, row) in fine.unit_flow.iter().enumerate() {
-            let map =
-                TimeDiscretization::new(&self.layout.unit_flow(g).grid, fine.time.unit_flow(g))?;
-            columns.extend(map.mean_row(row, 0.)?);
+            columns.extend(mean(row, fine.time.unit_flow(g), self.layout.unit_flow(g))?);
         }
         for (e, row) in fine.tunnel_flow.iter().enumerate() {
-            let map = TimeDiscretization::new(&self.layout.tunnel(e).grid, fine.time.tunnel(e))?;
-            columns.extend(map.mean_row(row, 0.)?);
+            columns.extend(mean(row, fine.time.tunnel(e), self.layout.tunnel(e))?);
         }
         for &e in &self.routing.outlets {
-            let map = TimeDiscretization::new(
-                &self.layout.outlet(e).unwrap().grid,
-                fine.time.river_withdrawal(e),
-            )?;
-            columns.extend(map.mean_row(&fine.river_withdrawal[e], 0.)?);
+            let (row, grid) = (&fine.river_withdrawal[e], fine.time.river_withdrawal(e));
+            columns.extend(mean(row, grid, self.layout.outlet(e).unwrap())?);
         }
         let mut previous: Vec<_> = s.reservoirs.iter().map(|r| r.initial_storage).collect();
         let fine_grids = fine.time.component_grids();

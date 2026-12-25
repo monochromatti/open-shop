@@ -124,7 +124,7 @@ struct Formulation<'a, 'm> {
     problem: &'a PreparedProblem<'a>,
     controls: &'a DiscreteControls,
     start: Option<&'a DispatchInitial>,
-    deadline: Deadline,
+    deadline: Deadline<'a>,
     zero: Expr<'m>,
     scale: Scales,
     x: Variables<'m>,

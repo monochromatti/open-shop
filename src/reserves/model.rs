@@ -167,7 +167,8 @@ pub(crate) fn constrain_power<'a>(
                     let unit = &case.system.units[g];
                     let limits = &problem.data.operating.units[g][j];
                     let r = reserve.total[d][g][j];
-                    let activated = nominal[g][t] + r * sign;
+                    let margin = on[g][j] * limits.reserve_margin[d];
+                    let activated = nominal[g][t] + (r + margin) * sign;
                     let conversion = crate::hydraulics::machine::power_per_discharge_bounds(
                         unit,
                         limits.flow,
@@ -344,7 +345,8 @@ pub(crate) fn constrain_hydraulics<'a>(
                         continue;
                     }
                     let flow: Expr<'_> = (q * scale).into();
-                    let power = nominal_power[g][t] + reserve.total[d][g][j] * sign;
+                    let activated = reserve.total[d][g][j] + limits.reserve_margin[d];
+                    let power = nominal_power[g][t] + activated * sign;
                     let delta = (flow - nominal_flow[g][t]) * sign;
                     model.set_bounds(q, limits.flow.min / scale, limits.flow.max / scale)?;
                     let q0 = initial

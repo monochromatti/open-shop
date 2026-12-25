@@ -57,6 +57,8 @@ pub(crate) struct OperatingRanges {
     pub unit_flow: Vec<Vec<Bounds>>,
     /// Power of each plant, MW.
     pub plant_power: Vec<Vec<Bounds>>,
+    /// Power that activated reserve lacks, by unit, MW upward and downward.
+    pub reserve_shortfall: Vec<Vec<[f64; 2]>>,
 }
 
 fn membership_from_owners(
@@ -536,6 +538,11 @@ impl OperatingPoints {
             unit_power: vec![vec![empty; intervals]; units.len()],
             unit_flow: vec![vec![unbounded; intervals]; units.len()],
             plant_power: vec![vec![empty; intervals]; topology.plant_units.len()],
+            reserve_shortfall: p
+                .data
+                .reserves
+                .assess(p, schedule, controls.reserve_capacity.as_ref())?
+                .shortfall,
         };
         let include = |range: &mut Bounds, power: f64| {
             range.min = range.min.min(power);
