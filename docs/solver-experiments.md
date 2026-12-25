@@ -185,6 +185,9 @@ about ten seconds.
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
-Two parts look like special cases but are needed. Without the restart from
-the lowest discharge, or without the restart from a verified schedule, some
-dispatches miss limits that depend on the level.
+Dispatch once restarted from the lowest discharge when it could not reach the
+limits, and from a verified schedule when it could not return to them. Both only
+covered for a flaw: a step could break the power law to obey a power limit, and
+the simulation then undid it. With that corrected, 4,176 fixed on/off plans of
+78 random watercourses give the same schedules without the restarts, five more
+plans get one, and the solves take a fifth less time.

@@ -223,8 +223,6 @@ impl PreparedProblem<'_> {
         let mut warm = None;
         let mut last = None;
         let mut best_feasible: Option<Schedule> = None;
-        let mut started_verified = false;
-        let mut started_lowest = false;
         let mut remaining = gain;
         loop {
             let mut budget = options.clone();
@@ -257,62 +255,15 @@ impl PreparedProblem<'_> {
             if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
                 return Ok(best_feasible.unwrap_or(result));
             }
-            // No small change of this water plan reduces its excess, and more
-            // observations only add limits. Approach the limits from the other
-            // side once.
-            if result.solver_status == Some(nlp::SolverStatus::LocalInfeasibility)
-                && best_feasible.is_none()
-                && !started_lowest
-            {
-                started_lowest = true;
-                if let Some(lowest) = self.lowest_discharge(&result, &controls, deadline)? {
-                    warm = Some(lowest);
-                    remaining = gain;
-                    last = Some(result);
-                    continue;
-                }
-            }
-            if let Some(refined) = points.with_violations(self, &result, deadline)? {
-                // The new observations add limits to a plan that has its income.
-                // Only return to them.
-                points = refined;
-                warm = Some(StartingPoint::from_schedule(self, &result)?);
-                remaining = f64::INFINITY;
-                started_verified = false;
-            } else if let Some(verified) = best_feasible.as_ref().filter(|_| !started_verified) {
-                // No crossing is missing: the solve failed to restore the
-                // observed limits from a violating start. A verified schedule
-                // obeys them at every crossing, so start from it instead.
-                warm = Some(StartingPoint::from_schedule(self, verified)?);
-                remaining = gain;
-                started_verified = true;
-            } else {
+            let Some(refined) = points.with_violations(self, &result, deadline)? else {
                 return Ok(best_feasible.unwrap_or(result));
-            }
+            };
+            // The new observations add limits to a plan that has its income.
+            // Only return to them.
+            points = refined;
+            warm = Some(StartingPoint::from_schedule(self, &result)?);
+            remaining = f64::INFINITY;
             last = Some(result);
-        }
-    }
-
-    /// The water plan of `schedule` with every running unit at its lowest
-    /// discharge, where all upper limits on flow and power are slack.
-    fn lowest_discharge(
-        &self,
-        schedule: &Schedule,
-        plan: &DiscreteControls,
-        deadline: Deadline,
-    ) -> Result<Option<StartingPoint>, Error> {
-        let mut controls = schedule.controls()?;
-        for (g, row) in controls.unit_flow.iter_mut().enumerate() {
-            for (t, q) in row.iter_mut().enumerate() {
-                if plan.unit_on[g][t] {
-                    *q = self.data.operating.units[g][t].flow.min;
-                }
-            }
-        }
-        match self.reconstruct_before(&controls, deadline) {
-            Ok(physical) => StartingPoint::from_schedule(self, &physical).map(Some),
-            Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => Ok(None),
-            Err(error) => Err(error),
         }
     }
 

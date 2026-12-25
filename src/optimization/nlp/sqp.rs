@@ -344,6 +344,7 @@ fn quad_form_upper(p: &CscMatrix, s: &[f64]) -> f64 {
 ///
 /// `min  0.5 s^T P s + c^T s + sum_i (mu w_i r_i + 0.5 gamma w_i r_i^2)`
 /// `s.t. A s + r_a^+ - r_a^- = b`,
+/// where `r_a = 0` for rows with `b = 0`,
 /// `     h_l <= G s + r_{gl} - r_{gu} <= h_u`,
 /// `     s_l <= s <= s_u`, `r >= 0`.
 ///
@@ -434,7 +435,11 @@ impl ElasticQp {
             a.append_column(equality);
             g.append_column(inequality);
         };
-        for (row, &scale) in reduced.eq_row_scales.iter().enumerate() {
+        // An equation that holds without a step keeps holding. With a price,
+        // the program would break a law of physics to obey a limit.
+        let violated = |&(row, _): &(usize, _)| reduced.b_red[row].abs() > model.qp.eps_abs;
+        let scales = reduced.eq_row_scales.iter().enumerate();
+        for (row, &scale) in scales.filter(violated) {
             for sign in [1., -1.] {
                 add_slack(scale, Some((row, sign)), None);
             }

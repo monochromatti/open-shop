@@ -1532,7 +1532,10 @@ We use trust-region sequential quadratic programming (SQP)~@nocedal[ch. 18].
 At each iteration we eliminate fixed variables and use sparse defining
 equations to express dependent steps in the remaining coordinates.
 We bound the remaining step in the maximum norm and penalize slacks
-in the linearized constraints with linear and quadratic terms.
+in the linearized limits with linear and quadratic terms. An equation of the
+physics that holds at the current point has no slack, and taking no step always
+satisfies it. With a slack the program would break the power law, for example,
+to obey a power limit, and the simulation that follows would undo the step.
 PIQP~@piqp solves the resulting sparse quadratic program. Back-substitution
 recovers the full step and the multipliers of the eliminated equations.
 
@@ -1601,9 +1604,8 @@ Dispatch can stop where no small change of the water plan reduces its
 violation, although a feasible plan exists. For example, less discharge can
 raise power late in an interval when it keeps the forebay fuller by then.
 Additional operating observations only add constraints and cannot free such
-a point. Dispatch then restarts once with every running machine at its lowest
-discharge, where all upper limits on flow and power are slack, and approaches
-the limits from that side.
+a point. Dispatch then reports a local infeasibility, and the search continues
+with another plan.
 
 All accuracies follow from the violation $epsilon$ of a scaled limit that
 replay accepts. Dispatch satisfies its constraints to $epsilon slash 10$. Each
