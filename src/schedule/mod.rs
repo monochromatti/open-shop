@@ -105,7 +105,8 @@ impl<'a> SchedulingProblem<'a> {
     ///
     /// Uses the current verified schedule if present. On affine outfall
     /// networks, a cold search first tries water plans with blocks of shared
-    /// commands. Reconstruction, replay, bounding and dispatch share the
+    /// commands. Otherwise it finds one verified schedule first, whose time
+    /// steps become the common grid. Reconstruction, replay, bounding and dispatch share the
     /// cooperative time limit in `options`.
     pub fn solve_with_gap(
         &mut self,

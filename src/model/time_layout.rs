@@ -326,27 +326,6 @@ impl ScheduleTime {
             }
         }
     }
-    pub(crate) fn on_common_grid(&self, grid: &[f64]) -> Self {
-        let mut time = self.clone();
-        time.partitions = vec![grid.to_vec()];
-        time.base = 0;
-        for row in [
-            &mut time.components,
-            &mut time.nodes,
-            &mut time.unit_flow,
-            &mut time.unit_power,
-            &mut time.plants,
-            &mut time.tunnels,
-            &mut time.river_withdrawal,
-            &mut time.river_arrival,
-        ] {
-            row.fill(0);
-        }
-        time
-    }
-    pub(crate) fn common(&self, grid: &[f64]) -> bool {
-        self.partitions.iter().all(|g| g == grid)
-    }
     pub(crate) fn component_grids(&self) -> Vec<Vec<f64>> {
         self.components
             .iter()
@@ -379,6 +358,7 @@ impl ScheduleTime {
 /// Time partitions used by the physical quantities in a watercourse.
 /// Each partition includes the operating boundaries; its interior vertices
 /// are numerical states, not additional operating decisions.
+#[derive(Clone)]
 pub(crate) struct HydraulicLayout {
     pub operating: TimeDiscretization,
     pub components: PressureComponents,

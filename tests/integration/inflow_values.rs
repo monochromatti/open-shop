@@ -52,10 +52,15 @@ fn lake(initial: f64, rates: &[f64], prices: &[f64]) -> ScheduleCase {
     case
 }
 
+/// Differences of incomes for small volumes need more digits than a plan:
+/// 1e-8 currency for 1 m³, of an income near 1000.
 fn income(case: &ScheduleCase) -> f64 {
     let s = SchedulingProblem::new(case)
         .unwrap()
-        .solve(&SolveOptions::default())
+        .solve(&SolveOptions {
+            tolerance: 1e-11,
+            ..Default::default()
+        })
         .unwrap();
     assert!(s.validation.feasible);
     assert_eq!(s.commitment[0], case.commitment["G"]);
@@ -69,7 +74,7 @@ fn check(case: &ScheduleCase, hour: usize, left: f64, right: f64) {
     let mut problem = SchedulingProblem::new(case).unwrap();
     let options = SolveOptions::default();
     let s = problem.solve(&options).unwrap();
-    let base = s.objective;
+    let base = income(case);
     let values = problem.inflow_values(&s, &options).unwrap();
     let (loss, gain) = values.directions(0, hour).unwrap();
     let price = values.prices().unwrap()[0][hour];
@@ -174,7 +179,12 @@ fn feasible_but_profitable_release_is_not_stationary() {
 fn tabulated_cascade_prices_match_independent_one_cubic_metre_additions() {
     let mut case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
-    let options = SolveOptions::default();
+    // Income is known to the solver tolerance times its scale of 7,500. A
+    // cubic metre earns so little that the default would hide it.
+    let options = SolveOptions {
+        tolerance: 1e-10,
+        ..Default::default()
+    };
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&options).unwrap();
     let values = problem.inflow_values(&schedule, &options).unwrap();
@@ -279,9 +289,13 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
 
     let mut options = SolveOptions::default();
     options.time_accuracy.absolute_storage = 5e-4;
+    // The first solve places the case at the onset of spill. Both solves
+    // are more accurate than the residuals that the price check accepts.
+    let mut accurate = options.clone();
+    accurate.tolerance *= 0.1;
     let base = SchedulingProblem::new(&case)
         .unwrap()
-        .solve(&options)
+        .solve(&accurate)
         .unwrap();
     // Set Lower's inflow so it reaches storage.max (100_000 m³) right at the
     // end of the hour with zero spill (exact spill onset).
@@ -289,7 +303,7 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     case.inflows.insert("Lower".into(), vec![gap / 3600.]);
 
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&options).unwrap();
+    let schedule = problem.solve(&accurate).unwrap();
     assert!(schedule.time.node(0).len() > schedule.time.node(1).len());
     let values = problem.inflow_values(&schedule, &options).unwrap();
     assert!(values.prices().is_some());
@@ -348,13 +362,13 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
 
 #[test]
 fn profitable_slack_inside_the_activity_tolerance() {
-    let case = lake(70_000., &[0.], &[2000.]);
+    let case = lake(70_000., &[10.; 6], &[2000.; 6]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions::default();
     let mut controls = problem.solve(&options).unwrap().controls().unwrap();
-    // The active cone treats the turbine as fully loaded. The high price
-    // makes even the remaining half-tolerance of discharge valuable.
-    controls.unit_flow[0][0] = 10. * (1. - 0.5 * options.tolerance);
+    // The active cone treats the turbine as fully loaded in each hour. Half a
+    // tolerance of unused discharge is negligible once, but not six times.
+    controls.unit_flow[0].fill(10. * (1. - 0.5 * options.tolerance));
     let schedule = problem.reconstruct(&controls).unwrap();
     assert!(schedule.validation.feasible);
     let values = problem.inflow_values(&schedule, &options).unwrap();
@@ -499,6 +513,7 @@ fn pricing_checks_balance_at_the_replayed_storage() {
     let problem = SchedulingProblem::new(&case).unwrap();
     let mut s = problem.reconstruct(&controls).unwrap();
     problem.inflow_values(&s, &options).unwrap();
-    s.storage[0][1] += 0.0001;
+    // A share 1e-7 of the reservoir, ten times the tolerance.
+    s.storage[0][1] += 0.01;
     assert!(problem.inflow_values(&s, &options).is_err());
 }

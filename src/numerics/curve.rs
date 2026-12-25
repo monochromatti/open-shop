@@ -3,7 +3,7 @@
 use crate::Error;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "CurveData")]
 pub struct TableCurve {
     x: Vec<f64>,
@@ -62,6 +62,25 @@ impl TableCurve {
     fn slope(&self, i: usize) -> f64 {
         (self.y[i + 1] - self.y[i]) / (self.x[i + 1] - self.x[i])
     }
+    /// The nearest interior knots at or below `x` and above `x`, within
+    /// `radius`, with the left slope less the right slope at each.
+    pub(crate) fn nearby_kinks(
+        &self,
+        x: f64,
+        radius: f64,
+    ) -> impl Iterator<Item = (f64, f64)> + '_ {
+        let (knots, values) = (self.coordinates(), self.values());
+        let above = knots.partition_point(|&v| v <= x);
+        [above.checked_sub(1), Some(above)]
+            .into_iter()
+            .flatten()
+            .filter(move |&i| 0 < i && i + 1 < knots.len() && (knots[i] - x).abs() <= radius)
+            .map(move |i| {
+                let slope = |k: usize| (values[k + 1] - values[k]) / (knots[k + 1] - knots[k]);
+                (knots[i], slope(i - 1) - slope(i))
+            })
+    }
+
     pub(crate) fn extended_value(&self, x: f64) -> f64 {
         let i = self.segment(x);
         self.y[i] + (x - self.x[i]) * self.slope(i)

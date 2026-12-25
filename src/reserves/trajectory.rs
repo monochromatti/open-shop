@@ -1,6 +1,7 @@
 //! Independent reconstruction of the station response and market costs.
 
 use super::{ReserveCapacity, ReserveData, ReserveSchedule, response_allowance};
+use crate::numerics::accuracy::{EQUATION, ROUNDING};
 use crate::{Attribute, Error, Object, PreparedProblem};
 use nalgebra::{DMatrix, DVector};
 use num_dual::{Dual64, DualNum};
@@ -360,7 +361,7 @@ impl StationResponse<'_> {
     fn solve(&self, nominal: &[f64], bounds: &[crate::Bounds]) -> Vec<f64> {
         let mut selected = self.newton(nominal, bounds);
         let mut residual = self.violation(&selected);
-        if residual > 1e-8 {
+        if residual > EQUATION {
             let midpoint: Vec<_> = bounds
                 .iter()
                 .map(|b| b.min + (b.max - b.min) / 2.)
@@ -373,7 +374,7 @@ impl StationResponse<'_> {
             }
         }
         // A single unit permits a bracketed fallback even at a flat slope.
-        if residual > 1e-8 && bounds.len() == 1 {
+        if residual > EQUATION && bounds.len() == 1 {
             let (mut a, mut b) = (bounds[0].min, bounds[0].max);
             let mut fa = self.residual(&[a])[0];
             let fb = self.residual(&[b])[0];
@@ -386,7 +387,7 @@ impl StationResponse<'_> {
                         selected[0] = q;
                         residual = next;
                     }
-                    if residual <= 1e-10 || q == a || q == b || !r.is_finite() {
+                    if residual <= ROUNDING || q == a || q == b || !r.is_finite() {
                         break;
                     }
                     if r.signum() == fa.signum() {
@@ -414,7 +415,7 @@ impl StationResponse<'_> {
         for _ in 0..60 {
             let residual = self.residual(&q);
             let merit = norm(&residual);
-            if merit <= 1e-22 || !merit.is_finite() {
+            if merit <= ROUNDING * ROUNDING || !merit.is_finite() {
                 break;
             }
             for (j, &value) in q.iter().enumerate() {
@@ -432,7 +433,7 @@ impl StationResponse<'_> {
                 .clone()
                 .lu()
                 .solve(&rhs)
-                .or_else(|| matrix.clone().svd(true, true).solve(&rhs, 1e-12).ok())
+                .or_else(|| matrix.clone().svd(true, true).solve(&rhs, ROUNDING).ok())
             else {
                 break;
             };

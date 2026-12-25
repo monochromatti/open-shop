@@ -50,34 +50,35 @@ A solve that runs out of time before it has a result returns `Error::TimeLimit`.
 returns `Error::GapNotReached` with the verified value and upper bound when
 the bound is too loose. `Error::NoSolution` means a search ended without a
 verified candidate, and `Error::Numerical` a singular or nonfinite evaluation.
-`solver_status` reports how the nonlinear dispatch stopped (`feasible`, `optimal`,
+`solver_status` reports how the nonlinear dispatch stopped (`optimal`,
 `acceptable`, `stalled`, `iteration_limit`, `local_infeasibility`, `time_limit` or
-`evaluation_error`). A feasibility solve can stop at the first feasible
-point. Its `feasible` status says nothing about income optimality. An
-`acceptable` stop indicates negligible progress and leaves stationarity
-unverified. A `stalled` search exhausted its trust-region attempts or
-reached the radius limit at a feasible point. Only `optimal` and
-`acceptable` return true from `SolverStatus::converged()`. Check
+`evaluation_error`). An `acceptable` stop means that no small change raises
+income by more than the accuracy asked for, or that the solve only returned
+to its limits. It leaves stationarity unverified. At a `stalled` point within
+the limits no step of any length helped. Only `optimal` and `acceptable`
+return true from `SolverStatus::converged()`. Check
 physical validation separately.
 
 `solve_report` returns the same schedule in `report.schedule`, with
 `first_verified`, the time at which a step first produced a schedule that
 passed reconstruction and finer replay, and `elapsed`. Both start after case
 preparation. `report.events` lists each finished step with its elapsed time:
-`WarmStart`, `InitialPlan` (water plan), `Proposal` (SCIP allowance, solve
-time, termination, solution count, revenue estimate and dual
-bound), `Dispatch` and `Refinement`. A step without a schedule carries `None`;
-otherwise a `Trial` gives `verified`, objective, iterations and
-`solver_status`. The estimate and dual bound describe the proposal model. Use the
-verified schedule for income and the case-wide bound for a numerical gap.
+`WarmStart`, `InitialPlan` (water plan), `Dispatch` and `Refinement`. A step
+without a schedule carries `None`; otherwise a `Trial` gives `verified`,
+objective, iterations and `solver_status`. Use the verified schedule for
+income and the case-wide bound for a numerical gap.
 The JSON example prints these steps and a
 `solve first_verified=… elapsed=… objective=…` line to standard error.
 
 A single `solve` call chooses commitments, restores hydraulic feasibility and
-refines income. Without a saved or initial water plan, the solver starts from
-the full-grid relaxation whenever withdrawals determine the gate settings.
-Otherwise it solves for gate choices using the linearized hydraulic equations.
-The solver retains verified schedules while exploring other commitments.
+refines income. One search tree covers unit states, listed gate positions
+and river operating states. Its relaxation conserves energy through
+reservoirs, tunnels and units, so it accounts for friction and falling
+levels. Nonlinear dispatch and replay value several complete plans at once, one
+on each processor besides the one that searches. A saved schedule sets the
+value to exceed.
+The search stops at a gap of `time_accuracy.relative_objective`, since time
+steps resolve income no further.
 There is no need to call `refine` separately. That method is for studies
 where the supplied discrete decisions must remain fixed.
 
@@ -197,8 +198,8 @@ A feasible plan can still have profitable changes to its continuous controls.
 The stationarity residual measures first-order improvement in scaled
 dispatch coordinates. A nearly binding limit can hide profitable movement
 if its multiplier is large. The complementarity residual sums the absolute
-products of the multipliers and the original slacks, in thousands of
-currency units. If either residual exceeds `options.tolerance`, `prices()`
+products of the multipliers and the original slacks, relative to the most
+that the largest machine earns in one interval. If either residual exceeds `options.tolerance`, `prices()`
 returns `None` and directional queries fail. Each directional solve also
 checks its own stationarity and complementary slackness.
 
@@ -227,16 +228,14 @@ partitions. With a verified plan and finite variable bounds, PIQP first
 prices the continuous relaxation of the linear master. OpenSHOP recomputes
 an upper bound from those row prices, including the contribution from
 any residual in the dual equations. SCIP can tighten this bound within
-the remaining allowance. The fractional solution never supplies controls.
-Model construction and individual solver calls can overrun the allowance.
+the remaining allowance. Model construction and individual solver calls can overrun the allowance.
 `BoundScope::ScheduleUnitCommitment` fixes the supplied unit states; both scopes
 enforce case prescriptions. The report gives the reconstructed value, best
 available numerical upper bound, and absolute and relative gaps.
 `coupled_upper_bound` is the nonlinear-pass bound when available.
 
 The bound applies to that finite model, not another time grid or the
-continuous-time problem. The linear commitment proposal is not a bound.
-`improve_with_bound(&schedule, scope, &options)` also attempts local dispatch
+continuous-time problem. `improve_with_bound(&schedule, scope, &options)` also attempts local dispatch
 from the global search's discrete decisions and keeps a verified improvement.
 
 To require a numerical gap before saving a plan, give the search and
@@ -265,9 +264,8 @@ without saving anything. Match on `report.outcome`.
   bound, even when `result.bound.relative_gap` exceeds the requested target.
   Verification concerns the physical schedule. Check the gap separately.
 - `BoundedOutcome::Unverified` gives the upper bound and its hydraulic grid
-  and transport resolution. If `controls_available` is true, the relaxation
-  supplied commands but no schedule passed verification within the search.
-  Neither outcome of this flag proves infeasibility.
+  and transport resolution. No schedule passed verification within the
+  search. This does not prove infeasibility.
 
 If an optional tightening pass times out before finding a finite dual bound,
 the search retains its earlier upper bound on the same grid. A change in
@@ -280,22 +278,29 @@ model construction and any later bound tightening. `water_planning` measures
 candidate construction and local replay for affine outfall networks.
 `reconstruction` and `replay` measure common-grid preparation and verification,
 and `dispatch` measures adaptive continuous recovery including its own checks.
+Several plans are checked and dispatched at once beside the search, so these
+three times are sums over plans and can exceed `timings.elapsed`.
 
 The case-wide bound keeps all operating intervals. It rechecks an existing
 plan on the common grid. For affine outfall networks the cold search first
 looks for water plans with blocks of shared outfall commands. The solver chooses
 these commands without historical targets, then releases the shared-command
 constraints as time permits. Only plans that pass reconstruction and finer
-replay can be used with a bound. Without a verified water plan, branch and
-bound can still supply initial decisions. The compact model can recover
-controlled river openings from net withdrawals.
-Selectable tunnel positions and variable gates with nonlinear outlet laws
-require the spatial model to determine their commands.
+replay can be used with a bound.
 
-If the relaxed controls fail verification and time remains, continuous
-dispatch can restore feasibility and then optimize revenue with those discrete
-decisions. The upper bound still covers all permitted commitments. A failure
-to find a plan within the allowance does not establish infeasibility.
+A bound holds only for the time steps on which it was computed, and a plan can
+need finer steps than the case. Without a plan, the search therefore first finds
+one verified schedule, within half of the allowance. Its time steps become the
+common grid for the search and the bound.
+
+One search tree decides unit states, listed gate positions and river
+operating states, and dispatches each plan it finds. An existing plan sets
+the value to exceed. Adjustable gates need no decision of their own: the
+search chooses their discharge, and the opening follows from the discharge
+and the levels. Dispatch then optimizes the opening held in each interval.
+
+The upper bound covers all permitted commitments, whichever plans were tried. A
+failure to find a plan within the allowance does not establish infeasibility.
 
 The gap is numerical and applies only to the finite common grid.
 A loose upper bound alone says little about actual lost revenue.
@@ -779,7 +784,7 @@ ramps must finish within the horizon. `Object::FlowRequirement(name)` accepts
 time-dependent `FlowMin`, `FlowMax` and `Inflow` inputs.
 
 Preparation integrates interval overlaps into sparse linear equations. The same
-rows constrain commitment proposals and nonlinear dispatch. Results expose
+rows constrain the commitment search and nonlinear dispatch. Results expose
 `observed_flow` and `observed_volume` in requirement order; the latter includes
 the previously counted water at its initial vertex.
 

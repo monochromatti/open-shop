@@ -14,7 +14,6 @@ fn verified_objectives(report: &SolveReport) -> Vec<f64> {
             | SearchStep::InitialPlan(trial)
             | SearchStep::Dispatch(trial)
             | SearchStep::Refinement(trial) => trial.filter(|t| t.verified).map(|t| t.objective),
-            SearchStep::Proposal { .. } => None,
         })
         .collect()
 }
@@ -65,7 +64,7 @@ fn cold_and_warm_reports_time_the_returned_verified_schedule() {
     assert!(
         cold.events
             .iter()
-            .any(|e| matches!(e.step, SearchStep::Proposal { .. })),
+            .any(|e| matches!(e.step, SearchStep::Dispatch(Some(_)))),
         "{:#?}",
         cold.events
     );
@@ -92,6 +91,7 @@ fn ordinary_solve_refines_the_first_verified_water_plan() {
     // refinement still strictly improves revenue with those same turbines running.
     assert!(report.schedule.objective > first);
     assert!(report.events.iter().any(|e| matches!(
-        e.step, SearchStep::Refinement(Some(t)) if t.verified && t.objective > first
+        e.step, SearchStep::Dispatch(Some(t)) | SearchStep::Refinement(Some(t))
+            if t.verified && t.objective > first
     )));
 }

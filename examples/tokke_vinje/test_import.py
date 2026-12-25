@@ -164,6 +164,16 @@ class RuleTests(unittest.TestCase):
                 )
 
 
+    def test_rising_river_cost_becomes_parallel_parts(self):
+        curve = {"flow_cost_curve": {"x": [0, 40, 100, 200, 400], "y": [1, 65, 239, 590, 590]}}
+        self.assertEqual(IMPORTER.river_flow_steps(curve, 1000.0),
+                         [(40, 1.0), (60, 65.0), (100, 239.0)])
+        self.assertEqual(IMPORTER.river_flow_steps({"flow_cost_const": 10}, 8.0), [(8.0, 10.0)])
+        curve["flow_cost_curve"]["y"][1] = 0
+        with self.assertRaises(ValueError):
+            IMPORTER.river_flow_steps(curve, 1000.0)
+
+
 class ExternalInputTests(unittest.TestCase):
     def test_real_initial_states_and_seasonal_crossing(self):
         if SOURCE is None:
@@ -173,11 +183,11 @@ class ExternalInputTests(unittest.TestCase):
             with self.subTest(start=start):
                 at = IMPORTER.timestamp(start)
                 levels, _ = IMPORTER.level_samples(SOURCE, at)
-                prices, inflows, _, terminal = IMPORTER.historical_inputs(
+                prices, inflows, _ = IMPORTER.historical_inputs(
                     SOURCE, at, hours
                 )
                 case, _ = IMPORTER.compile_case(
-                    data, params, levels, prices, inflows, terminal, hours, SOURCE
+                    data, params, levels, prices, inflows, hours, SOURCE
                 )
                 before = copy.deepcopy(case)
                 coverage = IMPORTER.apply_operating_rules(
@@ -188,6 +198,13 @@ class ExternalInputTests(unittest.TestCase):
                 self.assertNotIn("flow_requirements", case)
                 self.assertEqual(len(case["generators"]), 14)
                 self.assertEqual(len(case["reservoirs"]), 17)
+                # Holding water in Bandak earns only what Hogga can produce.
+                price = sum(prices[hours:hours + 168]) / 168
+                self.assertAlmostEqual(case["reservoirs"][
+                    [r["name"] for r in case["reservoirs"]].index("Bandak")
+                ]["water_value"], 28.0 * price)
+                for r in case["reservoirs"]:
+                    self.assertLessEqual(r["regulated_max"], r["vmax"])
                 bandak = next(r for r in case["reservoirs"] if r["name"] == "Bandak")
                 self.assertEqual(bandak["inflow"], inflows["Bandak"][0])
                 bandak_inflow = next(z for z in case["operations"] if

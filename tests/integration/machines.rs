@@ -316,7 +316,7 @@ fn an_electrical_efficiency_table_needs_only_the_on_state_power_range() {
     assert!((s.unit_power[0][1] - 10.).abs() < 1e-5);
     let flow = 10. / 0.95 / (0.00981 * 100. * 0.9);
     assert!((s.unit_flow[0][1] - flow).abs() < 1e-5);
-    assert!((s.storage[0][2] - 5e5 + 3600. * flow).abs() < 1e-3);
+    assert!((s.storage[0][2] - 5e5 + 3600. * s.unit_flow[0][1]).abs() < 1e-6);
     let (fine, error) = problem
         .validate_replay(&s, &TimeAccuracy::default())
         .unwrap();

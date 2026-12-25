@@ -50,14 +50,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Err("verified schedule outside requested gap".into());
             }
         }
-        BoundedOutcome::Unverified {
-            upper_bound,
-            controls_available,
-            ..
-        } => {
-            println!(
-                "objective=none upper={upper_bound:.2} gap=none controls_available={controls_available} {timing}"
-            );
+        BoundedOutcome::Unverified { upper_bound, .. } => {
+            println!("objective=none upper={upper_bound:.2} gap=none {timing}");
             return Err("no verified schedule".into());
         }
     }

@@ -2,6 +2,7 @@
 
 use super::{ReserveCapacity, response_allowance};
 use crate::PreparedProblem;
+use crate::numerics::accuracy::EQUATION;
 use crate::{Attribute, Error, Object};
 use oximo::{expr::VarId, prelude::*};
 
@@ -17,6 +18,10 @@ pub(crate) struct ReserveVariables<'a> {
 impl<'a> ReserveVariables<'a> {
     pub fn total(&self, direction: usize, unit: usize, interval: usize) -> Expr<'a> {
         self.total[direction][unit][interval]
+    }
+
+    pub fn columns(&self) -> &CapacityIds {
+        &self.ids
     }
 
     pub fn ids(self) -> CapacityIds {
@@ -35,7 +40,7 @@ pub(crate) fn read_capacity(ids: &CapacityIds, value: impl Fn(VarId) -> f64) -> 
                         row.iter()
                             .map(|id| {
                                 let value = value(*id);
-                                if (-1e-8..0.).contains(&value) {
+                                if (-EQUATION..0.).contains(&value) {
                                     0.
                                 } else {
                                     value
@@ -351,21 +356,19 @@ pub(crate) fn constrain_hydraulics<'a>(
                     // With no discharge-dependent loss, activation has the
                     // same head as the nominal machine on these node heads.
                     let h: Expr<'_> = if let Some(h) = head_variable {
-                        let tail = tail.map_or(zero, |v| (v * 100.).into());
+                        let tail = tail.map_or(zero, |v| v.into());
                         let net = gross - tail - flow.square() * unit.loss_factor;
-                        model.set_bounds(h, unit.head.min / 100., unit.head.max / 100.)?;
-                        model.set_initial(
-                            h,
-                            (unit.head.min + (unit.head.max - unit.head.min) / 2.) / 100.,
-                        )?;
-                        constraint!(model, h == net / 100.);
-                        (h * 100.).into()
+                        model.set_bounds(h, unit.head.min, unit.head.max)?;
+                        model
+                            .set_initial(h, unit.head.min + (unit.head.max - unit.head.min) / 2.)?;
+                        constraint!(model, h == net);
+                        h.into()
                     } else {
                         nominal_head[g][t]
                     };
                     constraint!(model, delta / scale >= 0.);
                     if unit.head.min < 0. {
-                        constraint!(model, q * h / 100. >= 0.);
+                        constraint!(model, q * h >= 0.);
                     }
                     if let Some(max) = response_allowance(
                         case,
@@ -414,10 +417,8 @@ pub(crate) fn constrain_hydraulics<'a>(
                 if let (Some(curve), Some(tail)) = (&tail_curve, tail) {
                     // Activation changes the aggregate discharge, not the
                     // scheduled receiving level.
-                    let values = curve.curves().iter().flat_map(|c| c.values());
-                    let low = values.clone().copied().fold(f64::INFINITY, f64::min);
-                    let high = values.copied().fold(f64::NEG_INFINITY, f64::max);
-                    model.set_bounds(tail, low / 100., high / 100.)?;
+                    let range = curve.range(0., limits.flow.max);
+                    model.set_bounds(tail, range.min, range.max)?;
                     let receiving = head[target][layout.node(target).cell_at(mesh.grid[t])];
                     laws.push(Equation {
                         linear: linear_form(model, (-tail).into())?,
@@ -428,7 +429,7 @@ pub(crate) fn constrain_hydraulics<'a>(
                                 linear_form(model, receiving)?,
                                 Default::default(),
                             ],
-                            weight: 1. / 100.,
+                            weight: 1.,
                         }],
                         bounds: Bounds::new(0., 0.),
                     });

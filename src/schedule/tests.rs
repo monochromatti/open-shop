@@ -139,7 +139,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
     let problem = base
         .on_layout_before(mesh, layout, 1, Deadline::default())
         .unwrap();
-    let discrete = crate::optimization::proposal::DiscreteControls {
+    let discrete = crate::optimization::start::DiscreteControls {
         unit_on: vec![vec![true]],
         gate_position: vec![vec![0]],
         river_on: vec![],
@@ -152,13 +152,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         Deadline::default(),
     )
     .unwrap();
-    let result = nlp::solve(
-        dispatch.problem,
-        &SolveOptions::default(),
-        nlp::Termination::Optimality,
-        None,
-    )
-    .unwrap();
+    let result = nlp::solve(dispatch.problem, &SolveOptions::default(), 0., None).unwrap();
     let variables = dispatch.variables;
     let returned = variables
         .reconstruct(&problem, &discrete, &result.x, 1e-7, Deadline::default())
@@ -229,7 +223,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
             discrete,
             None,
             &SolveOptions::default(),
-            nlp::Termination::Optimality,
+            0.,
             Deadline::default(),
         )
         .unwrap();
@@ -380,17 +374,17 @@ fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
         })
         .unwrap();
     assert!(!start.validation.feasible);
-    let proposal = crate::optimization::proposal::Proposal::from_schedule(&fine, &start).unwrap();
+    let point = crate::optimization::start::StartingPoint::from_schedule(&fine, &start).unwrap();
     let (result, _) = fine
         .dispatch_on_points(
-            proposal.controls.clone(),
-            Some(&proposal),
+            point.controls.clone(),
+            Some(&point),
             &fine.operating_points,
             &SolveOptions {
                 time_limit: 3.,
                 ..Default::default()
             },
-            nlp::Termination::Optimality,
+            0.,
             Deadline::default(),
         )
         .unwrap();
@@ -1515,6 +1509,49 @@ fn delayed_forebay_case() -> ScheduleCase {
     case
 }
 
+/// The income that dispatch reaches does not depend on its start, even if the
+/// simulated volume of a small pond is far beyond its limits there.
+#[test]
+fn dispatch_reaches_the_same_income_from_flows_that_a_pond_cannot_hold() {
+    let hours = 24;
+    let mut case = delayed_forebay_case();
+    case.grid = (0..=hours).map(f64::from).collect();
+    case.prices = (0..hours).map(|t| 40. + f64::from(t % 24)).collect();
+    for on in case.commitment.values_mut() {
+        *on = vec![true; hours as usize];
+    }
+    for reservoir in &mut case.system.reservoirs {
+        reservoir.water_value = 0.;
+    }
+    let problem = PreparedProblem::new(&case).unwrap();
+    let flows = case.system.units[0].flow;
+    let income = [
+        [flows.max, flows.min],
+        [flows.min, flows.max],
+        [flows.max; 2],
+    ]
+    .map(|start| {
+        let controls = crate::Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![vec![true; hours as usize]; 2],
+            unit_flow: start.map(|q| vec![q; hours as usize]).to_vec(),
+            river_opening: vec![vec![0.; hours as usize]],
+            tunnel_opening: vec![],
+        };
+        let options = SolveOptions {
+            time_limit: 20.,
+            ..Default::default()
+        };
+        let result = problem.refine(&controls, &options).unwrap();
+        assert!(result.validation.feasible, "{:?}", result.validation);
+        result.objective
+    });
+    for other in &income[1..] {
+        assert!((other - income[0]).abs() < 1e-3 * income[0], "{income:?}");
+    }
+}
+
 #[test]
 fn dispersed_forebay_integrates_polynomial_head_without_hydraulic_subdivision() {
     let mut case = delayed_forebay_case();
@@ -2059,7 +2096,13 @@ fn full_grid_recovers_one_profitable_hour_with_limited_water() {
 
 #[test]
 fn unmet_case_gap_does_not_install_an_uncertified_plan() {
-    let case = reservoir_case();
+    // Drawdown lowers the income of later hours. The energy bound approaches
+    // this nonlinear loss but does not reach it.
+    let mut case = reservoir_case();
+    case.grid = vec![0., 1., 2., 3.];
+    case.prices = vec![90., 120., 100.];
+    case.commitment.clear();
+    case.system.reservoirs[0].initial_storage = 1.1e6;
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions {
         time_limit: 2.,
@@ -2071,7 +2114,6 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
             Err(Error::Input(_))
         ));
     }
-    // The numerical safety margin on the upper bound prevents zero gap.
     let report = problem.bounded_report(&options, 0.).unwrap();
     let BoundedOutcome::Verified(candidate) = report.outcome else {
         panic!("expected a replayed candidate outside the target");
@@ -2273,17 +2315,18 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             Search::Tighten(schedule, bound.upper_bound),
             Duration::ZERO,
             0.,
+            &|_| None,
         )
         .unwrap();
     assert_eq!(interrupted.upper_bound, bound.upper_bound);
     assert!(interrupted.coupled_upper_bound.is_none());
-    assert!(interrupted.controls.is_none());
     // A first pass has no prior dual, even with a verified primal schedule.
     assert!(matches!(
         problem.solve_relaxation(
             Search::Bound(schedule, BoundScope::Case),
             Duration::ZERO,
             0.,
+            &|_| None,
         ),
         Err(Error::TimeLimit)
     ));

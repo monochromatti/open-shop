@@ -17,16 +17,23 @@ def schedule_case(case):
             initial_storage=r["v0"] * volume,
             level=dict(kind="table", x=[x * volume for x in r["level_curve"]["x"]],
                        y=r["level_curve"]["y"]),
-            water_value=r["water_value"] / volume,
         )
         for r in case["reservoirs"]
     ]
+    # Water up to the highest regulated level keeps its value. Water above the
+    # spillway crest cannot be held, so the second cut stops the income there.
+    terminal_values = []
+    for r in case["reservoirs"]:
+        full = r["water_value"] * r["regulated_max"]
+        terminal_values.append(dict(name=r["name"], slices=[dict(cuts=[
+            dict(rhs=0.0, storage={r["name"]: dict(value_per_mm3=r["water_value"])}),
+            dict(rhs=full, storage={r["name"]: dict(value_per_mm3=0.0)}),
+        ])]))
     plants = [
         dict(
             name=p["name"], source=p["source"], target=p["target"],
             power_max=p["pmax"], outlet_head_floor=p["outlet_head_floor"],
             discharge_river=p.get("discharge_river"),
-            operation=dict(power_ramp=dict(up=p["ramp"], down=p["ramp"])),
         )
         for p in case["plants"]
     ]
@@ -78,8 +85,8 @@ def schedule_case(case):
             target=merge_nodes.get(r["target"], r["target"]), capacity=r["capacity"],
             inflow=r.get("inflow", 0.0), law=discharge_law, gate=gate,
             transport=dict(kind="fixed", delay=r["deterministic_delay"]),
-            water_value=r["water_value"] / volume, history_grid=r["history_grid"],
-            history_release=r["history_release"],
+            water_value=r["water_value"] / volume,
+            operation=dict(flow_cost=r.get("flow_cost", 0.0)),
         ))
 
     reservoir_names = {r["name"] for r in reservoirs}
@@ -95,7 +102,7 @@ def schedule_case(case):
                 values = [value * volume for value in values]
             elif attribute != "inflow":
                 raise ValueError(f"{name}: unsupported reservoir attribute {attribute}")
-        elif name in river_names and attribute in {"inflow", "gate_max", "min_release"}:
+        elif name in river_names and attribute in {"inflow", "min_release"}:
             kind = "river"
         else:
             raise ValueError(f"{name}: unsupported operating attribute {attribute}")
@@ -113,4 +120,5 @@ def schedule_case(case):
                           opening=t["opening"]) for t in case["tunnels"]],
         ),
         grid=grid, prices=case["prices"], operations=operations,
+        terminal_values=terminal_values,
     )

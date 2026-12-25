@@ -16,14 +16,15 @@ use crate::{
 use std::{borrow::Cow, sync::Arc};
 
 /// Inputs resolved on the operating grid. All hydraulic meshes share these data.
+#[derive(Clone)]
 pub(crate) struct PreparedCase<'a> {
-    case: Cow<'a, ScheduleCase>,
-    pub topology: Topology,
+    case: Arc<Cow<'a, ScheduleCase>>,
+    pub topology: Arc<Topology>,
     pub operating: OperatingData,
-    pub interlocks: GateInterlocks,
-    pub soft_limits: SoftLimits,
-    pub reserves: ReserveData,
-    pub terminal: crate::terminal::TerminalValues,
+    pub interlocks: Arc<GateInterlocks>,
+    pub soft_limits: Arc<SoftLimits>,
+    pub reserves: Arc<ReserveData>,
+    pub terminal: Arc<crate::terminal::TerminalValues>,
 }
 
 /// One finite-dimensional model. No saved-plan or solver state.
@@ -67,13 +68,13 @@ impl<'a> PreparedProblem<'a> {
         let interlocks = GateInterlocks::new(&case, &topology)?;
         Self::discretize(
             Arc::new(PreparedCase {
-                case,
-                topology,
+                case: Arc::new(case),
+                topology: Arc::new(topology),
                 operating,
-                interlocks,
-                soft_limits,
-                reserves,
-                terminal,
+                interlocks: Arc::new(interlocks),
+                soft_limits: Arc::new(soft_limits),
+                reserves: Arc::new(reserves),
+                terminal: Arc::new(terminal),
             }),
             mesh,
             layout,
@@ -146,6 +147,19 @@ impl<'a> PreparedProblem<'a> {
             mesh,
             layout,
             transport_substeps,
+            deadline,
+        )
+    }
+
+    /// The same time steps with other operating limits.
+    pub fn with_limits(&self, operating: OperatingData, deadline: Deadline) -> Result<Self, Error> {
+        let mut data = PreparedCase::clone(&self.data);
+        data.operating = operating;
+        Self::discretize(
+            Arc::new(data),
+            self.mesh.clone(),
+            self.layout.clone(),
+            self.routing.transport_substeps,
             deadline,
         )
     }

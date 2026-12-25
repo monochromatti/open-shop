@@ -11,6 +11,7 @@ include = ["/build.rs", "/src/**", "/tests/**", "/examples/*.rs", "/examples/dat
 
 [dependencies]
 oximo = { version = "0.8", default-features = false, features = ["scip-system"] }
+rustc-hash = "2"
 pounce-nl = "=0.17.0"
 pounce-nlp = "=0.17.0"
 num-dual = { version = "0.16", default-features = false, features = ["nalgebra"] }

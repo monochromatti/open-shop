@@ -3,8 +3,13 @@
 //! The differences are numerical convergence estimates, not rigorous bounds on
 //! continuous-time error. Physical feasibility is checked on the finer replay.
 
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{Error, PreparedProblem, Schedule};
-use crate::{deadline::Deadline, numerics::time_grid::bisect};
+use crate::{
+    deadline::Deadline,
+    numerics::time_grid::bisect,
+    operation::points::{OperatingPoints, OperatingRanges},
+};
 use serde::{Deserialize, Serialize};
 
 pub(super) enum ReplayMode {
@@ -184,8 +189,15 @@ pub(crate) struct TimeRefinement {
     pub transport_defect: f64,
     /// Storage extrema and head interpolation defects not resolved by the mesh.
     pub events: Vec<(usize, f64)>,
+    /// Head-dependent ranges on the finer steps, if that trajectory exceeds a limit.
+    pub ranges: Option<OperatingRanges>,
 }
 impl TimeRefinement {
+    /// The trajectory changes by less than its accuracy on finer steps, and
+    /// no storage extremum lies between them.
+    pub fn resolved(&self) -> bool {
+        self.hydraulic_defect <= 1. && self.transport_defect <= 1. && self.events.is_empty()
+    }
     pub fn event_grids(
         &self,
         layout: &crate::model::time_layout::HydraulicLayout,
@@ -256,10 +268,10 @@ impl PreparedProblem<'_> {
                 let upper = (cell.maximum.1 - bounds.max).max(0.) / scale;
                 excess = excess.max(lower).max(upper);
                 // A violated interior extremum is a natural new integration vertex.
-                if lower > 1e-7 {
+                if lower > PHYSICAL {
                     events.push((r, cell.minimum.0));
                 }
-                if upper > 1e-7 {
+                if upper > PHYSICAL {
                     events.push((r, cell.maximum.0));
                 }
             }
@@ -318,7 +330,7 @@ impl PreparedProblem<'_> {
         }
         // A bound excursion is a physical defect, even when its magnitude
         // is small relative to the discretization tolerances.
-        error.normalized_max = error.normalized_max.max(excess / 1e-7);
+        error.normalized_max = error.normalized_max.max(excess / PHYSICAL);
         Ok(excess)
     }
 }
@@ -451,23 +463,31 @@ impl PreparedProblem<'_> {
                     .iter()
                     .map(|r| r.storage.max.abs().max(r.storage.min.abs()))
                     .fold(0., f64::max);
-                4. * f64::EPSILON * volume / (3600. * super::trajectory::RECONSTRUCTION_TOLERANCE)
+                4. * f64::EPSILON * volume / (3600. * PHYSICAL)
             };
-            let events = refinement.event_grids(&self.layout, &old, minimum_spacing);
-            if events != old {
-                events
-            } else if refinement.transport_defect > 1. {
+            // Each defect has its own remedy. Apply all in one round, because
+            // a new partition can require another dispatch.
+            let mut next = refinement.event_grids(&self.layout, &old, minimum_spacing);
+            let resolved = next == old && refinement.transport_defect <= 1.;
+            if refinement.transport_defect > 1. {
                 substeps = refine_transport(substeps)?;
-                old.clone()
-            } else {
-                self.refined_components(
+            }
+            if refinement.hydraulic_defect > 1. || resolved {
+                let split = self.refined_components(
                     coarse,
                     fine,
                     accuracy,
                     refinement.hydraulic_defect,
                     deadline,
-                )?
+                )?;
+                for (grid, split) in next.iter_mut().zip(split) {
+                    grid.extend(split);
+                    grid.sort_unstable_by(f64::total_cmp);
+                    // An event close to a new vertex is already resolved.
+                    grid.dedup_by(|b, a| *b - *a <= minimum_spacing);
+                }
             }
+            next
         } else {
             old.iter().map(|g| bisect(g)).collect()
         };
@@ -686,6 +706,7 @@ impl PreparedProblem<'_> {
             hydraulic_defect: error.normalized_max,
             transport_defect: 0.,
             events: Vec::new(),
+            ranges: None,
         };
         if self.routing.has_projection {
             // First compare hydraulic partitions at the original projection.
@@ -727,7 +748,7 @@ impl PreparedProblem<'_> {
                 deadline,
             )?;
             replay.validation.operating_limits = replay.validation.operating_limits.max(excess);
-            replay.validation.feasible &= excess <= 1e-7;
+            replay.validation.feasible &= excess <= PHYSICAL;
             coarse.as_ref().unwrap_or(self).storage_path_error(
                 schedule,
                 accuracy,
@@ -735,6 +756,10 @@ impl PreparedProblem<'_> {
                 &mut refinement.events,
                 deadline,
             )?;
+        }
+        if !replay.validation.feasible {
+            let ranges = OperatingPoints::operating_ranges(&problem, &replay, deadline)?;
+            refinement.ranges = Some(ranges);
         }
         deadline.check()?;
         Ok((replay, error, refinement))

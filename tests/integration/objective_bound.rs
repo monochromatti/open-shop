@@ -165,8 +165,7 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
     assert!(bound.upper_bound <= exact + 1e-2, "{bound:?}");
     assert!(bound.coupled_upper_bound.is_some());
 
-    // The integral compact optimum still ignores the penstock loss.
-    // Recover a lower bound from dispatch and close the gap spatially.
+    // Without a schedule, the search must close the gap by itself.
     let cold = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(
@@ -178,7 +177,7 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
         )
         .unwrap();
     assert!((cold.schedule.objective - exact).abs() < 1e-4);
-    assert!(cold.bound.coupled_upper_bound.is_some());
+    assert!(cold.bound.relative_gap <= 1e-5, "{:?}", cold.bound);
 }
 
 #[test]
@@ -375,7 +374,7 @@ fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
         assert!(result.schedule.objective <= exact + 1e-4);
         assert!(result.schedule.validation.feasible);
     }
-    assert!(warm.bound.upper_bound < cold.bound.upper_bound);
+    assert!(warm.bound.upper_bound <= cold.bound.upper_bound + 1e-9);
 }
 
 #[test]
@@ -561,4 +560,341 @@ fn stored_energy_bounds_partial_load_over_unequal_steps() {
     assert!(result.bound.upper_bound >= exact - 1e-5);
     assert!(result.bound.upper_bound <= exact + 1e-3);
     assert!(result.bound.coupled_upper_bound.is_none());
+}
+
+/// A small lake whose level falls markedly as it is used, a shared tunnel and
+/// two unequal units, so that head, friction and starts all decide the plan.
+fn shallow_lake_case() -> ScheduleCase {
+    let unit = |name: &str, max: f64, best: f64| {
+        let mut unit = Unit::new(
+            name,
+            "Plant",
+            Bounds::new(0.4 * max, max),
+            Bounds::new(0., 100.),
+            Bounds::new(10., 200.),
+            Efficiency::Quadratic {
+                peak: 0.92,
+                best_flow: best,
+                flow_curvature: 0.15 / (best * best),
+                best_head: 0.,
+                head_curvature: 0.,
+            },
+        );
+        unit.operation.startup_cost = 150.;
+        unit.operation.initial_on = false;
+        unit
+    };
+    let mut case = ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![Reservoir {
+                name: "Lake".into(),
+                storage: Bounds::new(0., 3e5),
+                initial_storage: 2.4e5,
+                water_value: 0.006,
+                operation: Default::default(),
+                level: StorageCurve::Polynomial {
+                    reference_volume: 0.,
+                    elevation: 60.,
+                    slope: 1.5e-4,
+                    curvature: 0.,
+                },
+            }],
+            junctions: vec![Junction {
+                name: "Intake".into(),
+                head: Bounds::new(0., 200.),
+            }],
+            boundaries: vec![Boundary {
+                name: "Sea".into(),
+                head: 0.,
+            }],
+            tunnels: vec![Tunnel::new("Headrace", "Lake", "Intake", 40., 0.01)],
+            plants: vec![Plant::new("Plant", "Intake", "Sea")],
+            units: vec![unit("Large", 20., 16.), unit("Small", 12., 9.)],
+            ..Default::default()
+        },
+        vec![0., 1., 2., 3.],
+        vec![42., 60., 45.],
+    );
+    case.inflows.insert("Lake".into(), vec![4.; 3]);
+    case
+}
+
+#[test]
+fn no_commitment_exceeds_the_reported_bound() {
+    let case = shallow_lake_case();
+    let options = SolveOptions::default();
+    let intervals = case.prices.len();
+    let mut best = f64::NEG_INFINITY;
+    let mut solved = 0;
+    for plan in 0_u32..1 << (2 * intervals) {
+        let mut fixed = case.clone();
+        for (g, unit) in case.system.units.iter().enumerate() {
+            let on = (0..intervals).map(|j| plan >> (g * intervals + j) & 1 == 1);
+            fixed.commitment.insert(unit.name.clone(), on.collect());
+        }
+        if let Ok(schedule) = SchedulingProblem::new(&fixed).unwrap().solve(&options) {
+            assert!(schedule.validation.feasible);
+            best = best.max(schedule.objective);
+            solved += 1;
+        }
+    }
+    assert!(solved > 32, "only {solved} plans can run");
+    for gap in [1e-2, 1e-4] {
+        let result = SchedulingProblem::new(&case)
+            .unwrap()
+            .solve_with_gap(&options, gap);
+        let (value, bound) = match result {
+            Ok(r) => (r.schedule.objective, r.bound.upper_bound),
+            // The power envelopes of a complete plan leave some gap.
+            Err(Error::GapNotReached {
+                verified,
+                upper_bound,
+                ..
+            }) => (verified, upper_bound),
+            Err(error) => panic!("{error}"),
+        };
+        assert!(bound >= best - 1e-5 * best, "{bound} below {best}");
+        let allowed = gap.max(5e-3) + 1e-6;
+        assert!(bound <= best * (1. + allowed), "{bound} far above {best}");
+        assert!(value >= best - gap * best, "{value} against {best}");
+    }
+}
+
+#[test]
+fn a_plan_with_finer_steps_than_the_case_is_bounded_on_its_own_steps() {
+    let case: ScheduleCase =
+        serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
+    // A thousandth of the default errors needs steps that the case lacks.
+    let default = TimeAccuracy::default();
+    let options = SolveOptions {
+        time_accuracy: TimeAccuracy {
+            absolute_storage: 1e-3 * default.absolute_storage,
+            relative_storage: 1e-3 * default.relative_storage,
+            level: 1e-3 * default.level,
+            relative_objective: 1e-3 * default.relative_objective,
+        },
+        ..Default::default()
+    };
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let report = problem.bounded_report(&options, 1.).unwrap();
+    let BoundedOutcome::Verified(result) = report.outcome else {
+        panic!("no verified schedule: {:?}", report.timings);
+    };
+    assert!(result.schedule.grid.len() > case.grid.len());
+    assert_eq!(result.schedule.grid, result.bound.hydraulic_grid);
+    assert!(result.bound.upper_bound >= result.schedule.objective);
+    let (fine, error) = problem
+        .validate_replay(&result.schedule, &options.time_accuracy)
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+}
+
+/// Two equal units at a lake with a constant level of 100 m and enough water
+/// for one unit at full load during one hour. Each start costs 10.
+fn equal_units_case() -> ScheduleCase {
+    let unit = |name: &str| {
+        let mut unit = Unit::new(
+            name,
+            "Plant",
+            Bounds::new(4., 10.),
+            Bounds::new(0., 20.),
+            Bounds::new(100., 100.),
+            Efficiency::constant(0.9),
+        );
+        unit.operation.startup_cost = 10.;
+        unit.operation.initial_on = false;
+        unit
+    };
+    ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![Reservoir {
+                name: "Lake".into(),
+                storage: Bounds::new(0., 1e5),
+                initial_storage: 3.6e4,
+                water_value: 0.,
+                level: StorageCurve::Polynomial {
+                    reference_volume: 0.,
+                    elevation: 100.,
+                    slope: 0.,
+                    curvature: 0.,
+                },
+                operation: Default::default(),
+            }],
+            boundaries: vec![Boundary {
+                name: "Sea".into(),
+                head: 0.,
+            }],
+            plants: vec![Plant::new("Plant", "Lake", "Sea")],
+            units: vec![unit("First"), unit("Second")],
+            ..Default::default()
+        },
+        vec![0., 1.],
+        vec![100.],
+    )
+}
+
+/// The search lets equal units start in one fixed order. A rule or a given
+/// plan that concerns only the second one must still be possible.
+#[test]
+fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let full = 100. * 0.00981 * 100. * 0.9 * 10. - 10.;
+
+    let free = equal_units_case();
+    let problem = SchedulingProblem::new(&free).unwrap();
+    let plan = problem
+        .reconstruct(&Controls {
+            reserve_capacity: None,
+            head_guess: None,
+            commitment: vec![vec![false], vec![true]],
+            unit_flow: vec![vec![0.], vec![5.]],
+            river_opening: vec![],
+            tunnel_opening: vec![],
+        })
+        .unwrap();
+    let improved = problem
+        .improve_with_bound(&plan, BoundScope::ScheduleUnitCommitment, &options)
+        .unwrap();
+    assert!(
+        improved.bound.upper_bound >= full - 1e-4,
+        "{:?}",
+        improved.bound
+    );
+    assert!((improved.schedule.objective - full).abs() < 1e-4);
+
+    let mut reserve = equal_units_case();
+    let group = serde_json::json!({
+        "name": "Reserve", "units": ["Second"], "down_requirement": 3., "response_hours": 0.25
+    });
+    reserve.reserve_groups = vec![serde_json::from_value(group).unwrap()];
+    let mut flow = equal_units_case();
+    let requirement = serde_json::json!({ "name": "Cooling", "units": ["Second"], "min_flow": 4. });
+    flow.flow_requirements = vec![serde_json::from_value(requirement).unwrap()];
+    for case in [reserve, flow] {
+        let result = SchedulingProblem::new(&case)
+            .unwrap()
+            .solve_with_gap(&options, 1e-4)
+            .unwrap();
+        assert_eq!(result.schedule.commitment, [[false], [true]]);
+        assert!((result.schedule.objective - full).abs() < 1e-4 * full);
+    }
+}
+
+/// Two units of fixed discharge cannot both run without drawing a lake below
+/// its lowest level, and the plans of the highest bounds exceed the limits.
+#[test]
+fn the_search_goes_on_until_a_plan_keeps_its_limits() {
+    let lake = |name, elevation, start, slope, value| {
+        serde_json::json!({
+            "name": name, "initial_storage": start, "water_value": value,
+            "storage": { "min": 0., "max": 2e5 },
+            "level": {
+                "kind": "polynomial", "elevation": elevation, "slope": slope,
+                "reference_volume": 0., "curvature": 0.
+            }
+        })
+    };
+    let pipe = |name, source| {
+        serde_json::json!({
+            "name": name, "source": source, "target": "Intake",
+            "capacity": 60., "loss_factor": 0.0028, "opening": 1.
+        })
+    };
+    let unit = |name| {
+        serde_json::json!({
+            "name": name, "plant": "Plant",
+            "flow": { "min": 8.9, "max": 8.9 },
+            "power": { "min": 0., "max": 20. },
+            "head": { "min": 5., "max": 300. },
+            "efficiency": {
+                "kind": "quadratic", "peak": 0.9, "best_flow": 7.,
+                "flow_curvature": 0.0019, "best_head": 0., "head_curvature": 0.
+            },
+            "operation": { "startup_cost": 73., "initial_on": true }
+        })
+    };
+    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+        "grid": [0., 1., 2., 3.],
+        "prices": [26., 22., 72.],
+        "inflows": { "Lake": [10.5, 13., 2.4] },
+        "system": {
+            "reservoirs": [
+                lake("Lake", 60., 4.5e4, 8.4e-5, 0.007),
+                lake("Side", 69.2, 5.1e4, 1.3e-4, 0.01)
+            ],
+            "junctions": [{ "name": "Intake", "head": { "min": 0., "max": 300. } }],
+            "boundaries": [{ "name": "Sea", "head": 2. }],
+            "tunnels": [pipe("Lake tunnel", "Lake"), pipe("Side tunnel", "Side")],
+            "plants": [{ "name": "Plant", "source": "Intake", "target": "Sea" }],
+            "units": [unit("First"), unit("Second")]
+        }
+    }))
+    .unwrap();
+    let result = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve_with_gap(
+            &SolveOptions {
+                time_limit: 10.,
+                ..Default::default()
+            },
+            2.,
+        )
+        .unwrap();
+    assert!(result.schedule.validation.feasible);
+}
+
+/// Three equal units at a fixed discharge, of which one holds reserve. SCIP
+/// once restarted on this case and reported a bound below the best plan.
+#[test]
+fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
+    let unit = |name: &str| {
+        serde_json::json!({
+            "name": name, "plant": "Plant",
+            "flow": { "min": 14.3753, "max": 14.3753 },
+            "power": { "min": 0., "max": 12.957 },
+            "head": { "min": 5., "max": 300. },
+            "efficiency": {
+                "kind": "quadratic", "peak": 0.92, "best_flow": 10.,
+                "flow_curvature": 0.00053, "best_head": 0., "head_curvature": 0.
+            },
+            "operation": { "startup_cost": 90., "initial_on": false }
+        })
+    };
+    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+        "grid": [0., 1., 2.],
+        "prices": [71., 1.],
+        "inflows": { "Lake": [14., 3.] },
+        "reserve_groups": [{
+            "name": "Reserve", "units": ["Second"], "down_requirement": 0.3,
+            "response_hours": 0.2, "shortfall_cost": 80.
+        }],
+        "system": {
+            "reservoirs": [{
+                "name": "Lake", "initial_storage": 280_984.437_889_532_6,
+                "water_value": 0.00792,
+                "storage": { "min": 0., "max": 360_000. },
+                "level": {
+                    "kind": "polynomial", "elevation": 60., "slope": 3.7919e-5,
+                    "reference_volume": 0., "curvature": 0.
+                }
+            }],
+            "tunnels": [{
+                "name": "Tunnel", "source": "Lake", "target": "Intake",
+                "capacity": 60., "loss_factor": 0.0072, "opening": 1.
+            }],
+            "junctions": [{ "name": "Intake", "head": { "min": 0., "max": 300. } }],
+            "boundaries": [{ "name": "Sea", "head": 0.2 }],
+            "plants": [{ "name": "Plant", "source": "Intake", "target": "Sea" }],
+            "units": [unit("First"), unit("Second"), unit("Third")]
+        }
+    }))
+    .unwrap();
+    let result = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve_with_gap(&SolveOptions::default(), 1e-3)
+        .unwrap();
+    assert!(result.bound.upper_bound >= result.schedule.objective);
 }

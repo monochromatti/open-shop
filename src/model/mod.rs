@@ -11,7 +11,7 @@ mod topology;
 pub(crate) use topology::Topology;
 
 /// Finite lower and upper bounds, in the quantity's documented units.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bounds {
     pub min: f64,
@@ -114,6 +114,21 @@ impl StorageCurve {
             Self::Table(c) => c.mean_data(before, after).value,
         }
     }
+    /// The volume within `range` at which the level is `h`, by bisection:
+    /// the level rises with volume.
+    pub(crate) fn volume_at(&self, h: f64, range: Bounds) -> f64 {
+        let (mut low, mut high) = (range.min, range.max);
+        for _ in 0..60 {
+            let middle = 0.5 * (low + high);
+            if self.trial_level(middle) < h {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
     pub(crate) fn mean_data(
         &self,
         before: f64,
@@ -226,7 +241,7 @@ pub struct Junction {
 
 /// Signed flow through a passive pressure connection. A closed opening
 /// disconnects pressure and fixes flow to zero; it does not equate the heads.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tunnel {
     pub name: String,
@@ -266,7 +281,7 @@ pub struct Tunnel {
 /// supplying mouth draws through an inlet weir, `|Q| ≤ C [H − elevation]₊^{3/2}`
 /// with `weir_coefficient` C in m^{3/2}/s (for a rectangular crest of width W,
 /// C ≈ 1.7 W).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunnelMouth {
     pub elevation: f64,
@@ -301,7 +316,7 @@ impl Tunnel {
 }
 
 /// Turbine hydraulic efficiency, before electrical conversion.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Efficiency {
     Quadratic {
@@ -404,7 +419,7 @@ impl UnitMode {
 }
 
 /// Common intake, outlet and operating restrictions for units at one station.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plant {
     pub name: String,
@@ -465,12 +480,12 @@ impl Plant {
 /// `receiving_levels[i]`; the loss is linear in `z` between those levels and
 /// holds the nearest curve outside them. The receiving level is the raw
 /// downstream head, before any `outlet_head_floor`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "TailraceLossData", into = "TailraceLossData")]
 pub struct TailraceLoss {
     data: TailraceLossData,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TailraceLossData {
     receiving_levels: Vec<f64>,
@@ -533,7 +548,7 @@ pub struct CommitmentExclusion {
     pub groups: Vec<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Unit {
     pub name: String,

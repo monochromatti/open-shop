@@ -7,12 +7,12 @@ use crate::{
 use num_dual::DualNum;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "PumpData", into = "PumpData")]
 pub struct PumpCharacteristic {
     data: PumpData,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PumpData {
     heads: Vec<f64>,

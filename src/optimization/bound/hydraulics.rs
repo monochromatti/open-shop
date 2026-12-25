@@ -12,6 +12,7 @@
 //!
 //! Every equality is imposed within `EQUATION_RADIUS` after scaling.
 
+use crate::numerics::accuracy::LINEAR;
 use crate::{
     Attribute, Bounds, Efficiency, Error, Object, PreparedProblem, ReferenceLevel, RiverLaw,
     StorageCurve, UnitMode,
@@ -23,9 +24,8 @@ use crate::{
 };
 use oximo::prelude::*;
 
-pub(crate) const HEAD_SCALE: f64 = 100.;
 // Applied after scaling, on nonlinear equalities only.
-const EQUATION_RADIUS: f64 = 1e-9;
+const EQUATION_RADIUS: f64 = LINEAR;
 
 /// The driving head of `physics::mouth_drive` in exact positive-part form:
 /// `max(H, z) = z + [H − z]₊`, and `clamp(Δ, −R W_b², R W_a²)` with
@@ -60,6 +60,7 @@ fn equation(model: &Model, residual: Expr<'_>) {
 
 pub(crate) struct Network<'a, 'm> {
     pub storage_domain: &'a [Vec<Bounds>],
+    pub vertex_domain: &'a [Vec<Bounds>],
     pub storage: &'a [Vec<Expr<'m>>],
     pub flow: &'a [Vec<Expr<'m>>],
     pub power: &'a [Vec<Expr<'m>>],
@@ -71,12 +72,8 @@ pub(crate) struct Network<'a, 'm> {
     pub withdrawal: &'a [Vec<Expr<'m>>],
     pub columns: &'a [Expr<'m>],
     pub zero: Expr<'m>,
-}
-
-pub(crate) struct CoupledNetwork<'m> {
-    pub cost: Expr<'m>,
-    pub tunnel_opening: Vec<Vec<Expr<'m>>>,
-    pub outlet_opening: Vec<Vec<Expr<'m>>>,
+    /// `commitment::head_unit`.
+    pub head_unit: f64,
 }
 
 pub(crate) struct PressureVariables<'m> {
@@ -121,10 +118,12 @@ impl<'a, 'm> Network<'a, 'm> {
         master: &'a Master<'m>,
         generation: &'a Generation<'m>,
         storage: &'a StorageDomains,
+        head_unit: f64,
     ) -> Self {
         Self {
             storage: &rows.storage,
             storage_domain: &storage.cell,
+            vertex_domain: &storage.vertex,
             flow: &generation.flow,
             power: &generation.power,
             unit_on: &generation.operating.on,
@@ -135,6 +134,7 @@ impl<'a, 'm> Network<'a, 'm> {
             withdrawal: &rows.withdrawal,
             columns: &master.columns,
             zero: master.zero,
+            head_unit,
         }
     }
 }
@@ -146,19 +146,16 @@ impl<'m> Network<'_, 'm> {
         model: &'m Model,
         pressure: &PressureVariables<'m>,
         target_levels: &[Vec<Expr<'m>>],
-    ) -> Result<CoupledNetwork<'m>, Error> {
+        gates: &super::gates::Gates<'m>,
+    ) -> Result<Expr<'m>, Error> {
         let head = &pressure.node;
         self.constrain_storage_means(problem, model, head)?;
-        let (tunnel_opening, gate_cost) = self.constrain_tunnels(problem, model, head)?;
+        let gate_cost = self.constrain_tunnels(problem, model, head, gates)?;
         self.constrain_units(problem, model, pressure)?;
-        let outlet_opening = self.constrain_rivers(problem, model, head)?;
+        self.constrain_rivers(problem, model, head)?;
         self.constrain_transfer(problem, model)?;
         self.constrain_operating_limits(problem, model, head, target_levels)?;
-        Ok(CoupledNetwork {
-            cost: gate_cost,
-            tunnel_opening,
-            outlet_opening,
-        })
+        Ok(gate_cost)
     }
 
     fn constrain_storage_means(
@@ -246,31 +243,32 @@ impl<'m> Network<'_, 'm> {
                         } else {
                             model.set_bounds(
                                 h,
-                                (head.min - reference) / HEAD_SCALE,
-                                (head.max - reference) / HEAD_SCALE,
+                                (head.min - reference) / self.head_unit,
+                                (head.max - reference) / self.head_unit,
                             )?;
                             model.set_bounds(
                                 d,
-                                slope.min / (2. * HEAD_SCALE),
-                                slope.max / (2. * HEAD_SCALE),
+                                slope.min / (2. * self.head_unit),
+                                slope.max / (2. * self.head_unit),
                             )?;
                             equation(
                                 model,
-                                h - (b - a) * d - potential.relative_level(a) / HEAD_SCALE,
+                                h - (b - a) * d - potential.relative_level(a) / self.head_unit,
                             );
                             equation(
                                 model,
                                 (b - a) * h
-                                    - (potential.integral(b) - potential.integral(a)) / HEAD_SCALE,
+                                    - (potential.integral(b) - potential.integral(a))
+                                        / self.head_unit,
                             );
-                            (h * HEAD_SCALE + reference).into()
+                            (h * self.head_unit + reference).into()
                         }
                     } else {
                         curves::polynomial_mean(&reservoir.level, a, b, volume)
                     };
                     mean = mean + level * weight;
                 }
-                equation(model, (node_head[r][t] - mean) / HEAD_SCALE);
+                equation(model, (node_head[r][t] - mean) / self.head_unit);
             }
         }
         Ok(())
@@ -281,19 +279,10 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         head: &[Vec<Expr<'m>>],
-    ) -> Result<(Vec<Vec<Expr<'m>>>, Expr<'m>), Error> {
+        gates: &super::gates::Gates<'m>,
+    ) -> Result<Expr<'m>, Error> {
         let case = problem.case();
         let mesh = &problem.mesh;
-        let count: usize = problem
-            .data
-            .operating
-            .tunnels
-            .iter()
-            .flatten()
-            .filter(|interval| interval.positions.len() > 1)
-            .map(|interval| interval.positions.len())
-            .sum();
-        variable!(model, gate_choice[k in 0..count], Bin);
         let continuous: usize = problem
             .data
             .operating
@@ -306,15 +295,10 @@ impl<'m> Network<'_, 'm> {
         variable!(model, gate_b[k in 0..continuous]);
         variable!(model, gate_r[k in 0..continuous]);
         let next_continuous = std::cell::Cell::new(0);
-        let mut gate_on = Vec::new();
-        let mut openings = Vec::new();
-        let mut next = 0;
         let mut cost = self.zero;
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
             let (a, b) = problem.data.topology.tunnel_nodes[e];
             let tunnel = &case.system.tunnels[e];
-            let mut on = Vec::new();
-            let mut row = Vec::new();
             let mut previous = self.zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
             // A continuous open range has position b and resistance r with
             // the exact link R(b) = r: L / b = r, or L + G(b) = r.
@@ -348,11 +332,9 @@ impl<'m> Network<'_, 'm> {
                         resistance = resistance + r;
                     }
                 } else {
-                    let mut total = self.zero;
-                    for gate in &interval.positions {
-                        let w = gate_choice[[next]];
-                        next += 1;
-                        total = total + w;
+                    // The master holds the choice and its interlocks.
+                    for (gate, position) in interval.positions.iter().zip(&gates.positions[e][j]) {
+                        let w = model.variable_handle(position.chosen.unwrap());
                         let (b, r) = gate_law(gate)?;
                         opening = opening + w * b;
                         if gate.opening > 0. {
@@ -360,10 +342,7 @@ impl<'m> Network<'_, 'm> {
                             resistance = resistance + w * r;
                         }
                     }
-                    constraint!(model, total == 1.);
                 }
-                on.push(open);
-                row.push(opening);
                 if tunnel.gate_adjustment_cost > 0. {
                     cost = cost + (opening - previous).abs() * tunnel.gate_adjustment_cost;
                 }
@@ -374,25 +353,17 @@ impl<'m> Network<'_, 'm> {
                     constraint!(model, q <= open * (interval.capacity / scale));
                     constraint!(model, -q <= open * (interval.capacity / scale));
                     let drop = mouth_drop(tunnel, resistance, head[a][t], head[b][t], self.zero)
-                        / HEAD_SCALE;
+                        / self.head_unit;
                     let signed_square = q * q.abs();
                     equation(
                         model,
-                        open * drop - signed_square * resistance * (scale * (scale / HEAD_SCALE)),
+                        open * drop
+                            - signed_square * resistance * (scale * (scale / self.head_unit)),
                     );
                 }
             }
-            gate_on.push(on);
-            openings.push(row);
         }
-        problem.data.interlocks.constrain(
-            model,
-            self.unit_on,
-            &gate_on,
-            self.zero,
-            case.prices.len(),
-        );
-        Ok((openings, cost))
+        Ok(cost)
     }
 
     fn constrain_units(
@@ -533,8 +504,8 @@ impl<'m> Network<'_, 'm> {
                         let range = problem.unit_head_bounds(g, j);
                         let h = if market.is_some() {
                             let h = activated_head[[index + i - s.units.len(), t]];
-                            let lo = range.min / HEAD_SCALE;
-                            let hi = range.max / HEAD_SCALE;
+                            let lo = range.min / self.head_unit;
+                            let hi = range.max / self.head_unit;
                             model.set_bounds(h, lo.min(0.), hi.max(0.))?;
                             constraint!(model, h >= on * lo);
                             constraint!(model, h <= on * hi);
@@ -542,8 +513,8 @@ impl<'m> Network<'_, 'm> {
                         } else {
                             pressure.running_unit[g][t]
                         };
-                        equation(model, h - on * (physical / HEAD_SCALE));
-                        let safe_head = h * HEAD_SCALE + (1. - on) * range.min;
+                        equation(model, h - on * (physical / self.head_unit));
+                        let safe_head = h * self.head_unit + (1. - on) * range.min;
                         let flow_domain = limits.flow;
                         let safe_flow = q + (1. - on) * flow_domain.min;
                         let eta = if let Some(pump) = &unit.pump_characteristic {
@@ -616,7 +587,7 @@ impl<'m> Network<'_, 'm> {
                         let eta_var = efficiency[[index + i, t]];
                         constraint!(model, eta_var >= unit.minimum_efficiency * on);
                         equation(model, eta_var - on * eta);
-                        let hydraulic = (h * q) * (0.00981 * HEAD_SCALE / pscale);
+                        let hydraulic = (h * q) * (0.00981 * self.head_unit / pscale);
                         if range.min < 0. {
                             constraint!(model, hydraulic >= 0.);
                         }
@@ -684,7 +655,7 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         head: &[Vec<Expr<'m>>],
-    ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
+    ) -> Result<(), Error> {
         let s = &problem.case().system;
         let mesh = &problem.mesh;
         let outlets = &problem.routing.outlets;
@@ -774,13 +745,7 @@ impl<'m> Network<'_, 'm> {
                 );
             }
         }
-        Ok((0..outlets.len())
-            .map(|k| {
-                (0..problem.case().prices.len())
-                    .map(|j| outlet_gate[[k, j]].into())
-                    .collect()
-            })
-            .collect())
+        Ok(())
     }
 
     fn constrain_operating_limits(
@@ -821,18 +786,18 @@ impl<'m> Network<'_, 'm> {
             .collect();
         for (enclosed, exact) in target_levels.iter().zip(&levels) {
             for (&value, &level) in enclosed.iter().zip(exact) {
-                equation(model, (value - level) / HEAD_SCALE);
+                equation(model, (value - level) / self.head_unit);
             }
         }
         for (r, row) in levels.iter().enumerate() {
             for (j, pair) in row.windows(2).enumerate() {
                 let limit = problem.data.operating.reservoirs[r].level_change[j];
-                let change = (pair[1] - pair[0]) / HEAD_SCALE;
+                let change = (pair[1] - pair[0]) / self.head_unit;
                 if let Some(up) = limit.up {
-                    constraint!(model, change <= up / HEAD_SCALE);
+                    constraint!(model, change <= up / self.head_unit);
                 }
                 if let Some(down) = limit.down {
-                    constraint!(model, -change <= down / HEAD_SCALE);
+                    constraint!(model, -change <= down / self.head_unit);
                 }
             }
         }
@@ -843,8 +808,8 @@ impl<'m> Network<'_, 'm> {
             let floor = level_band[[k]];
             model.set_bounds(
                 floor,
-                band.floor.min / HEAD_SCALE,
-                band.floor.max / HEAD_SCALE,
+                band.floor.min / self.head_unit,
+                band.floor.max / self.head_unit,
             )?;
             for point in &band.points {
                 let t = point.interval;
@@ -852,8 +817,8 @@ impl<'m> Network<'_, 'm> {
                 let fraction = self.storage[r][t] * (1. - f)
                     + self.storage[r][t + 1] * f
                     + linear_expression(&point.correction, self.columns, self.zero) / range;
-                let delta = level(r, fraction) / HEAD_SCALE - floor;
-                constraint!(model, 0. <= delta <= band.max_change / HEAD_SCALE);
+                let delta = level(r, fraction) / self.head_unit - floor;
+                constraint!(model, 0. <= delta <= band.max_change / self.head_unit);
             }
         }
         let operating_head = mesh.means(head, self.zero)?;
@@ -866,7 +831,7 @@ impl<'m> Network<'_, 'm> {
         };
         for (g, reference) in problem.data.topology.gross_heads.iter().enumerate() {
             let Some(reference) = reference else { continue };
-            let sign = s.units[g].mode.power_sign() / HEAD_SCALE;
+            let sign = s.units[g].mode.power_sign() / self.head_unit;
             let source = &operating_head[reference.source];
             let target = &operating_head[reference.target];
             for (j, (&source_head, &target_head)) in source.iter().zip(target).enumerate() {
@@ -877,16 +842,16 @@ impl<'m> Network<'_, 'm> {
                     constraint!(
                         model,
                         gross
-                            >= min / HEAD_SCALE
-                                - off * ((min - reference.range.min).max(0.) / HEAD_SCALE)
+                            >= min / self.head_unit
+                                - off * ((min - reference.range.min).max(0.) / self.head_unit)
                     );
                 }
                 if let Some(max) = row.gross_head_max {
                     constraint!(
                         model,
                         gross
-                            <= max / HEAD_SCALE
-                                + off * ((reference.range.max - max).max(0.) / HEAD_SCALE)
+                            <= max / self.head_unit
+                                + off * ((reference.range.max - max).max(0.) / self.head_unit)
                     );
                 }
                 if let Some(min) = row.startup_gross_head_min {
@@ -896,8 +861,8 @@ impl<'m> Network<'_, 'm> {
                     constraint!(
                         model,
                         value
-                            >= min / HEAD_SCALE
-                                - inactive * ((min - reference.range.min).max(0.) / HEAD_SCALE)
+                            >= min / self.head_unit
+                                - inactive * ((min - reference.range.min).max(0.) / self.head_unit)
                     );
                 }
             }
@@ -911,7 +876,7 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         target_levels: &[Vec<Expr<'m>>],
-    ) -> Result<Expr<'m>, Error> {
+    ) -> Result<(Expr<'m>, Vec<Vec<Expr<'m>>>), Error> {
         let nc = problem.case().prices.len();
         let mesh = &problem.mesh;
         let s = &problem.case().system;
@@ -949,7 +914,7 @@ impl<'m> Network<'_, 'm> {
             &problem.observations.observed(self.columns, self.zero),
             self.zero,
         )?;
-        Ok(river_cost + target_cost)
+        Ok((river_cost + target_cost, on))
     }
 
     fn constrain_transfer(

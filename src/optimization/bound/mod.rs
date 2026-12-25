@@ -4,36 +4,53 @@
 //! ```text
 //! 1. relaxation   linear master (water balance, routing, commitment)
 //!                 + power per discharge over reachable heads   (master.rs)
-//!                 + shared-intake and reservoir power envelopes (intake.rs)
 //!                 + priced target levels and economics          (relaxation.rs)
 //! 2. dual bound   with a verified value v: price the rows with PIQP
 //!                 multipliers and evaluate the support function  (dual.rs);
 //!                 stop if (U − v) / max(1, |v|) meets the target
-//! 3. search       SCIP solves the relaxation; if the gap remains, add
-//!                 pressure envelopes and the coupled hydraulics  (hydraulics.rs)
-//!                 and let SCIP branch spatially on the resulting MINLP
+//! 3. plan search  the relaxation with energy conserved through the pressure
+//!                 network (energy.rs) and gate positions (gates.rs); branch
+//!                 on decisions and reservoir volumes, and value each complete
+//!                 plan by nonlinear dispatch                     (search.rs);
+//!                 completion.rs finds first plans near the relaxation,
+//!                 with the tunnel laws near a simulation        (linearized.rs)
+//! 4. bound only   without dispatch, add pressure envelopes and the coupled
+//!                 hydraulics (hydraulics.rs) and let SCIP branch spatially
+//!                 on the resulting MINLP
 //! ```
 //!
 //! `U` is the smallest bound found. Every row is valid for all feasible
 //! schedules, so `U` holds whatever stage the time limit interrupts.
 
+mod completion;
 mod curves;
+mod cuts;
+mod dispatcher;
 mod dual;
+mod energy;
+mod gates;
 mod hydraulics;
-mod intake;
+mod linearized;
 mod master;
 mod model;
 mod relaxation;
+mod search;
+mod spill;
+mod surface;
+
+pub(crate) use master::Candidate;
 
 pub(crate) use relaxation::StorageDomains;
 
-use crate::{Controls, Error, Schedule};
+use crate::{Error, Schedule};
 use serde::{Deserialize, Serialize};
 
 /// A cold search needs a complete set of control decisions. A bound-only
 /// request can discard the primal solution, including any gate decisions.
 pub(crate) enum Search<'a> {
     Cold,
+    /// Stop at the first verified plan, whatever the bound.
+    First,
     Improve(&'a Schedule, BoundScope),
     Bound(&'a Schedule, BoundScope),
     /// Optional second pass on the same case grid, with its existing upper bound.
@@ -48,7 +65,7 @@ impl Search<'_> {
     /// the bound is restricted to the schedule's unit commitment.
     fn reference(&self) -> Result<(Option<f64>, Option<Commitment>), Error> {
         Ok(match *self {
-            Search::Cold => (None, None),
+            Search::Cold | Search::First => (None, None),
             Search::Tighten(plan, _) => (Some(plan.objective), None),
             Search::Improve(plan, scope) | Search::Bound(plan, scope) => (
                 Some(plan.objective),
@@ -97,9 +114,7 @@ pub struct BoundedSchedule {
 }
 
 pub(crate) struct Relaxation {
-    pub(crate) proposal: Option<crate::SearchStep>,
     pub(crate) upper_bound: f64,
-    pub(crate) controls: Option<Controls>,
     pub(crate) coupled_upper_bound: Option<f64>,
 }
 

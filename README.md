@@ -34,29 +34,24 @@ libclang.
 
 ## How OpenSHOP solves the problem
 
-1. **SCIP proposes discrete decisions.** It solves a
-   mixed-integer linear model for choices such as which units run and which
-   discrete gate positions to use. The model balances water and uses linear
-   approximations for relationships such as head-dependent generation and
-   flow-dependent river travel.
-2. **Structure-exploiting SQP solves the nonlinear dispatch.** For each
-   proposal, the discrete choices are fixed. A trust-region sequential quadratic
-   programming solver eliminates fixed variables and local sparse equalities
-   (collapsing intermediate river-transport chains onto coarse flow variables),
-   solves a single always-feasible exact-penalty quadratic subproblem with
-   sparse PIQP, and recovers full Karush–Kuhn–Tucker multipliers. First
-   derivatives are exact; each physical law contributes the positive
-   semidefinite part of its exact second derivative, which keeps every
-   subproblem convex. It adjusts continuous discharges,
-   reservoir volumes, and hydraulic heads under the nonlinear equations for
-   tunnel pressure losses, river routing, and turbine production, adding fine
-   pressure observations when reconstruction exposes a violated limit.
+1. **A search tree chooses the discrete decisions.** SCIP branches on which
+   units run, which listed gate positions are used and which rivers flow.
+   A linear relaxation bounds the income below each branch. It balances
+   water and energy, including tunnel friction, falling reservoir levels
+   and turbine efficiency, and is tightened wherever its solution violates
+   a physical law.
+2. **Nonlinear dispatch optimizes the amounts.** With the on/off plan fixed, a
+   sequential quadratic programming method chooses flows, reservoir volumes
+   and gate openings under the full equations for tunnel friction, river
+   routing and turbine output. Every point it compares is a simulation, and
+   one loop raises income and restores operating limits. The
+   [dispatch rules](docs/dispatch-rules.md) state what it guarantees.
 3. **OpenSHOP checks the schedule and continues the search.** It reconstructs
    the hydraulics independently and replays the same controls on finer time
    grids. Refinement adds steps where the hydraulics need them, without
    shortening the operator's decision intervals. A schedule must meet the
-   physical and operating limits and the replay tolerances. Later proposals
-   can change the discrete choices; OpenSHOP retains the best verified schedule.
+   physical and operating limits and the replay tolerances. The best verified
+   income tells the search which branches can still improve on it.
 
 To require a numerical objective gap before saving a schedule, call
 `problem.solve_with_gap(&options, 0.05)?` for a 5% target. The solver

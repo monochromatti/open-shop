@@ -5,7 +5,7 @@ use crate::{Bounds, Error, TableCurve, numerics::curve::Derivatives2};
 use num_dual::DualNum;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DischargeInterpolation {
     #[default]
@@ -22,7 +22,7 @@ pub enum Extrapolation {
     /// Only for a single reference head; discharge and efficiency ignore head.
     Constant,
 }
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TurbineOptions {
     pub interpolation: DischargeInterpolation,
@@ -30,14 +30,14 @@ pub struct TurbineOptions {
     pub discharge_extrapolation: Extrapolation,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "TurbineData", into = "TurbineData")]
 pub struct TurbineTable {
     data: TurbineData,
     // Coefficients in the local normalized coordinate (q - x_i)/(x_{i+1}-x_i).
     coefficients: Vec<Vec<[f64; 4]>>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TurbineData {
     heads: Vec<f64>,

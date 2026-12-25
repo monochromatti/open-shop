@@ -7,7 +7,7 @@
 //! are algebraic rows of the oximo model.
 //!
 //! ```text
-//! Variables (stored scaled; per-object scale = capacity, heads / 100 m)
+//! Variables (stored scaled; per-object scale = capacity; heads in m)
 //!   V[r,t] ∈ [0,1]  storage fraction at node vertices
 //!   q[g,j]          discharge, held over j; fixed-speed pumps per step
 //!   Q[e,t]          tunnel flow          R[k,t]  outlet withdrawal
@@ -46,7 +46,7 @@ pub(crate) use coordinates::{DispatchInitial, DispatchVariables};
 use super::constitutive::{Equation, Nlp, PhysicalFunction, StorageHeadEquation, Term};
 use super::{
     commitment, nlp,
-    proposal::{DiscreteControls, Proposal},
+    start::{DiscreteControls, StartingPoint},
 };
 use crate::operation::equations::OperatingExpressions;
 use crate::operation::points::OperatingPoints;
@@ -135,7 +135,7 @@ struct Formulation<'a, 'm> {
 pub(crate) fn build_dispatch(
     problem: &PreparedProblem<'_>,
     controls: &DiscreteControls,
-    start: Option<&Proposal>,
+    start: Option<&StartingPoint>,
     points: &OperatingPoints,
     deadline: Deadline,
 ) -> Result<Dispatch, Error> {
@@ -147,7 +147,7 @@ pub(crate) fn build_dispatch(
 pub(crate) fn assemble(
     problem: &PreparedProblem<'_>,
     controls: &DiscreteControls,
-    start: Option<&Proposal>,
+    start: Option<&StartingPoint>,
     points: &OperatingPoints,
     deadline: Deadline,
     parameters: Option<&mut Vec<Vec<usize>>>,
@@ -283,7 +283,7 @@ pub(crate) fn assemble(
         )?;
     revenue = revenue - river_transition_cost;
     revenue = revenue - f.gate_adjustment_cost()?;
-    objective!(m, Max, revenue / 1000.);
+    objective!(m, Max, revenue);
     f.finish(transfer, reserve_capacity)
 }
 
@@ -752,9 +752,12 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             .position(|&i| i == r)
                             .unwrap();
                         let level = self.x.vertex_level[[k, j]];
+                        let end = |v| reservoir.level.trial_level(v);
+                        let storage_range = reservoir.storage;
+                        m.set_bounds(level, end(storage_range.min), end(storage_range.max))?;
                         m.set_initial(
                             level,
-                            reservoir.level.trial_level(reservoir.initial_storage) / 100.,
+                            reservoir.level.trial_level(reservoir.initial_storage),
                         )?;
                         self.laws.push(Equation {
                             linear: LinearForm::variable(var_index(level), -1.),
@@ -764,23 +767,23 @@ impl<'a, 'm> Formulation<'a, 'm> {
                                     constant: reservoir.storage.min,
                                     coefficients: [(var_index(storage), range)].into(),
                                 },
-                                1. / 100.,
+                                1.,
                             )],
                             bounds: Bounds::new(0., 0.),
                         });
-                        (level * 100.).into()
+                        level.into()
                     }
                 };
                 levels.push(level);
             }
             vertex_levels[r].clone_from(&levels);
             for j in 0..self.nc {
-                let change = (levels[j + 1] - levels[j]) / 100.;
+                let change = levels[j + 1] - levels[j];
                 if let Some(up) = operating.reservoirs[r].level_change[j].up {
-                    constraint!(m, change <= up / 100.);
+                    constraint!(m, change <= up);
                 }
                 if let Some(down) = operating.reservoirs[r].level_change[j].down {
-                    constraint!(m, -change <= down / 100.);
+                    constraint!(m, -change <= down);
                 }
             }
         }
@@ -798,16 +801,13 @@ impl<'a, 'm> Formulation<'a, 'm> {
             let mesh = problem.layout.node(node);
             for t in 0..mesh.dt.len() {
                 let head = self.x.junction_head[j][t];
-                m.set_bounds(head, junction.head.min / 100., junction.head.max / 100.)?;
+                m.set_bounds(head, junction.head.min, junction.head.max)?;
                 let guess = self
                     .start
                     .map_or((junction.head.min + junction.head.max) / 2., |p| {
                         p.head[node][t]
                     });
-                m.set_initial(
-                    head,
-                    guess.clamp(junction.head.min, junction.head.max) / 100.,
-                )?;
+                m.set_initial(head, guess.clamp(junction.head.min, junction.head.max))?;
                 let mut net = zero;
                 for &(g, sign) in &topology.incidence[node] {
                     net = net + self.unit_flow_at(g, mesh.grid[t]) * (sign * scale.unit[g]);
@@ -856,7 +856,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     zero + *elevation + (mean - *reference_volume) * *slope
                 } else if let Some(k) = self.x.curve_index[r] {
                     let level = self.x.mean_level[k][t];
-                    m.set_bounds(level, lo / 100., hi / 100.)?;
+                    m.set_bounds(level, lo, hi)?;
                     let (before, after) = self.start.map_or(
                         (reservoir.initial_storage, reservoir.initial_storage),
                         |p| (p.storage[r][t], p.storage[r][t + 1]),
@@ -864,7 +864,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     let guess = self
                         .start
                         .map_or(c.trial_mean_level(before, after), |p| p.head[r][t]);
-                    m.set_initial(level, guess.clamp(lo, hi) / 100.)?;
+                    m.set_initial(level, guess.clamp(lo, hi))?;
                     let path = {
                         let arena = m.arena();
                         vertices
@@ -894,11 +894,10 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             vertices: path,
                             rule: rule.clone(),
                             head: var_index(level),
-                            head_scale: 100.,
                         }
                         .into(),
                     );
-                    Expr::from(level * 100.)
+                    Expr::from(level)
                 } else {
                     // A nondecreasing curve with equal endpoint levels is constant
                     // throughout the allowed storage range; no unknown head is needed.
@@ -912,7 +911,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             self.x
                 .junction_head
                 .iter()
-                .map(|row| row.iter().map(|&h| Expr::from(h * 100.)).collect()),
+                .map(|row| row.iter().map(|&h| Expr::from(h)).collect()),
         );
         let first_boundary = s.reservoirs.len() + s.junctions.len();
         head.extend(
@@ -1059,7 +1058,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             depth
                         };
                         if lo < hi {
-                            constraint!(m, (root.square() - wet_depth) / 100. == 0.);
+                            constraint!(m, root.square() - wet_depth == 0.);
                         }
                         let discharge: Expr<'m> = if matches!(river.law, RiverLaw::Weir { .. }) {
                             ((root * root * root) * *coefficient).into()
@@ -1075,7 +1074,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
     }
 
     /// Level-band windows: every sampled mean level lies within
-    /// `max_change` above a common floor, in hectometres.
+    /// `max_change` above a common floor, in metres.
     fn level_bands(&mut self, storage_paths: &[Vec<StoragePath<'m>>]) -> Result<(), Error> {
         let m = self.m;
         let s = &self.problem.case().system;
@@ -1085,9 +1084,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
             let i = band.reservoir;
             let r = &s.reservoirs[i];
             let floor = band_floor[[k]];
-            m.set_bounds(floor, band.floor.min / 100., band.floor.max / 100.)?;
+            m.set_bounds(floor, band.floor.min, band.floor.max)?;
             let guess = r.level.trial_level(r.initial_storage);
-            m.set_initial(floor, guess.clamp(band.floor.min, band.floor.max) / 100.)?;
+            m.set_initial(floor, guess.clamp(band.floor.min, band.floor.max))?;
             let curve = Arc::new(r.level.clone());
             for point in &band.points {
                 let (t, fraction) = (point.interval, point.fraction);
@@ -1104,9 +1103,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     terms: vec![Term {
                         function: PhysicalFunction::StorageMean(curve.clone()),
                         inputs: [input.clone(), input, Default::default()],
-                        weight: 1. / 100.,
+                        weight: 1.,
                     }],
-                    bounds: Bounds::new(0., band.max_change / 100.),
+                    bounds: Bounds::new(0., band.max_change),
                 });
             }
         }
@@ -1244,6 +1243,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
             let receiving_mesh = layout.node(receiving);
             for (t, slot) in tailwater[p].iter_mut().enumerate() {
                 let level = self.x.tailwater[k][t];
+                let range = curve.range(0., units.iter().map(|&g| s.units[g].flow.max).sum());
+                m.set_bounds(level, range.min, range.max)?;
                 let cell = receiving_mesh.cell_at(mesh.grid[t]);
                 let mut total = LinearForm::default();
                 for &g in units {
@@ -1259,7 +1260,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         start.head[receiving][cell],
                     )
                 });
-                m.set_initial(level, guess / 100.)?;
+                m.set_initial(level, guess)?;
                 self.laws.push(Equation {
                     linear: LinearForm::variable(var_index(level), -1.),
                     terms: vec![Term {
@@ -1269,11 +1270,11 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             nlp::linear_form(m, head[receiving][cell])?,
                             Default::default(),
                         ],
-                        weight: 1. / 100.,
+                        weight: 1.,
                     }],
                     bounds: Bounds::new(0., 0.),
                 });
-                *slot = (level * 100.).into();
+                *slot = level.into();
             }
         }
         Ok(tailwater)
@@ -1347,10 +1348,10 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         * u.mode.power_sign();
                     if on {
                         if let Some(lo) = limits.gross_head_min {
-                            constraint!(m, gross_head / 100. >= lo / 100.);
+                            constraint!(m, gross_head >= lo);
                         }
                         if let Some(hi) = limits.gross_head_max {
-                            constraint!(m, gross_head / 100. <= hi / 100.);
+                            constraint!(m, gross_head <= hi);
                         }
                     }
                     if u.operation.transitions(&commitment[g], j).0
@@ -1365,7 +1366,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     let head_var = self.x.unit_head[g][t].unwrap();
                     let power_var =
                         self.x.power[g][if self.x.mean_power[g] { j } else { t }].unwrap();
-                    m.set_bounds(head_var, u.head.min / 100., u.head.max / 100.)?;
+                    m.set_bounds(head_var, u.head.min, u.head.max)?;
                     m.set_bounds(
                         power_var,
                         limits.power.min / scale,
@@ -1401,7 +1402,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     let h0 = ((upstream - downstream - tail - u.loss_factor * q0 * q0)
                         * u.mode.power_sign())
                     .clamp(u.head.min, u.head.max);
-                    m.set_initial(head_var, h0 / 100.)?;
+                    m.set_initial(head_var, h0)?;
                     let guess = u.trial_power(q0, h0);
                     let p0 = if guess.is_finite() {
                         guess.clamp(limits.power.min, limits.power.max)
@@ -1413,7 +1414,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         constraint!(m, flow * head_var / unit_scale >= 0.);
                     }
                     let q_form = LinearForm::variable(var_index(q), unit_scale);
-                    let h_form = LinearForm::variable(var_index(head_var), 100.);
+                    let h_form = LinearForm::variable(var_index(head_var), 1.);
                     self.laws.push(Equation::machine_head(
                         u,
                         p.outlet_head_floor,
@@ -1533,7 +1534,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
     }
 
     /// Startup gross head `±(level(source) − level(target)) ≥ lo` at the
-    /// operating vertex where unit `u` starts. Levels in hectometres.
+    /// operating vertex where unit `u` starts. Levels in metres.
     fn startup_head(
         &self,
         u: &Unit,
@@ -1546,7 +1547,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let mut equation = Equation {
             linear: Default::default(),
             terms: Vec::new(),
-            bounds: Bounds::new(lo / 100., f64::INFINITY),
+            bounds: Bounds::new(lo, f64::INFINITY),
         };
         for (node, sign) in nodes.into_iter().zip([1., -1.]) {
             let sign = sign * u.mode.power_sign();
@@ -1561,11 +1562,10 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 equation.terms.push(Term {
                     function: PhysicalFunction::StorageMean(Arc::new(r.level.clone())),
                     inputs: [volume.clone(), volume, Default::default()],
-                    weight: sign / 100.,
+                    weight: sign,
                 });
             } else {
-                equation.linear.constant +=
-                    sign * s.boundaries[node - nr - s.junctions.len()].head / 100.;
+                equation.linear.constant += sign * s.boundaries[node - nr - s.junctions.len()].head;
             }
         }
         Ok(equation)
@@ -1663,11 +1663,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             .x
             .unit_head
             .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|h| h.map_or(zero, |v| (v * 100.).into()))
-                    .collect()
-            })
+            .map(|row| row.iter().map(|h| h.map_or(zero, |v| v.into())).collect())
             .collect();
         crate::reserves::constrain_hydraulics(
             problem,
@@ -1767,6 +1763,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             storage_vars,
             protected_interfaces,
         });
+        nlp_problem.set_income_unit(commitment::income_unit(problem.case()));
         Ok(Dispatch {
             problem: nlp_problem,
             variables: DispatchVariables {

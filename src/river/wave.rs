@@ -1,6 +1,7 @@
 //! Unaveraged transport through flow-independent travel times.
 
 use super::order_times;
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{Error, RiverTransport, TimeSide, numerics::LinearForm};
 
 /// A piecewise-polynomial river flow in m³/s, zero outside its time support.
@@ -297,7 +298,7 @@ impl RiverWave {
         }
         let rows = &reach.history_bernstein;
         let order = rows[0].len();
-        let tolerance = 1e-7 * reach.capacity.max(1.);
+        let tolerance = PHYSICAL * reach.capacity.max(1.);
         if order == 0
             || rows.len() != reach.history_release.len()
             || matches!(&reach.transport, RiverTransport::Distributed { curves } if curves.len()>1)

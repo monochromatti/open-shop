@@ -1,7 +1,9 @@
 //! Resolve named time series into immutable interval and vertex data.
 //! Name lookup and input interpretation stop at this preparation boundary.
 
-use crate::{Bounds, Error, RampRates, ScheduleCase, model::Topology};
+use crate::{
+    Bounds, Error, RampRates, ScheduleCase, model::Topology, operation::points::OperatingRanges,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -109,6 +111,7 @@ pub(crate) struct ChangeLimit {
     pub up: Option<f64>,
     pub down: Option<f64>,
 }
+#[derive(Clone)]
 pub(crate) struct MachineInterval {
     pub flow: Bounds,
     pub power: Bounds,
@@ -124,6 +127,7 @@ pub(crate) struct MachineInterval {
     pub flow_change: ChangeLimit,
     pub power_change: ChangeLimit,
 }
+#[derive(Clone)]
 pub(crate) struct PlantInterval {
     pub flow: Bounds,
     pub power: Bounds,
@@ -133,6 +137,7 @@ pub(crate) struct PlantInterval {
     pub flow_change: ChangeLimit,
     pub power_change: ChangeLimit,
 }
+#[derive(Clone)]
 pub(crate) struct ReservoirData {
     pub storage: Vec<Bounds>,
     pub interval_storage: Vec<Bounds>,
@@ -212,16 +217,53 @@ pub(crate) fn gate_resistance(tunnel: &crate::Tunnel, opening: f64) -> f64 {
     }
 }
 
+/// The widest opening in `range` with resistance `R(b) = resistance`, or the
+/// end of the range whose resistance is nearest. `R` is linear between the
+/// knots of a gate-loss curve and `loss_factor / b` without one.
+pub(crate) fn opening_at(tunnel: &crate::Tunnel, range: Bounds, resistance: f64) -> f64 {
+    let Some(curve) = &tunnel.gate_loss_factor_curve else {
+        return (tunnel.loss_factor / resistance).clamp(range.min, range.max);
+    };
+    let inside = |b: &f64| range.min < *b && *b < range.max;
+    let mut knots = vec![range.min];
+    knots.extend(curve.coordinates().iter().copied().filter(inside));
+    knots.push(range.max);
+    let excess = |b: f64| gate_resistance(tunnel, b) - resistance;
+    for ends in knots.windows(2).rev() {
+        let (narrow, wide) = (excess(ends[0]), excess(ends[1]));
+        if narrow * wide <= 0. {
+            let share = if narrow == wide {
+                1.
+            } else {
+                narrow / (narrow - wide)
+            };
+            return ends[0] + share * (ends[1] - ends[0]);
+        }
+    }
+    // Out of reach on one side: take the end with the greater or lesser loss.
+    let (narrow, wide) = (
+        gate_resistance(tunnel, range.min),
+        gate_resistance(tunnel, range.max),
+    );
+    if (resistance > narrow) == (narrow > wide) {
+        range.min
+    } else {
+        range.max
+    }
+}
+
 impl TunnelInterval {
     /// The selectable position that admits `opening`, if any.
     pub fn position_of(&self, opening: f64) -> Option<usize> {
         self.positions.iter().position(|p| p.contains(opening))
     }
 }
+#[derive(Clone)]
 pub(crate) struct TunnelInterval {
     pub capacity: f64,
     pub positions: Vec<TunnelPosition>,
 }
+#[derive(Clone)]
 pub(crate) struct OperatingData {
     pub units: Vec<Vec<MachineInterval>>,
     pub machine_domains: Vec<crate::hydraulics::head_limits::MachineDomain>,
@@ -243,6 +285,54 @@ pub(crate) struct OperatingData {
     pub river_shutdown_cost: Vec<Vec<f64>>,
     pub river_gate: Vec<Vec<Bounds>>,
     pub observed_flow: Vec<Vec<crate::operation::flow_requirements::FlowInterval>>,
+}
+
+/// Limits on power computed with coarser time steps, so that power on finer
+/// steps obeys `physical`. With `P_fine = P_coarse + δ`, a plan with
+/// `P_coarse = P_max` exceeds the limit by `δ`; impose `P_coarse ≤ P_max − δ`.
+/// A limit never crosses the opposite one, so prescribed power stays put.
+fn move_inward(limits: &mut Bounds, physical: Bounds, coarse: Bounds, fine: Bounds) {
+    if fine.max > physical.max {
+        let limit = physical.max - (fine.max - coarse.max);
+        limits.max = limits.max.min(limit).max(limits.min);
+    }
+    if fine.min < physical.min {
+        let limit = physical.min - (fine.min - coarse.min);
+        limits.min = limits.min.max(limit).min(limits.max);
+    }
+}
+
+impl OperatingData {
+    /// Limits for a new solve on coarser time steps, after the plan of the last
+    /// one exceeded the `physical` limits on `fine` steps. Discharge is held
+    /// over each operating interval, but head depends on the time steps, and
+    /// with it power and the discharges that the efficiency tables admit.
+    pub fn restricted(
+        &self,
+        physical: &Self,
+        coarse: &OperatingRanges,
+        fine: &OperatingRanges,
+    ) -> Self {
+        let mut out = self.clone();
+        for (g, row) in out.units.iter_mut().enumerate() {
+            for (t, limits) in row.iter_mut().enumerate() {
+                let power = physical.units[g][t].power;
+                let (coarse_power, fine_power) = (coarse.unit_power[g][t], fine.unit_power[g][t]);
+                move_inward(&mut limits.power, power, coarse_power, fine_power);
+                let (flow, admitted) = (&mut limits.flow, fine.unit_flow[g][t]);
+                flow.min = flow.min.max(admitted.min).min(flow.max);
+                flow.max = flow.max.min(admitted.max).max(flow.min);
+            }
+        }
+        for (i, row) in out.plants.iter_mut().enumerate() {
+            for (t, limits) in row.iter_mut().enumerate() {
+                let power = physical.plants[i][t].power;
+                let (coarse_power, fine_power) = (coarse.plant_power[i][t], fine.plant_power[i][t]);
+                move_inward(&mut limits.power, power, coarse_power, fine_power);
+            }
+        }
+        out
+    }
 }
 type SeriesMap<'a> = HashMap<Attribute, &'a OperationalSeries>;
 fn value(
@@ -1174,5 +1264,48 @@ impl OperatingData {
             river_shutdown_cost,
             river_gate,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_at_the_moved_power_limit_obeys_the_physical_limit_on_finer_steps() {
+        let physical = Bounds::new(3., 17.);
+        // Finer steps change power by δ, whether or not the plan was at a limit.
+        for (coarse, delta) in [(17., 2e-5), (16.9, 0.3), (3., -4e-5), (3.1, -0.2)] {
+            let mut limits = physical;
+            let range = |power| Bounds::new(power, power);
+            move_inward(&mut limits, physical, range(coarse), range(coarse + delta));
+            let plan = coarse.clamp(limits.min, limits.max);
+            let fine = plan + delta;
+            assert!(physical.min - 1e-12 <= fine && fine <= physical.max + 1e-12);
+            assert!(physical.min <= limits.min && limits.max <= physical.max);
+        }
+        // Prescribed power cannot move.
+        let fixed = Bounds::new(10., 10.);
+        let mut limits = fixed;
+        move_inward(&mut limits, fixed, fixed, Bounds::new(10.1, 10.1));
+        assert_eq!((limits.min, limits.max), (10., 10.));
+    }
+
+    #[test]
+    fn the_opening_inverts_the_resistance_and_stops_at_the_range() {
+        let range = Bounds::new(0.1, 1.);
+        let plain = crate::Tunnel::new("Gate", "A", "B", 10., 0.02);
+        let mut curved = plain.clone();
+        let losses = vec![5., 0.4, 0.];
+        curved.gate_loss_factor_curve =
+            Some(crate::TableCurve::new(vec![0.1, 0.3, 1.], losses).unwrap());
+        for tunnel in [&plain, &curved] {
+            for opening in [0.1, 0.17, 0.3, 0.62, 1.] {
+                let found = opening_at(tunnel, range, gate_resistance(tunnel, opening));
+                assert!((found - opening).abs() < 1e-12, "{found} {opening}");
+            }
+            assert_eq!(opening_at(tunnel, range, 0.), range.max);
+            assert_eq!(opening_at(tunnel, range, f64::INFINITY), range.min);
+        }
     }
 }

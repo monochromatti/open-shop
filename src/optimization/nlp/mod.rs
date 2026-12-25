@@ -3,6 +3,7 @@
 //! The public expression interfaces avoid a text/file round trip and preserve
 //! variable ordering. Linear conservation rows bypass automatic differentiation.
 
+mod dimensionless;
 pub(crate) mod piqp;
 pub(crate) mod reduce;
 pub(crate) mod sqp;
@@ -20,32 +21,26 @@ use pounce_nl::nl_reader::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp, Unary
 use crate::{Error, SolveOptions, deadline::Deadline};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Termination {
-    Optimality,
-    Feasibility,
-}
-
 pub(crate) struct NlpSolution {
     pub x: Vec<f64>,
     pub status: SolverStatus,
     pub iterations: usize,
+    /// The last iterate whose replay obeys every limit, if not `x` itself.
+    pub verified: Option<Vec<f64>>,
 }
 
 /// How the nonlinear dispatch solver stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SolverStatus {
-    /// The feasibility phase reached its target without optimizing income.
-    Feasible,
     /// Feasible, and the first-order optimality (KKT) conditions hold to
     /// the tolerance.
     Optimal,
-    /// Feasible, but stationarity is not established: the step, or both the
-    /// predicted and realized objective changes, became negligible.
+    /// Feasible, and the local model predicts no more income than the accuracy
+    /// asked for. Stationarity is not established.
     Acceptable,
-    /// The trust-region search exhausted its retries or contracted to its
-    /// minimum radius at a feasible iterate without establishing convergence.
+    /// No step from a feasible point gained what the local model predicts,
+    /// however short.
     Stalled,
     /// The iteration limit was reached.
     IterationLimit,
@@ -119,7 +114,7 @@ pub(crate) fn prepare_before(
     let mut con_names = Vec::new();
     let mut g_l: Vec<f64> = Vec::new();
     let mut g_u: Vec<f64> = Vec::new();
-    let mut affine_rows = std::collections::HashMap::<_, usize>::new();
+    let mut affine_rows = std::collections::HashMap::<_, (usize, f64)>::new();
     for row in rows.algebraic().iter().filter(|row| row.active) {
         deadline.check()?;
         let (linear, residual) = split_linear(&arena, row.lhs);
@@ -144,32 +139,36 @@ pub(crate) fn prepare_before(
         {
             continue;
         }
-        let lo = row.lower - linear.constant;
-        let hi = row.upper - linear.constant;
-        if residual.is_empty() {
-            // Equal coefficient vectors constrain the same quantity. Their
-            // intersection has the same feasible set and needs one solver row.
-            let key: Vec<_> = linear
+        let limits = (row.lower - linear.constant, row.upper - linear.constant);
+        if residual.is_empty()
+            && let Some(&(_, lead)) = linear.coeffs.iter().find(|(_, c)| *c != 0.)
+        {
+            // Rows with proportional coefficients constrain the same quantity.
+            // Kept apart, they can leave no interior, as when a minimum
+            // release equals the capacity, and their multipliers are then
+            // unbounded. The intersection of their limits has the same
+            // feasible set and needs one solver row.
+            let direction: Vec<_> = linear
                 .coeffs
                 .iter()
-                .map(|(v, c)| (v.index(), c.to_bits()))
+                .map(|(v, c)| (v.index(), (c / lead).to_bits()))
                 .collect();
-            if let Some(&previous) = affine_rows.get(&key) {
-                let intersection = (lo.max(g_l[previous]), hi.min(g_u[previous]));
-                if intersection.0 <= intersection.1 {
-                    g_l[previous] = intersection.0;
-                    g_u[previous] = intersection.1;
+            if let Some(&(previous, scale)) = affine_rows.get(&direction) {
+                let (lower, upper) = times(limits, scale / lead);
+                let both = (lower.max(g_l[previous]), upper.min(g_u[previous]));
+                if both.0 <= both.1 {
+                    (g_l[previous], g_u[previous]) = both;
                     continue;
                 }
             } else {
-                affine_rows.insert(key, constraints.len());
+                affine_rows.insert(direction, (constraints.len(), lead));
             }
         }
         constraints.push(lower_residual(&arena, residual, &mut expressions)?);
         con_linear.push(linear.coeffs.iter().map(|(v, c)| (v.index(), *c)).collect());
         con_names.push(row.name.to_string());
-        g_l.push(lo);
-        g_u.push(hi);
+        g_l.push(limits.0);
+        g_u.push(limits.1);
     }
     let (linear, residual) = split_linear(&arena, objective.expr);
     let mut problem = NlProblem::from_expressions(NlProblemParts {
@@ -203,6 +202,15 @@ pub(crate) fn prepare_before(
     let base = NlTnlp::try_new(problem).map_err(Error::Model)?;
     deadline.check()?;
     Nlp::new(base, laws)
+}
+
+/// Lower and upper limits of `factor` times a quantity.
+fn times((lower, upper): (f64, f64), factor: f64) -> (f64, f64) {
+    if factor > 0. {
+        (lower * factor, upper * factor)
+    } else {
+        (upper * factor, lower * factor)
+    }
 }
 
 fn lower_residual(
@@ -314,31 +322,60 @@ fn lower(arena: &ExprArena, id: ExprId, memo: &mut [Option<Arc<Expr>>]) -> Resul
     Ok(Expr::Cse(result))
 }
 
-/// A physical feasibility check on an iterate in the original variable order.
-pub(crate) type PhysicalFeasibility<'a> = dyn FnMut(&[f64]) -> bool + 'a;
+/// The trajectory that physically follows from the controls of a point.
+pub(crate) struct Replayed {
+    /// Whether it obeys every operating limit.
+    pub feasible: bool,
+    /// Its storages, flows, heads and controls, by variable.
+    pub states: Vec<(usize, f64)>,
+}
 
+/// Replay the controls of a point. `None` when no trajectory follows from them.
+pub(crate) type Replay<'a> = dyn FnMut(&[f64]) -> Option<Replayed> + 'a;
+
+/// Maximize income until at most the share `gain` of it is left, as far as the
+/// local model shows. With an infinite `gain`, make the smallest change that
+/// obeys the limits.
 pub(crate) fn solve(
     mut problem: Nlp,
     options: &SolveOptions,
-    termination: Termination,
-    physical_feasibility: Option<&mut PhysicalFeasibility<'_>>,
+    gain: f64,
+    replay: Option<&mut Replay<'_>>,
 ) -> Result<NlpSolution, Error> {
     options.validate()?;
     let hints = problem.take_reduction_hints();
-    sqp::solve(
-        &mut problem,
+    let income_unit = problem.income_unit();
+    let mut scaled = dimensionless::Dimensionless::new(&mut problem, income_unit)?;
+    let units = scaled.units();
+    let physical = |y: &[f64]| -> Vec<f64> { y.iter().zip(&units).map(|(y, w)| y * w).collect() };
+    let mut replay = replay.map(|replay| {
+        |y: &[f64]| {
+            let mut replayed = replay(&physical(y))?;
+            replayed
+                .states
+                .iter_mut()
+                .for_each(|(j, x)| *x /= units[*j]);
+            Some(replayed)
+        }
+    });
+    let mut solution = sqp::solve(
+        &mut scaled,
         options,
-        termination,
-        physical_feasibility,
+        gain,
+        replay.as_mut().map(|r| r as &mut Replay<'_>),
         hints.as_ref(),
-    )
+    )?;
+    solution.x = physical(&solution.x);
+    solution.verified = solution.verified.map(|y| physical(&y));
+    Ok(solution)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use oximo::prelude::*;
-    use pounce_nlp::tnlp::{SparsityRequest, TNLP};
+    use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, TNLP};
+    use sqp::SqpProblem;
 
     #[test]
     fn intersected_affine_limits_preserve_both_boundaries() {
@@ -347,13 +384,14 @@ mod tests {
             variable!(m, 0. <= upstream <= 5., initial = 1.);
             variable!(m, 0. <= downstream <= 5., initial = 1.);
             constraint!(m, upstream + downstream >= 2.);
-            constraint!(m, upstream + downstream + 1. <= 4.);
+            // At most 3, written in another unit and direction.
+            constraint!(m, -20. * upstream - 20. * downstream - 10. >= -70.);
             constraint!(m, upstream + downstream <= 4.);
             objective!(m, Min, sense * (upstream + downstream));
             let point = solve(
                 prepare(&m, vec![]).unwrap(),
                 &SolveOptions::default(),
-                Termination::Optimality,
+                0.,
                 None,
             )
             .unwrap();
@@ -362,6 +400,26 @@ mod tests {
             let expected = if sense > 0. { 2. } else { 3. };
             assert!((release - expected).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn a_scaled_row_without_a_limit_stays_without_one() {
+        // Its slope of 1000 divides both limits of the row.
+        let m = Model::new("one-sided limit");
+        variable!(m, 0. <= x <= 1., initial = 0.5);
+        constraint!(m, 1000. * x + x.square() >= 1.);
+        objective!(m, Min, x);
+        let mut problem = prepare(&m, vec![]).unwrap();
+        let mut scaled = dimensionless::Dimensionless::new(&mut problem, None).unwrap();
+        let [mut x_l, mut x_u, mut g_l, mut g_u] = [[0.]; 4];
+        assert!(scaled.get_bounds_info(BoundsInfo {
+            x_l: &mut x_l,
+            x_u: &mut x_u,
+            g_l: &mut g_l,
+            g_u: &mut g_u,
+        }));
+        assert!(g_l[0].is_finite());
+        assert_eq!(g_u[0], f64::INFINITY);
     }
 
     #[test]
@@ -383,7 +441,7 @@ mod tests {
                     time_limit: 3.,
                     ..Default::default()
                 },
-                Termination::Optimality,
+                0.,
                 None,
             )
             .unwrap();
@@ -411,7 +469,7 @@ mod tests {
                 max_iterations: 1,
                 ..Default::default()
             },
-            Termination::Optimality,
+            0.,
             None,
         )
         .unwrap();
@@ -422,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn feasibility_termination_returns_a_point_satisfying_original_nonlinear_rows() {
+    fn an_infeasible_start_reaches_the_nearest_point_within_the_limits() {
         let m = Model::new("nearest feasible controls");
         variable!(m, 0.1 <= x <= 10., initial = 0.2);
         variable!(m, 0.1 <= y <= 10., initial = 0.2);
@@ -434,16 +492,15 @@ mod tests {
                 time_limit: 3.,
                 ..Default::default()
             },
-            Termination::Feasibility,
+            0.,
             None,
         )
         .unwrap();
-        assert_eq!(result.status, SolverStatus::Feasible);
-        assert!(!result.status.converged());
+        assert!(result.status.converged(), "{:?}", result.status);
         let a = result.x[x.var_id().unwrap().index()];
         let b = result.x[y.var_id().unwrap().index()];
         assert!(a * b >= 1. - 1e-8);
-        assert!((0.1..=10.).contains(&a) && (0.1..=10.).contains(&b));
+        assert!((a - 1.).abs() < 1e-4 && (b - 1.).abs() < 1e-4, "{a} {b}");
     }
 
     #[test]
@@ -486,6 +543,12 @@ mod tests {
             assert!(evaluator.eval_grad_f(&point, true, &mut gradient));
             assert!((gradient[0] - (2. * flow * 1.4 + flow.exp())).abs() < 1e-10);
             assert!((gradient[1] - flow * flow).abs() < 1e-10);
+            let (mut all, mut one) = ([0.; 2], [f64::NAN; 2]);
+            assert!(evaluator.eval_g(&point, true, &mut all));
+            for row in [1, 0] {
+                assert!(evaluator.eval_rows(&point, &[row], &mut one));
+                assert_eq!(one[row], all[row]);
+            }
             let mut jac = vec![0.; rows.len()];
             assert!(evaluator.eval_jac_g(
                 Some(&point),
@@ -562,7 +625,7 @@ mod tests {
                     time_limit: 3.,
                     ..Default::default()
                 },
-                Termination::Optimality,
+                0.,
                 None,
             )
             .unwrap();

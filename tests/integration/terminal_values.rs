@@ -76,7 +76,7 @@ fn dispatch_and_bound_agree_at_terminal_cut_switch() {
             );
         }
         let result = problem
-            .solve_with_gap(&SolveOptions::default(), 1e-4)
+            .solve_with_gap(&SolveOptions::default(), 3e-5) // 0.008 of `expected`
             .unwrap();
         assert!(
             (result.schedule.objective - expected).abs() < 0.01,

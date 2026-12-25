@@ -24,19 +24,32 @@ uses the Rust case schema, with storage in cubic metres.
 
 The reconstruction uses historical prices, scaled historical inflows and
 initial reservoir levels. Shared intakes and penstocks are explicit pressure
-links. Turbine knots are preserved with bilinear interpolation and declared
-linear head extrapolation. Missing commitment history uses an all-off initial
-policy. Terminal values use an explicit historical-price policy, recorded with
-the case rather than inferred from the physical laws.
+links. Missing commitment history uses an all-off initial policy.
+
+Each turbine uses its efficiency curve at nominal head for every head. The
+source also gives curves at the lowest and highest head, but these are not
+measurements: efficiency falls by 5% at the lowest reservoir head, however
+narrow the range. At Tokke that range is 3.5 m and leaves out about 13 m of
+friction, so the plant would run far below its table at 71–79% efficiency.
+
+Water left at the end is worth the energy it can still produce in the modelled
+plants, at the mean price of the week after the horizon. NVE's energy
+equivalents continue to the sea; the part produced below Hogga is subtracted,
+since water leaving the model earns nothing. Water above the highest regulated
+level (HRL) adds no value because it runs over the spillway.
 
 The Vest reach combines Lio discharge, incoming bypass/spill arrivals and natural
 inflow. Bandak remains Lio's hydraulic reference; Vest receives the water.
 Current annual minimum-release and storage tables are applied to the requested
 historical dates; historical rule revisions are not reconstructed.
 
-Conditional environmental waivers, reserve products, river costs and source
-soft-bound penalties are outside this reconstruction. Nominal storage and river
-capacities are hard. Tunnel mouths must remain submerged, and the dataset
+Bypass, spill and transfer costs come from the source. Where its cost rises with
+flow, parallel reaches carry one cost step each, up to 200 m³/s in total.
+Reservoirs may rise above HRL, to the end of the source's level curve, and then
+spill. Bypasses that the source closes permanently are left out.
+
+Conditional environmental waivers, reserve products and source soft-bound
+penalties are outside this reconstruction. River capacities are hard. Tunnel mouths must remain submerged, and the dataset
 supplies no calibrated river delays. Invalid initial storage fails instead of
 being clipped. Generated `metadata.json` records provenance, mappings and
 exclusions; consult it before interpreting a result as an operating schedule.

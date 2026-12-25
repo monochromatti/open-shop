@@ -434,6 +434,7 @@ dependencies = [
  "oximo",
  "pounce-nl",
  "pounce-nlp",
+ "rustc-hash",
  "serde",
  "serde_json",
  "thiserror",

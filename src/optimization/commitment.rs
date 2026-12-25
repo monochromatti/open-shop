@@ -1,4 +1,4 @@
-//! Unit commitment rows shared by the proposal model and the bounding master.
+//! Unit commitment rows of the linear master.
 //!
 //! With on state `z ∈ {0, 1}`, start `y ∈ [0, 1]` and the previous state
 //! `z₋`, the startup logic is the convex hull of the transition table:
@@ -8,7 +8,7 @@
 //!   z q_min ≤ q ≤ z q_max,   z P_min ≤ P ≤ z P_max
 //! ```
 
-use crate::{Bounds, HydroSystem};
+use crate::{Bounds, HydroSystem, PreparedProblem, ScheduleCase};
 use oximo::prelude::*;
 
 /// Common discharge scale, m³/s: the largest unit, tunnel or river capacity.
@@ -20,6 +20,34 @@ pub(crate) fn flow_scale(system: &HydroSystem) -> f64 {
         .chain(system.tunnels.iter().map(|e| e.capacity))
         .chain(system.rivers.iter().map(|r| r.capacity))
         .fold(1., f64::max)
+}
+
+/// Greatest value of one machine's energy in one interval, in currency:
+/// `max |price| P_max Δt`. Money matters only relative to the value of energy.
+/// The water in a large lake is worth far more than any decision about it.
+pub(crate) fn income_unit(case: &ScheduleCase) -> f64 {
+    let units = case.system.units.iter();
+    let power = units.map(|u| u.power.max.abs()).fold(0., f64::max);
+    let steps = case.prices.iter().zip(case.grid.windows(2));
+    power
+        * steps
+            .map(|(c, h)| c.abs() * (h[1] - h[0]))
+            .fold(0., f64::max)
+}
+
+/// Drop between the highest and the lowest free surface of the watercourse,
+/// in metres: the most head that gravity can supply.
+pub(crate) fn head_unit(problem: &PreparedProblem<'_>) -> f64 {
+    let system = &problem.case().system;
+    let first = system.reservoirs.len() + system.junctions.len();
+    let surfaces = (0..system.reservoirs.len()).chain(first..first + system.boundaries.len());
+    let range = surfaces
+        .map(|n| problem.node_head_bounds(n, 0))
+        .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |a, b| {
+            Bounds::new(a.min.min(b.min), a.max.max(b.max))
+        });
+    let drop = range.max - range.min;
+    if drop > 0. { drop } else { 1. }
 }
 
 /// Startup rows for on state `on`, previous state `previous` and start `start`.

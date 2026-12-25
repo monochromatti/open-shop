@@ -154,6 +154,74 @@ fn dry_outlets_have_zero_discharge_without_singular_root_evaluation() {
         assert!(s.river_withdrawal[0].iter().all(|q| q.abs() < 1e-7));
     }
 }
+/// Inflow would lift the lake above its spillway crest. A cheap outlet can
+/// release it, but only if the plan foresees the spill and the dispatch does
+/// not mistake a falling level for negative spill.
+#[test]
+fn a_cheap_outlet_opens_before_the_lake_spills() {
+    let rating = TableCurve::new(vec![80., 101., 102.], vec![0., 0., 60.]).unwrap();
+    let mut spillway = river("Lake", "Sea", RiverLaw::Level { curve: rating });
+    spillway.name = "Spillway".into();
+    spillway.gate = Bounds::new(1., 1.);
+    spillway.operation.flow_cost = 1000.;
+    let mut bypass = river("Lake", "Sea", RiverLaw::Controlled);
+    bypass.operation.flow_cost = 10.;
+    let hours = 6;
+    for volume in [1.8e6, 1.95e6] {
+        // Level 100 m at 1.8 hm³, crest at 1.9 hm³, limit at 2 hm³.
+        let mut lake = reservoir("Lake", 100., 1.8e6, 1e-5);
+        lake.initial_storage = volume;
+        let mut c = case(vec![lake], bypass.clone());
+        c.system.rivers.push(spillway.clone());
+        c.grid = (0..=hours).map(f64::from).collect();
+        c.prices = vec![0.; hours as usize];
+        c.inflows.insert("Lake".into(), vec![30.; hours as usize]);
+        let s = solve(&c);
+        // Released volumes in m³/s·h.
+        let [bypassed, spilled] = [0, 1].map(|river| {
+            let steps = s.grid.windows(2).zip(&s.river_withdrawal[river]);
+            steps.map(|(t, q)| q * (t[1] - t[0])).sum::<f64>()
+        });
+        if volume < 1.9e6 {
+            // At most 0.1 hm³ of the inflow can stay below the crest, or a
+            // little more if the lake passes the crest during the last step.
+            let excess = 30. * f64::from(hours) - 1e5 / 3600.;
+            assert!(spilled < 0.05, "{spilled}");
+            assert!(
+                (0.9 * excess..1.01 * excess).contains(&bypassed),
+                "{bypassed}"
+            );
+        } else {
+            // Above the crest from the start, so the first hours spill.
+            assert!(spilled > 0.);
+            assert!(s.river_withdrawal[1].iter().all(|&q| q >= -1e-9));
+            assert!(spilled < 0.2 * bypassed, "{spilled} {bypassed}");
+        }
+    }
+}
+/// A lake that starts half a metre above its crest releases 30 m³/s, whatever
+/// the plan. An upper bound on income must charge for this spill.
+#[test]
+fn the_bound_charges_for_spill_forced_by_the_level() {
+    let rating = TableCurve::new(vec![80., 101., 102.], vec![0., 0., 60.]).unwrap();
+    let mut spillway = river("Lake", "Sea", RiverLaw::Level { curve: rating });
+    spillway.gate = Bounds::new(1., 1.);
+    spillway.operation.flow_cost = 1000.;
+    // Level 101.5 m at 1.95 hm³, crest at 1.9 hm³.
+    let mut c = case(vec![reservoir("Lake", 101.5, 1.95e6, 1e-5)], spillway);
+    c.grid = vec![0., 1., 2.];
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let result = SchedulingProblem::new(&c)
+        .unwrap()
+        .solve_with_gap(&options, 0.1)
+        .unwrap();
+    let (bound, objective) = (result.bound.upper_bound, result.schedule.objective);
+    assert!(objective < -5000., "{objective}");
+    assert!(bound >= objective - 1e-6, "{bound} {objective}");
+}
 #[test]
 fn channels_follow_signed_level_differences_and_conserve_water_in_both_directions() {
     for direction in [-1., 0., 1.] {
@@ -502,10 +570,7 @@ fn the_optimized_gate_setting_follows_the_intermediate_rating() {
                 1e-4,
             )
             .unwrap();
-        let upper = bounded
-            .bound
-            .coupled_upper_bound
-            .expect("coupled gate-rating bound");
+        let upper = bounded.bound.upper_bound;
         assert!(
             upper >= s.objective - 1e-6 && upper - s.objective < 1e-2,
             "{upper} {}",

@@ -1,6 +1,7 @@
 //! Project physical trajectories to solver coordinates and decode solver iterates.
 
-use crate::optimization::proposal::{DiscreteControls, Proposal};
+use crate::numerics::accuracy::PHYSICAL;
+use crate::optimization::start::{DiscreteControls, StartingPoint};
 use crate::{Error, PreparedProblem, Schedule, Validation, deadline::Deadline};
 use oximo::expr::VarId;
 
@@ -32,7 +33,10 @@ pub(crate) struct DispatchInitial {
     pub reserve_capacity: Option<crate::ReserveCapacity>,
 }
 impl DispatchInitial {
-    pub(crate) fn new(p: &crate::PreparedProblem<'_>, start: &Proposal) -> Result<Self, Error> {
+    pub(crate) fn new(
+        p: &crate::PreparedProblem<'_>,
+        start: &StartingPoint,
+    ) -> Result<Self, Error> {
         let controls = start.physical_controls(p)?;
         let projected = start.on_time(&p.mesh.grid, &p.layout.schedule_time(&p.data.topology))?;
         Ok(Self {
@@ -49,27 +53,96 @@ impl DispatchInitial {
 }
 
 impl DispatchVariables {
-    pub(crate) fn reconstruct(
+    /// Values of the variables that `schedule`, on the partitions of this
+    /// program, determines directly.
+    pub(crate) fn states(
+        &self,
+        problem: &PreparedProblem<'_>,
+        schedule: &Schedule,
+    ) -> Vec<(usize, f64)> {
+        let case = problem.case();
+        let mut states = Vec::new();
+        let mut set = |ids: &[VarId], values: &[f64], base: f64, scale: f64| {
+            let values = values.iter().map(|v| (v - base) / scale);
+            states.extend(ids.iter().map(|id| id.index()).zip(values));
+        };
+        for ((ids, row), r) in self
+            .storage
+            .iter()
+            .zip(&schedule.storage)
+            .zip(&case.system.reservoirs)
+        {
+            set(ids, row, r.storage.min, r.storage.max - r.storage.min);
+        }
+        for ((ids, row), &scale) in self
+            .flow
+            .iter()
+            .zip(&schedule.unit_flow)
+            .zip(&self.unit_flow_scale)
+        {
+            set(ids, row, 0., scale);
+        }
+        for ((ids, row), &scale) in self
+            .tunnel_flow
+            .iter()
+            .zip(&schedule.tunnel_flow)
+            .zip(&self.tunnel_flow_scale)
+        {
+            set(ids, row, 0., scale);
+        }
+        for (k, &e) in problem.routing.outlets.iter().enumerate() {
+            let scale = self.river_flow_scale[e];
+            set(
+                &self.river_withdrawal[k],
+                &schedule.river_withdrawal[e],
+                0.,
+                scale,
+            );
+            set(&self.river_opening[k], &schedule.river_opening[e], 0., 1.);
+        }
+        for (ids, row) in self
+            .junction_head
+            .iter()
+            .zip(&schedule.head[case.system.reservoirs.len()..])
+        {
+            set(ids, row, 0., 1.);
+        }
+        for (e, row) in self.tunnel_opening.iter().enumerate() {
+            let mesh = problem.layout.tunnel(e);
+            for (id, cells) in row.iter().zip(&mesh.cells) {
+                if let Some(id) = id {
+                    states.push((id.index(), schedule.tunnel_opening[e][cells.start]));
+                }
+            }
+        }
+        states
+    }
+
+    /// The schedule that physically follows from the controls of `x`.
+    pub(crate) fn replay(
         &self,
         problem: &PreparedProblem<'_>,
         controls: &DiscreteControls,
         x: &[f64],
-        tolerance: f64,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
+        let controls = self.physical_controls(problem, controls, x, deadline)?;
+        problem.reconstruct_before(&controls, deadline)
+    }
+
+    fn physical_controls(
+        &self,
+        problem: &PreparedProblem<'_>,
+        controls: &DiscreteControls,
+        x: &[f64],
+        deadline: Deadline,
+    ) -> Result<crate::Controls, Error> {
         deadline.check()?;
         let (case, routing) = (problem.case(), &problem.routing);
         let layout = &problem.layout;
         let river_mesh = |r| layout.outlet(r).unwrap_or_else(|| layout.river_base());
-        // Project only solver-sized bound roundoff in the physical controls.
-        // Independent reconstruction then checks all equations and restrictions.
-        let roundoff_to_bounds = |x: f64, bounds: crate::Bounds, scale: f64| {
-            if x >= bounds.min - tolerance * scale && x <= bounds.max + tolerance * scale {
-                x.clamp(bounds.min, bounds.max)
-            } else {
-                x
-            }
-        };
+        // A control can always be chosen within its limits. What the solver may
+        // still exceed is a limit on what follows from the controls.
         let unit_flow: Vec<Vec<f64>> = self
             .flow
             .iter()
@@ -79,12 +152,10 @@ impl DispatchVariables {
                     .enumerate()
                     .map(|(t, i)| {
                         if controls.unit_on[g][layout.unit_flow(g).interval[t]] {
-                            roundoff_to_bounds(
-                                self.unit_flow_scale[g] * x[i.index()],
-                                problem.data.operating.units[g][layout.unit_flow(g).interval[t]]
-                                    .flow,
-                                self.unit_flow_scale[g],
-                            )
+                            let limits = problem.data.operating.units[g]
+                                [layout.unit_flow(g).interval[t]]
+                                .flow;
+                            (self.unit_flow_scale[g] * x[i.index()]).clamp(limits.min, limits.max)
                         } else {
                             0.
                         }
@@ -121,18 +192,15 @@ impl DispatchVariables {
                 .iter()
                 .enumerate()
                 .map(|(t, cells)| {
-                    roundoff_to_bounds(
-                        x[self.river_opening[k][cells.start].index()],
-                        problem.data.operating.river_gate[river][t],
-                        1.,
-                    )
+                    let limits = problem.data.operating.river_gate[river][t];
+                    x[self.river_opening[k][cells.start].index()].clamp(limits.min, limits.max)
                 })
                 .collect();
         }
         let junction_head: Vec<Vec<f64>> = self
             .junction_head
             .iter()
-            .map(|row| row.iter().map(|i| 100. * x[i.index()]).collect())
+            .map(|row| row.iter().map(|i| x[i.index()]).collect())
             .collect();
         let nr = case.system.reservoirs.len();
         let nj = case.system.junctions.len();
@@ -149,9 +217,9 @@ impl DispatchVariables {
                 head,
             })
         };
-        let physical_controls = crate::Controls {
+        Ok(crate::Controls {
             head_guess,
-            reserve_capacity: reserve_capacity.clone(),
+            reserve_capacity,
             commitment: controls.unit_on.clone(),
             unit_flow: unit_flow
                 .iter()
@@ -160,7 +228,21 @@ impl DispatchVariables {
                 .collect::<Result<Vec<_>, _>>()?,
             river_opening,
             tunnel_opening,
-        };
+        })
+    }
+
+    pub(crate) fn reconstruct(
+        &self,
+        problem: &PreparedProblem<'_>,
+        controls: &DiscreteControls,
+        x: &[f64],
+        tolerance: f64,
+        deadline: Deadline,
+    ) -> Result<Schedule, Error> {
+        let (case, routing) = (problem.case(), &problem.routing);
+        let layout = &problem.layout;
+        let river_mesh = |r| layout.outlet(r).unwrap_or_else(|| layout.river_base());
+        let physical_controls = self.physical_controls(problem, controls, x, deadline)?;
         // The hydraulic reconstruction needs controls, not the optimizer's
         // storage/flow trajectory. Materialize the latter only when the
         // reconstruction fails, as a point from which restoration may resume.
@@ -169,6 +251,17 @@ impl DispatchVariables {
             Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => {}
             Err(error) => return Err(error),
         }
+        let junction_head = self
+            .junction_head
+            .iter()
+            .map(|row| row.iter().map(|i| x[i.index()]).collect())
+            .collect();
+        let unit_flow = self
+            .flow
+            .iter()
+            .zip(&self.unit_flow_scale)
+            .map(|(row, scale)| row.iter().map(|i| scale * x[i.index()]).collect())
+            .collect();
         let storage = self
             .storage
             .iter()
@@ -252,8 +345,8 @@ impl DispatchVariables {
             problem,
             schedule,
             junction_head,
-            reserve_capacity.as_ref(),
-            tolerance.max(1e-7),
+            physical_controls.reserve_capacity.as_ref(),
+            tolerance.max(PHYSICAL),
         )?;
         schedule.validation.feasible = false;
         Ok(schedule)
