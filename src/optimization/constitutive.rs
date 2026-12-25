@@ -155,15 +155,15 @@ impl PhysicalFunction {
         }
     }
 
-    /// Nearby interior knots `(knot, jump_coeff)` within `radius_q` of the first
+    /// Nearby interior knots `(knot, jump_coeff)` within `radius` of the first
     /// input: concave discharge knots of a turbine table, where `jump_coeff` at
-    /// `q == q_knot` equals `discharge_kink`, or level knots of an outlet rating.
-    fn nearby_discharge_kinks(&self, [q, h, p]: [f64; 3], radius_q: f64) -> Vec<(f64, f64)> {
+    /// `q == knot` equals `discharge_kink`, or level knots of an outlet rating.
+    fn nearby_kinks(&self, [q, h, p]: [f64; 3], radius: f64) -> Vec<(f64, f64)> {
         use crate::hydraulics::machine::{generator_efficiency, motor_efficiency};
         if let Self::OutletTable(rating) = self {
             let opening = h;
             return rating
-                .nearby_kinks(q, radius_q)
+                .nearby_kinks(q, radius)
                 .map(|(level, drop)| (level, opening * drop))
                 .collect();
         }
@@ -177,18 +177,18 @@ impl PhysicalFunction {
             return Vec::new();
         }
         table
-            .nearby_concave_kinks(q, h, radius_q)
+            .nearby_concave_kinks(q, h, radius)
             .into_iter()
-            .filter_map(|(q_knot, jump)| {
+            .filter_map(|(knot, jump)| {
                 let scaled = match self {
                     Self::Efficiency(_) => jump,
                     Self::Production(_) if u.mode == crate::UnitMode::Pump => {
                         -p * motor_efficiency(u, p) * jump
                     }
-                    Self::Production(_) => q_knot * h * 0.00981 * generator_efficiency(u, p) * jump,
-                    _ => q_knot * h * 0.00981 * jump,
+                    Self::Production(_) => knot * h * 0.00981 * generator_efficiency(u, p) * jump,
+                    _ => knot * h * 0.00981 * jump,
                 };
-                (scaled != 0.0 && scaled.is_finite()).then_some((q_knot, scaled))
+                (scaled != 0.0 && scaled.is_finite()).then_some((knot, scaled))
             })
             .collect()
     }
@@ -832,37 +832,36 @@ impl Nlp {
         Ok(rows)
     }
 
-    pub(crate) fn nearby_discharge_kinks(
+    pub(crate) fn nearby_kinks(
         &self,
         x: &[f64],
         radius: f64,
-    ) -> Result<Vec<crate::optimization::nlp::sqp::DischargeKink>, Error> {
+    ) -> Result<Vec<crate::optimization::nlp::sqp::Kink>, Error> {
         let mut out = Vec::new();
         for (i, eq) in self.equations.iter().enumerate() {
             for term in &eq.terms {
-                let [(column, scale)] = term.inputs[0].coefficients.as_slice() else {
-                    continue;
-                };
-                if *scale <= 0.0 {
+                let input = &term.inputs[0];
+                if input.coefficients.is_empty() {
                     continue;
                 }
                 let inputs = term.inputs.each_ref().map(|v| v.value(x));
-                let kinks = term
-                    .function
-                    .nearby_discharge_kinks(inputs, radius * *scale);
-                for (q_knot, jump) in kinks {
-                    let target = (q_knot - term.inputs[0].constant) / *scale;
-                    let delta = target - x[*column];
-                    let coeff = term.weight * *scale * jump;
+                // How far steps up to `radius` in every column move the input.
+                let reach: f64 = input.coefficients.iter().map(|(_, a)| a.abs()).sum();
+                let kinks = term.function.nearby_kinks(inputs, radius * reach);
+                for (knot, jump) in kinks {
+                    let delta = knot - inputs[0];
+                    let coeff = term.weight * jump;
                     if coeff != 0.0 && coeff.is_finite() && delta.is_finite() {
-                        out.push(crate::optimization::nlp::sqp::DischargeKink {
+                        let mut kink = crate::optimization::nlp::sqp::Kink {
                             row: self.base_info.m as usize + i,
-                            flow: *column,
+                            input: input.coefficients.clone(),
                             delta,
-                            target,
+                            target: knot - input.constant,
                             coeff,
                             release: matches!(term.function, PhysicalFunction::OutletTable(_)),
-                        });
+                        };
+                        kink.normalize();
+                        out.push(kink);
                     }
                 }
             }
@@ -1099,12 +1098,12 @@ impl crate::optimization::nlp::sqp::SqpProblem for Nlp {
         Nlp::position_gates(self, x, lower, upper);
     }
 
-    fn nearby_discharge_kinks(
+    fn nearby_kinks(
         &self,
         x: &[f64],
         radius: f64,
-    ) -> Result<Vec<crate::optimization::nlp::sqp::DischargeKink>, Error> {
-        Nlp::nearby_discharge_kinks(self, x, radius)
+    ) -> Result<Vec<crate::optimization::nlp::sqp::Kink>, Error> {
+        Nlp::nearby_kinks(self, x, radius)
     }
 }
 

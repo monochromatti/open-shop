@@ -347,7 +347,7 @@ fn dispersed_cascade() -> ScheduleCase {
 }
 
 #[test]
-fn exact_water_plan_shuts_down_a_unit_without_enough_water() {
+fn a_unit_without_enough_water_stays_off() {
     let mut case = dispersed_cascade();
     case.grid = (0..=24).map(f64::from).collect();
     case.prices = (0..24)

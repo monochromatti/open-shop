@@ -2,22 +2,21 @@
 //! currency outside this module and scaled currency inside SCIP.
 use super::{
     Candidate, Relaxation, Search,
-    cuts::{EnergyRows, Row},
+    cuts::{Cut, EnergyRows},
     dispatcher::{Dispatch, Dispatcher, Laws, Start},
-    dual::{Priced, Program},
+    dual::Priced,
     gates::Gates,
     hydraulics,
     linearized::LocalLaws,
     master::CommandColumns,
+    program::Program,
     relative_gap,
     search::search,
 };
-use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
+use crate::numerics::accuracy::{PHYSICAL, SHARE, budget};
 use crate::optimization::{commitment, master::Master};
-use crate::{
-    Bounds, Error, PreparedProblem, deadline::Deadline, optimization::nlp::linear_expression,
-};
-use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
+use crate::{Bounds, Controls, Error, PreparedProblem, deadline::Deadline};
+use oximo::{ScipOptions, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
 
 /// Most linear programs solved before the tree or SCIP takes over.
@@ -74,102 +73,6 @@ impl PreparedProblem<'_> {
         if unit > 0. { unit } else { 1. }
     }
 
-    /// With fixed tunnel positions, controlled withdrawals determine the
-    /// remaining gate decisions by inversion of their linear law.
-    pub(crate) fn gates_follow_withdrawals(&self) -> bool {
-        let operating = &self.data.operating;
-        operating
-            .tunnels
-            .iter()
-            .flatten()
-            .all(|t| t.positions.len() == 1)
-            && self.routing.outlets.iter().all(|&r| {
-                matches!(
-                    self.case().system.rivers[r].law,
-                    crate::RiverLaw::Controlled
-                ) || operating.river_gate[r].iter().all(|b| b.min == b.max)
-            })
-    }
-
-    /// A water-plan search on a restricted control partition, not an objective
-    /// bound. Only independent hydraulic reconstruction can accept its commands.
-    pub(crate) fn water_candidate(
-        &self,
-        cuts: &[usize],
-        warm: Option<&crate::Controls>,
-        allowance: f64,
-    ) -> Result<Option<crate::Controls>, Error> {
-        let started = Instant::now();
-        let income_unit = self.income_unit();
-        let deadline = crate::deadline::Deadline::after(started, allowance);
-        deadline.check()?;
-        let model = Model::new("affine river water plan");
-        let mut master = Master::new(self, &model);
-        let generation = master.commitment(self, &model, None)?;
-        master.routing(self, &model)?;
-        master.water_balance(self, &model, false, None)?;
-        master.candidate_controls(self, &model, cuts, warm)?;
-        self.observations
-            .constrain(&model, &master.columns, master.zero);
-        self.routing
-            .paths
-            .storage_control_points(&self.layout, deadline, |r, t, f, c| {
-                let domain = self.case().system.reservoirs[r].storage;
-                let scale = domain.max - domain.min;
-                let bounds =
-                    self.data.operating.reservoirs[r].interval_storage[self.mesh.interval[t]];
-                let storage = master.storage[[r, t]] * (1. - f)
-                    + master.storage[[r, t + 1]] * f
-                    + linear_expression(c, &master.columns, master.zero) / scale;
-                constraint!(model, storage >= (bounds.min - domain.min) / scale);
-                constraint!(model, storage <= (bounds.max - domain.min) / scale);
-            })?;
-        let mut value = master.inventory_value(self, &model)?;
-        for (g, unit) in self.case().system.units.iter().enumerate() {
-            for (t, &j) in self.mesh.interval.iter().enumerate() {
-                let flow = self.data.operating.units[g][j].flow;
-                let q = (flow.min + flow.max) * 0.5;
-                if q <= 0. {
-                    continue;
-                }
-                let head = self.unit_head_bounds(g, j);
-                let nominal_conversion = unit.trial_power(q, (head.min + head.max) * 0.5) / q;
-                value = value
-                    + generation.flow[g][t]
-                        * (nominal_conversion
-                            * unit.mode.power_sign()
-                            * self.case().prices[j]
-                            * self.mesh.dt[t]);
-            }
-        }
-        objective!(model, Max, value / income_unit);
-        deadline.check()?;
-        let remaining = allowance - started.elapsed().as_secs_f64();
-        if remaining <= 0. {
-            return Ok(None);
-        }
-        let options = ScipOptions::default()
-            .threads(1)
-            .verbose(false)
-            .mip_gap(0.05)
-            .real_param("numerics/feastol", LINEAR)
-            .real_param("heuristics/completesol/maxunknownrate", 1.0)
-            .time_limit(Duration::from_secs_f64(remaining));
-        // The persistent interface passes the warm commands as a partial start.
-        let output = ScipPersistent::new()
-            .solve(&model, &options)
-            .map_err(|e| Error::Solver(e.to_string()))?;
-        let Some(best) = output.best() else {
-            return Ok(None);
-        };
-        let gates = Gates::fixed(self, master.zero);
-        let reserve = generation.reserve.map(|r| r.ids());
-        let columns = master.command_columns(self, &gates, 1., &[], reserve, true);
-        Ok(Some(
-            columns.candidate(|v| best.value(v).unwrap_or(0.)).controls,
-        ))
-    }
-
     /// Upper bound of the case, or of a schedule's commitment. A search also
     /// passes the plans it finds to `dispatch`.
     pub(crate) fn solve_relaxation(
@@ -200,13 +103,14 @@ impl PreparedProblem<'_> {
         let mut master = Master::new(self, &model);
         let generation = master.commitment(self, &model, fixed.as_deref())?;
         master.routing(self, &model)?;
-        let storage =
-            master.water_balance(self, &model, true, known.as_ref().map(|k| &k.volumes[..]))?;
+        let storage = master.water_balance(self, &model, known.as_ref().map(|k| &k.volumes[..]))?;
         let (zero, flows) = (master.zero, &master.columns);
         self.observations.constrain(&model, flows, zero);
         let mut value =
             generation.energy + generation.value + master.inventory_value(self, &model)?
-                - self.observations.cost(&model, flows, zero, None)?;
+                - self
+                    .observations
+                    .cost(&model, flows, Some(&master.column_bounds), zero, None)?;
 
         // Heads, energy and gate positions.
         let rows = hydraulics::MasterRows::new(self, &master);
@@ -243,7 +147,6 @@ impl PreparedProblem<'_> {
             return self.relax(search, deadline, max_relative_gap, dispatch, known);
         }
         let known = known.map(|k| k.upper_bound);
-        let first = matches!(search, Search::First);
         let prior = match search {
             Search::Tighten(_, bound) => Some(bound),
             Search::Bound(..) => None,
@@ -257,13 +160,20 @@ impl PreparedProblem<'_> {
                     // A given commitment tells equal units apart.
                     fixed.is_none(),
                 );
-                let local = LocalLaws::new(self, &model, &network, &gates, &heads);
-                let laws = |plan: &Candidate| {
-                    let trajectory = self.reconstruct_before(&plan.controls, deadline);
+                let local = LocalLaws::new(self, &model, &network, &gates, &heads, deadline);
+                let laws = |controls: &Controls| {
+                    let trajectory = self.reconstruct_before(controls, deadline);
                     local.as_ref()?.near(&trajectory.ok()?).ok()
                 };
+                let aim = match search {
+                    Search::First => Aim::AnyPlan,
+                    Search::Improve(plan, _) => {
+                        Aim::Better(Box::new(Candidate::from_schedule(self, plan)?))
+                    }
+                    _ => Aim::Best,
+                };
                 let upper_bound =
-                    cuts.search_plans(columns, dispatch, &laws, deadline, known, first)?;
+                    cuts.search_plans(columns, dispatch, &laws, deadline, known, aim)?;
                 return Ok(Relaxation {
                     upper_bound,
                     coupled_upper_bound: None,
@@ -317,6 +227,14 @@ fn smallest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     a.into_iter().chain(b).reduce(f64::min)
 }
 
+/// What a search for plans is after.
+enum Aim {
+    AnyPlan,
+    Best,
+    /// A better plan than this verified one, which may still have better flows.
+    Better(Box<Candidate>),
+}
+
 /// The linear relaxation, to which each solution adds the energy laws it
 /// violates.
 struct Cuts<'a> {
@@ -330,7 +248,7 @@ struct Cuts<'a> {
 }
 
 impl Cuts<'_> {
-    fn add(&self, rows: Vec<Row>) {
+    fn add(&self, rows: Vec<Cut>) {
         for row in rows {
             let terms = row
                 .terms
@@ -402,7 +320,7 @@ impl Cuts<'_> {
     }
 
     /// Dispatch plans near the solutions of the linear programs, then search
-    /// every plan. `first` tries them one by one, because any will do.
+    /// every plan.
     fn search_plans<'d>(
         self,
         columns: CommandColumns,
@@ -410,7 +328,7 @@ impl Cuts<'_> {
         laws: &'d Laws<'d>,
         deadline: Deadline<'d>,
         known: Option<f64>,
-        first: bool,
+        aim: Aim,
     ) -> Result<f64, Error> {
         let bound = std::thread::scope(|scope| {
             let mut dispatcher = Dispatcher::start(
@@ -422,23 +340,36 @@ impl Cuts<'_> {
                 self.feasible,
                 self.income_unit,
             );
+            // Any plan will do, so try them one by one.
+            let one_by_one = matches!(aim, Aim::AnyPlan);
+            if let Aim::Better(plan) = aim {
+                dispatcher.submit(*plan);
+            }
             // The tree continues these cuts, so leave it half of the time.
             let half = deadline.within(Instant::now(), deadline.remaining() / 2.);
             let mut waiting = None;
             let upper = self.tighten(half, |start| {
-                waiting = dispatcher.complete(start);
-                if first {
+                if dispatcher.idle() {
+                    dispatcher.complete(start);
+                    waiting = None;
+                } else {
+                    waiting = Some(start);
+                }
+                if one_by_one {
                     dispatcher.finish()?;
                 }
                 Ok(deadline.stopped())
             })?;
             if let Some(start) = waiting {
-                dispatcher.queue(start);
+                dispatcher.complete(start);
             }
+            let accuracy = SHARE * budget(self.gap, 1.);
+            let program = Program::new(self.model, self.implied_upper, accuracy);
             search(
                 self.model,
                 self.energy,
                 columns,
+                program,
                 dispatcher,
                 smallest(known, upper).unwrap_or(f64::INFINITY),
                 deadline,

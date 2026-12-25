@@ -223,12 +223,18 @@ impl PiqpStatus {
     }
 }
 
+/// Error at which PIQP by default takes multipliers for a proof that no point
+/// exists.
+pub(crate) const QUICK_PROOF: f64 = 1e-4;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PiqpConfig {
     pub eps_abs: f64,
     pub eps_rel: f64,
     pub eps_duality_gap_abs: f64,
     pub eps_duality_gap_rel: f64,
+    /// Error allowed in a proof that no point exists.
+    pub eps_infeasible: f64,
     pub max_iter: i32,
 }
 
@@ -239,6 +245,7 @@ impl Default for PiqpConfig {
             eps_rel: LINEAR,
             eps_duality_gap_abs: EQUATION,
             eps_duality_gap_rel: LINEAR,
+            eps_infeasible: QUICK_PROOF,
             max_iter: 250,
         }
     }
@@ -300,6 +307,7 @@ fn build_settings(config: PiqpConfig) -> ffi::PiqpSettings {
         let mut s = settings.assume_init();
         s.eps_abs = config.eps_abs;
         s.eps_rel = config.eps_rel;
+        s.eps_primal_inf = config.eps_infeasible;
         s.eps_duality_gap_abs = config.eps_duality_gap_abs;
         s.eps_duality_gap_rel = config.eps_duality_gap_rel;
         s.max_iter = config.max_iter;

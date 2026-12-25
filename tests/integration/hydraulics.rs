@@ -430,7 +430,7 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
     case.prices = vec![100.];
     case.commitment.insert("Unit".into(), vec![true]);
     case.commitment.insert("Downstream unit".into(), vec![true]);
-    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -444,10 +444,13 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.1);
     let solution = problem
-        .solve(&SolveOptions {
-            time_limit: 10.,
-            ..Default::default()
-        })
+        .refine(
+            &controls,
+            &SolveOptions {
+                time_limit: 10.,
+                ..Default::default()
+            },
+        )
         .unwrap();
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     assert!((solution.unit_flow[0][0] - 12. / (0.00981 * 150. * 0.9)).abs() < 1e-5);

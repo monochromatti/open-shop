@@ -17,6 +17,7 @@
 //!                 plan by nonlinear dispatch                     (search.rs);
 //!                 completion.rs finds first plans near the relaxation,
 //!                 with the tunnel laws near a simulation        (linearized.rs)
+//!                 and what contradictions teach                 (decisions.rs)
 //! 4. bound only   without dispatch, add pressure envelopes and the coupled
 //!                 hydraulics (hydraulics.rs) and let SCIP branch spatially
 //!                 on the resulting MINLP
@@ -28,6 +29,7 @@
 mod completion;
 mod curves;
 mod cuts;
+mod decisions;
 mod dispatcher;
 mod dual;
 mod energy;
@@ -36,6 +38,8 @@ mod hydraulics;
 mod linearized;
 mod master;
 mod model;
+mod program;
+mod ranges;
 mod relaxation;
 mod search;
 mod spill;

@@ -8,53 +8,18 @@ use super::{
 };
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
-    Bounds, Controls, Error, Object, Plant, PreparedProblem, ScheduleCase, SoftTarget, Tunnel,
-    Unit,
+    Bounds, Controls, Error, Object, Plant, PreparedProblem, Schedule, ScheduleCase, SoftTarget,
+    Tunnel, Unit,
     operation::data::opening_at,
-    optimization::{master::Master, start::DiscreteControls},
+    optimization::{
+        master::Master,
+        start::{DiscreteControls, StartingPoint},
+    },
     reserves::CapacityIds,
 };
 use oximo::prelude::*;
 
 impl<'m> Master<'m> {
-    /// Tie only outfall commands, and only within the current candidate blocks.
-    pub(super) fn candidate_controls(
-        &self,
-        problem: &PreparedProblem<'_>,
-        model: &Model,
-        cuts: &[usize],
-        warm: Option<&Controls>,
-    ) -> Result<(), Error> {
-        let nc = problem.mesh.cells.len();
-        for (g, outfall) in problem.data.topology.unit_outfalls.iter().enumerate() {
-            if outfall.is_some() {
-                for w in cuts.windows(2) {
-                    let first = w[0];
-                    for j in first + 1..w[1] {
-                        constraint!(model, self.on[[g, j]] == self.on[[g, first]]);
-                        constraint!(
-                            model,
-                            self.flow[[g, problem.mesh.cells[j].start]]
-                                == self.flow[[g, problem.mesh.cells[first].start]]
-                        );
-                    }
-                }
-            }
-            if let Some(warm) = warm {
-                for j in 0..nc {
-                    model.set_initial(self.on[[g, j]], f64::from(warm.commitment[g][j]))?;
-                    for t in problem.mesh.cells[j].clone() {
-                        model.set_initial(
-                            self.flow[[g, t]],
-                            warm.unit_flow[g][j] / self.flow_scale,
-                        )?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Linear limits on electrical power from the ranges of head.
     ///
     /// ```text
@@ -263,6 +228,19 @@ pub(crate) struct Candidate {
     pub controls: Controls,
 }
 
+impl Candidate {
+    /// The plan of a schedule, from its own commands.
+    pub fn from_schedule(
+        problem: &PreparedProblem<'_>,
+        schedule: &Schedule,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            plan: StartingPoint::from_schedule(problem, schedule)?.controls,
+            controls: schedule.controls()?,
+        })
+    }
+}
+
 /// Where the commands of a schedule are found in a solution of the master.
 #[derive(Clone)]
 pub(super) struct CommandColumns {
@@ -468,6 +446,20 @@ impl CommandColumns {
         let (plan, mut controls) = (self.plan(&x), self.controls(&x));
         controls.commitment.clone_from(&plan.unit_on);
         Candidate { plan, controls }
+    }
+
+    /// Commands with exactly the flows of a point of the master, which balance
+    /// the water. A unit can then run below its least flow.
+    pub fn unrounded(&self, x: impl Fn(VarId) -> f64) -> Controls {
+        let mut controls = self.controls(&x);
+        for (g, row) in self.flow.iter().enumerate() {
+            for (j, terms) in row.iter().enumerate() {
+                let flow = terms.iter().map(|&(v, a)| x(v) * a).sum::<f64>().max(0.);
+                controls.unit_flow[g][j] = flow;
+                controls.commitment[g][j] = flow > 0.;
+            }
+        }
+        controls
     }
 
     /// Commands from a point of the master. The number of running units

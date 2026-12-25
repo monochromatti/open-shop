@@ -92,10 +92,9 @@ than the bound. Within two seconds, `solve_with_gap` missed the best plan by
 more than 0.2% in 14 cases, by up to a third.
 
 The present version was run on 132 such cases. All gave a schedule, and none
-earned more than the bound. Two missed the best plan by more than 0.2%, by 1.6%
-and 2.5%. In the first, dispatch of the same on/off plan ended in another local
-optimum. The second did not try the best plan in time, and its bound was too
-loose to point there. With ten seconds one of two runs found it.
+earned more than the bound. One missed the best plan by more than 0.2%, by
+2.5%. It did not try the best plan in time, and its bound was too loose to point
+there. With ten seconds one of two earlier runs found it.
 
 ## Time
 
@@ -104,6 +103,50 @@ days and 40 over fourteen. Two linear programs take 5 and 10 seconds of that.
 Most of the rest are quadratic programs of the dispatch. Over fourteen days
 one iteration costs twice as much, and half as many again are needed. Sixty
 seconds are barely enough there.
+
+## Small ponds below delayed rivers
+
+The bundled cascade was run for seven days with one hour of delay in every
+river, so that water needs three hours to a pond of 1,000 m³, and with ponds up
+to a thousand times as large over the same levels. Plans are bounded on common
+steps, for 15 seconds before and 8 now.
+
+| Case | Income before | Income now | Gap now |
+| --- | --- | --- | --- |
+| One-hour delays, 1,000 m³ | no schedule | 534,081 | 1.4% |
+| Original delays, 1,000 m³ | 435,485 | 435,485 | 4.6% |
+| Original delays, 10,000 m³ | 394,304 | 545,712 | 1.5% |
+| Spread-out delays, 1,000 m³ | 417,807 | 417,807 | 14.6% |
+
+The larger pond earned less before, although it can follow every plan of the
+smaller one. Plans were rounded before their simulation, which filled the pond
+far beyond its size, and no plan obeyed the laws written near such levels.
+
+Another pond must keep the unit above it running, because the water of the last
+half hour would arrive after the pond is empty. Fixing one decision after the
+other never finds this. SCIP's own searches for plans did, within a second or
+two, and a separate planner for water alone found plans for the spread-out
+delays. Both are gone. The completion of a plan now
+[learns from each contradiction](https://doi.org/10.1016/j.disopt.2006.10.006),
+which serves every watercourse in the same way. After a contradiction it
+continues from the point nearest to the failed plan, as the
+[feasibility pump](https://doi.org/10.1007/s10107-004-0570-3) does. Continuing
+from the best income instead took up to 27 seconds to the first schedule.
+
+The table compares both on the pond of 1,000 m³ with spread-out delays, over
+seven days and with 15 seconds for each run. Five cases have random prices and
+inflows. The first schedule comes later than from the planner, but earns more.
+
+| Prices and inflows | Income before | Income now | First schedule before | now |
+| --- | --- | --- | --- | --- |
+| Original | 417,807 | 443,314 | 0.5 s | 3.2 s |
+| Random 1 | 413,284 | 424,412 | 0.6 s | 2.3 s |
+| Random 2 | 379,414 | 390,274 | 0.7 s | 5.4 s |
+| Random 3 | 388,146 | 405,210 | 0.7 s | 2.5 s |
+| Random 4 | 460,111 | 481,355 | 0.6 s | 4.8 s |
+| Random 5 | 418,152 | 437,496 | 0.7 s | 4.3 s |
+
+Over six days with the original prices, income is 0.4% lower than before.
 
 ## Where the gap comes from
 
@@ -142,7 +185,15 @@ about ten seconds.
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
-Three parts look like special cases but are needed. Without the restart from
-the lowest discharge, or without the restart from a verified schedule, some
-dispatches miss limits that depend on the level. Without the separate water
-planner, the cascade with spread-out delays gets no schedule in 15 seconds.
+Dispatch once restarted from the lowest discharge when it could not reach the
+limits, and from a verified schedule when it could not return to them. Both only
+covered for a flaw: a step could break the power law to obey a power limit, and
+the simulation then undid it. With that corrected, 4,176 fixed on/off plans of
+78 random watercourses give the same schedules without the restarts, five more
+plans get one, and the solves take a fifth less time.
+
+One known weakness remains. A dispatch can end where every small change raises
+the violation, although a schedule exists elsewhere. This happens for a lake
+whose level falls 50 m over 18,000 m³ within an hour. At high flow the lake below
+stays full, at low flow it drains and the head rises, and only the lowest flows
+obey the power limit. The restart from the lowest discharge found them.

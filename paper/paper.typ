@@ -1380,16 +1380,8 @@ error. Only a schedule that passes both checks counts as verified.
 == Initialization and commitment search
 
 Saved controls provide a starting trajectory after reconstruction with
-the current inputs. Without saved controls, a cascade with dispersed
-arrivals, affine routing and a unit discharging to a river can admit a
-simpler initial water plan. This requires prescribed tunnel positions and
-outlet gates that are fixed or recoverable from withdrawals. We first
-tie the states and discharges of units feeding rivers across adjacent
-intervals, then release these equalities in successive plans. We preserve
-decision times near prescribed changes in commitment. A nominal power
-conversion ranks the plans, and replay determines which can be retained.
-These temporary equalities never restrict the subsequent search or its
-objective bound.
+the current inputs. Without saved controls, the first plans come from the
+search itself.
 
 The search relaxation is a linear program with the integer decisions of
 the operating grid. It contains the water balances, river transport,
@@ -1431,9 +1423,12 @@ from the row prices alone.
 The first plans come from the program itself, but its rows must hold for
 every schedule and so leave the flow $Q$ of a tunnel a range at given heads
 $h_a$ and $h_b$. Over many days a plan could then count on water that never
-arrives, or fill a reservoir that spills. We therefore simulate the controls
-of the plan nearest to the continuous solution and write the law
-$R Q abs(Q) = D(h_a, h_b)$ near the simulated heads $h^circle.small$. The
+arrives, or fill a reservoir that spills. We therefore simulate the discharges
+of the continuous solution and write the law $R Q abs(Q) = D(h_a, h_b)$ near
+the simulated heads $h^circle.small$. These discharges balance the water of
+every reservoir, although a unit may run below its least flow. Rounded to a
+plan they would not: a small forebay below a delayed river would fill far
+beyond its capacity, and no plan obeys laws written near such heads. The
 driving head $D$ is $h_a - h_b$ in a tunnel without mouths. Let
 $D^circle.small$ be its simulated value and $Q^circle.small$ the flow that it
 drives through resistance $R$. The residual for the changes is
@@ -1469,15 +1464,48 @@ unit runs. Here $M$ exceeds the head term, so the rows do not limit the heads
 while the unit rests. A running unit pays for the head that its own flow and
 that of its neighbours remove.
 
-The rows for tunnels and units are approximate. They guide the completion of a
-plan only and never enter the bound.
+A small reservoir below a delayed river can pass a limit within a step although
+its storage is allowed at both ends and at the sampled times between them. Each delay moves a constant release into a
+piecewise linear inflow, so storage within a step is a piecewise quadratic
+curve. Each piece lies between its smallest and largest Bernstein coefficients,
+and we limit these.
 
-To complete a plan we fix the decisions in turn,
-those closest to a whole value first, and tighten the ranges after each. A
-decision whose nearest value no longer fits takes the other one. Once all are
-fixed we solve the program again for flows and storage. If the rows together
-leave no solution, we fix half as many and let the remaining decisions adapt.
-These plans supply an early schedule while the tree is being prepared.
+The rows for tunnels, units and storage within steps are approximate or stricter
+than the physics. They guide the completion of a plan only and never enter the
+bound.
+
+To complete a plan we fix the decisions in turn, those closest to a whole value
+first, and tighten the ranges after each. Decisions can contradict each other. A
+unit must run throughout, for example, if the pond below it cannot bridge a
+stop. Some row $sum_j a_j x_j <= b$ then has no point within the ranges. Each of
+these ranges follows from an earlier row and earlier ranges. Going back along
+these reasons gives sets $D_1$ and $D_0$ of decisions fixed at one and zero that
+cannot be taken together, so that every plan obeys
+
+$ sum_(j in D_1) z_j - sum_(j in D_0) z_j <= abs(D_1) - 1. $
+
+We add this row and withdraw decisions back to where it settles one of them the
+other way. This is the conflict analysis of @achterberg.
+
+Once all decisions are fixed we solve the program for flows and storage. If it
+has no solution, its multipliers $lambda$ combine the rows into a single one,
+$ sum_j (A^top lambda)_j x_j <= b^top lambda, $
+that no point within the ranges obeys. We verify this in the original numbers,
+drop the smallest terms while the contradiction remains, and learn from this row
+as from any other. All decisions are withdrawn. The next starting point obeys
+the learned rows and has the states nearest to those $overline(z)$ of the
+rejected plan,
+
+$ min sum_(j: overline(z)_j=1) (1-z_j) + sum_(j: overline(z)_j=0) z_j, $
+
+so that the plan changes only where it has to. This is the feasibility pump of
+@feasibility-pump. The decisions of the latest contradiction are then taken
+first. There are finitely many sets of decisions, so the completion ends with a
+plan or with the proof that these rows allow none, unless time runs out or a
+linear program cannot be solved.
+
+These plans supply an early schedule while the tree is being prepared. In the
+tree, idle processors complete the solutions of its nodes in the same way.
 
 Several plans are dispatched at once, one on each processor besides the one
 that searches the tree. The starting point of a dispatch is the relaxation's own trajectory, which already respects
@@ -1505,7 +1533,10 @@ We use trust-region sequential quadratic programming (SQP)~@nocedal[ch. 18].
 At each iteration we eliminate fixed variables and use sparse defining
 equations to express dependent steps in the remaining coordinates.
 We bound the remaining step in the maximum norm and penalize slacks
-in the linearized constraints with linear and quadratic terms.
+in the linearized limits with linear and quadratic terms. An equation of the
+physics that holds at the current point has no slack, and taking no step always
+satisfies it. With a slack the program would break the power law, for example,
+to obey a power limit, and the simulation that follows would undo the step.
 PIQP~@piqp solves the resulting sparse quadratic program. Back-substitution
 recovers the full step and the multipliers of the eliminated equations.
 
@@ -1570,13 +1601,12 @@ The planning model measures income in the same unit $m$, discharge as a
 share of the largest capacity, and head as a share of the drop between the
 highest and lowest free surface. No scale is chosen by hand.
 
-Dispatch can stop where no small change of the water plan reduces its
-violation, although a feasible plan exists. For example, less discharge can
+Dispatch can stop where no small change of the schedule reduces its
+violation, although a feasible schedule exists. For example, less discharge can
 raise power late in an interval when it keeps the forebay fuller by then.
 Additional operating observations only add constraints and cannot free such
-a point. Dispatch then restarts once with every running machine at its lowest
-discharge, where all upper limits on flow and power are slack, and approaches
-the limits from that side.
+a point. Dispatch then reports a local infeasibility, and the search continues
+with another plan.
 
 All accuracies follow from the violation $epsilon$ of a scaled limit that
 replay accepts. Dispatch satisfies its constraints to $epsilon slash 10$. Each
@@ -1593,6 +1623,8 @@ inequality so the quadratic subproblem sees both slopes across the knot.
 The same holds for the level knots of an outlet rating, where spill costs
 more above the crest than below it. A single slope would instead predict
 negative spill for a level that falls past the crest, which creates water.
+The input of a law can be a combination $sum_j a_j x_j$, such as the mean level
+over a step. The inequality then limits that combination.
 The first program of a solve has no multipliers yet, so its Hessian lacks the
 curvature of the constraints. It only provides them, and a second program at
 the same point gives the first step.

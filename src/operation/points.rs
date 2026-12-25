@@ -246,6 +246,14 @@ impl OperatingPoint {
         Ok((state, power))
     }
 
+    /// Whether the point lies within a step over which dispersed arrivals bend
+    /// the storage path. Its extremes then move with the flows, while those of
+    /// a straight path stay at the vertices that the balance already limits.
+    fn on_curved_storage(&self, p: &PreparedProblem<'_>, r: usize) -> bool {
+        let fraction = self.storage[r].1;
+        p.routing.has_dispersion && fraction > 0. && fraction < 1.
+    }
+
     fn volume(&self, r: usize, storage: &[f64], columns: &[f64]) -> f64 {
         let (t, f, correction) = &self.storage[r];
         storage[*t] * (1. - f) + storage[*t + 1] * f + correction.value(columns)
@@ -1020,6 +1028,13 @@ impl OperatingPoints {
                 if !node_active(point, r) {
                     continue;
                 }
+                if point.on_curved_storage(p, r) {
+                    let bounds = p.data.operating.reservoirs[r].interval_storage[operating_t];
+                    let range = reservoir.storage.max - reservoir.storage.min;
+                    let share = (fixed_volume(r) - reservoir.storage.min) / range;
+                    constraint!(m, share >= (bounds.min - reservoir.storage.min) / range);
+                    constraint!(m, share <= (bounds.max - reservoir.storage.min) / range);
+                }
                 let lo = reservoir.level.trial_level(reservoir.storage.min);
                 let hi = reservoir.level.trial_level(reservoir.storage.max);
                 if reservoir_vertex(point, r) == Some(0) {
@@ -1512,6 +1527,17 @@ impl OperatingPoints {
             let t = point.interval;
             let operating_t = p.mesh.interval[t];
             let (state, power) = point.evaluate(p, &pressure, &controls, schedule, columns)?;
+            for (r, reservoir) in s.reservoirs.iter().enumerate() {
+                if point.groups[p.layout.component(r)] && point.on_curved_storage(p, r) {
+                    let limits = p.data.operating.reservoirs[r].interval_storage[operating_t];
+                    excess = excess.max(violation(
+                        point.volume(r, &schedule.storage[r], columns),
+                        limits.min,
+                        limits.max,
+                        (reservoir.storage.max - reservoir.storage.min).max(1.),
+                    ));
+                }
+            }
             for (g, u) in s.units.iter().enumerate() {
                 if !point.plants[p.data.topology.unit_plants[g]] {
                     continue;

@@ -278,6 +278,7 @@ pub(crate) fn assemble(
         - problem.observations.cost(
             &m,
             &columns,
+            None,
             zero,
             f.start.map(|_| reference_columns.as_slice()),
         )?;

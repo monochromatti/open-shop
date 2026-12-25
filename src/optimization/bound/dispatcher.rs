@@ -4,11 +4,11 @@
 
 use super::{
     completion::complete,
-    dual::Program,
     linearized::Linearization,
     master::{Candidate, CommandColumns},
+    program::Program,
 };
-use crate::{Error, deadline::Deadline, optimization::start::DiscreteControls};
+use crate::{Controls, Error, deadline::Deadline, optimization::start::DiscreteControls};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -20,8 +20,8 @@ use std::{
 /// Value of a plan's verified schedule in currency.
 pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
 
-/// Tunnel and unit laws near the simulated trajectory of a plan.
-pub(super) type Laws<'a> = dyn Fn(&Candidate) -> Option<Linearization<'a>> + Sync + 'a;
+/// Tunnel and unit laws near the trajectory that follows from controls.
+pub(super) type Laws<'a> = dyn Fn(&Controls) -> Option<Linearization<'a>> + Sync + 'a;
 
 /// A continuous master and its solution.
 pub(super) type Start = Box<(Program, Vec<f64>)>;
@@ -164,38 +164,25 @@ impl Dispatcher {
         }
     }
 
-    /// Use an idle thread to complete and value a plan near a point of the
-    /// master. Returns the start if every thread is busy.
-    pub fn complete(&mut self, start: Start) -> Option<Start> {
-        self.collect();
-        if self.pending >= self.threads {
-            return Some(start);
-        }
-        self.send(Request::Complete(start));
-        None
+    /// Queue a plan to be valued.
+    pub fn submit(&mut self, candidate: Candidate) {
+        self.send(Request::Plan(Box::new(candidate)));
     }
 
-    /// Complete and value a plan while the tree is set up.
-    pub fn queue(&mut self, start: Start) {
+    /// Queue a point of the master, near which to complete and value a plan.
+    pub fn complete(&mut self, start: Start) {
         self.send(Request::Complete(start));
+    }
+
+    /// Whether a thread has nothing to do.
+    pub fn idle(&mut self) -> bool {
+        self.collect();
+        self.pending < self.threads
     }
 
     fn send(&mut self, request: Request) {
         self.work.add(request);
         self.pending += 1;
-    }
-
-    /// Queue a plan.
-    pub fn submit(&mut self, candidate: Candidate) {
-        self.send(Request::Plan(Box::new(candidate)));
-    }
-
-    /// Use an idle thread for a plan that need not be valued.
-    pub fn offer(&mut self, candidate: impl FnOnce() -> Candidate) {
-        self.collect();
-        if self.pending < self.threads {
-            self.submit(candidate());
-        }
     }
 
     fn receive(&mut self, answer: Answer) {

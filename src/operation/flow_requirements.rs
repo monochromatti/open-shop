@@ -596,11 +596,13 @@ impl FlowEquations {
 
     /// Linear epigraphs for total variation and priced release deficits, and
     /// the linear usage cost of released water. Variation is charged once per
-    /// change. Deficits and usage are priced by volume.
+    /// change. Deficits and usage are priced by volume. Given the `ranges` of
+    /// the columns, every change and deficit gets its greatest value as limit.
     pub fn cost<'a>(
         &self,
         model: &'a oximo::Model,
         columns: &[oximo::expr::Expr<'a>],
+        ranges: Option<&[Bounds]>,
         zero: oximo::expr::Expr<'a>,
         initial: Option<&[f64]>,
     ) -> Result<oximo::expr::Expr<'a>, Error> {
@@ -612,6 +614,10 @@ impl FlowEquations {
             if let Some(initial) = initial {
                 let shortfall = (penalty.minimum - penalty.rate.value(initial)).max(0.);
                 model.set_initial(deficit[[k]], shortfall / penalty.scale)?;
+            }
+            if let Some(ranges) = ranges {
+                let most = (penalty.minimum - penalty.rate.bounds(ranges).min).max(0.);
+                model.set_bounds(deficit[[k]], 0., most / penalty.scale)?;
             }
             let rate = crate::optimization::nlp::linear_expression(&penalty.rate, columns, zero);
             constraint!(
@@ -627,6 +633,11 @@ impl FlowEquations {
         for (k, (difference, coefficient, scale)) in self.changes.iter().enumerate() {
             if let Some(initial) = initial {
                 model.set_initial(change[[k]], difference.value(initial).abs() / scale)?;
+            }
+            if let Some(ranges) = ranges {
+                let range = difference.bounds(ranges);
+                let most = range.min.abs().max(range.max.abs());
+                model.set_bounds(change[[k]], 0., most / scale)?;
             }
             let delta =
                 crate::optimization::nlp::linear_expression(difference, columns, zero) / *scale;
