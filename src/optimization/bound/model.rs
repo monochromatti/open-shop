@@ -102,8 +102,7 @@ impl PreparedProblem<'_> {
         let mut master = Master::new(self, &model);
         let generation = master.commitment(self, &model, fixed.as_deref())?;
         master.routing(self, &model)?;
-        let storage =
-            master.water_balance(self, &model, true, known.as_ref().map(|k| &k.volumes[..]))?;
+        let storage = master.water_balance(self, &model, known.as_ref().map(|k| &k.volumes[..]))?;
         let (zero, flows) = (master.zero, &master.columns);
         self.observations.constrain(&model, flows, zero);
         let mut value =

@@ -287,12 +287,18 @@ impl Rows {
                 if !changed {
                     continue;
                 }
-                changes.push(Change {
-                    column: j,
-                    before: (old_lb, old_ub),
-                    after: (lb[j], ub[j]),
-                    row: Some(i),
-                });
+                let mut before = (old_lb, old_ub);
+                for after in [(lb[j], old_ub), (lb[j], ub[j])] {
+                    if after != before {
+                        changes.push(Change {
+                            column: j,
+                            before,
+                            after,
+                            row: Some(i),
+                        });
+                    }
+                    before = after;
+                }
                 let (l1, u1) = Row::ends(term, lb, ub);
                 least += l1 - l;
                 most += u1 - u;
@@ -320,7 +326,8 @@ impl Rows {
 }
 
 /// A smaller range of one column, and the row it follows from. A decision
-/// follows from none.
+/// follows from none. A row moves one end only, because the two ends follow
+/// from different ranges of its other columns.
 #[derive(Clone, Copy)]
 pub(super) struct Change {
     pub column: usize,

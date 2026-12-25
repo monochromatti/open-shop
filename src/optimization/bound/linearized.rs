@@ -50,10 +50,10 @@
 //!
 //! for every line `s q + c` of the envelope. `M` exceeds the head term.
 //!
-//! The master limits storage at the ends of the hydraulic steps only. A small
-//! lake can overflow in between when water arrives unevenly. Its volume over
-//! a step is a piecewise polynomial, which lies between its Bernstein
-//! coefficients, so limit these too:
+//! The master limits storage at the ends of the hydraulic steps and at sample
+//! points within them. A small lake can overflow in between when water arrives
+//! unevenly. Its volume over a step is a piecewise polynomial, which lies
+//! between its Bernstein coefficients, so limit these too:
 //!
 //! ```text
 //!   V_min ≤ (1 − f) V_t + f V_{t+1} + c_f(flows) ≤ V_max

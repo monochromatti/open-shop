@@ -517,7 +517,6 @@ impl<'m> Master<'m> {
         &self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
-        sample_interior_storage: bool,
         volumes: Option<&[Vec<Bounds>]>,
     ) -> Result<StorageDomains, Error> {
         let Self {
@@ -580,10 +579,6 @@ impl<'m> Master<'m> {
                     let change = (storage[[node, t + 1]] - storage[[node, t]])
                         * (range / (3600. * mesh.dt[t]) / flow_scale);
                     constraint!(model, change == net + (river + inflow) / flow_scale);
-                    if !sample_interior_storage {
-                        // The candidate model supplies whole-path inequalities instead.
-                        continue;
-                    }
                     let volume = &system.reservoirs[node].storage;
                     let bounds = operating.reservoirs[node].interval_storage[mesh.interval[t]];
                     self.constrain_storage_swings(

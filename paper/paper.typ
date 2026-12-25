@@ -1465,7 +1465,7 @@ while the unit rests. A running unit pays for the head that its own flow and
 that of its neighbours remove.
 
 A small reservoir below a delayed river can pass a limit within a step although
-its storage is allowed at both ends. Each delay moves a constant release into a
+its storage is allowed at both ends and at the sampled times between them. Each delay moves a constant release into a
 piecewise linear inflow, so storage within a step is a piecewise quadratic
 curve. Each piece lies between its smallest and largest Bernstein coefficients,
 and we limit these.
@@ -1501,7 +1501,8 @@ $ min sum_(j: overline(z)_j=1) (1-z_j) + sum_(j: overline(z)_j=0) z_j, $
 so that the plan changes only where it has to. This is the feasibility pump of
 @feasibility-pump. The decisions of the latest contradiction are then taken
 first. There are finitely many sets of decisions, so the completion ends with a
-plan or with the proof that these rows allow none.
+plan or with the proof that these rows allow none, unless time runs out or a
+linear program cannot be solved.
 
 These plans supply an early schedule while the tree is being prepared. In the
 tree, idle processors complete the solutions of its nodes in the same way.

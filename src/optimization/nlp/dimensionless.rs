@@ -15,7 +15,7 @@
 //! of what it can do, which is what a trust radius should mean. A variable
 //! without bounds, or with equal ones, keeps the unit of the model.
 
-use super::sqp::{DischargeKink, SqpProblem};
+use super::sqp::{Kink, SqpProblem};
 use crate::{Error, numerics::accuracy::LINEAR};
 use pounce_nlp::tnlp::{
     BoundsInfo, IpoptCq, IpoptData, NlpInfo, Solution, SparsityRequest, StartingPoint, TNLP,
@@ -237,21 +237,16 @@ impl<P: SqpProblem> SqpProblem for Dimensionless<'_, P> {
             }
         }
     }
-    fn nearby_discharge_kinks(&self, y: &[f64], radius: f64) -> Result<Vec<DischargeKink>, Error> {
+    fn nearby_kinks(&self, y: &[f64], radius: f64) -> Result<Vec<Kink>, Error> {
         let x = self.point(y);
         let largest = self.units.iter().copied().fold(1., f64::max);
-        let mut kinks = self.problem.nearby_discharge_kinks(&x, radius * largest)?;
+        let mut kinks = self.problem.nearby_kinks(&x, radius * largest)?;
         kinks.retain_mut(|k| {
             for (j, a) in &mut k.input {
                 *a *= self.units[*j];
             }
-            let w: f64 = k.input.iter().map(|(_, a)| a.abs()).sum();
-            for (_, a) in &mut k.input {
-                *a /= w;
-            }
-            k.delta /= w;
-            k.target /= w;
-            k.coeff *= w * self.rows[k.row];
+            k.coeff *= self.rows[k.row];
+            k.normalize();
             k.delta.abs() <= radius
         });
         Ok(kinks)

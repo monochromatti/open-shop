@@ -14,7 +14,8 @@
 //! to the rejected plan, which so changes only where it has to. This is the
 //! feasibility pump of Fischetti, Glover and Lodi, "The feasibility pump"
 //! (2005). It can return to a rejected plan, but learned rows exclude that, so
-//! this ends with a plan if there is one.
+//! this ends with a plan if there is one, unless time runs out or a linear
+//! program cannot be solved.
 //!
 //! States closest to a whole value are decided first, since the master is
 //! surest of them. States that took part in a contradiction come before all
@@ -26,14 +27,13 @@
 //! (linearized.rs).
 
 use super::{
-    decisions::Decisions,
+    decisions::{Decisions, Outcome},
     dual::Program,
     linearized::Linearization,
     master::{Candidate, CommandColumns},
 };
 use crate::Controls;
 use oximo::prelude::VarId;
-use std::cmp::Reverse;
 
 /// Complete a point of `program`. `laws` simulates its flows and returns the
 /// laws near that trajectory. `abandon` is asked before each solve.
@@ -56,16 +56,7 @@ pub(super) fn complete<'p>(
         let mut nearest: Vec<_> = columns.alternatives().map(|g| g.nearest(x)).collect();
         nearest.sort_by(|(_, a), (_, b)| a.total_cmp(b));
         let states: Vec<_> = nearest.into_iter().flat_map(|(values, _)| values).collect();
-        // `states` breaks ties. Learning withdraws decisions and moves others
-        // to the front, so look at all of them each time.
-        let open = |decisions: &Decisions| {
-            let open = states
-                .iter()
-                .filter(|(state, _)| !decisions.program.fixed(*state));
-            open.min_by_key(|(state, _)| Reverse(decisions.blamed[state.index()]))
-                .copied()
-        };
-        while let Some((state, value)) = open(&decisions) {
+        while let Some((state, value)) = decisions.next(&states) {
             if abandon() || !decisions.decide(state, value) {
                 return None;
             }
@@ -73,23 +64,15 @@ pub(super) fn complete<'p>(
         if abandon() {
             return None;
         }
-        match decisions.program.point() {
-            Ok(point) => {
+        match decisions.solve(&states)? {
+            Outcome::Plan(point) => {
                 let mut candidate = columns.candidate(|v| point[v.index()]);
                 if let Some(laws) = &laws {
                     laws.set_openings(&point, &mut candidate.controls.tunnel_opening);
                 }
                 return Some(candidate);
             }
-            Err(contradiction) => {
-                let decided =
-                    |&(state, _): &(VarId, f64)| (state, decisions.program.lb[state.index()]);
-                let rejected: Vec<_> = states.iter().map(decided).collect();
-                if abandon() || !decisions.reject(contradiction) {
-                    return None;
-                }
-                point = decisions.program.nearest(&rejected)?;
-            }
+            Outcome::Restart(nearest) => point = nearest,
         }
     }
 }

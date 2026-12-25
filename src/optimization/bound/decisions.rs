@@ -20,7 +20,7 @@
 
 use super::dual::{Change, Program, Propagation, Row};
 use oximo::prelude::VarId;
-use std::collections::BTreeSet;
+use std::{cmp::Reverse, collections::BTreeSet};
 
 /// One change of a range since the start.
 struct Step {
@@ -31,14 +31,24 @@ struct Step {
     previous: Option<usize>,
 }
 
+/// What the program says once every state is decided.
+pub(super) enum Outcome {
+    /// Its solution.
+    Plan(Vec<f64>),
+    /// No point obeys the decisions, and all are withdrawn. The point nearest
+    /// to them that obeys what this contradiction taught.
+    Restart(Vec<f64>),
+}
+
+/// Decide the states that `next` returns until none is left, then `solve`.
 pub(super) struct Decisions {
-    pub program: Program,
+    program: Program,
     steps: Vec<Step>,
     /// Last step of each column.
     last: Vec<Option<usize>>,
     level: usize,
     /// For each column, the number of the last learned row that contains it.
-    pub blamed: Vec<usize>,
+    blamed: Vec<usize>,
     learned: usize,
     work: Propagation,
 }
@@ -54,6 +64,32 @@ impl Decisions {
             work: Propagation::new(program.rows.rows.len()),
             program,
         }
+    }
+
+    /// The first undecided state. States of the latest contradiction come before
+    /// all others. Learning withdraws decisions and moves others to the front,
+    /// so this looks at all of them each time.
+    pub fn next(&self, states: &[(VarId, f64)]) -> Option<(VarId, f64)> {
+        let open = states
+            .iter()
+            .filter(|(state, _)| !self.program.fixed(*state));
+        open.min_by_key(|(state, _)| Reverse(self.blamed[state.index()]))
+            .copied()
+    }
+
+    /// Solve the program once every one of `states` is decided. `None` if it
+    /// has no plan at all, or could not be solved.
+    pub fn solve(&mut self, states: &[(VarId, f64)]) -> Option<Outcome> {
+        let contradiction = match self.program.point() {
+            Ok(point) => return Some(Outcome::Plan(point)),
+            Err(row) => row,
+        };
+        let decided = |&(state, _): &(VarId, f64)| (state, self.program.lb[state.index()]);
+        let rejected: Vec<_> = states.iter().map(decided).collect();
+        if !self.reject(contradiction) {
+            return None;
+        }
+        self.program.nearest(&rejected).map(Outcome::Restart)
     }
 
     /// Set an undecided column. False if the program has no plan at all.
@@ -78,7 +114,7 @@ impl Decisions {
     /// No point of the program obeys the decisions in force. Learn from the
     /// row that shows it, or exclude just these decisions if there is none,
     /// and withdraw them all. False if the program has no plan at all.
-    pub fn reject(&mut self, contradiction: Option<Row>) -> bool {
+    fn reject(&mut self, contradiction: Option<Row>) -> bool {
         let row = contradiction.map_or_else(
             || {
                 let decided = self.steps.iter().map(|s| &s.change);
@@ -86,6 +122,8 @@ impl Decisions {
             },
             |row| self.essential(&row),
         );
+        // The learned row excludes these decisions. The row it follows from is
+        // stricter, because it also limits flows and storage.
         let possible = self.learn(&row);
         self.withdraw(0);
         possible && self.add(row).is_ok()
@@ -230,7 +268,10 @@ impl Decisions {
                 continue;
             };
             let terms = &self.program.rows.rows[reason].terms;
-            let (_, a) = terms.iter().find(|t| t.0 == change.column)?;
+            let (_, a) = terms
+                .iter()
+                .find(|t| t.0 == change.column)
+                .expect("a reason contains the column it changed");
             let raised = change.after.0 > change.before.0;
             // A lower limit of `a x`, a > 0, follows from the greatest values
             // of the other terms.
@@ -325,15 +366,13 @@ mod tests {
         // Ask for every combination in turn, most of which are impossible.
         for wanted in 0..16_u32 {
             let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
+            let wish = |&v: &VarId| (v, f64::from(wanted >> v.index() & 1));
+            let states: Vec<_> = ids.iter().map(wish).collect();
             let found = loop {
-                let open = ids.iter().find(|&&v| !decisions.program.fixed(v));
-                if let Some(&v) = open {
-                    assert!(decisions.decide(v, f64::from(wanted >> v.index() & 1)));
-                    continue;
-                }
-                match decisions.program.point() {
-                    Ok(point) => break point,
-                    Err(contradiction) => assert!(decisions.reject(contradiction)),
+                if let Some((state, value)) = decisions.next(&states) {
+                    assert!(decisions.decide(state, value));
+                } else if let Outcome::Plan(point) = decisions.solve(&states).unwrap() {
+                    break point;
                 }
             };
             assert!(plans.contains(&std::array::from_fn(|i| found[i].round())));
@@ -343,6 +382,38 @@ mod tests {
                     assert!(value <= row.upper + 1e-9 && value >= row.lower - 1e-9);
                 }
             }
+        }
+    }
+
+    /// The balance `x = u + w` moves both ends of `x` at once. All three
+    /// decisions cause the contradiction, two of them alone do not.
+    #[test]
+    fn a_row_that_moves_both_ends_of_a_range_blames_the_causes_of_both() {
+        let model = Model::new("balance");
+        variable!(model, s[i in 0..5usize], Bin);
+        variable!(model, 0. <= u <= 5.);
+        variable!(model, 0. <= w <= 5.);
+        variable!(model, 0. <= x <= 10.);
+        let [a, b, c, d, g] = std::array::from_fn(|i| s[i]);
+        constraint!(model, u - 3. * a - 3. * c >= -3.);
+        constraint!(model, w + 5. * b + 5. * c <= 10.);
+        constraint!(model, g + c <= 1.);
+        constraint!(model, x - u - w == 0.);
+        constraint!(model, d + g >= 1.);
+        constraint!(model, x - 6. * d >= 0.);
+        objective!(model, Max, x);
+        let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
+        for state in 0..3 {
+            assert!(decisions.decide(VarId(state), 1.));
+        }
+        let plan = [1., 0., 1., 1., 0., 5., 5., 10.];
+        for row in &decisions.program.rows.rows {
+            let value: f64 = row.terms.iter().map(|&(j, a)| a * plan[j]).sum();
+            assert!(
+                value <= row.upper + 1e-9 && value >= row.lower - 1e-9,
+                "{:?}",
+                row.terms
+            );
         }
     }
 

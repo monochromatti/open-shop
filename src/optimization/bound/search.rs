@@ -52,7 +52,8 @@ struct State {
     energy: EnergyRows,
     columns: CommandColumns,
     /// The relaxation before branching, in which plans are completed. `None`
-    /// if its limits contradict each other, so that no plan exists.
+    /// if its limits contradict each other, so that no plan exists, or if a
+    /// column has no limit.
     program: Option<Program>,
     cost: Vec<(VarId, f64)>,
     cost_offset: f64,

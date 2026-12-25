@@ -191,3 +191,9 @@ covered for a flaw: a step could break the power law to obey a power limit, and
 the simulation then undid it. With that corrected, 4,176 fixed on/off plans of
 78 random watercourses give the same schedules without the restarts, five more
 plans get one, and the solves take a fifth less time.
+
+One known weakness remains. A dispatch can end where every small change raises
+the violation, although a schedule exists elsewhere. This happens for a lake
+whose level falls 50 m over 18,000 m³ within an hour. At high flow the lake below
+stays full, at low flow it drains and the head rises, and only the lowest flows
+obey the power limit. The restart from the lowest discharge found them.

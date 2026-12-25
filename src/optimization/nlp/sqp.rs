@@ -70,7 +70,7 @@ use std::{
 /// - `delta > 0`: local Jacobian uses the left slope; crossing right adds
 ///   `coeff * min(delta - Σ a d, 0)` to constraint `row`.
 #[derive(Clone, Debug)]
-pub(crate) struct DischargeKink {
+pub(crate) struct Kink {
     pub(crate) row: usize,
     /// Columns and `a`, with `Σ |a| = 1`.
     pub(crate) input: Vec<(usize, f64)>,
@@ -80,6 +80,30 @@ pub(crate) struct DischargeKink {
     /// Whether the law is a release rating. Its slope can change from zero to
     /// hundreds of m³/s per metre, and a step that ignores this creates water.
     pub(crate) release: bool,
+}
+
+impl Kink {
+    /// Divide `Σ a x` by `Σ |a|`. The knot is then within reach of steps up to
+    /// `Δ` in every column where `|delta| ≤ Δ`.
+    pub(crate) fn normalize(&mut self) {
+        let sum: f64 = self.input.iter().map(|(_, a)| a.abs()).sum();
+        for (_, a) in &mut self.input {
+            *a /= sum;
+        }
+        self.delta /= sum;
+        self.target /= sum;
+        self.coeff *= sum;
+    }
+
+    /// The column that is the input itself. A step can land on a knot of one
+    /// column exactly, and the optimality test then takes any slope between
+    /// those at its sides. Neither is done for a combination.
+    fn single_column(&self) -> Option<usize> {
+        match self.input[..] {
+            [(column, 1.)] => Some(column),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) trait SqpProblem: TNLP {
@@ -96,11 +120,7 @@ pub(crate) trait SqpProblem: TNLP {
     /// `x` under its heads, within the bounds `lower` and `upper`.
     fn position_gates(&self, _x: &mut [f64], _lower: &[f64], _upper: &[f64]) {}
 
-    fn nearby_discharge_kinks(
-        &self,
-        _x: &[f64],
-        _radius: f64,
-    ) -> Result<Vec<DischargeKink>, Error> {
+    fn nearby_kinks(&self, _x: &[f64], _radius: f64) -> Result<Vec<Kink>, Error> {
         Ok(Vec::new())
     }
 }
@@ -344,9 +364,11 @@ fn quad_form_upper(p: &CscMatrix, s: &[f64]) -> f64 {
 ///
 /// `min  0.5 s^T P s + c^T s + sum_i (mu w_i r_i + 0.5 gamma w_i r_i^2)`
 /// `s.t. A s + r_a^+ - r_a^- = b`,
-/// where `r_a = 0` for rows with `b = 0`,
 /// `     h_l <= G s + r_{gl} - r_{gu} <= h_u`,
 /// `     s_l <= s <= s_u`, `r >= 0`.
+///
+/// Equations that `s = 0` satisfies to the accuracy of the solver get no
+/// slack `r_a`.
 ///
 /// Limits exceeded by less than the step's reach can usually be obeyed at once.
 /// The program is then solved without the slacks, which return if it has no
@@ -958,26 +980,26 @@ impl<'a, 'f> Sqp<'a, 'f> {
     }
 
     fn exact_kink_slacks(&self, x: &[f64], lambda: &[f64]) -> Vec<f64> {
-        let Ok(kinks) = self.evaluator.nearby_discharge_kinks(x, 0.0) else {
+        let Ok(kinks) = self.evaluator.nearby_kinks(x, 0.0) else {
             return Vec::new();
         };
         if kinks.is_empty() {
             return Vec::new();
         }
-        let mut by_flow_row = BTreeMap::<(usize, usize), f64>::new();
+        let mut by_column_and_row = BTreeMap::<(usize, usize), f64>::new();
         for k in kinks {
-            if let [(flow, 1.)] = k.input[..]
+            if let Some(column) = k.single_column()
                 && k.delta == 0.0
                 && k.row < lambda.len()
             {
-                *by_flow_row.entry((flow, k.row)).or_default() += k.coeff;
+                *by_column_and_row.entry((column, k.row)).or_default() += k.coeff;
             }
         }
         let mut slacks = vec![0.0; self.structure.n];
-        for ((flow, row), coeff) in by_flow_row {
+        for ((column, row), coeff) in by_column_and_row {
             let s = -lambda[row] * coeff;
             if s > 0.0 && s.is_finite() {
-                slacks[flow] += s;
+                slacks[column] += s;
             }
         }
         slacks
@@ -1009,7 +1031,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let lambda = self.iterate.lambda.as_deref();
         let kinks = self
             .evaluator
-            .nearby_discharge_kinks(&self.iterate.x, self.trust_radius)?;
+            .nearby_kinks(&self.iterate.x, self.trust_radius)?;
         if kinks.is_empty() {
             return Ok(0);
         }
@@ -1018,32 +1040,22 @@ impl<'a, 'f> Sqp<'a, 'f> {
             eq_pos.insert(*orig_row, idx);
         }
         // Cells or equations that share one knot share a single auxiliary `w`.
-        struct Group {
-            input: Vec<(usize, f64)>,
-            delta: f64,
-            target: f64,
-            rows: BTreeMap<usize, f64>,
-        }
-        let mut groups = BTreeMap::<(Vec<(usize, u64)>, bool, u64), Group>::new();
+        type Knot = (Vec<(usize, u64)>, bool, u64);
+        let mut groups = BTreeMap::<Knot, (Kink, BTreeMap<usize, f64>)>::new();
         for k in kinks {
             if !eq_pos.contains_key(&k.row) || (lambda.is_none() && !k.release) {
                 continue;
             }
             let input = k.input.iter().map(|&(j, a)| (j, a.to_bits())).collect();
             let key = (input, k.delta > 0.0, k.target.to_bits());
-            let group = groups.entry(key).or_insert_with(|| Group {
-                input: k.input,
-                delta: k.delta,
-                target: k.target,
-                rows: BTreeMap::new(),
-            });
-            *group.rows.entry(k.row).or_default() += k.coeff;
+            let (row, coeff) = (k.row, k.coeff);
+            let (_, rows) = groups.entry(key).or_insert((k, BTreeMap::new()));
+            *rows.entry(row).or_default() += coeff;
         }
         let n = self.structure.n;
         let m = self.structure.m;
         let mut added = 0usize;
-        for ((_, is_right, _), group) in groups {
-            let row_coeffs = group.rows;
+        for ((_, is_right, _), (kink, row_coeffs)) in groups {
             let sigma = lambda.map_or(f64::NEG_INFINITY, |lambda| {
                 row_coeffs
                     .iter()
@@ -1075,10 +1087,10 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
             let side = if is_right { 1. } else { -1. };
             let mut entries = vec![(var, unit)];
-            entries.extend(group.input.iter().map(|&(j, a)| (j, side * a)));
-            inequalities.push((ineq_id, entries, f64::NEG_INFINITY, side * group.delta));
-            if let [(column, 1.)] = group.input[..] {
-                self.knots.push((column, group.target));
+            entries.extend(kink.input.iter().map(|&(j, a)| (j, side * a)));
+            inequalities.push((ineq_id, entries, f64::NEG_INFINITY, side * kink.delta));
+            if let Some(column) = kink.single_column() {
+                self.knots.push((column, kink.target));
             }
             added += 1;
         }
@@ -1248,6 +1260,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     (it.f - merit.f) / gain,
                 )
             } else {
+                // Where no reduction is predicted, any reduction is accepted.
                 let ratio = (it.v_l1 - merit.v_l1) / (it.v_l1 - left_l1).max(0.);
                 (merit.v_inf <= tol || ratio >= SHARE, ratio)
             };
