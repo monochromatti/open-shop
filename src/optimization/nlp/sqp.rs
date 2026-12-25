@@ -336,15 +336,6 @@ fn quad_form_upper(p: &CscMatrix, s: &[f64]) -> f64 {
     sum
 }
 
-/// Solution of the unified exact L1 + L2 elastic subproblem.
-struct UnifiedQpSolution {
-    sol: PiqpSolution,
-    /// Maximum elastic constraint slack across all equalities and active inequalities.
-    r_inf: f64,
-    /// Their sum: the violation that the linearized constraints retain.
-    r_l1: f64,
-}
-
 /// Reusable elastic reduced-QP workspace for one linearization.
 ///
 /// Solves the exact L1 + L2 elastic reduced QP:
@@ -462,7 +453,7 @@ impl ElasticQp {
         solver: &mut PiqpSolver,
         reduced: &ReducedQp,
         model: &LocalModel,
-    ) -> Result<UnifiedQpSolution, Error> {
+    ) -> Result<PiqpSolution, Error> {
         let (n_base, b_red, cfg) = (reduced.n_red, &reduced.b_red, model.qp);
         let (h_l, h_u) = (&reduced.h_l, &reduced.h_u);
         let m_g = h_l.len();
@@ -489,9 +480,6 @@ impl ElasticQp {
                 self.factored = false;
                 continue;
             }
-            let slacks = &res.x[n_base..];
-            let r_inf = slacks.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            let r_l1 = slacks.iter().map(|v| v.abs()).sum();
             let n_ws = self.ws_rows.len();
 
             if res.status == PiqpStatus::Solved {
@@ -535,11 +523,7 @@ impl ElasticQp {
             for (r, binding) in self.binding.iter_mut().enumerate() {
                 *binding = res.z_l[r] > self.g_s[r] - h_l[r] || res.z_u[r] > h_u[r] - self.g_s[r];
             }
-            return Ok(UnifiedQpSolution {
-                sol: res,
-                r_inf,
-                r_l1,
-            });
+            return Ok(res);
         }
     }
 }
@@ -1185,8 +1169,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 return Ok(Step::Stop(SolverStatus::TimeLimit));
             }
             reduced.limit_step(qp, self.trust_radius);
-            let UnifiedQpSolution { sol, r_inf, r_l1 } =
-                elastic.solve(&mut self.qp_solver, reduced, &model)?;
+            let sol = elastic.solve(&mut self.qp_solver, reduced, &model)?;
             if sol.status != PiqpStatus::Solved {
                 self.trust_radius *= 0.5;
                 continue;
@@ -1206,7 +1189,10 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 &sol.z_bu[..reduced.n_red],
             );
             expanded.lambda.truncate(self.structure.m);
-            let obeyed = r_inf <= tol;
+            // What the linearized limits still exceed after the step. Without a
+            // step this is the present violation.
+            let (left_inf, left_l1) = qp.violations(&expanded.d);
+            let obeyed = left_inf <= tol;
             let earning = obeyed && self.landing.is_none();
             if earning && self.iterate.lambda.is_none() {
                 self.iterate.lambda = Some(expanded.lambda);
@@ -1241,7 +1227,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     (it.f - merit.f) / gain,
                 )
             } else {
-                let ratio = (it.v_l1 - merit.v_l1) / (it.v_l1 - r_l1);
+                let ratio = (it.v_l1 - merit.v_l1) / (it.v_l1 - left_l1).max(0.);
                 (merit.v_inf <= tol || ratio >= SHARE, ratio)
             };
             if !accepted {

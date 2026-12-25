@@ -4,7 +4,9 @@
 //! The rows of the master must hold for every schedule, so they allow a range
 //! of tunnel flows at given levels. A plan chosen in that range can count on
 //! water that never arrives, or fill a lake that then spills. The simulation
-//! of a plan's controls gives heads `h°` that the plan will nearly have.
+//! of the relaxation's own flows gives heads `h°` that the plan will nearly
+//! have. These flows balance the water. Rounded ones would not, and would fill
+//! a small lake a thousand times over.
 //!
 //! ```text
 //!   law        R q|q| = D(h_a, h_b),       D = h_a − h_b without mouths

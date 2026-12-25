@@ -1431,9 +1431,12 @@ from the row prices alone.
 The first plans come from the program itself, but its rows must hold for
 every schedule and so leave the flow $Q$ of a tunnel a range at given heads
 $h_a$ and $h_b$. Over many days a plan could then count on water that never
-arrives, or fill a reservoir that spills. We therefore simulate the controls
-of the plan nearest to the continuous solution and write the law
-$R Q abs(Q) = D(h_a, h_b)$ near the simulated heads $h^circle.small$. The
+arrives, or fill a reservoir that spills. We therefore simulate the discharges
+of the continuous solution and write the law $R Q abs(Q) = D(h_a, h_b)$ near
+the simulated heads $h^circle.small$. These discharges balance the water of
+every reservoir, although a unit may run below its least flow. Rounded to a
+plan they would not: a small forebay below a delayed river would fill far
+beyond its capacity, and no plan obeys laws written near such heads. The
 driving head $D$ is $h_a - h_b$ in a tunnel without mouths. Let
 $D^circle.small$ be its simulated value and $Q^circle.small$ the flow that it
 drives through resistance $R$. The residual for the changes is
@@ -1477,7 +1480,14 @@ those closest to a whole value first, and tighten the ranges after each. A
 decision whose nearest value no longer fits takes the other one. Once all are
 fixed we solve the program again for flows and storage. If the rows together
 leave no solution, we fix half as many and let the remaining decisions adapt.
-These plans supply an early schedule while the tree is being prepared.
+These plans supply an early schedule while the tree is being prepared. In the
+tree, idle processors complete the solutions of its nodes in the same way.
+
+Fixing in turn never returns to an earlier decision and can end without a plan.
+An example is a unit that must run throughout because the pond below it cannot
+bridge a stop, which no single hour shows. While no schedule is known,
+SCIP therefore also searches for plans with its own methods, and those that
+obey the program go to dispatch.
 
 Several plans are dispatched at once, one on each processor besides the one
 that searches the tree. The starting point of a dispatch is the relaxation's own trajectory, which already respects

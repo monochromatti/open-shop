@@ -19,6 +19,7 @@
 use super::{
     cuts::{EnergyRows, Row, Store},
     dispatcher::Dispatcher,
+    dual::Program,
     master::CommandColumns,
 };
 use crate::numerics::accuracy::{INCOME, LINEAR, PHYSICAL, SHARE, budget};
@@ -50,6 +51,9 @@ const CUT_ROUNDS: usize = 4;
 struct State {
     energy: EnergyRows,
     columns: CommandColumns,
+    /// The relaxation before branching, in which plans are completed. `None`
+    /// if its limits contradict each other, so that no plan exists.
+    program: Option<Program>,
     cost: Vec<(VarId, f64)>,
     cost_offset: f64,
     count: usize,
@@ -74,6 +78,17 @@ impl State {
         } else {
             best + self.gap * best.abs()
         }
+    }
+
+    /// The objective of the master at a point.
+    fn value(&self, x: impl Fn(VarId) -> f64) -> f64 {
+        self.cost.iter().map(|&(v, c)| c * x(v)).sum::<f64>() + self.cost_offset
+    }
+
+    /// Whether a point decides everything.
+    fn whole(&self, x: impl Fn(VarId) -> f64) -> bool {
+        let distance = |v: VarId| (x(v) - x(v).round()).abs();
+        self.columns.decisions().all(|v| distance(v) < PHYSICAL)
     }
 
     /// Income by which the laws may be exceeded at a node with this bound.
@@ -269,13 +284,27 @@ fn another_plan(columns: &CommandColumns, x: impl Fn(VarId) -> f64) -> Row {
 struct Physics(Rc<RefCell<State>>);
 
 impl ScipConstraintHandler for Physics {
-    /// Only a dispatched schedule has a value, so the relaxation never
-    /// supplies an accepted solution.
+    /// SCIP's own searches for a plan end here. Only a dispatched schedule has
+    /// a value, so a plan goes to dispatch and the relaxation never supplies
+    /// an accepted solution. SCIP asks before it checks the linear rows.
     fn check(
         &mut self,
         _: &mut ScipContext<'_>,
-        _: &rustc_hash::FxHashMap<VarId, f64>,
+        point: &rustc_hash::FxHashMap<VarId, f64>,
     ) -> Result<bool, SolverError> {
+        let state = &mut *self.0.borrow_mut();
+        let point: Vec<f64> = (0..state.count)
+            .map(|i| VarId(u32::try_from(i).unwrap()))
+            .map(|id| point.get(&id).copied().unwrap_or(0.))
+            .collect();
+        let x = |v: VarId| point[v.index()];
+        let possible = |program: &Program| program.holds(&point);
+        if state.whole(x)
+            && state.value(x) > state.target()
+            && state.program.as_ref().is_some_and(possible)
+        {
+            state.dispatcher.submit(state.columns.exact(x));
+        }
         Ok(false)
     }
 
@@ -292,7 +321,7 @@ impl ScipConstraintHandler for Physics {
             })
             .collect();
         let x = |v: VarId| point[v.index()];
-        let bound = state.cost.iter().map(|&(v, c)| c * x(v)).sum::<f64>() + state.cost_offset;
+        let bound = state.value(x);
         if bound <= state.target() {
             return Ok(ConshdlrResult::CutOff);
         }
@@ -302,16 +331,14 @@ impl ScipConstraintHandler for Physics {
             (state.node, state.rounds) = (here.number(), 0);
         }
         state.rounds += 1;
-        let integral = state
-            .columns
-            .decisions()
-            .all(|v| (x(v) - x(v).round()).abs() < PHYSICAL);
+        let integral = state.whole(x);
         if (integral || state.rounds <= CUT_ROUNDS) && state.cut(solver, x, bound)? {
             return Ok(ConshdlrResult::ConsAdded);
         }
 
         let State {
             columns,
+            program,
             dispatcher,
             ..
         } = state;
@@ -319,8 +346,8 @@ impl ScipConstraintHandler for Physics {
         // overstates the stored energy.
         if integral {
             dispatcher.submit(columns.exact(x));
-        } else {
-            dispatcher.offer(|| columns.candidate(x));
+        } else if let Some(program) = program {
+            dispatcher.offer(|| Box::new((program.clone(), point.clone())));
         }
         let gap = bound - state.target();
         if let Some((store, range)) = state.overstated(&solver.context, x, gap) {
@@ -357,10 +384,12 @@ fn order_equal_units(model: &Model, columns: &CommandColumns) {
 
 /// Search every plan. The result is an upper bound for the whole case, not
 /// above the known one, `upper`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn search(
     model: &Model,
     energy: EnergyRows,
     columns: CommandColumns,
+    program: Option<Program>,
     mut dispatcher: Dispatcher,
     upper: f64,
     deadline: Deadline<'_>,
@@ -380,6 +409,7 @@ pub(super) fn search(
     let state = State {
         energy,
         columns,
+        program,
         cost,
         cost_offset,
         count: model.num_variables(),
@@ -408,9 +438,16 @@ pub(super) fn search(
             .map_err(|e| SolverError::Backend(format!("SCIP time limit: {e:?}")))?;
         Ok(())
     });
+    // Without a schedule, any plan helps. With one, SCIP's searches for plans
+    // would only delay the bound and the answer to better schedules.
+    let heuristics = if state.borrow().dispatcher.found() {
+        ScipSetting::Off
+    } else {
+        ScipSetting::Default
+    };
     let options = ScipOptions::default()
         .threads(1)
-        .heuristics(ScipSetting::Off)
+        .heuristics(heuristics)
         .separating(ScipSetting::Off)
         // The handler's laws are unknown to SCIP's presolver, so it may
         // not discard solutions on grounds of optimality.

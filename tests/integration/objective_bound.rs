@@ -1113,3 +1113,86 @@ fn a_reserve_lasts_until_the_end_of_the_hour() {
     let schedule = problem.solve_with_gap(&options, 0.03).unwrap().schedule;
     assert!(schedule.reserves.unwrap().shortfall_cost < 1e-6);
 }
+
+fn hourly(hours: u8, price: impl Fn(f64) -> f64) -> (Vec<f64>, Vec<f64>) {
+    let grid = (0..=hours).map(f64::from).collect();
+    (grid, (0..hours).map(|t| price(f64::from(t))).collect())
+}
+
+/// Water needs three hours to the forebay, which holds what its unit takes in
+/// 22 seconds. Every plan must balance the two almost exactly.
+#[test]
+fn a_tiny_forebay_below_a_slow_river_gets_a_schedule() {
+    let text = include_str!("../../examples/data/cascade.json");
+    let mut case: ScheduleCase = serde_json::from_str(text).unwrap();
+    for river in &mut case.system.rivers {
+        river.transport = RiverTransport::Fixed { delay: 1. };
+    }
+    (case.grid, case.prices) = hourly(72, |t| {
+        let angle = std::f64::consts::PI * t / 12.;
+        60. + 45. * (angle - 2. * std::f64::consts::FRAC_PI_3).sin() + 12. * (2. * angle).sin()
+    });
+    case.inflows.insert("Upper A".into(), vec![9.; 72]);
+    case.inflows.insert("Upper B".into(), vec![6.; 72]);
+    let options = SolveOptions {
+        time_limit: 4.,
+        ..Default::default()
+    };
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.solve_with_gap(&options, 0.03).unwrap().schedule;
+    assert!(schedule.validation.feasible);
+}
+
+/// Water needs half an hour to the pond, and decisions last an hour. Stopping
+/// the upper unit from its least flow leaves the pond short of 14,400 m³,
+/// more than it holds, so the unit must run throughout. Nothing in a single
+/// hour shows this.
+#[test]
+fn a_pond_too_small_for_a_stop_keeps_the_unit_above_it_running() {
+    let (grid, prices) = hourly(48, |t| {
+        45. + 25. * (std::f64::consts::PI * (t - 8.) / 12.).sin()
+    });
+    let mut pond = steep_lake("Pond", 100.);
+    pond["initial_storage"] = 5000.0.into();
+    pond["storage"]["max"] = 10000.0.into();
+    pond["level"]["reference_volume"] = 5000.0.into();
+    let unit = |name: &str, least: f64| {
+        serde_json::json!({
+            "name": name, "plant": name,
+            "flow": { "min": least, "max": 30. }, "power": { "min": 0., "max": 60. },
+            "head": { "min": 50., "max": 150. },
+            "efficiency": {
+                "kind": "quadratic", "peak": 0.9, "best_flow": 24.,
+                "flow_curvature": 0.0004, "best_head": 0., "head_curvature": 0.
+            },
+            "operation": { "initial_on": true, "startup_cost": 100. }
+        })
+    };
+    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+        "grid": grid, "prices": prices, "inflows": { "Lake": vec![10.; 48] },
+        "system": {
+            "reservoirs": [steep_lake("Lake", 200.), pond],
+            "boundaries": [{ "name": "Tailwater", "head": 100. }, { "name": "Sea", "head": 0. }],
+            "plants": [
+                { "name": "Upper", "source": "Lake", "target": "Tailwater",
+                  "discharge_river": "River" },
+                { "name": "Lower", "source": "Pond", "target": "Sea" }
+            ],
+            "units": [unit("Upper", 8.), unit("Lower", 5.)],
+            "rivers": [{
+                "name": "River", "source": "Outfall", "target": "Pond", "capacity": 40.,
+                "transport": { "kind": "fixed", "delay": 0.5 },
+                "history_grid": [-4., 0.], "history_release": [10.]
+            }]
+        }
+    }))
+    .unwrap();
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.solve(&options).unwrap();
+    assert!(schedule.validation.feasible);
+    assert!(schedule.commitment[0].iter().all(|&on| on));
+}

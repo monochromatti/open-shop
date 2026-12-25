@@ -11,8 +11,8 @@
 //!
 //! The master allows a range of tunnel flows at given levels and overstates
 //! power at partial load. The plan must not count on either, so first add the
-//! laws of the tunnels and units near a simulation of the plan next to the
-//! starting point (linearized.rs).
+//! laws of the tunnels and units near a simulation of the starting point
+//! (linearized.rs).
 //!
 //! A decision without room for its nearest value takes the other one. The
 //! ranges follow from one row at a time, so the rows together can still be
@@ -23,6 +23,7 @@ use super::{
     linearized::Linearization,
     master::{Candidate, CommandColumns},
 };
+use crate::Controls;
 use oximo::prelude::VarId;
 
 /// The columns of one decision with their nearest whole values.
@@ -31,18 +32,16 @@ struct Decision {
     distance: f64,
 }
 
-/// Complete a point of `program`. `laws` simulates the plan nearest to the
-/// point and returns the laws near its trajectory. `abandon` is asked before
-/// each solve.
+/// Complete a point of `program`. `laws` simulates its flows and returns the
+/// laws near that trajectory. `abandon` is asked before each solve.
 pub(super) fn complete<'p>(
     mut program: Program,
     mut point: Vec<f64>,
     columns: &CommandColumns,
-    laws: impl FnOnce(&Candidate) -> Option<Linearization<'p>>,
+    laws: impl FnOnce(&Controls) -> Option<Linearization<'p>>,
     mut abandon: impl FnMut() -> bool,
 ) -> Option<Candidate> {
-    let nearest = columns.candidate(|v| point[v.index()]);
-    let laws = laws(&nearest);
+    let laws = laws(&columns.unrounded(|v| point[v.index()]));
     if let Some(laws) = &laws {
         program.impose(&laws.columns, &laws.rows);
         // The added columns are changes from the trajectory.

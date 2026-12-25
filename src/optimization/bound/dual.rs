@@ -162,6 +162,7 @@ impl Row {
 }
 
 /// The rows of a program and the rows in which each column occurs.
+#[derive(Clone)]
 struct Rows {
     rows: Vec<Row>,
     of_column: Vec<Vec<usize>>,
@@ -292,6 +293,7 @@ impl Rows {
 
 /// Work arrays of `Rows::propagate`. One call examines few rows, so the
 /// arrays are kept and only the entries used are cleared.
+#[derive(Clone)]
 struct Propagation {
     visits: Vec<usize>,
     queued: Vec<bool>,
@@ -318,6 +320,7 @@ const GAIN: f64 = 0.01;
 
 /// The continuous master as plain rows, which another thread can solve
 /// again with some columns fixed.
+#[derive(Clone)]
 pub(super) struct Program {
     cost: Vec<f64>,
     rows: Rows,
@@ -464,6 +467,24 @@ impl Program {
     /// limit, so that the resulting schedule respects them.
     pub fn point(&self) -> Option<Vec<f64>> {
         self.solve(PHYSICAL).map(|s| s.point)
+    }
+
+    /// Whether a point obeys every row and range.
+    pub fn holds(&self, point: &[f64]) -> bool {
+        let ranges = self.lb.iter().zip(&self.ub);
+        let obeyed = |v: f64, lower: f64, upper: f64, size: f64| {
+            let margin = PHYSICAL * size.max(v.abs());
+            v >= lower - margin && v <= upper + margin
+        };
+        point
+            .iter()
+            .zip(ranges)
+            .all(|(&v, (&l, &u))| obeyed(v, l, u, l.abs().max(u.abs())))
+            && self.rows.rows.iter().all(|row| {
+                let terms = row.terms.iter().map(|&(j, a)| a * point[j]);
+                let size = terms.clone().fold(0., |size: f64, v| size.max(v.abs()));
+                obeyed(terms.sum(), row.lower, row.upper, size)
+            })
     }
 
     pub fn fixed(&self, column: VarId) -> bool {

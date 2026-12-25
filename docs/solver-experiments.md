@@ -92,10 +92,9 @@ than the bound. Within two seconds, `solve_with_gap` missed the best plan by
 more than 0.2% in 14 cases, by up to a third.
 
 The present version was run on 132 such cases. All gave a schedule, and none
-earned more than the bound. Two missed the best plan by more than 0.2%, by 1.6%
-and 2.5%. In the first, dispatch of the same on/off plan ended in another local
-optimum. The second did not try the best plan in time, and its bound was too
-loose to point there. With ten seconds one of two runs found it.
+earned more than the bound. One missed the best plan by more than 0.2%, by
+2.5%. It did not try the best plan in time, and its bound was too loose to point
+there. With ten seconds one of two earlier runs found it.
 
 ## Time
 
@@ -104,6 +103,29 @@ days and 40 over fourteen. Two linear programs take 5 and 10 seconds of that.
 Most of the rest are quadratic programs of the dispatch. Over fourteen days
 one iteration costs twice as much, and half as many again are needed. Sixty
 seconds are barely enough there.
+
+## Small ponds below delayed rivers
+
+The bundled cascade was run for seven days with one hour of delay in every
+river, so that water needs three hours to a pond of 1,000 m³, and with ponds up
+to a thousand times as large over the same levels. Plans are bounded on common
+steps, for 15 seconds before and 8 now.
+
+| Case | Income before | Income now | Gap now |
+| --- | --- | --- | --- |
+| One-hour delays, 1,000 m³ | no schedule | 534,081 | 1.4% |
+| Original delays, 1,000 m³ | 435,485 | 435,485 | 4.6% |
+| Original delays, 10,000 m³ | 394,304 | 545,712 | 1.5% |
+| Spread-out delays, 1,000 m³ | 417,807 | 417,807 | 14.6% |
+
+The larger pond earned less before, although it can follow every plan of the
+smaller one. Plans were rounded before their simulation, which filled the pond
+far beyond its size, and no plan obeyed the laws written near such levels.
+
+Another pond must keep the unit above it running, because the water of the last
+half hour would arrive after the pond is empty. Fixing one decision after the
+other never finds this. SCIP's own searches for plans do, within a second or
+two.
 
 ## Where the gap comes from
 

@@ -84,6 +84,27 @@ pub(crate) struct QpProblem<'a> {
     pub n_aux: usize,
 }
 
+impl QpProblem<'_> {
+    /// Largest violation of a limit or bound at the step `d`, and the sum of
+    /// all, in the units of the original rows.
+    pub fn violations(&self, d: &[f64]) -> (f64, f64) {
+        let value = |row: &[(usize, f64)]| row.iter().map(|&(j, a)| a * d[j]).sum::<f64>();
+        let equalities = self
+            .equalities
+            .iter()
+            .map(|(_, row, b)| (value(row), *b, *b));
+        let inequalities = self.inequalities.iter();
+        let inequalities = inequalities.map(|(_, row, lo, hi)| (value(row), *lo, *hi));
+        let bounds = d.iter().zip(self.d_l).zip(self.d_u);
+        let bounds = bounds.map(|((v, lo), hi)| (*v, *lo, *hi));
+        equalities
+            .chain(inequalities)
+            .chain(bounds)
+            .map(|(v, lo, hi)| (lo - v).max(v - hi).max(0.))
+            .fold((0., 0.), |(largest, sum), v| (v.max(largest), sum + v))
+    }
+}
+
 /// Origin of a pre-presolve reduced inequality row.
 #[derive(Clone, Copy, Debug)]
 enum IneqOrigin {

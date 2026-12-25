@@ -373,7 +373,8 @@ impl PreparedProblem<'_> {
 ///   restore   find a schedule that keeps the limits, on the present steps
 ///   check     replay it on finer steps
 ///   improve   accepted: raise its income and check again
-///   refine    rejected: divide steps or move limits inward, then restore
+///   refine    rejected: divide steps, then restore, or move limits inward,
+///             then restore a first schedule or improve again
 /// ```
 struct Improvement<'a, 'c> {
     case: &'a PreparedProblem<'c>,
@@ -445,6 +446,7 @@ impl Improvement<'_, '_> {
             {
                 return Ok(self.best.take().unwrap_or(result));
             }
+            let mut same_steps = false;
             let next = if !result.validation.feasible && !restored && !self.out_of_time() {
                 // Restore the improved water plan with its current crossing
                 // observations before accepting or discarding its revenue.
@@ -471,18 +473,26 @@ impl Improvement<'_, '_> {
                 } else {
                     self.refine(&result, check)?
                 };
-                let Some(next) = next else {
+                let Some((next, same)) = next else {
                     return Ok(self.best.take().unwrap_or(result));
                 };
+                same_steps = same;
                 next
             };
             self.deadline.check()?;
             // The steps or limits changed, not the plan. Only return to them,
-            // so that the steps can settle.
-            let Some(schedule) = self.restore(Some(&next), f64::INFINITY)? else {
+            // so that the steps can settle. Limits alone move so little that
+            // an improved plan can keep its income, so solve for it again.
+            restored = self.best.is_none() || !same_steps;
+            let gain = if restored {
+                f64::INFINITY
+            } else {
+                self.accuracy
+            };
+            let Some(schedule) = self.restore(Some(&next), gain)? else {
                 return Ok(self.best.take().unwrap_or(result));
             };
-            (result, restored) = (schedule, true);
+            result = schedule;
         }
     }
 
@@ -603,9 +613,14 @@ impl Improvement<'_, '_> {
         self.solve(Some(&point), self.remaining() / 2., self.accuracy)
     }
 
-    /// Change the steps or limits that a check rejected and return the point to
-    /// go on from. `None` if there is nothing left to change.
-    fn refine(&mut self, result: &Schedule, check: Check) -> Result<Option<StartingPoint>, Error> {
+    /// Change the steps or limits that a check rejected. Returns the point to
+    /// go on from and whether the steps stayed the same. `None` if there is
+    /// nothing left to change.
+    fn refine(
+        &mut self,
+        result: &Schedule,
+        check: Check,
+    ) -> Result<Option<(StartingPoint, bool)>, Error> {
         let (fine, component) = match check {
             Check::Refine(fine) => (Some(*fine), None),
             Check::Failed(component) => (None, component),
@@ -660,6 +675,6 @@ impl Improvement<'_, '_> {
             .map(|limits| steps.with_limits(limits, self.deadline))
             .transpose()?;
         self.steps = Some(steps);
-        Ok(Some(point))
+        Ok(Some((point, same_steps)))
     }
 }

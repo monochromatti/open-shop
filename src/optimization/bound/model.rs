@@ -15,7 +15,8 @@ use super::{
 use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
 use crate::optimization::{commitment, master::Master};
 use crate::{
-    Bounds, Error, PreparedProblem, deadline::Deadline, optimization::nlp::linear_expression,
+    Bounds, Controls, Error, PreparedProblem, deadline::Deadline,
+    optimization::nlp::linear_expression,
 };
 use oximo::{ScipOptions, ScipPersistent, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
@@ -206,7 +207,9 @@ impl PreparedProblem<'_> {
         self.observations.constrain(&model, flows, zero);
         let mut value =
             generation.energy + generation.value + master.inventory_value(self, &model)?
-                - self.observations.cost(&model, flows, zero, None)?;
+                - self
+                    .observations
+                    .cost(&model, flows, Some(&master.column_bounds), zero, None)?;
 
         // Heads, energy and gate positions.
         let rows = hydraulics::MasterRows::new(self, &master);
@@ -222,12 +225,17 @@ impl PreparedProblem<'_> {
         value = value - economics;
         objective!(model, Max, (value - gates.cost) / income_unit);
 
+        let incumbent = match search {
+            Search::Improve(plan, _) => Some(Candidate::from_schedule(self, plan)?),
+            _ => None,
+        };
         let cuts = Cuts {
             model: &model,
             implied_upper: &generation.implied_upper,
             energy,
             income_unit,
             feasible,
+            incumbent,
             gap: max_relative_gap,
         };
         cuts.add(cuts.energy.initial());
@@ -258,8 +266,8 @@ impl PreparedProblem<'_> {
                     fixed.is_none(),
                 );
                 let local = LocalLaws::new(self, &model, &network, &gates, &heads);
-                let laws = |plan: &Candidate| {
-                    let trajectory = self.reconstruct_before(&plan.controls, deadline);
+                let laws = |controls: &Controls| {
+                    let trajectory = self.reconstruct_before(controls, deadline);
                     local.as_ref()?.near(&trajectory.ok()?).ok()
                 };
                 let upper_bound =
@@ -326,6 +334,8 @@ struct Cuts<'a> {
     income_unit: f64,
     /// Verified objective.
     feasible: Option<f64>,
+    /// Verified plan to improve. It may still have better flows.
+    incumbent: Option<Candidate>,
     gap: f64,
 }
 
@@ -404,7 +414,7 @@ impl Cuts<'_> {
     /// Dispatch plans near the solutions of the linear programs, then search
     /// every plan. `first` tries them one by one, because any will do.
     fn search_plans<'d>(
-        self,
+        mut self,
         columns: CommandColumns,
         dispatch: &'d Dispatch<'d>,
         laws: &'d Laws<'d>,
@@ -422,6 +432,9 @@ impl Cuts<'_> {
                 self.feasible,
                 self.income_unit,
             );
+            if let Some(plan) = self.incumbent.take() {
+                dispatcher.submit(plan);
+            }
             // The tree continues these cuts, so leave it half of the time.
             let half = deadline.within(Instant::now(), deadline.remaining() / 2.);
             let mut waiting = None;
@@ -435,10 +448,13 @@ impl Cuts<'_> {
             if let Some(start) = waiting {
                 dispatcher.queue(start);
             }
+            let accuracy = SHARE * budget(self.gap, 1.);
+            let program = Program::new(self.model, self.implied_upper, accuracy);
             search(
                 self.model,
                 self.energy,
                 columns,
+                program,
                 dispatcher,
                 smallest(known, upper).unwrap_or(f64::INFINITY),
                 deadline,

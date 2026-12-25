@@ -8,7 +8,7 @@ use super::{
     linearized::Linearization,
     master::{Candidate, CommandColumns},
 };
-use crate::{Error, deadline::Deadline, optimization::start::DiscreteControls};
+use crate::{Controls, Error, deadline::Deadline, optimization::start::DiscreteControls};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -20,8 +20,8 @@ use std::{
 /// Value of a plan's verified schedule in currency.
 pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
 
-/// Tunnel and unit laws near the simulated trajectory of a plan.
-pub(super) type Laws<'a> = dyn Fn(&Candidate) -> Option<Linearization<'a>> + Sync + 'a;
+/// Tunnel and unit laws near the trajectory that follows from controls.
+pub(super) type Laws<'a> = dyn Fn(&Controls) -> Option<Linearization<'a>> + Sync + 'a;
 
 /// A continuous master and its solution.
 pub(super) type Start = Box<(Program, Vec<f64>)>;
@@ -190,11 +190,11 @@ impl Dispatcher {
         self.send(Request::Plan(Box::new(candidate)));
     }
 
-    /// Use an idle thread for a plan that need not be valued.
-    pub fn offer(&mut self, candidate: impl FnOnce() -> Candidate) {
+    /// Use an idle thread for a start that need not be completed.
+    pub fn offer(&mut self, start: impl FnOnce() -> Start) {
         self.collect();
         if self.pending < self.threads {
-            self.submit(candidate());
+            self.send(Request::Complete(start()));
         }
     }
 
