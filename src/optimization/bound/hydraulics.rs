@@ -28,33 +28,6 @@ use oximo::prelude::*;
 // Applied after scaling, on nonlinear equalities only.
 const EQUATION_RADIUS: f64 = LINEAR;
 
-/// The driving head of `physics::mouth_drive` in exact positive-part form:
-/// `max(H, z) = z + [H − z]₊`, and `clamp(Δ, −R W_b², R W_a²)` with
-/// `R W² = R C² [H − z]₊³`. `resistance` is the expression `R`.
-fn mouth_drop<'m>(
-    tunnel: &crate::Tunnel,
-    resistance: Expr<'m>,
-    ha: Expr<'m>,
-    hb: Expr<'m>,
-    zero: Expr<'m>,
-) -> Expr<'m> {
-    let end = |h: Expr<'m>, mouth: Option<crate::TunnelMouth>| {
-        mouth.map_or(h, |m| zero + m.elevation + positive(h - m.elevation))
-    };
-    let mut drive = end(ha, tunnel.source_mouth) - end(hb, tunnel.target_mouth);
-    if let Some(m) = tunnel.source_mouth {
-        let depth = positive(ha - m.elevation);
-        let high = resistance * depth * depth * depth * m.weir_coefficient.powi(2);
-        drive = drive - positive(drive - high);
-    }
-    if let Some(m) = tunnel.target_mouth {
-        let depth = positive(hb - m.elevation);
-        let low = -(resistance * depth * depth * depth * m.weir_coefficient.powi(2));
-        drive = drive + positive(low - drive);
-    }
-    drive
-}
-
 fn equation(model: &Model, residual: Expr<'_>) {
     constraint!(model, -EQUATION_RADIUS <= residual <= EQUATION_RADIUS);
 }
@@ -302,7 +275,7 @@ impl<'m> Network<'_, 'm> {
             let tunnel = &case.system.tunnels[e];
             let mut previous = self.zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
             // A continuous open range has position b and resistance r with
-            // the exact link R(b) = r: L / b = r, or L + G(b) = r.
+            // the exact link L / b = r.
             let gate_law = |gate: &crate::operation::data::TunnelPosition| -> Result<(Expr<'m>, Expr<'m>), Error> {
                 if !gate.continuous() {
                     return Ok((self.zero + gate.opening, self.zero + gate.resistance));
@@ -316,14 +289,7 @@ impl<'m> Network<'_, 'm> {
                     return Ok((b.into(), self.zero + gate.resistance));
                 }
                 model.set_bounds(r, gate.resistance, gate.resistance_max)?;
-                match &tunnel.gate_loss_factor_curve {
-                    None => equation(model, (r * b - tunnel.loss_factor).into()),
-                    Some(curve) => equation(
-                        model,
-                        r - tunnel.loss_factor
-                            - curves::table(b.into(), gate.range, curve, self.zero),
-                    ),
-                }
+                equation(model, (r * b - tunnel.loss_factor).into());
                 Ok((b.into(), r.into()))
             };
             for (j, interval) in intervals.iter().enumerate() {
@@ -367,8 +333,7 @@ impl<'m> Network<'_, 'm> {
                         );
                         continue;
                     }
-                    let drop = mouth_drop(tunnel, resistance, head[a][t], head[b][t], self.zero)
-                        / self.head_unit;
+                    let drop = (head[a][t] - head[b][t]) / self.head_unit;
                     let signed_square = q * q.abs();
                     equation(
                         model,

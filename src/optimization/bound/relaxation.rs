@@ -84,15 +84,11 @@ impl<'m> Network<'_, 'm> {
                     let mut changed = false;
                     for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
                         let tunnel = &problem.data.operating.tunnels[e][j];
-                        // A mouth can free an end head from the friction drop.
-                        // So can a dry passage, but only downwards.
                         let spec = &problem.case().system.tunnels[e];
-                        if tunnel.positions.iter().any(|p| p.opening == 0.)
-                            || spec.source_mouth.is_some()
-                            || spec.target_mouth.is_some()
-                        {
+                        if tunnel.positions.iter().any(|p| p.opening == 0.) {
                             continue;
                         }
+                        // A dry passage lets the lower level fall freely.
                         if let Some(passage) = &topology.passages[e] {
                             let narrowest = tunnel.positions.iter().map(|p| p.range.min);
                             let law = passage.law(narrowest.fold(1., f64::min));
@@ -249,8 +245,7 @@ impl<'m> Network<'_, 'm> {
             let spec = &problem.case().system.tunnels[e];
             // The drop envelopes below assume submerged ends. The planes
             // around a passage are already in the model.
-            if spec.source_mouth.is_some() || spec.target_mouth.is_some() || spec.passage.is_some()
-            {
+            if spec.passage.is_some() {
                 continue;
             }
             for (t, &j) in mesh.interval.iter().enumerate() {
@@ -558,11 +553,7 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
     let mut supplies = Vec::new();
     for &(e, _) in &topology.tunnel_incidence[n] {
         let spec = &problem.case().system.tunnels[e];
-        if topology.tunnel_outfalls[e].is_some()
-            || spec.source_mouth.is_some()
-            || spec.target_mouth.is_some()
-            || spec.passage.is_some()
-        {
+        if topology.tunnel_outfalls[e].is_some() || spec.passage.is_some() {
             return heads[n];
         }
         let (a, b) = topology.tunnel_nodes[e];

@@ -106,7 +106,9 @@ fn gate_resistance_curves_remain_physical_during_position_optimization() {
     let mut c = case();
     let e = &mut c.system.tunnels[0];
     e.gate_positions = vec![0., 0.5, 1.];
-    e.gate_loss_factor_curve = Some(TableCurve::new(vec![0., 0.5, 1.], vec![15., 5., 0.]).unwrap());
+    let losses = Element::gate_with_loss(vec![0.5, 1.], vec![5., 1e-9]).unwrap();
+    e.passage = Some(Passage::new(vec![Element::Loss { factor: 5. }, losses]));
+    e.loss_factor = 0.;
     let s = solve(&c);
     assert_eq!(s.tunnel_opening[0], vec![1., 1.]);
     assert!((s.objective - 278.).abs() < 1e-4);
@@ -172,15 +174,15 @@ fn closed_gate_does_not_transmit_a_head_bound() {
 
 /// Upper (100 m) and Lower (20 m) joined by a continuous gate on [0.2, 1]
 /// that may also close exactly. Its observed flow is fixed by a requirement.
-fn continuous(curve: Option<TableCurve>, flow: Vec<f64>) -> ScheduleCase {
+fn continuous(gate: Option<Element>, flow: Vec<f64>) -> ScheduleCase {
     let mut c = case();
     let e = &mut c.system.tunnels[0];
     e.gate_positions = vec![0.];
     e.continuous_opening = Some(Bounds::new(0.2, 1.));
     e.gate_adjustment_cost = 0.;
-    if let Some(curve) = curve {
-        e.loss_factor = 1.;
-        e.gate_loss_factor_curve = Some(curve);
+    if let Some(gate) = gate {
+        e.loss_factor = 0.;
+        e.passage = Some(Passage::new(vec![Element::Loss { factor: 1. }, gate]));
     }
     c.system.reservoirs[1].water_value = 0.;
     c.system.reservoirs[0].water_value = 0.01;
@@ -234,10 +236,12 @@ fn a_continuous_gate_finds_an_interior_opening_for_a_required_flow() {
         .unwrap();
     assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
     assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs().max(1.));
-    // With R = 1 + G(b): 80 / 9 = 1 + 10 − 20 (b − 0.5) at b = 0.60556.
-    let curve = TableCurve::new(vec![0., 0.5, 1.], vec![100., 10., 0.]).unwrap();
-    let s = solve_and_replay(&continuous(Some(curve), vec![3., 3.]));
-    let b = 0.5 + (10. - (80. / 9. - 1.)) / 20.;
+    // The gate takes R(b) = 80 / 9 − 1, and 1 / √R is linear in b between
+    // the data 10 at b = 0.5 and 1 at b = 1.
+    let gate = Element::gate_with_loss(vec![0.2, 0.5, 1.], vec![100., 10., 1.]).unwrap();
+    let s = solve_and_replay(&continuous(Some(gate), vec![3., 3.]));
+    let narrow = 0.1f64.sqrt();
+    let b = 0.5 + 0.5 * ((80f64 / 9. - 1.).sqrt().recip() - narrow) / (1. - narrow);
     for t in 0..2 {
         assert!(
             (s.tunnel_opening[0][t] - b).abs() < 1e-6,

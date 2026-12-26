@@ -168,46 +168,11 @@ impl TunnelPosition {
     }
     /// Discharge range of this open state over bounded end heads: the union
     /// over its resistance extremes, since flow decreases with resistance.
-    /// Mouths raise each end to `max(H, z)` and cap inflow by the inlet weir.
-    pub fn discharge_bounds(
-        &self,
-        tunnel: &crate::Tunnel,
-        source: Bounds,
-        target: Bounds,
-        capacity: Bounds,
-    ) -> Bounds {
-        let end = |h: Bounds, mouth: Option<crate::TunnelMouth>| {
-            mouth.map_or(h, |m| {
-                Bounds::new(h.min.max(m.elevation), h.max.max(m.elevation))
-            })
-        };
-        // Inlet weir flow C [H − z]₊^{3/2} at one head; unlimited without a mouth.
-        let weir = |h: f64, mouth: Option<crate::TunnelMouth>| {
-            mouth.map_or(f64::INFINITY, |m| {
-                m.weir_coefficient * (h - m.elevation).max(0.).powf(1.5)
-            })
-        };
-        let (es, et) = (
-            end(source, tunnel.source_mouth),
-            end(target, tunnel.target_mouth),
-        );
-        let [a, b] = [self.resistance, self.resistance_max]
-            .map(|r| crate::hydraulics::physics::tunnel_discharge_bounds(es, et, r, capacity));
-        // Q = clamp(friction flow, −W_b, W_a) is nondecreasing in every argument.
-        let clamp = |q: f64, low: f64, high: f64| q.max(low).min(high);
-        let (sm, tm) = (tunnel.source_mouth, tunnel.target_mouth);
-        Bounds::new(
-            clamp(
-                a.min.min(b.min),
-                -weir(target.max, tm),
-                weir(source.min, sm),
-            ),
-            clamp(
-                a.max.max(b.max),
-                -weir(target.min, tm),
-                weir(source.max, sm),
-            ),
-        )
+    pub fn discharge_bounds(&self, source: Bounds, target: Bounds, capacity: Bounds) -> Bounds {
+        let [a, b] = [self.resistance, self.resistance_max].map(|r| {
+            crate::hydraulics::physics::tunnel_discharge_bounds(source, target, r, capacity)
+        });
+        Bounds::new(a.min.min(b.min), a.max.max(b.max))
     }
 }
 
@@ -222,60 +187,17 @@ fn highest_head(system: &crate::HydroSystem, (a, b): (usize, usize)) -> f64 {
     highest[a].max(highest[b])
 }
 
-/// Resistance `R(b)` of an open gate, s²/m⁵: `loss_factor / b` without a
-/// gate-loss curve, else `loss_factor + G(b)`.
-pub(crate) fn gate_resistance(tunnel: &crate::Tunnel, opening: f64) -> f64 {
-    match &tunnel.gate_loss_factor_curve {
-        Some(c) => tunnel.loss_factor + c.extended_value(opening),
-        None => tunnel.loss_factor / opening,
-    }
-}
-
-/// The widest opening in `range` with resistance `R(b) = resistance`, or the
-/// end of the range whose resistance is nearest. `R` is linear between the
-/// knots of a gate-loss curve and `loss_factor / b` without one.
-pub(crate) fn opening_at(tunnel: &crate::Tunnel, range: Bounds, resistance: f64) -> f64 {
-    let Some(curve) = &tunnel.gate_loss_factor_curve else {
-        return (tunnel.loss_factor / resistance).clamp(range.min, range.max);
-    };
-    let inside = |b: &f64| range.min < *b && *b < range.max;
-    let mut knots = vec![range.min];
-    knots.extend(curve.coordinates().iter().copied().filter(inside));
-    knots.push(range.max);
-    let excess = |b: f64| gate_resistance(tunnel, b) - resistance;
-    for ends in knots.windows(2).rev() {
-        let (narrow, wide) = (excess(ends[0]), excess(ends[1]));
-        if narrow * wide <= 0. {
-            let share = if narrow == wide {
-                1.
-            } else {
-                narrow / (narrow - wide)
-            };
-            return ends[0] + share * (ends[1] - ends[0]);
-        }
-    }
-    // Out of reach on one side: take the end with the greater or lesser loss.
-    let (narrow, wide) = (
-        gate_resistance(tunnel, range.min),
-        gate_resistance(tunnel, range.max),
-    );
-    if (resistance > narrow) == (narrow > wide) {
-        range.min
-    } else {
-        range.max
-    }
-}
-
 /// The loss law of an adjustable gate, to find its opening.
 #[derive(Clone)]
 pub(crate) struct GateLaw {
-    pub tunnel: std::sync::Arc<crate::Tunnel>,
+    /// Without a passage the loss is `loss_factor / b · Q|Q|`.
+    pub loss_factor: f64,
     pub passage: Option<std::sync::Arc<crate::hydraulics::passage::PreparedPassage>>,
 }
 impl GateLaw {
     pub fn new(problem: &crate::PreparedProblem<'_>, e: usize) -> Self {
         Self {
-            tunnel: std::sync::Arc::new(problem.case().system.tunnels[e].clone()),
+            loss_factor: problem.case().system.tunnels[e].loss_factor,
             passage: problem.data.topology.passages[e].clone(),
         }
     }
@@ -286,13 +208,12 @@ impl GateLaw {
             return passage.opening_for(range, range.max, &[[source, target, flow]]);
         }
         let drop = source - target;
-        let resistance = if flow * drop > 0. {
-            drop / (flow * flow.abs())
+        if flow * drop > 0. {
+            (self.loss_factor * flow * flow.abs() / drop).clamp(range.min, range.max)
         } else {
             // Only the least flow comes near a flow against the drop.
-            f64::INFINITY
-        };
-        opening_at(&self.tunnel, range, resistance)
+            range.min
+        }
     }
 }
 
@@ -1100,10 +1021,7 @@ impl OperatingData {
                     let resistance = if opening == 0. {
                         tunnel.loss_factor
                     } else {
-                        if let Some(c) = &tunnel.gate_loss_factor_curve {
-                            c.value(opening)?;
-                        }
-                        gate_resistance(tunnel, opening)
+                        tunnel.loss_factor / opening
                     };
                     if !resistance.is_finite() {
                         return Err(Error::Input(format!(
@@ -1119,22 +1037,11 @@ impl OperatingData {
                     });
                 }
                 if let (Some(range), None) = (tunnel.continuous_opening, prescribed) {
-                    // Extremes of R over the range: its ends and interior knots.
-                    let (lo, hi) = tunnel
-                        .gate_loss_factor_curve
-                        .iter()
-                        .flat_map(|c| c.coordinates().iter().copied())
-                        .filter(|&b| range.min < b && b < range.max)
-                        .chain([range.min, range.max])
-                        .map(|b| gate_resistance(tunnel, b))
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
-                            (lo.min(r), hi.max(r))
-                        });
                     positions.push(TunnelPosition {
                         opening: range.max,
-                        resistance: lo,
+                        resistance: tunnel.loss_factor / range.max,
                         range,
-                        resistance_max: hi,
+                        resistance_max: tunnel.loss_factor / range.min,
                     });
                 }
                 if let Some(passage) = &tunnel.passage {
@@ -1393,20 +1300,21 @@ mod tests {
     }
 
     #[test]
-    fn the_opening_inverts_the_resistance_and_stops_at_the_range() {
+    fn the_opening_inverts_the_loss_and_stops_at_the_range() {
         let range = Bounds::new(0.1, 1.);
-        let plain = crate::Tunnel::new("Gate", "A", "B", 10., 0.02);
-        let mut curved = plain.clone();
-        let losses = vec![5., 0.4, 0.];
-        curved.gate_loss_factor_curve =
-            Some(crate::TableCurve::new(vec![0.1, 0.3, 1.], losses).unwrap());
-        for tunnel in [&plain, &curved] {
-            for opening in [0.1, 0.17, 0.3, 0.62, 1.] {
-                let found = opening_at(tunnel, range, gate_resistance(tunnel, opening));
+        let gate = GateLaw {
+            loss_factor: 0.02,
+            passage: None,
+        };
+        for opening in [0.1, 0.17, 0.3, 0.62, 1.] {
+            for flow in [-8., 8f64] {
+                let drop = 0.02 / opening * flow * flow.abs();
+                let found = gate.opening(range, 50. + drop, 50., flow);
                 assert!((found - opening).abs() < 1e-12, "{found} {opening}");
             }
-            assert_eq!(opening_at(tunnel, range, 0.), range.max);
-            assert_eq!(opening_at(tunnel, range, f64::INFINITY), range.min);
         }
+        assert_eq!(gate.opening(range, 50.01, 50., 8.), range.max);
+        assert_eq!(gate.opening(range, 90., 50., 0.1), range.min);
+        assert_eq!(gate.opening(range, 40., 50., 8.), range.min);
     }
 }

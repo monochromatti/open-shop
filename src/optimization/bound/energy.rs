@@ -194,8 +194,8 @@ fn steepest(curve: &StorageCurve, range: Bounds) -> f64 {
     }
 }
 
-/// Group nodes joined by ordinary tunnels. A free outfall or an exposed
-/// mouth breaks the head relation, so such a tunnel joins nothing.
+/// Group nodes joined by tunnels. An outfall breaks the head relation, so it
+/// joins nothing.
 fn pressure_networks(problem: &PreparedProblem<'_>) -> Vec<usize> {
     let system = &problem.case().system;
     let topology = &problem.data.topology;
@@ -940,10 +940,7 @@ impl<'a, 'm> Account<'a, 'm> {
 
 /// Whether the friction law links the heads at both ends of a tunnel.
 fn joined(problem: &PreparedProblem<'_>, e: usize) -> bool {
-    let tunnel = &problem.case().system.tunnels[e];
     problem.data.topology.tunnel_outfalls[e].is_none()
-        && tunnel.source_mouth.is_none()
-        && tunnel.target_mouth.is_none()
 }
 
 /// Resistance met by all water drawn at `node`, and the node it leads to.

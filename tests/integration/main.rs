@@ -25,5 +25,4 @@ mod solve_report;
 mod tailrace;
 mod terminal_values;
 mod tunnel_gates;
-mod tunnel_mouths;
 mod tunnel_outfalls;

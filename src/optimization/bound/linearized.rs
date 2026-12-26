@@ -62,7 +62,7 @@ use super::{
 };
 use crate::{
     Bounds, Error, PreparedProblem, Schedule, StorageCurve, UnitMode,
-    hydraulics::{passage::TunnelLaw, physics::mouth_drive},
+    hydraulics::passage::TunnelLaw,
     numerics::{accuracy::SHARE, time_grid::TimeDiscretization},
     operation::data::GateLaw,
 };
@@ -385,10 +385,9 @@ impl<'p> LocalLaws<'p> {
                 law: TunnelLaw::Passage(passage.law(b)),
             });
         }
-        let tunnel = &self.problem.case().system.tunnels[e];
         [conduit.resistance.min, conduit.resistance.max].map(|resistance| Law {
             resistance,
-            law: TunnelLaw::Resistance(tunnel, resistance),
+            law: TunnelLaw::Resistance(resistance),
         })
     }
 
@@ -404,20 +403,13 @@ impl<'p> LocalLaws<'p> {
         (row, drive.reference.signum(), most)
     }
 
-    /// The driving head near the heads `h°`. An inlet weir makes it depend on
-    /// the resistance.
+    /// The driving head near the heads `h°`.
     fn drive(&self, conduit: &Conduit, law: &Law<'_>, head: &[Vec<f64>]) -> Drive {
         let (e, t) = (conduit.tunnel, conduit.t);
         let (a, b) = self.problem.data.topology.tunnel_nodes[e];
         let h = [head[a][t], head[b][t]];
         let (reference, slopes) = match &law.law {
-            TunnelLaw::Resistance(tunnel, resistance) => {
-                let (reference, slopes) = num_dual::gradient(
-                    |h| mouth_drive(tunnel, *resistance, h[0], h[1]),
-                    &nalgebra::Vector2::from(h),
-                );
-                (reference, slopes.into())
-            }
+            TunnelLaw::Resistance(_) => (h[0] - h[1], [1., -1.]),
             TunnelLaw::Passage(passage) => {
                 let drive = |h: [f64; 2]| {
                     let q = passage.discharge(h[0], h[1]);

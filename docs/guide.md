@@ -515,11 +515,9 @@ aggregate observations use the plant's declared interval.
 
 Tunnel positions are normalized to [0,1]. They are not actuator travel, area,
 or an inferred gate height. For signed discharge Q, the pressure loss is
-`H_source − H_target = R Q |Q|`. For an open gate, R is
-`loss_factor / opening` without a gate-loss curve, or
-`loss_factor + G(opening)` with `gate_loss_factor_curve`. The supplied curve
-adds resistance (s²/m⁵), is nonnegative and covers [0,1].
-A closed gate imposes zero flow, not equal heads.
+`H_source − H_target = R Q |Q|`, with `R = loss_factor / opening` for an open
+gate. A closed gate imposes zero flow, not equal heads. A [passage](#passages)
+states other gate losses, and tunnels that can run partly full or dry.
 
 `loss_factor` may be zero for an ideal connector. When open with zero total
 resistance it equates the end heads, and conservation at a pressure junction
@@ -527,8 +525,7 @@ sets its signed flow, still bounded by `capacity` and observable through flow
 requirements. Ideal links must connect through pressure junctions: each
 connected group of ideal links must be a tree with at most one reservoir or
 boundary. A loop or a path between two fixed heads has an undetermined flow
-split and is rejected; contract such nodes, or give a link resistance. A gate
-loss curve with positive values keeps a zero-base link non-ideal.
+split and is rejected; contract such nodes, or give a link resistance.
 
 Prescribe `opening` or supply discrete `gate_positions` for selectable gates.
 Static and initial openings must be listed positions when choices are supplied.
@@ -539,29 +536,14 @@ the preceding position and `gate_adjustment_cost` prices absolute changes.
 `continuous_opening: Some(Bounds::new(min, max))`, with `0 < min < max ≤ 1`,
 makes the open position a continuous decision on `[min, max]` per control
 interval, held over hydraulic steps (SHOP's `continuous_gate`). The position
-is the same normalized opening that enters `loss_factor / opening` or the
-gate-loss curve. Set `gate_positions: vec![0.]` to also permit exact closure:
+is the same normalized opening that enters `loss_factor / opening` or moves the
+gate of a passage. Set `gate_positions: vec![0.]` to also permit exact closure:
 a closed gate has zero flow and no pressure equation; it is never represented
 by a small positive opening. An `Opening` series may prescribe `0` (when
 listed) or a position in the range. Reconstruction and replay use the chosen
 position's resistance; interlocks count any positive position as open.
-Capacity bounds discharge magnitude. Without mouths, tunnel ends are always
-submerged.
-
-`source_mouth` and `target_mouth` take a `TunnelMouth { elevation,
-weir_coefficient }` (SHOP's `start_height`/`end_height` and inlet weir). Each end
-acts at `max(H, elevation)`: a receiving mouth above its water discharges freely
-at its elevation, so a dry receiving mouth does not block a forward outfall.
-Inflow through a supplying mouth is limited by its inlet weir,
-`|Q| ≤ C [H − elevation]₊^{3/2}` (C in m^{3/2}/s, about 1.7 × crest width), so a
-dry supplying mouth withdraws nothing and the link moves continuously between
-friction-limited and inlet-limited flow. Together,
-`R Q|Q| = clamp(E_a − E_b, −R W_b², R W_a²)`. Flow only leaves the higher,
-wetter end; there is no uphill transfer. Either end can supply, so reverse flow
-uses the target mouth's weir. Mouths need positive friction and a fixed or
-listed gate. The law applies in dispatch, reconstruction and replay on the
-hydraulic partition, so a crossing inside a decision interval is resolved
-there.
+Capacity bounds discharge magnitude. Without a passage, both tunnel ends are
+always submerged.
 
 ## Passages
 
@@ -597,6 +579,7 @@ below the highest floor.
 | `Element::opening` | `2g (μA)²` for wetted area `A`; an orifice, an inlet or, with `Section::channel`, a weir |
 | `Element::gate` | An opening whose upper edge stands at `opening` times the section height |
 | `Element::Loss` | `1/R` at every level, for a part that always flows full |
+| `Element::gate_with_loss` | `1/R` at every level, for a known loss factor R at each gate opening |
 | `Element::Measured` | Tables of G by water level, one per gate opening |
 
 The contraction `μ` is 2/3, from critical flow over a crest; set `contraction` in
@@ -605,12 +588,28 @@ height above the floor and may have an `open_top`. `rectangle`, `circle` and
 `channel` build common ones.
 
 A passage has at most one gate, driven by the tunnel's `opening`, listed positions,
-continuous range or `Opening` series. Without a gate the opening must stay 1. For
-measured gate losses `ΔH = R(b, h) Q|Q|`, supply `G = 1/R`; a zero loss cannot be
-represented. `G` may not fall as the level or the opening rises. Between data points `√G` is linear, as the wetted area is.
+continuous range or `Opening` series. Without a gate it is open (1) or shut (0).
+For measured gate losses `ΔH = R(b, h) Q|Q|`, supply `G = 1/R`; a zero loss cannot
+be represented. `G` may not fall as the level or the opening rises. Between data
+points `√G` is linear, as the wetted area is.
 
-A passage replaces `loss_factor`, `gate_loss_factor_curve` and the mouths, which must
-be zero or absent. In JSON, `passage` is a list of elements:
+A tunnel that is submerged between two inlets above the lake floors (SHOP's
+`start_height`, `end_height` and inlet weir) consists of its loss and a crest at
+each end. A lake drains to its crest and no further, and
+water falls freely into a lake below the other one:
+
+```rust
+use openshop::{Element, Error, Passage, Section};
+
+fn between_inlets() -> Result<Passage, Error> {
+    let crest = |floor| Ok::<_, Error>(Element::opening(floor, Section::channel(5.)?));
+    let loss = Element::Loss { factor: 0.002 };
+    Ok(Passage::new(vec![crest(96.)?, loss, crest(94.)?]))
+}
+```
+
+A passage replaces `loss_factor`, which must be zero. In JSON, `passage` is a list
+of elements:
 
 ```json
 "passage": [
@@ -621,10 +620,10 @@ be zero or absent. In JSON, `passage` is a list of elements:
 ]
 ```
 
-**Passages work everywhere except in `inflow_values`**, which returns an input
-error. `solve` chooses commitments and gate positions, and `objective_bound`
+`solve` chooses commitments and gate positions, and `objective_bound`
 holds for every level and opening. Expect a wider gap for a partly full passage
 than for a full one, because its flow depends more strongly on the levels.
+`inflow_values` prices water on both sides, also of a passage that is still dry.
 
 From a starting plan, `refine` improves flows and the positions of a continuous
 gate, also where the passage runs dry, fills or reverses. Fixed and listed

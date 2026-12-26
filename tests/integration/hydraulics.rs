@@ -1205,8 +1205,8 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
     assert!(SchedulingProblem::new(&c).is_err());
     // A positive gate resistance keeps the link non-ideal; a loop is then fine.
     let mut c = ideal_intake();
-    let mut twin = Tunnel::new("Twin", "Lake", "Intake", 15., 0.);
-    twin.gate_loss_factor_curve = Some(TableCurve::new(vec![0., 1.], vec![0.1, 0.01]).unwrap());
+    let gate = Element::gate_with_loss(vec![0.1, 1.], vec![0.1, 0.01]).unwrap();
+    let twin = Tunnel::with_passage("Twin", "Lake", "Intake", 15., Passage::new(vec![gate]));
     c.system.tunnels.push(twin);
     assert!(SchedulingProblem::new(&c).is_ok());
 }

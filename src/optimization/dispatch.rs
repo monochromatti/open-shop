@@ -1213,15 +1213,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         nlp::linear_form(m, difference)?,
                         LinearForm::variable(var_index(tunnel_flow), scale),
                         LinearForm::variable(var_index(b), 1.),
-                        tunnels[e].clone(),
-                    ));
-                } else if law.opening > 0. && has_mouth(&tunnels[e]) {
-                    self.laws.push(Equation::mouth_pressure(
-                        nlp::linear_form(m, head_at(source, mesh.grid[t]))?,
-                        nlp::linear_form(m, head_at(target, mesh.grid[t]))?,
-                        LinearForm::variable(var_index(tunnel_flow), scale),
-                        tunnels[e].clone(),
-                        law.resistance,
+                        tunnels[e].loss_factor,
                     ));
                 } else if law.opening > 0. {
                     let difference = head_at(source, mesh.grid[t]) - head_at(target, mesh.grid[t]);
@@ -1802,10 +1794,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
 
 /// `(time fraction, volume in m³)` vertices of one hydraulic step.
 type StoragePath<'m> = Vec<(f64, Expr<'m>)>;
-
-fn has_mouth(tunnel: &crate::Tunnel) -> bool {
-    tunnel.source_mouth.is_some() || tunnel.target_mouth.is_some()
-}
 
 fn var_index(var: Var<'_>) -> usize {
     var.var_id().unwrap().index()

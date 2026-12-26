@@ -1341,9 +1341,6 @@ fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
             continuous_opening: None,
             initial_opening: None,
             gate_adjustment_cost: 0.,
-            gate_loss_factor_curve: None,
-            source_mouth: None,
-            target_mouth: None,
             passage: None,
         },
         Tunnel {
@@ -1358,9 +1355,6 @@ fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
             continuous_opening: None,
             initial_opening: None,
             gate_adjustment_cost: 0.,
-            gate_loss_factor_curve: None,
-            source_mouth: None,
-            target_mouth: None,
             passage: None,
         },
     ];
@@ -1892,17 +1886,18 @@ fn partial_tunnel_openings_and_gate_resistance_match_hand_calculated_flows() {
         continuous_opening: None,
         initial_opening: None,
         gate_adjustment_cost: 0.,
-        gate_loss_factor_curve: None,
-        source_mouth: None,
-        target_mouth: None,
         passage: None,
     }];
     for tabulated in [false, true] {
-        case.system.tunnels[0].gate_loss_factor_curve = if tabulated {
-            Some(crate::TableCurve::new(vec![0., 0.25, 1.], vec![30., 15., 0.]).unwrap())
-        } else {
-            None
-        };
+        if tabulated {
+            // A loss of 1 s²/m⁵ in the tunnel and 15 s²/m⁵ at the gate.
+            let gate = crate::Element::gate_with_loss(vec![0.1, 0.25, 1.], vec![30., 15., 0.1]);
+            case.system.tunnels[0].loss_factor = 0.;
+            case.system.tunnels[0].passage = Some(crate::Passage::new(vec![
+                crate::Element::Loss { factor: 1. },
+                gate.unwrap(),
+            ]));
+        }
         for reverse in [false, true] {
             let tunnel = &mut case.system.tunnels[0];
             tunnel.source = if reverse { "Sea" } else { "Lake" }.into();
@@ -1940,9 +1935,6 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
         continuous_opening: None,
         initial_opening: None,
         gate_adjustment_cost: 0.,
-        gate_loss_factor_curve: None,
-        source_mouth: None,
-        target_mouth: None,
         passage: None,
     }];
     let mut problem = SchedulingProblem::new(&case).unwrap();
@@ -1956,44 +1948,6 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
     assert!(!checked.validation.feasible);
     assert!(checked.validation.water_balance < 1e-8);
     assert!(checked.validation.pressure_balance > 0.01);
-}
-
-#[test]
-fn closed_gates_ignore_the_pressure_law_even_with_zero_added_resistance() {
-    let mut case = reservoir_case();
-    case.system.tunnels = vec![crate::Tunnel {
-        name: "Closed".into(),
-        source: "Lake".into(),
-        target: "Sea".into(),
-        capacity: 0.,
-        loss_factor: 1.,
-        opening: 0.,
-        discharge_river: None,
-        gate_positions: vec![],
-        continuous_opening: None,
-        initial_opening: None,
-        gate_adjustment_cost: 0.,
-        gate_loss_factor_curve: Some(crate::TableCurve::new(vec![0., 1.], vec![0., 0.]).unwrap()),
-        source_mouth: None,
-        target_mouth: None,
-        passage: None,
-    }];
-    let result = solve(&case, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible);
-    assert_eq!(result.tunnel_flow[0][0], 0.);
-    assert!(result.head[0][0] - result.head[1][0] > 70.);
-    case.system.tunnels[0].gate_loss_factor_curve =
-        Some(crate::TableCurve::new(vec![0., 1.], vec![-1., 0.]).unwrap());
-    assert!(matches!(
-        SchedulingProblem::new(&case),
-        Err(Error::Input(_))
-    ));
-    case.system.tunnels[0].gate_loss_factor_curve =
-        Some(crate::TableCurve::new(vec![0.1, 1.], vec![2., 0.]).unwrap());
-    assert!(matches!(
-        SchedulingProblem::new(&case),
-        Err(Error::Input(_))
-    ));
 }
 
 #[test]
@@ -2011,9 +1965,6 @@ fn a_closed_tunnel_disconnects_pressure_without_equating_heads() {
         continuous_opening: None,
         initial_opening: None,
         gate_adjustment_cost: 0.,
-        gate_loss_factor_curve: None,
-        source_mouth: None,
-        target_mouth: None,
         passage: None,
     });
     let result = solve(&case, &SolveOptions::default()).unwrap();

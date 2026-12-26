@@ -77,13 +77,13 @@ shallow lake after 5 hours. Hourly prices, 10 s for the first four rows and
 
 | Case | First plan (s) | Income | Gap |
 | --- | ---: | ---: | ---: |
-| Partly full, 7 days, water worth more in the deep lake | 0.4 | 129,358 | 0.93% |
+| Partly full, 7 days, water worth more in the deep lake | 0.3 | 129,323 | 0.97% |
 | Partly full, 7 days, worth more in the shallow lake | 0.3 | 128,106 | 1.98% |
-| Filling, 7 days | 0.4 | 141,529 | 0.65% |
-| Always full, 7 days | 0.4 | 190,885 | 0.28% |
-| Mixed, 7 days | 0.6 | 541,536 | 0.48% |
-| Mixed, 7 days, listed gate positions | 1.1 | 541,540 | 0.62% |
-| Mixed, 14 days, filling | 1.1 | 1,082,270 | 0.46% |
+| Filling, 7 days | 0.3 | 141,538 | 0.64% |
+| Always full, 7 days | 0.3 | 190,888 | 0.28% |
+| Mixed, 7 days | 0.7 | 541,564 | 0.47% |
+| Mixed, 7 days, listed gate positions | 1.3 | 541,584 | 0.61% |
+| Mixed, 14 days, filling | 1.0 | 1,082,353 | 0.46% |
 
 The always full case has the same income to 0.01% and the same gap as a tunnel
 with the equivalent `loss_factor`. The gap of a partly full passage comes from

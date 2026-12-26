@@ -32,7 +32,8 @@
 //!
 //! **Slopes.** The best plane at a point of the master is a linear program in
 //! `(α, β, γ)` over a sample of the law. Its accuracy affects only how close the
-//! plane is.
+//! plane is. A level that cannot change gets the slope zero: any slope would fit
+//! it, and a steep one would magnify rounding errors.
 //!
 //! **Choice.** A position with weight `w` carries no water at `w = 0`. With the
 //! least value `m = α min H_s + β max H_r + γ` of the plane over the box,
@@ -424,7 +425,16 @@ impl<'a> Side<'a> {
     fn plane(&self, points: &[[f64; 3]], levels: [f64; 2], share: f64) -> Option<Plane> {
         let (supply, receive) = (self.ends.0.range, self.ends.1.range);
         let width = |b: Bounds| (b.max - b.min).max(PHYSICAL);
-        let scale = points.iter().map(|p| p[2].abs()).fold(PHYSICAL, f64::max);
+        let flows = points.iter().map(|p| p[2]);
+        let least = flows.clone().fold(f64::INFINITY, f64::min);
+        let scale = flows.map(|q| q - least).fold(PHYSICAL, f64::max);
+        let steepest = |b: Bounds| {
+            if b.max - b.min < PHYSICAL {
+                0.
+            } else {
+                STEEPEST
+            }
+        };
         let share_of = |h: f64, b: Bounds| (h - b.min) / width(b);
         let place = |p: &[f64; 3]| [share_of(p[0], supply), share_of(p[1], receive)];
         let column = |f: &dyn Fn(&[f64; 3]) -> f64| -> Vec<(usize, f64)> {
@@ -441,7 +451,7 @@ impl<'a> Side<'a> {
             share_of(levels[1], receive) - (1. - share),
             share,
         ];
-        let flows: Vec<f64> = points.iter().map(|p| p[2] / scale).collect();
+        let flows: Vec<f64> = points.iter().map(|p| (p[2] - least) / scale).collect();
         let solution = PiqpSolver::new()
             .solve_qp(
                 &CscMatrix::zeros(3, 3),
@@ -451,8 +461,8 @@ impl<'a> Side<'a> {
                 &CscMatrix::from_columns(points.len(), columns),
                 &flows,
                 &vec![f64::INFINITY; points.len()],
-                &[0., -STEEPEST, -4. * STEEPEST],
-                &[STEEPEST, 0., 4. * STEEPEST],
+                &[0., -steepest(receive), -4. * STEEPEST],
+                &[steepest(supply), 0., 4. * STEEPEST],
                 Default::default(),
             )
             .ok()?;
@@ -502,6 +512,9 @@ mod tests {
             (Bounds::new(103., 109.), Bounds::new(101., 103.)),
             (Bounds::new(98., 102.), Bounds::new(97., 101.)),
             (Bounds::new(101., 103.), Bounds::new(101., 103.)),
+            // One or both levels are known.
+            (Bounds::new(104., 104.), Bounds::new(98., 101.)),
+            (Bounds::new(104., 104.), Bounds::new(101., 101.)),
         ] {
             let step = PassageStep {
                 t: 0,
@@ -521,6 +534,8 @@ mod tests {
                 for middle in [0.2, 0.5, 0.9] {
                     let levels = [at(supply, middle), at(receive, 1. - middle)];
                     let plane = side.plane(&side.sample(), levels, 1.).unwrap();
+                    // Rounding errors in a level must not matter.
+                    assert!(plane.supply.abs().max(plane.receive.abs()) < 1e6);
                     let mut least = f64::INFINITY;
                     for i in 0..=40 {
                         for k in 0..=40 {

@@ -252,7 +252,8 @@ pub struct Tunnel {
     /// Forward water destination; target remains the pressure reference.
     #[serde(default)]
     pub discharge_river: Option<String>,
-    /// Head multiplier in `[0, 1]` when no gate-loss curve is supplied.
+    /// Gate position in `[0, 1]`. Without a passage the loss factor is
+    /// `loss_factor / opening`.
     pub opening: f64,
     #[serde(default)]
     pub gate_positions: Vec<f64>,
@@ -265,31 +266,10 @@ pub struct Tunnel {
     pub initial_opening: Option<f64>,
     #[serde(default)]
     pub gate_adjustment_cost: f64,
-    /// Additional signed-flow resistance as a function of gate position.
-    #[serde(default)]
-    pub gate_loss_factor_curve: Option<crate::TableCurve>,
-    /// Mouth at the source end; without it the end is always submerged.
-    #[serde(default)]
-    pub source_mouth: Option<TunnelMouth>,
-    /// Mouth at the target end; without it the end is always submerged.
-    #[serde(default)]
-    pub target_mouth: Option<TunnelMouth>,
-    /// Physical description that replaces `loss_factor` (then zero), the
-    /// gate-loss curve and the mouths. `opening` sets the height of its gate.
+    /// Physical description that replaces `loss_factor`, which must then be
+    /// zero. `opening` moves its gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passage: Option<crate::Passage>,
-}
-
-/// A tunnel mouth at `elevation` (m). Below its water level the mouth is
-/// submerged; above, a receiving mouth discharges freely at `elevation` and a
-/// supplying mouth draws through an inlet weir, `|Q| ≤ C [H − elevation]₊^{3/2}`
-/// with `weir_coefficient` C in m^{3/2}/s (for a rectangular crest of width W,
-/// C ≈ 1.7 W).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TunnelMouth {
-    pub elevation: f64,
-    pub weir_coefficient: f64,
 }
 
 impl Tunnel {
@@ -311,15 +291,12 @@ impl Tunnel {
             continuous_opening: None,
             initial_opening: None,
             gate_adjustment_cost: 0.,
-            gate_loss_factor_curve: None,
             discharge_river: None,
-            source_mouth: None,
-            target_mouth: None,
             passage: None,
         }
     }
     /// A tunnel described by the elements that water passes from source to
-    /// target. Optimization does not support it yet.
+    /// target.
     pub fn with_passage(
         name: impl Into<String>,
         source: impl Into<String>,

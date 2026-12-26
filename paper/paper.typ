@@ -261,14 +261,9 @@ ends. We assume quasi-steady flow and neglect water hammer.
 For an oriented tunnel $e=(v,w)$, positive $Q_e$ flows from $v$ to $w$.
 With opening $b>0$, the head difference equals friction loss:
 
-$ H_(v t) - H_(w t) = K_e (b_(e t)) Q_(e t) abs(Q_(e t)), \
-  K_e (b) = cases(
-    R_e / b & "without a gate-loss curve",
-    R_e + G_e (b) & "with a supplied gate-loss curve".
-  ) $ <eq:tunnel>
+$ H_(v t) - H_(w t) = K_e (b_(e t)) Q_(e t) abs(Q_(e t)), quad K_e (b) = R_e / b. $ <eq:tunnel>
 
-The tunnel resistance $R_e>=0$ and additional gate resistance $G_e>=0$ have
-units $"s"^2/"m"^5$. With $K_e=0$ an open link is ideal: @eq:tunnel equates
+The tunnel resistance $R_e>=0$ has units $"s"^2/"m"^5$. With $K_e=0$ an open link is ideal: @eq:tunnel equates
 the end heads and junction conservation determines $Q_e$. Ideal links are
 admitted only as trees through pressure junctions with at most one fixed-head
 node, where that flow is unique; loops of ideal links are rejected. For $K_e>0$, positive $Q$ requires $H_v>H_w$, and negative $Q$
@@ -283,19 +278,9 @@ $H_v-H_w=K_e (b) Q abs(Q)$ with $b$ as a variable. The commitment search
 chooses the discharge with a loss of at least $min_b K_e (b) abs(Q)^3$.
 The opening follows from the head difference and discharge, as in
 @sec:recovery. The coupled bounding model keeps $b$ and
-$r=K_e (b)$ with the exact link $r b=R_e$ or $r=R_e+G_e (b)$.
+$r=K_e (b)$ with the exact link $r b=R_e$.
 
-Tunnel mouths at elevations $z_v, z_w$ make the ends act at
-$E=max(H, z)$, and a supplying mouth with weir coefficient $c^"weir"$ admits at most
-$W=c^"weir" [H-z]_+^(3/2)$. An open tunnel with mouths then satisfies
-
-$ K_e Q abs(Q) = "clamp"(E_v - E_w, -K_e W_w^2, K_e W_v^2). $ <eq:mouths>
-
-The right side is continuous in both heads, zero for a dry supplying mouth,
-and equal to @eq:tunnel when both ends are submerged and the weirs do not bind.
-The global model writes the maxima and the clamp with exact positive parts.
-
-A _passage_ replaces these laws by one that follows from geometry. It consists
+A _passage_ replaces this law by one that follows from geometry. It consists
 of passive elements in series: reaches of tunnel or channel, gates, crests and
 orifices. Element $k$ has a conductance $G_k (h) >= 0$ in $"m"^5\/"s"^2$ at water
 level $h$, zero below its floor $z_k$. Between levels $H_a$ and $H_b$ on its two
@@ -582,8 +567,7 @@ river connections must be physically applicable over the operating range.
 Transport conservation does not enforce downhill flow or a gravitational
 energy balance along a routed reach. A plant or tunnel's hydraulic outlet
 reference must also represent its actual outfall head. Tunnel connections
-assume submerged entrances and exits unless they have mouths or are described
-by a passage.
+assume submerged entrances and exits unless they are described by a passage.
 
 #block(breakable: false)[
 At a zero-storage river node, incoming water is distributed among outgoing
@@ -1487,7 +1471,7 @@ $h_a$ and $h_b$. Over many days a plan could then count on water that never
 arrives, or fill a reservoir that spills. We therefore simulate the controls
 of the plan nearest to the continuous solution and write the law
 $R Q abs(Q) = D(h_a, h_b)$ near the simulated heads $h^circle.small$. The
-driving head $D$ is $h_a - h_b$ in a tunnel without mouths. Let
+driving head $D$ is $h_a - h_b$ in a submerged tunnel. Let
 $D^circle.small$ be its simulated value and $Q^circle.small$ the flow that it
 drives through resistance $R$. The residual for the changes is
 
@@ -1697,7 +1681,7 @@ planned flows $Q_t$ under the heads of the hydraulic steps for which it is
 held,
 $ R(b) sum_t Q_t^2 = sum_t "sign"(Q_t) (Delta H)_t. $
 In the quadratic program the pressure equation reads $Delta H slash R(b) = Q
-abs(Q)$. Without a gate-loss curve its left side is linear in $b$. The
+abs(Q)$. With $R(b) = R_e \/ b$ its left side is linear in $b$. The
 equivalent $Delta H = R(b) Q abs(Q)$, linearized at $b$, would give a
 negative resistance for a position beyond $2 b$, and with it flow towards the
 higher head.
@@ -1728,7 +1712,8 @@ approximately.
 _A dry passage._ All slopes of @eq:passage-residual vanish at $Q = 0$ between
 levels below the sill, and the linearized equation would leave $Q$ free. We
 take the loss as linear below a thousandth of the flow that loses 1 m in the full
-passage. The solver scales this equation by at least 1 m. In units of the
+passage. The local inflow prices of @sec:inflow use this rule as well, but the
+exact influence of the gate. The solver scales this equation by at least 1 m. In units of the
 vanishing slopes it would ask for more than the $10^(-9)$ m to which
 reconstruction solves it.
 
@@ -2503,8 +2488,7 @@ tunnel and the smallest of an outflowing one, and $Q^"max" (H)$ the opposite.
 Heads with $Q^"min" (H) > q^"max"$ or $Q^"max" (H) < q^"min"$ cannot occur. We
 bisect for the two limits and keep the excluded side of each. A gate that can
 close has infinite largest resistance, so it needs no exception, and each flow
-stays within its capacity. We skip junctions with an outfall, a tunnel mouth or
-a passage.
+stays within its capacity. We skip junctions with an outfall or a passage.
 Each pass includes this step.
 Apply the resulting ranges to the turbine head and power bounds.
 
@@ -2734,7 +2718,9 @@ $ Q - alpha H_s - beta H_r <= q_1 - alpha N(h_0, q_0) - beta h_1. $
 
 We halve the cell with the largest right side until it is within 0.2% of the
 flow range of a value that the law attains, and take that right side as $gamma$. It is
-valid wherever the division stops, so the slopes need not be exact. Where
+valid wherever the division stops, so the slopes need not be exact. A level that
+cannot change gets the slope zero: any slope would fit it, and a steep one would
+magnify rounding errors. Where
 $Q < 0$ the supplying level and the needed receiving level take these roles.
 Where both levels can lie at or below the sill, the plane must also exceed
 $Q = 0$ there.

@@ -46,7 +46,7 @@
 
 use crate::numerics::accuracy::PHYSICAL;
 use crate::operation::data::TunnelPosition;
-use crate::{Bounds, Error, PreparedProblem, TableCurve, Tunnel};
+use crate::{Bounds, Error, PreparedProblem, TableCurve};
 use num_dual::{Dual64, DualNum, first_derivative};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -295,6 +295,18 @@ impl Element {
             movable: true,
         }
     }
+    /// A gate whose loss factor (s²/m⁵) is known at each of its openings, and
+    /// the same at every water level.
+    pub fn gate_with_loss(openings: Vec<f64>, factors: Vec<f64>) -> Result<Self, Error> {
+        let constant = |factor: f64| TableCurve::new(vec![0., 1.], vec![factor.recip(); 2]);
+        Ok(Self::Measured {
+            openings,
+            conductance: factors
+                .into_iter()
+                .map(constant)
+                .collect::<Result<_, _>>()?,
+        })
+    }
     fn movable(&self) -> bool {
         match self {
             Self::Loss { .. } | Self::Reach { .. } => false,
@@ -493,10 +505,10 @@ impl Passage {
     }
     /// Check that the passage can take every opening in `range`.
     pub(crate) fn validate_openings(&self, range: Bounds) -> Result<(), &'static str> {
-        let whole = range.min == 1. && range.max == 1.;
+        let open_or_shut = range.min == range.max && [0., 1.].contains(&range.min);
         let gate = self.elements.iter().find(|e| e.movable());
         let valid = match gate {
-            None => whole,
+            None => open_or_shut,
             Some(_) if !(0. <= range.min && range.max <= 1.) => false,
             Some(Element::Measured { openings, .. }) if range.max > 0. => {
                 openings[0] <= range.min
@@ -517,7 +529,7 @@ impl Passage {
             .all(|e| e.potential(1.).is_some());
         if !valid || !passable {
             return Err(
-                "a passage without a gate has opening 1; a gate opens within [0,1] and its measured range, where some water can pass",
+                "a passage without a gate element is open (1) or shut (0); a gate opens within [0,1] and its measured range, where some water can pass",
             );
         }
         Ok(())
@@ -705,28 +717,28 @@ impl PreparedPassage {
     fn least_slope(&self) -> f64 {
         2. * LEAST_FLOW / self.full.sqrt()
     }
-    /// Slopes with which an optimization takes its steps, from the exact
-    /// `gradient` of a level needed, `T(N(H, Q, b))`, at `[H, Q, b]`. The
-    /// equation stays exact.
-    ///
-    /// - An edge above the water has no influence and, on contact, zero slope,
-    ///   so a search that starts there would never lower the gate. Let the flow
-    ///   at given levels change at least in proportion to the opening.
-    ///   `opening_for` then finds the opening that passes the planned flow. The
-    ///   optimum stays the same: with a slope `s ≠ 0`, the multiplier `λ` of a
-    ///   gate that is free to move obeys `λ s = 0`, thus `λ = 0` for every `s`.
-    ///   This is approximate where one opening holds for several steps or its
-    ///   changes cost money.
-    /// - In a dry passage `Q = 0`, but all slopes of the equation vanish and
-    ///   leave `Q` open. Let the loss be linear in a small flow.
-    pub fn step_slopes(&self, gradient: [f64; 3], [_, q, b]: [f64; 3]) -> [f64; 3] {
+    /// The exact `gradient` of a level needed, `T(N(H, Q, b))`, at the flow `q`,
+    /// with a loss that is linear in a small flow. In a dry passage `Q = 0`, but
+    /// all slopes of the equation vanish and would leave `Q` open.
+    pub fn determined_slopes(&self, gradient: [f64; 3], q: f64) -> [f64; 3] {
         let sign = if q < 0. { -1. } else { 1. };
         let loss = (sign * gradient[1]).max(self.least_slope());
-        [
-            gradient[0],
-            sign * loss,
-            gradient[2].min(-loss * q.abs() / b),
-        ]
+        [gradient[0], sign * loss, gradient[2]]
+    }
+    /// Slopes with which an optimization takes its steps, from the exact
+    /// `gradient` at `[H, Q, b]`. The equation stays exact.
+    ///
+    /// An edge above the water has no influence and, on contact, zero slope,
+    /// so a search that starts there would never lower the gate. Let the flow
+    /// at given levels change at least in proportion to the opening.
+    /// `opening_for` then finds the opening that passes the planned flow. The
+    /// optimum stays the same: with a slope `s ≠ 0`, the multiplier `λ` of a
+    /// gate that is free to move obeys `λ s = 0`, thus `λ = 0` for every `s`.
+    /// This is approximate where one opening holds for several steps or its
+    /// changes cost money.
+    pub fn step_slopes(&self, gradient: [f64; 3], [_, q, b]: [f64; 3]) -> [f64; 3] {
+        let [level, loss, opening] = self.determined_slopes(gradient, q);
+        [level, loss, opening.min(-(loss * q).abs() / b)]
     }
     /// Range of the flow between ranges of the end levels, over the openings in
     /// `range`. The flow rises with the source level and falls with the target
@@ -915,8 +927,8 @@ impl PassageLaw<'_> {
 
 /// The pressure law of an open tunnel at one gate position.
 pub(crate) enum TunnelLaw<'a> {
-    /// `D(H_a, H_b) = R Q|Q|`, with `D` from `physics::mouth_drive`.
-    Resistance(&'a Tunnel, f64),
+    /// `H_a − H_b = R Q|Q|`: always submerged.
+    Resistance(f64),
     Passage(PassageLaw<'a>),
 }
 impl<'a> TunnelLaw<'a> {
@@ -925,19 +937,14 @@ impl<'a> TunnelLaw<'a> {
         let tunnel = &p.case().system.tunnels[e];
         match &p.data.topology.passages[e] {
             Some(passage) => Self::Passage(passage.law(opening)),
-            None => Self::Resistance(
-                tunnel,
-                crate::operation::data::gate_resistance(tunnel, opening),
-            ),
+            None => Self::Resistance(tunnel.loss_factor / opening),
         }
     }
     /// Zero where the flow satisfies the law. In metres; for a passage, metres
     /// of loss when it flows full.
     pub fn residual<D: DualNum<Primitive = f64> + Copy>(&self, source: D, target: D, flow: D) -> D {
         match self {
-            Self::Resistance(tunnel, r) => {
-                super::physics::mouth_drive(tunnel, *r, source, target) - flow * flow.abs() * *r
-            }
+            Self::Resistance(r) => source - target - flow * flow.abs() * *r,
             Self::Passage(law) => law.residual(source, target, flow),
         }
     }
@@ -945,9 +952,9 @@ impl<'a> TunnelLaw<'a> {
     /// imposed. An ideal link returns zero: conservation determines its flow.
     pub fn discharge(&self, source: f64, target: f64) -> f64 {
         match self {
-            Self::Resistance(_, 0.) => 0.,
-            Self::Resistance(tunnel, r) => {
-                let drive = super::physics::mouth_drive(tunnel, *r, source, target);
+            Self::Resistance(0.) => 0.,
+            Self::Resistance(r) => {
+                let drive = source - target;
                 drive.signum() * (drive.abs().sqrt() / r.sqrt())
             }
             Self::Passage(law) => law.discharge(source, target),
@@ -959,7 +966,10 @@ impl<'a> TunnelLaw<'a> {
             Self::Resistance(..) => false,
             Self::Passage(law) => {
                 let fixed = law.passage.elements.iter().flatten();
-                fixed.chain(&law.gate).any(|e| e.knots.len() > 1)
+                fixed.chain(&law.gate).any(|e| {
+                    let varies = |k: &[f64; 4]| k[1] != e.knots[0][1];
+                    e.floor.is_some() || e.knots.iter().any(varies)
+                })
             }
         }
     }
@@ -977,24 +987,10 @@ impl PreparedProblem<'_> {
         capacity: Bounds,
     ) -> Bounds {
         let Some(passage) = &self.data.topology.passages[e] else {
-            let tunnel = &self.case().system.tunnels[e];
-            return gate.discharge_bounds(tunnel, source, target, capacity);
+            return gate.discharge_bounds(source, target, capacity);
         };
         let flow = passage.flow_range(gate.range, source, target);
         let within = |q: f64| q.clamp(capacity.min, capacity.max);
         Bounds::new(within(flow.min), within(flow.max))
-    }
-
-    /// Local water values follow from the slopes of the laws, which vanish in a
-    /// dry passage. Refuse a tunnel with one.
-    pub(crate) fn require_sloped_tunnels(&self) -> Result<(), Error> {
-        let tunnels = &self.case().system.tunnels;
-        match tunnels.iter().find(|t| t.passage.is_some()) {
-            None => Ok(()),
-            Some(t) => Err(Error::Input(format!(
-                "{}: inflow values do not support a passage yet",
-                t.name
-            ))),
-        }
     }
 }

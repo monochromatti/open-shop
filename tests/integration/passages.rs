@@ -216,29 +216,19 @@ fn a_full_passage_adds_its_resistances() {
     let gate = |b: f64| 1. / (2. * GRAVITY * (2. / 3. * b * 25.).powi(2));
     let losses = [1., 0.5, 0.2].map(|b| friction + gate(b));
     // The same tunnel through known losses, and as the resistance law.
+    let openings = vec![0.2, 0.5, 1.];
+    let factors = openings.iter().map(|&b| gate(b)).collect();
     let known = Passage::new(vec![
         Element::Loss { factor: friction },
-        Element::Measured {
-            openings: vec![0.2, 0.5, 1.],
-            conductance: [0.2, 0.5, 1.]
-                .map(|b| TableCurve::new(vec![0., 1.], vec![1. / gate(b); 2]).unwrap())
-                .into(),
-        },
+        Element::gate_with_loss(openings, factors).unwrap(),
     ]);
     let known = replay(
         &mut case(known, lake("A", 112., 1e-6), lake("B", 107., 1e-6), 3),
         &[1., 0.5, 0.2],
     );
     let mut law = c.clone();
-    law.system.tunnels[0] = Tunnel::new("Link", "A", "B", 60., friction);
-    law.system.tunnels[0].gate_loss_factor_curve = Some(
-        TableCurve::new(
-            vec![0., 0.2, 0.5, 1.],
-            vec![1., gate(0.2), gate(0.5), gate(1.)],
-        )
-        .unwrap(),
-    );
-    let law = replay(&mut law, &[1., 0.5, 0.2]);
+    law.system.tunnels[0] = Tunnel::new("Link", "A", "B", 60., losses[0]);
+    let law = replay(&mut law, &losses.map(|loss| losses[0] / loss));
     for (t, loss) in losses.into_iter().enumerate() {
         let q = s.tunnel_flow[0][t];
         close(q, ((s.head[0][t] - s.head[1][t]) / loss).sqrt(), 1e-8);
@@ -455,9 +445,9 @@ fn input_is_checked_and_survives_a_json_round_trip() {
     let channel = || Section::channel(5.).unwrap();
     assert!(accepted(&|t| t.opening = 0.3));
     assert!(!accepted(&|t| t.loss_factor = 1e-3));
-    assert!(!accepted(
-        &|t| t.gate_loss_factor_curve = Some(TableCurve::new(vec![0., 1.], vec![1., 0.]).unwrap())
-    ));
+    assert!(!through(vec![
+        Element::gate_with_loss(vec![0., 1.], vec![1., 2.]).unwrap()
+    ]));
     assert!(!through(vec![]));
     assert!(!through(vec![gate(), gate()]));
     assert!(!through(vec![reach(FLOOR, 0.)]));
@@ -468,13 +458,14 @@ fn input_is_checked_and_survives_a_json_round_trip() {
         channel(),
         1.
     )]));
-    // Only a gate can throttle or shut the passage.
+    // Any passage can be shut, but only a gate element throttles it.
     let plain = Passage::new(vec![reach(FLOOR, 100.)]);
-    for opening in [0., 0.5] {
-        assert!(!accepted(&|t| {
+    for (opening, valid) in [(0., true), (0.5, false), (1., true)] {
+        let set = accepted(&|t| {
             t.passage = Some(plain.clone());
             t.opening = opening;
-        }));
+        });
+        assert_eq!(set, valid);
     }
     let falling = TableCurve::new(vec![100., 101.], vec![2., 1.]).unwrap();
     assert!(!through(vec![Element::Measured {
@@ -623,23 +614,27 @@ fn dispatch_finds_the_best_of_all_gate_positions() {
 
 #[test]
 fn a_full_passage_earns_what_its_resistance_earns() {
+    // A tunnel that loses R/b Q², stated as half of R and a gate with the rest.
     let hours = 48;
-    let value = |c: &mut ScheduleCase| {
-        c.system.reservoirs[0].water_value = 0.0086;
-        c.system.reservoirs[1].water_value = 0.0085;
-        c.inflows.insert("A".into(), vec![12.; hours]);
-    };
-    let mut c = station(gated(), lake("A", 125., 1e-6), lake("B", 118., 5e-7), hours);
-    value(&mut c);
+    let resistance = 4e-3;
+    let openings: Vec<f64> = (1..=100).map(|i| (f64::from(i) / 100.).powi(2)).collect();
+    let rest = openings.iter().map(|b| resistance / b - resistance / 2.);
+    let factors = rest.collect();
+    let mut c = station(
+        Passage::new(vec![
+            Element::Loss {
+                factor: resistance / 2.,
+            },
+            Element::gate_with_loss(openings, factors).unwrap(),
+        ]),
+        valued(lake("A", 125., 1e-6), 0.0086),
+        valued(lake("B", 118., 5e-7), 0.0085),
+        hours,
+    );
+    c.inflows.insert("A".into(), vec![12.; hours]);
     let mut law = c.clone();
-    let friction = 2000. / (STRICKLER * 25. * (25f64 / 20.).powf(2. / 3.)).powi(2);
-    let gate = |b: f64| 1. / (2. * GRAVITY * (2. / 3. * b * 25.).powi(2));
-    let openings: Vec<f64> = (0..=200).map(|i| (f64::from(i) / 200.).powi(2)).collect();
-    let losses = openings.iter().map(|b| gate(b.max(0.02))).collect();
-    let tunnel = &mut law.system.tunnels[0];
-    tunnel.passage = None;
-    tunnel.loss_factor = friction;
-    tunnel.gate_loss_factor_curve = Some(TableCurve::new(openings, losses).unwrap());
+    law.system.tunnels[0].passage = None;
+    law.system.tunnels[0].loss_factor = resistance;
     let expected = refine(&law, 1., 40.).objective;
     for start in [1., 0.3] {
         close(refine(&c, start, 40.).objective, expected, 1e-5);
@@ -833,12 +828,110 @@ fn a_station_behind_a_partly_full_passage_is_searched_and_bounded() {
     assert!(bound.relative_gap < 0.03, "{bound:?}");
 }
 
+/// The marginal value of inflow into each lake and hour equals the difference
+/// between the incomes with 100 m³ more and less.
+fn check_inflow_values(c: &ScheduleCase) -> Schedule {
+    let solve = |c: &ScheduleCase| {
+        let options = SolveOptions {
+            tolerance: 1e-9,
+            ..Default::default()
+        };
+        let s = SchedulingProblem::new(c).unwrap().solve(&options).unwrap();
+        assert!(s.validation.feasible, "{:?}", s.validation);
+        s
+    };
+    let s = solve(c);
+    let options = SolveOptions {
+        tolerance: 1e-7,
+        ..Default::default()
+    };
+    let problem = SchedulingProblem::new(c).unwrap();
+    let values = problem.inflow_values(&s, &options).unwrap();
+    for (name, prices) in ["A", "B"].into_iter().zip(values.prices().unwrap()) {
+        for (t, &price) in prices.iter().enumerate() {
+            let income = |volume: f64| {
+                let mut c = c.clone();
+                c.inflows.get_mut(name).unwrap()[t] += volume / 3600.;
+                solve(&c).objective
+            };
+            // Income is not quadratic in the volume where a dry passage fills.
+            close(price, (income(100.) - income(-100.)) / 200., 2e-5);
+        }
+    }
+    s
+}
+/// Two lakes of about 1 km² with a station that always runs.
+fn valued_station(passage: Passage, a: f64, b: f64) -> ScheduleCase {
+    let lakes = [("A", a, 0.008), ("B", b, 0.0095)]
+        .map(|(name, level, value)| valued(lake(name, level, 1e-5), value));
+    let [a, b] = lakes;
+    let mut c = station(passage, a, b, 3);
+    c.commitment.insert("Unit".into(), vec![true; 3]);
+    c.inflows.insert("A".into(), vec![12.; 3]);
+    c.inflows.insert("B".into(), vec![2.; 3]);
+    c.system.units[0].efficiency = Efficiency::Quadratic {
+        peak: 0.92,
+        best_flow: 25.,
+        flow_curvature: 3e-4,
+        best_head: 0.,
+        head_curvature: 0.,
+    };
+    c
+}
+
 #[test]
-fn inflow_values_refuse_a_passage() {
-    let mut c = case(gated(), lake("A", 104., 0.), lake("B", 101., 0.), 1);
-    let s = replay(&mut c, &[1.]);
-    let values = SchedulingProblem::new(&c)
-        .unwrap()
-        .inflow_values(&s, &SolveOptions::default());
-    assert!(matches!(values, Err(Error::Input(m)) if m.contains("Link: inflow values")));
+fn inflow_values_follow_the_water_through_a_passage() {
+    let fixed = |level: f64, opening: f64| {
+        let mut c = valued_station(gated(), level, level - 2.);
+        c.system.tunnels[0].continuous_opening = None;
+        c.system.tunnels[0].opening = opening;
+        c
+    };
+    check_inflow_values(&fixed(103., 0.3));
+    // Lake A starts below the sill and rises above it.
+    let filling = check_inflow_values(&fixed(99.5, 1.));
+    assert_eq!(filling.tunnel_flow[0][0], 0.);
+    assert!(filling.tunnel_flow[0][2] > 0.1);
+    // A free gate hangs clear of the water, then holds it back.
+    let mut free = valued_station(gated(), 103., 101.);
+    free.system.reservoirs[0].water_value = 0.0096;
+    let opening = check_inflow_values(&free).tunnel_opening[0].clone();
+    assert!(opening[0] > 0.9 && opening[2] < 0.1, "{opening:?}");
+}
+
+#[test]
+fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
+    // Free flow over a crest at 99 m that passes 2 m³/s at a depth of 1 m.
+    let width = 2. / ((2f64 / 3.).powf(1.5) * GRAVITY.sqrt());
+    let crest = Element::opening(99., Section::channel(width).unwrap());
+    let passage = Passage::new(vec![crest, Element::Loss { factor: 5. }]);
+    let mut c = case(passage, lake("A", 100., 0.), lake("B", 20., 0.), 3);
+    c.system.boundaries.push(Boundary {
+        name: "Tail".into(),
+        head: 20.,
+    });
+    c.system.tunnels[0].target = "Tail".into();
+    c.system.tunnels[0].discharge_river = Some("Reach".into());
+    c.system.rivers.push(River {
+        operation: Default::default(),
+        name: "Reach".into(),
+        source: "Outfall".into(),
+        target: "B".into(),
+        capacity: 20.,
+        transport: RiverTransport::Fixed { delay: 0.5 },
+        allocation: 1.,
+        inflow: 0.,
+        water_value: 0.,
+        law: RiverLaw::Controlled,
+        gate: Bounds::new(0., 1.),
+        history_grid: vec![],
+        history_release: vec![],
+        history_bernstein: vec![],
+    });
+    let s = replay(&mut c, &[1.; 3]);
+    s.tunnel_flow[0].iter().for_each(|&q| close(q, 2., 1e-5));
+    let released = 5e6 - s.storage[0][3];
+    let received = s.storage[1][3] - 5e6;
+    close(released, 3. * 3600. * 2., 1e-5);
+    assert!((released - received - s.river_storage[0].last().unwrap()).abs() < 1e-6);
 }

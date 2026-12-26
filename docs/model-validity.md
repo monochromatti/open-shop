@@ -9,9 +9,9 @@ a case; they do not follow from passing the numerical validation.
 - Reservoir level curves must be nondecreasing. Their integral mean preserves
   storage work in real arithmetic, but does not guarantee time accuracy or
   uniqueness of the implicit step.
-- Tunnel connections are assumed submerged unless they have mouths or are
-  described by a passage; their signed resistance laws dissipate energy. The
-  model has no water hammer or momentum state.
+- Tunnel connections are assumed submerged unless they are described by a
+  passage; their signed resistance laws dissipate energy. The model has no water
+  hammer or momentum state.
 - A passage assumes slowly varying flow in uniform reaches with horizontal
   floors. It has no waves, hydraulic jumps, trapped air, travel time or stored
   water, and equates water level with energy level between elements. With the

@@ -52,10 +52,9 @@ pub(crate) struct StorageHeadEquation {
 pub(crate) enum PhysicalFunction {
     /// Signed tunnel loss `q |q|` of flow `q`.
     TunnelLoss,
-    /// Signed gate loss `R(b) q |q|` of flow `q` and open gate position `b`.
-    GateDrive(Arc<crate::Tunnel>),
-    /// Pressure residual `D(H_a, H_b) − R q|q|` of a tunnel with mouths.
-    MouthLaw(Arc<crate::Tunnel>, f64),
+    /// `D b / L` of a head difference `D` and an open gate position `b`, with
+    /// the loss factor `L`.
+    GateDrive(f64),
     /// Level that the source of a passage supplies, of its head, the flow and
     /// the gate opening. Compared with `PassageDemand`, both in metres.
     PassageSupply(Arc<PreparedPassage>),
@@ -117,11 +116,6 @@ impl PhysicalFunction {
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
             Self::OutletTable(c) => crate::hydraulics::machine::table_value(c, x[0]) * x[1],
-            Self::MouthLaw(t, r) => {
-                let q = x[2];
-                let magnitude = if q.re() < 0. { -q } else { q };
-                crate::hydraulics::physics::mouth_drive(t, *r, x[0], x[1]) - q * magnitude * *r
-            }
             Self::PassageSupply(p) => p.law(x[2]).supplied(x[0], x[1]),
             Self::PassageDemand(p) => p.law(x[2]).received(x[0], x[1]),
             _ => unreachable!("this physical function uses analytic derivatives"),
@@ -135,22 +129,25 @@ impl PhysicalFunction {
             | Self::HeadSpan(_, _)
             | Self::OutletTable(_)
             | Self::PassageSupply(_)
-            | Self::PassageDemand(_)
-            | Self::MouthLaw(_, _) => {
+            | Self::PassageDemand(_) => {
                 let (_, g) = gradient(|x| self.ad_value(&x), &SVector::from(x));
                 std::array::from_fn(|i| g[i])
             }
             _ => self.data(x).gradient,
         }
     }
-    /// The gradient with which the solver takes its steps. It differs for the
-    /// level that a passage needs, see `PreparedPassage::step_slopes`.
-    fn step_gradient(&self, x: [f64; 3]) -> [f64; 3] {
+    /// The gradient at `x` for the given use. It differs from the exact one for
+    /// the level that a passage needs.
+    fn slopes(&self, x: [f64; 3], slopes: Slopes) -> [f64; 3] {
         let gradient = self.gradient(x);
-        match self {
-            Self::PassageDemand(p) if x[1] >= 0. => p.step_slopes(gradient, x),
-            Self::PassageSupply(p) if x[1] < 0. => p.step_slopes(gradient, x),
-            _ => gradient,
+        let passage = match self {
+            Self::PassageDemand(p) if x[1] >= 0. => p,
+            Self::PassageSupply(p) if x[1] < 0. => p,
+            _ => return gradient,
+        };
+        match slopes {
+            Slopes::Steps => passage.step_slopes(gradient, x),
+            Slopes::Sensitivity => passage.determined_slopes(gradient, x[1]),
         }
     }
     /// Coefficient of min(dq, 0) missing from the right Jacobian.
@@ -223,10 +220,7 @@ impl PhysicalFunction {
     fn value(&self, x: [f64; 3]) -> f64 {
         match self {
             Self::TunnelLoss => x[0] * x[0].abs(),
-            Self::GateDrive(t) => x[0] / crate::operation::data::gate_resistance(t, x[1]),
-            Self::MouthLaw(t, r) => {
-                crate::hydraulics::physics::mouth_drive(t, *r, x[0], x[1]) - r * x[2] * x[2].abs()
-            }
+            Self::GateDrive(loss) => x[0] * x[1] / loss,
             Self::PassageSupply(p) => p.law(x[2]).supplied(x[0], x[1]),
             Self::PassageDemand(p) => p.law(x[2]).received(x[0], x[1]),
             Self::MachineLoss => x[0] * x[0],
@@ -253,8 +247,7 @@ impl PhysicalFunction {
             | Self::HeadSpan(_, _)
             | Self::OutletTable(_)
             | Self::PassageSupply(_)
-            | Self::PassageDemand(_)
-            | Self::MouthLaw(_, _) => {
+            | Self::PassageDemand(_) => {
                 let (_, g, h) = hessian(|x| self.ad_value(&x), &SVector::from(x));
                 Derivatives {
                     gradient: std::array::from_fn(|i| g[i]),
@@ -276,28 +269,10 @@ impl PhysicalFunction {
                     hessian: [[second, 0., 0.], [0.; 3], [0.; 3]],
                 }
             }
-            Self::GateDrive(t) => {
-                // k(b) = 1 / R(b) is b / L, or 1 / (L + G(b)) with
-                // piecewise-linear G.
-                let (drop, b) = (x[0], x[1]);
-                let (k, dk, ddk) = match &t.gate_loss_factor_curve {
-                    None => (b / t.loss_factor, 1. / t.loss_factor, 0.),
-                    Some(c) => {
-                        let knots = c.coordinates();
-                        let i = knots
-                            .partition_point(|v| *v <= b)
-                            .saturating_sub(1)
-                            .min(knots.len() - 2);
-                        let slope = (c.values()[i + 1] - c.values()[i]) / (knots[i + 1] - knots[i]);
-                        let k = 1. / crate::operation::data::gate_resistance(t, b);
-                        (k, -slope * k * k, 2. * slope * slope * k * k * k)
-                    }
-                };
-                Derivatives {
-                    gradient: [k, dk * drop, 0.],
-                    hessian: [[0., dk, 0.], [dk, ddk * drop, 0.], [0.; 3]],
-                }
-            }
+            Self::GateDrive(loss) => Derivatives {
+                gradient: [x[1] / loss, x[0] / loss, 0.],
+                hessian: [[0., 1. / loss, 0.], [1. / loss, 0., 0.], [0.; 3]],
+            },
             Self::Transfer(c) => c.data(x[0]).into(),
             Self::StorageMean(c) => c.mean_data(x[0], x[1]).into(),
             Self::Characteristic(c) => c.discharge_data(x[1]).into(),
@@ -344,44 +319,24 @@ impl Equation {
     /// Heads in metres, flow in m³/s.
     /// `(H_a − H_b) / R(b) = Q|Q|` with a continuous open gate position `b`.
     ///
-    /// A gate without a loss curve has `R(b) = L / b`, so the left side is
-    /// linear in `b`. The linearization of `R(b) Q|Q|` would instead give a
+    /// With `R(b) = L / b` the left side is linear in `b`. The linearization of `R(b) Q|Q|` would instead give a
     /// negative resistance, and flow towards the higher head, once `b` doubles.
     pub fn gate_pressure(
         difference: LinearForm,
         flow: LinearForm,
         opening: LinearForm,
-        tunnel: Arc<crate::Tunnel>,
+        loss_factor: f64,
     ) -> Self {
         Self {
             linear: LinearForm::default(),
             terms: vec![
                 Term {
-                    function: PhysicalFunction::GateDrive(tunnel),
+                    function: PhysicalFunction::GateDrive(loss_factor),
                     inputs: [difference, opening, LinearForm::default()],
                     weight: 1.,
                 },
                 Term::unary(PhysicalFunction::TunnelLoss, flow, -1.),
             ],
-            bounds: Bounds::new(0., 0.),
-        }
-    }
-
-    /// `D(H_a, H_b) = R Q|Q|` for a tunnel with wet/dry mouths.
-    pub fn mouth_pressure(
-        source: LinearForm,
-        target: LinearForm,
-        flow: LinearForm,
-        tunnel: Arc<crate::Tunnel>,
-        resistance: f64,
-    ) -> Self {
-        Self {
-            linear: LinearForm::default(),
-            terms: vec![Term {
-                function: PhysicalFunction::MouthLaw(tunnel, resistance),
-                inputs: [source, target, flow],
-                weight: 1.,
-            }],
             bounds: Bounds::new(0., 0.),
         }
     }
@@ -690,7 +645,17 @@ impl PreparedEquation {
         self.linear.value(x) + self.terms.iter().map(term).sum::<f64>()
     }
 }
+/// Use of the slopes of the equations, see `PreparedPassage::step_slopes` and
+/// `determined_slopes`.
+#[derive(Clone, Copy)]
+pub(crate) enum Slopes {
+    /// Steps of the solver.
+    Steps,
+    /// Effect of small changes at a given schedule.
+    Sensitivity,
+}
 pub(crate) struct Nlp {
+    pub slopes: Slopes,
     base: NlTnlp,
     base_info: NlpInfo,
     nonlinear_variables: Vec<i32>,
@@ -810,6 +775,7 @@ impl Nlp {
                 .map(|e| e.jacobian_columns.len())
                 .sum::<usize>();
         Ok(Self {
+            slopes: Slopes::Steps,
             base,
             base_info: info,
             nonlinear_variables: nonlinear
@@ -831,20 +797,20 @@ impl Nlp {
     /// its heads. A position holds for several hydraulic steps `t`, so
     ///
     /// ```text
-    /// R(b) Σ Qₜ² = Σ sign(Qₜ) (H_a − H_b)ₜ.
+    /// L / b Σ Qₜ² = Σ sign(Qₜ) (H_a − H_b)ₜ.
     /// ```
     ///
     /// The gate of a passage follows from `PreparedPassage::opening_for`.
     fn position_gates(&self, x: &mut [f64], lower: &[f64], upper: &[f64]) {
-        let mut gates = BTreeMap::<usize, (&crate::Tunnel, f64, f64)>::new();
+        let mut gates = BTreeMap::<usize, (f64, f64, f64)>::new();
         let mut passages = BTreeMap::<usize, (&PreparedPassage, Vec<[f64; 3]>)>::new();
         for equation in &self.equations {
             if let [drive, loss] = equation.terms.as_slice()
-                && let PhysicalFunction::GateDrive(tunnel) = &drive.function
+                && let PhysicalFunction::GateDrive(loss_factor) = drive.function
                 && let [(position, _)] = drive.inputs[1].coefficients[..]
             {
                 let (difference, q) = (drive.inputs[0].value(x), loss.inputs[0].value(x));
-                let (_, drop, square) = gates.entry(position).or_insert((tunnel, 0., 0.));
+                let (_, drop, square) = gates.entry(position).or_insert((loss_factor, 0., 0.));
                 *drop += q.signum() * difference;
                 *square += q * q;
             }
@@ -861,10 +827,9 @@ impl Nlp {
         for (j, (passage, steps)) in passages {
             x[j] = passage.opening_for(Bounds::new(lower[j], upper[j]), x[j], &steps);
         }
-        for (j, (tunnel, drop, square)) in gates {
+        for (j, (loss_factor, drop, square)) in gates {
             if drop > 0. && square > 0. {
-                let range = Bounds::new(lower[j], upper[j]);
-                x[j] = crate::operation::data::opening_at(tunnel, range, drop / square);
+                x[j] = (loss_factor * square / drop).clamp(lower[j], upper[j]);
             }
         }
     }
@@ -1303,7 +1268,7 @@ impl TNLP for Nlp {
                     }
                     for t in &e.terms {
                         let z = t.inputs.each_ref().map(|v| v.value(x));
-                        let g = t.function.step_gradient(z);
+                        let g = t.function.slopes(z, self.slopes);
                         for (input, &derivative) in t.jacobian.iter().zip(&g) {
                             for &(i, a) in input {
                                 out[i] += a * derivative;
@@ -1519,8 +1484,6 @@ mod tests {
             }
             form
         };
-        let mut tunnel = crate::Tunnel::new("Gate", "A", "B", 10., 5.);
-        tunnel.continuous_opening = Some(Bounds::new(0.2, 1.));
         let term = |function, inputs, weight| Term {
             function,
             inputs,
@@ -1532,7 +1495,7 @@ mod tests {
             bounds: Bounds::new(0., 0.),
             terms: vec![
                 term(
-                    PhysicalFunction::GateDrive(Arc::new(tunnel)),
+                    PhysicalFunction::GateDrive(5.),
                     [input(&[(0, 1.), (1, -2.)]), input(&[(3, 1.)]), zero()],
                     0.3,
                 ),
@@ -1567,30 +1530,22 @@ mod tests {
 
     #[test]
     fn gate_drive_derivatives_match_differences_in_head_and_position() {
-        let mut plain = crate::Tunnel::new("Gate", "A", "B", 10., 5.);
-        let mut curved = plain.clone();
-        curved.loss_factor = 1.;
-        curved.gate_loss_factor_curve =
-            Some(TableCurve::new(vec![0., 0.5, 1.], vec![100., 10., 0.]).unwrap());
-        plain.continuous_opening = Some(Bounds::new(0.2, 1.));
-        for tunnel in [plain, curved] {
-            let f = PhysicalFunction::GateDrive(Arc::new(tunnel));
-            for x in [[3., 0.6, 0.], [-2., 0.3, 0.], [1.5, 0.8, 0.]] {
-                let d = f.data(x);
-                for j in 0..2 {
-                    let h = 1e-6;
-                    let (mut l, mut r) = (x, x);
-                    l[j] -= h;
-                    r[j] += h;
-                    let fd = (f.value(r) - f.value(l)) / (2. * h);
-                    assert!(
-                        (fd - d.gradient[j]).abs() < 1e-5 * fd.abs().max(1.),
-                        "{x:?} {j}"
-                    );
-                    for i in 0..2 {
-                        let fd = (f.data(r).gradient[i] - f.data(l).gradient[i]) / (2. * h);
-                        assert!((fd - d.hessian[i][j]).abs() < 1e-4 * fd.abs().max(1.));
-                    }
+        let f = PhysicalFunction::GateDrive(5.);
+        for x in [[3., 0.6, 0.], [-2., 0.3, 0.], [1.5, 0.8, 0.]] {
+            let d = f.data(x);
+            for j in 0..2 {
+                let h = 1e-6;
+                let (mut l, mut r) = (x, x);
+                l[j] -= h;
+                r[j] += h;
+                let fd = (f.value(r) - f.value(l)) / (2. * h);
+                assert!(
+                    (fd - d.gradient[j]).abs() < 1e-5 * fd.abs().max(1.),
+                    "{x:?} {j}"
+                );
+                for i in 0..2 {
+                    let fd = (f.data(r).gradient[i] - f.data(l).gradient[i]) / (2. * h);
+                    assert!((fd - d.hessian[i][j]).abs() < 1e-4 * fd.abs().max(1.));
                 }
             }
         }
@@ -1645,17 +1600,17 @@ mod tests {
         // steps take the flow to be proportional to the opening.
         let clear = [101., 1., 1.];
         assert_eq!(need.gradient(clear)[2], 0.);
-        let [head, flow, opening] = need.step_gradient(clear);
+        let [head, flow, opening] = need.slopes(clear, Slopes::Steps);
         assert_eq!([head, flow], need.gradient(clear)[..2]);
         assert!(flow > 0. && (opening + flow).abs() < 1e-12);
         // At rest the exact equation leaves the flow open; steps do not.
         let dry = [95., 0., 0.4];
         assert_eq!(need.gradient(dry), [0.; 3]);
-        assert!(need.step_gradient(dry)[1] > 0.);
+        assert!(need.slopes(dry, Slopes::Steps)[1] > 0.);
         // A gate with more than a proportional influence keeps its slope, and
         // so does the level supplied, which does not depend on the flow.
         let supply = PhysicalFunction::PassageSupply(passage());
-        assert_eq!(supply.step_gradient(clear), supply.gradient(clear));
+        assert_eq!(supply.slopes(clear, Slopes::Steps), supply.gradient(clear));
     }
 
     #[test]
@@ -1682,9 +1637,6 @@ mod tests {
     #[test]
     fn a_held_gate_position_passes_the_mean_planned_flow_in_either_direction() {
         let (loss, planned) = (2., 0.5);
-        let mut tunnel = crate::Tunnel::new("Gate", "A", "B", 10., loss);
-        tunnel.continuous_opening = Some(Bounds::new(0.1, 1.));
-        let tunnel = Arc::new(tunnel);
         // One position holds for two hydraulic steps with their own heads.
         for flows in [[1., 1.5], [-1., -1.5]] {
             let m = Model::new("held gate");
@@ -1693,7 +1645,7 @@ mod tests {
             objective!(m, Max, v[4] + 0.0);
             let form = |i: usize| LinearForm::variable(v[i].var_id().unwrap().index(), 1.);
             let laws = (0..2)
-                .map(|t| Equation::gate_pressure(form(t), form(2 + t), form(4), tunnel.clone()))
+                .map(|t| Equation::gate_pressure(form(t), form(2 + t), form(4), loss))
                 .collect();
             let nlp = crate::optimization::nlp::prepare(&m, laws).unwrap();
             let mut x = vec![0.; 5];
