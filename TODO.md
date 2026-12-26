@@ -7,6 +7,10 @@
   in the March 2024 week (most of 3.8% of its 6.4% gap). The lines above the
   tunnel law are loose while the levels can range over metres. See
   `docs/solver-experiments.md`.
+- A tunnel whose open gate would pass more than its capacity must stay closed. The
+  linear master does not see this, because its rows for tunnels with mouths hold
+  for every gate position at once. A small random case with such a gate gets no
+  schedule. Write these rows by gate position.
 - The tree search does not get past its first linear program on week-long
   watercourses, and cannot be interrupted when a plan with finer time steps makes
   the rest of the search unnecessary.
