@@ -7,9 +7,9 @@
   in the March 2024 week (most of 3.8% of its 6.4% gap). The lines above the
   tunnel law are loose while the levels can range over metres. See
   `docs/solver-experiments.md`.
-- A better plan on finer time steps starts the search again, which forgets the
-  plans already dispatched. Within a few seconds, small watercourses can then miss
-  their best plan, depending on which thread finishes first.
+- Within a few seconds, small watercourses can miss their best plan, depending on
+  which thread finishes first. A better plan on finer time steps starts the search
+  again on larger linear programs. Compare versions over repeated runs.
 - The tree search does not get past its first linear program on week-long
   watercourses, and cannot be interrupted when a plan with finer time steps makes
   the rest of the search unnecessary.

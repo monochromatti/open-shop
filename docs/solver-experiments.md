@@ -280,7 +280,8 @@ about ten seconds.
 | Fewer initial rows for stored energy and unit power (−15%) | The first linear program takes as long as before |
 | Choose on/off plans from the multipliers of a dispatch | Promised 1%, but lowered income in 13 of 14 trials. A price holds for small changes of flow only |
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |
-| Keep every processor busy with new plans near the latest linear program | 11% less income in the April 2020 week, 5% in two days of March 2024. The processors also solve these programs, and more plans leave less time for each |
+| Keep every processor busy with new plans near the latest linear program | Up to 11% less income in the April 2020 week and 5% or more in two days of March 2024. The processors also solve these programs, and more plans leave less time for each |
+| Remember the dispatched plans when the search starts again on finer steps | The best plan of a small watercourse in 11 instead of 10 of 14 runs, which is within the variation between runs |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
 Dispatch once restarted from the lowest discharge when it could not reach the
