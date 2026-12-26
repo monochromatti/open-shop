@@ -340,7 +340,6 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
             commitment: vec![vec![all.commitment[0][1]]],
             unit_flow: last(&all.unit_flow),
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: last(&all.tunnel_opening),
         })
         .unwrap();

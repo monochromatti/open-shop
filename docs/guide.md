@@ -355,7 +355,7 @@ native time partition in `Schedule.time`. Use the following accessors:
 | `unit_power[g]`, `unit_head[g]` | `.unit_power(g)` |
 | `plant_flow[p]`, `plant_power[p]` | `.plant(p)` |
 | `tunnel_flow[e]`, `tunnel_opening[e]` | `.tunnel(e)` |
-| `river_withdrawal[r]`, `river_opening[r]` | `.river_withdrawal(r)` |
+| `river_withdrawal[r]` | `.river_withdrawal(r)` |
 | `river_release[r]`, `river_arrival_volume[r]`, `river_storage[r]` | `.river_arrival(r)` |
 
 Storage and river inventory use vertices; rates, power and arrival volumes use
@@ -812,8 +812,8 @@ split and is rejected; contract such nodes, or give a link resistance.
 
 ## Gates
 
-`Tunnel::gate` and `River::gate` state where a gate can stand. Without one, the
-tunnel or passage is fully open.
+`Tunnel::gate` states where a gate can stand. Without one, the tunnel is fully
+open.
 
 ```rust
 use openshop::{Gate, History, Limit, Quantity, Series, Tunnel};
@@ -836,11 +836,11 @@ fn gates(tunnel: &mut Tunnel) -> Limit {
 In JSON the openings are numbers and ranges in increasing order:
 `"gate": {"openings": [0, {"min": 0.2, "max": 1}], "adjustment_cost": 10}`.
 
-The opening is held over each operating interval. A shut tunnel gate has zero flow
-and no pressure equation, so the range of a tunnel gate starts above 0 and the shut
-gate is listed apart from it. If the opening before the start is unknown, the first
-movement is free and does not count as a closure. The gate of a river needs one
-opening or one range, without a cost.
+The opening is held over each operating interval. A shut gate has zero flow and no
+pressure equation, so a range starts above 0 and the shut gate is listed apart from
+it. Only where water [falls into a river](#water-that-falls-into-a-river) may a range
+reach 0, unless closures or open gates are counted. If the opening before the start
+is unknown, the first movement is free and does not count as a closure.
 
 Capacity bounds discharge magnitude. Without a passage, both tunnel ends are
 always submerged.
@@ -957,39 +957,42 @@ between two positive positions do not count as closures. A closure in a gate's
 `history` can still hold the plants at the start. Their units must then have
 been stopped since that closure.
 
-## Reservoir outlets
+## Water that falls into a river
 
-A river that starts at a reservoir has a `passage` if its release depends on the
-water level. Water falls freely from the last element into the reach, so that
-element needs a floor. Its [gate](#gates) moves the element that can move; a
-passage without one, such as a spillway, is always open.
-
-Without a passage the withdrawal from the reservoir is itself a decision, in m³/s,
-held over each control interval: `Controls::river_withdrawal`. Limits on
-`Quantity::flow` restrict or prescribe the release, which includes natural inflow. Natural inflow enters after the reservoir withdrawal and
-is included in downstream routing and capacity checks.
+A tunnel whose `target` is a river ends in the open: spillways, sluices and bottom
+outlets. Water falls freely from the last element of its passage, so that element
+needs a floor, and the flow depends only on the level at the source. Without a
+[gate](#gates), as on a spillway, the passage is always open.
 
 ```rust
-use openshop::{Element, Error, Gate, Passage, River, Section, TableCurve};
+use openshop::{Element, Error, Gate, Passage, Section, TableCurve, Tunnel};
 
-fn outlets(sluice: &mut River, spillway: &mut River) -> Result<(), Error> {
+fn outlets() -> Result<[Tunnel; 2], Error> {
     // A bottom gate 2 m wide and 1.5 m high at 96 m.
-    let section = Section::rectangle(2., 1.5)?;
-    sluice.passage = Some(Passage::new(vec![Element::gate(96., section)]));
+    let gate = Passage::new(vec![Element::gate(96., Section::rectangle(2., 1.5)?)]);
+    let mut sluice = Tunnel::with_passage("Sluice", "Lake", "Brook", 20., gate);
     sluice.gate = Some(Gate::between(0., 1.));
     // Measured spill, m³/s, by water level, m. The crest is at 104 m.
     let spill = TableCurve::new(vec![90., 104., 105.], vec![0., 0., 60.])?;
-    spillway.passage = Some(Passage::new(vec![Element::rating(spill)]));
-    Ok(())
+    let crest = Passage::new(vec![Element::rating(spill)]);
+    let spillway = Tunnel::with_passage("Spillway", "Lake", "Brook", 60., crest);
+    Ok([sluice, spillway])
 }
 ```
+
+Both lead to the river `Brook`. Its own `source` names the point where it starts,
+such as `"Below the dam"`. If the `source` is a reservoir, the river also draws a
+commanded flow from it, in m³/s and held over each control interval:
+`Controls::river_withdrawal`. Limits on `Quantity::flow` of the river restrict or
+prescribe all water that enters it, with natural inflow; limits on the flow of a
+tunnel concern that opening alone.
 
 A weir is `Element::opening` with `Section::channel`; an orifice is an opening with a
 small section. Use `Element::reach_with_loss` for a pipe with a known loss.
 
 `Element::gate_with_rating(openings, discharge)` takes one table of free discharge
 by water level for each opening. Tables may have different levels, but each must
-cover the levels of the reservoir. Discharge may not fall when the level or the
+cover the levels of the source. Discharge may not fall when the level or the
 opening rises. It is linear between neighbouring openings. The table at opening 0
 still applies when the gate is closed, for example if water flows over it.
 
@@ -1004,8 +1007,9 @@ with zero discharge at opening 0:
 ]}]
 ```
 
-If water below the outlet can rise and hinder the flow, use a `Tunnel` with this
-passage and set `discharge_river` if the water enters a reach.
+If water below the opening can rise and hinder the flow, let `target` name the
+reservoir, junction or boundary that states its level, and set `discharge_river` if
+the water enters a reach.
 
 ## Channels between reservoirs
 

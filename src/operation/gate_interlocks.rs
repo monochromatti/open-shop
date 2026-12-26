@@ -163,6 +163,22 @@ impl GateInterlocks {
             }
         }
         data.closing_tunnels = closing.into_iter().collect();
+        // A gate that can move from open to shut within one range has no
+        // separate shut state to count.
+        let counted = data.counts.iter().flat_map(|rule| &rule.tunnels);
+        for &e in counted.chain(&data.closing_tunnels) {
+            let gate = s.tunnels[e].gate.as_ref();
+            let openings = gate.into_iter().flat_map(|gate| &gate.openings);
+            if openings
+                .map(|o| o.range())
+                .any(|r| r.min == 0. && r.max > 0.)
+            {
+                return Err(Error::Input(format!(
+                    "{}: to count a gate as open or shut, list 0 apart from its range",
+                    s.tunnels[e].name
+                )));
+            }
+        }
         data.closing_index = vec![None; s.tunnels.len()];
         for (k, &e) in data.closing_tunnels.iter().enumerate() {
             data.closing_index[e] = Some(k);

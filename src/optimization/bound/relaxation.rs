@@ -85,7 +85,8 @@ impl<'m> Network<'_, 'm> {
                     for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
                         let tunnel = &problem.data.operating.tunnels[e][j];
                         let spec = &problem.case().system.tunnels[e];
-                        if tunnel.positions.iter().any(|p| p.opening == 0.) {
+                        // A shut gate and a free fall leave the ends unlinked.
+                        if topology.falls(e) || tunnel.positions.iter().any(|p| !p.open) {
                             continue;
                         }
                         // A dry passage lets the lower level fall freely.
@@ -256,24 +257,11 @@ impl<'m> Network<'_, 'm> {
                 let source = domains[t][a];
                 let target = domains[t][b];
                 let drop = Bounds::new(source.min - target.max, source.max - target.min);
-                let capacity = Bounds::new(
-                    if problem.data.topology.tunnel_outfalls[e].is_some() {
-                        0.
-                    } else {
-                        -interval.capacity
-                    },
-                    interval.capacity,
-                );
+                let capacity = interval.flows();
                 let flows: Vec<_> = interval
                     .positions
                     .iter()
-                    .map(|gate| {
-                        if gate.opening > 0. {
-                            problem.tunnel_flow_range(e, gate, source, target, capacity)
-                        } else {
-                            Bounds::new(0., 0.)
-                        }
-                    })
+                    .map(|gate| problem.tunnel_flow_range(e, gate, source, target, capacity))
                     .collect();
                 // Support lines bound all allowed gate positions. At a closed
                 // gate any head drop in the physical box is allowed.
@@ -650,14 +638,7 @@ impl TunnelInflow<'_> {
                         self.heads[n]
                     }
                 };
-                let gates = problem.data.operating.tunnels[e][j].positions.iter();
-                let law = gates
-                    .map(|gate| match gate.opening {
-                        0. => Bounds::new(0., 0.),
-                        _ => problem.tunnel_flow_range(e, gate, end(a), end(b), range),
-                    })
-                    .reduce(|a, b| Bounds::new(a.min.min(b.min), a.max.max(b.max)));
-                range = law.unwrap_or(range);
+                range = problem.tunnel_flows(e, j, end(a), end(b), range);
             }
             net = net.add_scaled(sign, range);
         }

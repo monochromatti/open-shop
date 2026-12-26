@@ -522,10 +522,8 @@ mod tests {
 
     fn reach(name: &str, source: &str, target: &str, delay: f64) -> River {
         River {
-            passage: None,
             minimum_flow: 0.,
             switching: Default::default(),
-            gate: None,
             name: name.into(),
             source: source.into(),
             target: target.into(),
@@ -585,11 +583,13 @@ mod tests {
         incoming.history = crate::History::steps(vec![-2., 0.], vec![8.]);
         let mut outlet = reach("Outlet", "Lower", "Sea", 0.2);
         outlet.capacity = 20.;
-        outlet.passage = Some(crate::Passage::new(vec![crate::Element::reach_with_loss(
+        outlet.source = "Below the outlet".into();
+        let passage = crate::Passage::new(vec![crate::Element::reach_with_loss(
             19.8,
             crate::Section::rectangle(1., 1e-3).unwrap(),
             1. / 80.,
-        )]));
+        )]);
+        let opening = crate::Tunnel::with_passage("Opening", "Lower", "Outlet", 20., passage);
         let mut c = case(vec![incoming, outlet]);
         c.grid = vec![0., 1., 2., 3., 4.];
         c.prices = Series::on_grid(&c.grid, vec![0.; 4]);
@@ -617,6 +617,7 @@ mod tests {
             20.,
             0.002,
         ));
+        c.system.tunnels.push(opening);
         let inflow = [vec![8., 8.5, 9., 8.], vec![0., 0.5, 0., 0.5]];
         for (lake, rates) in c.system.reservoirs.iter_mut().zip(&inflow) {
             lake.inflow = Series::on_grid(&c.grid, rates.clone());
@@ -627,8 +628,7 @@ mod tests {
             commitment: vec![],
             unit_flow: vec![],
             river_withdrawal: vec![vec![8., 8.5, 9., 8.], vec![0.; 4]],
-            river_opening: vec![vec![1.; 4]; 2],
-            tunnel_opening: vec![vec![1.; 4]],
+            tunnel_opening: vec![vec![1.; 4]; 2],
         };
         let mut p = crate::SchedulingProblem::new(&c).unwrap();
         let coarse = p
@@ -712,11 +712,13 @@ mod tests {
         // delay contribute to its balance. The receiver does not inherit the
         // emitter's finer pressure grid.
         let mut a = reach("A", "Lake", "Lower", 0.25);
-        a.passage = Some(crate::Passage::new(vec![crate::Element::reach_with_loss(
+        a.source = "Below A".into();
+        let passage = crate::Passage::new(vec![crate::Element::reach_with_loss(
             95.,
             crate::Section::rectangle(1., 1e-3).unwrap(),
             1. / 9.,
-        )]));
+        )]);
+        let opening = crate::Tunnel::with_passage("Opening", "Lake", "A", 100., passage);
         a.history = crate::History::steps(vec![-1., 0.], vec![4.]);
         let mut b = reach("B", "Lake", "Lower", 0.);
         b.transport = crate::RiverTransport::Distributed {
@@ -726,6 +728,7 @@ mod tests {
             ],
         };
         let mut c = case(vec![a, b]);
+        c.system.tunnels.push(opening);
         c.system.reservoirs[0].storage = Bounds::new(0., 1e5);
         c.system.reservoirs[0].initial_storage = 5e4;
         c.system.reservoirs[0].level = StorageCurve::Polynomial {
@@ -752,9 +755,8 @@ mod tests {
             reserve_capacity: None,
             commitment: vec![],
             unit_flow: vec![],
-            tunnel_opening: vec![],
-            river_withdrawal: vec![vec![80., 50., 90.], vec![2., 4., 7.]],
-            river_opening: vec![vec![1.; 3]; 2],
+            tunnel_opening: vec![vec![1.; 3]],
+            river_withdrawal: vec![vec![0.; 3], vec![2., 4., 7.]],
         };
         let fine = crate::numerics::time_grid::bisect(&crate::numerics::time_grid::bisect(&c.grid));
         for grids in [
@@ -780,7 +782,8 @@ mod tests {
                 let mut volume = 0.;
                 for (i, river) in c.system.rivers.iter().enumerate() {
                     let source = layout.node(0);
-                    let range = routing.columns.outlets[i].clone();
+                    let columns = &routing.columns;
+                    let range = [&columns.tunnels[0], &columns.outlets[0]][i].clone();
                     let series = river
                         .history
                         .times

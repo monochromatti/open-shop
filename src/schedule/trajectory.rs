@@ -426,19 +426,11 @@ fn validate(
     result.limit(routing.paths.operating_residual(case, operating, &columns));
     for &e in &routing.outlets {
         let mesh = layout.outlet(e).unwrap();
-        let source = topology.river_sources[e].unwrap();
         for t in 0..mesh.dt.len() {
-            let j = mesh.interval[t];
-            let h = schedule.head[source][t];
-            let gate = schedule.river_opening[e][t];
-            let expected = match &topology.river_passages[e] {
-                Some(passage) => passage.free_discharge(h, gate),
-                // A command is held over its operating interval.
-                None => schedule.river_withdrawal[e][mesh.cells[j].start].max(0.),
-            };
-            result.balance(schedule.river_withdrawal[e][t] - expected);
-            let limits = operating.river_opening[e][j];
-            result.limit(limits.excess(gate, 1.));
+            // A command is held over its operating interval.
+            let start = mesh.cells[mesh.interval[t]].start;
+            let command = schedule.river_withdrawal[e][start].max(0.);
+            result.balance(schedule.river_withdrawal[e][t] - command);
         }
     }
     for (r, reservoir) in case.system.reservoirs.iter().enumerate() {
@@ -510,42 +502,28 @@ fn validate(
             let j = mesh.interval[t];
             let interval = &operating.tunnels[e][j];
             let opening = schedule.tunnel_opening[e][t];
-            let Some(law) = interval.position_of(opening).map(|i| interval.positions[i]) else {
+            let Some(position) = interval.position_of(opening) else {
                 result.limit(f64::INFINITY);
                 continue;
             };
             let (a, b) = topology.tunnel_nodes[e];
             let q = schedule.tunnel_flow[e][t];
-            let error = if law.opening == 0. {
-                // Flow is checked by its zero-capacity bound below; closed gates
-                // impose no pressure law.
-                0.
+            let law = crate::hydraulics::passage::TunnelLaw::new(problem, e, opening);
+            let head = |n: usize| schedule.head[n][layout.node(n).cell_at(mesh.grid[t])];
+            let error = law
+                .as_ref()
+                .map_or(0., |law| law.residual(head(a), head(b), q));
+            if let Some(crate::hydraulics::passage::TunnelLaw::Fall(..)) = law {
+                result.balance(error);
             } else {
-                let law = crate::hydraulics::passage::TunnelLaw::new(problem, e, opening);
-                law.residual(
-                    schedule.head[a][layout.node(a).cell_at(mesh.grid[t])],
-                    schedule.head[b][layout.node(b).cell_at(mesh.grid[t])],
-                    q,
-                )
-                .abs()
+                result.pressure_balance = result.pressure_balance.max(error.abs());
+            }
+            // No water passes a closed gate.
+            let range = match law {
+                Some(_) => interval.flow(&interval.positions[position]),
+                None => Bounds::new(0., 0.),
             };
-            result.pressure_balance = result.pressure_balance.max(error);
-            let capacity = if law.opening == 0. {
-                0.
-            } else {
-                interval.capacity
-            };
-            result.limit(
-                Bounds::new(
-                    if topology.tunnel_outfalls[e].is_some() {
-                        0.
-                    } else {
-                        -capacity
-                    },
-                    capacity,
-                )
-                .excess(q, tunnel.capacity.max(1.)),
-            );
+            result.limit(range.excess(q, tunnel.capacity.max(1.)));
         }
     }
     let on = &values.controls.commitment;
@@ -699,7 +677,6 @@ fn validate(
         .chain(&schedule.river_withdrawal)
         .chain(&schedule.river_arrival_volume)
         .chain(&schedule.river_release)
-        .chain(&schedule.river_opening)
         .all(|row| row.iter().all(|v| v.is_finite()));
     result.feasible = finite
         && result.water_balance <= tolerance
@@ -813,9 +790,6 @@ impl PreparedProblem<'_> {
                 .collect(),
             tunnel_opening: map_rows(&controls.tunnel_opening, |e, row| {
                 layout.tunnel(e).hold_row(row)
-            })?,
-            river_opening: map_rows(&controls.river_opening, |e, row| {
-                river_mesh(e).hold_row(row)
             })?,
             commitment: map_rows(&controls.commitment, |g, row| {
                 layout.unit_flow(g).hold_row(row)
@@ -934,7 +908,6 @@ mod tests {
             commitment: vec![vec![true; 2]],
             unit_flow: vec![vec![10., 18.]],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: vec![],
         };
         let grids = vec![vec![0., 0.25, 1., 1.75, 2.], vec![0., 0.5, 1., 1.25, 2.]];
@@ -1025,9 +998,7 @@ mod tests {
                         Efficiency::constant(0.9),
                     )],
                     rivers: vec![River {
-                        passage: None,
                         minimum_flow: 0.,
-                        gate: None,
                         switching: Default::default(),
                         name: "Reach".into(),
                         source: "Lake".into(),
@@ -1053,7 +1024,6 @@ mod tests {
                 commitment: vec![vec![true; 2]],
                 unit_flow: vec![vec![10.; 2]],
                 river_withdrawal: vec![vec![4.5, 13.5]],
-                river_opening: vec![vec![1.; 2]],
                 tunnel_opening: vec![],
             })
             .unwrap();

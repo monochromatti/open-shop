@@ -11,8 +11,6 @@ pub(crate) struct DispatchVariables {
     pub flow: Vec<Vec<VarId>>,
     pub tunnel_flow: Vec<Vec<VarId>>,
     pub river_withdrawal: Vec<Vec<VarId>>,
-    /// Empty for an outlet without a passage.
-    pub river_opening: Vec<Vec<VarId>>,
     /// Continuous tunnel gate positions by control interval.
     pub tunnel_opening: Vec<Vec<Option<VarId>>>,
     pub junction_head: Vec<Vec<VarId>>,
@@ -30,7 +28,6 @@ pub(crate) struct DispatchInitial {
     pub flow: Vec<Vec<f64>>,
     pub tunnel_flow: Vec<Vec<f64>>,
     pub river_withdrawal: Vec<Vec<f64>>,
-    pub river_opening: Vec<Vec<f64>>,
     pub head: Vec<Vec<f64>>,
     pub reserve_capacity: Option<crate::ReserveCapacity>,
 }
@@ -47,7 +44,6 @@ impl DispatchInitial {
             flow: projected.flow,
             tunnel_flow: projected.tunnel_flow,
             river_withdrawal: projected.river_withdrawal,
-            river_opening: projected.river_opening,
             head: projected.head,
             reserve_capacity: projected.reserve_capacity,
         })
@@ -100,7 +96,6 @@ impl DispatchVariables {
                 0.,
                 scale,
             );
-            set(&self.river_opening[k], &schedule.river_opening[e], 0., 1.);
         }
         for (ids, row) in self
             .junction_head
@@ -188,18 +183,12 @@ impl DispatchVariables {
             .collect();
         let rivers = case.system.rivers.len();
         let mut river_withdrawal = vec![vec![0.; case.intervals()]; rivers];
-        let mut river_opening = vec![vec![1.; case.intervals()]; rivers];
         for (k, &river) in routing.outlets.iter().enumerate() {
             for (j, cells) in layout.outlet(river).unwrap().cells.iter().enumerate() {
-                if let Some(b) = self.river_opening[k].get(cells.start) {
-                    let limits = problem.data.operating.river_opening[river][j];
-                    river_opening[river][j] = x[b.index()].clamp(limits.min, limits.max);
-                } else {
-                    let q = self.river_withdrawal[k][cells.start];
-                    let greatest = problem.data.operating.greatest_withdrawal(river, j);
-                    river_withdrawal[river][j] =
-                        (self.river_flow_scale[river] * x[q.index()]).clamp(0., greatest);
-                }
+                let q = self.river_withdrawal[k][cells.start];
+                let greatest = problem.data.operating.greatest_withdrawal(river, j);
+                river_withdrawal[river][j] =
+                    (self.river_flow_scale[river] * x[q.index()]).clamp(0., greatest);
             }
         }
         let junction_head: Vec<Vec<f64>> = self
@@ -228,7 +217,6 @@ impl DispatchVariables {
             commitment: controls.unit_on.clone(),
             unit_flow: map_rows(&unit_flow, |g, row| layout.unit_flow(g).mean_row(row, 0.))?,
             river_withdrawal,
-            river_opening,
             tunnel_opening,
         })
     }
@@ -301,9 +289,6 @@ impl DispatchVariables {
             river_withdrawal: (0..case.system.rivers.len())
                 .map(|e| vec![0.; river_mesh(e).dt.len()])
                 .collect(),
-            river_opening: map_rows(&physical_controls.river_opening, |e, row| {
-                river_mesh(e).hold_row(row)
-            })?,
             limits: Vec::new(),
             river_release: Vec::new(),
             river_arrival_volume: Vec::new(),

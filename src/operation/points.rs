@@ -1,6 +1,7 @@
 //! Equipment limits at hydraulic vertices, with controls held over each
 //! operating interval. Instantaneous pressure equations do not advance storage.
 
+use crate::hydraulics::passage::TunnelLaw;
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{
     Bounds, Error, PreparedProblem, Schedule,
@@ -1164,13 +1165,9 @@ impl OperatingPoints {
                 if !lifted_tunnel(e) {
                     // A dry passage does not link the heads at its ends.
                     let free = s.tunnels[e].passage.is_some();
-                    if law.opening > 0. && !free {
+                    if law.open && !free {
                         let drop = law.resistance_max * interval.capacity.powi(2);
-                        let lower = if p.data.topology.tunnel_outfalls[e].is_some() {
-                            0.
-                        } else {
-                            -drop
-                        };
+                        let lower = if interval.one_way { 0. } else { -drop };
                         let difference = head[a] - head[b];
                         if lower.is_finite() {
                             constraint!(m, difference >= lower);
@@ -1182,71 +1179,23 @@ impl OperatingPoints {
                     continue;
                 }
                 let scale = s.tunnels[e].capacity.max(1.);
-                let cap = if law.opening == 0. {
-                    0.
-                } else {
-                    interval.capacity / scale
-                };
-                m.set_bounds(
-                    tq_flat[[tq[k][e].unwrap()]],
-                    if p.data.topology.tunnel_outfalls[e].is_some() {
-                        0.
-                    } else {
-                        -cap
-                    },
-                    cap,
-                )?;
-                m.set_initial(
-                    tq_flat[[tq[k][e].unwrap()]],
-                    initial
-                        .as_ref()
-                        .map_or_else(
-                            || {
-                                start.map_or(0., |v| {
-                                    v.tunnel_flow[e][point.rate_cell(p.layout.tunnel(e))]
-                                })
-                            },
-                            |v| v.tunnel_flow[e],
-                        )
-                        .clamp(
-                            if p.data.topology.tunnel_outfalls[e].is_some() {
-                                0.
-                            } else {
-                                -cap * scale
-                            },
-                            cap * scale,
-                        )
-                        / scale,
-                )?;
-                let flow = LinearForm::variable(
-                    tq_flat[[tq[k][e].unwrap()]].var_id().unwrap().index(),
-                    scale,
-                );
-                if law.opening > 0.
-                    && let Some(passage) = &p.data.topology.passages[e]
-                {
-                    let opening = gate[e][operating_t].unwrap_or(mzero + law.opening);
-                    laws.push(Equation::passage_pressure(
-                        nlp::linear_form(m, head[a])?,
-                        nlp::linear_form(m, head[b])?,
-                        flow,
-                        nlp::linear_form(m, opening)?,
-                        passage.clone(),
-                    ));
-                } else if let Some(opening) = gate[e][operating_t] {
-                    laws.push(Equation::gate_pressure(
-                        nlp::linear_form(m, head[a] - head[b])?,
-                        flow,
-                        nlp::linear_form(m, opening)?,
-                        s.tunnels[e].loss_factor,
-                    ));
-                } else if law.opening > 0. {
-                    laws.push(Equation::tunnel_pressure(
-                        nlp::linear_form(m, head[a] - head[b])?,
-                        flow,
-                        law.resistance,
-                    ));
-                }
+                let limits = interval.flow(law);
+                let flow = tq_flat[[tq[k][e].unwrap()]];
+                m.set_bounds(flow, limits.min / scale, limits.max / scale)?;
+                let guess = initial.as_ref().map(|v| v.tunnel_flow[e]).or_else(|| {
+                    start.map(|v| v.tunnel_flow[e][point.rate_cell(p.layout.tunnel(e))])
+                });
+                let guess = guess.unwrap_or(0.).clamp(limits.min, limits.max);
+                m.set_initial(flow, guess / scale)?;
+                let opening = gate[e][operating_t].map(|b| nlp::linear_form(m, b));
+                laws.extend(Equation::tunnel(
+                    p,
+                    e,
+                    law,
+                    [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?],
+                    LinearForm::variable(flow.var_id().unwrap().index(), scale),
+                    opening.transpose()?,
+                ));
             }
             for node in nr..nr + nj {
                 if !node_active(point, node) {
@@ -1539,22 +1488,13 @@ impl OperatingPoints {
                 if !point.groups[p.layout.component(a).min(p.layout.component(b))] {
                     continue;
                 }
-                let cap = if controls.tunnel_opening[e][operating_t] == 0. {
-                    0.
-                } else {
-                    p.data.operating.tunnels[e][operating_t].capacity
+                let interval = &p.data.operating.tunnels[e][operating_t];
+                let opening = controls.tunnel_opening[e][operating_t];
+                let limits = match TunnelLaw::new(p, e, opening) {
+                    Some(_) => interval.flows(),
+                    None => crate::Bounds::new(0., 0.),
                 };
-                excess = excess.max(
-                    crate::Bounds::new(
-                        if p.data.topology.tunnel_outfalls[e].is_some() {
-                            0.
-                        } else {
-                            -cap
-                        },
-                        cap,
-                    )
-                    .excess(q, s.tunnels[e].capacity.max(1.)),
-                );
+                excess = excess.max(limits.excess(q, s.tunnels[e].capacity.max(1.)));
             }
             for (j, node) in s.junctions.iter().enumerate() {
                 if !point.groups[p.layout.component(s.reservoirs.len() + j)] {

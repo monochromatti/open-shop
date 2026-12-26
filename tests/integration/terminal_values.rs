@@ -45,7 +45,6 @@ fn controls(flow: f64) -> Controls {
         commitment: vec![vec![true]],
         unit_flow: vec![vec![flow]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     }
 }
@@ -168,7 +167,6 @@ fn a_delayed_release_uses_the_initial_cut_and_short_week_scaling() {
     let mut c = controls(0.);
     c.commitment[0][0] = false;
     c.river_withdrawal = vec![vec![5.]];
-    c.river_opening = vec![vec![1.]];
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.reconstruct(&c).unwrap();
     let parts = problem.objective_components(&schedule).unwrap();

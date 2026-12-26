@@ -294,9 +294,6 @@ impl<'m> Network<'_, 'm> {
                 passages.extend(account.passage(&step, e, branches, &gates.positions[e][j])?);
                 tunnels.extend(account.convey(&mut step, e, x.into(), loss.into(), branches)?);
             }
-            for (k, &r) in problem.routing.outlets.iter().enumerate() {
-                passages.extend(account.outfall(&step, k, r)?);
-            }
             for g in 0..nu {
                 account.deliver(&mut step, g);
             }
@@ -557,6 +554,12 @@ impl<'a, 'm> Account<'a, 'm> {
         let (t, zero) = (step.t, self.network.zero);
         let topology = &problem.data.topology;
         let (a, b) = topology.tunnel_nodes[e];
+        if topology.falls(e) && !self.is_junction(a) {
+            // A free fall leaves a reservoir like a commanded release.
+            model.fix(entering, 0.)?;
+            model.fix(lost, 0.)?;
+            return Ok(Vec::new());
+        }
         let (from, to) = (step.head[a], step.head[b]);
         let q = self.network.tunnel[e][t];
         let flow = self.master.tunnel_bounds(problem, e, t);
@@ -587,7 +590,7 @@ impl<'a, 'm> Account<'a, 'm> {
 
         // R|q|³ is convex: no loss exceeds its chord at the largest R.
         let positions = &problem.data.operating.tunnels[e][step.j].positions;
-        let open = positions.iter().filter(|p| p.opening > 0.);
+        let open = positions.iter().filter(|p| p.open);
         let largest = open.map(|p| p.resistance_max).fold(0., f64::max);
         // Near its sill a passage has no largest R, but the ends limit the loss.
         let cube = |q: f64| largest * q.abs().powi(3);
@@ -656,12 +659,20 @@ impl<'a, 'm> Account<'a, 'm> {
             return Ok(vec![]);
         };
         let (a, b) = topology.tunnel_nodes[e];
-        let (source, target) = (self.end(step, a)?, self.end(step, b)?);
+        let source = self.end(step, a)?;
+        let target = if passage.falls() {
+            End::at(passage.outlet_floor())
+        } else {
+            self.end(step, b)?
+        };
         let highest = source.range.max.max(target.range.max);
-        let result = branches.iter_mut().map(|branch| {
+        let wet = |branch: &&mut Branch<'m>| !passage.falls() || branch.range.max > 0.;
+        let result = branches.iter_mut().filter(wet).map(|branch| {
             let openings = positions[branch.position].range;
-            // No level in the passage exceeds those at its ends.
-            branch.resistance = passage.law(openings.max).least_loss(highest);
+            if !passage.falls() {
+                // No level in the passage exceeds those at its ends.
+                branch.resistance = passage.law(openings.max).least_loss(highest);
+            }
             PassageStep {
                 t: step.t,
                 flow: id(branch.flow),
@@ -671,7 +682,6 @@ impl<'a, 'm> Account<'a, 'm> {
                 source: source.clone(),
                 target: target.clone(),
                 passage: std::sync::Arc::clone(passage),
-                outfall: false,
             }
         });
         Ok(result.collect())
@@ -690,36 +700,6 @@ impl<'a, 'm> Account<'a, 'm> {
             datum: self.datum[n],
             range: self.domains[step.t][n],
         })
-    }
-
-    /// Outlet `k`, through which a reservoir releases into river `r` at a rate
-    /// that depends on its level.
-    fn outfall(&self, step: &Step<'m>, k: usize, r: usize) -> Result<Option<PassageStep>, Error> {
-        let problem = self.problem;
-        let Some(passage) = &problem.data.topology.river_passages[r] else {
-            return Ok(None);
-        };
-        let source = problem.data.topology.river_sources[r].unwrap();
-        let openings = problem.data.operating.river_opening[r][step.j];
-        let flow = self.master.withdrawal[[k, step.t]];
-        let source = self.end(step, source)?;
-        let highest = passage.free_discharge(source.range.max, openings.max);
-        if highest <= 0. {
-            self.model.fix(flow, 0.)?;
-            return Ok(None);
-        }
-        let capacity = problem.data.operating.river_capacity[r][step.j];
-        Ok(Some(PassageStep {
-            t: step.t,
-            flow: id(flow.into()),
-            chosen: None,
-            range: Bounds::new(0., capacity),
-            openings,
-            source,
-            target: End::at(passage.outlet_floor()),
-            passage: std::sync::Arc::clone(passage),
-            outfall: true,
-        }))
     }
 
     /// Water that unit `g` delivers to a junction arrives with its head.
@@ -857,6 +837,11 @@ impl<'a, 'm> Account<'a, 'm> {
             };
             form.add_scaled(&LinearForm::variable(k, a), 1.);
         }
+        for &(e, sign) in &topology.tunnel_incidence[r] {
+            if topology.falls(e) {
+                withdrawals.add_scaled(&LinearForm::variable((nu + e) * nt + t, sign), 1.);
+            }
+        }
         for &(g, sign) in &topology.incidence[r] {
             if sign > 0. {
                 arrivals.add_scaled(&LinearForm::variable(g * nt + t, sign), 1.);
@@ -904,6 +889,9 @@ impl<'a, 'm> Account<'a, 'm> {
                 }
             }
             for &(e, _) in &topology.tunnel_incidence[r] {
+                if topology.falls(e) {
+                    continue;
+                }
                 let b = self.master.tunnel_bounds(problem, e, t);
                 pressurized += b.min.abs().max(b.max.abs());
             }

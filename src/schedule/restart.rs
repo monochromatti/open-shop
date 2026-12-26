@@ -160,11 +160,6 @@ impl PreparedProblem<'_> {
             }
         }
         for (r, river) in next.system.rivers.iter_mut().enumerate() {
-            if let Some(gate) = &mut river.gate {
-                for (w, &opening) in executed().zip(&controls.river_opening[r]) {
-                    gate.history.hold(w[0], w[1], opening);
-                }
-            }
             problem
                 .routing
                 .record_release_history(r, time, &columns, river)?;

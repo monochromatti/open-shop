@@ -54,7 +54,6 @@ fn prescribed_controls_reconstruct_pressure_loops_energy_and_reversed_flows() {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     let schedule = SchedulingProblem::new(&case)
@@ -101,7 +100,6 @@ fn prescribed_head_tunnel_checks_peak_discharge_between_mean_steps() {
         commitment: vec![],
         unit_flow: vec![],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.]],
     };
     let result = SchedulingProblem::new(&case)
@@ -127,7 +125,6 @@ fn reconstruction_reports_overdraw_instead_of_clipping_storage() {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     let schedule = SchedulingProblem::new(&case)
@@ -149,7 +146,6 @@ fn inconsistent_injection_at_a_disconnected_junction_cannot_be_hidden_by_a_press
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![1.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     assert!(matches!(
@@ -207,7 +203,6 @@ fn invalid_axes_and_off_unit_flows_are_rejected_before_reconstruction() {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     controls.commitment[0][0] = false;
@@ -233,7 +228,6 @@ fn average_power_below_a_limit_does_not_hide_an_initial_power_peak() {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![10.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     let physical = SchedulingProblem::new(&case)
@@ -338,7 +332,6 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
         commitment: vec![vec![true]],
         unit_flow: vec![vec![10.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let physical = problem.reconstruct(&controls).unwrap();
@@ -437,7 +430,6 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![10.], vec![20.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let physical = problem.reconstruct(&controls).unwrap();
@@ -483,7 +475,6 @@ fn floating_pressure_reference_respects_absolute_bounds_without_changing_flow() 
         commitment: vec![],
         unit_flow: vec![],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]],
     };
     let physical = SchedulingProblem::new(&case)
@@ -543,7 +534,6 @@ fn outlet_floor_case() -> (ScheduleCase, Controls) {
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![10.], vec![20.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     (case, controls)
@@ -663,7 +653,6 @@ fn reconstruction_checks_prescribed_commitment_in_addition_to_water_and_pressure
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     let physical = SchedulingProblem::new(&case)
@@ -738,7 +727,6 @@ fn zero_efficiency_cannot_hide_uphill_transfer_through_a_generating_unit() {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![20.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let problem = SchedulingProblem::new(&case).unwrap();
@@ -759,7 +747,6 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![2.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     let initial = problem.reconstruct(&controls).unwrap();
@@ -801,7 +788,6 @@ fn continuous_refinement_cannot_remove_a_commitment_time_restriction() {
         commitment: vec![vec![true, false]],
         unit_flow: vec![vec![5., 0.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     let result = SchedulingProblem::new(&case)
@@ -828,7 +814,6 @@ fn continuous_refinement_restores_infeasible_flows_before_improving_revenue() {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![40.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     let problem = SchedulingProblem::new(&case).unwrap();
@@ -927,7 +912,6 @@ fn specified_intermediate_pressure_is_retained_when_series_discharge_does_not_de
             commitment: vec![vec![true]; 2],
             unit_flow: vec![vec![20.]; 2],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: vec![],
         };
         let s = SchedulingProblem::new(&c)
@@ -953,7 +937,6 @@ fn pressure_guesses_select_a_free_allocation_without_overriding_fixed_heads() {
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![20.]; 2],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let s = SchedulingProblem::new(&c)
@@ -977,7 +960,6 @@ fn an_incorrect_pressure_guess_cannot_replace_an_anchored_tunnel_pressure_equati
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     let s = SchedulingProblem::new(&c)
@@ -1021,7 +1003,6 @@ fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     let coarse = SchedulingProblem::new(&c)
@@ -1037,7 +1018,6 @@ fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
         commitment: vec![vec![true; 4]],
         unit_flow: vec![vec![30.; 4]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 4]; 2],
     };
     let mut fine = SchedulingProblem::new(&fine_case)
@@ -1096,7 +1076,6 @@ fn head_starting_profiles_use_time_window_means_on_different_partitions() {
         commitment: vec![vec![true; 2]; 2],
         unit_flow: vec![vec![20.; 2]; 2],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let p = SchedulingProblem::new(&c).unwrap();
@@ -1161,7 +1140,6 @@ fn a_shut_ideal_link_carries_no_flow_and_does_not_tie_heads() {
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![0.; 2]],
     };
     let s = SchedulingProblem::new(&c)
@@ -1186,9 +1164,7 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
     let mut c = ideal_intake();
     c.system.tunnels[0].discharge_river = Some("Spill".into());
     c.system.rivers.push(River {
-        passage: None,
         minimum_flow: 0.,
-        gate: None,
         switching: Default::default(),
         name: "Spill".into(),
         source: "Outfall".into(),

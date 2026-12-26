@@ -22,7 +22,6 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 head: 0.0.into(),
             }],
             rivers: vec![River {
-                passage: None,
                 name: "Reach".into(),
                 source: "Lake".into(),
                 target: "Sea".into(),
@@ -33,7 +32,6 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 water_value: 0.,
                 history: openshop::History::steps(vec![-2., 0.], vec![0.]),
                 minimum_flow: 0.,
-                gate: None,
                 switching: Default::default(),
             }],
             ..Default::default()
@@ -70,7 +68,6 @@ fn controls(withdrawal: Vec<f64>) -> Controls {
         head_guess: None,
         commitment: vec![],
         unit_flow: vec![],
-        river_opening: vec![vec![1.; withdrawal.len()]],
         river_withdrawal: vec![withdrawal],
         tunnel_opening: vec![],
     }

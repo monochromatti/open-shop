@@ -45,7 +45,7 @@ pub enum Quantity {
     Level(String),
     /// Level of one reservoir or boundary above another, m.
     Head { from: String, to: String },
-    /// Opening of the gate of a tunnel or river, from 0 to 1.
+    /// Opening of the gate of a tunnel, from 0 to 1.
     Opening(String),
     /// Number of tunnels with an open gate, whether or not water flows.
     OpenGates(Vec<String>),
@@ -361,7 +361,7 @@ pub(crate) enum Measured {
     Storage(usize),
     Level(usize),
     Head(usize, usize),
-    Opening(Part),
+    Opening(usize),
     OpenGates(Vec<usize>),
     Running(Part),
 }
@@ -647,8 +647,8 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
         Quantity::Level(name) => Measured::Level(reservoir(name)?),
         Quantity::Head { from, to } => Measured::Head(level(from)?, level(to)?),
         Quantity::Opening(name) => match part(case, name)? {
-            p @ (Part::Tunnel(_) | Part::River(_)) => Measured::Opening(p),
-            _ => return Err("only tunnels and rivers have gates".into()),
+            Part::Tunnel(e) => Measured::Opening(e),
+            _ => return Err("only tunnels have gates".into()),
         },
         Quantity::OpenGates(names) => Measured::OpenGates(distinct(names, |name| {
             position(s.tunnels.iter().map(|x| &x.name), name)

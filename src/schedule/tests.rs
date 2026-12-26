@@ -100,7 +100,6 @@ fn infeasible_start_is_reallocated_to_the_more_valuable_hour() {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![20.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     // Both hours must run. The minimum in the cheaper hour leaves just
@@ -207,7 +206,6 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         unit_flow: vec![vec![discharge]],
         tunnel_opening: vec![vec![1.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
     };
     let physical = problem
         .reconstruct_layout(
@@ -305,7 +303,6 @@ fn refined_hydraulics_preserve_original_setpoints_ramps_targets_and_energy() {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![5., 15.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let p = PreparedProblem::new(&case).unwrap();
@@ -389,7 +386,6 @@ fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
             commitment: vec![vec![true]],
             unit_flow: vec![vec![9.]],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: vec![],
         })
         .unwrap();
@@ -441,7 +437,6 @@ fn refined_dispatch_holds_discharge_and_charges_startup_once() {
         commitment: vec![vec![false, true]],
         unit_flow: vec![vec![0., 10.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let p = PreparedProblem::new(&case).unwrap();
@@ -499,7 +494,6 @@ fn fixed_speed_pump_flows_follow_each_hydraulic_step_without_new_controls() {
         commitment: vec![vec![true]],
         unit_flow: vec![vec![10.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let p = PreparedProblem::new(&case).unwrap();
@@ -540,7 +534,6 @@ fn refined_dispatch_restores_feasibility_in_a_small_reservoir_with_delayed_arriv
         commitment: vec![vec![true; 2]; 2],
         unit_flow: vec![vec![20.; 2], vec![10.; 2]],
         river_withdrawal: vec![vec![0.; 2]],
-        river_opening: vec![vec![1.; 2]],
         tunnel_opening: vec![],
     };
     let p = PreparedProblem::new(&case).unwrap();
@@ -630,7 +623,6 @@ fn moving_storage_knot_constraints_limit_actual_peak_generation() {
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![4.2], vec![6.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let p = PreparedProblem::new(&case).unwrap();
@@ -697,14 +689,10 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
     };
     case.system.rivers.push(crate::River {
         name: "Outlet".into(),
-        source: "Lake".into(),
+        source: "Below the opening".into(),
         target: "Sea".into(),
         capacity: 5.,
-        passage: Some(crate::Passage::new(vec![crate::Element::rating(
-            crate::TableCurve::new(vec![10., 20.], vec![0., 1.]).unwrap(),
-        )])),
         minimum_flow: 0.,
-        gate: None,
         switching: Default::default(),
         transport: Default::default(),
         allocation: 1.,
@@ -712,14 +700,17 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
         water_value: 0.,
         history: Default::default(),
     });
+    let rating = crate::TableCurve::new(vec![10., 20.], vec![0., 1.]).unwrap();
+    let passage = crate::Passage::new(vec![crate::Element::rating(rating)]);
+    let opening = crate::Tunnel::with_passage("Opening", "Lake", "Outlet", 5., passage);
+    case.system.tunnels.push(opening);
     let controls = crate::Controls {
         reserve_capacity: None,
         head_guess: None,
         commitment: vec![],
         unit_flow: vec![],
         river_withdrawal: vec![vec![0.]],
-        river_opening: vec![vec![1.]],
-        tunnel_opening: vec![],
+        tunnel_opening: vec![vec![1.]],
     };
     let p = PreparedProblem::new(&case).unwrap();
     let exact = 500. * (-1.8f64).exp();
@@ -737,8 +728,8 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
             .unwrap();
         assert!(replay.validation.feasible, "{:?}", replay.validation);
         assert_eq!(
-            replay.controls().unwrap().river_opening,
-            controls.river_opening
+            replay.controls().unwrap().tunnel_opening,
+            controls.tunnel_opening
         );
         if steps == 1 {
             assert!(!estimate.converged());
@@ -760,8 +751,8 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
             .sum();
         assert!((released + end - 500.).abs() < 1e-6);
         assert_eq!(
-            result.controls().unwrap().river_opening,
-            controls.river_opening
+            result.controls().unwrap().tunnel_opening,
+            controls.tunnel_opening
         );
     }
     assert!(previous_error < 0.2);
@@ -1221,7 +1212,6 @@ fn cold_commitment_accepts_power_targets_at_the_changing_head() {
             commitment: vec![vec![true], vec![false]],
             unit_flow: vec![vec![flow], vec![0.]],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: vec![],
         };
         let witness = SchedulingProblem::new(&case)
@@ -1258,7 +1248,6 @@ fn commitment_search_can_improve_on_supplied_controls() {
         commitment: vec![vec![true]],
         unit_flow: vec![vec![10.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let mut problem = SchedulingProblem::new(&case).unwrap();
@@ -1283,7 +1272,6 @@ fn starting_controls_are_checked_against_the_current_case() {
         commitment: vec![vec![true]],
         unit_flow: vec![vec![10.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let options = SolveOptions {
@@ -1490,9 +1478,7 @@ fn delayed_forebay_case() -> ScheduleCase {
         .push(Plant::new("Downstream", "Forebay", "Sea"));
     case.system.units.push(lower);
     let mut river = crate::River {
-        passage: None,
         minimum_flow: 0.,
-        gate: None,
         switching: Default::default(),
         name: "River".into(),
         source: "Outfall".into(),
@@ -1544,7 +1530,6 @@ fn dispatch_reaches_the_same_income_from_flows_that_a_pond_cannot_hold() {
             commitment: vec![vec![true; hours as usize]; 2],
             unit_flow: start.map(|q| vec![q; hours as usize]).to_vec(),
             river_withdrawal: vec![vec![0.; hours as usize]],
-            river_opening: vec![vec![1.; hours as usize]],
             tunnel_opening: vec![],
         };
         let options = SolveOptions {
@@ -1577,7 +1562,6 @@ fn dispersed_forebay_integrates_polynomial_head_without_hydraulic_subdivision() 
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![5.], vec![5.5]],
         river_withdrawal: vec![vec![0.]],
-        river_opening: vec![vec![1.]],
         tunnel_opening: vec![],
     };
     // Arrival 6-t gives V(t)=500+1800t(1-t), peaking at 950 m³.
@@ -2135,13 +2119,11 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
     // Only the inflow hour can generate, regardless of the switching grid.
     lake.inflow = Series::steps(vec![0., 1., 2.], vec![0., 6., 0.]);
     case.system.rivers.push(crate::River {
-        passage: None,
         name: "Spill".into(),
         source: "Lake".into(),
         target: "Sea".into(),
         capacity: 10.,
         minimum_flow: 0.,
-        gate: None,
         switching: Default::default(),
         transport: crate::RiverTransport::Fixed { delay: 1. },
         allocation: 1.,

@@ -64,7 +64,6 @@ fn replay(c: &mut ScheduleCase, openings: &[f64]) -> Schedule {
         commitment: vec![],
         unit_flow: vec![],
         river_withdrawal: vec![vec![0.; openings.len()]; c.system.rivers.len()],
-        river_opening: vec![vec![1.; openings.len()]; c.system.rivers.len()],
         tunnel_opening: [
             vec![openings.to_vec()],
             vec![vec![1.; openings.len()]; others],
@@ -505,7 +504,6 @@ fn plan(c: &ScheduleCase, openings: &[f64], flow: f64) -> Controls {
         commitment: vec![vec![true; n]; units],
         unit_flow: vec![vec![flow; n]; units],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: [vec![openings.to_vec()], vec![vec![1.; n]; others]].concat(),
     }
 }
@@ -909,9 +907,7 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
     c.system.tunnels[0].target = "Tail".into();
     c.system.tunnels[0].discharge_river = Some("Reach".into());
     c.system.rivers.push(River {
-        passage: None,
         minimum_flow: 0.,
-        gate: None,
         switching: Default::default(),
         name: "Reach".into(),
         source: "Outfall".into(),

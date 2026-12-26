@@ -29,6 +29,19 @@ mod terminal_values;
 mod tunnel_gates;
 mod tunnel_outfalls;
 
+/// Let the water of river `r` fall into it from its reservoir through a passage.
+fn let_fall(case: &mut openshop::ScheduleCase, r: usize, elements: Vec<openshop::Element>) {
+    let river = &mut case.system.rivers[r];
+    let source = std::mem::replace(&mut river.source, format!("Below {}", river.name));
+    let (name, passage) = (
+        format!("Into {}", river.name),
+        openshop::Passage::new(elements),
+    );
+    let tunnel =
+        openshop::Tunnel::with_passage(name, source, river.name.clone(), river.capacity, passage);
+    case.system.tunnels.push(tunnel);
+}
+
 /// Give a reservoir one inflow (m³/s) for each operating interval.
 fn set_inflow(case: &mut openshop::ScheduleCase, name: &str, rates: Vec<f64>) {
     let mut lakes = case.system.reservoirs.iter_mut();

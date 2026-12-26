@@ -48,9 +48,7 @@ fn narrow_releases_and_small_late_tails_do_not_lose_volume_to_cancellation() {
 }
 fn reach(name: &str, source: &str, target: &str, transport: RiverTransport) -> River {
     River {
-        passage: None,
         minimum_flow: 0.,
-        gate: None,
         switching: Default::default(),
         name: name.into(),
         source: source.into(),
@@ -123,7 +121,6 @@ fn prescribed_releases() -> Controls {
         unit_flow: vec![],
         tunnel_opening: vec![],
         river_withdrawal: vec![vec![20., 0., 10.], vec![0.; 3], vec![0.; 3], vec![0.; 3]],
-        river_opening: vec![vec![1.; 3]; 4],
     }
 }
 fn unaveraged_step(pond_storage: f64) -> (ScheduleCase, Controls) {
@@ -188,7 +185,6 @@ fn unaveraged_step(pond_storage: f64) -> (ScheduleCase, Controls) {
         unit_flow: vec![vec![6.], vec![1.]],
         commitment: vec![vec![true]; 2],
         river_withdrawal: vec![vec![0.]; 2],
-        river_opening: vec![vec![1.]; 2],
         tunnel_opening: vec![],
     };
     (case, controls)
@@ -252,7 +248,6 @@ fn pointwise_arrival_checks_a_trough_between_wave_knots() {
         commitment: vec![],
         tunnel_opening: vec![],
         river_withdrawal: vec![vec![6., 10., 10., 10., 10.], vec![0.; 5]],
-        river_opening: vec![vec![1.; 5]; 2],
     };
     // A deficit of 4 m³/s over [0, 0.5] passes through two unit uniforms.
     // Its largest arriving deficit is 4(F(1.25)-F(0.75)) = 1.75 m³/s.
@@ -303,7 +298,6 @@ fn restart_preserves_polynomial_releases_and_water_already_in_transit() {
         unit_flow: vec![vec![6.; 2], vec![1.; 2]],
         commitment: vec![vec![true; 2]; 2],
         river_withdrawal: vec![vec![0.; 2]; 2],
-        river_opening: vec![vec![1.; 2]; 2],
         ..suffix.clone()
     };
     let session = SchedulingProblem::new(&case).unwrap();
@@ -604,7 +598,6 @@ fn global_bound_accounts_for_release_dependent_travel_time() {
             unit_flow: vec![],
             tunnel_opening: vec![],
             river_withdrawal: vec![vec![10.]],
-            river_opening: vec![vec![1.]],
         })
         .unwrap();
     assert!(schedule.validation.feasible);
@@ -647,7 +640,6 @@ fn narrow_wave() -> (ScheduleCase, Controls) {
         unit_flow: vec![],
         tunnel_opening: vec![],
         river_withdrawal: vec![vec![0.], vec![1.]],
-        river_opening: vec![vec![1.]; 2],
     };
     (case, controls)
 }
@@ -720,9 +712,6 @@ fn short_distributed_wave_cannot_hide_storage_or_level_violations_between_sample
     let mut controls = controls;
     for row in &mut controls.river_withdrawal {
         row.push(0.);
-    }
-    for row in &mut controls.river_opening {
-        row.push(1.);
     }
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.reconstruct(&controls).unwrap();

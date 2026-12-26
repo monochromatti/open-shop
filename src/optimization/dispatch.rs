@@ -10,9 +10,8 @@
 //! Variables (stored scaled; per-object scale = capacity; heads in m)
 //!   V[r,t] ∈ [0,1]  storage fraction at node vertices
 //!   q[g,j]          discharge, held over j; fixed-speed pumps per step
-//!   Q[e,t]          tunnel flow          R[k,·]  outlet withdrawal, held over j
-//!                                                without a passage
-//!   α[k,j] ∈ [0,1]  outlet gate opening  F[f]    routed transfer
+//!   Q[e,t]          tunnel flow          R[k,j]  river withdrawal, held over j
+//!   F[f]            routed transfer
 //!   H[n,t]          junction head        h̄[r,t]  mean reservoir level
 //!   h[g,t]          net machine head     P[g,·]  electrical power
 //!   ℓ[r,j]          vertex level (tables)
@@ -26,7 +25,7 @@
 //!   storage path     V_min ≤ interior transport-knot storage ≤ V_max
 //!   junction         Σ incident flows = 0
 //!   mean level       h̄ = mean level over the storage path           (law)
-//!   outlet           R = R(h, α) through a passage                   (law)
+//!   free fall        Q = D(h, b) into a river                        (law)
 //!   level range      floor ≤ mean level ≤ floor + Δ                 (law)
 //!   tunnel           Δh = r Q |Q|                                   (law)
 //!   machine head     h = upstream − N(downstream, Σ q) − k q²       (law)
@@ -85,8 +84,6 @@ struct Variables<'m> {
     tunnel: Vec<Vec<Var<'m>>>,
     junction_head: Vec<Vec<Var<'m>>>,
     withdrawal: Vec<Vec<Var<'m>>>,
-    /// Gates of the outlets that have a passage.
-    opening: Vec<Vec<Var<'m>>>,
     /// Open position of a continuous tunnel gate, per control interval, when
     /// the selected state is the continuous open range.
     gate: Vec<Vec<Option<Var<'m>>>>,
@@ -194,7 +191,6 @@ pub(crate) fn assemble(
     let vertex_levels = f.vertex_levels()?;
     f.junction_balance()?;
     let head = f.mean_heads(&storage_paths)?;
-    f.outlet_laws(&head)?;
     f.level_bands(&storage_paths)?;
     f.tunnel_laws(&head)?;
     let (mut units, mut revenue) = f.units(&head)?;
@@ -320,32 +316,14 @@ impl<'m> Variables<'m> {
             .map(|j| layout.node(nr + j).dt.len())
             .collect();
         variable!(m,hj_flat[k in 0..nhj.iter().sum::<usize>()]);
-        // A withdrawal through a passage varies with the level, and its gate is
-        // held. Otherwise the withdrawal itself is held.
-        let passage = |e: usize| problem.data.topology.river_passages[e].is_some();
-        let interval = |e: usize| &layout.outlet(e).unwrap().interval;
-        let nqr: Vec<_> = routing
-            .outlets
-            .iter()
-            .map(|&e| if passage(e) { interval(e).len() } else { nc })
+        // A withdrawal is commanded, and held over each operating interval.
+        variable!(m,qr[k in 0..routing.outlets.len(),j in 0..nc]);
+        let withdrawal = (routing.outlets.iter().enumerate())
+            .map(|(k, &e)| {
+                let intervals = &layout.outlet(e).unwrap().interval;
+                intervals.iter().map(|&j| qr[[k, j]]).collect()
+            })
             .collect();
-        variable!(m,qr_flat[k in 0..nqr.iter().sum::<usize>()]);
-        let nob: Vec<_> = routing
-            .outlets
-            .iter()
-            .map(|&e| if passage(e) { nc } else { 0 })
-            .collect();
-        variable!(m,0.<=ob_flat[k in 0..nob.iter().sum::<usize>()]<=1.);
-        let mut withdrawal = rows(&nqr, |k| qr_flat[[k]]);
-        let mut opening = rows(&nob, |k| ob_flat[[k]]);
-        for (k, &e) in routing.outlets.iter().enumerate() {
-            let held = if passage(e) {
-                &mut opening[k]
-            } else {
-                &mut withdrawal[k]
-            };
-            *held = interval(e).iter().map(|&j| held[j]).collect();
-        }
 
         // A straight storage curve or a constant level needs no mean-level unknown.
         let mut curves = Vec::new();
@@ -434,7 +412,6 @@ impl<'m> Variables<'m> {
             tunnel: rows(&nqt, |k| qt_flat[[k]]),
             junction_head: rows(&nhj, |k| hj_flat[[k]]),
             withdrawal,
-            opening,
             gate: vec![],
             mean_level: rows(&nhm, |k| hm_flat[[k]]),
             unit_head: select(&ht_idx, &ht_flat),
@@ -454,9 +431,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
         self.x.flow[g][self.problem.layout.unit_flow(g).cell_at(time)]
     }
 
-    /// Routing columns `x` in m³/s: unit flows, tunnel flows, outlet
-    /// withdrawals. Signed outlets get their capacity as bounds; a
-    /// nonnegative gate and rating already bound the others.
+    /// Routing columns `x` in m³/s: unit flows, tunnel flows and commanded
+    /// withdrawals.
     fn primary_columns(&self) -> Result<Vec<Expr<'m>>, Error> {
         let (m, problem, scale) = (self.m, self.problem, &self.scale);
         let operating = &problem.data.operating;
@@ -475,13 +451,12 @@ impl<'a, 'm> Formulation<'a, 'm> {
             self.deadline.check()?;
             let mesh = problem.layout.outlet(e).unwrap();
             for (t, &withdrawal) in self.x.withdrawal[k].iter().enumerate() {
-                let capacity = operating.river_capacity[e][mesh.interval[t]] / scale.river[e];
-                // Total-release bounds below impose capacity. Repeating these as
-                // bounds on flow through a passage makes dry outlets degenerate.
+                let greatest = operating.greatest_withdrawal(e, mesh.interval[t]) / scale.river[e];
+                m.set_bounds(withdrawal, 0., greatest)?;
                 let guess = self
                     .start
                     .map_or(0., |p| p.river_withdrawal[e][t] / scale.river[e]);
-                m.set_initial(withdrawal, guess.clamp(0., capacity))?;
+                m.set_initial(withdrawal, guess.clamp(0., greatest))?;
                 columns.push(Expr::from(withdrawal * scale.river[e]));
             }
         }
@@ -889,58 +864,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
         Ok(head)
     }
 
-    /// Outlet withdrawal laws on the outlet partition. Orifices and weirs use
-    /// a square-root lift `ρ² = wet depth` so wet derivatives stay finite.
-    fn outlet_laws(&mut self, head: &Rows<'m>) -> Result<(), Error> {
-        let (m, problem) = (self.m, self.problem);
-        let (routing, operating) = (&problem.routing, &problem.data.operating);
-        let layout = &problem.layout;
-        let head_at = |node: usize, time: f64| head[node][layout.node(node).cell_at(time)];
-        for (k, &e) in routing.outlets.iter().enumerate() {
-            self.deadline.check()?;
-            let mesh = layout.outlet(e).unwrap();
-            let source = problem.data.topology.river_sources[e].unwrap();
-            for t in 0..mesh.dt.len() {
-                let j = mesh.interval[t];
-                let q = self.x.withdrawal[k][t];
-                let Some(passage) = &problem.data.topology.river_passages[e] else {
-                    let greatest = operating.greatest_withdrawal(e, j);
-                    m.set_bounds(q, 0., greatest / self.scale.river[e])?;
-                    continue;
-                };
-                let (opening, range) = (self.x.opening[k][t], operating.river_opening[e][j]);
-                m.set_bounds(opening, range.min, range.max)?;
-                let guess = self
-                    .start
-                    .map_or((range.min + range.max) / 2., |p| p.river_opening[e][t]);
-                m.set_initial(opening, guess.clamp(range.min, range.max))?;
-                let h = head_at(source, mesh.grid[t]);
-                // The discharge rises with the level. If the highest feasible
-                // level is still dry, the slope above the crest would predict
-                // negative spill as the level falls.
-                let highest = problem.node_head_bounds(source, j).max;
-                if passage.free_discharge(highest, range.max) == 0. {
-                    m.fix(q, 0.)?;
-                    continue;
-                }
-                self.laws.push(Equation {
-                    linear: LinearForm::variable(var_index(q), -self.scale.river[e]),
-                    terms: vec![Term {
-                        function: PhysicalFunction::Outfall(Arc::clone(passage)),
-                        inputs: [
-                            nlp::linear_form(m, h)?,
-                            nlp::linear_form(m, opening.into())?,
-                            Default::default(),
-                        ],
-                        weight: 1.,
-                    }],
-                    bounds: Bounds::new(0., 0.),
-                });
-            }
-        }
-        Ok(())
-    }
-
     /// Level-band windows: every sampled mean level lies within
     /// `max_change` above a common floor, in metres.
     fn level_bands(&mut self, storage_paths: &[Vec<StoragePath<'m>>]) -> Result<(), Error> {
@@ -987,19 +910,11 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let (layout, topology) = (&problem.layout, &problem.data.topology);
         let initial_head = problem.initial_heads();
         let head_at = |node: usize, time: f64| head[node][layout.node(node).cell_at(time)];
-        let tunnels: Vec<_> = problem
-            .case()
-            .system
-            .tunnels
-            .iter()
-            .cloned()
-            .map(Arc::new)
-            .collect();
         // One open position per control interval for a continuous gate.
         let selected = |e: usize, j: usize| {
             &problem.data.operating.tunnels[e][j].positions[self.controls.gate_position[e][j]]
         };
-        let count = (0..tunnels.len())
+        let count = (0..topology.tunnel_nodes.len())
             .flat_map(|e| (0..self.nc).map(move |j| (e, j)))
             .filter(|&(e, j)| selected(e, j).continuous())
             .count();
@@ -1036,60 +951,44 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let j = mesh.interval[t];
                 let interval = &problem.data.operating.tunnels[e][j];
                 let law = &interval.positions[self.controls.gate_position[e][j]];
-                let guess = if law.opening > 0. {
-                    TunnelLaw::new(problem, e, law.opening)
-                        .discharge(initial_head[source], initial_head[target])
-                } else {
-                    0.
-                };
-                let capacity = if law.opening == 0. {
-                    0.
-                } else {
-                    interval.capacity / scale
-                };
-                let lower = if topology.tunnel_outfalls[e].is_some() {
-                    0.
-                } else {
-                    -capacity
-                };
-                m.set_bounds(tunnel_flow, lower, capacity)?;
-                let guess = self
-                    .start
-                    .map_or(guess / scale, |p| p.tunnel_flow[e][t] / scale);
-                m.set_initial(tunnel_flow, guess.clamp(lower, capacity))?;
-                if law.opening > 0.
-                    && let Some(passage) = &topology.passages[e]
-                {
-                    let opening = self.x.gate[e][j].map_or_else(
-                        || LinearForm {
-                            constant: law.opening,
-                            ..Default::default()
-                        },
-                        |b| LinearForm::variable(var_index(b), 1.),
-                    );
-                    self.laws.push(Equation::passage_pressure(
-                        nlp::linear_form(m, head_at(source, mesh.grid[t]))?,
-                        nlp::linear_form(m, head_at(target, mesh.grid[t]))?,
-                        LinearForm::variable(var_index(tunnel_flow), scale),
-                        opening,
-                        passage.clone(),
-                    ));
-                } else if let Some(b) = self.x.gate[e][j] {
-                    let difference = head_at(source, mesh.grid[t]) - head_at(target, mesh.grid[t]);
-                    self.laws.push(Equation::gate_pressure(
-                        nlp::linear_form(m, difference)?,
-                        LinearForm::variable(var_index(tunnel_flow), scale),
-                        LinearForm::variable(var_index(b), 1.),
-                        tunnels[e].loss_factor,
-                    ));
-                } else if law.opening > 0. {
-                    let difference = head_at(source, mesh.grid[t]) - head_at(target, mesh.grid[t]);
-                    self.laws.push(Equation::tunnel_pressure(
-                        nlp::linear_form(m, difference)?,
-                        LinearForm::variable(var_index(tunnel_flow), scale),
-                        law.resistance,
-                    ));
+                let limits = interval.flow(law);
+                let (mut lower, upper) = (limits.min / scale, limits.max / scale);
+                let falls = topology.passages[e].as_ref().filter(|p| p.falls());
+                if let Some(passage) = falls {
+                    // The discharge rises with the level. If the highest feasible
+                    // level is still dry, the slope above the crest would predict
+                    // negative spill as the level falls.
+                    let highest = problem.node_head_bounds(source, j).max;
+                    if passage.free_discharge(highest, law.range.max) == 0. {
+                        m.fix(tunnel_flow, 0.)?;
+                        continue;
+                    }
+                    // The law implies this bound, which would be degenerate at the
+                    // crest.
+                    lower = f64::NEG_INFINITY;
                 }
+                m.set_bounds(tunnel_flow, lower, upper)?;
+                let guess = self.start.map_or_else(
+                    || {
+                        TunnelLaw::new(problem, e, law.opening).map_or(0., |law| {
+                            law.discharge(initial_head[source], initial_head[target])
+                        })
+                    },
+                    |p| p.tunnel_flow[e][t],
+                );
+                m.set_initial(
+                    tunnel_flow,
+                    (guess / scale).clamp(limits.min / scale, upper),
+                )?;
+                let head = |node: usize| nlp::linear_form(m, head_at(node, mesh.grid[t]));
+                self.laws.extend(Equation::tunnel(
+                    problem,
+                    e,
+                    law,
+                    [head(source)?, head(target)?],
+                    LinearForm::variable(var_index(tunnel_flow), scale),
+                    self.x.gate[e][j].map(|b| LinearForm::variable(var_index(b), 1.)),
+                ));
             }
         }
         Ok(())
@@ -1600,7 +1499,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 tunnel_flow,
                 junction_head,
                 river_withdrawal,
-                river_opening: ids(&x.opening),
                 tunnel_opening: x
                     .gate
                     .iter()

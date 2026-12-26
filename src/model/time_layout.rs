@@ -249,7 +249,6 @@ impl ScheduleTime {
             (&s.tunnel_flow, &self.tunnels, false),
             (&s.tunnel_opening, &self.tunnels, false),
             (&s.river_withdrawal, &self.river_withdrawal, false),
-            (&s.river_opening, &self.river_withdrawal, false),
             (&s.river_release, &self.river_arrival, false),
             (&s.river_arrival_volume, &self.river_arrival, false),
             (&s.river_storage, &self.river_arrival, true),

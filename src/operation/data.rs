@@ -73,6 +73,8 @@ pub(crate) struct HeadLimit {
 #[derive(Clone, Copy)]
 pub(crate) struct TunnelPosition {
     pub opening: f64,
+    /// Whether water can pass.
+    pub open: bool,
     pub resistance: f64,
     pub range: Bounds,
     /// Largest resistance over `range`. Infinite for a passage.
@@ -143,6 +145,18 @@ impl GateLaw {
 }
 
 impl TunnelInterval {
+    /// Range of the flow at one position.
+    pub fn flow(&self, position: &TunnelPosition) -> Bounds {
+        let capacity = if position.open { self.capacity } else { 0. };
+        Bounds::new(if self.one_way { 0. } else { -capacity }, capacity)
+    }
+    /// Range of the flow at every position.
+    pub fn flows(&self) -> Bounds {
+        Bounds::new(
+            if self.one_way { 0. } else { -self.capacity },
+            self.capacity,
+        )
+    }
     /// The selectable position that admits `opening`, if any.
     pub fn position_of(&self, opening: f64) -> Option<usize> {
         self.positions.iter().position(|p| p.contains(opening))
@@ -151,6 +165,8 @@ impl TunnelInterval {
 #[derive(Clone)]
 pub(crate) struct TunnelInterval {
     pub capacity: f64,
+    /// Whether water enters a river, from which it does not return.
+    pub one_way: bool,
     pub positions: Vec<TunnelPosition>,
 }
 #[derive(Clone, Copy)]
@@ -196,8 +212,6 @@ pub(crate) struct OperatingData {
     pub river_inflow: Vec<Vec<f64>>,
     /// States of the rivers that have a smallest flow.
     pub river_states: Vec<Option<RiverStates>>,
-    /// Range of the opening of the passage into each river, 1 without a gate.
-    pub river_opening: Vec<Vec<Bounds>>,
 }
 
 impl OperatingData {
@@ -714,13 +728,6 @@ impl OperatingData {
                 _ => None,
             })
             .collect();
-        let gate = |part: Part| {
-            Narrowing::new(
-                &limits,
-                Measure::Value,
-                move |m| matches!(m, Measured::Opening(p) if *p == part),
-            )
-        };
         // Range at every moment of the flow in one tunnel or into one river.
         let flow_at_all_times = |part: Part, time: f64| {
             limits
@@ -734,7 +741,8 @@ impl OperatingData {
 
         let mut tunnels = Vec::new();
         for (e, tunnel) in system.tunnels.iter().enumerate() {
-            let gate = gate(Part::Tunnel(e));
+            let opening = |m: &Measured| matches!(m, Measured::Opening(tunnel) if *tunnel == e);
+            let gate = Narrowing::new(&limits, Measure::Value, opening);
             let invalid = |message: &str| Error::Input(format!("{}: {message}", tunnel.name));
             if tunnel.gate.is_none() && !gate.is_empty() {
                 return Err(invalid("a limit on the opening needs a gate"));
@@ -769,6 +777,7 @@ impl OperatingData {
                     }
                     positions.push(TunnelPosition {
                         opening: range.max,
+                        open: range.max > 0.,
                         resistance: resistance(range.max),
                         range,
                         resistance_max,
@@ -787,36 +796,38 @@ impl OperatingData {
                     // over all levels; near its sill it has no greatest.
                     let law = topology.passages[e].as_ref().expect("a prepared passage");
                     let highest = highest_head(case, topology.tunnel_nodes[e]);
-                    for position in positions.iter_mut().filter(|p| p.opening > 0.) {
-                        position.resistance = law.law(position.range.max).least_loss(highest);
-                        position.resistance_max = f64::INFINITY;
+                    for position in &mut positions {
+                        position.open = law.conducts(position.opening);
+                        if position.open {
+                            position.resistance_max = f64::INFINITY;
+                        }
+                        // The levels at the two ends of a free fall are not linked.
+                        if position.open && !law.falls() {
+                            position.resistance = law.law(position.opening).least_loss(highest);
+                        }
                     }
                 }
                 intervals.push(TunnelInterval {
                     capacity: tunnel.capacity.min(flow.min.abs().max(flow.max.abs())),
+                    one_way: topology.tunnel_outfalls[e].is_some(),
                     positions,
                 });
             }
             tunnels.push(intervals);
         }
 
-        let mut river_opening = Vec::new();
         let mut river_capacity = Vec::new();
         let mut river_inflow = Vec::new();
         let mut river_states = Vec::new();
         for (r, river) in system.rivers.iter().enumerate() {
-            let gate = gate(Part::River(r));
             let invalid = |message: &str| Error::Input(format!("{}: {message}", river.name));
             let prior = river.history.previous(hours)?.map(|p| Previous {
                 mean: p.mean.max(0.),
                 ..p
             });
             river_states.push(RiverStates::new(river, prior, &limits, r, grid)?);
-            if river.gate.is_none() && !gate.is_empty() {
-                return Err(invalid("a limit on the opening needs a gate"));
-            }
             let inflow = river.inflow.intervals(&river.name, grid, nonnegative)?;
-            let (mut capacity, mut openings) = (Vec::new(), Vec::new());
+            let mut capacity = Vec::new();
             for (t, &time) in grid[..nt].iter().enumerate() {
                 let limited = flow_at_all_times(Part::River(r), time);
                 let greatest = river.capacity.min(limited.max);
@@ -825,17 +836,8 @@ impl OperatingData {
                         "the capacity must admit its inflow and its least flow",
                     ));
                 }
-                let mut opening = intersect(river.opening_range(), gate.range(time));
-                if let Some(value) = gate.prescribed(time)? {
-                    opening = intersect(opening, Bounds::new(value, value));
-                }
-                if opening.min > opening.max {
-                    return Err(invalid("limits leave no permitted opening"));
-                }
                 capacity.push(greatest);
-                openings.push(opening);
             }
-            river_opening.push(openings);
             river_capacity.push(capacity);
             river_inflow.push(inflow);
         }
@@ -860,7 +862,6 @@ impl OperatingData {
             river_capacity,
             river_inflow,
             river_states,
-            river_opening,
         })
     }
 }

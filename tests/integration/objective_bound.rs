@@ -43,7 +43,6 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
         commitment: vec![vec![false]],
         unit_flow: vec![vec![0.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let schedule = problem.reconstruct(&controls).unwrap();
@@ -155,7 +154,6 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
         commitment: vec![vec![true]],
         unit_flow: vec![vec![5.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.]],
     };
     let schedule = problem.reconstruct(&controls).unwrap();
@@ -241,7 +239,6 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
             commitment: vec![vec![true]],
             unit_flow: vec![vec![10.]],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: vec![],
         })
         .unwrap();
@@ -414,7 +411,6 @@ fn parallel_penstocks_enclose_the_analytic_optimum() {
             commitment: vec![vec![true]; 2],
             unit_flow: vec![vec![4.], vec![8.]],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: vec![vec![1.]; 3],
         })
         .unwrap();
@@ -500,7 +496,6 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
             commitment: vec![vec![true]],
             unit_flow: vec![vec![10.]],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: vec![vec![1.]; 2],
         })
         .unwrap();
@@ -547,7 +542,6 @@ fn stored_energy_bounds_partial_load_over_unequal_steps() {
             commitment: vec![vec![true; 2]],
             unit_flow: vec![vec![5.; 2]],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: vec![],
         })
         .unwrap();
@@ -758,7 +752,6 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
             commitment: vec![vec![false], vec![true]],
             unit_flow: vec![vec![0.], vec![5.]],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: vec![],
         })
         .unwrap();
@@ -1086,7 +1079,6 @@ fn a_better_plan_may_need_finer_steps_than_the_known_one() {
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
     let idle = problem.reconstruct(&idle).unwrap();

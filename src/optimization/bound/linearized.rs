@@ -409,7 +409,6 @@ impl<'p> LocalLaws<'p> {
         let (a, b) = self.problem.data.topology.tunnel_nodes[e];
         let h = [head[a][t], head[b][t]];
         let (reference, slopes) = match &law.law {
-            TunnelLaw::Resistance(_) => (h[0] - h[1], [1., -1.]),
             TunnelLaw::Passage(passage) => {
                 let drive = |h: [f64; 2]| {
                     let q = passage.discharge(h[0], h[1]);
@@ -425,6 +424,7 @@ impl<'p> LocalLaws<'p> {
                 };
                 (drive(h), [slope(0), slope(1)])
             }
+            _ => (h[0] - h[1], [1., -1.]),
         };
         let mut drive = Drive {
             reference,

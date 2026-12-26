@@ -11,6 +11,8 @@ pub(crate) struct Topology {
     pub plant_units: Vec<Vec<usize>>,
     pub exclusions: Vec<Vec<Vec<usize>>>,
     pub incidence: Vec<Vec<(usize, f64)>>,
+    /// Source and target. A tunnel that ends in a river meets no level there:
+    /// its target is then the source, and its law ignores it.
     pub tunnel_nodes: Vec<(usize, usize)>,
     pub tunnel_outfalls: Vec<Option<usize>>,
     pub passages: Vec<Option<std::sync::Arc<PreparedPassage>>>,
@@ -20,8 +22,6 @@ pub(crate) struct Topology {
     pub outlets: Vec<Option<std::sync::Arc<PreparedPassage>>>,
     /// The reservoir from which a river starts. None after a river junction.
     pub river_sources: Vec<Option<usize>>,
-    /// Free outfalls from reservoirs into rivers, by river.
-    pub river_passages: Vec<Option<std::sync::Arc<PreparedPassage>>>,
 }
 
 impl ScheduleCase {
@@ -266,14 +266,19 @@ impl ScheduleCase {
                     tunnel.name
                 )));
             }
+            let river = |name: &str| s.rivers.iter().position(|r| r.name == name);
+            // Water falls into a target that is no node but a river.
+            let node = nodes.get(tunnel.target.as_str()).copied();
+            let fall = river(&tunnel.target).filter(|_| node.is_none());
             if let Some(gate) = &tunnel.gate {
                 gate.validate(&tunnel.name, self.grid[0])?;
                 // Shut is a state without a pressure law, not the end of a range.
-                if gate
-                    .openings
-                    .iter()
-                    .map(|o| o.range())
-                    .any(|r| r.min == 0. && r.max > 0.)
+                if fall.is_none()
+                    && gate
+                        .openings
+                        .iter()
+                        .map(|o| o.range())
+                        .any(|r| r.min == 0. && r.max > 0.)
                 {
                     return Err(Error::Input(format!(
                         "{}: list the shut gate, 0, apart from a range that starts above 0",
@@ -292,9 +297,10 @@ impl ScheduleCase {
                     .validate()
                     .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
                 let measured = passage.measured_flows();
-                if measured.min > -tunnel.capacity || measured.max < tunnel.capacity {
+                let least = if fall.is_some() { 0. } else { -tunnel.capacity };
+                if measured.min > least || measured.max < tunnel.capacity {
                     return Err(Error::Input(format!(
-                        "{}: measured losses must cover the capacity in both directions",
+                        "{}: measured losses must cover the capacity in every direction of flow",
                         tunnel.name
                     )));
                 }
@@ -302,10 +308,13 @@ impl ScheduleCase {
             let source = *nodes
                 .get(tunnel.source.as_str())
                 .ok_or_else(|| Error::Input(format!("{}: unknown source", tunnel.name)))?;
-            let target = *nodes
-                .get(tunnel.target.as_str())
+            let target = node
+                .or(fall.map(|_| source))
                 .ok_or_else(|| Error::Input(format!("{}: unknown target", tunnel.name)))?;
-            if source == target {
+            if fall.is_some() {
+                s.validate_fall(tunnel)
+                    .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
+            } else if source == target {
                 return Err(Error::Input(format!(
                     "{}: identical tunnel endpoints",
                     tunnel.name
@@ -315,14 +324,12 @@ impl ScheduleCase {
                 .discharge_river
                 .as_ref()
                 .map(|name| {
-                    s.rivers
-                        .iter()
-                        .position(|r| &r.name == name)
-                        .ok_or_else(|| {
-                            Error::Input(format!("{}: unknown discharge river {name}", tunnel.name))
-                        })
+                    river(name).ok_or_else(|| {
+                        Error::Input(format!("{}: unknown discharge river {name}", tunnel.name))
+                    })
                 })
-                .transpose()?;
+                .transpose()?
+                .or(fall);
             tunnel_outfalls.push(outfall);
             for (node, sign) in [(source, -1.), (target, 1.)] {
                 if sign > 0. && outfall.is_some() {
@@ -377,27 +384,24 @@ impl ScheduleCase {
             plant_units,
             exclusions,
             incidence,
-            tunnel_nodes,
-            tunnel_outfalls,
-            passages: s
-                .tunnels
-                .iter()
-                .map(|t| {
-                    let passage = t.passage.as_ref()?;
-                    let prepared = PreparedPassage::new(passage);
+            passages: (s.tunnels.iter().zip(&tunnel_nodes))
+                .map(|(tunnel, (a, b))| {
+                    let passage = tunnel.passage.as_ref()?;
+                    let prepared = if a == b {
+                        PreparedPassage::outfall(passage)
+                    } else {
+                        PreparedPassage::new(passage)
+                    };
                     Some(std::sync::Arc::new(prepared))
                 })
                 .collect(),
+            tunnel_nodes,
+            tunnel_outfalls,
             river_sources: s
                 .rivers
                 .iter()
                 .map(|river| s.reservoirs.iter().position(|r| r.name == river.source))
                 .collect(),
-            river_passages: s
-                .rivers
-                .iter()
-                .map(|r| r.outfall(s, self.grid[0]))
-                .collect::<Result<_, _>>()?,
             tunnel_incidence,
             unit_outfalls,
             outlets,
@@ -405,62 +409,36 @@ impl ScheduleCase {
     }
 }
 
-impl super::River {
-    /// Openings of the gate, which is fully open if there is none.
-    pub(crate) fn opening_range(&self) -> Bounds {
-        self.gate
-            .as_ref()
-            .map_or(Bounds::new(1., 1.), |gate| gate.openings[0].range())
-    }
-
-    /// The passage through which the source reservoir releases into this reach.
-    fn outfall(
-        &self,
-        system: &super::HydroSystem,
-        start: f64,
-    ) -> Result<Option<std::sync::Arc<PreparedPassage>>, Error> {
-        let bad = |message: &str| Error::Input(format!("{}: {message}", self.name));
-        if let Some(gate) = &self.gate {
-            gate.validate(&self.name, start)?;
-            if !self.passage.as_ref().is_some_and(crate::Passage::has_gate) {
-                return Err(bad("only a passage with a movable element has a gate"));
-            }
-            if gate.openings.len() != 1 || gate.adjustment_cost != 0. {
-                return Err(bad(
-                    "the gate of a river needs one opening or one range, without a cost",
-                ));
-            }
+impl super::HydroSystem {
+    /// Check a tunnel from which water falls freely into a river.
+    fn validate_fall(&self, tunnel: &super::Tunnel) -> Result<(), &'static str> {
+        let passage =
+            (tunnel.passage.as_ref()).ok_or("a tunnel that ends in a river needs a passage")?;
+        if tunnel.discharge_river.is_some() {
+            return Err("a tunnel that ends in a river discharges there");
         }
-        let source = system.reservoirs.iter().find(|r| r.name == self.source);
-        let Some(source) = source else {
-            if self.passage.is_some() {
-                return Err(bad("a passage into a river needs a reservoir as source"));
-            }
-            return Ok(None);
-        };
-        let Some(passage) = &self.passage else {
-            return Ok(None);
-        };
-        passage
-            .validate()
-            .and_then(|()| passage.validate_outfall())
-            .and_then(|()| passage.validate_openings(self.opening_range()))
-            .map_err(bad)?;
-        let level = |v: f64| source.level.trial_level(v);
-        if let Some(range) = passage.rated_levels()
-            && !(range.contains(level(source.storage.min))
-                && range.contains(level(source.storage.max)))
+        passage.validate_outfall()?;
+        let source = self.reservoirs.iter().find(|r| r.name == tunnel.source);
+        let levels = source.map(|r| {
+            let level = |v| r.level.trial_level(v);
+            Bounds::new(level(r.storage.min), level(r.storage.max))
+        });
+        let junction = self.junctions.iter().find(|j| j.name == tunnel.source);
+        let levels = levels.or(junction.map(|j| j.head));
+        if let (Some(range), Some(levels)) = (passage.rated_levels(), levels)
+            && !(range.contains(levels.min) && range.contains(levels.max))
         {
-            return Err(bad("every rating must cover the reservoir levels"));
+            return Err("every rating must cover the levels of the source");
         }
-        if passage.measured_flows().max < self.capacity {
-            return Err(bad("measured losses must cover the capacity"));
-        }
-        Ok(Some(std::sync::Arc::new(PreparedPassage::outfall(passage))))
+        Ok(())
     }
 }
 
 impl Topology {
+    /// Whether water falls freely from the end of tunnel `e` into a river.
+    pub fn falls(&self, e: usize) -> bool {
+        self.passages[e].as_ref().is_some_and(|p| p.falls())
+    }
     /// Water level behind the machines of a plant, for its total discharge and
     /// the level of its target.
     pub fn outlet_level<D: crate::hydraulics::passage::Number>(

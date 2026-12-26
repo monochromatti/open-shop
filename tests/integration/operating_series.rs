@@ -198,9 +198,7 @@ fn river_inflows_follow_their_original_release_intervals() {
     c.system.units.clear();
     c.system.plants.clear();
     c.system.rivers.push(River {
-        passage: None,
         minimum_flow: 0.,
-        gate: None,
         switching: Default::default(),
         name: "River".into(),
         source: "Natural".into(),

@@ -262,7 +262,9 @@ pub struct Tunnel {
     pub target: String,
     pub capacity: f64,
     pub loss_factor: f64,
-    /// Forward water destination; target remains the pressure reference.
+    /// The river that the water enters, while `target` states the level that it
+    /// meets. A tunnel whose `target` is itself a river falls freely into it
+    /// from the last element of its passage.
     #[serde(default)]
     pub discharge_river: Option<String>,
     /// Without a gate the tunnel is fully open. Without a passage a gate
@@ -596,16 +598,9 @@ pub struct HydroSystem {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct River {
-    /// What water passes on its way from the source reservoir into the reach,
-    /// where it falls freely. Its discharge follows from the reservoir level
-    /// and the opening of its gate, if it has one. Without a passage the
-    /// withdrawal from the reservoir, m³/s, is itself a decision.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub passage: Option<crate::Passage>,
-    /// Gate of the passage. Without it, the passage is fully open.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate: Option<crate::Gate>,
     pub name: String,
+    /// The reservoir or river junction where the river starts. From a reservoir
+    /// the river draws a commanded flow, m³/s.
     pub source: String,
     pub target: String,
     pub capacity: f64,

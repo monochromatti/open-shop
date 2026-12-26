@@ -6,7 +6,6 @@ use super::{
     curves,
     gates::{Gates, Position},
 };
-use crate::hydraulics::passage::PreparedPassage;
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Bounds, Controls, Error, Plant, PreparedProblem, Tunnel, Unit,
@@ -121,6 +120,56 @@ impl<'m> Master<'m> {
         }
     }
 
+    fn throttles(
+        &self,
+        problem: &PreparedProblem<'_>,
+        gates: &Gates<'_>,
+        energy_scale: f64,
+    ) -> Vec<Throttle> {
+        let mut result = Vec::new();
+        for (e, steps) in gates.branches.iter().enumerate() {
+            let law = GateLaw::new(problem, e);
+            let source = problem.data.topology.tunnel_nodes[e].0;
+            let falls = problem.data.topology.falls(e);
+            for (j, cell) in problem.mesh.cells.iter().enumerate() {
+                for branch in &steps[cell.start] {
+                    let lake = problem
+                        .case()
+                        .system
+                        .reservoirs
+                        .get(source)
+                        .filter(|_| falls);
+                    let ends = if let Some(lake) = lake {
+                        let storage = self.storage[[source, cell.start]].var_id().unwrap();
+                        Some(Ends::Level(storage, lake.storage, lake.level.clone()))
+                    } else {
+                        let energy = branch.loss.zip(branch.entering);
+                        energy.map(|(loss, (total, entering, datum))| {
+                            Ends::Energy(loss, total, entering, datum)
+                        })
+                    };
+                    let p = gates.positions[e][j][branch.position].range;
+                    if let (Some(flow), Some(ends)) = (branch.flow.var_id(), ends)
+                        && p.min < p.max
+                    {
+                        result.push(Throttle {
+                            tunnel: e,
+                            interval: j,
+                            position: branch.position,
+                            flow,
+                            ends,
+                            law: law.clone(),
+                            range: p,
+                            flow_scale: self.flow_scale,
+                            energy_scale,
+                        });
+                    }
+                }
+            }
+        }
+        result
+    }
+
     /// The columns that hold commands, detached from the model. With
     /// `interchange`, equal units are decided together.
     pub(super) fn command_columns(
@@ -167,7 +216,6 @@ impl<'m> Master<'m> {
                 .outlets
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| system.rivers[**r].passage.is_none())
                 .flat_map(|(k, &r)| {
                     (0..nc).filter_map(move |j| {
                         let net = operating.greatest_withdrawal(r, j);
@@ -178,43 +226,10 @@ impl<'m> Master<'m> {
                     })
                 })
                 .collect(),
-            opening: operating.river_opening.clone(),
             flow_scale: self.flow_scale,
-            outlets: problem
-                .routing
-                .outlets
-                .iter()
-                .enumerate()
-                .filter_map(|(k, &r)| {
-                    system.rivers[r]
-                        .passage
-                        .as_ref()?
-                        .has_gate()
-                        .then_some(())?;
-                    let passage = problem.data.topology.river_passages[r].as_ref()?;
-                    let source = problem.data.topology.river_sources[r].unwrap();
-                    Some(Outlet {
-                        river: r,
-                        passage: std::sync::Arc::clone(passage),
-                        level: system.reservoirs[source].level.clone(),
-                        storage: system.reservoirs[source].storage,
-                        steps: mesh
-                            .cells
-                            .iter()
-                            .map(|cell| {
-                                let t = cell.start;
-                                (
-                                    id(self.withdrawal[[k, t]].into()),
-                                    id(self.storage[[source, t]].into()),
-                                )
-                            })
-                            .collect(),
-                        flow_scale: self.flow_scale,
-                    })
-                })
-                .collect(),
+            rivers: system.rivers.len(),
             positions: gates.positions.clone(),
-            throttles: throttles(problem, gates, self.flow_scale, energy_scale),
+            throttles: self.throttles(problem, gates, energy_scale),
             river_on: river_on
                 .iter()
                 .map(|row| row.iter().map(|&e| id(e)).collect())
@@ -265,11 +280,9 @@ pub(super) struct CommandColumns {
     range: Vec<Vec<Bounds>>,
     /// River, interval, column and greatest value of a commanded withdrawal.
     release: Vec<(usize, usize, VarId, f64)>,
-    /// Range of the opening of the passage into each river.
-    opening: Vec<Vec<Bounds>>,
     /// Discharge per unit of a withdrawal column, m³/s.
     flow_scale: f64,
-    outlets: Vec<Outlet>,
+    rivers: usize,
     /// Tunnel, interval, gate position.
     positions: Vec<Vec<Vec<Position>>>,
     throttles: Vec<Throttle>,
@@ -309,52 +322,24 @@ fn spread(branches: &[Vec<usize>]) -> Vec<usize> {
         .collect()
 }
 
-/// A gated outlet whose discharge depends on the reservoir level.
+/// Where the heads at the ends of an adjustable gate are found.
 #[derive(Clone)]
-struct Outlet {
-    river: usize,
-    passage: std::sync::Arc<PreparedPassage>,
-    level: crate::StorageCurve,
-    storage: Bounds,
-    /// Withdrawal and storage columns at the start of each interval.
-    steps: Vec<(VarId, VarId)>,
-    flow_scale: f64,
+enum Ends {
+    /// Lost energy flux, flow of all positions, and its energy flux at the
+    /// source above a datum.
+    Energy(VarId, VarId, VarId, f64),
+    /// Storage of the reservoir from which water falls freely.
+    Level(VarId, Bounds, crate::StorageCurve),
 }
 
-impl Outlet {
-    /// Opening that releases the discharge of the master at its level. Every
-    /// law increases with the opening, so bisection encloses it.
-    fn opening(&self, j: usize, gate: Bounds, x: impl Fn(VarId) -> f64) -> f64 {
-        let (withdrawal, storage) = self.steps[j];
-        let target = x(withdrawal) * self.flow_scale;
-        let volume = self.storage.min + x(storage) * (self.storage.max - self.storage.min);
-        let head = self.level.trial_level(volume);
-        let flow = |a| self.passage.free_discharge(head, a);
-        let (mut low, mut high) = (gate.min, gate.max);
-        for _ in 0..40 {
-            let middle = 0.5 * (low + high);
-            if flow(middle) < target {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        0.5 * (low + high)
-    }
-}
-
-/// An adjustable tunnel gate. Its opening follows from discharge and loss.
+/// An adjustable tunnel gate. Its opening follows from discharge and heads.
 #[derive(Clone)]
 struct Throttle {
     tunnel: usize,
     interval: usize,
     position: usize,
     flow: VarId,
-    loss: VarId,
-    /// Flow of all positions, and its energy flux at the source above `datum`.
-    total: VarId,
-    entering: VarId,
-    datum: f64,
+    ends: Ends,
     law: GateLaw,
     range: Bounds,
     flow_scale: f64,
@@ -364,53 +349,25 @@ struct Throttle {
 impl Throttle {
     fn opening(&self, x: impl Fn(VarId) -> f64) -> f64 {
         let flow = x(self.flow) * self.flow_scale;
-        let total = x(self.total) * self.flow_scale;
-        // Without discharge any opening holds.
-        if flow.abs().min(total.abs()) < PHYSICAL * self.flow_scale {
-            return self.range.max;
-        }
-        // The energy Q (h_a − datum) enters, of which Q (h_a − h_b) is lost.
-        let source = self.datum + x(self.entering) * self.energy_scale / total;
-        let target = source - x(self.loss) * self.energy_scale / flow;
+        let (source, target) = match &self.ends {
+            &Ends::Energy(loss, total, entering, datum) => {
+                let total = x(total) * self.flow_scale;
+                // Without discharge any opening holds.
+                if flow.abs().min(total.abs()) < PHYSICAL * self.flow_scale {
+                    return self.range.max;
+                }
+                // The energy Q (h_a − datum) enters, of which Q (h_a − h_b) is lost.
+                let source = datum + x(entering) * self.energy_scale / total;
+                (source, source - x(loss) * self.energy_scale / flow)
+            }
+            Ends::Level(storage, range, level) => {
+                let volume = range.min + x(*storage) * (range.max - range.min);
+                let level = level.trial_level(volume);
+                (level, level)
+            }
+        };
         self.law.opening(self.range, source, target, flow)
     }
-}
-
-fn throttles(
-    problem: &PreparedProblem<'_>,
-    gates: &Gates<'_>,
-    flow_scale: f64,
-    energy_scale: f64,
-) -> Vec<Throttle> {
-    let mut result = Vec::new();
-    for (e, steps) in gates.branches.iter().enumerate() {
-        let law = GateLaw::new(problem, e);
-        for (j, cell) in problem.mesh.cells.iter().enumerate() {
-            for branch in &steps[cell.start] {
-                let p = gates.positions[e][j][branch.position].range;
-                if let (Some(flow), Some(loss), Some((total, entering, datum))) =
-                    (branch.flow.var_id(), branch.loss, branch.entering)
-                    && p.min < p.max
-                {
-                    result.push(Throttle {
-                        tunnel: e,
-                        interval: j,
-                        position: branch.position,
-                        flow,
-                        loss,
-                        total,
-                        entering,
-                        datum,
-                        law: law.clone(),
-                        range: p,
-                        flow_scale,
-                        energy_scale,
-                    });
-                }
-            }
-        }
-    }
-    result
 }
 
 impl CommandColumns {
@@ -500,20 +457,9 @@ impl CommandColumns {
                 }
             }
         }
-        let mut river_opening: Vec<Vec<f64>> = self
-            .opening
-            .iter()
-            .map(|row| row.iter().map(|b| b.min).collect())
-            .collect();
-        let mut river_withdrawal = vec![vec![0.; nc]; self.opening.len()];
+        let mut river_withdrawal = vec![vec![0.; nc]; self.rivers];
         for &(r, j, q, greatest) in &self.release {
             river_withdrawal[r][j] = (x(q) * self.flow_scale).clamp(0., greatest);
-        }
-        for outlet in &self.outlets {
-            let r = outlet.river;
-            for (j, opening) in river_opening[r].iter_mut().enumerate() {
-                *opening = outlet.opening(j, self.opening[r][j], &x);
-            }
         }
         let mut tunnel_opening: Vec<Vec<f64>> = self
             .positions
@@ -541,7 +487,6 @@ impl CommandColumns {
             commitment,
             unit_flow,
             river_withdrawal,
-            river_opening,
             tunnel_opening,
         }
     }

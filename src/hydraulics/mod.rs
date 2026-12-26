@@ -434,15 +434,7 @@ impl HydraulicStep<'_, '_> {
             };
         }
         for (k, &o) in domain.outlets.iter().enumerate() {
-            let e = routing.outlets[o];
-            let source = topology.river_sources[e].unwrap();
-            let h = w.head[source];
-            let rate = match &topology.river_passages[e] {
-                Some(passage) => {
-                    passage.free_discharge(h, D::from(self.controls.river_opening[e][j]))
-                }
-                None => D::from(self.controls.river_withdrawal[e][j]),
-            };
+            let rate = self.controls.river_withdrawal[routing.outlets[o]][j];
             f[outlet + k] =
                 (x[outlet + k] * self.scales[outlet + k] - rate) / self.rows[outlet + k];
         }
@@ -617,8 +609,8 @@ fn pressure_references(
         }
     }
     for (e, &(a, b)) in p.data.topology.tunnel_nodes.iter().enumerate() {
-        let opening = controls.tunnel_opening[e][j];
-        if opening > 0. && TunnelLaw::new(p, e, opening).depends_on_elevation() {
+        let law = TunnelLaw::new(p, e, controls.tunnel_opening[e][j]);
+        if law.is_some_and(|law| law.depends_on_elevation()) {
             anchored[component[a]] = true;
             anchored[component[b]] = true;
         }
@@ -732,13 +724,11 @@ impl<'a> PressureSystems<'a> {
             let pressure = &self.domains[group];
             let domain = &pressure.implicit;
             for &e in &pressure.explicit_tunnels {
-                let opening = controls.tunnel_opening[e][j];
-                if opening > 0. {
+                if let Some(law) = TunnelLaw::new(p, e, controls.tunnel_opening[e][j]) {
                     let (a, b) = p.data.topology.tunnel_nodes[e];
                     // Invert the head loss without clipping capacity or
                     // direction; operating-limit residuals test those bounds.
-                    state.tunnel_flow[e] =
-                        TunnelLaw::new(p, e, opening).discharge(state.head[a], state.head[b]);
+                    state.tunnel_flow[e] = law.discharge(state.head[a], state.head[b]);
                 }
             }
             if domain.junctions.is_empty()
@@ -831,10 +821,7 @@ fn hydraulic_step_in_domain(
     let laws: Vec<_> = domain
         .tunnels
         .iter()
-        .map(|&e| {
-            let a = controls.tunnel_opening[e][j];
-            (a > 0.).then(|| TunnelLaw::new(p, e, a))
-        })
+        .map(|&e| TunnelLaw::new(p, e, controls.tunnel_opening[e][j]))
         .collect();
     let mut x = Vec::new();
     let mut scales = Vec::new();
@@ -887,20 +874,18 @@ fn hydraulic_step_in_domain(
         });
         x.push(q / scale);
         scales.push(scale);
-        rows.push(if laws[k].is_some() { HEAD } else { scale });
+        rows.push(match &laws[k] {
+            None | Some(TunnelLaw::Fall(..)) => scale,
+            Some(_) => HEAD,
+        });
         if topology.tunnel_outfalls[e].is_some() {
             nonnegative.push(nr + nj + k);
         }
     }
     for (k, &o) in domain.outlets.iter().enumerate() {
         let e = domain.routing.outlets[o];
-        let river = &s.rivers[e];
-        let source = topology.river_sources[e].unwrap();
-        let scale = river.capacity.max(1.);
-        let q = match &topology.river_passages[e] {
-            Some(passage) => passage.free_discharge(head[source], controls.river_opening[e][j]),
-            None => controls.river_withdrawal[e][j],
-        };
+        let scale = s.rivers[e].capacity.max(1.);
+        let q = controls.river_withdrawal[e][j];
         x.push(q / scale);
         scales.push(scale);
         rows.push(scale);
@@ -1073,14 +1058,20 @@ impl PreparedProblem<'_> {
                             / accuracy.level,
                     );
                 }
+                // The timing of water that enters a river matters, not only its
+                // mean over the step.
+                let course = |fine: &[f64], coarse: f64| -> f64 {
+                    let cells = (a..b).map(|k| (fine[k] - coarse).abs() * mapping.dt[k]);
+                    cells.sum::<f64>() * 3600. / accuracy.absolute_storage
+                };
                 for &e in &domain.tunnels {
-                    d = d.max(
-                        (state.tunnel_flow[e] - columns[self.routing.columns.tunnels[e].start + t])
-                            .abs()
-                            * dt
-                            * 3600.
-                            / accuracy.absolute_storage,
-                    );
+                    let q = state.tunnel_flow[e];
+                    d = d.max(if self.data.topology.tunnel_outfalls[e].is_some() {
+                        course(&fine.tunnel_flow[e], q)
+                    } else {
+                        let mean = columns[self.routing.columns.tunnels[e].start + t];
+                        (q - mean).abs() * dt * 3600. / accuracy.absolute_storage
+                    });
                 }
                 for &g in &domain.pumps {
                     d = d.max(
@@ -1092,14 +1083,8 @@ impl PreparedProblem<'_> {
                     );
                 }
                 for &o in &domain.outlets {
-                    let e = self.routing.outlets[o];
-                    let difference: f64 = (a..b)
-                        .map(|k| {
-                            (fine.river_withdrawal[e][k] - state.river_withdrawal[o]).abs()
-                                * mapping.dt[k]
-                        })
-                        .sum();
-                    d = d.max(difference * 3600. / accuracy.absolute_storage);
+                    let row = &fine.river_withdrawal[self.routing.outlets[o]];
+                    d = d.max(course(row, state.river_withdrawal[o]));
                 }
                 row[t] = d;
             }

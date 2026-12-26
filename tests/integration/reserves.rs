@@ -130,7 +130,6 @@ fn reserve_reconstruction_uses_station_tailwater_even_for_a_nonprovider() {
         commitment: vec![vec![true], vec![true]],
         unit_flow: vec![vec![5.], vec![5.]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let problem = SchedulingProblem::new(&case).unwrap();
@@ -166,7 +165,6 @@ fn overlapping_reserves_share_response_energy_and_restart_preserves_qualificatio
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![10.; 2]],
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let full = p.reconstruct(&controls).unwrap();
@@ -221,7 +219,6 @@ fn spatial_bound_limits_reserve_by_activated_discharge() {
             commitment: vec![vec![true]],
             unit_flow: vec![vec![5.]],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: vec![],
         })
         .unwrap();

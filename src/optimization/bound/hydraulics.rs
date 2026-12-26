@@ -50,7 +50,6 @@ pub(crate) struct Network<'a, 'm> {
     pub plant_on: &'a [Vec<Expr<'m>>],
     pub reserve: Option<&'a ReserveVariables<'m>>,
     pub tunnel: &'a [Vec<Expr<'m>>],
-    pub withdrawal: &'a [Vec<Expr<'m>>],
     pub columns: &'a [Expr<'m>],
     pub zero: Expr<'m>,
     /// `commitment::head_unit`.
@@ -64,12 +63,11 @@ pub(crate) struct PressureVariables<'a, 'm> {
     pub running_unit: Vec<Vec<Expr<'m>>>,
 }
 
-/// Storage, tunnel and withdrawal rows of the master in the form the
+/// Storage and tunnel rows of the master in the form the
 /// network equations use: storage fractions and flows in m³/s.
 pub(crate) struct MasterRows<'m> {
     storage: Vec<Vec<Expr<'m>>>,
     tunnel: Vec<Vec<Expr<'m>>>,
-    withdrawal: Vec<Vec<Expr<'m>>>,
 }
 
 impl<'m> MasterRows<'m> {
@@ -90,7 +88,6 @@ impl<'m> MasterRows<'m> {
                 .map(|r| (0..=nt).map(|t| master.storage[[r, t]].into()).collect())
                 .collect(),
             tunnel: scaled(&master.tunnel, s.tunnels.len()),
-            withdrawal: scaled(&master.withdrawal, problem.routing.outlets.len()),
         }
     }
 }
@@ -114,7 +111,6 @@ impl<'a, 'm> Network<'a, 'm> {
             plant_on: &generation.operating.plant_on,
             reserve: generation.reserve.as_ref(),
             tunnel: &rows.tunnel,
-            withdrawal: &rows.withdrawal,
             columns: &master.columns,
             zero: master.zero,
             head_unit,
@@ -135,7 +131,6 @@ impl<'m> Network<'_, 'm> {
         self.constrain_storage_means(problem, model, head)?;
         let gate_cost = self.constrain_tunnels(problem, model, head, gates)?;
         self.constrain_units(problem, model, pressure)?;
-        self.constrain_rivers(problem, model, head)?;
         self.constrain_transfer(problem, model)?;
         self.constrain_operating_limits(problem, model, head, target_levels)?;
         Ok(gate_cost)
@@ -302,12 +297,15 @@ impl<'m> Network<'_, 'm> {
                 equation(model, (r * b - tunnel.loss_factor).into());
                 Ok((b.into(), r.into()))
             };
+            let falls = problem.data.topology.falls(e);
+            let mut positions = Vec::new();
             for (j, interval) in intervals.iter().enumerate() {
                 let mut open = self.zero;
                 let mut resistance = self.zero;
                 let mut opening = self.zero;
                 if let [gate] = interval.positions.as_slice() {
                     let (b, r) = gate_law(gate)?;
+                    positions.push(vec![(self.zero + 1., b)]);
                     opening = opening + b;
                     if gate.opening > 0. {
                         open = open + 1.;
@@ -315,6 +313,7 @@ impl<'m> Network<'_, 'm> {
                     }
                 } else {
                     // The master holds the choice and its interlocks.
+                    let mut choices = Vec::new();
                     for (gate, position) in interval.positions.iter().zip(&gates.positions[e][j]) {
                         let w = model.variable_handle(position.chosen.unwrap());
                         let (b, r) = gate_law(gate)?;
@@ -323,12 +322,17 @@ impl<'m> Network<'_, 'm> {
                             open = open + w;
                             resistance = resistance + w * r;
                         }
+                        choices.push((w.into(), b));
                     }
+                    positions.push(choices);
                 }
                 if let Some(previous) = previous.filter(|_| price > 0.) {
                     cost = cost + (opening - previous).abs() * price;
                 }
                 previous = Some(opening);
+                if falls {
+                    continue;
+                }
                 let scale = interval.capacity.max(1.);
                 for t in mesh.cells[j].clone() {
                     let q = self.tunnel[e][t] / scale;
@@ -351,6 +355,9 @@ impl<'m> Network<'_, 'm> {
                             - signed_square * resistance * (scale * (scale / self.head_unit)),
                     );
                 }
+            }
+            if falls {
+                self.constrain_fall(problem, model, e, head, &positions);
             }
         }
         Ok(cost)
@@ -691,60 +698,55 @@ impl<'m> Network<'_, 'm> {
         Ok(level)
     }
 
-    fn constrain_rivers(
+    /// Discharge that falls freely into a river, `Q = Σ w D(h, b)` over the
+    /// positions of the gate, each with its weight `w` and opening `b`.
+    fn constrain_fall(
         &self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
+        e: usize,
         head: &[Vec<Expr<'m>>],
-    ) -> Result<(), Error> {
-        let s = &problem.case().system;
-        let mesh = &problem.mesh;
-        let outlets = &problem.routing.outlets;
-        variable!(model, outlet_gate[k in 0..outlets.len(),j in 0..problem.case().intervals()]);
-        for (k, &r) in outlets.iter().enumerate() {
-            // The master holds a commanded withdrawal within its range.
-            let Some(passage) = &problem.data.topology.river_passages[r] else {
+        positions: &[Vec<(Expr<'m>, Expr<'m>)>],
+    ) {
+        let source = problem.data.topology.tunnel_nodes[e].0;
+        let passage = problem.data.topology.passages[e].as_ref().unwrap();
+        let scale = problem.case().system.tunnels[e].capacity.max(1.);
+        let reachable = |j| problem.node_head_bounds(source, j);
+        let widest = (0..positions.len())
+            .map(reachable)
+            .reduce(|a, b| Bounds::new(a.min.min(b.min), a.max.max(b.max)))
+            .unwrap();
+        let mut tables = std::collections::HashMap::new();
+        for (t, &j) in problem.mesh.interval.iter().enumerate() {
+            let (h, domain) = (head[source][t], reachable(j));
+            let gates = &problem.data.operating.tunnels[e][j].positions;
+            let q = self.tunnel[e][t] / scale;
+            let open = gates
+                .iter()
+                .zip(&positions[j])
+                .filter(|(gate, _)| gate.open);
+            if let Some(rating) = passage.rating() {
+                let discharge = open.fold(self.zero, |sum, (gate, &(w, b))| {
+                    let table = |c: usize| curves::table(h, domain, &rating.curves()[c], self.zero);
+                    sum + w * curves::interpolate_columns(b, gate.range, rating.levels(), table)
+                });
+                equation(model, q - discharge / scale);
                 continue;
+            }
+            let mut limit = |opening: f64, i: usize| {
+                let tables = tables
+                    .entry(opening.to_bits())
+                    .or_insert_with(|| curves::outfall_tables(passage, opening, widest));
+                curves::table(h, domain, &tables[i], self.zero) / scale
             };
-            let river = &s.rivers[r];
-            let source = problem.data.topology.river_sources[r].unwrap();
-            for j in 0..problem.case().intervals() {
-                let gate = problem.data.operating.river_opening[r][j];
-                model.set_bounds(outlet_gate[[k, j]], gate.min, gate.max)?;
+            let (mut below, mut above) = (self.zero, self.zero);
+            for (gate, &(w, _)) in open {
+                below = below + w * limit(gate.range.min, 0);
+                above = above + w * limit(gate.range.max, 1);
             }
-            let storage = s.reservoirs[source].storage;
-            let level = |v| s.reservoirs[source].level.trial_level(v);
-            let reachable = Bounds::new(level(storage.min), level(storage.max));
-            let mut tables = std::collections::HashMap::new();
-            for (t, &j) in mesh.interval.iter().enumerate() {
-                let gate = outlet_gate[[k, j]];
-                let h = head[source][t];
-                let domain = problem.node_head_bounds(source, j);
-                let opening = problem.data.operating.river_opening[r][j];
-                let Some(rating) = passage.rating() else {
-                    let q = self.withdrawal[k][t] / river.capacity.max(1.);
-                    let mut limit = |opening: f64, i: usize| {
-                        let tables = tables
-                            .entry(opening.to_bits())
-                            .or_insert_with(|| curves::outfall_tables(passage, opening, reachable));
-                        curves::table(h, domain, &tables[i], self.zero) / river.capacity.max(1.)
-                    };
-                    let (below, above) = (limit(opening.min, 0), limit(opening.max, 1));
-                    constraint!(model, q - below >= 0.);
-                    constraint!(model, q - above <= 0.);
-                    continue;
-                };
-                let discharge =
-                    curves::interpolate_columns(self.zero + gate, opening, rating.levels(), |c| {
-                        curves::table(h, domain, &rating.curves()[c], self.zero)
-                    });
-                equation(
-                    model,
-                    (self.withdrawal[k][t] - discharge) / river.capacity.max(1.),
-                );
-            }
+            constraint!(model, q - below >= 0.);
+            constraint!(model, q - above <= 0.);
         }
-        Ok(())
     }
 
     fn constrain_operating_limits(

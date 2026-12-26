@@ -81,17 +81,12 @@ impl PreparedProblem<'_> {
     /// With fixed tunnel positions, controlled withdrawals determine the
     /// remaining gate decisions by inversion of their linear law.
     pub(crate) fn gates_follow_withdrawals(&self) -> bool {
-        let operating = &self.data.operating;
-        operating
-            .tunnels
-            .iter()
-            .flatten()
-            .all(|t| t.positions.len() == 1)
-            && self
-                .routing
-                .outlets
-                .iter()
-                .all(|&r| operating.river_opening[r].iter().all(|b| b.min == b.max))
+        let tunnels = &self.data.operating.tunnels;
+        tunnels.iter().enumerate().all(|(e, row)| {
+            let driven = !self.data.topology.falls(e);
+            row.iter()
+                .all(|t| t.positions.len() == 1 && (driven || !t.positions[0].continuous()))
+        })
     }
 
     /// A water-plan search on a restricted control partition, not an objective

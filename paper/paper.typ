@@ -134,7 +134,7 @@ lower and upper bounds.
     [$P_(g t)$], [Positive production or consumption magnitude], [MW],
     [$r_(g k t)^(plus.minus), sigma_(k t)^(plus.minus)$], [Spinning allocation, group shortfall], [MW],
     [$u_(g t), U_(p t)$], [Unit and plant operating states], [${0, 1}$],
-    [$b_(e t), a_(r t)$], [Tunnel position, reservoir outlet opening], [$[0, 1]$],
+    [$b_(e t)$], [Tunnel gate position], [$[0, 1]$],
     table.hline(stroke: 0.7pt),
   ),
   kind: table,
@@ -156,8 +156,8 @@ $ F_(n t) = sum_e B_(n e)^E Q_(e t)
   + sum_r D_(n r) frac(A_(r t), kappa Delta_t)
   - sum_r S_(n r) d_(r t). $ <eq:incidence>
 
-$D_(n r)=1$ if reach $r$ delivers into node $n$, and $S_(n r)=1$ if an outlet
-at $n$ withdraws water into that reach. The other entries are zero.
+$D_(n r)=1$ if reach $r$ delivers into node $n$, and $S_(n r)=1$ if reach $r$
+draws a commanded flow from $n$. The other entries are zero.
 Dividing $A_(r t)$ by $kappa Delta_t$ converts arrival volume to flow rate.
 For a tunnel or plant outfall, $F$ includes the withdrawal from the source
 node. The outfall enters the river balance below. Its outlet head can depend
@@ -518,16 +518,16 @@ in transit.
 == Entry laws, river junctions and splits
 
 A river _reach_ is a link with a defined entry and downstream destination.
-For a reach fed by a reservoir outlet, total entry is
-$R_(r t)=n_(r t)+d_(r t)$: natural reach inflow $n$ plus reservoir withdrawal
-$d$. The withdrawal is itself a decision with $0<=d_(r t)<=C_(r t)-n_(r t)$, held over
-each operating interval, or it follows from the passage between the reservoir and
-the reach:
+For a reach that starts at a reservoir, total entry is
+$R_(r t)=n_(r t)+d_(r t)$: natural reach inflow $n$ plus a commanded withdrawal
+$d$, a decision with $0<=d_(r t)<=C_(r t)-n_(r t)$ that is held over each operating
+interval. Water can also reach a river through a tunnel that ends in it, such as a
+spillway. The level at the source alone then sets the flow:
 
-$ d_(r t) = D_r (H_("source"(r),t), a_(r t)). $ <eq:outlets>
+$ Q_(e t) = D_e (H_("source"(e),t), b_(e t)). $ <eq:outlets>
 
 Water falls freely from the last element, whose floor is $z_n$. The discharge
-$D_r (H, a)$ is therefore the flow $Q$ that solves $H = H_0 (z_n, Q, a)$ with
+$D_e (H, b)$ is therefore the flow $Q$ that solves $H = H_0 (z_n, Q, b)$ with
 @eq:passage. It is zero up to the sill and rises with the level and the opening. A
 crest of width $W$, and a rectangular orifice of area $A$ and height $e$ once its
 upper edge is under water, give
@@ -535,22 +535,21 @@ upper edge is under water, give
 $ D = mu W sqrt(2 g \/ 3) thin (H - z)^(3\/2), quad
   D = mu A sqrt(2 g (H - z - 2 e \/ 3)). $
 
-Measured ratings $D_r (dot, a_i)$ at openings $a_1<dots.c<a_m$ are piecewise linear
+Measured ratings $D_e (dot, b_i)$ at openings $b_1<dots.c<b_m$ are piecewise linear
 in level, each with its own knots, and we interpolate linearly between neighbouring
-openings. The rating at $a=0$ need not vanish: water can flow over a closed gate.
-A passage without a gate has $a=1$. Other openings satisfy their
-bounds in $[0,1]$. Ordinary reaches obey $n_(r t)<=R_(r t)<=C_(r t)$.
+openings. The rating at $b=0$ need not vanish: water can flow over a closed gate.
+A passage without a gate has $b=1$. Ordinary reaches obey $n_(r t)<=R_(r t)<=C_(r t)$.
 The reservoir loses $d=R-n$. Natural reach inflow enters the river directly
 and must not be subtracted from reservoir storage.
 
 At the sill $D$ can have an unbounded slope. The local dispatch evaluates $D$ and its
-derivatives directly, and fixes the withdrawal to zero where even the highest
+derivatives directly, and fixes the flow to zero where even the highest
 permitted level is dry. The global model uses planes above and below $D$
 (@sec:passage-bounds).
 
 A free outfall does not account for backwater. A measured rating is valid only
 where the omitted conditions are fixed or accounted for in its calibration;
-where the level below varies independently, the passage belongs in a tunnel. Directed
+where the level below varies independently, the tunnel must end at that level. Directed
 river connections must be physically applicable over the operating range.
 Transport conservation does not enforce downhill flow or a gravitational
 energy balance along a routed reach. A plant or tunnel's hydraulic outlet
@@ -1672,7 +1671,7 @@ When two affine rows have the same coefficients, they bound the same quantity.
 We intersect their allowed intervals before solving. This removes redundant
 rows without changing the feasible set~@fourer_gay_presolve.
 
-The release law at a reservoir outlet has the form
+The release law of a river below a gated opening has the form
 $R=I+alpha F(Z)$. Here $I>=0$ is natural river inflow, $alpha>=0$ is
 the opening and $F(Z)>=0$ the discharge per opening on the permitted
 head range. It already implies $R>=I$. Local dispatch therefore omits
@@ -1693,11 +1692,11 @@ grow without limit while their difference stays the same. We therefore
 intersect the limits of rows with proportional coefficients before dispatch.
 Equal limits then become one equation with one finite multiplier.
 
-An outlet can also be dry throughout an operating interval. Suppose
+An opening can also be dry throughout an operating interval. Suppose
 the maximum permitted level $Z_max$ is the spill crest and the rating
 curve is nonnegative and nondecreasing. Then $F(Z_max)=0$ implies
 $F(Z)=0$ for every feasible level, including the mean over each hydraulic
-step. We fix the withdrawal $R-I$ to zero before differentiation.
+step. We fix the discharge $R-I$ to zero before differentiation.
 Using the rising segment at the crest would predict negative spill
 for a falling level. This would create water in the linearized balance
 and distort its marginal value.
@@ -2348,7 +2347,7 @@ $ abs(Q) <= C o, quad o(H_v-H_w)=K(b)Q abs(Q) $
 combine @eq:tunnel and @eq:closed. A shut gate gives $Q=0$ and leaves the
 head difference free. For a directed outfall the discharge is nonnegative.
 An outfall that consists of one rating enters exactly. For other free outfalls we
-tabulate $D(H,a_min)$ from below and $D(H,a_max)$ from above. As $D$ increases, it
+tabulate $D(H,b_min)$ from below and $D(H,b_max)$ from above, at every gate position. As $D$ increases, it
 lies in $[D(x),D(x')]$ between neighbouring points $x<x'$ of a fine sample. The
 largest distance $e$ of such an interval from the table's chord bounds the error,
 and we shift the two tables by $-e$ and $e$. Flow-dependent river transfers use the interpolated fraction

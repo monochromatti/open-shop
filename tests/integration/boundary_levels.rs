@@ -71,7 +71,6 @@ fn controls(flow: Vec<Vec<f64>>, tunnels: usize) -> Controls {
             .collect(),
         unit_flow: flow,
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![vec![1.; 4]; tunnels],
         head_guess: None,
     }

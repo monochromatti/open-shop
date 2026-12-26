@@ -120,11 +120,7 @@ impl<'m> Gates<'m> {
             let price = tunnel.movement_cost();
             for (j, interval) in intervals.iter().enumerate() {
                 let choice = interval.positions.len() > 1;
-                let lower = if topology.tunnel_outfalls[e].is_some() {
-                    0.
-                } else {
-                    -interval.capacity
-                };
+                let rated = interval.flows();
                 let (mut total, mut open, mut opening) = (zero, zero, zero);
                 let mut row = Vec::new();
                 let mut choices = Vec::new();
@@ -163,17 +159,14 @@ impl<'m> Gates<'m> {
                     result.cost = result.cost + movement * price;
                 }
                 previous = Some(opening);
-                choices.retain(|(_, gate, _)| gate.opening > 0.);
+                choices.retain(|(_, gate, _)| gate.open);
                 for t in mesh.cells[j].clone() {
                     let discharge = master.tunnel[[e, t]];
                     let mut sum = zero;
                     let mut step = Vec::new();
                     for (position, gate, chosen) in &choices {
                         let flow = if choices.len() > 1 {
-                            column(Bounds::new(
-                                lower.min(0.) / scale,
-                                interval.capacity / scale,
-                            ))?
+                            column(Bounds::new(rated.min / scale, rated.max / scale))?
                         } else {
                             discharge.into()
                         };
@@ -181,7 +174,6 @@ impl<'m> Gates<'m> {
                             let (a, b) = (domains[t][source], domains[t][target]);
                             problem.tunnel_flow_range(e, gate, a, b, capacity)
                         };
-                        let rated = Bounds::new(lower, interval.capacity);
                         let range = discharge_range(rated);
                         if let Some(w) = *chosen {
                             // The level difference alone may drive more water

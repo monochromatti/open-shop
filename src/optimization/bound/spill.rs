@@ -153,34 +153,36 @@ fn level_error(level: &StorageCurve, range: Bounds, root: f64, straight: bool) -
 impl<'m> Network<'_, 'm> {
     pub(super) fn force_spill(&self, problem: &PreparedProblem<'_>, model: &'m Model) {
         let system = &problem.case().system;
-        for (k, &e) in problem.routing.outlets.iter().enumerate() {
-            let river = &system.rivers[e];
-            let Some(passage) = &problem.data.topology.river_passages[e] else {
+        for (e, tunnel) in system.tunnels.iter().enumerate() {
+            let topology = &problem.data.topology;
+            let r = topology.tunnel_nodes[e].0;
+            let passage = topology.passages[e].as_ref().filter(|p| p.falls());
+            let (Some(passage), true) = (passage, r < system.reservoirs.len()) else {
                 continue;
             };
-            let r = problem.data.topology.river_sources[e].unwrap();
+            let unit = tunnel.capacity.max(1.).recip();
             let level = &system.reservoirs[r].level;
             let reachable = system.reservoirs[r].storage;
             let reachable = Bounds::new(
                 level.trial_level(reachable.min),
                 level.trial_level(reachable.max),
             );
-            let gates = &problem.data.operating.river_opening[e];
+            let gates = &problem.data.operating.tunnels[e];
             let mut table = None;
             for (t, &j) in problem.mesh.interval.iter().enumerate() {
                 let range = self.storage_domain[r][t];
                 if range.max <= range.min {
                     continue;
                 }
-                let q = self.withdrawal[k][t] / river.capacity.max(1.);
-                let opening = gates[j].min;
+                let q = self.tunnel[e][t] * unit;
+                let openings = gates[j].positions.iter().map(|p| p.range.min);
+                let opening = openings.fold(1., f64::min);
                 if table.as_ref().is_none_or(|(b, _)| *b != opening) {
                     table = Some((opening, least_rating(passage, opening, reachable)));
                 }
                 let Some((_, Some(curve))) = &table else {
                     continue;
                 };
-                let unit = river.capacity.max(1.).recip();
                 let path = &problem.routing.storage_shape[r][t];
                 let straight = path.len() == 2
                     && path

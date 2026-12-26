@@ -219,12 +219,8 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
     let mut case = delayed_lake(500.);
     // The orifice approaches equilibrium at 800 m³. Its changing discharge
     // requires smaller steps upstream than in the receiving reservoir.
-    let river = &mut case.system.rivers[0];
-    river.passage = Some(Passage::new(vec![Element::reach_with_loss(
-        89.98,
-        Section::rectangle(1., 1e-3).unwrap(),
-        0.18 / 4.,
-    )]));
+    let orifice = Element::reach_with_loss(89.98, Section::rectangle(1., 1e-3).unwrap(), 0.18 / 4.);
+    crate::let_fall(&mut case, 0, vec![orifice]);
     let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&options).unwrap();
@@ -261,19 +257,14 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
 #[test]
 fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     let mut case = delayed_lake(500.);
-    let river = &mut case.system.rivers[0];
-    river.passage = Some(Passage::new(vec![Element::reach_with_loss(
-        89.98,
-        Section::rectangle(1., 1e-3).unwrap(),
-        0.18 / 4.,
-    )]));
+    let orifice = Element::reach_with_loss(89.98, Section::rectangle(1., 1e-3).unwrap(), 0.18 / 4.);
+    crate::let_fall(&mut case, 0, vec![orifice]);
     let mut spill = case.system.rivers[0].clone();
     spill.name = "LowerSpill".into();
     spill.source = "Lower".into();
     spill.target = case.system.boundaries[0].name.clone();
     spill.capacity = 100.;
     spill.water_value = 0.;
-    spill.passage = None;
     spill.transport = serde_json::from_value(json!({"kind":"fixed","delay":0.0})).unwrap();
     case.system.rivers.push(spill);
     crate::set_inflow(&mut case, "Lower", vec![0.]);
@@ -376,9 +367,8 @@ fn full_reservoir_at_spill_crest_cannot_generate_from_negative_spill() {
     let mut case = lake(100_000., &[5.], &[100.]);
     case.terminal_values.clear();
     case.system.reservoirs[0].water_value = 0.05;
-    let river = &mut case.system.rivers[0];
     let crest = TableCurve::new(vec![90., 110., 111.], vec![0., 0., 50.]).unwrap();
-    river.passage = Some(Passage::new(vec![Element::rating(crest)]));
+    crate::let_fall(&mut case, 0, vec![Element::rating(crest)]);
 
     // Storage is more valuable than generation. At full storage the
     // turbine passes the inflow at 110 m of head in both directions.
@@ -492,7 +482,6 @@ fn pricing_checks_balance_at_the_replayed_storage() {
         commitment: vec![vec![false]],
         unit_flow: vec![vec![0.]],
         river_withdrawal: vec![vec![0.]],
-        river_opening: vec![vec![1.]],
         tunnel_opening: vec![],
         reserve_capacity: None,
         head_guess: None,

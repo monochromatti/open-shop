@@ -69,7 +69,6 @@ fn reconstruct(c: &ScheduleCase, flows: [f64; 2]) -> Schedule {
         commitment: vec![vec![true]; 2],
         unit_flow: flows.iter().map(|&q| vec![q]).collect(),
         river_withdrawal: vec![],
-        river_opening: vec![],
         tunnel_opening: vec![],
     };
     let s = SchedulingProblem::new(c)

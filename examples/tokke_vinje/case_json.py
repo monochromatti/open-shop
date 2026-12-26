@@ -85,21 +85,28 @@ def schedule_case(case):
         r["name"]: f"__river_merge__{r['name']}"
         for r in case["rivers"] if r["law"] == "junction"
     }
+    tunnels = [
+        dict(name=t["name"], source=t["source"], target=t["target"],
+             capacity=t["capacity"], loss_factor=t["resistance"]) for t in case["tunnels"]
+    ]
     rivers = []
     for r in case["rivers"]:
-        law = r["law"]
+        name, law = r["name"], r["law"]
+        source = merge_nodes.get(name, r["source"])
         if law == "weir":
-            passage = [
-                dict(kind="rating", openings=[1.0], discharge=[r["discharge_curve"]])
-            ]
-        elif law in {"controlled", "junction"}:
-            passage = None
-        else:
-            raise ValueError(f"{r['name']}: unsupported discharge law {law}")
+            # Water falls over the crest into a river that starts below it.
+            tunnels.append(dict(
+                name=f"{name} crest", source=source, target=name,
+                capacity=r["capacity"], loss_factor=0.0,
+                passage=[dict(kind="rating", openings=[1.0], discharge=[r["discharge_curve"]])],
+            ))
+            source = f"Below {name} crest"
+        elif law not in {"controlled", "junction"}:
+            raise ValueError(f"{name}: unsupported discharge law {law}")
         rivers.append(dict(
-            name=r["name"], source=merge_nodes.get(r["name"], r["source"]),
+            name=name, source=source,
             target=merge_nodes.get(r["target"], r["target"]), capacity=r["capacity"],
-            inflow=r.get("inflow", 0.0), passage=passage,
+            inflow=r.get("inflow", 0.0),
             transport=dict(kind="fixed", delay=r["deterministic_delay"]),
             water_value=r["water_value"] / volume,
         ))
@@ -131,8 +138,7 @@ def schedule_case(case):
             boundaries=case["boundaries"],
             junctions=[dict(name=j["name"], head=bounds(j["hmin"], j["hmax"]))
                        for j in case["junctions"]],
-            tunnels=[dict(name=t["name"], source=t["source"], target=t["target"],
-                          capacity=t["capacity"], loss_factor=t["resistance"]) for t in case["tunnels"]],
+            tunnels=tunnels,
         ),
         grid=grid, prices=dict(times=grid[:-1], values=case["prices"]), limits=limits,
         terminal_values=terminal_values,

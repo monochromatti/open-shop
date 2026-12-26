@@ -22,7 +22,6 @@ pub(crate) struct StartingPoint {
     pub flow: Vec<Vec<f64>>,
     pub tunnel_flow: Vec<Vec<f64>>,
     pub river_withdrawal: Vec<Vec<f64>>,
-    pub river_opening: Vec<Vec<f64>>,
     /// Tunnel by operating interval.
     pub tunnel_opening: Vec<Vec<f64>>,
     pub head: Vec<Vec<f64>>,
@@ -73,9 +72,6 @@ impl StartingPoint {
             })?,
             river_withdrawal: means(&self.river_withdrawal, &outlet, &|e, t| {
                 Bounds::new(0., operating.greatest_withdrawal(e, t))
-            })?,
-            river_opening: means(&self.river_opening, &outlet, &|e, t| {
-                operating.river_opening[e][t]
             })?,
             tunnel_opening: p
                 .data
@@ -142,7 +138,6 @@ impl StartingPoint {
             flow: result.unit_flow.clone(),
             tunnel_flow: result.tunnel_flow.clone(),
             river_withdrawal: result.river_withdrawal.clone(),
-            river_opening: result.river_opening.clone(),
             tunnel_opening: physical_controls.tunnel_opening,
             head: result.head.clone(),
             reserve_capacity: physical_controls.reserve_capacity,
@@ -173,7 +168,6 @@ impl StartingPoint {
             flow: rates(&self.flow, |time, g| time.unit_flow(g))?,
             tunnel_flow: rates(&self.tunnel_flow, |time, e| time.tunnel(e))?,
             river_withdrawal: rates(&self.river_withdrawal, |time, r| time.river_withdrawal(r))?,
-            river_opening: rates(&self.river_opening, |time, r| time.river_withdrawal(r))?,
             head: rates(&self.head, |time, n| time.node(n))?,
             reserve_capacity: self.reserve_capacity.clone(),
         })
@@ -220,7 +214,6 @@ mod tests {
             commitment: vec![],
             unit_flow: vec![],
             river_withdrawal: vec![],
-            river_opening: vec![],
             tunnel_opening: opening.clone(),
         };
         let schedule = problem.reconstruct(&controls).unwrap();

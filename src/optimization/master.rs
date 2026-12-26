@@ -341,7 +341,6 @@ impl<'m> Master<'m> {
             ..
         } = self;
         let (zero, flow_scale) = (self.zero, self.flow_scale);
-        let system = &problem.case().system;
         let (topology, operating, mesh, routing) = (
             &problem.data.topology,
             &problem.data.operating,
@@ -354,29 +353,11 @@ impl<'m> Master<'m> {
             for t in 0..nt {
                 let j = mesh.interval[t];
                 let interval = &intervals[j];
-                let capacity = Bounds::new(
-                    if topology.tunnel_outfalls[e].is_some() {
-                        0.
-                    } else {
-                        -interval.capacity
-                    },
-                    interval.capacity,
+                let (source, target) = (
+                    problem.node_head_bounds(a, j),
+                    problem.node_head_bounds(b, j),
                 );
-                let source = problem.node_head_bounds(a, j);
-                let target = problem.node_head_bounds(b, j);
-                let bounds = interval
-                    .positions
-                    .iter()
-                    .map(|gate| {
-                        if gate.opening == 0. {
-                            Bounds::new(0., 0.)
-                        } else {
-                            problem.tunnel_flow_range(e, gate, source, target, capacity)
-                        }
-                    })
-                    .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |a, b| {
-                        Bounds::new(a.min.min(b.min), a.max.max(b.max))
-                    });
+                let bounds = problem.tunnel_flows(e, j, source, target, interval.flows());
                 model.set_bounds(
                     tunnel[[e, t]],
                     bounds.min / flow_scale,
@@ -387,20 +368,14 @@ impl<'m> Master<'m> {
             }
         }
         for (e, &r) in routing.outlets.iter().enumerate() {
-            let commanded = system.rivers[r].passage.is_none();
             for (t, &j) in mesh.interval.iter().enumerate() {
-                let capacity = operating.river_capacity[r][j];
-                let bounds = if commanded {
-                    // Only the controllable portion is withdrawn from storage.
-                    // A single command is held across hydraulic steps.
-                    let first = mesh.cells[j].start;
-                    if t != first {
-                        constraint!(model, withdrawal[[e, t]] == withdrawal[[e, first]]);
-                    }
-                    Bounds::new(0., operating.greatest_withdrawal(r, j))
-                } else {
-                    Bounds::new(0., capacity)
-                };
+                // Only the controllable portion is withdrawn from storage.
+                // A single command is held across hydraulic steps.
+                let first = mesh.cells[j].start;
+                if t != first {
+                    constraint!(model, withdrawal[[e, t]] == withdrawal[[e, first]]);
+                }
+                let bounds = Bounds::new(0., operating.greatest_withdrawal(r, j));
                 model.set_bounds(
                     withdrawal[[e, t]],
                     bounds.min / flow_scale,

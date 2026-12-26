@@ -341,6 +341,50 @@ impl Equation {
         }
     }
 
+    /// The law of tunnel `e` at one position of its gate, or none if no water
+    /// passes there. An adjustable gate gives its opening.
+    pub fn tunnel(
+        problem: &crate::PreparedProblem<'_>,
+        e: usize,
+        position: &crate::operation::data::TunnelPosition,
+        [source, target]: [LinearForm; 2],
+        flow: LinearForm,
+        opening: Option<LinearForm>,
+    ) -> Option<Self> {
+        if !position.open {
+            return None;
+        }
+        let tunnel = &problem.case().system.tunnels[e];
+        if let Some(passage) = &problem.data.topology.passages[e] {
+            let opening = opening.unwrap_or_else(|| LinearForm {
+                constant: position.opening,
+                ..Default::default()
+            });
+            if !passage.falls() {
+                let passage = Arc::clone(passage);
+                return Some(Self::passage_pressure(
+                    source, target, flow, opening, passage,
+                ));
+            }
+            // Q = D(H_a, b)
+            return Some(Self {
+                linear: flow.scaled(-1.),
+                terms: vec![Term {
+                    function: PhysicalFunction::Outfall(Arc::clone(passage)),
+                    inputs: [source, opening, Default::default()],
+                    weight: 1.,
+                }],
+                bounds: Bounds::new(0., 0.),
+            });
+        }
+        let mut difference = source;
+        difference.add_scaled(&target, -1.);
+        Some(match opening {
+            Some(b) => Self::gate_pressure(difference, flow, b, tunnel.loss_factor),
+            None => Self::tunnel_pressure(difference, flow, position.resistance),
+        })
+    }
+
     /// `S(H_a, Q, b) = D(H_b, Q, b)` for a passage, see `hydraulics::passage`.
     /// The opening `b` is constant at a fixed or listed position.
     pub fn passage_pressure(
