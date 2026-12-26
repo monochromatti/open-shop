@@ -649,8 +649,8 @@ fn validate(
             result.water_balance = result.water_balance.max(net.abs());
             result.operating_limits = result.operating_limits.max(violation(
                 schedule.head[node][t],
-                junction.head.min,
-                junction.head.max,
+                operating.junctions[j][mesh.interval[t]].min,
+                operating.junctions[j][mesh.interval[t]].max,
                 junction.head.max.abs().max(1.),
             ));
         }

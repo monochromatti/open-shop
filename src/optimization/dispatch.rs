@@ -797,18 +797,17 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let s = &problem.case().system;
         let topology = &problem.data.topology;
         let nr = s.reservoirs.len();
-        for (j, junction) in s.junctions.iter().enumerate() {
+        for (j, limits) in problem.data.operating.junctions.iter().enumerate() {
             let node = nr + j;
             let mesh = problem.layout.node(node);
             for t in 0..mesh.dt.len() {
                 let head = self.x.junction_head[j][t];
-                m.set_bounds(head, junction.head.min, junction.head.max)?;
+                let limits = limits[mesh.interval[t]];
+                m.set_bounds(head, limits.min, limits.max)?;
                 let guess = self
                     .start
-                    .map_or((junction.head.min + junction.head.max) / 2., |p| {
-                        p.head[node][t]
-                    });
-                m.set_initial(head, guess.clamp(junction.head.min, junction.head.max))?;
+                    .map_or((limits.min + limits.max) / 2., |p| p.head[node][t]);
+                m.set_initial(head, guess.clamp(limits.min, limits.max))?;
                 let mut net = zero;
                 for &(g, sign) in &topology.incidence[node] {
                     net = net + self.unit_flow_at(g, mesh.grid[t]) * (sign * scale.unit[g]);

@@ -274,6 +274,8 @@ pub(crate) struct OperatingData {
     pub plant_initial_flow: Vec<Option<f64>>,
     pub plant_initial_power: Vec<Option<f64>>,
     pub reservoirs: Vec<ReservoirData>,
+    /// Head limits of each junction, m.
+    pub junctions: Vec<Vec<Bounds>>,
     pub tunnels: Vec<Vec<TunnelInterval>>,
     pub river_capacity: Vec<Vec<f64>>,
     pub river_inflow: Vec<Vec<f64>>,
@@ -290,10 +292,10 @@ pub(crate) struct OperatingData {
     pub observed_flow: Vec<Vec<crate::operation::flow_requirements::FlowInterval>>,
 }
 
-/// Limits on power computed with coarser time steps, so that power on finer
-/// steps obeys `physical`. With `P_fine = P_coarse + δ`, a plan with
-/// `P_coarse = P_max` exceeds the limit by `δ`; impose `P_coarse ≤ P_max − δ`.
-/// A limit never crosses the opposite one, so prescribed power stays put.
+/// Limits on a quantity computed with coarser time steps, so that it obeys
+/// `physical` on finer steps. With `x_fine = x_coarse + δ`, a plan with
+/// `x_coarse = x_max` exceeds the limit by `δ`; impose `x_coarse ≤ x_max − δ`.
+/// A limit never crosses the opposite one, so prescribed values stay put.
 fn move_inward(limits: &mut Bounds, physical: Bounds, coarse: Bounds, fine: Bounds) {
     if fine.max > physical.max {
         let limit = physical.max - (fine.max - coarse.max);
@@ -308,9 +310,10 @@ fn move_inward(limits: &mut Bounds, physical: Bounds, coarse: Bounds, fine: Boun
 impl OperatingData {
     /// Limits for a new solve on coarser time steps, after the plan of the last
     /// one exceeded the `physical` limits on `fine` steps. Discharge is held
-    /// over each operating interval, but head depends on the time steps, and
-    /// with it power, the discharges that the efficiency tables admit and the
-    /// power that activated reserves reach. `None` if no limit moves.
+    /// over each operating interval, but storage, tunnel flow and head depend
+    /// on the time steps, and with them power, the discharges that the efficiency
+    /// tables admit and the power that activated reserves reach. `None` if no
+    /// limit moves.
     pub fn restricted(
         &self,
         physical: &Self,
@@ -319,6 +322,41 @@ impl OperatingData {
     ) -> Option<Self> {
         let mut out = self.clone();
         let mut moved = false;
+        let mut inward = |limits: &mut Bounds, physical, coarse, fine| {
+            let before = *limits;
+            move_inward(limits, physical, coarse, fine);
+            moved |= before != *limits;
+        };
+        for (r, lake) in out.reservoirs.iter_mut().enumerate() {
+            let physical = &physical.reservoirs[r];
+            let at = |ranges: &OperatingRanges, j: usize| {
+                let volume = ranges.storage[r][j];
+                Bounds::new(volume, volume)
+            };
+            for (j, limits) in lake.storage.iter_mut().enumerate() {
+                inward(limits, physical.storage[j], at(coarse, j), at(fine, j));
+            }
+            for (t, limits) in lake.interval_storage.iter_mut().enumerate() {
+                let (coarse, fine) = (coarse.interval_storage[r][t], fine.interval_storage[r][t]);
+                inward(limits, physical.interval_storage[t], coarse, fine);
+            }
+        }
+        for (j, row) in out.junctions.iter_mut().enumerate() {
+            for (t, limits) in row.iter_mut().enumerate() {
+                let (coarse, fine) = (coarse.junction_head[j][t], fine.junction_head[j][t]);
+                inward(limits, physical.junctions[j][t], coarse, fine);
+            }
+        }
+        for (e, row) in out.tunnels.iter_mut().enumerate() {
+            for (t, interval) in row.iter_mut().enumerate() {
+                let either_way = |capacity: f64| Bounds::new(-capacity, capacity);
+                let mut limits = either_way(interval.capacity);
+                let physical = either_way(physical.tunnels[e][t].capacity);
+                let (coarse, fine) = (coarse.tunnel_flow[e][t], fine.tunnel_flow[e][t]);
+                inward(&mut limits, physical, coarse, fine);
+                interval.capacity = limits.max.min(-limits.min);
+            }
+        }
         for (g, row) in out.units.iter_mut().enumerate() {
             for (t, limits) in row.iter_mut().enumerate() {
                 let before = (limits.power, limits.flow, limits.reserve_margin);
@@ -1268,6 +1306,7 @@ impl OperatingData {
             plant_initial_flow,
             plant_initial_power,
             reservoirs,
+            junctions: system.junctions.iter().map(|j| vec![j.head; nt]).collect(),
             tunnels,
             river_capacity,
             river_inflow,

@@ -1,6 +1,7 @@
 //! Tests of the public API, one module per physical topic. They share one
 //! executable because linking the native solvers for each file is slow.
 
+mod finer_steps;
 mod flow_costs;
 mod flow_requirements;
 mod gate_interlocks;
