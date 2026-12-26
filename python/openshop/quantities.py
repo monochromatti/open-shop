@@ -12,13 +12,11 @@ from __future__ import annotations
 
 import functools
 import operator
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Literal, cast, overload
 
-import polars as pl
-
-from ._data import Data, Duration, Time, scale
+from ._clock import Duration, Time
 from ._limits import (
     ConditionalLimit,
     HeadLimit,
@@ -26,6 +24,7 @@ from ._limits import (
     OperatingLimit,
     PriceableLimit,
 )
+from .inputs import Data, Known, is_data, negative
 
 type Kind = Literal["flow", "power", "storage", "level", "head", "opening", "open_gates", "running"]
 type Measure = Literal["value", "rate", "change", "range"]
@@ -95,7 +94,7 @@ class Subject:
 
     @property
     def key(self) -> tuple[Subject, tuple[int, ...]]:
-        """Equal for equal subjects. Known data, which may be a table, is told by identity."""
+        """Equal for equal subjects. Known data is told by identity."""
         return (self, tuple(id(data) for data in self.added))
 
     def __repr__(self) -> str:
@@ -157,9 +156,7 @@ class Observation[L: Limit]:
         """Prescribe a value. Two expressions are equal if they say the same."""
         if isinstance(other, Observation):
             return self._subject.key == other._subject.key
-        if isinstance(other, (int, float, Sequence, Mapping, pl.Series, pl.Expr)) or hasattr(
-            other, "__array__"
-        ):
+        if is_data(other):
             value = cast(Data, other)
             return self._limit(self._subject, value, value)
         return NotImplemented
@@ -183,7 +180,7 @@ class AtMost[L: Limit]:
 
     def __le__(self, bound: Data) -> L:
         if self._both:
-            return self._observation.between(scale(bound, -1.0), bound)
+            return self._observation.between(negative(bound), bound)
         return self._observation <= bound
 
     def __repr__(self) -> str:
@@ -297,11 +294,11 @@ class Flow(_Carried):
     def __init__(self, parts: tuple[Part, ...], added: tuple[Data, ...] = ()) -> None:
         super().__init__(Subject("flow", parts, added=added), OperatingLimit)
 
-    def __add__(self, other: Flow | float | pl.Series | pl.Expr) -> Flow:
+    def __add__(self, other: Flow | float | Known) -> Flow:
         mine = self._subject
         if isinstance(other, Flow):
             return Flow(mine.parts + other._subject.parts, mine.added + other._subject.added)
-        if isinstance(other, (int, float, pl.Series, pl.Expr)):
+        if isinstance(other, (int, float, Known)):
             return Flow(mine.parts, (*mine.added, other))
         return NotImplemented
 

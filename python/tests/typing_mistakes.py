@@ -5,10 +5,9 @@ Every line below is wrong, and `ty` must say so: an ignore comment that nothing
 needs is itself an error.
 """
 
-import polars as pl
-
 import openshop as op
 
+spot, cap = op.Input("spot"), op.Input("cap")
 lake = op.Reservoir("Lake", storage=(1, 2), level={1: 60, 2: 120})
 sea = op.Boundary("Sea", level=0)
 g1 = op.Turbine("G1", flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9)
@@ -37,7 +36,9 @@ def limits() -> None:
     limit(-20 <= station.power <= 20)  # ty: ignore[unsupported-bool-conversion]
     limit(station.power == brook.flow)  # ty: ignore[invalid-argument-type]
     limit(station.power)  # ty: ignore[invalid-argument-type]
-    limit(pl.col("least") <= brook.flow)  # ty: ignore[invalid-argument-type]
+    limit(cap <= spot)  # ty: ignore[unsupported-operator]
+    limit(station.power <= "cap")  # ty: ignore[unsupported-operator]
+    limit(station.power + cap <= 3)  # ty: ignore[unsupported-operator]
     limit(sea.level >= 0)  # ty: ignore[unsupported-operator]
 
 
@@ -49,3 +50,14 @@ def components() -> None:
     0.04 * brook.flow  # ty: ignore[unsupported-operator]
     op.State({lake.level: 100.0})  # ty: ignore[invalid-argument-type]
     op.Problem([g1], price=3.0)  # ty: ignore[invalid-argument-type]
+
+
+def forecasts() -> None:
+    op.Forecast([0, 1], {spto: 3.0})  # ty: ignore[unresolved-reference]
+    op.Forecast([0, 1], {"spot": 3.0})  # ty: ignore[invalid-argument-type]
+    op.Forecast([0, 1], {station.power: 3.0})  # ty: ignore[invalid-argument-type]
+    op.Forecast([0, 1], {spot: "3"})  # ty: ignore[invalid-argument-type]
+    op.Forecast([0, 1], {spot: 2 * cap})  # ty: ignore[invalid-argument-type]
+    op.Forecast(["2026-01-01"], {spot: 3.0})  # ty: ignore[invalid-argument-type]
+    op.State({lake.inflow: 3.0})  # ty: ignore[invalid-argument-type]
+    op.times(0, 24, every=1)  # ty: ignore[invalid-argument-type]

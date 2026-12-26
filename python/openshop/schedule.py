@@ -9,19 +9,23 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import accumulate, pairwise
+from types import MappingProxyType
 from typing import TypedDict, cast
 
-import polars as pl
-
 from . import _native
-from ._data import Clock, Duration, Json, Table, Time, seconds
+from ._clock import Clock, Duration, Time, seconds
 from ._errors import InputError, NoSolutionError
+from ._json import Json
 from ._limits import Limit
 from .components import Reservoir
+from .forecast import Forecast
+from .inputs import Known
 from .quantities import Always, At, AtMost, Between, Every, Observation, Part, Rolling, Subject
 from .state import Record, State
+from .tables import Cell, Series, Table
 
-type Readable = Observation[Limit] | AtMost[Limit]
+type Readable = Observation[Limit] | AtMost[Limit] | Known
+type Windows = Sequence[tuple[float, float]]
 
 
 @dataclass(frozen=True)
@@ -88,6 +92,18 @@ class Bound:
     """Distance from the schedule to the bound, relative to the objective."""
 
 
+@dataclass(frozen=True)
+class Outcome:
+    """What a limit observed and cost."""
+
+    cost: float
+    """Cost of what lies outside the limit."""
+    values: Series
+    """The limited quantity in each window, in the unit of the bound."""
+    deviations: Series
+    """How far each value lies outside the limit."""
+
+
 class _Outcome(TypedDict):
     name: str
     windows: list[tuple[float, float]]
@@ -128,7 +144,7 @@ class Schedule:
     """A plan and the simulation of what it does to the watercourse."""
 
     def __init__(
-        self, solution: _native.Solution, forecast: Table, limits: Mapping[Limit, str]
+        self, solution: _native.Solution, forecast: Forecast, limits: Mapping[Limit, str]
     ) -> None:
         self._solution = solution
         self._forecast = forecast
@@ -139,7 +155,7 @@ class Schedule:
 
     @property
     def _clock(self) -> Clock:
-        return self._forecast.clock
+        return self._forecast._clock
 
     @property
     def _grid(self) -> list[float]:
@@ -184,82 +200,74 @@ class Schedule:
         bound = self._summary["bound"]
         return Bound(bound["upper_bound"], bound["relative_gap"]) if bound else None
 
-    @property
-    def limits(self) -> pl.DataFrame:
-        """What each limit observed: `limit`, `start`, `end`, `value`, `deviation`.
+    @cached_property
+    def limits(self) -> Mapping[Limit, Outcome]:
+        """What each limit of the problem observed and cost.
 
-        Limits at every moment, and those on heads, ranges, openings and states, report no rows.
+        Limits at every moment, and those on heads, ranges, openings and states, have
+        no values. A limit without any period in the schedule is left out.
         """
-        subjects = {name: limit.subject for limit, name in self._limits.items()}
-        names: list[str] = []
-        starts: list[float] = []
-        ends: list[float] = []
-        values: list[float] = []
-        deviations: list[float] = []
-        for limit in self._summary["limits"]:
-            subject = subjects[limit["name"]]
-            outcomes = zip(limit["windows"], limit["values"], limit["deviations"], strict=True)
-            for (a, b), value, deviation in outcomes:
-                unit = amount_of(subject, b - a)
-                names.append(limit["name"])
-                starts.append(a)
-                ends.append(b)
-                values.append(unit * value)
-                deviations.append(unit * deviation)
-        return pl.DataFrame(
-            [
-                pl.Series("limit", names, dtype=pl.String),
-                self._clock.series("start", starts),
-                self._clock.series("end", ends),
-                pl.Series("value", values, dtype=pl.Float64),
-                pl.Series("deviation", deviations, dtype=pl.Float64),
-            ]
-        )
-
-    def cost_of(self, limit: Limit) -> float:
-        """Cost of what lies outside a limit."""
-        if limit not in self._limits:
-            raise InputError(f"the problem has no limit {limit.name}")
-        outcomes = self._summary["limits"]
-        return math.fsum(o["cost"] for o in outcomes if o["name"] == self._limits[limit])
+        reported = {outcome["name"]: outcome for outcome in self._summary["limits"]}
+        found: dict[Limit, Outcome] = {}
+        for limit, name in self._limits.items():
+            if name not in reported:
+                continue
+            seen = reported[name]
+            units = [amount_of(limit.subject, b - a) for a, b in seen["windows"]]
+            values = [u * v for u, v in zip(units, seen["values"], strict=True)]
+            deviations = [u * v for u, v in zip(units, seen["deviations"], strict=True)]
+            windows = seen["windows"]
+            found[limit] = Outcome(
+                seen["cost"], self._series(windows, values), self._series(windows, deviations)
+            )
+        return MappingProxyType(found)
 
     # Reading quantities
 
-    def __getitem__(self, quantity: Readable) -> pl.Series:
+    def __getitem__(self, quantity: Readable) -> Series:
         """One value for each window of the expression, or each interval of the forecast.
 
-        Flow and power are means over the interval, and storage, level and head the
-        values at its beginning.
+        Flow, power and inputs are means over the interval, and storage, level and head
+        the values at its beginning. A change from before the start is left out.
         """
-        _, values = self._observe(quantity)
-        return pl.Series(repr(quantity), values, dtype=pl.Float64)
+        return self._series(*self._observe(quantity))
 
-    def select(self, *quantities: Readable, **named: Readable) -> pl.DataFrame:
-        """Several quantities side by side, with the time at which each row begins."""
+    def select(self, *quantities: Readable, **named: Readable) -> Table:
+        """Several quantities side by side, with the time at which each row begins.
+
+        The rows are those of the quantity with the most windows.
+        """
         columns = {**{repr(q): q for q in quantities}, **named}
         read = {name: self._observe(q) for name, q in columns.items()}
-        windows = {tuple(windows) for windows, _ in read.values()}
-        if len(windows) != 1:
-            raise InputError("quantities in one table need the same windows of time")
-        times = self._clock.series("time", [a for a, _ in windows.pop()])
-        series = [pl.Series(name, v, dtype=pl.Float64) for name, (_, v) in read.items()]
-        return pl.DataFrame([times, *series])
+        windows = max((w for w, _ in read.values()), key=len, default=[])
+        table = Table({"time": tuple(self._clock.time(a) for a, _ in windows)})
+        for name, (own, values) in read.items():
+            found = dict(zip(own, values, strict=True))
+            if not found.keys() <= set(windows):
+                raise InputError("quantities in one table need the same windows of time")
+            cells: tuple[Cell, ...] = tuple(found.get(window) for window in windows)
+            table[name] = cells
+        return table
 
-    def trace(self, quantity: Observation[Limit]) -> pl.DataFrame:
+    def trace(self, quantity: Observation[Limit]) -> Series:
         """The course within the intervals, on the time steps of the simulation.
 
-        Flow and power have the columns `start`, `end` and `value`. Storage, level and
-        head have `time` and `value`, with straight lines in between.
+        Flow and power are constant from each time to its end. Storage, level and head
+        are given at moments, with straight lines in between.
         """
         seen = quantity._subject
         if seen.measure != "value" or not isinstance(seen.window, (Always, type(None))):
             raise InputError("a trace shows a quantity itself, not a measure of it")
         course = self._sum(seen)
-        values = pl.Series("value", course.values, dtype=pl.Float64)
-        if course.pointwise:
-            return pl.DataFrame([self._clock.series("time", course.edges), values])
-        starts = self._clock.series("start", course.edges[:-1])
-        return pl.DataFrame([starts, self._clock.series("end", course.edges[1:]), values])
+        edges = course.edges
+        windows = [(t, t) for t in edges] if course.pointwise else list(pairwise(edges))
+        return self._series(windows, course.values)
+
+    def _series(self, windows: Windows, values: Sequence[float]) -> Series:
+        time = self._clock.time
+        return Series(
+            tuple(time(a) for a, _ in windows), tuple(time(b) for _, b in windows), tuple(values)
+        )
 
     def _course(self, kind: str, part: Part) -> Course:
         key = (kind, part)
@@ -281,8 +289,8 @@ class Schedule:
         if seen.kind == "head":
             terms[1] = (-1.0, terms[1][1])
         for data in seen.added:
-            known = self._forecast.held(data)
-            values = [known.at(t) or 0.0 for t in self._grid[:-1]]
+            known = self._forecast._held(data)
+            values = [known.mean(a, b) or 0.0 for a, b in pairwise(self._grid)]
             terms.append((1.0, Course(self._grid, values)))
         if len(terms) == 1:
             return terms[0][1]
@@ -291,10 +299,13 @@ class Schedule:
         at = edges if pointwise else edges[:-1]
         return Course(edges, [math.fsum(s * c.at(t) for s, c in terms) for t in at])
 
-    def _observe(self, quantity: Readable) -> tuple[list[tuple[float, float]], list[float | None]]:
+    def _observe(self, quantity: Readable) -> tuple[Windows, Sequence[float]]:
+        if isinstance(quantity, Known):
+            known = self._forecast[quantity]
+            return self._hours(known), known
         if isinstance(quantity, AtMost):
             windows, values = self._observe(quantity._observation)
-            return windows, [None if v is None else abs(v) for v in values]
+            return windows, [abs(v) for v in values]
         seen = quantity._subject
         windows = self._windows(seen)
         course = self._sum(seen)
@@ -304,20 +315,23 @@ class Schedule:
         if seen.measure == "range":
             return windows, [_range(course, a, b) for a, b in windows]
         if seen.measure == "value":
-            found: list[float | None] = [amount_of(seen, b - a) * value(a, b) for a, b in windows]
-            return windows, found
+            return windows, [amount_of(seen, b - a) * value(a, b) for a, b in windows]
         if seen.kind in ("storage", "level"):
             changes = [course.at(b) - course.at(a) for a, b in windows]
             if seen.measure == "rate":
                 changes = [c / (b - a) for c, (a, b) in zip(changes, windows, strict=True)]
-            return windows, [*changes]
+            return windows, changes
         # A change from the time before the start is not part of the schedule.
-        found = [None]
+        changes = []
         for before, now in pairwise(windows):
             change = value(*now) - value(*before)
             middles = (now[0] + now[1] - before[0] - before[1]) / 2
-            found.append(change / middles if seen.measure == "rate" else change)
-        return windows, found
+            changes.append(change / middles if seen.measure == "rate" else change)
+        return windows[1:], changes
+
+    def _hours(self, series: Series) -> Windows:
+        """The windows of a series of inputs: the last ones of the grid."""
+        return list(pairwise(self._grid))[len(self._grid) - 1 - len(series) :]
 
     def _windows(self, seen: Subject) -> list[tuple[float, float]]:
         start, end = self._grid[0], self._grid[-1]
@@ -369,7 +383,7 @@ class Schedule:
         }
         return State._recorded(time, values, limits, case["previous_interval_hours"])
 
-    def inflow_value(self, reservoir: Reservoir, *, time_limit: Duration = "60s") -> pl.Series:
+    def inflow_value(self, reservoir: Reservoir, *, time_limit: Duration = "60s") -> Series:
         """What one more m³ of inflow in each interval would earn.
 
         Raises:
@@ -380,7 +394,7 @@ class Schedule:
         prices, residual = self._inflow_values
         if prices is None:
             raise NoSolutionError(f"the schedule is not stationary (residual {residual:.2g})")
-        return pl.Series(f"{reservoir.name}.inflow_value", prices[reservoir.name], dtype=pl.Float64)
+        return self._series(list(pairwise(self._grid)), prices[reservoir.name])
 
     def __repr__(self) -> str:
         state = "verified" if self.verified else "not verified"

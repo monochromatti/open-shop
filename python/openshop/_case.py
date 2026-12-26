@@ -7,10 +7,9 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 
-import polars as pl
-
-from ._data import Data, Held, Json, Table, hours, steps
+from ._clock import hours
 from ._errors import InputError
+from ._json import Json
 from ._limits import AtMostOne, Limit, Rule
 from .components import (
     Boundary,
@@ -22,6 +21,8 @@ from .components import (
     RiverJunction,
     Tunnel,
 )
+from .forecast import Forecast
+from .inputs import Data, Held, Input, combined, inputs
 from .quantities import (
     Always,
     At,
@@ -105,19 +106,22 @@ class Lowering:
     """Knows everything that turns expressions into numbers on the clock of a case."""
 
     watercourse: Watercourse
-    forecast: Table
-    end: float
+    forecast: Forecast
     past: Histories
     names: dict[Limit, str] = field(default_factory=dict)
     """The name under which the core reports each limit."""
 
     @property
     def start(self) -> float:
-        return self.forecast.times[0]
+        return self.forecast._starts[0]
+
+    @property
+    def end(self) -> float:
+        return self.forecast._end
 
     @property
     def grid(self) -> list[float]:
-        return [*self.forecast.times, self.end]
+        return self.forecast._grid
 
     def json(
         self, price: Data, rules: Sequence[Rule], terminal: TerminalValue | None
@@ -138,7 +142,7 @@ class Lowering:
         return case
 
     def values(self, data: Data) -> Json:
-        return self.forecast.held(data).json()
+        return self.forecast._held(data).json()
 
     def system(self, rules: Sequence[Rule]) -> dict[str, list[dict[str, Json]]]:
         w, past, values = self.watercourse, self.past, self.values
@@ -271,12 +275,12 @@ class Lowering:
             case Always():
                 row["window"] = "always"
             case At(time):
-                row["window"] = {"at": self.forecast.clock.hours(time)}
+                row["window"] = {"at": self.forecast._clock.hours(time)}
             case Rolling(length):
                 row["window"] = {"rolling": hours(length)}
                 full = [0.0, hours(length)]
             case Between(a, b):
-                full = [self.forecast.clock.hours(a), self.forecast.clock.hours(b)]
+                full = [self.forecast._clock.hours(a), self.forecast._clock.hours(b)]
                 row["window"] = {"periods": full}
             case Every() as every:
                 full, assessed = self.periods(seen, every)
@@ -292,7 +296,7 @@ class Lowering:
         for side, bound in (("min", limit.lower), ("max", limit.upper)):
             if bound is None:
                 continue
-            value = self.forecast.held(bound)
+            value = self.forecast._held(bound)
             if edges is not None:
                 value = value.per_hour(edges).scaled(unit)
             row[side] = value.json()
@@ -319,7 +323,7 @@ class Lowering:
                     "flow": {
                         "through": [p.name for p in seen.parts if not p.arriving],
                         "arriving": [p.name for p in seen.parts if p.arriving],
-                        "inflow": _sum([self.forecast.held(a) for a in seen.added]).json(),
+                        "inflow": self.added(seen).json(),
                     }
                 }
             case "head":
@@ -329,9 +333,14 @@ class Lowering:
             case _:
                 return {seen.kind: names[0]}
 
+    def added(self, seen: Subject) -> Held:
+        """Known flow in a sum."""
+        terms = [self.forecast._held(data) for data in (0.0, *seen.added)]
+        return combined(lambda *flows: math.fsum(flows), *terms)
+
     def periods(self, seen: Subject, every: Every) -> tuple[list[float], list[float]]:
         """Edges of the calendar periods, and of those that can be assessed."""
-        clock = self.forecast.clock
+        clock = self.forecast._clock
         full = clock.periods(every.length, self.start, self.end)
         edges = list(full)
         if seen.measure == "range":
@@ -391,24 +400,12 @@ def _cut(cut: WaterValue, parts: Sequence[Part]) -> Json:
     }
 
 
-def _sum(terms: Sequence[Held]) -> Held:
-    changes = sorted({t for term in terms for t in term.times} or {-math.inf})
-    total: dict[float, float] = {}
-    for time in changes:
-        values = [term.at(time) for term in terms]
-        if any(v is None for v in values):
-            continue
-        total[time] = math.fsum(v for v in values if v is not None)
-    return steps(total)
-
-
-def columns(watercourse: Watercourse, price: Data, rules: Sequence[Rule]) -> set[str]:
-    """Names of the forecast columns that a problem reads."""
-    found: set[str] = {"time"}
+def inputs_of(watercourse: Watercourse, price: Data, rules: Sequence[Rule]) -> frozenset[Input]:
+    """All inputs to which a problem refers."""
+    found: set[Input] = set()
 
     def note(data: Data | None) -> Json:
-        if isinstance(data, pl.Expr):
-            found.update(data.meta.root_names())
+        found.update(inputs(data))
         return 0.0
 
     note(price)
@@ -422,7 +419,7 @@ def columns(watercourse: Watercourse, price: Data, rules: Sequence[Rule]) -> set
         if isinstance(rule, Limit):
             for data in (rule.lower, rule.upper, rule.price, *rule.subject.added):
                 note(data)
-    return found
+    return frozenset(found)
 
 
-__all__ = ["Lowering", "RiverJunction", "Watercourse", "columns"]
+__all__ = ["Lowering", "RiverJunction", "Watercourse", "inputs_of"]

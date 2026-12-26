@@ -4,11 +4,10 @@ import json
 from pathlib import Path
 from typing import Any, cast
 
-import polars as pl
 import pytest
 
 import openshop as op
-from openshop._data import Json
+from openshop._json import Json
 
 lake = op.Reservoir("Lake", storage=(1e6, 4e6), level={1e6: 60.0, 4e6: 120.0})
 upper = op.Reservoir("Upper", storage=(1e6, 4e6), level={1e6: 160.0, 4e6: 220.0})
@@ -26,13 +25,17 @@ side = op.Tunnel(
 )
 
 COMPONENTS: list[op.Component] = [station, bypass, brook, gate, side]
-FORECAST = {"time": [6.0 * k for k in range(8)], "least": [4.0, 4.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0]}
+least = op.Input("least")
+FORECAST = op.Forecast(
+    [6.0 * k for k in range(8)],
+    {least: [4.0] * 2 + [6.0] * 6, lake.inflow: 0.0, upper.inflow: 0.0},
+)
 STATE = op.State({lake.storage: 3e6, upper.storage: 3e6})
 
 
 def stated(limit: op.Rule, state: op.State = STATE) -> dict[str, Json]:
     problem = op.Problem(COMPONENTS, price=50.0, limits=[limit])
-    limits = problem._case(FORECAST, state, None)[1]["limits"]
+    limits = problem._case(FORECAST, state)[0]["limits"]
     assert isinstance(limits, list)
     row = limits[0]
     assert isinstance(row, dict)
@@ -157,10 +160,39 @@ CASES: list[tuple[op.Rule, dict[str, Json]]] = [
     (station.power.always() <= 40, {"quantity": STATION, "window": "always", "max": 40}),
     # Known data
     (
-        bypass.flow >= pl.col("least"),
+        bypass.flow >= least,
         {
             "quantity": {"flow": {"through": ["Bypass"], **FLOW}},
             "min": {"times": [0, 12], "values": [4, 6]},
+        },
+    ),
+    (
+        2 * least - 1 <= bypass.flow,
+        {
+            "quantity": {"flow": {"through": ["Bypass"], **FLOW}},
+            "min": {"times": [0, 12], "values": [7, 11]},
+        },
+    ),
+    (
+        abs(bypass.flow.rate()) <= least,
+        {
+            "quantity": {"flow": {"through": ["Bypass"], **FLOW}},
+            "measure": "rate",
+            "min": {"times": [0, 12], "values": [-4, -6]},
+            "max": {"times": [0, 12], "values": [4, 6]},
+        },
+    ),
+    (
+        bypass.flow + brook.inflow + least >= 5,
+        {
+            "quantity": {
+                "flow": {
+                    "through": ["Bypass"],
+                    "arriving": [],
+                    "inflow": {"times": [0, 12], "values": [4, 6]},
+                }
+            },
+            "min": 5,
         },
     ),
     (50 >= station.power, {"quantity": STATION, "max": 50}),
@@ -177,7 +209,7 @@ def test_rules_between_objects() -> None:
         op.at_most_one(g1, [g2]),
         op.wait_after_closing([gate], plants=[station], wait="3h"),
     ]
-    case = op.Problem(COMPONENTS, price=50.0, limits=rules)._case(FORECAST, STATE, None)[1]
+    case = op.Problem(COMPONENTS, price=50.0, limits=rules)._case(FORECAST, STATE)[0]
     system = case["system"]
     assert isinstance(system, dict)
     assert system["commitment_exclusions"] == [
@@ -191,7 +223,7 @@ def test_cut_table_states_marginal_values() -> None:
     above = lake.storage - 482_000
     value = op.minimum(10_000 + 0.04 * above, 10_000 + 0.01 * above)
     problem = op.Problem(COMPONENTS, price=50.0, terminal_value=value + 0.02 * upper.storage)
-    case = problem._case(FORECAST, STATE, None)[1]
+    case = problem._case(FORECAST, STATE)[0]
     assert case["terminal_values"] == [
         {
             "name": "terminal value 1",
@@ -239,5 +271,5 @@ def test_cascade_is_the_case_of_the_rust_example() -> None:
     from examples import cascade
 
     path = Path(__file__).parents[2] / "examples/data/cascade.json"
-    case = cascade.problem._case(cascade.forecast, cascade.state, None)[1]
+    case = cascade.problem._case(cascade.forecast, cascade.state)[0]
     assert _plain(json.loads(json.dumps(case))) == _plain(json.loads(path.read_text()))

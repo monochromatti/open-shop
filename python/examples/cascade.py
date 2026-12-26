@@ -6,13 +6,11 @@ upper_a = op.Reservoir(
     "Upper A",
     storage=(3e6, 6e6),
     level=op.Polynomial(5e6, 500.0, 2e-5, 1e-12),
-    inflow={0.0: 5.0, 1.0: 8.0},
 )
 upper_b = op.Reservoir(
     "Upper B",
     storage=(1e6, 4e6),
     level=op.Polynomial(3e6, 450.0, 2.5e-5),
-    inflow={0.0: 2.0, 1.0: 3.0},
 )
 forebay = op.Reservoir("Forebay", storage=(0, 1000), level=op.Polynomial(0.0, 100.0, 0.01))
 tailwater = op.Boundary("Tailwater", level=350.0)
@@ -60,6 +58,7 @@ lower = op.Turbine(
     start_cost=80,
 )
 
+spot = op.Input("spot")
 problem = op.Problem(
     [
         main_tunnel,
@@ -71,7 +70,7 @@ problem = op.Problem(
         left,
         right,
     ],
-    price=[-20.0, 35.0, 150.0, 90.0],
+    price=spot,
     terminal_value=(
         0.005 * upper_a.storage
         + 0.004 * upper_b.storage
@@ -80,7 +79,16 @@ problem = op.Problem(
     ),
 )
 
-forecast = {"time": [0.0, 0.5, 1.0, 2.0]}
+# Times are hours, and the first two intervals last half an hour.
+forecast = op.Forecast(
+    [0.0, 0.5, 1.0, 2.0],
+    {
+        spot: [-20.0, 35.0, 150.0, 90.0],
+        upper_a.inflow: {0.0: 5.0, 1.0: 8.0},
+        upper_b.inflow: {0.0: 2.0, 1.0: 3.0},
+        forebay.inflow: 0.0,
+    },
+)
 state = op.State(
     {
         upper_a.storage: 5e6,

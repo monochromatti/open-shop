@@ -11,7 +11,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar, Self
 
-from ._data import Data, Duration
+from ._clock import Duration
+from .inputs import Data, brief
 
 if TYPE_CHECKING:
     from .components import Machine, Plant, Tunnel
@@ -41,18 +42,18 @@ class Limit:
     def __repr__(self) -> str:
         what = repr(self.subject)
         if self.lower is not None and self.upper is self.lower:
-            limit = f"{what} == {_brief(self.lower)}"
+            limit = f"{what} == {brief(self.lower)}"
         elif self.lower is not None and self.upper is not None:
-            limit = f"{what} in [{_brief(self.lower)}, {_brief(self.upper)}]"
+            limit = f"{what} in [{brief(self.lower)}, {brief(self.upper)}]"
         elif self.lower is not None:
-            limit = f"{what} >= {_brief(self.lower)}"
+            limit = f"{what} >= {brief(self.lower)}"
         elif self.upper is not None:
-            limit = f"{what} <= {_brief(self.upper)}"
+            limit = f"{what} <= {brief(self.upper)}"
         else:
             limit = what
         if self.condition is not None:
             limit = f"{limit} when {self.condition!r}"
-        return f"{limit} or pay {_brief(self.price)}" if self.price is not None else limit
+        return f"{limit} or pay {brief(self.price)}" if self.price is not None else limit
 
     if TYPE_CHECKING:
         # `a <= x <= b` and `if x <= b` need a truth value, which no limit has.
@@ -128,10 +129,3 @@ def wait_after_closing(
 ) -> WaitAfterClosing:
     """Keep plants stopped for `wait` after any of the gates closes."""
     return WaitAfterClosing(tuple(gates), tuple(plants), wait)
-
-
-def _brief(data: Data) -> str:
-    if isinstance(data, (int, float)):
-        return f"{data:g}"
-    text = " ".join(str(data).split())
-    return text if len(text) <= 40 else f"{text[:37]}..."

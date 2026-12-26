@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from . import _native
-from ._data import Duration, Json, hours
+from ._clock import Duration, hours
+from ._json import Json
 
 
 @dataclass(frozen=True)

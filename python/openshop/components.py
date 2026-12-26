@@ -3,15 +3,16 @@
 An argument such as `storage=(1e6, 4e6)` gives the range of a quantity, and the
 attribute of the same name, `lake.storage`, is the quantity itself. Components
 refer to each other directly, so a problem finds all of them from a few.
-They hold no forecast and no state: values that change with each run are given
-to `Problem.solve`.
+They hold no forecast and no state: values that change with each run, such as
+`lake.inflow`, are given to `Problem.solve`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 
-from ._data import Data, Duration, Json, hours
+from ._clock import Duration, hours
+from ._json import Json
 from .hydraulics import (
     Curve,
     Delay,
@@ -25,6 +26,7 @@ from .hydraulics import (
     passage,
     transport,
 )
+from .inputs import Data, Inflow
 from .quantities import (
     Flow,
     Level,
@@ -59,19 +61,20 @@ class _Named:
 class Reservoir(_Named):
     """A lake or pond."""
 
-    def __init__(
-        self, name: str, *, storage: Range, level: Curve | Polynomial, inflow: Data = 0.0
-    ) -> None:
+    def __init__(self, name: str, *, storage: Range, level: Curve | Polynomial) -> None:
         """
         Args:
             storage: Least and greatest storage, m³.
             level: Water level in m by storage in m³.
-            inflow: Natural inflow, m³/s.
         """
         super().__init__(name)
         self._storage = storage
         self._level = level
-        self._inflow = inflow
+
+    @property
+    def inflow(self) -> Inflow:
+        """Natural inflow, m³/s, which every forecast gives."""
+        return Inflow(self.name, "reservoir")
 
     @property
     def storage(self) -> Storage:
@@ -90,7 +93,7 @@ class Reservoir(_Named):
                 if isinstance(self._level, Polynomial)
                 else {"kind": "table", **curve(self._level)}
             ),
-            "inflow": resolve(self._inflow),
+            "inflow": resolve(self.inflow),
         }
 
 
@@ -173,7 +176,6 @@ class River(_Switched):
         *,
         capacity: float,
         delay: Delay = "0h",
-        inflow: Data = 0.0,
         share: float = 1.0,
         minimum_flow: float = 0.0,
         start_cost: Data = 0.0,
@@ -185,7 +187,6 @@ class River(_Switched):
         Args:
             capacity: Greatest flow, m³/s.
             delay: Travel time.
-            inflow: Natural inflow at the upper end, m³/s.
             share: Part of the water at a river junction that takes this way.
             minimum_flow: If positive, the river carries at least this flow or is dry.
             start_cost: Cost each time a dry river starts to run.
@@ -198,9 +199,13 @@ class River(_Switched):
         self.target = target
         self._capacity = capacity
         self._delay = delay
-        self._inflow = inflow
         self._share = share
         self._minimum_flow = minimum_flow
+
+    @property
+    def inflow(self) -> Inflow:
+        """Natural inflow at the upper end, m³/s. Without a value in the forecast it is 0."""
+        return Inflow(self.name, "river")
 
     @property
     def flow(self) -> Flow:
@@ -228,7 +233,7 @@ class River(_Switched):
             "target": self.target.name,
             "capacity": self._capacity,
             "transport": transport(self._delay),
-            "inflow": resolve(self._inflow),
+            "inflow": resolve(self.inflow),
             "allocation": self._share,
             "minimum_flow": self._minimum_flow,
             "switching": self._switching(resolve),

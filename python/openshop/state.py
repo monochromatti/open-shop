@@ -6,19 +6,20 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import pairwise
 
-import polars as pl
-
-from ._data import Clock, Json, Steps, Table, Time
+from ._clock import Clock, Time, moment
 from ._errors import InputError
+from ._json import Json
+from .inputs import Steps, held
 from .quantities import Part, Quantity
+from .tables import Series
 
-type Past = float | Steps | pl.Expr
+type Past = float | Steps | Series
 """The course of a quantity until the start.
 
 * A number has been constant for a long time.
 * A mapping `{time: value}` holds each value from its time on. The past before the
   first time is unknown. For a storage, straight lines join the values.
-* A `pl.Expr` is evaluated on the table `past`, whose rows also hold from their time on.
+* A `Series` is read like the mapping of its times to its values.
 """
 
 _LONG = 8760.0
@@ -38,23 +39,23 @@ class State:
     """Storage at the start, and the past of machines, rivers and gates.
 
     ```python
-    State({lake.storage: 3.1e6, g1.power: 18.0, bypass.flow: pl.col("bypass")}, past=measured)
+    State({lake.storage: 3.1e6, g1.power: 18.0, bypass.flow: {ten: 4.0, eleven: 5.0}}, time=noon)
     ```
+
+    A schedule starts at the time of the state, also within a forecast that began
+    earlier. A state without a time belongs to the start of the forecast.
 
     Every reservoir needs a storage. A unit without any past has just been stopped,
     a river without one was dry, and a gate without one may move freely at first. A limit that
     looks back on arrivals needs those before the start as `arrival`.
     """
 
-    def __init__[Q: Quantity](
-        self, values: Mapping[Q, Past], *, past: pl.DataFrame | None = None
-    ) -> None:
+    def __init__[Q: Quantity](self, values: Mapping[Q, Past], *, time: Time | None = None) -> None:
         self._values: dict[tuple[str, Part], Past | Record] = {}
-        self._past = past
         self._limits: dict[str, Record] = {}
         self._previous_hours: float | None = None
-        self.time: Time | None = None
-        """Time of the state, if it comes from a schedule."""
+        self.time: Time | None = moment(time) if time is not None else None
+        """When the watercourse is in this state."""
         for quantity, value in values.items():
             if not _states(quantity):
                 raise InputError(
@@ -70,10 +71,8 @@ class State:
         values: Mapping[tuple[str, Part], Past | Record],
         limits: Mapping[str, Record],
         previous_hours: float | None,
-        past: pl.DataFrame | None = None,
     ) -> State:
-        state = cls({}, past=past)
-        state.time = time
+        state = cls({}, time=time)
         state._values = dict(values)
         state._limits = dict(limits)
         state._previous_hours = previous_hours
@@ -88,13 +87,12 @@ class State:
         schedule.state_at(noon) | {lake.storage: measured}
         ```
         """
-        changed = State(values, past=self._past)
+        changed = State(values)
         return State._recorded(
             self.time,
             {**self._values, **changed._values},
             self._limits,
             self._previous_hours,
-            self._past,
         )
 
     def __repr__(self) -> str:
@@ -145,10 +143,6 @@ class Histories:
     def __init__(self, state: State, clock: Clock, start: float) -> None:
         self.state, self.clock, self.start = state, clock, start
         self._used: set[tuple[str, Part]] = set()
-        if state.time is not None and abs(clock.hours(state.time) - start) > 1e-9:
-            raise InputError(
-                f"the forecast starts at {clock.time(start)}, but the state is from {state.time}"
-            )
 
     def get(self, kind: str, part: Part) -> History:
         """The past of a quantity, held between its times."""
@@ -160,11 +154,8 @@ class Histories:
             return self.recorded(past)
         if isinstance(past, (int, float)):
             return History((self.start - _LONG, self.start), (float(past),))
-        table = (
-            self._table() if isinstance(past, pl.Expr) else Table(pl.DataFrame(), self.clock, ())
-        )
-        held = table.held(past)
-        known = [(t, v) for t, v in zip(held.times, held.values, strict=True) if t < self.start]
+        given = held(past, self.clock, ())
+        known = [(t, v) for t, v in zip(given.times, given.values, strict=True) if t < self.start]
         if not known:
             raise InputError(f"{part.name}.{kind}: the past needs a time before the start")
         times, values = zip(*known, strict=True)
@@ -183,12 +174,8 @@ class Histories:
             last = history.last
             assert isinstance(last, (int, float))
             return float(last), history if len(history.times) > 1 else History()
-        if isinstance(past, Mapping):
-            points: dict[float, float] = {self.clock.hours(t): v for t, v in past.items()}
-        else:
-            table = self._table()
-            rows = table.held(past)
-            points = {t: v for t in table.times if (v := rows.at(t)) is not None}
+        pairs = zip(past.times, past, strict=True) if isinstance(past, Series) else past.items()
+        points = {self.clock.hours(t): float(v) for t, v in pairs}
         self._used.add(("storage", part))
         points = {t: points[t] for t in sorted(points) if t <= self.start}
         if not points:
@@ -214,8 +201,3 @@ class Histories:
     def unused(self) -> list[str]:
         """Quantities of the state that no component has."""
         return [f"{p.name}.{kind}" for kind, p in self.state._values if (kind, p) not in self._used]
-
-    def _table(self) -> Table:
-        if self.state._past is None:
-            raise InputError("a pl.Expr in a state needs the table `past`")
-        return Table.read(self.state._past, self.clock)

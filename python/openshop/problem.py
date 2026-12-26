@@ -6,20 +6,18 @@ import json
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 
-import polars as pl
-
 from . import _native
-from ._case import Lowering, Watercourse, columns
-from ._data import Data, Duration, Json, Table, Time, seconds
+from ._case import Lowering, Watercourse, inputs_of
+from ._clock import Duration, seconds
 from ._errors import InputError
-from ._limits import Rule
+from ._json import Json
+from ._limits import AtMostOne, Limit, Rule, WaitAfterClosing
 from .components import Component, Reservoir
+from .forecast import Forecast
+from .inputs import Data, Input
 from .quantities import Flow, Opening, Part, Running, TerminalValue
 from .schedule import Schedule
 from .state import Histories, State
-
-type Forecast = pl.DataFrame | Mapping[str, object]
-"""A table with a column `time`, whose rows are the intervals between decisions."""
 
 type Decision = Flow | Running | Opening
 """What a simulation can be told."""
@@ -65,10 +63,13 @@ class Problem:
         self._price = price
         self._limits = tuple(limits)
         self._terminal_value = terminal_value
-        if wrong := [rule for rule in self._limits if isinstance(rule, bool)]:
-            raise InputError(
-                f"{wrong[0]} is not a limit; comparing two quantities only says if they are equal"
-            )
+        for rule in self._limits:
+            if not isinstance(rule, (Limit, AtMostOne, WaitAfterClosing)):
+                what = repr(rule) if len(repr(rule)) <= 60 else f"a {type(rule).__name__}"
+                raise InputError(
+                    f"{what} is not a limit: compare a quantity with known data, "
+                    "not with another quantity"
+                )
 
     def with_limits(self, *limits: Rule) -> Problem:
         """The same problem with more limits."""
@@ -80,16 +81,15 @@ class Problem:
         )
 
     @property
-    def columns(self) -> set[str]:
-        """Names of the forecast columns that the problem reads."""
-        return columns(self._watercourse, self._price, self._limits)
+    def inputs(self) -> frozenset[Input]:
+        """What a forecast can give. Only the inflow of a river may be left out."""
+        return inputs_of(self._watercourse, self._price, self._limits)
 
     def solve(
         self,
         forecast: Forecast,
         state: State,
         *,
-        until: Time | None = None,
         start: Schedule | None = None,
         gap: float | None = None,
         time_limit: Duration = "60s",
@@ -101,9 +101,8 @@ class Problem:
         keeps every limit.
 
         Args:
-            forecast: Known data over time. Decisions can change at each row.
-            state: The watercourse at the time of the first row.
-            until: End of the last row. By default, it is as long as the one before.
+            forecast: Intervals between decisions, and the values of inputs.
+            state: The watercourse at the start. If it has a time, the schedule starts there.
             start: An earlier schedule to improve on, also one that started earlier.
             gap: Require a bound within this share of the objective, such as 0.02.
             time_limit: Time for the search. The solver can overrun it a little.
@@ -113,10 +112,10 @@ class Problem:
             InfeasibleError: No schedule can keep every limit.
             NoSolutionError: No verified schedule was found, or none within the gap.
         """
-        table, case, lowering = self._case(forecast, state, until)
+        case, lowering = self._case(forecast, state)
         shift = 0.0
         if start is not None and start._clock.origin is not None:
-            shift = table.clock.hours(start._clock.origin)
+            shift = lowering.forecast._clock.hours(start._clock.origin)
         solution = _native.solve(
             json.dumps(case),
             seconds=seconds(time_limit),
@@ -125,10 +124,10 @@ class Problem:
             start=start._solution if start is not None else None,
             shift=shift,
         )
-        return Schedule(solution, table, lowering.names)
+        return Schedule(solution, lowering.forecast, lowering.names)
 
     def simulate[D: Decision](
-        self, forecast: Forecast, state: State, plan: Mapping[D, Data], *, until: Time | None = None
+        self, forecast: Forecast, state: State, plan: Mapping[D, Data]
     ) -> Schedule:
         """Simulate given decisions without optimizing them.
 
@@ -137,11 +136,12 @@ class Problem:
         positive, unless the plan states `running`. The result need not keep the
         limits; see `Schedule.verified`.
         """
-        table, case, lowering = self._case(forecast, state, until)
+        case, lowering = self._case(forecast, state)
+        known, starts = lowering.forecast, lowering.forecast._starts
         stated: dict[tuple[str, Part], list[float]] = {}
         for quantity, data in plan.items():
-            values = table.held(data)
-            row = [values.at(t) for t in table.times]
+            values = known._held(data)
+            row = [values.at(t) for t in starts]
             seen = quantity._subject
             if len(seen.parts) != 1 or any(v is None for v in row):
                 raise InputError(f"the plan needs a value of {quantity!r} from the start")
@@ -152,7 +152,7 @@ class Problem:
                 raise InputError(f"the plan does not state {part.name}.{kind}")
             return stated.pop((kind, part))
 
-        w, idle = lowering.watercourse, [0.0] * len(table.times)
+        w, idle = lowering.watercourse, [0.0] * len(starts)
         units = [Part("unit", unit.name) for plant in w.plants for unit in plant.units]
         flows = [take("flow", unit) for unit in units]
         running = [
@@ -167,7 +167,7 @@ class Problem:
                 for r in w.rivers
             ],
             "tunnel_opening": [
-                take("opening", Part("tunnel", t.name)) if t._gate else [1.0] * len(table.times)
+                take("opening", Part("tunnel", t.name)) if t._gate else [1.0] * len(starts)
                 for t in w.tunnels
             ],
         }
@@ -175,21 +175,16 @@ class Problem:
             names = ", ".join(f"{part.name}.{kind}" for kind, part in stated)
             raise InputError(f"{names} cannot be prescribed: it follows from the other decisions")
         solution = _native.simulate(json.dumps(case), json.dumps(controls))
-        return Schedule(solution, table, lowering.names)
+        return Schedule(solution, lowering.forecast, lowering.names)
 
-    def _case(
-        self, forecast: Forecast, state: State, until: Time | None
-    ) -> tuple[Table, dict[str, Json], Lowering]:
-        table = Table.read(forecast)
-        if until is not None:
-            end = table.clock.hours(until)
-        elif len(table.times) > 1:
-            end = 2 * table.times[-1] - table.times[-2]
-        else:
-            raise InputError("a forecast with one row needs the time `until` which it holds")
-        past = Histories(state, table.clock, table.times[0])
-        lowering = Lowering(self._watercourse, table, end, past)
-        return table, lowering.json(self._price, self._limits, self._terminal_value), lowering
+    def _case(self, forecast: Forecast, state: State) -> tuple[dict[str, Json], Lowering]:
+        if missing := forecast._missing(self.inputs):
+            raise InputError(f"the forecast does not give {', '.join(sorted(map(repr, missing)))}")
+        if state.time is not None:
+            forecast = forecast._since(state.time)
+        past = Histories(state, forecast._clock, forecast._starts[0])
+        lowering = Lowering(self._watercourse, forecast, past)
+        return lowering.json(self._price, self._limits, self._terminal_value), lowering
 
     def __repr__(self) -> str:
         w = self._watercourse
