@@ -3,8 +3,9 @@
 - Improve cold-start and short-budget reliability on large mixed pressure/river
   networks, including small forebays and fixed-speed pumps. Measure time to the
   first verified schedule and the objective at equal wall time.
-- Find what separates the bound from dispatch when the on/off plan is kept, first
-  in the March 2024 week (5.1% of its 7.2% gap). See
+- With the on/off plan kept, the bound still sends water uphill between two lakes
+  in the March 2024 week (most of 3.8% of its 6.4% gap). The lines above the
+  tunnel law are loose while the levels can range over metres. See
   `docs/solver-experiments.md`.
 - The tree search does not get past its first linear program on week-long
   watercourses, and cannot be interrupted when a plan with finer time steps makes

@@ -2594,14 +2594,26 @@ $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
 
 A tunnel with exposed mouths does not join the two accounts, because water
 that falls from a dry mouth loses energy that the friction law omits. Its flow
-is still limited by @eq:mouths. For flow from $v$ to $w$ through the widest
-opening, let $hat(E)_v >= E_v$ be the chord of $max(H_v, z_v)$ over the
-reachable heads. The driving head is at most $D = hat(E)_v - H_w$ and at most
-$D = hat(E)_v - z_w$. Tangents to the square root at trial drops $d > 0$ give
+is still limited by @eq:mouths. Let the gate give any resistance between $R^-$
+and $R^+$, where $R^+ = infinity$ if it can close. For flow from $v$ to $w$,
+let $hat(E)_v >= E_v$ be the chord of $max(H_v, z_v)$ over the reachable heads,
+and $hat(E)^min_v$ its least value. The driving head is at most
+$D = hat(E)_v - H_w$. If $D < 0$, water runs back from $w$, whose head is at
+least $hat(E)^min_v - D$. The flow is therefore at most
 
-$ Q <= sqrt([D]_+ \/ R) <= (D + d) / (2 sqrt(R d)), quad D >= -d, $
+$ F(D) = cases(
+  sqrt(D \/ R^-) & "if" D >= 0,
+  -min(sqrt(-D \/ R^+), W_w (hat(E)^min_v - D)) quad & "if" D < 0.
+) $
 
-and the chord of $W_v$ over the reachable heads bounds $Q$ at a supplying
+Tangents to the square root at trial drops $d > 0$ are above $F$ for $D >= -d$:
+
+$ Q <= (D + d) / (2 sqrt(R^- d)). $
+
+The steepest line above $F$ on the whole range of $D$ is found by bisection, and
+the tangents continue from it. The driving head is also at most
+$D = hat(E)_v - z_w$. The mouth at $w$ can then be dry, so $F(D) = 0$ for
+$D < 0$. The chord of $W_v$ over the reachable heads bounds $Q$ at a supplying
 mouth. The same rows with the ends exchanged bound the reverse flow.
 
 === Power limits at the ends of a step

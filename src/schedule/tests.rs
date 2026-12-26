@@ -2303,6 +2303,24 @@ fn expired_bounded_search_does_not_restart_the_clock_for_a_saved_plan() {
 }
 
 #[test]
+fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
+    use crate::optimization::bound::Relaxation;
+    let case = reservoir_case();
+    let mut session = SchedulingProblem::new(&case).unwrap();
+    let schedule = session.solve(&SolveOptions::default()).unwrap();
+    let problem = &session.problem;
+    let compare = |share: f64| {
+        let relaxation = Relaxation {
+            upper_bound: schedule.objective * (1. - share),
+            coupled_upper_bound: None,
+        };
+        ObjectiveBound::new(problem, &schedule, BoundScope::Case, &relaxation)
+    };
+    assert_eq!(compare(7e-6).unwrap().upper_bound, schedule.objective);
+    assert!(compare(1e-4).is_err());
+}
+
+#[test]
 fn interrupted_tightening_keeps_the_existing_case_bound() {
     use crate::optimization::bound::Search;
     use std::time::Instant;
