@@ -34,12 +34,15 @@ pub(super) struct Branch<'m> {
     pub flow_scale: f64,
     /// Lost energy flux, once the network has such a column.
     pub loss: Option<VarId>,
+    /// The tunnel's total flow and the energy flux entering with it, above the
+    /// elevation given last.
+    pub entering: Option<(VarId, VarId, f64)>,
     /// Index of the position in its interval.
     pub position: usize,
     pub chosen: Option<VarId>,
     /// Least resistance over the position's range.
     pub resistance: f64,
-    /// Greatest resistance over the position's range.
+    /// Greatest resistance over the position's range, infinite for a passage.
     pub resistance_max: f64,
     /// Discharge this position can carry over the reachable heads, m³/s.
     pub range: Bounds,
@@ -175,7 +178,7 @@ impl<'m> Gates<'m> {
                         };
                         let discharge_range = |capacity| {
                             let (a, b) = (domains[t][source], domains[t][target]);
-                            gate.discharge_bounds(tunnel, a, b, capacity)
+                            problem.tunnel_flow_range(e, gate, a, b, capacity)
                         };
                         let rated = Bounds::new(lower, interval.capacity);
                         let range = discharge_range(rated);
@@ -190,10 +193,14 @@ impl<'m> Gates<'m> {
                             constraint!(model, flow >= w * (range.min / scale));
                             constraint!(model, flow <= w * (range.max / scale));
                         }
+                        if choices.len() == 1 && chosen.is_none() {
+                            model.set_bounds(discharge, range.min / scale, range.max / scale)?;
+                        }
                         sum = sum + flow;
                         step.push(Branch {
                             flow,
                             loss: None,
+                            entering: None,
                             flow_scale: scale,
                             position: *position,
                             chosen: chosen.map(id),

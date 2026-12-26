@@ -34,11 +34,11 @@ struct Decision {
 /// Complete a point of `program`. `laws` simulates the plan nearest to the
 /// point and returns the laws near its trajectory. `abandon` is asked before
 /// each solve.
-pub(super) fn complete<'p>(
+pub(super) fn complete(
     mut program: Program,
     mut point: Vec<f64>,
     columns: &CommandColumns,
-    laws: impl FnOnce(&Candidate) -> Option<Linearization<'p>>,
+    laws: impl FnOnce(&Candidate) -> Option<Linearization>,
     mut abandon: impl FnMut() -> bool,
 ) -> Option<Candidate> {
     let nearest = columns.candidate(|v| point[v.index()]);

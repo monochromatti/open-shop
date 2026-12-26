@@ -706,24 +706,139 @@ fn dispatch_supplies_a_station_at_a_junction() {
     close(incomes[0], incomes[1], 1e-5);
 }
 
+/// Solve the case and bound the result on its own steps.
+fn solve(c: &ScheduleCase) -> (Schedule, ObjectiveBound) {
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let mut problem = SchedulingProblem::new(c).unwrap();
+    let s = problem.solve(&options).unwrap();
+    assert!(s.validation.feasible, "{:?}", s.validation);
+    assert!(s.time_error.as_ref().unwrap().converged());
+    let bound = problem.objective_bound(&s, BoundScope::Case, 5.).unwrap();
+    assert!(bound.upper_bound >= s.objective, "{bound:?}");
+    (s, bound)
+}
+fn valued(mut lake: Reservoir, value: f64) -> Reservoir {
+    lake.water_value = value;
+    lake
+}
+
 #[test]
-fn searches_and_bounds_refuse_a_passage() {
+fn the_search_and_its_bound_agree_on_partly_full_passages() {
+    // Water is worth more in B, equal, and more in A. The last passage fills.
+    for (a, b, value) in [
+        (104., 101., 0.007),
+        (104., 101., 0.0085),
+        (104., 101., 0.0095),
+        (106., 104., 0.0084),
+    ] {
+        let c = station(
+            gated(),
+            valued(lake("A", a, 1e-6), value),
+            valued(lake("B", b, 5e-7), 0.0085),
+            12,
+        );
+        let (s, bound) = solve(&c);
+        assert!(bound.relative_gap < 2e-3, "{bound:?}");
+        // Dispatch of plans that run throughout.
+        for opening in [1., 0.3] {
+            let other = refine(&c, opening, 20.);
+            assert!(s.objective >= other.objective * (1. - 1e-3));
+            assert!(bound.upper_bound >= other.objective * (1. - 1e-4));
+        }
+    }
+}
+
+#[test]
+fn a_full_passage_is_bounded_like_its_resistance() {
+    let friction = |length: f64| {
+        let radius = WIDTH * HEIGHT / (2. * (WIDTH + HEIGHT));
+        length / (STRICKLER * WIDTH * HEIGHT * radius.powf(2. / 3.)).powi(2)
+    };
+    let passage = Passage::new(vec![reach(FLOOR, 2000.)]);
+    let mut c = station(
+        passage,
+        valued(lake("A", 125., 1e-6), 0.0086),
+        valued(lake("B", 120., 5e-7), 0.0085),
+        12,
+    );
+    c.system.tunnels[0].continuous_opening = None;
+    let (s, bound) = solve(&c);
+    c.system.tunnels[0] = Tunnel::new("Link", "A", "B", 60., friction(2000.));
+    let (submerged, limit) = solve(&c);
+    close(s.objective, submerged.objective, 1e-4);
+    close(bound.upper_bound, limit.upper_bound, 1e-3);
+}
+
+#[test]
+fn the_search_finds_the_best_of_all_gate_plans() {
+    // Prescribed discharge at the station, so that a plan is a list of gate
+    // positions. The passage is dry, partly full or full, and may reverse.
+    for (a, b, value) in [
+        (102., 99., 0.),
+        (100.5, 101.5, 0.01),
+        (107., 104., 0.004),
+        (99.5, 102., 0.006),
+    ] {
+        let (a, b) = (lake("A", a, 2e-6), lake("B", b, 2e-6));
+        let mut c = station(gated(), valued(a, value), valued(b, 0.005), 4);
+        c.system.tunnels[0].continuous_opening = None;
+        c.system.tunnels[0].gate_positions = vec![0., 0.4, 1.];
+        c.system.tunnels[0].gate_adjustment_cost = 3.;
+        c.system.units[0].flow = Bounds::new(20., 20.001);
+        c.commitment = BTreeMap::from([("Unit".into(), vec![true; 4])]);
+        let (s, bound) = solve(&c);
+        let problem = SchedulingProblem::new(&c).unwrap();
+        let mut best = f64::NEG_INFINITY;
+        for k in 0..81 {
+            let openings = [1, 3, 9, 27].map(|d| [0., 0.4, 1.][k / d % 3]);
+            let other = problem.reconstruct(&plan(&c, &openings, 20.)).unwrap();
+            if other.validation.feasible {
+                best = best.max(other.objective);
+            }
+        }
+        // The plans above are replayed on whole hours.
+        let accuracy = 2e-3 * best.abs();
+        assert!(s.objective >= best - accuracy, "{} {best}", s.objective);
+        assert!(bound.upper_bound >= best - accuracy, "{bound:?} {best}");
+        if s.grid == c.grid {
+            assert!(bound.upper_bound >= best * (1. - 1e-6), "{bound:?} {best}");
+        }
+        assert!(bound.relative_gap < 0.02, "{bound:?}");
+    }
+}
+
+#[test]
+fn a_station_behind_a_partly_full_passage_is_searched_and_bounded() {
+    let mut c = station(
+        gated(),
+        valued(lake("A", 104., 1e-6), 0.007),
+        valued(lake("B", 103., 5e-7), 0.0085),
+        6,
+    );
+    c.system.junctions = vec![Junction {
+        name: "Hub".into(),
+        head: Bounds::new(95., 110.),
+    }];
+    c.system.tunnels[0].target = "Hub".into();
+    c.system
+        .tunnels
+        .push(Tunnel::new("Pipe", "B", "Hub", 60., 1e-4));
+    c.system.plants[0].source = "Hub".into();
+    let (s, bound) = solve(&c);
+    let other = refine(&c, 1., 20.);
+    assert!(s.objective >= other.objective * (1. - 1e-3));
+    assert!(bound.relative_gap < 0.03, "{bound:?}");
+}
+
+#[test]
+fn inflow_values_refuse_a_passage() {
     let mut c = case(gated(), lake("A", 104., 0.), lake("B", 101., 0.), 1);
     let s = replay(&mut c, &[1.]);
-    let options = SolveOptions::default();
-    let controls = s.controls().unwrap();
-    let mut problem = SchedulingProblem::new(&c).unwrap();
-    let refused = |e: Option<Error>| {
-        assert!(matches!(e, Some(Error::Input(m)) if m.contains("Link: only refine")));
-    };
-    refused(problem.solve(&options).err());
-    refused(problem.solve_from(&controls, &options).err());
-    refused(problem.solve_with_gap(&options, 0.1).err());
-    refused(problem.objective_bound(&s, BoundScope::Case, 1.).err());
-    refused(
-        problem
-            .improve_with_bound(&s, BoundScope::Case, &options)
-            .err(),
-    );
-    refused(problem.inflow_values(&s, &options).err());
+    let values = SchedulingProblem::new(&c)
+        .unwrap()
+        .inflow_values(&s, &SolveOptions::default());
+    assert!(matches!(values, Err(Error::Input(m)) if m.contains("Link: inflow values")));
 }

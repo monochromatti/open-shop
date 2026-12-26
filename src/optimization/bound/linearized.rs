@@ -7,7 +7,7 @@
 //! of a plan's controls gives heads `h°` that the plan will nearly have.
 //!
 //! ```text
-//!   law        R q|q| = D(h_a, h_b),       D = h_a − h_b without mouths
+//!   law        R q|q| = D(h_a, h_b),       D = h_a − h_b in a submerged tunnel
 //!   reference  R q°|q°| = D° = D(h_a°, h_b°)
 //!   drive      D − D° = ∂D/∂h_a (h_a − h_a°) + ∂D/∂h_b (h_b − h_b°)
 //!   residual   r(R) = (D − D°) − S (q − q°)
@@ -25,7 +25,11 @@
 //!   narrowest opening  σ r(R_max) ≤  M (1 − w)      the greatest loss
 //! ```
 //!
-//! where `M` exceeds the residual of a position that carries no water. The
+//! In a passage `R = 1/G_full`, and `D = R Q|Q|` with its discharge `Q(h_a, h_b)`
+//! depends on the opening instead. Its slopes vanish at the sill, so they are
+//! means as well, over a share of the reachable levels.
+//!
+//! Here `M` exceeds the residual of a position that carries no water. The
 //! changes of the heads are
 //!
 //! ```text
@@ -34,8 +38,7 @@
 //!   outside   0
 //! ```
 //!
-//! The opening `b` of an adjustable gate follows from the plan's flow and heads,
-//! `R(b) = D / (q|q|)`.
+//! The opening `b` of an adjustable gate follows from the plan's flow and heads.
 //!
 //! The master also overstates the power of a unit, most of all at partial load.
 //! At the simulated head `n°` power is a curve in the discharge alone. While
@@ -58,10 +61,10 @@ use super::{
     hydraulics::Network,
 };
 use crate::{
-    Bounds, Error, PreparedProblem, Schedule, ScheduleCase, StorageCurve, UnitMode,
-    hydraulics::physics::mouth_drive,
+    Bounds, Error, PreparedProblem, Schedule, StorageCurve, UnitMode,
+    hydraulics::{passage::TunnelLaw, physics::mouth_drive},
     numerics::{accuracy::SHARE, time_grid::TimeDiscretization},
-    operation::data::opening_at,
+    operation::data::GateLaw,
 };
 use oximo::{
     expr::{LinearTerms, extract_linear},
@@ -69,15 +72,14 @@ use oximo::{
 };
 
 /// Linear rows for the changes from a trajectory.
-pub(super) struct Linearization<'p> {
+pub(super) struct Linearization {
     /// Ranges of the columns that the rows add to the master's.
     pub columns: Vec<Bounds>,
     pub rows: Vec<Row>,
-    case: &'p ScheduleCase,
     throttled: Vec<Throttled>,
 }
 
-impl Linearization<'_> {
+impl Linearization {
     /// Set the adjustable gates to the flows and heads at a point of the
     /// extended program.
     pub fn set_openings(&self, point: &[f64], opening: &mut [Vec<f64>]) {
@@ -87,14 +89,8 @@ impl Linearization<'_> {
             if chosen {
                 let terms = gate.flow.coeffs.iter();
                 let q = gate.flow.constant + terms.map(|&(v, a)| a * point[v.index()]).sum::<f64>();
-                let drive = gate.drive.reference + gate.drive.change.excess(point);
-                let resistance = if q * drive > 0. {
-                    drive / (q * q.abs())
-                } else {
-                    // Only the least flow comes near a flow against the drive.
-                    f64::INFINITY
-                };
-                opening[e][j] = opening_at(&self.case.system.tunnels[e], gate.range, resistance);
+                let [source, target] = gate.ends.each_ref().map(|(h, row)| h + row.excess(point));
+                opening[e][j] = gate.law.opening(gate.range, source, target, q);
             }
         }
     }
@@ -107,7 +103,16 @@ struct Throttled {
     chosen: Option<VarId>,
     range: Bounds,
     flow: LinearTerms<'static>,
-    drive: Drive,
+    law: GateLaw,
+    /// Heads of the trajectory at the source and the target, with their changes.
+    ends: [(f64, Row); 2],
+}
+
+/// The law of a tunnel at one opening.
+struct Law<'a> {
+    /// `R`
+    resistance: f64,
+    law: TunnelLaw<'a>,
 }
 
 /// The driving head `D` of a tunnel.
@@ -127,23 +132,25 @@ pub(super) struct LocalLaws<'p> {
     heads: &'p [Vec<Bounds>],
     /// Mean volume by reservoir and hydraulic step.
     volume: Vec<Vec<LinearTerms<'static>>>,
-    passages: Vec<Passage>,
+    conduits: Vec<Conduit>,
     machines: Vec<Machine>,
     /// Number of columns in the master.
     columns: usize,
 }
 
 /// One tunnel at one gate position over one hydraulic step.
-struct Passage {
+struct Conduit {
     tunnel: usize,
     t: usize,
     flow: LinearTerms<'static>,
     /// `w`, absent when the gate has no choice.
     chosen: Option<VarId>,
-    /// Least and greatest `R`, at the widest and the narrowest opening.
+    /// Openings of the gate.
+    openings: Bounds,
+    /// Least and greatest `R` over them.
     resistance: Bounds,
-    /// Openings of an adjustable gate, at the first step of an interval.
-    adjustable: Option<Bounds>,
+    /// Whether to set an adjustable gate here, at the first step of an interval.
+    adjustable: bool,
     /// `ρ`
     reach: f64,
 }
@@ -219,27 +226,28 @@ impl<'p> LocalLaws<'p> {
         let volume = (0..problem.case().system.reservoirs.len())
             .map(|r| (0..problem.mesh.dt.len()).map(mean(r)).collect())
             .collect::<Option<_>>()?;
-        let passage = |tunnel: usize, t: usize, branch: &Branch<'_>| {
+        let conduit = |tunnel: usize, t: usize, branch: &Branch<'_>| {
             let interval = problem.mesh.interval[t];
             let first = problem.mesh.cells[interval].start == t;
             let opening = gates.positions[tunnel][interval][branch.position].range;
-            Some(Passage {
+            Some(Conduit {
                 tunnel,
                 t,
                 flow: terms(branch.flow * branch.flow_scale)?,
                 chosen: branch.chosen,
                 resistance: Bounds::new(branch.resistance, branch.resistance_max),
-                adjustable: (first && opening.min < opening.max).then_some(opening),
+                openings: opening,
+                adjustable: first && opening.min < opening.max,
                 reach: SHARE * branch.range.min.abs().max(branch.range.max.abs()),
             })
         };
-        let mut passages = Vec::new();
+        let mut conduits = Vec::new();
         for (e, steps) in gates.branches.iter().enumerate() {
             for (t, branches) in steps.iter().enumerate() {
                 for branch in branches {
                     // An ideal link carries any flow.
                     if branch.resistance > 0. && branch.range.max > branch.range.min {
-                        passages.push(passage(e, t, branch)?);
+                        conduits.push(conduit(e, t, branch)?);
                     }
                 }
             }
@@ -266,41 +274,48 @@ impl<'p> LocalLaws<'p> {
             problem,
             heads,
             volume,
-            passages,
+            conduits,
             columns: model.resolved_variables().len(),
         })
     }
 
     /// The laws near a simulated trajectory.
-    pub fn near(&self, trajectory: &Schedule) -> Result<Linearization<'p>, Error> {
+    pub fn near(&self, trajectory: &Schedule) -> Result<Linearization, Error> {
         let problem = self.problem;
         let head = self.step_means(&trajectory.head, |n| trajectory.time.node(n))?;
         let mut rows = Vec::new();
         let mut throttled = Vec::new();
-        for passage in &self.passages {
-            let (widest, narrowest) = (passage.resistance.min, passage.resistance.max);
-            if widest == narrowest && passage.chosen.is_none() {
-                rows.push(self.residual(passage, widest, &head).0);
+        for conduit in &self.conduits {
+            let [widest, narrowest] = self.extreme_laws(conduit);
+            if conduit.openings.min == conduit.openings.max && conduit.chosen.is_none() {
+                rows.push(self.residual(conduit, &widest, &head).0);
                 continue;
             }
-            for (resistance, side) in [(widest, -1.), (narrowest, 1.)] {
-                let (residual, sign, most) = self.residual(passage, resistance, &head);
+            for (law, side) in [(widest, -1.), (narrowest, 1.)] {
+                let (residual, sign, most) = self.residual(conduit, &law, &head);
                 // side σ r + M w ≤ M
                 let mut row = residual.at_most(side * sign);
-                if let Some(w) = passage.chosen {
+                if let Some(w) = conduit.chosen {
                     row.terms.push((w.index(), most));
                     row.upper += most;
                 }
                 rows.push(row);
             }
-            if let Some(range) = passage.adjustable {
+            if conduit.adjustable {
+                let (a, b) = problem.data.topology.tunnel_nodes[conduit.tunnel];
+                let end = |n: usize| {
+                    let (h, mut change) = (head[n][conduit.t], Row::zero());
+                    self.add_head_change(&mut change, 1., n, conduit.t, h);
+                    (h, change)
+                };
                 throttled.push(Throttled {
-                    tunnel: passage.tunnel,
-                    interval: problem.mesh.interval[passage.t],
-                    chosen: passage.chosen,
-                    range,
-                    flow: passage.flow.clone(),
-                    drive: self.drive(passage, widest, &head),
+                    tunnel: conduit.tunnel,
+                    interval: problem.mesh.interval[conduit.t],
+                    chosen: conduit.chosen,
+                    range: conduit.openings,
+                    flow: conduit.flow.clone(),
+                    law: GateLaw::new(problem, conduit.tunnel),
+                    ends: [end(a), end(b)],
                 });
             }
         }
@@ -314,7 +329,6 @@ impl<'p> LocalLaws<'p> {
         Ok(Linearization {
             columns: self.junction_changes(&head),
             rows,
-            case: problem.case(),
             throttled,
         })
     }
@@ -362,27 +376,64 @@ impl<'p> LocalLaws<'p> {
         })
     }
 
+    /// The laws at the widest and the narrowest opening.
+    fn extreme_laws(&self, conduit: &Conduit) -> [Law<'_>; 2] {
+        let (e, openings) = (conduit.tunnel, conduit.openings);
+        if let Some(passage) = &self.problem.data.topology.passages[e] {
+            return [openings.max, openings.min].map(|b| Law {
+                resistance: passage.full_loss(),
+                law: TunnelLaw::Passage(passage.law(b)),
+            });
+        }
+        let tunnel = &self.problem.case().system.tunnels[e];
+        [conduit.resistance.min, conduit.resistance.max].map(|resistance| Law {
+            resistance,
+            law: TunnelLaw::Resistance(tunnel, resistance),
+        })
+    }
+
     /// `r(R) = 0` as a row, with `σ` and `M`.
-    fn residual(&self, passage: &Passage, resistance: f64, head: &[Vec<f64>]) -> (Row, f64, f64) {
-        let drive = self.drive(passage, resistance, head);
+    fn residual(&self, conduit: &Conduit, law: &Law<'_>, head: &[Vec<f64>]) -> (Row, f64, f64) {
+        let resistance = law.resistance;
+        let drive = self.drive(conduit, law, head);
         let flow = flow_at(resistance, drive.reference);
-        let slope = mean_slope(resistance, flow, passage.reach);
+        let slope = mean_slope(resistance, flow, conduit.reach);
         let mut row = drive.change;
-        row.add_change(-slope, &passage.flow, flow);
+        row.add_change(-slope, &conduit.flow, flow);
         let most = drive.largest + slope * flow.abs();
         (row, drive.reference.signum(), most)
     }
 
     /// The driving head near the heads `h°`. An inlet weir makes it depend on
     /// the resistance.
-    fn drive(&self, passage: &Passage, resistance: f64, head: &[Vec<f64>]) -> Drive {
-        let (e, t) = (passage.tunnel, passage.t);
-        let tunnel = &self.problem.case().system.tunnels[e];
+    fn drive(&self, conduit: &Conduit, law: &Law<'_>, head: &[Vec<f64>]) -> Drive {
+        let (e, t) = (conduit.tunnel, conduit.t);
         let (a, b) = self.problem.data.topology.tunnel_nodes[e];
-        let (reference, slopes) = num_dual::gradient(
-            |h| mouth_drive(tunnel, resistance, h[0], h[1]),
-            &nalgebra::vector![head[a][t], head[b][t]],
-        );
+        let h = [head[a][t], head[b][t]];
+        let (reference, slopes) = match &law.law {
+            TunnelLaw::Resistance(tunnel, resistance) => {
+                let (reference, slopes) = num_dual::gradient(
+                    |h| mouth_drive(tunnel, *resistance, h[0], h[1]),
+                    &nalgebra::Vector2::from(h),
+                );
+                (reference, slopes.into())
+            }
+            TunnelLaw::Passage(passage) => {
+                let drive = |h: [f64; 2]| {
+                    let q = passage.discharge(h[0], h[1]);
+                    law.resistance * q * q.abs()
+                };
+                let slope = |i: usize| {
+                    let range = self.heads[t][[a, b][i]];
+                    let reach = (SHARE * (range.max - range.min)).max(SHARE * SHARE);
+                    let (mut low, mut high) = (h, h);
+                    low[i] -= reach;
+                    high[i] += reach;
+                    (drive(high) - drive(low)) / (2. * reach)
+                };
+                (drive(h), [slope(0), slope(1)])
+            }
+        };
         let mut drive = Drive {
             reference,
             change: Row::zero(),

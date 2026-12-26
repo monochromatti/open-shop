@@ -607,7 +607,7 @@ height above the floor and may have an `open_top`. `rectangle`, `circle` and
 A passage has at most one gate, driven by the tunnel's `opening`, listed positions,
 continuous range or `Opening` series. Without a gate the opening must stay 1. For
 measured gate losses `ΔH = R(b, h) Q|Q|`, supply `G = 1/R`; a zero loss cannot be
-represented. Between data points `√G` is linear, as the wetted area is.
+represented. `G` may not fall as the level or the opening rises. Between data points `√G` is linear, as the wetted area is.
 
 A passage replaces `loss_factor`, `gate_loss_factor_curve` and the mouths, which must
 be zero or absent. In JSON, `passage` is a list of elements:
@@ -621,13 +621,15 @@ be zero or absent. In JSON, `passage` is a list of elements:
 ]
 ```
 
-**Passages work in `reconstruct`, `validate_replay` and `refine`.** From a starting
-plan, `refine` improves flows and the positions of a continuous gate, also where
-the passage runs dry, fills or reverses. Fixed and listed positions stay as
-planned. It can need many iterations while the levels of two lakes meet, so set
-`time_limit` for long horizons. Calls that search discrete decisions, bound the
-income or value inflow (`solve`, `solve_from`, `solve_with_gap`,
-`improve_with_bound`, `objective_bound`, `inflow_values`) return an input error.
+**Passages work everywhere except in `inflow_values`**, which returns an input
+error. `solve` chooses commitments and gate positions, and `objective_bound`
+holds for every level and opening. Expect a wider gap for a partly full passage
+than for a full one, because its flow depends more strongly on the levels.
+
+From a starting plan, `refine` improves flows and the positions of a continuous
+gate, also where the passage runs dry, fills or reverses. Fixed and listed
+positions stay as planned. It can need many iterations while the levels of two
+lakes meet, so set `time_limit` for long horizons.
 
 Water stored in the passage is not modeled; include it in the
 reservoir curves if it matters. See [model validity](model-validity.md) for the

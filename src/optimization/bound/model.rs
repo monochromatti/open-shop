@@ -47,6 +47,9 @@ fn solver_options(
         // Presolving after a restart reports a dual bound below the optimum,
         // which the limit below would accept.
         .int_param("presolving/maxrestarts", 0)
+        // Its presolver counts on rows holding within this tolerance. The
+        // reachable volumes can be a narrow part of a column's unit.
+        .real_param("numerics/feastol", LINEAR)
         .heuristics(oximo::ScipSetting::Off)
         .verbose(false);
     // SCIP's relative MIP gap uses its own primal solution. Here

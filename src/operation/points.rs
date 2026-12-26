@@ -57,6 +57,10 @@ pub(crate) struct OperatingRanges {
     pub unit_flow: Vec<Vec<Bounds>>,
     /// Power of each plant, MW.
     pub plant_power: Vec<Vec<Bounds>>,
+    /// Magnitude of each tunnel's flow, m³/s, from zero to its largest.
+    pub tunnel_flow: Vec<Vec<Bounds>>,
+    /// Volume of each reservoir during an interval and at its end, m³.
+    pub storage: Vec<Vec<[Bounds; 2]>>,
     /// Power that activated reserve lacks, by unit, MW upward and downward.
     pub reserve_shortfall: Vec<Vec<[f64; 2]>>,
 }
@@ -538,16 +542,34 @@ impl OperatingPoints {
             unit_power: vec![vec![empty; intervals]; units.len()],
             unit_flow: vec![vec![unbounded; intervals]; units.len()],
             plant_power: vec![vec![empty; intervals]; topology.plant_units.len()],
+            tunnel_flow: vec![vec![Bounds::new(0., 0.); intervals]; schedule.tunnel_flow.len()],
+            storage: vec![vec![[empty; 2]; intervals]; schedule.storage.len()],
             reserve_shortfall: p
                 .data
                 .reserves
                 .assess(p, schedule, controls.reserve_capacity.as_ref())?
                 .shortfall,
         };
-        let include = |range: &mut Bounds, power: f64| {
-            range.min = range.min.min(power);
-            range.max = range.max.max(power);
+        let include = |range: &mut Bounds, value: f64| {
+            range.min = range.min.min(value);
+            range.max = range.max.max(value);
         };
+        for (e, row) in ranges.tunnel_flow.iter_mut().enumerate() {
+            let flows = schedule.tunnel_flow[e].iter();
+            for (&t, q) in p.layout.tunnel(e).interval.iter().zip(flows) {
+                include(&mut row[t], q.abs());
+            }
+        }
+        for (r, row) in ranges.storage.iter_mut().enumerate() {
+            let volumes = schedule.storage[r].windows(2);
+            for (&t, ends) in p.layout.node(r).interval.iter().zip(volumes) {
+                let [during, end] = &mut row[t];
+                include(during, ends[0]);
+                include(during, ends[1]);
+                // The last step of the interval decides.
+                *end = Bounds::new(ends[1], ends[1]);
+            }
+        }
         for point in &full.points {
             let t = p.mesh.interval[point.interval];
             let (state, power) = point.evaluate(p, &pressure, &controls, schedule, &columns)?;

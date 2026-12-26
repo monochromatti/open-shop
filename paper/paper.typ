@@ -343,8 +343,9 @@ needs one step. Each $sqrt(G_k)$, which is
 proportional to a conveyance or a wetted area, is tabulated and interpolated
 linearly. $Phi_k^"cd"$ is then piecewise cubic with an explicit inverse. Below
 1 cm of depth we hold $G_k$ constant to bound the slope of that inverse.
-Passages enter reconstruction, replay and dispatch (@sec:passage-steps). The
-commitment search and the global bounds below do not include them.
+Passages enter reconstruction, replay, dispatch (@sec:passage-steps), the
+commitment search and the global bounds (@sec:passage-bounds). Local values of
+inflow do not include them.
 
 A closed gate permits a head difference while stopping flow:
 
@@ -1496,7 +1497,8 @@ $ r(R) = D - D^circle.small - S (Q - Q^circle.small),
 
 with $D$ linear in the heads. The level of a reservoir changes with its volume
 along the tangent of the level curve, and the head of a junction is a free
-column. The mean slope $S$ over flows within $rho$, a tenth of the largest
+column. For a passage $R$ is $1\/G$ of the full section and $D = R Q abs(Q)$ with
+the discharge $Q(h_a, h_b)$ of the law at the given opening. The mean slope $S$ over flows within $rho$, a tenth of the largest
 flow, equals the tangent away from rest. At rest the tangent is zero and would
 not limit the flow. A tunnel without a gate decision has $r(R) = 0$. In
 general, let $w = 1$ where a gate position is chosen, $sigma$ be the sign of
@@ -1506,7 +1508,8 @@ widest and narrowest openings then give
 $ sigma r(R_min) >= -M (1 - w), quad sigma r(R_max) <= M (1 - w). $
 
 The plan thus chooses the flow through an adjustable gate, and the opening $b$
-follows from $R(b) = D \/ (Q abs(Q))$.
+follows from $R(b) = D \/ (Q abs(Q))$. In a passage it is the opening whose law
+passes $Q$ between the two heads.
 
 The program also overstates the power of a unit, most of all at partial load.
 At the simulated heads the power is a curve $P(q)$ in the discharge alone. We
@@ -2192,7 +2195,8 @@ on the finer steps. Activated reserve depends on head in the same way. Where a
 unit's power after activation misses its target by $delta$ on the finer steps,
 the new solve must reach the reserve and $delta$ more. The change in $delta$
 between the two solves is of second
-order, so one repair usually suffices. Replay always checks the physical
+order, so one repair usually suffices. A gate opening is held in the same way,
+so tunnel capacities and volume limits move inward likewise. Replay always checks the physical
 limits. We refine the steps only when the integration error requires it or
 moving the limits no longer halves the excess. If the steps are resolved and no
 limit moves, neither can remove the excess, and the dispatch ends.
@@ -2499,12 +2503,27 @@ tunnel and the smallest of an outflowing one, and $Q^"max" (H)$ the opposite.
 Heads with $Q^"min" (H) > q^"max"$ or $Q^"max" (H) < q^"min"$ cannot occur. We
 bisect for the two limits and keep the excluded side of each. A gate that can
 close has infinite largest resistance, so it needs no exception, and each flow
-stays within its capacity. We skip junctions with an outfall or a tunnel mouth.
+stays within its capacity. We skip junctions with an outfall, a tunnel mouth or
+a passage.
 Each pass includes this step.
 Apply the resulting ranges to the turbine head and power bounds.
 
 Water balance and equipment capacities bound the volumes that each reservoir
-can reach. For a storage segment with volumes in this domain, bound the residual
+can reach. A tunnel at the reservoir limits them further. Its net inflow
+$q(macron(h))$ falls as the mean level $macron(h)$ of the reservoir rises. Let
+$n$ be the other net inflow over a step of length $T$ and let the first volume lie
+in a cell $[a, b]$. Choose any trial volume $U$. Either the final volume $V_1$ is
+at least $U$, or the mean level is at most its value $macron(h)(b, U)$ for the
+volumes $b$ and $U$. Hence
+
+$ V_1 >= min {U, a + T (min n + min q(macron(h)(b, U)))}. $ <eq:volume-step>
+
+We take the least right side over 16 cells and improve $U$ three times in each.
+The greatest volume follows with the signs exchanged. The argument needs no
+limit on $T$. A reservoir that can only drain through a tunnel thus cannot fall
+faster than the tunnel drains it at its own falling level.
+
+For a storage segment with volumes in this domain, bound the residual
 $Z(v)-L(v)$ of an affine approximation $L$. The same residual bounds hold for
 the mean level minus the mean of $L$. The mean of $L$ depends affinely on the
 endpoint volumes and the arrival corrections. For a tunnel, bounding $K Q abs(Q)-alpha Q$ at endpoints and
@@ -2684,6 +2703,51 @@ $ell_k >= 3 R_k x abs(x) q_k - 2 R_k abs(x)^3 w_k$. For levels known from
 storage, lines enclose $h_v-h_w=R_k q_k abs(q_k)$ over the discharges of
 the position and leave the difference free where $w_k=0$. A position whose
 level difference alone would exceed the tunnel capacity cannot be chosen.
+
+=== Passages in the bound
+<sec:passage-bounds>
+
+A passage has no resistance to enter the rows above, and near its sill no
+largest loss. Two properties of @eq:conductance replace it. First, no level in
+the passage exceeds the higher end level $overline(H)$, so for every element
+
+$ Q^2 = integral G_k dif h <= Delta h_k max_(h <= overline(H)) G_k,
+  quad ell >= R abs(Q)^3, quad R = sum_k 1 / (max_(h <= overline(H)) G_k), $
+
+with the gate at its widest opening. This is the friction law of the energy
+balance with a constant $R$. For a full passage it is exact.
+
+Second, the flow $Q(H_s, H_r)$ from a supplying to a receiving level rises with
+$H_s$ and falls with $H_r$, and $abs(Q)$ grows with the opening. Over the
+reachable levels we therefore seek planes
+
+$ Q <= alpha H_s + beta H_r + gamma, quad alpha >= 0 >= beta, $
+
+for the widest opening where $Q > 0$ and the narrowest where $Q < 0$. Exchanging
+the ends bounds $-Q$ and thus gives the planes below $Q$. The slopes come from a
+linear program over a sample of the law that minimizes the plane at the solution
+to be cut. For the constant we use the level $N(H_r, Q)$ that a flow needs, which is
+explicit and increases with both arguments. On a cell
+$[h_0, h_1] times [q_0, q_1]$ of receiving levels and flows
+
+$ Q - alpha H_s - beta H_r <= q_1 - alpha N(h_0, q_0) - beta h_1. $
+
+We halve the cell with the largest right side until it is within 0.2% of the
+flow range of a value that the law attains, and take that right side as $gamma$. It is
+valid wherever the division stops, so the slopes need not be exact. Where
+$Q < 0$ the supplying level and the needed receiving level take these roles.
+Where both levels can lie at or below the sill, the plane must also exceed
+$Q = 0$ there.
+
+With listed positions, let $m$ be the least value of the plane over the
+reachable levels. Then $q_k <= alpha H_s + beta H_r + gamma - (1 - w_k) m$ holds
+for the chosen position and for one without flow. The planes use linear bounds of the
+levels in the volumes and, at a pressure junction, the ends of its head range.
+
+The planes are only as close as the range of levels, because the flow through a
+partly full passage is convex in the supplying level. @eq:volume-step
+keeps this range narrow. In the spatial search the opening stays free within
+its range, so the bound may choose it anew in every hydraulic step.
 
 === Pricing the continuous master before branching
 

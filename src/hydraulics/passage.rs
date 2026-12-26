@@ -45,6 +45,7 @@
 //! the flow `Q` and the gate opening `b`.
 
 use crate::numerics::accuracy::PHYSICAL;
+use crate::operation::data::TunnelPosition;
 use crate::{Bounds, Error, PreparedProblem, TableCurve, Tunnel};
 use num_dual::{Dual64, DualNum, first_derivative};
 use serde::{Deserialize, Serialize};
@@ -234,11 +235,25 @@ pub enum Element {
     /// `G` (m⁵/s²), nondecreasing. `√G`, which is proportional to a wetted
     /// area, is linear between the data; the nearest value applies outside the
     /// levels. A curve that starts at zero is dry below its last zero.
-    /// Several openings make this the gate of the passage.
+    /// Several openings make this the gate of the passage. A wider opening
+    /// conducts at least as much at every level.
     Measured {
         openings: Vec<f64>,
         conductance: Vec<TableCurve>,
     },
+}
+/// `√G` of a measured curve of `G` by level, linear between the data.
+fn measured_root(curve: &TableCurve, level: f64) -> f64 {
+    let (x, y) = (curve.coordinates(), curve.values());
+    let i = x.partition_point(|&v| v <= level);
+    if i == 0 {
+        return y[0].sqrt();
+    }
+    let Some(&next) = x.get(i) else {
+        return y[i - 1].sqrt();
+    };
+    let share = (level - x[i - 1]) / (next - x[i - 1]);
+    (1. - share) * y[i - 1].sqrt() + share * y[i].sqrt()
 }
 fn critical_contraction() -> f64 {
     CRITICAL_CONTRACTION
@@ -329,11 +344,15 @@ impl Element {
                     && conductance
                         .iter()
                         .all(|c| c.values()[0] >= 0. && c.values().windows(2).all(|w| w[1] >= w[0]))
+                    && conductance.windows(2).all(|c| {
+                        let mut levels = c.iter().flat_map(|c| c.coordinates());
+                        levels.all(|&h| measured_root(&c[0], h) <= measured_root(&c[1], h))
+                    })
             }
         };
         if !valid {
             return Err(
-                "a passage element needs a finite floor, positive losses, a contraction in (0,1], a roof where the full section or a gate edge is used, and ordered openings with nonnegative, nondecreasing conductances",
+                "a passage element needs a finite floor, positive losses, a contraction in (0,1], a roof where the full section or a gate edge is used, and ordered openings with nonnegative conductances that increase or stay level with the water level and with the opening",
             );
         }
         Ok(())
@@ -420,18 +439,6 @@ impl Element {
                 } else {
                     (opening - openings[low]) / (openings[high] - openings[low])
                 };
-                let root = |c: &TableCurve, level: f64| {
-                    let (x, y) = (c.coordinates(), c.values());
-                    let i = x.partition_point(|&v| v <= level);
-                    if i == 0 {
-                        return y[0].sqrt();
-                    }
-                    let Some(&next) = x.get(i) else {
-                        return y[i - 1].sqrt();
-                    };
-                    let share = (level - x[i - 1]) / (next - x[i - 1]);
-                    (1. - share) * y[i - 1].sqrt() + share * y[i].sqrt()
-                };
                 let (a, b) = (&conductance[low], &conductance[high]);
                 let mut levels = [a.coordinates(), b.coordinates()].concat();
                 levels.sort_by(f64::total_cmp);
@@ -439,7 +446,7 @@ impl Element {
                 let points: Vec<_> = levels
                     .into_iter()
                     .map(|h| {
-                        let (narrow, wide) = (root(a, h), root(b, h));
+                        let (narrow, wide) = (measured_root(a, h), measured_root(b, h));
                         (K::from(h), share * (wide - narrow) + narrow)
                     })
                     .collect();
@@ -576,6 +583,12 @@ impl<K: Number> Potential<K> {
             None => self.knots[0][1].re(),
         }
     }
+    /// `max √G` over the levels up to `highest`.
+    fn greatest_root_conductance(&self, highest: f64) -> f64 {
+        let below = self.knots.iter().take_while(|k| k[0].re() <= highest);
+        let greatest = below.map(|k| k[1].re()).fold(0., f64::max);
+        greatest.max(self.root_conductance(highest))
+    }
     fn value<D: Number + From<K>>(&self, level: D) -> D {
         let i = self.knots.partition_point(|k| k[0].re() <= level.re());
         let Some(i) = i.checked_sub(1) else {
@@ -684,6 +697,10 @@ impl PreparedPassage {
 }
 
 impl PreparedPassage {
+    /// `1/G_full`, s²/m⁵.
+    pub fn full_loss(&self) -> f64 {
+        self.full.recip()
+    }
     /// `d(Q²/G_full)/dQ` at the least flow, m per m³/s.
     fn least_slope(&self) -> f64 {
         2. * LEAST_FLOW / self.full.sqrt()
@@ -710,6 +727,26 @@ impl PreparedPassage {
             sign * loss,
             gradient[2].min(-loss * q.abs() / b),
         ]
+    }
+    /// Range of the flow between ranges of the end levels, over the openings in
+    /// `range`. The flow rises with the source level and falls with the target
+    /// level, and a wider opening increases it in either direction.
+    pub fn flow_range(&self, range: Bounds, source: Bounds, target: Bounds) -> Bounds {
+        let (wide, narrow) = (self.law(range.max), self.law(range.min));
+        let most = wide.discharge(source.max, target.min);
+        let least = wide.discharge(source.min, target.max);
+        Bounds::new(
+            if least < 0. {
+                least
+            } else {
+                narrow.discharge(source.min, target.max)
+            },
+            if most > 0. {
+                most
+            } else {
+                narrow.discharge(source.max, target.min)
+            },
+        )
     }
     /// The opening in `range` that passes the flows `[H_source, H_target, Q]`
     /// of several steps `t`: a gate holds one position for all of them, so
@@ -810,6 +847,33 @@ impl<K: Number> PassageLaw<'_, K> {
     }
 }
 impl PassageLaw<'_> {
+    pub fn sill(&self) -> f64 {
+        self.sill
+    }
+    /// The level needed on the supplying side of a flow, positive from source
+    /// to target, into the level `receiving`.
+    pub fn needed(&self, receiving: f64, flow: f64) -> f64 {
+        let square = flow * flow;
+        let raise = |level: f64, i: usize| self.raised(level, square, i);
+        let order = 0..self.passage.elements.len();
+        if flow >= 0. {
+            order.rev().fold(receiving, raise)
+        } else {
+            order.fold(receiving, raise)
+        }
+    }
+    /// The least `R` in `R Q² ≤` head loss while no level exceeds `highest`:
+    ///
+    /// ```text
+    ///   Q² = Φ(H_a) − Φ(H_b) ≤ (H_a − H_b) max G,    R = Σ 1 / max G.
+    /// ```
+    pub fn least_loss(&self, highest: f64) -> f64 {
+        // Some water passes from a film above the sill.
+        let highest = highest.max(self.sill + FILM);
+        let loss = |e: &Potential| e.greatest_root_conductance(highest).powi(-2);
+        let fixed = self.passage.elements.iter().flatten();
+        fixed.chain(&self.gate).map(loss).sum()
+    }
     pub fn discharge(&self, source: f64, target: f64) -> f64 {
         let drive = self.residual(source, target, 0.);
         if drive == 0. {
@@ -902,15 +966,33 @@ impl<'a> TunnelLaw<'a> {
 }
 
 impl PreparedProblem<'_> {
-    /// The models that search discrete decisions, bound the income or value
-    /// inflow state one resistance per gate position. Refuse a tunnel whose
-    /// law they would misrepresent.
-    pub(crate) fn require_searchable_tunnels(&self) -> Result<(), Error> {
+    /// Discharge of tunnel `e` at an open gate position, between ranges of the
+    /// heads and within `capacity`.
+    pub(crate) fn tunnel_flow_range(
+        &self,
+        e: usize,
+        gate: &TunnelPosition,
+        source: Bounds,
+        target: Bounds,
+        capacity: Bounds,
+    ) -> Bounds {
+        let Some(passage) = &self.data.topology.passages[e] else {
+            let tunnel = &self.case().system.tunnels[e];
+            return gate.discharge_bounds(tunnel, source, target, capacity);
+        };
+        let flow = passage.flow_range(gate.range, source, target);
+        let within = |q: f64| q.clamp(capacity.min, capacity.max);
+        Bounds::new(within(flow.min), within(flow.max))
+    }
+
+    /// Local water values follow from the slopes of the laws, which vanish in a
+    /// dry passage. Refuse a tunnel with one.
+    pub(crate) fn require_sloped_tunnels(&self) -> Result<(), Error> {
         let tunnels = &self.case().system.tunnels;
         match tunnels.iter().find(|t| t.passage.is_some()) {
             None => Ok(()),
             Some(t) => Err(Error::Input(format!(
-                "{}: only refine, reconstruct and validate_replay support a passage; the search over plans, objective bounds and inflow values do not yet",
+                "{}: inflow values do not support a passage yet",
                 t.name
             ))),
         }

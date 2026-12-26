@@ -544,6 +544,11 @@ impl Improvement<'_, '_> {
         {
             Ok((fine, error, refinement)) => {
                 let converged = error.converged();
+                if converged && fine.validation.feasible && !result.validation.feasible {
+                    // Limits moved inward guide the solver. The physical ones
+                    // decide.
+                    self.release(result)?;
+                }
                 result.time_error = Some(error);
                 let feasible = [result.validation.feasible, fine.validation.feasible];
                 Ok(match (converged, feasible) {
@@ -559,6 +564,25 @@ impl Improvement<'_, '_> {
             Err(Error::Input(_)) => Err(Error::NoSolution(
                 "nonlinear iterate cannot be replayed".into(),
             )),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Judge a schedule that misses limits moved inward by the physical ones.
+    fn release(&self, result: &mut Schedule) -> Result<(), Error> {
+        if self.restricted.is_none() {
+            return Ok(());
+        }
+        let controls = result.controls()?;
+        match self.physics().reconstruct_before(&controls, self.deadline) {
+            Ok(physical) if physical.validation.feasible => {
+                let (status, iterations) = (result.solver_status, result.iterations);
+                *result = physical;
+                (result.solver_status, result.iterations) = (status, iterations);
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.failed_attempt() || matches!(error, Error::Input(_)) => Ok(()),
             Err(error) => Err(error),
         }
     }

@@ -156,7 +156,7 @@ pub(crate) struct TunnelPosition {
     pub opening: f64,
     pub resistance: f64,
     pub range: Bounds,
-    /// Largest resistance over `range`.
+    /// Largest resistance over `range`. Infinite for a passage.
     pub resistance_max: f64,
 }
 impl TunnelPosition {
@@ -211,6 +211,17 @@ impl TunnelPosition {
     }
 }
 
+/// The highest head that either of two nodes may have.
+fn highest_head(system: &crate::HydroSystem, (a, b): (usize, usize)) -> f64 {
+    let lakes = system.reservoirs.iter();
+    let highest: Vec<f64> = lakes
+        .map(|r| r.level.trial_level(r.storage.max))
+        .chain(system.junctions.iter().map(|j| j.head.max))
+        .chain(system.boundaries.iter().map(|b| b.head))
+        .collect();
+    highest[a].max(highest[b])
+}
+
 /// Resistance `R(b)` of an open gate, s²/m⁵: `loss_factor / b` without a
 /// gate-loss curve, else `loss_factor + G(b)`.
 pub(crate) fn gate_resistance(tunnel: &crate::Tunnel, opening: f64) -> f64 {
@@ -252,6 +263,36 @@ pub(crate) fn opening_at(tunnel: &crate::Tunnel, range: Bounds, resistance: f64)
         range.min
     } else {
         range.max
+    }
+}
+
+/// The loss law of an adjustable gate, to find its opening.
+#[derive(Clone)]
+pub(crate) struct GateLaw {
+    pub tunnel: std::sync::Arc<crate::Tunnel>,
+    pub passage: Option<std::sync::Arc<crate::hydraulics::passage::PreparedPassage>>,
+}
+impl GateLaw {
+    pub fn new(problem: &crate::PreparedProblem<'_>, e: usize) -> Self {
+        Self {
+            tunnel: std::sync::Arc::new(problem.case().system.tunnels[e].clone()),
+            passage: problem.data.topology.passages[e].clone(),
+        }
+    }
+    /// The opening in `range` that passes `flow` between two heads, or else the
+    /// one that comes nearest.
+    pub fn opening(&self, range: Bounds, source: f64, target: f64, flow: f64) -> f64 {
+        if let Some(passage) = &self.passage {
+            return passage.opening_for(range, range.max, &[[source, target, flow]]);
+        }
+        let drop = source - target;
+        let resistance = if flow * drop > 0. {
+            drop / (flow * flow.abs())
+        } else {
+            // Only the least flow comes near a flow against the drop.
+            f64::INFINITY
+        };
+        opening_at(&self.tunnel, range, resistance)
     }
 }
 
@@ -307,9 +348,9 @@ fn move_inward(limits: &mut Bounds, physical: Bounds, coarse: Bounds, fine: Boun
 
 impl OperatingData {
     /// Limits for a new solve on coarser time steps, after the plan of the last
-    /// one exceeded the `physical` limits on `fine` steps. Discharge is held
-    /// over each operating interval, but head depends on the time steps, and
-    /// with it power, the discharges that the efficiency tables admit and the
+    /// one exceeded the `physical` limits on `fine` steps. Discharge and gate
+    /// openings are held over each operating interval, but head depends on the
+    /// time steps, and with it tunnel flow, stored volume, power, the discharges that the efficiency tables admit and the
     /// power that activated reserves reach. `None` if no limit moves.
     pub fn restricted(
         &self,
@@ -345,6 +386,34 @@ impl OperatingData {
                 let (coarse_power, fine_power) = (coarse.plant_power[i][t], fine.plant_power[i][t]);
                 move_inward(&mut limits.power, power, coarse_power, fine_power);
                 moved |= before != limits.power;
+            }
+        }
+        for (e, row) in out.tunnels.iter_mut().enumerate() {
+            for (t, limits) in row.iter_mut().enumerate() {
+                let mut flow = Bounds::new(0., limits.capacity);
+                let capacity = Bounds::new(0., physical.tunnels[e][t].capacity);
+                let (coarse, fine) = (coarse.tunnel_flow[e][t], fine.tunnel_flow[e][t]);
+                move_inward(&mut flow, capacity, coarse, fine);
+                moved |= flow.max != limits.capacity;
+                limits.capacity = flow.max;
+            }
+        }
+        for (r, limits) in out.reservoirs.iter_mut().enumerate() {
+            let physical = &physical.reservoirs[r];
+            for t in 0..limits.interval_storage.len() {
+                let (coarse, fine) = (coarse.storage[r][t], fine.storage[r][t]);
+                for (limit, physical, k) in [
+                    (
+                        &mut limits.interval_storage[t],
+                        physical.interval_storage[t],
+                        0,
+                    ),
+                    (&mut limits.storage[t + 1], physical.storage[t + 1], 1),
+                ] {
+                    let before = *limit;
+                    move_inward(limit, physical, coarse[k], fine[k]);
+                    moved |= before != *limit;
+                }
             }
         }
         moved.then_some(out)
@@ -1005,7 +1074,7 @@ impl OperatingData {
             });
         }
         let mut tunnels = Vec::new();
-        for tunnel in &system.tunnels {
+        for (e, tunnel) in system.tunnels.iter().enumerate() {
             let object = Object::Tunnel(tunnel.name.clone());
             let m = series.get(&object);
             let mut intervals = Vec::new();
@@ -1073,6 +1142,14 @@ impl OperatingData {
                         passage
                             .validate_openings(position.range)
                             .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
+                    }
+                    // A passage has no resistance of its own. State the least
+                    // over all levels; near its sill it has no greatest.
+                    let law = topology.passages[e].as_ref().expect("a prepared passage");
+                    let highest = highest_head(system, topology.tunnel_nodes[e]);
+                    for position in positions.iter_mut().filter(|p| p.opening > 0.) {
+                        position.resistance = law.law(position.range.max).least_loss(highest);
+                        position.resistance_max = f64::INFINITY;
                     }
                 }
                 intervals.push(TunnelInterval {

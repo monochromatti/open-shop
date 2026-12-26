@@ -3,6 +3,7 @@
 //! ```text
 //!   storage mean   h̄[r,t] = mean level over the step's storage path
 //!   tunnel         h_a − h_b = r Q |Q| through the chosen gate position
+//!   passage        (h_a − h_b) Q ≥ R |Q|³ next to the planes of `passages`
 //!   machine head   h = on · (h_up − T(Σq) − max(h_down, floor) − k q²)
 //!   efficiency     η = on · η(q, h),  η ≥ η_min · on
 //!   power          P = 0.00981 h q η η_e(P)   (pump: P η η_m = 0.00981 h q)
@@ -309,6 +310,11 @@ impl<'m> Network<'_, 'm> {
                 let k = next_continuous.replace(next_continuous.get() + 1);
                 let (b, r) = (gate_b[[k]], gate_r[[k]]);
                 model.set_bounds(b, gate.range.min, gate.range.max)?;
+                if tunnel.passage.is_some() {
+                    // Its opening stays free within the range.
+                    model.fix(r, gate.resistance)?;
+                    return Ok((b.into(), self.zero + gate.resistance));
+                }
                 model.set_bounds(r, gate.resistance, gate.resistance_max)?;
                 match &tunnel.gate_loss_factor_curve {
                     None => equation(model, (r * b - tunnel.loss_factor).into()),
@@ -352,6 +358,15 @@ impl<'m> Network<'_, 'm> {
                     let q = self.tunnel[e][t] / scale;
                     constraint!(model, q <= open * (interval.capacity / scale));
                     constraint!(model, -q <= open * (interval.capacity / scale));
+                    if tunnel.passage.is_some() {
+                        let cube = q.square() * q.abs() * resistance;
+                        let drop = (head[a][t] - head[b][t]) / self.head_unit;
+                        constraint!(
+                            model,
+                            cube * (scale * (scale / self.head_unit)) - drop * q <= EQUATION_RADIUS
+                        );
+                        continue;
+                    }
                     let drop = mouth_drop(tunnel, resistance, head[a][t], head[b][t], self.zero)
                         / self.head_unit;
                     let signed_square = q * q.abs();

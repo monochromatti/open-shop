@@ -66,6 +66,31 @@ Gap to the upper bound, with a target of 0.1%:
 
 Tokke–Vinje over fourteen days reaches a gap of 1.51% in 90 seconds.
 
+
+## Partly full passages
+
+A shallow lake feeds a deep one through 2 km of 5 m × 5 m tunnel with a gate
+after 800 m, and a station of 60 m³/s draws from the deep lake. In the mixed
+case an upper lake with its own station releases into a river that reaches the
+shallow lake after 5 hours. Hourly prices, 10 s for the first four rows and
+20 s for the others, the latter on two cores:
+
+| Case | First plan (s) | Income | Gap |
+| --- | ---: | ---: | ---: |
+| Partly full, 7 days, water worth more in the deep lake | 0.4 | 129,358 | 0.93% |
+| Partly full, 7 days, worth more in the shallow lake | 0.3 | 128,106 | 1.98% |
+| Filling, 7 days | 0.4 | 141,529 | 0.65% |
+| Always full, 7 days | 0.4 | 190,885 | 0.28% |
+| Mixed, 7 days | 0.6 | 541,536 | 0.48% |
+| Mixed, 7 days, listed gate positions | 1.1 | 541,540 | 0.62% |
+| Mixed, 14 days, filling | 1.1 | 1,082,270 | 0.46% |
+
+The always full case has the same income to 0.01% and the same gap as a tunnel
+with the equivalent `loss_factor`. The gap of a partly full passage comes from
+planes over the reachable levels. Letting each lake drain only as fast as its
+own falling level allows was decisive: over one day it reduced the gap from 1.6%
+to 0.05% in the first case and from 2.0% to 0.3% in the second.
+
 ## Robustness
 
 **Settings.** Each of nine internal constants of the dispatch was multiplied

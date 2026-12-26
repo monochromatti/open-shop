@@ -8,6 +8,8 @@
 //!   reservoir   Ψ(V) = ∫ (level(v) − D) dv   gives   dΨ/dt = h (inflow − outflow), so
 //!               Σ leaving energy ≤ (Ψ(V[t]) − Ψ(V[t+1])) / T + arriving energy
 //!   tunnel      delivered = entering − loss,   loss ≥ R |Q|³
+//!   passage     the same with its least loss, and planes around its
+//!               discharge between two levels                  (passages.rs)
 //!   junction    Σ drawn by units and leaving tunnels ≤ Σ delivered
 //!   unit        x + y = q h_source,   y ≥ q (h_outlet − lowest outlet head)
 //!               P ≤ α x + a q + c · on                              (surface.rs)
@@ -27,8 +29,9 @@
 use super::{
     curves::upper_envelope,
     cuts::{EnergyRows, GRAVITY, Store, TunnelStep, UnitRows, UnitStep},
-    gates::{Branch, Gates},
+    gates::{Branch, Gates, Position},
     hydraulics::Network,
+    passages::{End, PassageStep},
     relaxation::{storage_residual_bounds, tunnel_residual_bounds},
     surface::{PowerSurface, Reach},
 };
@@ -38,7 +41,10 @@ use crate::{
     numerics::LinearForm,
     optimization::{master::Master, nlp::linear_expression},
 };
-use oximo::prelude::*;
+use oximo::{
+    expr::{LinearTerms, extract_linear},
+    prelude::*,
+};
 
 /// A head above the datum: linear upper and lower estimates and its range.
 #[derive(Clone, Copy)]
@@ -269,6 +275,7 @@ impl<'m> Network<'_, 'm> {
         let (stored, stores) = account.stored_energy()?;
         let mut units: Vec<_> = (0..nu).map(|g| account.power_law(g)).collect();
         let mut tunnels = Vec::new();
+        let mut passages = Vec::new();
         for (t, &j) in mesh.interval.iter().enumerate() {
             let mut step = account.step(t, j)?;
             for (g, rows) in units.iter_mut().enumerate() {
@@ -278,6 +285,7 @@ impl<'m> Network<'_, 'm> {
             for e in 0..ne {
                 let (x, loss) = (tunnel_energy[[e, t]], tunnel_loss[[e, t]]);
                 let branches = &mut gates.branches[e][t];
+                passages.extend(account.passage(&step, e, branches, &gates.positions[e][j])?);
                 tunnels.extend(account.convey(&mut step, e, x.into(), loss.into(), branches)?);
             }
             for g in 0..nu {
@@ -304,6 +312,7 @@ impl<'m> Network<'_, 'm> {
             units,
             stations,
             tunnels,
+            passages,
             stores,
             hours: mesh.dt.clone(),
             price: highest_price(problem),
@@ -574,9 +583,16 @@ impl<'a, 'm> Account<'a, 'm> {
         let positions = &problem.data.operating.tunnels[e][step.j].positions;
         let open = positions.iter().filter(|p| p.opening > 0.);
         let largest = open.map(|p| p.resistance_max).fold(0., f64::max);
+        // Near its sill a passage has no largest R, but the ends limit the loss.
         let cube = |q: f64| largest * q.abs().powi(3);
-        model.set_bounds(lost, 0., cube(most) / s)?;
-        if flow.max > flow.min {
+        let drop = (from.range.max - to.range.min).max(to.range.max - from.range.min);
+        let greatest = if largest.is_finite() {
+            cube(most)
+        } else {
+            most * drop.max(0.)
+        };
+        model.set_bounds(lost, 0., greatest / s)?;
+        if flow.max > flow.min && largest.is_finite() {
             let slope = (cube(flow.max) - cube(flow.min)) / (flow.max - flow.min);
             let offset = cube(flow.min) - slope * flow.min;
             constraint!(model, loss / s <= (q * slope + offset) / s);
@@ -587,11 +603,18 @@ impl<'a, 'm> Account<'a, 'm> {
         for branch in branches {
             // At levels known from storage, discharge and level difference
             // determine each other at a given position.
-            if branch.chosen.is_some() || !(self.is_junction(a) || self.is_junction(b)) {
+            branch.entering = Some((
+                id(self.master.tunnel[[e, t]].into()),
+                id(entering),
+                self.datum[a],
+            ));
+            if largest.is_finite()
+                && (branch.chosen.is_some() || !(self.is_junction(a) || self.is_junction(b)))
+            {
                 head_law(model, branch, from, to, zero, self.network.head_unit);
             }
             let share = if several {
-                column(model, Bounds::new(0., cube(most) / s))?
+                column(model, Bounds::new(0., greatest / s))?
             } else {
                 lost
             };
@@ -612,6 +635,52 @@ impl<'a, 'm> Account<'a, 'm> {
             constraint!(model, sum == lost);
         }
         Ok(laws)
+    }
+
+    /// The open positions of a passage between the heads of this step.
+    fn passage(
+        &self,
+        step: &Step<'m>,
+        e: usize,
+        branches: &mut [Branch<'m>],
+        positions: &[Position],
+    ) -> Result<Vec<PassageStep>, Error> {
+        let topology = &self.problem.data.topology;
+        let Some(passage) = &topology.passages[e] else {
+            return Ok(vec![]);
+        };
+        let end = |n: usize| {
+            let linear = |x: Expr<'m>| {
+                extract_linear(&self.model.arena(), x.id)
+                    .map(LinearTerms::into_owned)
+                    .ok_or_else(|| Error::Model("a head estimate must be linear".into()))
+            };
+            Ok::<_, Error>(End {
+                above: linear(step.head[n].above)?,
+                below: linear(step.head[n].below)?,
+                datum: self.datum[n],
+                range: self.domains[step.t][n],
+            })
+        };
+        let (a, b) = topology.tunnel_nodes[e];
+        let (source, target) = (end(a)?, end(b)?);
+        let highest = source.range.max.max(target.range.max);
+        let result = branches.iter_mut().map(|branch| {
+            let openings = positions[branch.position].range;
+            // No level in the passage exceeds those at its ends.
+            branch.resistance = passage.law(openings.max).least_loss(highest);
+            PassageStep {
+                t: step.t,
+                flow: id(branch.flow),
+                chosen: branch.chosen,
+                range: branch.range,
+                openings,
+                source: source.clone(),
+                target: target.clone(),
+                passage: std::sync::Arc::clone(passage),
+            }
+        });
+        Ok(result.collect())
     }
 
     /// Water that unit `g` delivers to a junction arrives with its head.

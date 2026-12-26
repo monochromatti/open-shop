@@ -12,7 +12,8 @@
 //!                 can reach, and the relaxation is built again on these
 //!                 (volumes.rs)
 //! 3. plan search  the relaxation with energy conserved through the pressure
-//!                 network (energy.rs) and gate positions (gates.rs); branch
+//!                 network (energy.rs), gate positions (gates.rs) and planes
+//!                 around the discharge of passages (passages.rs); branch
 //!                 on decisions and reservoir volumes, and value each complete
 //!                 plan by nonlinear dispatch                     (search.rs);
 //!                 completion.rs finds first plans near the relaxation,
@@ -36,6 +37,7 @@ mod hydraulics;
 mod linearized;
 mod master;
 mod model;
+mod passages;
 mod relaxation;
 mod search;
 mod spill;

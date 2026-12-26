@@ -10,7 +10,7 @@ use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Bounds, Controls, Error, Object, Plant, PreparedProblem, ScheduleCase, SoftTarget, Tunnel,
     Unit,
-    operation::data::opening_at,
+    operation::data::GateLaw,
     optimization::{master::Master, start::DiscreteControls},
     reserves::CapacityIds,
 };
@@ -355,7 +355,11 @@ struct Throttle {
     position: usize,
     flow: VarId,
     loss: VarId,
-    law: std::sync::Arc<crate::Tunnel>,
+    /// Flow of all positions, and its energy flux at the source above `datum`.
+    total: VarId,
+    entering: VarId,
+    datum: f64,
+    law: GateLaw,
     range: Bounds,
     flow_scale: f64,
     energy_scale: f64,
@@ -363,14 +367,16 @@ struct Throttle {
 
 impl Throttle {
     fn opening(&self, x: impl Fn(VarId) -> f64) -> f64 {
-        let flow = (x(self.flow) * self.flow_scale).abs();
+        let flow = x(self.flow) * self.flow_scale;
+        let total = x(self.total) * self.flow_scale;
         // Without discharge any opening holds.
-        if flow < PHYSICAL * self.flow_scale {
+        if flow.abs().min(total.abs()) < PHYSICAL * self.flow_scale {
             return self.range.max;
         }
-        // loss = Q (h_a − h_b) = R(b) |Q|³
-        let resistance = x(self.loss) * self.energy_scale / flow.powi(3);
-        opening_at(&self.law, self.range, resistance)
+        // The energy Q (h_a − datum) enters, of which Q (h_a − h_b) is lost.
+        let source = self.datum + x(self.entering) * self.energy_scale / total;
+        let target = source - x(self.loss) * self.energy_scale / flow;
+        self.law.opening(self.range, source, target, flow)
     }
 }
 
@@ -382,11 +388,12 @@ fn throttles(
 ) -> Vec<Throttle> {
     let mut result = Vec::new();
     for (e, steps) in gates.branches.iter().enumerate() {
-        let law = std::sync::Arc::new(problem.case().system.tunnels[e].clone());
+        let law = GateLaw::new(problem, e);
         for (j, cell) in problem.mesh.cells.iter().enumerate() {
             for branch in &steps[cell.start] {
                 let p = gates.positions[e][j][branch.position].range;
-                if let (Some(flow), Some(loss)) = (branch.flow.var_id(), branch.loss)
+                if let (Some(flow), Some(loss), Some((total, entering, datum))) =
+                    (branch.flow.var_id(), branch.loss, branch.entering)
                     && p.min < p.max
                 {
                     result.push(Throttle {
@@ -395,7 +402,10 @@ fn throttles(
                         position: branch.position,
                         flow,
                         loss,
-                        law: std::sync::Arc::clone(&law),
+                        total,
+                        entering,
+                        datum,
+                        law: law.clone(),
                         range: p,
                         flow_scale,
                         energy_scale,
