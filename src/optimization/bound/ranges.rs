@@ -101,6 +101,22 @@ impl Row {
         let ends = self.terms.iter().map(|term| Self::ends(term, lb, ub));
         ends.fold((0., 0.), |(least, most), (l, u)| (least + l, most + u))
     }
+
+    /// Largest amount in a row with this range. `PHYSICAL` of it is the
+    /// accuracy to which the row holds.
+    fn size(&self, least: f64, most: f64) -> f64 {
+        [least, most, self.lower, self.upper]
+            .into_iter()
+            .filter(|v| v.is_finite())
+            .fold(0., |size: f64, v| size.max(v.abs()))
+    }
+
+    /// Whether the row holds at every point within the ranges.
+    pub fn redundant(&self, lb: &[f64], ub: &[f64]) -> bool {
+        let (least, most) = self.range(lb, ub);
+        let error = PHYSICAL * self.size(least, most);
+        least >= self.lower - error && most <= self.upper + error
+    }
 }
 
 /// The rows of a program and the rows in which each column occurs.
@@ -171,10 +187,7 @@ impl Rows {
             visits[i] += 1;
             let row = &self.list[i];
             let (mut least, mut most) = row.range(lb, ub);
-            let size = [least, most, row.lower, row.upper]
-                .into_iter()
-                .filter(|v| v.is_finite())
-                .fold(0., |size: f64, v| size.max(v.abs()));
+            let size = row.size(least, most);
             if least > row.upper + PHYSICAL * size || most < row.lower - PHYSICAL * size {
                 return Err(i);
             }

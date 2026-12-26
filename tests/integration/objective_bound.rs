@@ -338,12 +338,13 @@ fn single_penstock_bound_covers_drawdown_after_cold_projection() {
     // Net head is 100 - 0.18 q - 0.2 q². The derivative of q times
     // this head is positive throughout [0,10], even at full discharge.
     let exact = 100. * 0.00981 * 0.9 * 10. * (100. - 1.8 - 20.);
+    let accuracy = 1e-3;
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions::default();
     for _ in 0..2 {
-        let result = problem.solve_with_gap(&options, 0.05).unwrap();
+        let result = problem.solve_with_gap(&options, accuracy / exact).unwrap();
         assert!(result.bound.upper_bound >= exact - 1e-4);
-        assert!((result.schedule.objective - exact).abs() < 1e-3);
+        assert!((result.schedule.objective - exact).abs() < accuracy);
         assert_eq!(result.schedule.grid, result.bound.hydraulic_grid);
         let (fine, error) = problem
             .validate_replay(&result.schedule, &options.time_accuracy)

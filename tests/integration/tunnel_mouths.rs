@@ -201,3 +201,22 @@ fn dispatch_and_bound_use_the_mouth_law() {
     bad.system.tunnels[0].source_mouth = mouth(98., 0.);
     assert!(SchedulingProblem::new(&bad).is_err());
 }
+
+#[test]
+fn flow_through_mouths_is_bounded_by_the_mouth_law() {
+    // The tunnel may carry 20 m³/s. The fall of A above the dry mouth drives
+    // about 2 m³/s, and an inlet weir with 1 m of depth admits 1 m³/s.
+    let options = SolveOptions {
+        time_limit: 10.,
+        ..Default::default()
+    };
+    for inlet in [None, mouth(99., 1.)] {
+        let a = lake("A", 100., 1e-6, 0.);
+        let mut c = case(a, lake("B", 20., 1e-6, 0.01), 60);
+        c.system.tunnels[0].source_mouth = inlet;
+        c.system.tunnels[0].target_mouth = mouth(80., 100.);
+        let problem = SchedulingProblem::new(&c);
+        let result = problem.unwrap().solve_with_gap(&options, 0.01);
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+}

@@ -29,6 +29,7 @@ use super::{
     cuts::{EnergyRows, GRAVITY, Store, TunnelStep, UnitRows, UnitStep},
     gates::{Branch, Gates},
     hydraulics::Network,
+    mouths::{acting_head, friction_lines, weir_flow},
     relaxation::{storage_residual_bounds, tunnel_residual_bounds},
     surface::{PowerSurface, Reach},
 };
@@ -561,6 +562,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 let arriving = column(model, Bounds::new(-span, span))?;
                 product_ceiling(model, arriving * s, q, flow, to, s);
                 step.leaving[b] = step.leaving[b] - arriving * s;
+                self.limit_mouth_flow(step, e, q);
             }
             return Ok(Vec::new());
         }
@@ -612,6 +614,54 @@ impl<'a, 'm> Account<'a, 'm> {
             constraint!(model, sum == lost);
         }
         Ok(laws)
+    }
+
+    /// The greatest flow each way through a tunnel with mouths (mouths.rs).
+    fn limit_mouth_flow(&self, step: &Step<'m>, e: usize, q: Expr<'m>) {
+        let problem = self.problem;
+        let tunnel = &problem.case().system.tunnels[e];
+        let interval = &problem.data.operating.tunnels[e][step.j];
+        let open = interval.positions.iter().filter(|p| p.opening > 0.);
+        let resistance = open.map(|p| p.resistance).fold(f64::INFINITY, f64::min);
+        if !resistance.is_finite() {
+            return;
+        }
+        let (a, b) = problem.data.topology.tunnel_nodes[e];
+        let ends = [(a, tunnel.source_mouth), (b, tunnel.target_mouth)];
+        let scale = tunnel.capacity.max(1.);
+        for (sign, [(from, inlet), (to, outlet)]) in [(1., ends), (-1., [ends[1], ends[0]])] {
+            let (source, target) = (step.head[from], step.head[to]);
+            let depth = source.above - source.range.min;
+            let absolute = |n: usize, range: Bounds| {
+                Bounds::new(range.min + self.datum[n], range.max + self.datum[n])
+            };
+            let heads = absolute(from, source.range);
+            let most = |limit: Expr<'m>| {
+                constraint!(self.model, q * sign / scale <= limit / scale + EQUATION);
+            };
+            let acting = acting_head(heads, inlet);
+            let highest = acting.value + acting.slope * (heads.max - heads.min);
+            let mut lower_ends = vec![(target.below + self.datum[to], absolute(to, target.range))];
+            if let Some(m) = outlet {
+                let z = m.elevation;
+                lower_ends.push((self.network.zero + z, Bounds::new(z, z)));
+            }
+            for (low, range) in lower_ends {
+                let drop = Bounds::new(acting.value - range.max, highest - range.min);
+                if drop.max <= 0. {
+                    most(self.network.zero);
+                } else if resistance > 0. {
+                    let head = depth * acting.slope + acting.value - low;
+                    for line in friction_lines(drop, resistance) {
+                        most((head - line.root) * line.slope);
+                    }
+                }
+            }
+            if let Some(mouth) = inlet {
+                let weir = weir_flow(heads, mouth);
+                most(depth * weir.slope + weir.value);
+            }
+        }
     }
 
     /// Water that unit `g` delivers to a junction arrives with its head.

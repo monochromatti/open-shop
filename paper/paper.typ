@@ -2575,6 +2575,18 @@ Friction is convex in the discharge, so tangents at a trial flow $x$ give
 
 $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
 
+A tunnel with exposed mouths does not join the two accounts, because water
+that falls from a dry mouth loses energy that the friction law omits. Its flow
+is still limited by @eq:mouths. For flow from $v$ to $w$ through the widest
+opening, let $hat(E)_v >= E_v$ be the chord of $max(H_v, z_v)$ over the
+reachable heads. The driving head is at most $D = hat(E)_v - H_w$ and at most
+$D = hat(E)_v - z_w$. Tangents to the square root at trial drops $d > 0$ give
+
+$ Q <= sqrt([D]_+ \/ R) <= (D + d) / (2 sqrt(R d)), quad D >= -d, $
+
+and the chord of $W_v$ over the reachable heads bounds $Q$ at a supplying
+mouth. The same rows with the ends exchanged bound the reverse flow.
+
 === Power limits at the ends of a step
 
 The variable for power is a mean over the step, but its limit holds at every

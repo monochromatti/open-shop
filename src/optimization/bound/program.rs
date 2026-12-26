@@ -149,7 +149,9 @@ impl Program {
     ///
     /// Columns whose range is below the solver's accuracy are constants. A
     /// row that no point within the ranges can violate has zero price. The
-    /// solver receives neither.
+    /// solver receives neither. Decisions can determine a column up to
+    /// rounding, and stretching such a range to one would turn the rounding
+    /// into a contradiction.
     fn solve(&self, margin: f64, proof: f64) -> Option<(Solution, bool)> {
         let narrow = |l: f64, u: f64| {
             if u - l > 4. * margin {
@@ -177,8 +179,7 @@ impl Program {
         // Row and scale of each equality and inequality passed to the solver.
         let (mut equal, mut ranged) = (vec![], vec![]);
         for (i, row) in self.rows.list.iter().enumerate() {
-            let (least, most) = row.range(&self.lb, &self.ub);
-            if least >= row.lower && most <= row.upper
+            if row.redundant(&self.lb, &self.ub)
                 || row.terms.iter().all(|&(j, _)| place[j].is_none())
             {
                 continue;
@@ -294,6 +295,22 @@ mod tests {
         let optimum = program.optimum().unwrap();
         let bound = optimum.bound(&model, &program.ranges()).unwrap();
         assert!((7.5..7.50001).contains(&bound), "{bound}");
+    }
+
+    #[test]
+    fn a_column_known_up_to_rounding_is_no_contradiction() {
+        // Two pipes at rest give one junction head twice.
+        let model = Model::new("known head");
+        variable!(model, 0. <= flow <= 1.);
+        variable!(model, 0.5 <= head <= 0.5 + 1e-8);
+        constraint!(model, flow + 10. * head <= 5.5);
+        constraint!(model, 10. * head == 5. + 2e-8);
+        constraint!(model, 16. * head == 8. + 1e-7);
+        objective!(model, Max, flow);
+        let mut program = Program::new(&model, &[], PHYSICAL).unwrap();
+        (program.lb[1], program.ub[1]) = (0.5, 0.5 + 1e-8);
+        let point = program.point().ok().unwrap();
+        assert!((point[0] - 0.5).abs() < 1e-5);
     }
 
     #[test]
