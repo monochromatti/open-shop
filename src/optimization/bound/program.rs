@@ -81,11 +81,7 @@ impl Program {
             self.ub.push(range.max);
             whole.push(false);
         }
-        for row in added {
-            let mut row = row.clone();
-            row.merge();
-            rows.push(row);
-        }
+        rows.extend_from_slice(added);
         self.rows = Rows::new(rows, whole);
     }
 

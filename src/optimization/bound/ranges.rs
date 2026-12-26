@@ -128,9 +128,11 @@ pub(super) struct Rows {
 }
 
 impl Rows {
-    pub fn new(rows: Vec<Row>, whole: Vec<bool>) -> Self {
+    /// Range tightening divides by each coefficient, so none may be zero.
+    pub fn new(mut rows: Vec<Row>, whole: Vec<bool>) -> Self {
         let mut of_column = vec![vec![]; whole.len()];
-        for (i, row) in rows.iter().enumerate() {
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.merge();
             for &(j, _) in &row.terms {
                 of_column[j].push(i);
             }
@@ -310,6 +312,21 @@ const GAIN: f64 = 0.01;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_term_without_effect_limits_no_column() {
+        let row = Row {
+            terms: vec![(0, 0.), (1, 1.)],
+            lower: 0.,
+            upper: f64::INFINITY,
+            equality: false,
+        };
+        let rows = Rows::new(vec![row], vec![false; 2]);
+        let (mut lb, mut ub) = ([0.; 2], [1.; 2]);
+        let mut work = Propagation::new(1);
+        assert!(rows.propagate(0..1, &mut lb, &mut ub, &mut work).is_ok());
+        assert_eq!((lb, ub), ([0.; 2], [1.; 2]));
+    }
 
     #[test]
     fn range_tightening_keeps_every_feasible_point_and_fixes_impossible_states() {
