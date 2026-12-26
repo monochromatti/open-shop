@@ -1448,6 +1448,14 @@ widest and narrowest openings then give
 
 $ sigma r(R_min) >= -M (1 - w), quad sigma r(R_max) <= M (1 - w). $
 
+The mean flow of a step can keep within the capacity $C$ of the tunnel when the
+flow at the start or end does not. Between reservoirs, a position of a gate with
+a choice must therefore also satisfy
+
+$ sigma D <= R_max C^2 + M (1 - w) $
+
+at the volumes at both ends of the step.
+
 The plan thus chooses the flow through an adjustable gate, and the opening $b$
 follows from $R(b) = D \/ (Q abs(Q))$.
 

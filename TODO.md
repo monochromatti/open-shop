@@ -7,13 +7,11 @@
   in the March 2024 week (most of 3.8% of its 6.4% gap). The lines above the
   tunnel law are loose while the levels can range over metres. See
   `docs/solver-experiments.md`.
-- Two kinds of small random case still get no result. In one, an open gate exceeds
-  the capacity of its tunnel at the start of a step but not on average over it,
-  and the approximate laws near a trajectory contradict every plan, so completion
-  fails until time runs out. Rows for the flow at the ends of a step, and
-  completion without these laws, did not solve it and lowered the income of
-  Tokke–Vinje weeks. In the other, all units stay off and rounding puts the
-  income 4e-5 above its bound, which is reported as an error.
+- When all units stay off, rounding can put the income of a small case 4e-5 above
+  its bound, which is reported as an error.
+- A plan that dispatch rejects is excluded alone, without the reason. The next
+  plans can fail in the same way. Learn from a rejected plan which decisions
+  caused the excess (as in Benders decomposition).
 - The tree search does not get past its first linear program on week-long
   watercourses, and cannot be interrupted when a plan with finer time steps makes
   the rest of the search unnecessary.
