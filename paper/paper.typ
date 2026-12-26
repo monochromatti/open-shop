@@ -2124,9 +2124,7 @@ How much further could a different commitment improve the schedule?
 To answer this question we compare the reconstructed value $L$ with an
 upper bound $U$ on the same finite model. We take the common refinement
 of the local hydraulic partitions and reconstruct the controls on this
-grid. No schedule on this grid earns more than $max(U, L)$, whatever the controls
-that give $L$. These must keep all limits on their own partitions. Merging the partitions
-moves the levels slightly, so on the common grid a limit that binds can be exceeded. We then relax the hydraulic equations to obtain a mixed-integer
+grid. We then relax the hydraulic equations to obtain a mixed-integer
 linear problem whose feasible set contains every physical solution on
 that grid.
 
@@ -2728,9 +2726,7 @@ than the operating grid. A search with a requested gap therefore first finds
 one verified schedule. Its steps form the common grid for the search and the
 bound. Hydraulic systems can have separate steps, and their errors then add up
 on the common ones. We divide the common steps until the replay with finer steps
-agrees with the schedule to the stated accuracy. If the schedule exceeds a limit on the
-common steps, we dispatch it again there with the same discrete decisions, because the
-search returns a schedule on these steps.
+agrees with the schedule to the stated accuracy.
 
 Where dispatch refines the grid of a later plan, we reconstruct
 its controls on the common grid and check them by finer replay. A plan can fail

@@ -2,7 +2,7 @@
 //! The integer model supplies an upper bound and candidate controls only.
 
 use super::solve::Trace;
-use crate::optimization::{bound::Candidate, start::StartingPoint};
+use crate::optimization::bound::Candidate;
 use crate::{
     BoundScope, BoundedSchedule, Controls, Error, ObjectiveBound, PreparedProblem, Schedule,
     SolveOptions, TimeAccuracy,
@@ -59,7 +59,7 @@ pub struct BoundedReport {
 impl PreparedProblem<'_> {
     /// Bound the objective on a common refinement of the supplied schedule's
     /// hydraulic partitions. Reconstruct its controls on that common grid to
-    /// establish its value. The bound concerns this finite model,
+    /// establish the feasible value. The bound concerns this finite model,
     /// not a different local-grid model or the continuous-time problem.
     /// The bounding allowance in seconds covers the linear and spatial solves.
     pub fn objective_bound(
@@ -434,10 +434,6 @@ impl PreparedProblem<'_> {
         best
     }
 
-    /// The model on common time steps, and `schedule` there. Merging the steps
-    /// of separate hydraulic systems moves the levels slightly, so a schedule
-    /// at a limit can exceed it by a little more than replay accepts. It must
-    /// keep its limits on its own steps.
     fn bound_model(
         &self,
         schedule: &Schedule,
@@ -451,66 +447,18 @@ impl PreparedProblem<'_> {
             ));
         }
         let problem = self.on_mesh_before(grid, transport_substeps, deadline)?;
-        let controls = schedule.controls()?;
-        let common = problem.reconstruct_before(&controls, deadline)?;
-        let kept = common.validation.feasible
-            || self
-                .on_time_before(&schedule.time, schedule.transport_substeps, deadline)?
-                .reconstruct_before(&controls, deadline)?
-                .validation
-                .feasible;
-        if !kept || !common.objective.is_finite() {
+        let feasible = problem.reconstruct_before(&schedule.controls()?, deadline)?;
+        if !feasible.validation.feasible || !feasible.objective.is_finite() {
             return Err(Error::Input(
                 "objective bounds require a feasible schedule at the stated resolution".into(),
             ));
         }
-        Ok((problem, common))
-    }
-
-    /// Dispatch the same on/off states and gate positions again from a
-    /// schedule that exceeds a limit on these time steps.
-    fn return_to_limits(
-        &self,
-        schedule: &Schedule,
-        accuracy: &TimeAccuracy,
-        deadline: Deadline,
-        timings: &mut BoundedTimings,
-    ) -> Result<Schedule, Error> {
-        deadline.check()?;
-        let clock = Instant::now();
-        let options = SolveOptions {
-            time_limit: deadline.remaining(),
-            time_accuracy: accuracy.clone(),
-            ..Default::default()
-        };
-        let decisions = StartingPoint::from_schedule(self, schedule)?.controls;
-        let controls = schedule.controls()?;
-        // The first schedule that passes every check will do.
-        let done = AtomicBool::new(false);
-        let mut first = None;
-        let result = self.refine_until(
-            &controls,
-            Some(&decisions),
-            &options,
-            deadline.or(&done),
-            &mut |plan| {
-                first.get_or_insert_with(|| plan.clone());
-                done.store(true, Ordering::Relaxed);
-            },
-        );
-        timings.dispatch += clock.elapsed();
-        first.map_or(result, Ok).and_then(|plan| {
-            let kept = plan.validation.feasible;
-            kept.then_some(plan).ok_or_else(|| {
-                Error::NoSolution("the schedule exceeds a limit on common time steps".into())
-            })
-        })
+        Ok((problem, feasible))
     }
 
     /// The model on common time steps that resolve the controls of `plan`,
     /// and its schedule there. Errors of separate hydraulic systems can add
-    /// up on their common steps, which are then divided further. A plan that
-    /// exceeds a limit there is dispatched again on those steps.
+    /// up on their common steps, which are then divided further.
     fn verify_bound_model(
         &self,
         plan: &Schedule,
@@ -518,33 +466,27 @@ impl PreparedProblem<'_> {
         deadline: Deadline,
         timings: &mut BoundedTimings,
     ) -> Result<(PreparedProblem<'_>, Schedule), Error> {
-        let mut plan = plan.clone();
         let (mut grid, mut substeps) = (plan.grid.clone(), plan.transport_substeps);
         loop {
             let clock = Instant::now();
-            let model = self.bound_model(&plan, &grid, substeps, deadline);
+            let model = self.bound_model(plan, &grid, substeps, deadline);
             timings.reconstruction += clock.elapsed();
             let (problem, mut schedule) = model?;
-            if schedule.validation.feasible {
-                let clock = Instant::now();
-                let replay = problem.replay_before(&schedule, accuracy, deadline);
-                timings.replay += clock.elapsed();
-                let (fine, error, refinement) = replay?;
-                if !error.converged() {
-                    let finer = Some((&fine, &refinement));
-                    let (grids, next) =
-                        problem.next_time_partitions(&schedule, finer, accuracy, deadline)?;
-                    (grid, substeps) = (self.common_grid(&grids), next);
-                    plan = schedule;
-                    continue;
+            let clock = Instant::now();
+            let replay = problem.replay_before(&schedule, accuracy, deadline);
+            timings.replay += clock.elapsed();
+            let (fine, error, refinement) = replay?;
+            if error.converged() {
+                if !fine.validation.feasible {
+                    return Err(Error::Input("schedule failed common-grid replay".into()));
                 }
-                if fine.validation.feasible {
-                    schedule.time_error = Some(error);
-                    return Ok((problem, schedule));
-                }
+                schedule.time_error = Some(error);
+                return Ok((problem, schedule));
             }
-            plan = problem.return_to_limits(&schedule, accuracy, deadline, timings)?;
-            (grid, substeps) = (plan.grid.clone(), plan.transport_substeps);
+            let finer = Some((&fine, &refinement));
+            let (grids, next) =
+                problem.next_time_partitions(&schedule, finer, accuracy, deadline)?;
+            (grid, substeps) = (self.common_grid(&grids), next);
         }
     }
 
