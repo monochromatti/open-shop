@@ -56,8 +56,8 @@ instead of being clipped.
 Lakes that start above their tunnel mouths are kept above them. In winter and
 spring Førsvatn and Våmarvatn often start below: then the lake keeps its full
 storage range and that end of the tunnel follows the wet and dry mouth law. Its
-inlet width is an estimate from the tunnel's length and friction. The solver
-does not yet find a schedule for every winter start; see the
+inlet width is an estimate from the tunnel's length and friction. The gap
+between schedule and bound is larger for winter starts; see the
 [solver benchmarks](../../docs/solver-experiments.md#current-inputs).
 
 Inflows scale each gauge's flow by the published annual volume over the

@@ -336,7 +336,7 @@ struct Improvement<'a, 'c> {
     started: Instant,
     /// The case on the present steps, unless they are its own.
     steps: Option<PreparedProblem<'c>>,
-    /// Machine limits moved inward by the excess that finer steps showed, and
+    /// Limits moved inward by the excess that finer steps showed, and
     /// the present steps with them. Solves use these limits; the check on
     /// finer steps uses the physical ones.
     limits: Option<OperatingData>,
@@ -505,8 +505,22 @@ impl Improvement<'_, '_> {
             ..self.options.clone()
         };
         let controls = self.controls.clone();
-        self.problem()
-            .dispatch_on_grid(controls, start, &budget, gain, self.deadline)
+        let solved =
+            self.problem()
+                .dispatch_on_grid(controls, start, &budget, gain, self.deadline)?;
+        if solved.validation.feasible || self.limits.is_none() {
+            return Ok(solved);
+        }
+        // Limits moved inward only guide the solve. The physical ones judge it.
+        match (self.physics()).reconstruct_before(&solved.controls()?, self.deadline) {
+            Ok(schedule) => Ok(Schedule {
+                solver_status: solved.solver_status,
+                iterations: solved.iterations,
+                ..schedule
+            }),
+            Err(error) if error.failed_replay() => Ok(solved),
+            Err(error) => Err(error),
+        }
     }
 
     /// Replay on finer steps, with the physical limits.

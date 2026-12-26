@@ -30,29 +30,36 @@ times it prints do not add up to `elapsed`.
 Results with the inputs that the repository now generates. The gap is that of
 `check_gap` with a target of 0.1%.
 
-| Case, 7 days | Allowance (s) | Income | Gap | First schedule (s) |
+| Case | Allowance (s) | Income | Gap | First schedule (s) |
 | --- | ---: | ---: | ---: | ---: |
-| Tokke–Vinje, 1 September 2024 | 45 | 5,762,759 | 0.72% | 10.9 |
-| `fixed` | 15 | 493,749 | 1.22% | 0.4 |
-| `distributed` | 15 | 493,280 | 1.27% | 1.7 |
-| `joined-lakes` | 15 | 462,267 | 0.12% | 0.2 |
-| `shared-tunnel` | 15 | 967,775 | 0.07% | 0.4 |
-| `river-lakes` | 15 | 539,783 | 0.76% | 0.4 |
-| `adjustable-gates` | 15 | 599,010 | 2.42% | 0.3 |
-| `small-forebay` | 15 | 435,485 | 3.99% | 0.3 |
-| `small-forebay-distributed` | 15 | 417,807 | 14.2% | 0.2 |
+| Tokke–Vinje, 1 September 2024, 7 days | 45 | 5,765,567 | 0.80% | 18.0 |
+| The same, 14 days | 90 | 12,670,446 | 0.81% | 34.5 |
+| Tokke–Vinje, 15 January 2024, 2 days | 45 | 1,058,110 | 13.5% | 4.4 |
+| The same, 7 days | 100 | 3,953,579 | 17.8% | 32.2 |
+| Tokke–Vinje, 15 March 2024, 7 days | 100 | 1,602,383 | 13.2% | 28.0 |
+| Tokke–Vinje, 15 April 2020, 7 days | 45 | 78,100 | 26.4% | 5.7 |
+| Tokke–Vinje, 15 April 2021, 7 days | 45 | 1,630,667 | 7.6% | 15.2 |
+| Tokke–Vinje, 15 May 2022, 7 days | 45 | 29,315,453 | 1.4% | 11.0 |
+| `fixed`, 7 days | 15 | 493,916 | 1.18% | 0.7 |
+| `distributed`, 7 days | 15 | 492,609 | 1.40% | 2.0 |
+| `joined-lakes`, 7 days | 15 | 462,267 | 0.12% | 0.3 |
+| `shared-tunnel`, 7 days | 15 | 967,775 | 0.07% | 0.7 |
+| `river-lakes`, 7 days | 15 | 539,414 | 0.83% | 0.6 |
+| `adjustable-gates`, 7 days | 15 | 599,924 | 2.26% | 0.7 |
+| `small-forebay`, 7 days | 15 | 435,485 | 4.31% | 0.5 |
+| `small-forebay-distributed`, 7 days | 15 | 443,314 | 8.01% | 3.6 |
 
-Two weaknesses show on Tokke–Vinje:
+Times and gaps vary between runs: one bound step can finish just before or
+after the time limit. The September week also ended at 2.0% once.
 
-- Over fourteen days from 1 September, `schedule` earns 12,684,024 in 90
-  seconds and has its first schedule after 22, but `check_gap` finds none in
-  90 seconds. With the inflows of the previous import, which differ mainly by
-  12% at Bandak, it reached 0.89%.
-- Seven days from 15 January or 15 March 2024 give no schedule in 100 seconds.
-  March works up to four days. January fails even over two days, also without
-  minimum releases or dry tunnel mouths. Whether it is feasible is not proven.
-  Seven days from 15 April 2020, 15 April 2021 and 15 May 2022 give schedules,
-  with gaps of 23% (45 seconds), 59% and 2.1% (20 seconds each).
+The winter starts gave no schedule before. Våmarvatn is then nearly empty, and
+the best plans draw it down to its lowest level. Its inflow through the open
+tunnel from Totak depends on the time steps, so finer steps showed it some
+cubic metres below that level and every plan was rejected. Limits on storage,
+tunnel flow and intake head now move inward by such differences, as limits on
+power did. In a four-hour case with a lake that can be emptied, income rose from
+1,965 to 3,601. Whether the remaining winter gaps come from the schedule or the
+bound is not known.
 
 The sections below were measured before these inputs changed. Their
 Tokke–Vinje cases have the previous inflow scaling, and their two cascades are

@@ -2125,20 +2125,23 @@ we can merge neighboring cells in pairs within each operating interval
 and refine again as replay requires. If refinement preserves feasibility,
 the controls can be accepted on the finer mesh without reoptimizing them.
 
-Discharge is held over each operating interval, but head depends on the time
-steps, and with it machine power. A plan at a power limit on the coarser steps
-therefore exceeds it slightly on finer ones, and refining the steps only
-reduces that excess. With $P_"fine" = P_"coarse" + delta$, we measure $delta$
-at the operating points where the limit is exceeded and solve again with
-$ P_"coarse" <= P_max - delta, $
-and likewise for least power and plant power. An efficiency table admits a
+Discharge is held over each operating interval, but the flow of an open tunnel
+follows the levels at its ends. Storage, tunnel flow, head and machine power
+therefore depend on the time steps. A plan at one of their limits on the coarser
+steps, such as a lake drawn down to its lowest level, exceeds it slightly on
+finer ones, and refining the steps only reduces that excess. Let $x$ be such a
+quantity. With $x_"fine" = x_"coarse" + delta$, we measure $delta$ where the
+limit is exceeded and solve again with
+$ x_"coarse" <= x_max - delta, $
+and likewise for least values. This covers storage, tunnel flow, junction head,
+unit power and plant power. An efficiency table admits a
 range of discharge that depends on head; the new solve uses the range admitted
 on the finer steps. Activated reserve depends on head in the same way. Where a
 unit's power after activation misses its target by $delta$ on the finer steps,
 the new solve must reach the reserve and $delta$ more. The change in $delta$
 between the two solves is of second
-order, so one repair usually suffices. Replay always checks the physical
-limits. We refine the steps only when the integration error requires it or
+order, so one repair usually suffices. The moved limits only guide
+the solve. The schedule and its replay are both judged by the physical limits. We refine the steps only when the integration error requires it or
 moving the limits no longer halves the excess. If the steps are resolved and no
 limit moves, neither can remove the excess, and the dispatch ends.
 
