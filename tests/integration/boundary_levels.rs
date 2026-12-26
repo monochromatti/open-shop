@@ -56,7 +56,13 @@ fn strait(level: f64) -> ScheduleCase {
     let system = HydroSystem {
         reservoirs: vec![lake(level)],
         boundaries: vec![sea()],
-        tunnels: vec![Tunnel::new("Strait", "Lake", "Sea", 40., 0.02)],
+        tunnels: vec![Tunnel::new(
+            "Strait",
+            "Lake",
+            "Sea",
+            40.,
+            Element::loss(0.02),
+        )],
         ..Default::default()
     };
     ScheduleCase::new(system, grid(), vec![0.; 4])

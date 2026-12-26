@@ -37,8 +37,7 @@ fn let_fall(case: &mut openshop::ScheduleCase, r: usize, elements: Vec<openshop:
         format!("Into {}", river.name),
         openshop::Passage::new(elements),
     );
-    let tunnel =
-        openshop::Tunnel::with_passage(name, source, river.name.clone(), river.capacity, passage);
+    let tunnel = openshop::Tunnel::new(name, source, river.name.clone(), river.capacity, passage);
     case.system.tunnels.push(tunnel);
 }
 

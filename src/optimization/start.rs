@@ -195,7 +195,8 @@ mod tests {
             water_value: 0.,
             history: Default::default(),
         };
-        let mut tunnel = crate::Tunnel::new("Link", "Upper", "Lower", 10., 5.);
+        let mut tunnel =
+            crate::Tunnel::new("Link", "Upper", "Lower", 10., crate::Element::loss_gate(5.));
         tunnel.gate = Some(crate::Gate::between(0.2, 1.));
         let case = ScheduleCase::new(
             HydroSystem {

@@ -23,7 +23,7 @@ fn gate(c: &mut ScheduleCase) -> &mut Gate {
     c.system.tunnels[0].gate.as_mut().unwrap()
 }
 fn case() -> ScheduleCase {
-    let mut e = Tunnel::new("Link", "Upper", "Lower", 10., 5.);
+    let mut e = Tunnel::new("Link", "Upper", "Lower", 10., Element::loss_gate(5.));
     e.gate = Some(Gate {
         history: stood_at(0.),
         adjustment_cost: 10.,
@@ -105,8 +105,7 @@ fn gate_resistance_curves_remain_physical_during_position_optimization() {
     let e = &mut c.system.tunnels[0];
     e.gate.as_mut().unwrap().openings = Gate::positions([0., 0.5, 1.]).openings;
     let losses = Element::gate_with_loss(vec![0.5, 1.], vec![5., 1e-9]).unwrap();
-    e.passage = Some(Passage::new(vec![Element::Loss { factor: 5. }, losses]));
-    e.loss_factor = 0.;
+    e.passage = Passage::new(vec![Element::loss(5.), losses]);
     let s = solve(&c);
     assert_eq!(s.tunnel_opening[0], vec![1., 1.]);
     assert!((s.objective - 278.).abs() < 1e-4);
@@ -222,8 +221,7 @@ fn continuous(gate: Option<Element>, flow: Vec<f64>) -> ScheduleCase {
         ..Gate::between(0.2, 1.).or_shut()
     });
     if let Some(gate) = gate {
-        e.loss_factor = 0.;
-        e.passage = Some(Passage::new(vec![Element::Loss { factor: 1. }, gate]));
+        e.passage = Passage::new(vec![Element::loss(1.), gate]);
     }
     c.system.reservoirs[1].water_value = 0.;
     c.system.reservoirs[0].water_value = 0.01;

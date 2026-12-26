@@ -53,7 +53,7 @@ fn outlet(source: &str, target: &str, element: Element) -> (Tunnel, River) {
         _ => false,
     };
     let passage = Passage::new(vec![element]);
-    let mut tunnel = Tunnel::with_passage("Outlet", source, "Reach", 100., passage);
+    let mut tunnel = Tunnel::new("Outlet", source, "Reach", 100., passage);
     tunnel.gate = gated.then(|| Gate::between(0., 1.));
     (tunnel, river("Below the outlet", target))
 }
@@ -314,7 +314,7 @@ fn channel(reference: ReferenceLevel, flow: &[f64]) -> Tunnel {
         .collect();
     let levels = [80., 120.][..flow.len()].to_vec();
     let element = Element::channel_with_flow(reference, levels, &curves).unwrap();
-    Tunnel::with_passage("Channel", "A", "B", 8., Passage::new(vec![element]))
+    Tunnel::new("Channel", "A", "B", 8., Passage::new(vec![element]))
 }
 fn lakes(a: f64, tunnel: Tunnel) -> ScheduleCase {
     let lakes = vec![
@@ -359,7 +359,7 @@ fn channel_measurements_that_are_not_a_loss_are_rejected() {
     let offset = TableCurve::new(vec![-20., 20.], vec![-7., 9.]).unwrap();
     let element = Element::channel_with_flow(reference, vec![100.], &[offset]).unwrap();
     let mut tunnel = channel(reference, &[8.]);
-    tunnel.passage = Some(Passage::new(vec![element]));
+    tunnel.passage = Passage::new(vec![element]);
     assert!(SchedulingProblem::new(&lakes(101., tunnel)).is_err());
     // The capacity exceeds the measured flows.
     let mut tunnel = channel(reference, &[8.]);
@@ -656,9 +656,13 @@ fn water_can_fall_into_a_river_from_a_pressure_junction() {
         name: "Shaft".into(),
         head: Bounds::new(80., 120.),
     });
-    c.system
-        .tunnels
-        .push(Tunnel::new("Supply", "Lake", "Shaft", 100., 0.05));
+    c.system.tunnels.push(Tunnel::new(
+        "Supply",
+        "Lake",
+        "Shaft",
+        100.,
+        Element::loss(0.05),
+    ));
     let solved = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(

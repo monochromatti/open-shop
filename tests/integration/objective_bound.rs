@@ -134,7 +134,13 @@ fn penstock_case() -> ScheduleCase {
                 name: "Sea".into(),
                 head: 0.0.into(),
             }],
-            tunnels: vec![Tunnel::new("Penstock", "Lake", "Intake", 10., 0.2)],
+            tunnels: vec![Tunnel::new(
+                "Penstock",
+                "Lake",
+                "Intake",
+                10.,
+                Element::loss(0.2),
+            )],
             plants: vec![Plant::new("Plant", "Intake", "Sea")],
             units: vec![unit],
             ..Default::default()
@@ -286,9 +292,9 @@ fn parallel_case() -> ScheduleCase {
                 head: 0.0.into(),
             }],
             tunnels: vec![
-                Tunnel::new("Supply", "Lake", "Fork", 12., 0.05),
-                Tunnel::new("Left", "Fork", "A", 8., 0.2),
-                Tunnel::new("Right", "Fork", "B", 8., 0.05),
+                Tunnel::new("Supply", "Lake", "Fork", 12., Element::loss(0.05)),
+                Tunnel::new("Left", "Fork", "A", 8., Element::loss(0.2)),
+                Tunnel::new("Right", "Fork", "B", 8., Element::loss(0.05)),
             ],
             plants: vec![
                 Plant::new("First", "A", "Sea"),
@@ -380,7 +386,7 @@ fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
 #[test]
 fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     let mut case = parallel_case();
-    case.system.tunnels[0].loss_factor = 0.;
+    case.system.tunnels[0].passage = Passage::default();
     case.system.tunnels[2].capacity = 12.;
     case.system.plants[1].outlet = Some(Passage::new(vec![Element::Sill { level: 5. }]));
     crate::prescribe(&mut case, "One", vec![false]);
@@ -483,8 +489,8 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
     // The pipes carry 2/3 and 1/3 of the draw. Their common loss is
     // q² / 150, independent of the orientation of the second pipe.
     case.system.tunnels = vec![
-        Tunnel::new("Supply", "Lake", "Intake", 10., 0.015),
-        Tunnel::new("Return", "Intake", "Lake", 10., 0.06),
+        Tunnel::new("Supply", "Lake", "Intake", 10., Element::loss(0.015)),
+        Tunnel::new("Return", "Intake", "Lake", 10., Element::loss(0.06)),
     ];
     case.system.junctions[0].head.max = 120.;
     case.system.units[0].head.max = 120.;
@@ -607,7 +613,13 @@ fn shallow_lake_case() -> ScheduleCase {
                 name: "Sea".into(),
                 head: 0.0.into(),
             }],
-            tunnels: vec![Tunnel::new("Headrace", "Lake", "Intake", 40., 0.01)],
+            tunnels: vec![Tunnel::new(
+                "Headrace",
+                "Lake",
+                "Intake",
+                40.,
+                Element::loss(0.01),
+            )],
             plants: vec![Plant::new("Plant", "Intake", "Sea")],
             units: vec![unit("Large", 20., 16.), unit("Small", 12., 9.)],
             ..Default::default()
@@ -802,7 +814,7 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
     let pipe = |name, source| {
         serde_json::json!({
             "name": name, "source": source, "target": "Intake",
-            "capacity": 60., "loss_factor": 0.0028
+            "capacity": 60., "passage": [{ "kind": "loss", "factor": 0.0028 }]
         })
     };
     let unit = |name| {
@@ -885,7 +897,7 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
             }],
             "tunnels": [{
                 "name": "Tunnel", "source": "Lake", "target": "Intake",
-                "capacity": 60., "loss_factor": 0.0072
+                "capacity": 60., "passage": [{ "kind": "loss", "factor": 0.0072 }]
             }],
             "junctions": [{ "name": "Intake", "head": { "min": 0., "max": 300. } }],
             "boundaries": [{ "name": "Sea", "head": 0.2 }],
@@ -981,7 +993,7 @@ fn joined_case(
     let tunnel = |&(name, _): &(&str, f64)| {
         serde_json::json!({
             "name": format!("{name} tunnel"), "source": name, "target": "Intake",
-            "capacity": 60., "loss_factor": 0.01
+            "capacity": 60., "passage": [{ "kind": "loss", "factor": 0.01 }]
         })
     };
     let unit = |&(name, least, most, power): &(&str, f64, f64, f64)| {
@@ -1071,7 +1083,7 @@ fn a_better_plan_may_need_finer_steps_than_the_known_one() {
         vec![0., 4., 8.],
         vec![50.; 2],
     );
-    case.system.tunnels[1].loss_factor *= 4.;
+    case.system.tunnels[1].passage = Element::loss(0.04).into();
     let problem = SchedulingProblem::new(&case).unwrap();
     let idle = Controls {
         reserve_capacity: None,

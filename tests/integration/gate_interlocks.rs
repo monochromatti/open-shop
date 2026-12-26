@@ -16,7 +16,7 @@ fn lake() -> Reservoir {
     }
 }
 fn case() -> ScheduleCase {
-    let e = Tunnel::new("Link", "Lake", "Sea", 10., 5.);
+    let e = Tunnel::new("Link", "Lake", "Sea", 10., Element::loss_gate(5.));
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![lake()],
@@ -172,7 +172,7 @@ fn closing_a_zero_flow_gate_still_triggers_a_wait() {
         head: Bounds::new(0., 200.),
     });
     c.system.tunnels[0].target = "Hub".into();
-    let mut other = Tunnel::new("Other", "Lake", "Hub", 10., 5.);
+    let mut other = Tunnel::new("Other", "Lake", "Hub", 10., Element::loss_gate(5.));
     other.gate = Some(Gate::fixed(0.));
     c.system.tunnels.push(other);
     positions(&mut c, 0, vec![0.5], vec![0.]);

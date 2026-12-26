@@ -173,16 +173,13 @@ fn scheduled_gate_closure_disconnects_heads() {
         slope: 0.,
         curvature: 0.,
     };
-    c.system.tunnels.push(Tunnel {
-        name: "Gate".into(),
-        source: "Lake".into(),
-        target: "Sea".into(),
-        capacity: 50.,
-        loss_factor: 1.,
-        gate: None,
-        discharge_river: None,
-        passage: None,
-    });
+    c.system.tunnels.push(Tunnel::new(
+        "Gate",
+        "Lake",
+        "Sea",
+        50.,
+        Element::loss_gate(1.),
+    ));
     c.system.tunnels[0].gate = Some(Gate::positions([0., 0.25]));
     let course = Series::steps(vec![0., 1.], vec![0.25, 0.]);
     c.limits

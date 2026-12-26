@@ -196,7 +196,7 @@
     "source": "Lower",
     "target": "Basin",
     "capacity": 15.0,
-    "loss_factor": 0.05,
+    "passage": [{"kind": "loss", "factor": 0.05, "movable": true}],
     "gate": {"openings": [0.0, 0.5, 1.0]}
    }
   ],

@@ -584,12 +584,12 @@ mod tests {
         let mut outlet = reach("Outlet", "Lower", "Sea", 0.2);
         outlet.capacity = 20.;
         outlet.source = "Below the outlet".into();
-        let passage = crate::Passage::new(vec![crate::Element::reach_with_loss(
+        let passage = crate::Element::reach_with_loss(
             19.8,
             crate::Section::rectangle(1., 1e-3).unwrap(),
             1. / 80.,
-        )]);
-        let opening = crate::Tunnel::with_passage("Opening", "Lower", "Outlet", 20., passage);
+        );
+        let opening = crate::Tunnel::new("Opening", "Lower", "Outlet", 20., passage);
         let mut c = case(vec![incoming, outlet]);
         c.grid = vec![0., 1., 2., 3., 4.];
         c.prices = Series::on_grid(&c.grid, vec![0.; 4]);
@@ -615,7 +615,7 @@ mod tests {
             "Upper",
             "Lower",
             20.,
-            0.002,
+            crate::Element::loss(0.002),
         ));
         c.system.tunnels.push(opening);
         let inflow = [vec![8., 8.5, 9., 8.], vec![0., 0.5, 0., 0.5]];
@@ -713,12 +713,12 @@ mod tests {
         // emitter's finer pressure grid.
         let mut a = reach("A", "Lake", "Lower", 0.25);
         a.source = "Below A".into();
-        let passage = crate::Passage::new(vec![crate::Element::reach_with_loss(
+        let passage = crate::Element::reach_with_loss(
             95.,
             crate::Section::rectangle(1., 1e-3).unwrap(),
             1. / 9.,
-        )]);
-        let opening = crate::Tunnel::with_passage("Opening", "Lake", "A", 100., passage);
+        );
+        let opening = crate::Tunnel::new("Opening", "Lake", "A", 100., passage);
         a.history = crate::History::steps(vec![-1., 0.], vec![4.]);
         let mut b = reach("B", "Lake", "Lower", 0.);
         b.transport = crate::RiverTransport::Distributed {

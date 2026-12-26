@@ -259,11 +259,11 @@ ends. We assume quasi-steady flow and neglect water hammer.
 == Tunnels and gates
 
 For an oriented tunnel $e=(v,w)$, positive $Q_e$ flows from $v$ to $w$.
-With opening $b>0$, the head difference equals friction loss:
+If the tunnel always runs full, the head difference at opening $b>0$ equals friction loss:
 
 $ H_(v t) - H_(w t) = K_e (b_(e t)) Q_(e t) abs(Q_(e t)), quad K_e (b) = R_e / b. $ <eq:tunnel>
 
-The tunnel resistance $R_e>=0$ has units $"s"^2/"m"^5$. With $K_e=0$ an open link is ideal: @eq:tunnel equates
+The tunnel resistance $R_e>=0$ has units $"s"^2/"m"^5$. Without a gate $b=1$. With $K_e=0$ an open link is ideal: @eq:tunnel equates
 the end heads and junction conservation determines $Q_e$. Ideal links are
 admitted only as trees through pressure junctions with at most one fixed-head
 node, where that flow is unique; loops of ideal links are rejected. For $K_e>0$, positive $Q$ requires $H_v>H_w$, and negative $Q$
@@ -280,7 +280,7 @@ The opening follows from the head difference and discharge, as in
 @sec:recovery. The coupled bounding model keeps $b$ and
 $r=K_e (b)$ with the exact link $r b=R_e$.
 
-A _passage_ replaces this law by one that follows from geometry. It consists
+In general the law follows from the _passage_ through the tunnel. It consists
 of passive elements in series: reaches of tunnel or channel, gates, crests and
 orifices. Element $k$ has a conductance $G_k (h) >= 0$ in $"m"^5\/"s"^2$ at water
 level $h$, zero below its floor $z_k$. Between levels $H_a$ and $H_b$ on its two
@@ -297,8 +297,10 @@ lost downstream, so $G = 2 g (mu A)^2$. For a crest of width $W$ this gives
 $Q = mu W sqrt(2 g \/ 3) thin d^(3\/2)$ at depth $d$. Critical flow has
 $Q = (2\/3)^(3\/2) sqrt(g) thin W d^(3\/2)$, hence $mu = 2\/3$. The wetted area
 stops growing when the water reaches the upper edge of a gate, and the weir
-becomes an orifice. A submerged element has constant $G = 1\/K_e$, which
-restores @eq:tunnel.
+becomes an orifice. An element that is always
+submerged has constant $G = 1\/K_e$. A passage of such
+elements obeys @eq:tunnel with the sum of their resistances if it has no gate,
+and so does a single gate with $K_e (b)$. We then use that law directly.
 
 The elements carry one flow. For $Q >= 0$ and elements $1, dots, n$ from source
 to target, the level needed on the supplying side of each follows from the

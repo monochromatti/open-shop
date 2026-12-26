@@ -261,20 +261,18 @@ pub struct Tunnel {
     pub source: String,
     pub target: String,
     pub capacity: f64,
-    pub loss_factor: f64,
+    /// What the water passes from `source` to `target`. Without any element
+    /// the tunnel is ideal: when open, it equates the heads at its ends.
+    pub passage: crate::Passage,
     /// The river that the water enters, while `target` states the level that it
     /// meets. A tunnel whose `target` is itself a river falls freely into it
     /// from the last element of its passage.
     #[serde(default)]
     pub discharge_river: Option<String>,
-    /// Without a gate the tunnel is fully open. Without a passage a gate
-    /// raises the loss factor to `loss_factor / opening`.
+    /// Openings of the movable element. Without a gate the tunnel is fully
+    /// open. A passage without a movable element is either open or shut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<crate::Gate>,
-    /// Physical description that replaces `loss_factor`, which must then be
-    /// zero.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub passage: Option<crate::Passage>,
 }
 
 impl Tunnel {
@@ -293,31 +291,16 @@ impl Tunnel {
         source: impl Into<String>,
         target: impl Into<String>,
         capacity: f64,
-        loss_factor: f64,
+        passage: impl Into<crate::Passage>,
     ) -> Self {
         Self {
             name: name.into(),
             source: source.into(),
             target: target.into(),
             capacity,
-            loss_factor,
-            gate: None,
+            passage: passage.into(),
             discharge_river: None,
-            passage: None,
-        }
-    }
-    /// A tunnel described by the elements that water passes from source to
-    /// target.
-    pub fn with_passage(
-        name: impl Into<String>,
-        source: impl Into<String>,
-        target: impl Into<String>,
-        capacity: f64,
-        passage: crate::Passage,
-    ) -> Self {
-        Self {
-            passage: Some(passage),
-            ..Self::new(name, source, target, capacity, 0.)
+            gate: None,
         }
     }
 }

@@ -15,6 +15,9 @@ pub(crate) struct Topology {
     /// its target is then the source, and its law ignores it.
     pub tunnel_nodes: Vec<(usize, usize)>,
     pub tunnel_outfalls: Vec<Option<usize>>,
+    /// The loss factor `R` of tunnels whose law is `R / b · Q|Q|`, else zero.
+    pub loss_factors: Vec<f64>,
+    /// The law of every other tunnel.
     pub passages: Vec<Option<std::sync::Arc<PreparedPassage>>>,
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
     pub unit_outfalls: Vec<Option<usize>>,
@@ -258,11 +261,9 @@ impl ScheduleCase {
                 || tunnel_names.insert(tunnel.name.as_str(), i).is_some()
                 || !tunnel.capacity.is_finite()
                 || tunnel.capacity < 0.
-                || !tunnel.loss_factor.is_finite()
-                || tunnel.loss_factor < 0.
             {
                 return Err(Error::Input(format!(
-                    "{}: invalid tunnel capacity or resistance",
+                    "{}: invalid tunnel name or capacity",
                     tunnel.name
                 )));
             }
@@ -286,13 +287,8 @@ impl ScheduleCase {
                     )));
                 }
             }
-            if let Some(passage) = &tunnel.passage {
-                if tunnel.loss_factor != 0. {
-                    return Err(Error::Input(format!(
-                        "{}: a passage replaces the loss factor, which must be zero",
-                        tunnel.name
-                    )));
-                }
+            let passage = &tunnel.passage;
+            if !passage.elements.is_empty() {
                 passage
                     .validate()
                     .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
@@ -357,7 +353,7 @@ impl ScheduleCase {
             n
         }
         for (tunnel, &(a, b)) in s.tunnels.iter().zip(&tunnel_nodes) {
-            if tunnel.passage.is_some() || tunnel.loss_factor > 0. {
+            if !tunnel.passage.elements.is_empty() {
                 continue;
             }
             // An outfall leaves the target balance, so conservation would not
@@ -386,14 +382,16 @@ impl ScheduleCase {
             incidence,
             passages: (s.tunnels.iter().zip(&tunnel_nodes))
                 .map(|(tunnel, (a, b))| {
-                    let passage = tunnel.passage.as_ref()?;
-                    let prepared = if a == b {
-                        PreparedPassage::outfall(passage)
-                    } else {
-                        PreparedPassage::new(passage)
+                    let prepare = match tunnel.passage.loss_factor() {
+                        Some(_) => return None,
+                        None if a == b => PreparedPassage::outfall,
+                        None => PreparedPassage::new,
                     };
-                    Some(std::sync::Arc::new(prepared))
+                    Some(std::sync::Arc::new(prepare(&tunnel.passage)))
                 })
+                .collect(),
+            loss_factors: (s.tunnels.iter())
+                .map(|tunnel| tunnel.passage.loss_factor().unwrap_or(0.))
                 .collect(),
             tunnel_nodes,
             tunnel_outfalls,
@@ -412,8 +410,7 @@ impl ScheduleCase {
 impl super::HydroSystem {
     /// Check a tunnel from which water falls freely into a river.
     fn validate_fall(&self, tunnel: &super::Tunnel) -> Result<(), &'static str> {
-        let passage =
-            (tunnel.passage.as_ref()).ok_or("a tunnel that ends in a river needs a passage")?;
+        let passage = &tunnel.passage;
         if tunnel.discharge_river.is_some() {
             return Err("a tunnel that ends in a river discharges there");
         }

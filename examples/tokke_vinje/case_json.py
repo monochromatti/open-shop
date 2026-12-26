@@ -87,7 +87,9 @@ def schedule_case(case):
     }
     tunnels = [
         dict(name=t["name"], source=t["source"], target=t["target"],
-             capacity=t["capacity"], loss_factor=t["resistance"]) for t in case["tunnels"]
+             capacity=t["capacity"],
+             passage=[dict(kind="loss", factor=t["resistance"])] if t["resistance"] else [])
+        for t in case["tunnels"]
     ]
     rivers = []
     for r in case["rivers"]:
@@ -97,7 +99,7 @@ def schedule_case(case):
             # Water falls over the crest into a river that starts below it.
             tunnels.append(dict(
                 name=f"{name} crest", source=source, target=name,
-                capacity=r["capacity"], loss_factor=0.0,
+                capacity=r["capacity"],
                 passage=[dict(kind="rating", openings=[1.0], discharge=[r["discharge_curve"]])],
             ))
             source = f"Below {name} crest"

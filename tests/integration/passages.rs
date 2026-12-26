@@ -42,7 +42,7 @@ fn case(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> ScheduleC
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![a, b],
-            tunnels: vec![Tunnel::with_passage("Link", "A", "B", 60., passage)],
+            tunnels: vec![Tunnel::new("Link", "A", "B", 60., passage)],
             ..Default::default()
         },
         (0..=hours).map(|t| t as f64).collect(),
@@ -211,20 +211,27 @@ fn a_full_passage_adds_its_resistances() {
     let openings = vec![0.2, 0.5, 1.];
     let factors = openings.iter().map(|&b| gate(b)).collect();
     let known = Passage::new(vec![
-        Element::Loss { factor: friction },
+        Element::loss(friction),
         Element::gate_with_loss(openings, factors).unwrap(),
     ]);
     let known = replay(
         &mut case(known, lake("A", 112., 1e-6), lake("B", 107., 1e-6), 3),
         &[1., 0.5, 0.2],
     );
+    // The gate loses gate(1) / b², so the opening of a loss gate is b².
+    let gated = Passage::new(vec![Element::loss(friction), Element::loss_gate(gate(1.))]);
+    let gated = replay(
+        &mut case(gated, lake("A", 112., 1e-6), lake("B", 107., 1e-6), 3),
+        &[1., 0.25, 0.04],
+    );
     let mut law = c.clone();
-    law.system.tunnels[0] = Tunnel::new("Link", "A", "B", 60., losses[0]);
+    law.system.tunnels[0] = Tunnel::new("Link", "A", "B", 60., Element::loss_gate(losses[0]));
     let law = replay(&mut law, &losses.map(|loss| losses[0] / loss));
     for (t, loss) in losses.into_iter().enumerate() {
         let q = s.tunnel_flow[0][t];
         close(q, ((s.head[0][t] - s.head[1][t]) / loss).sqrt(), 1e-8);
         close(known.tunnel_flow[0][t], q, 1e-8);
+        close(gated.tunnel_flow[0][t], q, 1e-8);
         close(law.tunnel_flow[0][t], q, 1e-7);
     }
 }
@@ -366,8 +373,8 @@ fn a_pressure_junction_divides_water_from_a_partly_full_passage() {
     });
     c.system.tunnels[0].target = "Hub".into();
     c.system.tunnels.extend([
-        Tunnel::new("To B", "Hub", "B", 60., 0.02),
-        Tunnel::new("To C", "Hub", "C", 60., 0.08),
+        Tunnel::new("To B", "Hub", "B", 60., Element::loss(0.02)),
+        Tunnel::new("To C", "Hub", "C", 60., Element::loss(0.08)),
     ]);
     let s = replay(&mut c, &[1.]);
     let [q, b, d] = [0, 1, 2].map(|e| s.tunnel_flow[e][0]);
@@ -430,11 +437,12 @@ fn input_is_checked_and_survives_a_json_round_trip() {
         edit(&mut c.system.tunnels[0]);
         SchedulingProblem::new(&c).is_ok()
     };
-    let through = |e: Vec<Element>| accepted(&|t| t.passage = Some(Passage::new(e.clone())));
+    let through = |e: Vec<Element>| accepted(&|t| t.passage = Passage::new(e.clone()));
     let gate = || Element::gate(FLOOR, section());
     let channel = || Section::channel(5.).unwrap();
     assert!(accepted(&|t| t.gate = Some(Gate::fixed(0.3))));
-    assert!(!accepted(&|t| t.loss_factor = 1e-3));
+    assert!(!through(vec![Element::loss(0.)]));
+    assert!(accepted(&|t| t.passage = Element::loss_gate(1e-3).into()));
     assert!(!through(vec![
         Element::gate_with_loss(vec![0., 1.], vec![1., 2.]).unwrap()
     ]));
@@ -452,7 +460,7 @@ fn input_is_checked_and_survives_a_json_round_trip() {
     let plain = Passage::new(vec![reach(FLOOR, 100.)]);
     for (opening, valid) in [(0., true), (0.5, false), (1., true)] {
         let set = accepted(&|t| {
-            t.passage = Some(plain.clone());
+            t.passage = plain.clone();
             t.gate = Some(Gate::fixed(opening));
         });
         assert_eq!(set, valid);
@@ -479,7 +487,7 @@ fn a_partly_open_passage_supplies_a_pressure_junction() {
         c.system.tunnels.truncate(1);
         c.system
             .tunnels
-            .push(Tunnel::new("To B", "Hub", "B", 60., loss));
+            .push(Tunnel::new("To B", "Hub", "B", 60., Element::loss(loss)));
         for opening in [0.05, 0.3, 1.] {
             let s = replay(&mut c, &[opening]);
             let q = s.tunnel_flow[0][0];
@@ -540,8 +548,8 @@ fn refine(c: &ScheduleCase, opening: f64, flow: f64) -> Schedule {
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.time_error.as_ref().unwrap().converged());
     // The flows obey the law, computed apart from the schedule.
-    let passage = c.system.tunnels[0].passage.as_ref();
-    if let (Some(passage), true) = (passage, c.system.junctions.is_empty()) {
+    let passage = &c.system.tunnels[0].passage;
+    if c.system.junctions.is_empty() {
         for (t, q) in s.tunnel_flow[0].iter().enumerate() {
             let (a, b, opening) = (s.head[0][t], s.head[1][t], s.tunnel_opening[0][t]);
             let law = passage.discharge(opening, a, b).unwrap();
@@ -616,9 +624,7 @@ fn a_full_passage_earns_what_its_resistance_earns() {
     let factors = rest.collect();
     let mut c = station(
         Passage::new(vec![
-            Element::Loss {
-                factor: resistance / 2.,
-            },
+            Element::loss(resistance / 2.),
             Element::gate_with_loss(openings, factors).unwrap(),
         ]),
         valued(lake("A", 125., 1e-6), 0.0086),
@@ -627,8 +633,7 @@ fn a_full_passage_earns_what_its_resistance_earns() {
     );
     crate::set_inflow(&mut c, "A", vec![12.; hours]);
     let mut law = c.clone();
-    law.system.tunnels[0].passage = None;
-    law.system.tunnels[0].loss_factor = resistance;
+    law.system.tunnels[0].passage = Element::loss_gate(resistance).into();
     let expected = refine(&law, 1., 40.).objective;
     for start in [1., 0.3] {
         close(refine(&c, start, 40.).objective, expected, 1e-5);
@@ -688,7 +693,7 @@ fn dispatch_supplies_a_station_at_a_junction() {
     c.system.tunnels[0].target = "Hub".into();
     c.system
         .tunnels
-        .push(Tunnel::new("From B", "B", "Hub", 80., 1e-3));
+        .push(Tunnel::new("From B", "B", "Hub", 80., Element::loss(1e-3)));
     c.system.plants[0].source = "Hub".into();
     let incomes = [1., 0.3].map(|start| refine(&c, start, 15.).objective);
     close(incomes[0], incomes[1], 1e-5);
@@ -754,7 +759,7 @@ fn a_full_passage_is_bounded_like_its_resistance() {
     );
     c.system.tunnels[0].gate = None;
     let (s, bound) = solve(&c);
-    c.system.tunnels[0] = Tunnel::new("Link", "A", "B", 60., friction(2000.));
+    c.system.tunnels[0] = Tunnel::new("Link", "A", "B", 60., Element::loss(friction(2000.)));
     let (submerged, limit) = solve(&c);
     close(s.objective, submerged.objective, 1e-4);
     close(bound.upper_bound, limit.upper_bound, 1e-3);
@@ -815,7 +820,7 @@ fn a_station_behind_a_partly_full_passage_is_searched_and_bounded() {
     c.system.tunnels[0].target = "Hub".into();
     c.system
         .tunnels
-        .push(Tunnel::new("Pipe", "B", "Hub", 60., 1e-4));
+        .push(Tunnel::new("Pipe", "B", "Hub", 60., Element::loss(1e-4)));
     c.system.plants[0].source = "Hub".into();
     let (s, bound) = solve(&c);
     let other = refine(&c, 1., 20.);
@@ -898,7 +903,7 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
     // Free flow over a crest at 99 m that passes 2 m³/s at a depth of 1 m.
     let width = 2. / ((2f64 / 3.).powf(1.5) * GRAVITY.sqrt());
     let crest = Element::opening(99., Section::channel(width).unwrap());
-    let passage = Passage::new(vec![crest, Element::Loss { factor: 5. }]);
+    let passage = Passage::new(vec![crest, Element::loss(5.)]);
     let mut c = case(passage, lake("A", 100., 0.), lake("B", 20., 0.), 3);
     c.system.boundaries.push(Boundary {
         name: "Tail".into(),

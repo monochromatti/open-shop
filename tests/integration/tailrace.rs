@@ -156,17 +156,11 @@ fn outlets() -> Vec<(Vec<Element>, LevelBehindMachines)> {
     vec![
         (vec![Element::Sill { level: SILL }], |_, h| h.max(SILL)),
         (
-            vec![
-                Element::Loss { factor: 0.001 },
-                Element::Sill { level: SILL },
-            ],
+            vec![Element::loss(0.001), Element::Sill { level: SILL }],
             |q, h| h.max(SILL) + 0.001 * q * q,
         ),
         (
-            vec![
-                Element::Sill { level: SILL },
-                Element::Loss { factor: 0.01 },
-            ],
+            vec![Element::Sill { level: SILL }, Element::loss(0.01)],
             |q, h| (h + 0.01 * q * q).max(SILL),
         ),
         // Water falls freely over the crest into a lower lake.

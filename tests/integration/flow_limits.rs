@@ -134,16 +134,9 @@ fn observations_retain_signed_tunnel_flow() {
     c.system.units.clear();
     c.system.plants.clear();
     crate::free_units(&mut c);
-    c.system.tunnels.push(Tunnel {
-        name: "Link".into(),
-        source: "Sea".into(),
-        target: "Lake".into(),
-        capacity: 10.,
-        loss_factor: 6.25,
-        gate: None,
-        discharge_river: None,
-        passage: None,
-    });
+    c.system
+        .tunnels
+        .push(Tunnel::new("Link", "Sea", "Lake", 10., Element::loss(6.25)));
     c.limits.push(
         Limit::new("Gauge", Quantity::flow("Link"))
             .min(-5.)
@@ -215,7 +208,7 @@ fn a_limit_on_one_object_can_depend_on_the_operation_of_another() {
     crate::free_units(&mut c);
     c.prices = Series::on_grid(&c.grid, vec![100., -100.]);
     c.system.reservoirs[0].water_value = 0.001;
-    let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., 1.);
+    let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., Element::loss_gate(1.));
     gate.gate = Some(Gate::between(0.05, 1.).or_shut());
     c.system.tunnels.push(gate);
     c.limits.push(
@@ -248,7 +241,7 @@ fn limited_case() -> ScheduleCase {
     c.system.units[0].head = Bounds::new(80., 115.);
     c.system.units[0].history = UnitHistory::running(0., 1.);
     c.system.units[0].history.flow = History::steps(vec![-1., 0.], vec![9.]);
-    let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., 1.);
+    let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., Element::loss_gate(1.));
     gate.gate = Some(Gate::between(0.05, 1.).or_shut());
     c.system.tunnels.push(gate);
     crate::set_limits(&mut c, serde_json::from_value(serde_json::json!([

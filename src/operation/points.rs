@@ -1164,7 +1164,7 @@ impl OperatingPoints {
                 let law = &interval.positions[controls.gate_position[e][operating_t]];
                 if !lifted_tunnel(e) {
                     // A dry passage does not link the heads at its ends.
-                    let free = s.tunnels[e].passage.is_some();
+                    let free = p.data.topology.passages[e].is_some();
                     if law.open && !free {
                         let drop = law.resistance_max * interval.capacity.powi(2);
                         let lower = if interval.one_way { 0. } else { -drop };

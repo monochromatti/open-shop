@@ -152,7 +152,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         "Lower",
         "Buffer",
         30.,
-        0.01,
+        crate::Element::loss(0.01),
     ));
     let base = PreparedProblem::new(&case).unwrap();
     let coarse = vec![0., 1.];
@@ -701,8 +701,8 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
         history: Default::default(),
     });
     let rating = crate::TableCurve::new(vec![10., 20.], vec![0., 1.]).unwrap();
-    let passage = crate::Passage::new(vec![crate::Element::rating(rating)]);
-    let opening = crate::Tunnel::with_passage("Opening", "Lake", "Outlet", 5., passage);
+    let passage = crate::Element::rating(rating);
+    let opening = crate::Tunnel::new("Opening", "Lake", "Outlet", 5., passage);
     case.system.tunnels.push(opening);
     let controls = crate::Controls {
         reserve_capacity: None,
@@ -1320,7 +1320,7 @@ fn commitment_can_turn_off_during_negative_prices() {
 
 #[test]
 fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
-    use crate::{Junction, Tunnel};
+    use crate::Junction;
     let mut case = reservoir_case();
     case.system.junctions.push(Junction {
         name: "Intake".into(),
@@ -1329,26 +1329,8 @@ fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
     case.system.plants[0].source = "Intake".into();
     case.system.units[0].head = Bounds::new(1., 120.);
     case.system.tunnels = vec![
-        Tunnel {
-            name: "Main".into(),
-            source: "Lake".into(),
-            target: "Intake".into(),
-            capacity: 20.,
-            loss_factor: 0.1,
-            gate: None,
-            discharge_river: None,
-            passage: None,
-        },
-        Tunnel {
-            name: "Parallel".into(),
-            source: "Intake".into(),
-            target: "Lake".into(),
-            capacity: 20.,
-            loss_factor: 0.4,
-            gate: None,
-            discharge_river: None,
-            passage: None,
-        },
+        crate::Tunnel::new("Main", "Lake", "Intake", 20., crate::Element::loss(0.1)),
+        crate::Tunnel::new("Parallel", "Intake", "Lake", 20., crate::Element::loss(0.4)),
     ];
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
@@ -1385,7 +1367,7 @@ fn fixed_water_budget_can_require_flow_through_an_initially_level_tunnel() {
             reservoir.name.clone(),
             "Intake",
             20.,
-            1.,
+            crate::Element::loss(1.),
         ));
         case.limits.push(
             Limit::new(
@@ -1873,24 +1855,15 @@ fn partial_tunnel_openings_and_gate_resistance_match_hand_calculated_flows() {
         curvature: 0.,
     };
     case.system.tunnels = vec![crate::Tunnel {
-        name: "Gate".into(),
-        source: "Lake".into(),
-        target: "Sea".into(),
-        capacity: 50.,
-        loss_factor: 1.,
         gate: Some(crate::Gate::fixed(0.25)),
-        discharge_river: None,
-        passage: None,
+        ..crate::Tunnel::new("Gate", "Lake", "Sea", 50., crate::Element::loss_gate(1.))
     }];
     for tabulated in [false, true] {
         if tabulated {
             // A loss of 1 s²/m⁵ in the tunnel and 15 s²/m⁵ at the gate.
             let gate = crate::Element::gate_with_loss(vec![0.1, 0.25, 1.], vec![30., 15., 0.1]);
-            case.system.tunnels[0].loss_factor = 0.;
-            case.system.tunnels[0].passage = Some(crate::Passage::new(vec![
-                crate::Element::Loss { factor: 1. },
-                gate.unwrap(),
-            ]));
+            case.system.tunnels[0].passage =
+                crate::Passage::new(vec![crate::Element::loss(1.), gate.unwrap()]);
         }
         for reverse in [false, true] {
             let tunnel = &mut case.system.tunnels[0];
@@ -1918,14 +1891,8 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
         curvature: 0.,
     };
     case.system.tunnels = vec![crate::Tunnel {
-        name: "Gate".into(),
-        source: "Lake".into(),
-        target: "Sea".into(),
-        capacity: 50.,
-        loss_factor: 1.,
         gate: Some(crate::Gate::fixed(1e-4)),
-        discharge_river: None,
-        passage: None,
+        ..crate::Tunnel::new("Gate", "Lake", "Sea", 50., crate::Element::loss_gate(1.))
     }];
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let mut result = problem.solve(&SolveOptions::default()).unwrap();
@@ -1944,14 +1911,8 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
 fn a_closed_tunnel_disconnects_pressure_without_equating_heads() {
     let mut case = reservoir_case();
     case.system.tunnels.push(crate::Tunnel {
-        name: "Closed".into(),
-        source: "Lake".into(),
-        target: "Sea".into(),
-        capacity: 50.,
-        loss_factor: 0.01,
         gate: Some(crate::Gate::fixed(0.)),
-        discharge_river: None,
-        passage: None,
+        ..crate::Tunnel::new("Closed", "Lake", "Sea", 50., crate::Element::loss(0.01))
     });
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible);

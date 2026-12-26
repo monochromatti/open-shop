@@ -86,7 +86,7 @@ shallow lake after 5 hours. Hourly prices, 10 s for the first four rows and
 | Mixed, 14 days, filling | 1.0 | 1,082,353 | 0.46% |
 
 The always full case has the same income to 0.01% and the same gap as a tunnel
-with the equivalent `loss_factor`. The gap of a partly full passage comes from
+with the equivalent loss factor. The gap of a partly full passage comes from
 planes over the reachable levels. Letting each lake drain only as fast as its
 own falling level allows was decisive: over one day it reduced the gap from 1.6%
 to 0.05% in the first case and from 2.0% to 0.3% in the second.

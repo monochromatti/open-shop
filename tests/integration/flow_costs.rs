@@ -109,7 +109,7 @@ fn the_cheaper_route_carries_the_required_release() {
 
 /// A closed tunnel between two lakes with a 6 m³/s floor on its observed flow.
 fn closed_tunnel(allowance: f64) -> ScheduleCase {
-    let mut link = Tunnel::new("Link", "Upper", "Lower", 10., 5.);
+    let mut link = Tunnel::new("Link", "Upper", "Lower", 10., Element::loss(5.));
     link.gate = Some(Gate::fixed(0.));
     ScheduleCase {
         limits: vec![

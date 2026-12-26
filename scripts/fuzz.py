@@ -44,9 +44,11 @@ def perturb(base, rng):
         scale = rng.uniform(0.9, 1.1)
         reservoir["inflow"] = scaled(reservoir.get("inflow", 0.0), lambda: scale)
     for tunnel in case["system"].get("tunnels", []):
-        if not tunnel.get("gate"):
+        passage = tunnel["passage"]
+        if not tunnel.get("gate") and [e["kind"] for e in passage] == ["loss"]:
             # Leave the original geometry available. The solve may try a
             # partially open gate while respecting the actual pressure law.
+            passage[0]["movable"] = True
             tunnel["gate"] = dict(openings=[rng.uniform(0.65, 0.95), 1.0])
     return case
 

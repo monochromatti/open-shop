@@ -35,8 +35,8 @@ fn pressure_loop() -> ScheduleCase {
                 Efficiency::constant(0.9),
             )],
             tunnels: vec![
-                Tunnel::new("Left", "Lake", "Intake", 100., 0.01),
-                Tunnel::new("Right", "Intake", "Lake", 100., 0.04),
+                Tunnel::new("Left", "Lake", "Intake", 100., Element::loss(0.01)),
+                Tunnel::new("Right", "Intake", "Lake", 100., Element::loss(0.04)),
             ],
             ..Default::default()
         },
@@ -82,7 +82,7 @@ fn prescribed_head_tunnel_checks_peak_discharge_between_mean_steps() {
     case.system.junctions.clear();
     case.system.plants.clear();
     case.system.units.clear();
-    case.system.tunnels = vec![Tunnel::new("Outlet", "Lake", "Sea", 3.1, 1.)];
+    case.system.tunnels = vec![Tunnel::new("Outlet", "Lake", "Sea", 3.1, Element::loss(1.))];
     case.grid = vec![0., 1. / 60.];
     case.prices = Series::on_grid(&case.grid, vec![0.]);
     let reservoir = &mut case.system.reservoirs[0];
@@ -468,7 +468,7 @@ fn floating_pressure_reference_respects_absolute_bounds_without_changing_flow() 
             head: Bounds::new(450., 550.),
         },
     ];
-    case.system.tunnels = vec![Tunnel::new("Link", "A", "B", 20., 0.1)];
+    case.system.tunnels = vec![Tunnel::new("Link", "A", "B", 20., Element::loss(0.1))];
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -1091,7 +1091,7 @@ fn head_starting_profiles_use_time_window_means_on_different_partitions() {
 /// unit to the sea. The link caps the unit at 15 m³/s.
 fn ideal_intake() -> ScheduleCase {
     let mut c = pressure_loop();
-    let mut link = Tunnel::new("Link", "Lake", "Intake", 15., 0.);
+    let mut link = Tunnel::new("Link", "Lake", "Intake", 15., Passage::default());
     link.gate = Some(Gate::positions([0., 1.]));
     c.system.tunnels = vec![link];
     c.system.reservoirs[0].level = StorageCurve::Polynomial {
@@ -1180,20 +1180,28 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
     assert!(error.contains("zero-resistance"), "{error}");
     // Parallel ideal links between the same nodes form a loop.
     let mut c = ideal_intake();
-    c.system
-        .tunnels
-        .push(Tunnel::new("Twin", "Lake", "Intake", 15., 0.));
+    c.system.tunnels.push(Tunnel::new(
+        "Twin",
+        "Lake",
+        "Intake",
+        15.,
+        Passage::default(),
+    ));
     assert!(SchedulingProblem::new(&c).is_err());
     // A path of ideal links between two fixed heads.
     let mut c = ideal_intake();
-    c.system
-        .tunnels
-        .push(Tunnel::new("Spill", "Intake", "Sea", 15., 0.));
+    c.system.tunnels.push(Tunnel::new(
+        "Spill",
+        "Intake",
+        "Sea",
+        15.,
+        Passage::default(),
+    ));
     assert!(SchedulingProblem::new(&c).is_err());
     // A positive gate resistance keeps the link non-ideal; a loop is then fine.
     let mut c = ideal_intake();
     let gate = Element::gate_with_loss(vec![0.1, 1.], vec![0.1, 0.01]).unwrap();
-    let twin = Tunnel::with_passage("Twin", "Lake", "Intake", 15., Passage::new(vec![gate]));
+    let twin = Tunnel::new("Twin", "Lake", "Intake", 15., Passage::new(vec![gate]));
     c.system.tunnels.push(twin);
     assert!(SchedulingProblem::new(&c).is_ok());
 }

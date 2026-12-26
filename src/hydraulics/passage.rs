@@ -234,7 +234,12 @@ pub enum Element {
     /// A crest at `level` that water passes without loss. No water passes below.
     Sill { level: f64 },
     /// Loses `factor · Q|Q|` metres (s²/m⁵) at every level: always submerged.
-    Loss { factor: f64 },
+    /// If `movable`, it is the gate, which loses `factor / opening · Q|Q|`.
+    Loss {
+        factor: f64,
+        #[serde(default)]
+        movable: bool,
+    },
     /// Friction along a uniform reach with a horizontal floor.
     Reach {
         floor: f64,
@@ -314,6 +319,17 @@ fn critical_contraction() -> f64 {
 }
 
 impl Element {
+    /// Loses `factor · Q|Q|` metres (s²/m⁵) and is always submerged.
+    pub fn loss(factor: f64) -> Self {
+        let movable = false;
+        Self::Loss { factor, movable }
+    }
+    /// A gate that loses `factor / opening · Q|Q|` metres (s²/m⁵) and is always
+    /// submerged.
+    pub fn loss_gate(factor: f64) -> Self {
+        let movable = true;
+        Self::Loss { factor, movable }
+    }
     pub fn reach(floor: f64, section: Section, length: f64, strickler: f64) -> Self {
         Self::Reach {
             floor,
@@ -403,7 +419,7 @@ impl Element {
     }
     fn movable(&self) -> bool {
         match self {
-            Self::Opening { movable, .. } => *movable,
+            Self::Loss { movable, .. } | Self::Opening { movable, .. } => *movable,
             _ => self.openings().is_some_and(|b| b.len() > 1),
         }
     }
@@ -421,7 +437,7 @@ impl Element {
         let positive = |v: f64| v.is_finite() && v > 0.;
         let valid = match self {
             Self::Sill { level } => level.is_finite(),
-            Self::Loss { factor } => positive(*factor),
+            Self::Loss { factor, .. } => positive(*factor),
             Self::Reach {
                 floor,
                 section,
@@ -524,8 +540,9 @@ impl Element {
         };
         let point = |(level, root): (f64, f64)| (K::from(level), K::from(root));
         match self {
-            Self::Loss { factor } => {
-                let points = vec![point((0., factor.recip().sqrt()))];
+            Self::Loss { factor, movable } => {
+                let share = if *movable { opening } else { K::from(1.) };
+                let points = vec![(K::from(0.), (share / *factor).sqrt())];
                 Potential::new(None, points, 0., film)
             }
             Self::Reach {
@@ -627,14 +644,30 @@ impl Element {
 }
 
 /// Passive elements in series, from source to target.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Passage {
     pub elements: Vec<Element>,
 }
+impl From<Element> for Passage {
+    fn from(element: Element) -> Self {
+        Self::new(vec![element])
+    }
+}
 impl Passage {
     pub fn new(elements: Vec<Element>) -> Self {
         Self { elements }
+    }
+    /// The factor `R` if the whole law is `H_a − H_b = R / b · Q|Q|` at an
+    /// opening `b`. Zero without any element.
+    pub(crate) fn loss_factor(&self) -> Option<f64> {
+        if self.has_gate() && self.elements.len() > 1 {
+            return None;
+        }
+        self.elements.iter().try_fold(0., |sum, e| match e {
+            Element::Loss { factor, .. } => Some(sum + factor),
+            _ => None,
+        })
     }
     /// Discharge in m³/s between two water levels in m, positive from source
     /// to target. `opening` sets the gate, if the passage has one; zero shuts it.
@@ -1687,12 +1720,12 @@ pub(crate) enum TunnelLaw<'a> {
 impl<'a> TunnelLaw<'a> {
     /// The law of tunnel `e` at an opening, or none if no water then passes.
     pub fn new(p: &'a PreparedProblem<'_>, e: usize, opening: f64) -> Option<Self> {
-        let tunnel = &p.case().system.tunnels[e];
-        match &p.data.topology.passages[e] {
+        let topology = &p.data.topology;
+        match &topology.passages[e] {
             Some(passage) if !passage.conducts(opening) => None,
             Some(passage) if passage.falls => Some(Self::Fall(passage, opening)),
             Some(passage) => Some(Self::Passage(passage.law(opening))),
-            None => (opening > 0.).then(|| Self::Resistance(tunnel.loss_factor / opening)),
+            None => (opening > 0.).then(|| Self::Resistance(topology.loss_factors[e] / opening)),
         }
     }
     /// Zero where the flow satisfies the law. In metres; for a passage, metres

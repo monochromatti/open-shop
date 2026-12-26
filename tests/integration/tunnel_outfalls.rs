@@ -16,7 +16,7 @@ fn lake(name: &str, head: f64, volume: f64) -> Reservoir {
     }
 }
 fn case(transport: RiverTransport) -> ScheduleCase {
-    let mut tunnel = Tunnel::new("Outlet", "Upper", "Tail", 10., 5.);
+    let mut tunnel = Tunnel::new("Outlet", "Upper", "Tail", 10., Element::loss(5.));
     tunnel.discharge_river = Some("Reach".into());
     ScheduleCase::new(
         HydroSystem {
@@ -95,10 +95,11 @@ fn a_pressure_junction_balances_a_tunnel_outfall() {
         head: Bounds::new(20., 100.),
     });
     c.system.tunnels[0].source = "Hub".into();
-    c.system.tunnels[0].loss_factor = 3.;
-    c.system
-        .tunnels
-        .insert(0, Tunnel::new("Feeder", "Upper", "Hub", 10., 2.));
+    c.system.tunnels[0].passage = Element::loss(3.).into();
+    c.system.tunnels.insert(
+        0,
+        Tunnel::new("Feeder", "Upper", "Hub", 10., Element::loss(2.)),
+    );
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(

@@ -354,8 +354,8 @@ impl Equation {
         if !position.open {
             return None;
         }
-        let tunnel = &problem.case().system.tunnels[e];
-        if let Some(passage) = &problem.data.topology.passages[e] {
+        let topology = &problem.data.topology;
+        if let Some(passage) = &topology.passages[e] {
             let opening = opening.unwrap_or_else(|| LinearForm {
                 constant: position.opening,
                 ..Default::default()
@@ -380,7 +380,7 @@ impl Equation {
         let mut difference = source;
         difference.add_scaled(&target, -1.);
         Some(match opening {
-            Some(b) => Self::gate_pressure(difference, flow, b, tunnel.loss_factor),
+            Some(b) => Self::gate_pressure(difference, flow, b, topology.loss_factors[e]),
             None => Self::tunnel_pressure(difference, flow, position.resistance),
         })
     }
@@ -2031,7 +2031,7 @@ mod tests {
                 ),
             ])))),
             PhysicalFunction::OutletLevel(Arc::new(PreparedPassage::new(&Passage::new(vec![
-                Element::Loss { factor: 0.01 },
+                Element::loss(0.01),
                 Element::MeasuredLoss {
                     reference: ReferenceLevel::Downstream,
                     levels: vec![80., 160.],

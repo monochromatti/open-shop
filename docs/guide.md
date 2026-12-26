@@ -797,14 +797,32 @@ A limit that cannot be imposed, such as a price on a state, is an input error.
 
 ## Tunnels
 
-The opening of a [gate](#gates) is normalized to [0,1]. It is not actuator travel, area
-or an inferred gate height. For signed discharge Q, the pressure loss is
-`H_source − H_target = R Q |Q|`, with `R = loss_factor / opening` for an open
-gate. A closed gate imposes zero flow, not equal heads. A [passage](#passages)
-states other gate losses, and tunnels that can run partly full or dry.
+`Tunnel::new(name, source, target, capacity, passage)` connects two nodes through a
+[passage](#passages), the elements that the water passes. One element may stand for
+the whole passage. A tunnel that always runs full has one known loss:
 
-`loss_factor` may be zero for an ideal connector. When open with zero total
-resistance it equates the end heads, and conservation at a pressure junction
+```rust
+use openshop::{Element, Gate, Passage, Tunnel};
+
+fn tunnels() -> [Tunnel; 3] {
+    // Loses 0.015 Q|Q| metres at the signed discharge Q.
+    let main = Tunnel::new("Main", "Lake", "Intake", 35., Element::loss(0.015));
+    // The gate raises the loss factor to 0.05 / opening.
+    let mut side = Tunnel::new("Side", "Lake", "Intake", 15., Element::loss_gate(0.05));
+    side.gate = Some(Gate::between(0.1, 1.).or_shut());
+    // No element: the same head at both ends.
+    let ideal = Tunnel::new("Link", "Intake", "Shaft", 50., Passage::default());
+    [main, side, ideal]
+}
+```
+
+In JSON: `"passage": [{"kind": "loss", "factor": 0.015}]`, with `"movable": true` for
+the gate, and `"passage": []` for an ideal link.
+
+The opening of a [gate](#gates) lies in [0,1]. It is not actuator travel, area
+or an inferred gate height. A closed gate imposes zero flow, not equal heads.
+
+An ideal link equates the end heads when open, and conservation at a pressure junction
 sets its signed flow, still bounded by `capacity`. Ideal links must connect through pressure junctions: each
 connected group of ideal links must be a tree with at most one reservoir or
 boundary. A loop or a path between two fixed heads has an undetermined flow
@@ -842,8 +860,7 @@ it. Only where water [falls into a river](#water-that-falls-into-a-river) may a 
 reach 0, unless closures or open gates are counted. If the opening before the start
 is unknown, the first movement is free and does not count as a closure.
 
-Capacity bounds discharge magnitude. Without a passage, both tunnel ends are
-always submerged.
+Capacity bounds discharge magnitude.
 
 ## Passages
 
@@ -864,7 +881,7 @@ fn link() -> Result<Tunnel, Error> {
     ]);
     // Half-open gate, supply at 104 m, receiving level at 101 m.
     println!("{} m³/s", passage.discharge(0.5, 104., 101.)?);
-    Ok(Tunnel::with_passage("Link", "Shallow", "Deep", 60., passage))
+    Ok(Tunnel::new("Link", "Shallow", "Deep", 60., passage))
 }
 ```
 
@@ -879,7 +896,8 @@ below the highest floor.
 | `Element::opening` | `2g (μA)²` for wetted area `A`; an orifice, an inlet or, with `Section::channel`, a weir |
 | `Element::gate` | An opening whose upper edge stands at `opening` times the section height |
 | `Element::Sill` | Infinite above its level: a crest without loss |
-| `Element::Loss` | `1/R` at every level, for a part that always flows full |
+| `Element::loss` | `1/R` at every level, for a part that always flows full |
+| `Element::loss_gate` | `opening/R` at every level |
 | `Element::gate_with_loss` | `1/R` at every level, for a known loss factor R at each gate opening |
 | `Element::Measured` | Tables of G by water level, one per gate opening |
 | `Element::rating`, `Element::gate_with_rating` | `dR²/dh` of a measured free discharge R(h), for one or several openings |
@@ -906,13 +924,11 @@ use openshop::{Element, Error, Passage, Section};
 
 fn between_inlets() -> Result<Passage, Error> {
     let crest = |floor| Ok::<_, Error>(Element::opening(floor, Section::channel(5.)?));
-    let loss = Element::Loss { factor: 0.002 };
-    Ok(Passage::new(vec![crest(96.)?, loss, crest(94.)?]))
+    Ok(Passage::new(vec![crest(96.)?, Element::loss(0.002), crest(94.)?]))
 }
 ```
 
-A passage replaces `loss_factor`, which must be zero. In JSON, `passage` is a list
-of elements:
+In JSON, `passage` is a list of elements:
 
 ```json
 "passage": [
@@ -939,10 +955,9 @@ accuracy of the law.
 
 ## Tunnel outfalls
 
-`Tunnel::new(name, source, target, capacity, loss_factor)` constructs an open
-pressure connection. Setting `discharge_river` sends its water into that reach
-while `target` remains the pressure reference. Outfall flow is nonnegative in
-the declared direction; reverse flow cannot become a negative river release.
+Setting `discharge_river` sends the water of a tunnel into that reach while
+`target` remains the pressure reference. Outfall flow is nonnegative in the
+declared direction; reverse flow cannot become a negative river release.
 The source loses water once, and the receiving reservoir gains it through the
 reach's arrival response. River inventory accounts for the intervening water.
 A closed outfall tunnel still disconnects pressure. Ordinary tunnels remain
@@ -965,17 +980,16 @@ needs a floor, and the flow depends only on the level at the source. Without a
 [gate](#gates), as on a spillway, the passage is always open.
 
 ```rust
-use openshop::{Element, Error, Gate, Passage, Section, TableCurve, Tunnel};
+use openshop::{Element, Error, Gate, Section, TableCurve, Tunnel};
 
 fn outlets() -> Result<[Tunnel; 2], Error> {
     // A bottom gate 2 m wide and 1.5 m high at 96 m.
-    let gate = Passage::new(vec![Element::gate(96., Section::rectangle(2., 1.5)?)]);
-    let mut sluice = Tunnel::with_passage("Sluice", "Lake", "Brook", 20., gate);
+    let gate = Element::gate(96., Section::rectangle(2., 1.5)?);
+    let mut sluice = Tunnel::new("Sluice", "Lake", "Brook", 20., gate);
     sluice.gate = Some(Gate::between(0., 1.));
     // Measured spill, m³/s, by water level, m. The crest is at 104 m.
     let spill = TableCurve::new(vec![90., 104., 105.], vec![0., 0., 60.])?;
-    let crest = Passage::new(vec![Element::rating(spill)]);
-    let spillway = Tunnel::with_passage("Spillway", "Lake", "Brook", 60., crest);
+    let spillway = Tunnel::new("Spillway", "Lake", "Brook", 60., Element::rating(spill));
     Ok([sluice, spillway])
 }
 ```
@@ -1020,7 +1034,7 @@ level minus the target level (m) to the flow (m³/s), and applies at one water l
 on the `reference` side:
 
 ```rust
-use openshop::{Element, Error, Passage, ReferenceLevel, TableCurve, Tunnel};
+use openshop::{Element, Error, ReferenceLevel, TableCurve, Tunnel};
 
 fn channel() -> Result<Tunnel, Error> {
     let flow = [
@@ -1028,7 +1042,7 @@ fn channel() -> Result<Tunnel, Error> {
         TableCurve::new(vec![-2., 0., 2.], vec![-50., 0., 50.])?,
     ];
     let element = Element::channel_with_flow(ReferenceLevel::Upstream, vec![100., 104.], &flow)?;
-    Ok(Tunnel::with_passage("Sound", "North", "South", 30., Passage::new(vec![element])))
+    Ok(Tunnel::new("Sound", "North", "South", 30., element))
 }
 ```
 

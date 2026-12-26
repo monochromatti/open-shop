@@ -277,6 +277,8 @@ impl<'m> Network<'_, 'm> {
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
             let (a, b) = problem.data.topology.tunnel_nodes[e];
             let tunnel = &case.system.tunnels[e];
+            let passage = problem.data.topology.passages[e].as_ref();
+            let loss_factor = problem.data.topology.loss_factors[e];
             let mut previous = tunnel.previous_opening().map(|b| self.zero + b);
             let price = tunnel.movement_cost();
             // A continuous open range has position b and resistance r with
@@ -288,13 +290,13 @@ impl<'m> Network<'_, 'm> {
                 let k = next_continuous.replace(next_continuous.get() + 1);
                 let (b, r) = (gate_b[[k]], gate_r[[k]]);
                 model.set_bounds(b, gate.range.min, gate.range.max)?;
-                if tunnel.passage.is_some() {
+                if passage.is_some() {
                     // Its opening stays free within the range.
                     model.fix(r, gate.resistance)?;
                     return Ok((b.into(), self.zero + gate.resistance));
                 }
                 model.set_bounds(r, gate.resistance, gate.resistance_max)?;
-                equation(model, (r * b - tunnel.loss_factor).into());
+                equation(model, (r * b - loss_factor).into());
                 Ok((b.into(), r.into()))
             };
             let falls = problem.data.topology.falls(e);
@@ -338,7 +340,7 @@ impl<'m> Network<'_, 'm> {
                     let q = self.tunnel[e][t] / scale;
                     constraint!(model, q <= open * (interval.capacity / scale));
                     constraint!(model, -q <= open * (interval.capacity / scale));
-                    if tunnel.passage.is_some() {
+                    if passage.is_some() {
                         let cube = q.square() * q.abs() * resistance;
                         let drop = (head[a][t] - head[b][t]) / self.head_unit;
                         constraint!(

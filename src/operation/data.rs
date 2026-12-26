@@ -117,14 +117,14 @@ fn highest_head(case: &ScheduleCase, (a, b): (usize, usize)) -> f64 {
 /// The loss law of an adjustable gate, to find its opening.
 #[derive(Clone)]
 pub(crate) struct GateLaw {
-    /// Without a passage the loss is `loss_factor / b · Q|Q|`.
+    /// Without `passage` the loss is `loss_factor / b · Q|Q|`.
     pub loss_factor: f64,
     pub passage: Option<std::sync::Arc<crate::hydraulics::passage::PreparedPassage>>,
 }
 impl GateLaw {
     pub fn new(problem: &crate::PreparedProblem<'_>, e: usize) -> Self {
         Self {
-            loss_factor: problem.case().system.tunnels[e].loss_factor,
+            loss_factor: problem.data.topology.loss_factors[e],
             passage: problem.data.topology.passages[e].clone(),
         }
     }
@@ -764,12 +764,10 @@ impl OperatingData {
                     if range.min > range.max {
                         continue;
                     }
-                    let resistance = |opening: f64| {
-                        if opening == 0. {
-                            tunnel.loss_factor
-                        } else {
-                            tunnel.loss_factor / opening
-                        }
+                    let factor = topology.loss_factors[e];
+                    let resistance = |opening: f64| match opening {
+                        0. => factor,
+                        opening => factor / opening,
                     };
                     let resistance_max = resistance(range.min);
                     if !resistance_max.is_finite() {
@@ -786,15 +784,12 @@ impl OperatingData {
                 if positions.is_empty() {
                     return Err(invalid("limits leave no permitted opening"));
                 }
-                if let Some(passage) = &tunnel.passage {
-                    for position in &positions {
-                        passage
-                            .validate_openings(position.range)
-                            .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
-                    }
+                for position in &positions {
+                    (tunnel.passage.validate_openings(position.range)).map_err(invalid)?;
+                }
+                if let Some(law) = &topology.passages[e] {
                     // A passage has no resistance of its own. State the least
                     // over all levels; near its sill it has no greatest.
-                    let law = topology.passages[e].as_ref().expect("a prepared passage");
                     let highest = highest_head(case, topology.tunnel_nodes[e]);
                     for position in &mut positions {
                         position.open = law.conducts(position.opening);
