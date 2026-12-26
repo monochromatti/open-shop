@@ -134,7 +134,7 @@ impl<'m> Master<'m> {
     ) -> CommandColumns {
         let system = &problem.case().system;
         let (operating, mesh) = (&problem.data.operating, &problem.mesh);
-        let nc = problem.case().prices.len();
+        let nc = problem.case().intervals();
         let id = |e: Expr<'_>| e.var_id().unwrap();
         CommandColumns {
             on: (0..system.units.len())

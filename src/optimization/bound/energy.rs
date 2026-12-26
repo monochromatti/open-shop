@@ -55,7 +55,13 @@ struct Head<'m> {
 }
 
 fn highest_price(problem: &PreparedProblem<'_>) -> f64 {
-    problem.case().prices.iter().copied().fold(0., f64::max)
+    problem
+        .data
+        .operating
+        .prices
+        .iter()
+        .copied()
+        .fold(0., f64::max)
 }
 
 fn id(x: Expr<'_>) -> VarId {

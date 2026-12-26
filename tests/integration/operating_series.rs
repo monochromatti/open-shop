@@ -4,6 +4,7 @@ fn case() -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(1e6, 4e6),
                 initial_storage: 3e6,
@@ -18,7 +19,7 @@ fn case() -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 20.,
+                head: 20.0.into(),
             }],
             plants: vec![Plant::new("Station", "Lake", "Sea")],
             units: vec![Unit::new(
@@ -50,7 +51,7 @@ fn solve(c: &ScheduleCase) -> Schedule {
 fn requested_production_and_maintenance_control_commitment() {
     let mut c = case();
     c.grid = vec![0., 1., 2., 3.];
-    c.prices = vec![100.; 3];
+    c.prices = Series::on_grid(&c.grid, vec![100.; 3]);
     c.limits = vec![
         Limit::new("Plan", Quantity::power("Unit"))
             .equal(Series::steps(vec![0., 1., 2.], vec![6., 0., 8.])),
@@ -121,7 +122,7 @@ fn changing_storage_bounds_and_inflow_change_the_schedule() {
         Limit::new("Least storage", Quantity::storage("Lake"))
             .min(Series::steps(vec![1.], vec![2.99e6])),
     ];
-    c.inflows.insert("Lake".into(), vec![0., 20.]);
+    crate::set_inflow(&mut c, "Lake", vec![0., 20.]);
     let result = solve(&c);
     assert_eq!(result.commitment[0], vec![false, true]);
     assert!((result.unit_flow[0][1] - 20.).abs() < 1e-5);

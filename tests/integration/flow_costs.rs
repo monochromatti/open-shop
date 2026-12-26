@@ -3,6 +3,7 @@ use openshop::*;
 
 fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
     Reservoir {
+        inflow: Default::default(),
         name: name.into(),
         storage: Bounds::new(0., 1e6),
         initial_storage: volume,
@@ -50,7 +51,7 @@ fn routes(grid: Vec<f64>, cost_a: f64, cost_b: f64) -> ScheduleCase {
                 reservoirs: vec![lake("Lake", 100., 5e5, 0.001)],
                 boundaries: vec![Boundary {
                     name: "Sea".into(),
-                    head: 0.,
+                    head: 0.0.into(),
                 }],
                 rivers: vec![reach("A"), reach("B")],
                 ..Default::default()

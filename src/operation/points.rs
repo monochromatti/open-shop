@@ -538,7 +538,7 @@ impl OperatingPoints {
         let (full, columns) = Self::on_trajectory(p, schedule, deadline)?;
         let controls = schedule.controls()?;
         let pressure = crate::hydraulics::PressureSystems::new(p);
-        let (intervals, topology) = (p.case().prices.len(), &p.data.topology);
+        let (intervals, topology) = (p.case().intervals(), &p.data.topology);
         let units = &p.case().system.units;
         let empty = Bounds::new(f64::INFINITY, f64::NEG_INFINITY);
         let unbounded = Bounds::new(f64::NEG_INFINITY, f64::INFINITY);
@@ -889,7 +889,7 @@ impl OperatingPoints {
             .iter()
             .enumerate()
             .map(|(j, members)| {
-                (0..p.case().prices.len())
+                (0..p.case().intervals())
                     .map(|t| {
                         let limits = &p.data.operating.plants[j][t];
                         let on = members.iter().any(|&g| controls.unit_on[g][t]);
@@ -1112,7 +1112,11 @@ impl OperatingPoints {
                 )?;
                 head[nr + j] = hp_flat[[hp[k][nr + j].unwrap()]].into();
             }
-            head.extend(s.boundaries.iter().map(|b| mzero + b.head));
+            let boundaries = p
+                .data
+                .operating
+                .boundary_heads(p.mesh.interval[point.interval]);
+            head.extend(boundaries.map(|h| mzero + h));
             let mut unit_flow = vec![mzero; nu];
             for (g, u) in s.units.iter().enumerate() {
                 let Some(j) = pump_index[g] else {
@@ -1470,7 +1474,7 @@ impl OperatingPoints {
         // For fixed-speed pumps, the characteristic determines flow from head.
         let mut head_ranges =
             vec![
-                vec![(f64::INFINITY, f64::NEG_INFINITY, 0, 0); p.case().prices.len()];
+                vec![(f64::INFINITY, f64::NEG_INFINITY, 0, 0); p.case().intervals()];
                 s.units.len()
             ];
         for (i, point) in self.points.iter().enumerate() {

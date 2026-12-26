@@ -231,6 +231,7 @@ mod tests {
     #[test]
     fn level_windows_check_intermediate_storage_after_hydraulic_refinement() {
         let reservoir = Reservoir {
+            inflow: Default::default(),
             name: "Pool".into(),
             storage: Bounds::new(0., 1e6),
             initial_storage: 5e5,

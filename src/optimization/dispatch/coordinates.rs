@@ -185,7 +185,7 @@ impl DispatchVariables {
                     .collect()
             })
             .collect();
-        let mut river_opening = vec![vec![0.; case.prices.len()]; case.system.rivers.len()];
+        let mut river_opening = vec![vec![0.; case.intervals()]; case.system.rivers.len()];
         for (k, &river) in routing.outlets.iter().enumerate() {
             river_opening[river] = river_mesh(river)
                 .cells

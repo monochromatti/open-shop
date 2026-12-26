@@ -169,7 +169,7 @@ pub(crate) fn assemble(
         },
         x,
         laws: Vec::new(),
-        nc: case.prices.len(),
+        nc: case.intervals(),
     };
     let zero = f.zero;
 
@@ -179,7 +179,7 @@ pub(crate) fn assemble(
     f.release_capacity(&columns)?;
     let inflow = parameters.map(|indices| {
         let nr = s.reservoirs.len();
-        let nc = case.prices.len();
+        let nc = case.intervals();
         variable!(m, 0.0 <= extra[r in 0..nr,j in 0..nc] <= 0.0);
         let vars = rows(&vec![nc; nr], |k| extra[[k / nc, k % nc]]);
         *indices = vars
@@ -279,7 +279,7 @@ impl<'m> Variables<'m> {
         let (nr, nu, nc) = (
             s.reservoirs.len(),
             s.units.len(),
-            problem.case().prices.len(),
+            problem.case().intervals(),
         );
         let routing = &problem.routing;
         let nv: Vec<_> = (0..nr).map(|r| layout.node(r).grid.len()).collect();
@@ -864,10 +864,10 @@ impl<'a, 'm> Formulation<'a, 'm> {
         );
         let first_boundary = s.reservoirs.len() + s.junctions.len();
         head.extend(
-            s.boundaries
-                .iter()
-                .enumerate()
-                .map(|(i, b)| vec![zero + b.head; layout.node(first_boundary + i).dt.len()]),
+            (self.problem.data.operating.boundaries.iter().enumerate()).map(|(i, heads)| {
+                let cells = &layout.node(first_boundary + i).interval;
+                cells.iter().map(|&j| zero + heads[j]).collect()
+            }),
         );
         Ok(head)
     }
@@ -1254,7 +1254,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 };
                 powers.push(power);
                 flows.push(flow);
-                revenue = revenue + power * (u.mode.power_sign() * case.prices[j] * dt);
+                revenue =
+                    revenue + power * (u.mode.power_sign() * problem.data.operating.prices[j] * dt);
                 let (start, stop) = u.operation.transitions(&commitment[g], j);
                 if t == mesh.cells[j].start {
                     revenue = revenue
@@ -1347,7 +1348,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     weight: sign,
                 });
             } else {
-                equation.linear.constant += sign * s.boundaries[node - nr - s.junctions.len()].head;
+                let heads = &self.problem.data.operating.boundaries[node - nr - s.junctions.len()];
+                equation.linear.constant += sign * heads[j];
             }
         }
         Ok(equation)
@@ -1581,7 +1583,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             storage_vars,
             protected_interfaces,
         });
-        nlp_problem.set_income_unit(commitment::income_unit(problem.case()));
+        nlp_problem.set_income_unit(commitment::income_unit(problem));
         Ok(Dispatch {
             problem: nlp_problem,
             variables: DispatchVariables {

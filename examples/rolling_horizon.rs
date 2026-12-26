@@ -1,6 +1,6 @@
 //! Compare cold and warm replanning after executing a feasible schedule prefix.
 
-use openshop::{Limit, Quantity, Schedule, ScheduleCase, SchedulingProblem, SolveOptions};
+use openshop::{Limit, Quantity, Schedule, ScheduleCase, SchedulingProblem, Series, SolveOptions};
 use serde_json::json;
 use std::{fs::File, time::Instant};
 
@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("expected solve allowance in seconds")?
         .parse()?;
     let scenario = args.next().unwrap_or_else(|| "forecast".into());
-    let edge = case.prices.len() / 2;
+    let edge = (case.grid.len() - 1) / 2;
     let time = case.grid[edge];
     let options = SolveOptions {
         time_limit: seconds,
@@ -27,9 +27,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     problem.advance(time)?;
     match scenario.as_str() {
         "forecast" => problem.update(|forecast| {
-            for (j, price) in forecast.prices.iter_mut().enumerate() {
-                *price *= if j % 2 == 0 { 0.85 } else { 1.2 };
-            }
+            let hours = &forecast.grid[..forecast.grid.len() - 1];
+            let scaled = hours.iter().enumerate().map(|(j, &t)| {
+                let factor = if j % 2 == 0 { 0.85 } else { 1.2 };
+                factor * forecast.prices.at(t).expect("prices cover the horizon")
+            });
+            forecast.prices = Series::on_grid(&forecast.grid, scaled.collect());
         })?,
         "outage" => {
             let case = problem.case();

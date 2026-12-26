@@ -1,6 +1,7 @@
 use openshop::*;
 fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
     Reservoir {
+        inflow: Default::default(),
         name: name.into(),
         storage: Bounds::new(0., 1e6),
         initial_storage: volume,
@@ -65,7 +66,7 @@ fn adjustment_cost_can_make_remaining_closed_optimal() {
 fn opening_schedule_is_hard_after_its_first_knot_and_free_before_it() {
     let mut c = case();
     c.grid = vec![0., 1., 2., 3.];
-    c.prices = vec![0.; 3];
+    c.prices = Series::on_grid(&c.grid, vec![0.; 3]);
     c.limits.push(positions(vec![1., 2.], vec![1., 0.]));
     let s = solve(&c);
     assert_eq!(s.tunnel_opening[0], vec![1., 1., 0.]);
@@ -112,7 +113,7 @@ fn undeclared_schedules_and_invalid_initial_gate_positions_are_rejected() {
 fn a_small_opening_retains_pressure_accuracy_while_storage_changes() {
     let mut c = case();
     c.grid = vec![0., 1.];
-    c.prices = vec![0.];
+    c.prices = Series::on_grid(&c.grid, vec![0.]);
     let e = &mut c.system.tunnels[0];
     e.gate_positions.clear();
     e.opening = 1e-8.into();

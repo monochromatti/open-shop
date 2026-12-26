@@ -14,6 +14,7 @@ fn case() -> ScheduleCase {
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
@@ -28,7 +29,7 @@ fn case() -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![Plant::new("Station", "Lake", "Sea")],
             units: vec![unit],
@@ -146,7 +147,7 @@ fn reserve_reconstruction_uses_station_tailwater_even_for_a_nonprovider() {
 fn overlapping_reserves_share_response_energy_and_restart_preserves_qualification() {
     let mut case = case();
     case.grid = vec![0., 1., 2.];
-    case.prices = vec![10.; 2];
+    case.prices = Series::on_grid(&case.grid, vec![10.; 2]);
     let mut other = case.reserve_groups[0].clone();
     other.name = "Fast".into();
     other.up_requirement = Series::steps(vec![0., 1.], vec![0., 1.]);
@@ -200,7 +201,7 @@ fn overlapping_reserves_share_response_energy_and_restart_preserves_qualificatio
 #[test]
 fn spatial_bound_limits_reserve_by_activated_discharge() {
     let mut case = case();
-    case.prices[0] = 0.;
+    case.prices = 0.0.into();
     case.limits.push(
         Limit::new("Flow ramp", Quantity::flow("Unit"))
             .measure(Measure::Rate)

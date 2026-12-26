@@ -4,6 +4,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
@@ -18,7 +19,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             rivers: vec![River {
                 passage: None,
@@ -551,8 +552,7 @@ fn restart_keeps_a_forebay_at_its_closed_storage_limit() {
     let reservoir = &mut c.system.reservoirs[0];
     reservoir.storage.max = 1000.;
     reservoir.initial_storage = 100.;
-    c.inflows
-        .insert("Lake".into(), vec![(900. + 5e-12) / 3600., 0.]);
+    crate::set_inflow(&mut c, "Lake", vec![(900. + 5e-12) / 3600., 0.]);
     let problem = SchedulingProblem::new(&c).unwrap();
     let schedule = problem.reconstruct(&controls(vec![0., 0.])).unwrap();
     assert!(schedule.validation.feasible);
@@ -568,8 +568,8 @@ fn restart_keeps_a_forebay_at_its_closed_storage_limit() {
 #[test]
 fn refining_decisions_preserves_existing_arrival_windows() {
     let mut c = case(RiverTransport::Fixed { delay: 0.5 });
-    c.prices = vec![100., 25.];
-    c.inflows.insert("Lake".into(), vec![1., 3.]);
+    c.prices = Series::on_grid(&c.grid, vec![100., 25.]);
+    crate::set_inflow(&mut c, "Lake", vec![1., 3.]);
     c.system.rivers[0].history.values[0] = vec![4.];
     c.limits = least_arrival(Window::Intervals, 3.);
     let exact = SchedulingProblem::new(&c)
@@ -578,8 +578,7 @@ fn refining_decisions_preserves_existing_arrival_windows() {
         .unwrap();
     let grid = vec![0., 0.25, 1., 1.75, 2.];
     let refined = c.with_grid(grid.clone()).unwrap();
-    assert_eq!(refined.prices, [100., 100., 25., 25.]);
-    assert_eq!(refined.inflows["Lake"], [1., 1., 3., 3.]);
+    assert_eq!(refined.prices, c.prices);
     assert_eq!(
         refined.limits[0].window,
         Some(Window::Periods(c.grid.clone()))
@@ -605,7 +604,6 @@ fn a_rolling_mean_of_arrivals_sees_waves_between_control_times() {
     // Only half an hour ending within that time has a mean of 8 m³/s.
     let mut c = case(RiverTransport::Fixed { delay: 0.25 });
     c.grid = vec![0., 1., 2., 3.];
-    c.prices = vec![0.; 3];
     let most = |flow: f64| {
         vec![
             Limit::new("Arrivals", Quantity::arrival("Reach"))

@@ -88,6 +88,7 @@ fn network(cells: usize) -> ScheduleCase {
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
+                    inflow: Default::default(),
                     name: "Lake".into(),
                     storage: Bounds::new(0., 1e6),
                     initial_storage: 5e5,
@@ -102,7 +103,7 @@ fn network(cells: usize) -> ScheduleCase {
                 }],
                 boundaries: vec![Boundary {
                     name: "Sea".into(),
-                    head: 0.,
+                    head: 0.0.into(),
                 }],
                 rivers,
                 ..Default::default()
@@ -125,6 +126,7 @@ fn prescribed_gates() -> Controls {
 }
 fn unaveraged_step(pond_storage: f64) -> (ScheduleCase, Controls) {
     let reservoir = |name: &str, initial_storage, capacity, elevation| Reservoir {
+        inflow: Default::default(),
         name: name.into(),
         initial_storage,
         storage: Bounds::new(0., capacity),
@@ -150,7 +152,7 @@ fn unaveraged_step(pond_storage: f64) -> (ScheduleCase, Controls) {
             ],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 20.,
+                head: 20.0.into(),
             }],
             plants: vec![upper, Plant::new("Lower", "Pond", "Sea")],
             units: [("Upper", 6.), ("Lower", 1.)]
@@ -223,7 +225,7 @@ fn pointwise_arrival_checks_a_trough_between_wave_knots() {
         curves: vec![DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
     };
     case.grid = vec![0., 0.5, 1., 1.5, 2.5, 3.];
-    case.prices = vec![0.; 5];
+    case.prices = Series::on_grid(&case.grid, vec![0.; 5]);
     case.limits.clear();
     case.system.rivers = vec![
         reach("Inlet", "Lake", "Join", response()),
@@ -337,15 +339,18 @@ fn dispersed_cascade() -> ScheduleCase {
 fn exact_water_plan_shuts_down_a_unit_without_enough_water() {
     let mut case = dispersed_cascade();
     case.grid = (0..=24).map(f64::from).collect();
-    case.prices = (0..24)
-        .map(|t| {
-            let t = f64::from(t);
-            60. + 45. * ((t - 8.) * std::f64::consts::PI / 12.).sin()
-                + 12. * (t * std::f64::consts::PI / 6.).sin()
-        })
-        .collect();
-    case.inflows.insert("Upper A".into(), vec![9.; 24]);
-    case.inflows.insert("Upper B".into(), vec![0.; 24]);
+    case.prices = Series::on_grid(
+        &case.grid,
+        (0..24)
+            .map(|t| {
+                let t = f64::from(t);
+                60. + 45. * ((t - 8.) * std::f64::consts::PI / 12.).sin()
+                    + 12. * (t * std::f64::consts::PI / 6.).sin()
+            })
+            .collect(),
+    );
+    crate::set_inflow(&mut case, "Upper A", vec![9.; 24]);
+    crate::set_inflow(&mut case, "Upper B", vec![0.; 24]);
     let lake = &mut case.system.reservoirs[1];
     lake.storage.min = lake.initial_storage - 500.;
     let forebay = &mut case.system.reservoirs[2];
@@ -402,7 +407,7 @@ fn solve(c: &ScheduleCase) -> Schedule {
 fn minimum_arrival_can_require_a_faster_response_than_at_zero_release() {
     let mut c = network(4);
     c.grid = vec![0., 1.];
-    c.prices = vec![100.];
+    c.prices = Series::on_grid(&c.grid, vec![100.]);
     c.limits.clear();
     c.transport_substeps = 1;
     c.system.rivers = vec![reach(
@@ -533,7 +538,7 @@ fn invalid_delay_domains_probabilities_and_subdivisions_are_rejected() {
 #[test]
 fn commitment_optimization_with_outfalls_uses_the_nonlinear_river_responses() {
     let mut c = network(4);
-    c.prices = vec![60., 90., 40.];
+    c.prices = Series::on_grid(&c.grid, vec![60., 90., 40.]);
     let mut plant = Plant::new("Station", "Lake", "Sea");
     plant.discharge_river = Some("Inlet".into());
     c.system.plants.push(plant);
@@ -560,7 +565,7 @@ fn commitment_optimization_with_outfalls_uses_the_nonlinear_river_responses() {
 fn global_bound_accounts_for_release_dependent_travel_time() {
     let mut case = network(4);
     case.grid = vec![0., 1.];
-    case.prices = vec![0.];
+    case.prices = Series::on_grid(&case.grid, vec![0.]);
     case.limits.clear();
     case.transport_substeps = 1;
     let mut pond = case.system.reservoirs[0].clone();
@@ -604,7 +609,7 @@ fn global_bound_accounts_for_release_dependent_travel_time() {
 fn narrow_wave() -> (ScheduleCase, Controls) {
     let mut case = network(1);
     case.grid = vec![0., 1.];
-    case.prices = vec![0.];
+    case.prices = Series::on_grid(&case.grid, vec![0.]);
     case.limits.clear();
     let mut pond = case.system.reservoirs[0].clone();
     pond.name = "Pond".into();
@@ -699,7 +704,6 @@ fn short_distributed_wave_cannot_hide_storage_or_level_violations_between_sample
 
     // Restart preserves the interior crest for a level window that remains open.
     case.grid.push(2.);
-    case.prices.push(0.);
     case.limits = vec![range(2., 4.)];
     case.system.rivers[1].gate.min = 0.;
     let mut controls = controls;
@@ -738,7 +742,7 @@ fn short_arrival_wave_enforces_the_interior_machine_power_limit() {
         Bounds::new(1., 200.),
         Efficiency::constant(0.9),
     ));
-    case.prices = vec![100.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
     case.commitment.insert("Turbine".into(), vec![true]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
@@ -843,7 +847,7 @@ fn active_storage_limit_on_a_short_wave_can_be_optimized() {
 fn chained_flow_dependent_distributed_merge_and_fork_conserves_water_and_bounds() {
     let mut case = network(4);
     case.grid = vec![0., 1., 2.];
-    case.prices = vec![10., 40.];
+    case.prices = Series::on_grid(&case.grid, vec![10., 40.]);
     case.limits.clear();
     let mut upper_b = case.system.reservoirs[0].clone();
     upper_b.name = "Lake B".into();
@@ -938,7 +942,7 @@ fn chained_flow_dependent_distributed_merge_and_fork_conserves_water_and_bounds(
 fn dispersed_turbine_outfall_respects_a_shared_downstream_capacity() {
     let mut case = network(1);
     case.grid = vec![0., 1.];
-    case.prices = vec![100.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
     case.limits.clear();
     let mut plant = Plant::new("Station", "Lake", "Sea");
     plant.discharge_river = Some("Tailrace".into());

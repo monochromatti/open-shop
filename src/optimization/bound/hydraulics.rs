@@ -699,7 +699,7 @@ impl<'m> Network<'_, 'm> {
         let s = &problem.case().system;
         let mesh = &problem.mesh;
         let outlets = &problem.routing.outlets;
-        variable!(model, outlet_gate[k in 0..outlets.len(),j in 0..problem.case().prices.len()]);
+        variable!(model, outlet_gate[k in 0..outlets.len(),j in 0..problem.case().intervals()]);
         for (k, &r) in outlets.iter().enumerate() {
             let river = &s.rivers[r];
             let source = s
@@ -707,7 +707,7 @@ impl<'m> Network<'_, 'm> {
                 .iter()
                 .position(|v| v.name == river.source)
                 .unwrap();
-            for j in 0..problem.case().prices.len() {
+            for j in 0..problem.case().intervals() {
                 let gate = problem.data.operating.river_gate[r][j];
                 model.set_bounds(outlet_gate[[k, j]], gate.min, gate.max)?;
             }
@@ -825,7 +825,8 @@ impl<'m> Network<'_, 'm> {
             if node < s.reservoirs.len() {
                 levels[node][j]
             } else {
-                self.zero + s.boundaries[node - s.reservoirs.len() - s.junctions.len()].head
+                let boundary = node - s.reservoirs.len() - s.junctions.len();
+                self.zero + problem.data.operating.boundaries[boundary][j]
             }
         };
         // While its condition does not hold, a limit relaxes to the least or
@@ -875,7 +876,7 @@ impl<'m> Network<'_, 'm> {
         volumes: &[Vec<Expr<'m>>],
         target_levels: &[Vec<Expr<'m>>],
     ) -> Result<(Expr<'m>, Vec<Vec<Expr<'m>>>), Error> {
-        let nc = problem.case().prices.len();
+        let nc = problem.case().intervals();
         let nr = problem.limits.rivers.len();
         variable!(model, river_on[k in 0..nr,j in 0..nc], Bin);
         variable!(model, 0. <= river_start[k in 0..nr,j in 0..nc] <= 1.);

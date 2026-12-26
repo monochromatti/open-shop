@@ -1700,8 +1700,8 @@ mod tests {
                 .unwrap();
         let prepared = crate::PreparedProblem::new(&case).unwrap();
         let controls = crate::optimization::start::DiscreteControls {
-            unit_on: vec![vec![true; case.prices.len()]; case.system.units.len()],
-            gate_position: vec![vec![0; case.prices.len()]; case.system.tunnels.len()],
+            unit_on: vec![vec![true; case.intervals()]; case.system.units.len()],
+            gate_position: vec![vec![0; case.intervals()]; case.system.tunnels.len()],
             river_on: vec![],
         };
         let mut problem = crate::optimization::dispatch::build_dispatch(

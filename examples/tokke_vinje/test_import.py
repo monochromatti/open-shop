@@ -124,7 +124,7 @@ class RuleTests(unittest.TestCase):
             self.assertFalse(any(z["object"] == IMPORTER.VEST_NAME and
                 z["attribute"] == "inflow" for z in case["operations"]))
 
-    def test_limits_and_inflows_follow_the_control_grid(self):
+    def test_values_over_time_and_limits(self):
         series = {"times": [0.0, 1.0], "values": [2.0, 3.0]}
         case = {name: [] for name in (
             "generators", "boundaries", "junctions", "tunnels")}
@@ -149,7 +149,8 @@ class RuleTests(unittest.TestCase):
             ],
         }
         output = IMPORTER.schedule_case(case)
-        self.assertEqual(output["inflows"], {"Lake": [2.0, 3.0, 3.0]})
+        self.assertEqual(output["system"]["reservoirs"][0]["inflow"], series)
+        self.assertEqual(output["prices"], {"times": [0.0, 1.0, 2.0], "values": [10.0] * 3})
         self.assertEqual(output["system"]["rivers"][0]["inflow"], series)
         limits = {x["name"]: x for x in output["limits"]}
         self.assertEqual(limits["P power"]["max"], 7.0)
@@ -267,12 +268,12 @@ class ExternalInputTests(unittest.TestCase):
                                  set(IMPORTER.VEST_RIVERS))
                 rust_bandak = next(r for r in output["system"]["reservoirs"]
                                    if r["name"] == "Bandak")
+                self.assertEqual(rust_bandak["inflow"]["values"], inflows["Bandak"][:hours])
                 self.assertAlmostEqual(rust_bandak["initial_storage"], bandak["v0"] * 1e6)
                 original_minimums = [op["values"] for op in case["operations"]
                                      if op["attribute"] == "vmin"]
                 rust_minimums = [x["min"]["values"] for x in output["limits"]
                                  if x["name"].endswith("least storage")]
-                self.assertEqual(output["inflows"]["Bandak"], inflows["Bandak"][:hours])
                 self.assertEqual(rust_minimums, [[v * 1e6 for v in values]
                                                 for values in original_minimums])
 

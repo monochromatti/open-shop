@@ -188,7 +188,7 @@ $ overline(Z)_(i) (a,b)=cases(
   H_(i t)=overline(Z)_(i) (V_(i t),V_(i,t+1)). $ <eq:heads>
 
 $ underline(H)_j <= H_(j t) <= overline(H)_j, quad
-  H_(b t) = H_b^"given". $ <eq:boundaryheads>
+  H_(b t) = H_(b t)^"given". $ <eq:boundaryheads>
 
 $Z_(i)$ converts volume to surface elevation. It is an increasing supplied
 table, or $Z_(i) (V)=z_i+s_i V+c_i V^2$ with given coefficients.

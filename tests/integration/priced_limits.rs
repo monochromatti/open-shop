@@ -7,6 +7,7 @@ fn case() -> ScheduleCase {
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
+                    inflow: Default::default(),
                     name: "Lake".into(),
                     storage: Bounds::new(1e6, 4e6),
                     initial_storage: 3e6,
@@ -21,7 +22,7 @@ fn case() -> ScheduleCase {
                 }],
                 boundaries: vec![Boundary {
                     name: "Sea".into(),
-                    head: 20.,
+                    head: 20.0.into(),
                 }],
                 plants: vec![Plant::new("Station", "Lake", "Sea")],
                 units: vec![Unit::new(
@@ -314,7 +315,7 @@ fn energy_value_uses_cubic_metres_and_explicit_downstream_value() {
 #[test]
 fn objective_bound_accounts_for_unavoidable_storage_and_level_costs() {
     let mut case = case();
-    case.prices.fill(0.);
+    case.prices = 0.0.into();
     case.system.reservoirs[0].level = StorageCurve::Table(
         TableCurve::new(vec![1e6, 2.9e6, 3e6, 4e6], vec![60., 90., 100., 120.]).unwrap(),
     );

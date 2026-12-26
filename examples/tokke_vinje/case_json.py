@@ -11,15 +11,6 @@ def steps(op, factor=1.0):
     return {"times": op["times"], "values": [value * factor for value in op["values"]]}
 
 
-def intervals(op, grid):
-    """Value of a series in each operating interval, zero before its first time."""
-    values = []
-    for start in grid[:-1]:
-        known = [v for t, v in zip(op["times"], op["values"], strict=True) if t <= start]
-        values.append(known[-1] if known else 0.0)
-    return values
-
-
 def flow(name):
     return {"flow": {"through": [name]}}
 
@@ -119,14 +110,13 @@ def schedule_case(case):
             limits.append(dict(name=f"{r['name']} use", quantity=flow(r["name"]),
                                max=dict(value=0.0, price=cost / 3600.0)))
 
-    reservoir_names = {r["name"] for r in reservoirs}
+    reservoir_by_name = {r["name"]: r for r in reservoirs}
     river_by_name = {r["name"]: r for r in rivers}
-    inflows = {}
     for op in case["operations"]:
         name, attribute = op["object"], op["attribute"]
-        if name in reservoir_names and attribute == "inflow":
-            inflows[name] = intervals(op, grid)
-        elif name in reservoir_names and attribute == "vmin":
+        if name in reservoir_by_name and attribute == "inflow":
+            reservoir_by_name[name]["inflow"] = steps(op)
+        elif name in reservoir_by_name and attribute == "vmin":
             limits.append(dict(name=f"{name} least storage", quantity=dict(storage=name),
                                min=steps(op, volume)))
         elif name in river_by_name and attribute == "inflow":
@@ -147,6 +137,6 @@ def schedule_case(case):
                           capacity=t["capacity"], loss_factor=t["resistance"],
                           opening=t["opening"]) for t in case["tunnels"]],
         ),
-        grid=grid, prices=case["prices"], inflows=inflows, limits=limits,
+        grid=grid, prices=dict(times=grid[:-1], values=case["prices"]), limits=limits,
         terminal_values=terminal_values,
     )

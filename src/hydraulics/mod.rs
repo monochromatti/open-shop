@@ -23,6 +23,7 @@ use passage::TunnelLaw;
 /// Interval heads integrated over the represented storage paths.
 pub(crate) fn hydraulic_heads(
     case: &crate::ScheduleCase,
+    operating: &crate::operation::data::OperatingData,
     routing: &Routing,
     layout: &HydraulicLayout,
     storage: &[Vec<f64>],
@@ -53,14 +54,10 @@ pub(crate) fn hydraulic_heads(
                 .collect()
         })
         .chain(junction_head)
-        .chain(case.system.boundaries.iter().enumerate().map(|(i, b)| {
-            vec![
-                b.head;
-                layout
-                    .node(case.system.reservoirs.len() + case.system.junctions.len() + i)
-                    .dt
-                    .len()
-            ]
+        .chain(operating.boundaries.iter().enumerate().map(|(i, heads)| {
+            let node = case.system.reservoirs.len() + case.system.junctions.len() + i;
+            let cells = layout.node(node).interval.iter();
+            cells.map(|&j| heads[j]).collect()
         }))
         .collect()
 }
@@ -394,8 +391,8 @@ impl HydraulicStep<'_, '_> {
         for (i, &j) in domain.junctions.iter().enumerate() {
             w.head[nr + j] = x[nv + i] * self.scales[nv + i];
         }
-        for (j, b) in s.boundaries.iter().enumerate() {
-            w.head[nr + nj + j] = D::from(b.head);
+        for (b, head) in p.data.operating.boundary_heads(j).enumerate() {
+            w.head[nr + nj + b] = D::from(head);
         }
         for (row, node) in domain
             .reservoirs
@@ -731,7 +728,7 @@ impl<'a> PressureSystems<'a> {
                 .zip(storage)
                 .map(|(r, v)| r.level.trial_level(*v))
                 .chain(std::iter::repeat_n(0., nj))
-                .chain(s.boundaries.iter().map(|b| b.head))
+                .chain(p.data.operating.boundary_heads(j))
                 .collect(),
             tunnel_flow: vec![0.; s.tunnels.len()],
             river_withdrawal: vec![0.; p.routing.outlets.len()],
@@ -816,7 +813,7 @@ fn hydraulic_step_in_domain(
         .iter()
         .enumerate()
         .map(|(r, v)| v.level.trial_level(previous[r]))
-        .chain(s.boundaries.iter().map(|b| b.head))
+        .chain(p.data.operating.boundary_heads(j))
         .collect();
     let mean = known_head.iter().sum::<f64>() / known_head.len().max(1) as f64;
     let head: Vec<_> = known_head[..s.reservoirs.len()]
@@ -839,7 +836,7 @@ fn hydraulic_step_in_domain(
                 .unwrap_or(mean)
                 .clamp(junction.head.min, junction.head.max)
         }))
-        .chain(s.boundaries.iter().map(|b| b.head))
+        .chain(p.data.operating.boundary_heads(j))
         .collect();
     let laws: Vec<_> = domain
         .tunnels
@@ -1159,8 +1156,8 @@ impl PreparedProblem<'_> {
             let rates = layout.unit_flow(g).hold_row(row)?;
             states.columns[routing.columns.units[g].clone()].copy_from_slice(&rates);
         }
-        for (j, b) in s.boundaries.iter().enumerate() {
-            states.head[nr + nj + j].fill(b.head);
+        for (b, heads) in self.data.operating.boundaries.iter().enumerate() {
+            states.head[nr + nj + b] = layout.node(nr + nj + b).hold_row(heads)?;
         }
         let mut previous: Vec<_> = s.reservoirs.iter().map(|r| r.initial_storage).collect();
         for &group in &layout.components.order {

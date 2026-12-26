@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Boundary, Bounds, Efficiency, HydroSystem, Plant, Reservoir, StorageCurve, Unit};
-use crate::{Limit, LimitValue, Quantity};
+use crate::{Limit, LimitValue, Quantity, Series};
 use crate::{
     PreparedProblem, deadline::Deadline, optimization::dispatch::build_dispatch, optimization::nlp,
 };
@@ -20,6 +20,7 @@ fn reservoir_case() -> ScheduleCase {
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
+                    inflow: Default::default(),
                     history: Default::default(),
                     name: "Lake".into(),
                     storage: Bounds::new(1e6, 4e6),
@@ -34,7 +35,7 @@ fn reservoir_case() -> ScheduleCase {
                 }],
                 boundaries: vec![Boundary {
                     name: "Sea".into(),
-                    head: 20.,
+                    head: 20.0.into(),
                 }],
                 plants: vec![Plant::new("Station", "Lake", "Sea")],
                 units: vec![Unit::new(
@@ -78,8 +79,9 @@ fn infeasible_start_is_reallocated_to_the_more_valuable_hour() {
     // Both hours must run. The minimum in the cheaper hour leaves just
     // enough water for full output in the more valuable hour.
     for peak in 0..2 {
-        case.prices = vec![10.; 2];
-        case.prices[peak] = 100.;
+        let mut prices = vec![10.; 2];
+        prices[peak] = 100.;
+        case.prices = Series::on_grid(&case.grid, prices);
         let problem = PreparedProblem::new(&case).unwrap();
         assert!(!problem.reconstruct(&controls).unwrap().validation.feasible);
         let options = SolveOptions {
@@ -249,7 +251,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
 fn refined_hydraulics_preserve_original_setpoints_ramps_targets_and_energy() {
     let mut case = reservoir_case();
     case.grid = vec![0., 0.5, 2.];
-    case.prices = vec![80., 160.];
+    case.prices = Series::on_grid(&case.grid, vec![80., 160.]);
     case.commitment.insert("Unit".into(), vec![true; 2]);
     case.system.units[0].operation.history = crate::UnitHistory::running(0., 1.);
     case.system.units[0].operation.history.flow = crate::History::steps(vec![-1., 0.], vec![5.]);
@@ -382,7 +384,7 @@ fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
 fn refined_dispatch_holds_discharge_and_charges_startup_once() {
     let mut case = reservoir_case();
     case.grid = vec![0., 1., 2.];
-    case.prices = vec![50., 100.];
+    case.prices = Series::on_grid(&case.grid, vec![50., 100.]);
     case.commitment.insert("Unit".into(), vec![false, true]);
     case.system.units[0].operation.startup_cost = 123.0.into();
     // Running flow is ten m³/s. Head decreases from 80 to 79.28 m,
@@ -544,7 +546,7 @@ fn refined_dispatch_restores_feasibility_in_a_small_reservoir_with_delayed_arriv
 fn moving_storage_knot_constraints_limit_actual_peak_generation() {
     let mut case = reservoir_case();
     case.grid = vec![0., 0.05];
-    case.prices = vec![100.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
     let upper = &mut case.system.reservoirs[0];
     upper.storage = Bounds::new(0., 1000.);
     upper.initial_storage = 1000.;
@@ -553,6 +555,7 @@ fn moving_storage_knot_constraints_limit_actual_peak_generation() {
         crate::TableCurve::new(vec![0., 600., 1000.], vec![30., 90., 92.]).unwrap(),
     );
     case.system.reservoirs.push(Reservoir {
+        inflow: Default::default(),
         name: "Lower lake".into(),
         storage: Bounds::new(0., 1000.),
         initial_storage: 1000.,
@@ -638,7 +641,7 @@ fn moving_storage_knot_constraints_limit_actual_peak_generation() {
 fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
     let mut case = reservoir_case();
     case.grid = vec![0., 0.5];
-    case.prices = vec![0.];
+    case.prices = Series::on_grid(&case.grid, vec![0.]);
     case.commitment.clear();
     case.system.units.clear();
     case.system.plants.clear();
@@ -788,7 +791,7 @@ fn preparation_rejects_invalid_physical_data_before_solving() {
 fn elapsed_time_and_discharge_ramps_are_enforced_on_unequal_intervals() {
     let mut case = reservoir_case();
     case.grid = vec![0., 0.5, 1.5, 3.];
-    case.prices = vec![-100., 200., 200.];
+    case.prices = Series::on_grid(&case.grid, vec![-100., 200., 200.]);
     case.commitment.clear();
     case.system.units[0].operation = crate::UnitOperation {
         minimum_up_time: 1.,
@@ -818,7 +821,7 @@ fn elapsed_time_and_discharge_ramps_are_enforced_on_unequal_intervals() {
 fn power_ramps_use_nonlinear_generation_and_unequal_interval_midpoints() {
     let mut case = reservoir_case();
     case.grid = vec![0., 0.5, 1.5, 3.];
-    case.prices = vec![200.; 3];
+    case.prices = Series::on_grid(&case.grid, vec![200.; 3]);
     case.commitment.clear();
     case.system.units[0].operation = crate::UnitOperation {
         minimum_up_time: 3.,
@@ -848,7 +851,7 @@ fn power_ramps_use_nonlinear_generation_and_unequal_interval_midpoints() {
 fn minimum_power_is_allowed_at_startup_and_shutdown_with_zero_normal_ramp() {
     let mut case = reservoir_case();
     case.grid = vec![0., 1., 2.];
-    case.prices = vec![200., -100.];
+    case.prices = Series::on_grid(&case.grid, vec![200., -100.]);
     case.commitment.insert("Unit".into(), vec![true, false]);
     case.system.reservoirs[0].level = StorageCurve::Polynomial {
         reference_volume: 0.,
@@ -918,7 +921,7 @@ fn a_stopped_unit_cannot_supply_nonzero_historical_generation() {
 fn a_start_requires_remaining_on_through_the_minimum_up_time() {
     let mut case = reservoir_case();
     case.grid = vec![0., 1., 2., 3., 4.];
-    case.prices = vec![-100., 200., -100., 200.];
+    case.prices = Series::on_grid(&case.grid, vec![-100., 200., -100., 200.]);
     case.commitment.clear();
     case.system.units[0].operation.minimum_up_time = 2.;
     let result = solve(
@@ -938,7 +941,7 @@ fn a_start_requires_remaining_on_through_the_minimum_up_time() {
 fn initial_down_time_prevents_an_early_start() {
     let mut case = reservoir_case();
     case.grid = vec![0., 0.5, 1.5, 3.];
-    case.prices = vec![200.; 3];
+    case.prices = Series::on_grid(&case.grid, vec![200.; 3]);
     case.commitment.clear();
     case.system.units[0].operation.minimum_down_time = 1.5;
     case.system.units[0].operation.history.on = crate::History::steps(vec![-0.5, 0.], vec![0.]);
@@ -1067,7 +1070,7 @@ fn measured_watercourse_optimizes_with_pressure_loops_river_splits_and_commitmen
     .unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     // Count every parcel once: in a reservoir or in transit through a reach.
-    for t in 0..case.prices.len() {
+    for t in 0..case.intervals() {
         let seconds = 3600. * (case.grid[t + 1] - case.grid[t]);
         let stored: f64 = result.storage.iter().map(|row| row[t + 1] - row[t]).sum();
         let in_transit: f64 = result
@@ -1075,7 +1078,9 @@ fn measured_watercourse_optimizes_with_pressure_loops_river_splits_and_commitmen
             .iter()
             .map(|row| row[t + 1] - row[t])
             .sum();
-        let natural: f64 = case.inflows.values().map(|row| row[t]).sum();
+        let natural: f64 = (case.system.reservoirs.iter())
+            .map(|r| r.inflow.at(case.grid[t]).unwrap())
+            .sum();
         let exported = result.unit_flow[2][t];
         assert!((stored + in_transit - seconds * (natural - exported)).abs() < 0.01);
     }
@@ -1160,7 +1165,7 @@ fn cold_commitment_accepts_power_targets_at_the_changing_head() {
         other.plant = "Other station".into();
         case.system.units.push(other);
         let flow = if power_only {
-            case.inflows.insert("Lake".into(), vec![100.]);
+            case.system.reservoirs[0].inflow = 100.0.into();
             20.
         } else {
             10.
@@ -1200,7 +1205,7 @@ fn cold_commitment_accepts_power_targets_at_the_changing_head() {
 fn commitment_search_can_improve_on_supplied_controls() {
     let mut case = reservoir_case();
     case.commitment.clear();
-    case.prices[0] = -100.;
+    case.prices = (-100.).into();
     let controls = crate::Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -1262,7 +1267,7 @@ fn starting_controls_are_checked_against_the_current_case() {
 fn commitment_can_turn_off_during_negative_prices() {
     let mut case = reservoir_case();
     case.grid = vec![0., 0.5, 1.5];
-    case.prices = vec![-100., 150.];
+    case.prices = Series::on_grid(&case.grid, vec![-100., 150.]);
     case.commitment.clear();
     let result = solve(
         &case,
@@ -1380,6 +1385,7 @@ fn fixed_water_budget_can_require_flow_through_an_initially_level_tunnel() {
 fn small_reservoir_couples_two_plants_without_small_time_steps() {
     let mut case = reservoir_case();
     case.system.reservoirs.push(Reservoir {
+        inflow: Default::default(),
         history: Default::default(),
         name: "Forebay".into(),
         storage: Bounds::new(0., 1000.),
@@ -1402,7 +1408,7 @@ fn small_reservoir_couples_two_plants_without_small_time_steps() {
         .push(Plant::new("Downstream", "Forebay", "Sea"));
     case.system.units.push(downstream);
     case.grid = vec![0., 1., 3.];
-    case.prices = vec![30., 150.];
+    case.prices = Series::on_grid(&case.grid, vec![30., 150.]);
     case.commitment = BTreeMap::from([
         ("Unit".into(), vec![true, true]),
         ("Downstream".into(), vec![true, true]),
@@ -1418,6 +1424,7 @@ fn small_reservoir_couples_two_plants_without_small_time_steps() {
 fn delayed_forebay_case() -> ScheduleCase {
     let mut case = reservoir_case();
     case.system.reservoirs.push(Reservoir {
+        inflow: Default::default(),
         history: Default::default(),
         name: "Forebay".into(),
         storage: Bounds::new(0., 1000.),
@@ -1432,7 +1439,7 @@ fn delayed_forebay_case() -> ScheduleCase {
     });
     case.system.boundaries.push(Boundary {
         name: "Tailwater".into(),
-        head: 60.,
+        head: 60.0.into(),
     });
     case.system.plants[0].target = "Tailwater".into();
     case.system.units[0].head = Bounds::new(1., 120.);
@@ -1461,7 +1468,7 @@ fn delayed_forebay_case() -> ScheduleCase {
     river.history = crate::History::steps(vec![-1., 0.], vec![5.]);
     case.system.rivers.push(river);
     case.grid = vec![0., 0.5, 1.5];
-    case.prices = vec![-100., 150.];
+    case.prices = Series::on_grid(&case.grid, vec![-100., 150.]);
     case.commitment = BTreeMap::from([
         ("Unit".into(), vec![true, true]),
         ("Lower".into(), vec![true, true]),
@@ -1476,7 +1483,10 @@ fn dispatch_reaches_the_same_income_from_flows_that_a_pond_cannot_hold() {
     let hours = 24;
     let mut case = delayed_forebay_case();
     case.grid = (0..=hours).map(f64::from).collect();
-    case.prices = (0..hours).map(|t| 40. + f64::from(t % 24)).collect();
+    case.prices = Series::on_grid(
+        &case.grid,
+        (0..hours).map(|t| 40. + f64::from(t % 24)).collect(),
+    );
     for on in case.commitment.values_mut() {
         *on = vec![true; hours as usize];
     }
@@ -1516,7 +1526,7 @@ fn dispatch_reaches_the_same_income_from_flows_that_a_pond_cannot_hold() {
 fn dispersed_forebay_integrates_polynomial_head_without_hydraulic_subdivision() {
     let mut case = delayed_forebay_case();
     case.grid = vec![0., 1.];
-    case.prices = vec![100.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
     case.commitment.values_mut().for_each(|row| row.truncate(1));
     case.system.rivers[0].history.values = vec![vec![6.]];
     case.system.rivers[0].transport = crate::RiverTransport::Distributed {
@@ -1558,7 +1568,7 @@ fn dispersed_forebay_integrates_polynomial_head_without_hydraulic_subdivision() 
 fn delayed_arrival_forces_generation_only_when_the_forebay_is_too_small() {
     let mut case = delayed_forebay_case();
     case.grid = vec![0., 1.];
-    case.prices = vec![-100.];
+    case.prices = Series::on_grid(&case.grid, vec![-100.]);
     case.commitment.clear();
     case.system.units[1].flow.min = 2.5;
     case.system.units[1].power.min = 0.;
@@ -1624,7 +1634,7 @@ fn delayed_outfall_optimization_respects_small_reservoir_between_control_times()
     );
     let mean_volume = (result.storage[1][1] + 2. * middle + result.storage[1][2]) / 4.;
     assert!((result.head[1][1] - (45. + 0.01 * mean_volume)).abs() < 1e-8);
-    for t in 0..case.prices.len() {
+    for t in 0..case.intervals() {
         let seconds = 3600. * (case.grid[t + 1] - case.grid[t]);
         let change = result.river_arrival_volume[0][t] - seconds * result.unit_flow[1][t];
         assert!((result.storage[1][t + 1] - result.storage[1][t] - change).abs() < 0.01);
@@ -1635,7 +1645,7 @@ fn delayed_outfall_optimization_respects_small_reservoir_between_control_times()
 fn endpoint_balance_cannot_hide_overflow_between_control_times() {
     let mut case = delayed_forebay_case();
     case.grid = vec![0., 1.];
-    case.prices = vec![100.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
     case.system.rivers[0].history.values = vec![vec![20.]];
     case.commitment = BTreeMap::from([("Unit".into(), vec![false]), ("Lower".into(), vec![true])]);
     let result = solve(
@@ -1682,7 +1692,7 @@ fn commitment_search_includes_delayed_water_and_river_inventory() {
 fn constant_turbine_tables_match_analytic_generation_with_changing_head_and_losses() {
     let mut case = reservoir_case();
     case.grid = vec![0., 0.5, 1.5, 3.];
-    case.prices = vec![-100., 200., 100.];
+    case.prices = Series::on_grid(&case.grid, vec![-100., 200., 100.]);
     case.commitment.insert("Unit".into(), vec![true; 3]);
     case.system.units[0].loss_factor = 0.005;
     case.system.units[0].efficiency = Efficiency::constant(0.9);
@@ -1730,7 +1740,7 @@ fn constant_turbine_tables_match_analytic_generation_with_changing_head_and_loss
 fn measured_turbine_envelope_and_nonlinear_power_ramp_limit_generation() {
     let mut case = reservoir_case();
     case.grid = vec![0., 1., 2.];
-    case.prices = vec![100.; 2];
+    case.prices = Series::on_grid(&case.grid, vec![100.; 2]);
     case.commitment.insert("Unit".into(), vec![true; 2]);
     case.system.reservoirs[0].level = StorageCurve::Polynomial {
         reference_volume: 0.,
@@ -1956,8 +1966,7 @@ fn weekly_cold_start_preserves_a_short_price_peak_on_replay() {
     let mut case = reservoir_case();
     case.commitment.clear();
     case.grid = (0..=168).map(f64::from).collect();
-    case.prices = vec![-100.; 168];
-    case.prices[81] = 150.;
+    case.prices = Series::steps(vec![0., 81., 82.], vec![-100., 150., -100.]);
     let options = SolveOptions {
         time_limit: 5.,
         ..Default::default()
@@ -1978,8 +1987,7 @@ fn full_grid_recovers_one_profitable_hour_with_limited_water() {
     let mut case = reservoir_case();
     case.commitment.clear();
     case.grid = (0..=120).map(f64::from).collect();
-    case.prices = vec![-100.; 120];
-    case.prices[..2].fill(100.);
+    case.prices = Series::steps(vec![0., 2.], vec![100., -100.]);
     // Either profitable hour works, but even minimum discharge for both
     // would require 36,000 m³.
     let lake = &mut case.system.reservoirs[0];
@@ -2024,7 +2032,7 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
     // this nonlinear loss but does not reach it.
     let mut case = reservoir_case();
     case.grid = vec![0., 1., 2., 3.];
-    case.prices = vec![90., 120., 100.];
+    case.prices = Series::on_grid(&case.grid, vec![90., 120., 100.]);
     case.commitment.clear();
     case.system.reservoirs[0].initial_storage = 1.1e6;
     let mut problem = SchedulingProblem::new(&case).unwrap();
@@ -2079,7 +2087,7 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
     let mut case = reservoir_case();
     case.commitment.clear();
     case.grid = (0..=120).map(f64::from).collect();
-    case.prices = vec![100.; 120];
+    case.prices = Series::on_grid(&case.grid, vec![100.; 120]);
     let lake = &mut case.system.reservoirs[0];
     lake.storage.max = lake.storage.min + 10_000.;
     lake.initial_storage = lake.storage.min;
@@ -2092,9 +2100,7 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
     lake.water_value = 0.;
     // Storage cannot hold even one hour of minimum turbine discharge.
     // Only the inflow hour can generate, regardless of the switching grid.
-    let mut inflow = vec![0.; 120];
-    inflow[1] = 6.;
-    case.inflows.insert("Lake".into(), inflow);
+    lake.inflow = Series::steps(vec![0., 1., 2.], vec![0., 6., 0.]);
     case.system.rivers.push(crate::River {
         passage: None,
         name: "Spill".into(),
@@ -2138,7 +2144,7 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
     ] {
         let mut case = reservoir_case();
         case.grid = vec![0., 1., 2., 3.];
-        case.prices = prices.to_vec();
+        case.prices = Series::on_grid(&case.grid, prices.to_vec());
         case.commitment.clear();
         if compulsory {
             case.commitment

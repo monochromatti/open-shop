@@ -224,7 +224,7 @@ impl<'m> Gates<'m> {
         problem
             .data
             .interlocks
-            .constrain(model, unit_on, &open_rows, zero, case.prices.len());
+            .constrain(model, unit_on, &open_rows, zero, case.intervals());
         Ok(result)
     }
 }

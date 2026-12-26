@@ -1,6 +1,7 @@
 use openshop::*;
 fn reservoir(name: &str, head: f64, volume: f64, slope: f64) -> Reservoir {
     Reservoir {
+        inflow: Default::default(),
         name: name.into(),
         storage: Bounds::new(0., 2e6),
         initial_storage: volume,
@@ -36,7 +37,7 @@ fn case(reservoirs: Vec<Reservoir>, r: River) -> ScheduleCase {
             reservoirs,
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             rivers: vec![r],
             ..Default::default()
@@ -225,8 +226,8 @@ fn a_cheap_outlet_opens_before_the_lake_spills() {
             charge("Reach", 10. / 3600.),
         ];
         c.grid = (0..=hours).map(f64::from).collect();
-        c.prices = vec![0.; hours as usize];
-        c.inflows.insert("Lake".into(), vec![30.; hours as usize]);
+        c.prices = Series::on_grid(&c.grid, vec![0.; hours as usize]);
+        crate::set_inflow(&mut c, "Lake", vec![30.; hours as usize]);
         let s = solve(&c);
         // Released volumes in m³/s·h.
         let [bypassed, spilled] = [0, 1].map(|river| {
@@ -409,7 +410,7 @@ fn a_river_junction_release_minimum_is_an_interval_average() {
         river("Lake", "Join", None),
     );
     c.grid = vec![0., 1., 2.];
-    c.prices = vec![0.; 2];
+    c.prices = Series::on_grid(&c.grid, vec![0.; 2]);
     c.system.reservoirs[0].water_value = 0.001;
     c.system.rivers[0].name = "Upper".into();
     c.system.rivers[0].capacity = 10.;

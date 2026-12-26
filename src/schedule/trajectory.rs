@@ -162,6 +162,7 @@ pub(crate) fn evaluate(
         .collect();
     schedule.head = hydraulic_heads(
         case,
+        operating,
         routing,
         &problem.layout,
         &schedule.storage,
@@ -311,7 +312,7 @@ fn objective_components(
         ..Default::default()
     };
     for (g, unit) in case.system.units.iter().enumerate() {
-        for (t, &price) in case.prices.iter().enumerate() {
+        for (t, &price) in operating.prices.iter().enumerate() {
             let (start, stop) = unit
                 .operation
                 .transitions(&values.controls.commitment[g], t);
@@ -347,10 +348,10 @@ fn objective_components(
             continue;
         }
         result.reservoir_value += reservoir.water_value
-            * (values.storage[r][case.prices.len()] - reservoir.initial_storage);
+            * (values.storage[r][case.intervals()] - reservoir.initial_storage);
     }
     result.terminal_income = terminal.evaluate(|r| {
-        values.storage[r][case.prices.len()] - case.system.reservoirs[r].initial_storage
+        values.storage[r][case.intervals()] - case.system.reservoirs[r].initial_storage
     });
     for group in &result.terminal_income {
         result.reservoir_value += group.change;
@@ -417,7 +418,7 @@ fn validate(
                 .grid
                 .partition_point(|time| *time <= series.grid[k])
                 .saturating_sub(1)
-                .min(case.prices.len() - 1);
+                .min(case.intervals() - 1);
             result.operating_limits = result.operating_limits.max(violation(
                 rate.value(&columns),
                 0.,
@@ -592,7 +593,7 @@ fn validate(
                 .operating_limits
                 .max(row.residual(&values.controls.commitment[i]).max(0.));
         }
-        for t in 0..case.prices.len() {
+        for t in 0..case.intervals() {
             let limits = &operating.units[i][t];
             let previous_q = if t == 0 {
                 operating.unit_previous[i].flow.map(|p| p.mean)
@@ -737,7 +738,7 @@ fn validate(
     }
     for i in 0..case.system.plants.len() {
         let members = &topology.plant_units[i];
-        let on: Vec<_> = (0..case.prices.len())
+        let on: Vec<_> = (0..case.intervals())
             .map(|t| members.iter().any(|&g| values.controls.commitment[g][t]))
             .collect();
         for row in &topology.plant_commitment[i] {
@@ -836,7 +837,7 @@ fn validate(
         }
     }
     for rule in &topology.exclusions {
-        for t in 0..case.prices.len() {
+        for t in 0..case.intervals() {
             if rule
                 .iter()
                 .filter(|group| group.iter().any(|&g| values.controls.commitment[g][t]))
@@ -1063,11 +1064,11 @@ impl PreparedProblem<'_> {
 #[cfg(test)]
 mod tests {
     use crate::*;
-    use std::collections::BTreeMap;
 
     #[test]
     fn adjustable_generation_integrates_head_on_both_pressure_partitions() {
         let reservoir = |name: &str, elevation| Reservoir {
+            inflow: Default::default(),
             name: name.into(),
             storage: Bounds::new(0., 1e6),
             initial_storage: 5e5,
@@ -1164,10 +1165,10 @@ mod tests {
     #[test]
     fn conserved_flux_value_matches_terminal_storage_and_historical_river_inventory() {
         let case = ScheduleCase {
-            inflows: BTreeMap::from([("Lake".into(), vec![3.; 2])]),
             ..ScheduleCase::new(
                 HydroSystem {
                     reservoirs: vec![Reservoir {
+                        inflow: 3.0.into(),
                         name: "Lake".into(),
                         storage: Bounds::new(0., 1e6),
                         initial_storage: 5e5,
@@ -1182,7 +1183,7 @@ mod tests {
                     }],
                     boundaries: vec![Boundary {
                         name: "Sea".into(),
-                        head: 20.,
+                        head: 20.0.into(),
                     }],
                     plants: vec![Plant::new("Station", "Lake", "Sea")],
                     units: vec![Unit::new(

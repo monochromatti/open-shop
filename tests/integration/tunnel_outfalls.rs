@@ -1,6 +1,7 @@
 use openshop::*;
 fn lake(name: &str, head: f64, volume: f64) -> Reservoir {
     Reservoir {
+        inflow: Default::default(),
         name: name.into(),
         storage: Bounds::new(0., 1e6),
         initial_storage: volume,
@@ -22,7 +23,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
             reservoirs: vec![lake("Upper", 100., 5e5), lake("Lower", 50., 1e5)],
             boundaries: vec![Boundary {
                 name: "Tail".into(),
-                head: 20.,
+                head: 20.0.into(),
             }],
             tunnels: vec![tunnel],
             rivers: vec![River {

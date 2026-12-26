@@ -39,6 +39,7 @@ fn case() -> ScheduleCase {
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
@@ -53,7 +54,7 @@ fn case() -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![plant],
             units: vec![unit("A"), unit("B")],

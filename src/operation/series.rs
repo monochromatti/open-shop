@@ -1,5 +1,5 @@
 //! Input values that may change in steps over time.
-use crate::Error;
+use crate::{Bounds, Error};
 use serde::{Deserialize, Serialize};
 
 /// A constant, or values that each hold from their time in hours until the
@@ -28,6 +28,14 @@ impl Series {
         Self::Steps { times, values }
     }
 
+    /// One value for each interval of `grid`, which has one time more.
+    pub fn on_grid(grid: &[f64], values: Vec<f64>) -> Self {
+        Self::Steps {
+            times: grid[..grid.len().saturating_sub(1)].to_vec(),
+            values,
+        }
+    }
+
     pub(crate) fn values(&self) -> &[f64] {
         match self {
             Self::Constant(value) => std::slice::from_ref(value),
@@ -39,8 +47,8 @@ impl Series {
         self.values().windows(2).all(|v| v[0] == v[1])
     }
 
-    /// Value from `time` on.
-    pub(crate) fn at(&self, time: f64) -> Option<f64> {
+    /// Value from `time` on, unless the series begins later.
+    pub fn at(&self, time: f64) -> Option<f64> {
         match self {
             Self::Constant(value) => Some(*value),
             Self::Steps { times, values } => {
@@ -48,6 +56,22 @@ impl Series {
                 (k > 0).then(|| values[k - 1])
             }
         }
+    }
+
+    /// Least and greatest value at any time from `a` until `b`.
+    pub(crate) fn range(&self, a: f64, b: f64) -> Bounds {
+        let inside = |t: f64| a < t && t < b;
+        let later = match self {
+            Self::Constant(_) => &[][..],
+            Self::Steps { times, .. } => times,
+        };
+        let later = later.iter().zip(self.values()).filter(|(t, _)| inside(**t));
+        self.at(a)
+            .into_iter()
+            .chain(later.map(|(_, v)| *v))
+            .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |r, v| {
+                Bounds::new(r.min.min(v), r.max.max(v))
+            })
     }
 
     /// Value just before `time`.
@@ -89,9 +113,9 @@ impl Series {
             return invalid("values over time need one value for each of their ordered times");
         }
         let (start, end) = (grid[0], *grid.last().unwrap());
-        if times
-            .iter()
-            .any(|t| start < *t && *t < end && !grid.contains(t))
+        let mut changes = times.windows(2).zip(values.windows(2));
+        if changes.any(|(t, v)| v[0] != v[1] && start < t[1] && t[1] < end && !grid.contains(&t[1]))
+            || times[0] > start && times[0] < end && !grid.contains(&times[0])
         {
             return invalid("the control grid must include every change inside the horizon");
         }

@@ -6,6 +6,7 @@ fn case() -> ScheduleCase {
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
+                    inflow: Default::default(),
                     name: "Lake".into(),
                     storage: Bounds::new(0., 1e6),
                     initial_storage: 5e5,
@@ -20,7 +21,7 @@ fn case() -> ScheduleCase {
                 }],
                 boundaries: vec![Boundary {
                     name: "Sea".into(),
-                    head: 0.,
+                    head: 0.0.into(),
                 }],
                 plants: vec![Plant::new("Station", "Lake", "Sea")],
                 units: vec![Unit::new(
@@ -195,7 +196,7 @@ fn missing_history_duplicate_flows_and_unfinished_windows_are_rejected() {
 fn a_rolling_mean_limits_every_window_of_its_length() {
     let mut c = case();
     c.grid = vec![0., 1., 2., 3., 4.];
-    c.prices = vec![100., 90., 10., 80.];
+    c.prices = Series::on_grid(&c.grid, vec![100., 90., 10., 80.]);
     c.commitment.insert("Unit".into(), vec![true; 4]);
     c.system.units[0].operation.history = UnitHistory::running(0., 2.);
     c.system.units[0].operation.history.flow = History::steps(vec![-2., 0.], vec![6.]);
@@ -214,7 +215,7 @@ fn a_limit_on_one_object_can_depend_on_the_operation_of_another() {
     // because the water has a value.
     let mut c = case();
     c.commitment.clear();
-    c.prices = vec![100., -100.];
+    c.prices = Series::on_grid(&c.grid, vec![100., -100.]);
     c.system.reservoirs[0].water_value = 0.001;
     let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., 1.);
     gate.continuous_opening = Some(Bounds::new(0.05, 1.));
@@ -240,7 +241,7 @@ fn a_limit_on_one_object_can_depend_on_the_operation_of_another() {
 fn limited_case() -> ScheduleCase {
     let mut c = case();
     c.commitment.clear();
-    c.prices = vec![100., 60.];
+    c.prices = Series::on_grid(&c.grid, vec![100., 60.]);
     c.system.reservoirs[0].level = StorageCurve::Polynomial {
         reference_volume: 0.,
         elevation: 90.,

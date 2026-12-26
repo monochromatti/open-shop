@@ -25,6 +25,7 @@ fn gated() -> Passage {
 /// Level `elevation + slope (V − 5e6)` in m for storage V in m³.
 fn lake(name: &str, elevation: f64, slope: f64) -> Reservoir {
     Reservoir {
+        inflow: Default::default(),
         name: name.into(),
         storage: Bounds::new(0., 1e7),
         initial_storage: 5e6,
@@ -295,7 +296,7 @@ fn a_shallow_reservoir_drains_to_the_sill_and_refills_when_the_deep_one_rises() 
     let mut c = case(gated(), lake("A", 103., 1e-5), lake("B", 96., 1e-5), hours);
     let mut inflow = vec![0.; hours];
     inflow[30..40].fill(25.);
-    c.inflows.insert("B".into(), inflow);
+    crate::set_inflow(&mut c, "B", inflow);
     let s = replay(&mut c, &vec![1.; hours]);
     let q = &s.tunnel_flow[0];
     assert!(q[0] > 5. && q[..29].windows(2).all(|w| w[1] < w[0]));
@@ -492,7 +493,7 @@ fn a_partly_open_passage_supplies_a_pressure_junction() {
 
 /// One plan per gate position, and discharge `flow` of a unit that always runs.
 fn plan(c: &ScheduleCase, openings: &[f64], flow: f64) -> Controls {
-    let n = c.prices.len();
+    let n = c.grid.len() - 1;
     let units = c.system.units.len();
     let others = c.system.tunnels.len() - 1;
     Controls {
@@ -510,7 +511,7 @@ fn station(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> Schedu
     c.system.tunnels[0].continuous_opening = Some(Bounds::new(0.05, 1.));
     c.system.boundaries.push(Boundary {
         name: "Sea".into(),
-        head: 20.,
+        head: 20.0.into(),
     });
     c.system.plants.push(Plant::new("Station", "B", "Sea"));
     c.system.units.push(Unit::new(
@@ -522,11 +523,14 @@ fn station(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> Schedu
         Efficiency::constant(0.9),
     ));
     let hour = |t: usize| std::f64::consts::TAU * t as f64 / 24.;
-    c.prices = (0..hours).map(|t| 50. + 20. * hour(t).sin()).collect();
+    c.prices = Series::on_grid(
+        &c.grid,
+        (0..hours).map(|t| 50. + 20. * hour(t).sin()).collect(),
+    );
     c
 }
 fn refine(c: &ScheduleCase, opening: f64, flow: f64) -> Schedule {
-    let controls = plan(c, &vec![opening; c.prices.len()], flow);
+    let controls = plan(c, &vec![opening; c.grid.len() - 1], flow);
     let s = SchedulingProblem::new(c)
         .unwrap()
         .refine(&controls, &SolveOptions::default())
@@ -619,7 +623,7 @@ fn a_full_passage_earns_what_its_resistance_earns() {
         valued(lake("B", 118., 5e-7), 0.0085),
         hours,
     );
-    c.inflows.insert("A".into(), vec![12.; hours]);
+    crate::set_inflow(&mut c, "A", vec![12.; hours]);
     let mut law = c.clone();
     law.system.tunnels[0].passage = None;
     law.system.tunnels[0].loss_factor = resistance;
@@ -638,7 +642,7 @@ fn dispatch_passes_through_dry_filling_and_reversing_passages() {
         c.system.reservoirs[1].water_value = 0.0085;
         for (name, q) in ["A", "B"].into_iter().zip(inflow) {
             let half = [vec![q; hours / 2], vec![0.; hours / 2]];
-            c.inflows.insert(name.into(), half.concat());
+            crate::set_inflow(&mut c, name, half.concat());
         }
         c
     };
@@ -839,7 +843,7 @@ fn check_inflow_values(c: &ScheduleCase) -> Schedule {
         for (t, &price) in prices.iter().enumerate() {
             let income = |volume: f64| {
                 let mut c = c.clone();
-                c.inflows.get_mut(name).unwrap()[t] += volume / 3600.;
+                crate::add_inflow(&mut c, name, t, volume / 3600.);
                 solve(&c).objective
             };
             // Income is not quadratic in the volume where a dry passage fills.
@@ -855,8 +859,8 @@ fn valued_station(passage: Passage, a: f64, b: f64) -> ScheduleCase {
     let [a, b] = lakes;
     let mut c = station(passage, a, b, 3);
     c.commitment.insert("Unit".into(), vec![true; 3]);
-    c.inflows.insert("A".into(), vec![12.; 3]);
-    c.inflows.insert("B".into(), vec![2.; 3]);
+    crate::set_inflow(&mut c, "A", vec![12.; 3]);
+    crate::set_inflow(&mut c, "B", vec![2.; 3]);
     c.system.units[0].efficiency = Efficiency::Quadratic {
         peak: 0.92,
         best_flow: 25.,
@@ -896,7 +900,7 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
     let mut c = case(passage, lake("A", 100., 0.), lake("B", 20., 0.), 3);
     c.system.boundaries.push(Boundary {
         name: "Tail".into(),
-        head: 20.,
+        head: 20.0.into(),
     });
     c.system.tunnels[0].target = "Tail".into();
     c.system.tunnels[0].discharge_river = Some("Reach".into());

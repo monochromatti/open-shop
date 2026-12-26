@@ -28,7 +28,7 @@ pub(crate) fn constrain(
         stops,
         plant_on,
     } = variables;
-    let nt = case.prices.len();
+    let nt = case.intervals();
     for (g, u) in case.system.units.iter().enumerate() {
         let scale_q = u.flow.max.max(1.);
         let scale_p = u.power.max.max(1.);

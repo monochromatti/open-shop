@@ -83,7 +83,7 @@ impl Schedule {
                 .mean_row(row, 0.)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok((0..case.prices.len())
+        Ok((0..case.intervals())
             .map(|t| {
                 case.system
                     .units
@@ -264,7 +264,7 @@ impl Controls {
 
     pub(crate) fn validate(&self, p: &PreparedProblem<'_>) -> Result<(), Error> {
         let s = &p.case().system;
-        let nt = p.case().prices.len();
+        let nt = p.case().intervals();
         if self.commitment.len() != s.units.len()
             || self.commitment.iter().any(|r| r.len() != nt)
             || [

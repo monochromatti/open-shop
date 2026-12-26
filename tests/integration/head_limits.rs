@@ -15,6 +15,7 @@ fn case() -> ScheduleCase {
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
+                    inflow: Default::default(),
                     name: "Lake".into(),
                     storage: Bounds::new(0., 1e6),
                     initial_storage: 5e5,
@@ -29,7 +30,7 @@ fn case() -> ScheduleCase {
                 }],
                 boundaries: vec![Boundary {
                     name: "Sea".into(),
-                    head: 20.,
+                    head: 20.0.into(),
                 }],
                 plants: vec![Plant::new("Station", "Lake", "Sea")],
                 units: vec![unit],
@@ -85,7 +86,7 @@ fn a_head_limit_may_refer_to_other_levels_than_those_of_the_machine() {
     let mut c = case();
     c.system.boundaries.push(Boundary {
         name: "UpperGauge".into(),
-        head: 150.,
+        head: 150.0.into(),
     });
     let limit = |from: &str| {
         Limit::new("Gauge", Quantity::head(from, "Sea"))
@@ -137,7 +138,7 @@ fn changing_gross_head_limits_control_commitment() {
     let mut c = case();
     c.commitment.clear();
     c.grid = vec![0., 1., 2.];
-    c.prices = vec![100.; 2];
+    c.prices = Series::on_grid(&c.grid, vec![100.; 2]);
     c.limits.push(
         gross_head()
             .min(Series::steps(vec![0., 1.], vec![121., 100.]))

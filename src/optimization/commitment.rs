@@ -8,7 +8,7 @@
 //!   z q_min ≤ q ≤ z q_max,   z P_min ≤ P ≤ z P_max
 //! ```
 
-use crate::{Bounds, HydroSystem, PreparedProblem, ScheduleCase};
+use crate::{Bounds, HydroSystem, PreparedProblem};
 use oximo::prelude::*;
 
 /// Common discharge scale, m³/s: the largest unit, tunnel or river capacity.
@@ -25,10 +25,16 @@ pub(crate) fn flow_scale(system: &HydroSystem) -> f64 {
 /// Greatest value of one machine's energy in one interval, in currency:
 /// `max |price| P_max Δt`. Money matters only relative to the value of energy.
 /// The water in a large lake is worth far more than any decision about it.
-pub(crate) fn income_unit(case: &ScheduleCase) -> f64 {
+pub(crate) fn income_unit(problem: &PreparedProblem<'_>) -> f64 {
+    let case = problem.case();
     let units = case.system.units.iter();
     let power = units.map(|u| u.power.max.abs()).fold(0., f64::max);
-    let steps = case.prices.iter().zip(case.grid.windows(2));
+    let steps = problem
+        .data
+        .operating
+        .prices
+        .iter()
+        .zip(case.grid.windows(2));
     power
         * steps
             .map(|(c, h)| c.abs() * (h[1] - h[0]))
@@ -40,9 +46,11 @@ pub(crate) fn income_unit(case: &ScheduleCase) -> f64 {
 pub(crate) fn head_unit(problem: &PreparedProblem<'_>) -> f64 {
     let system = &problem.case().system;
     let first = system.reservoirs.len() + system.junctions.len();
-    let surfaces = (0..system.reservoirs.len()).chain(first..first + system.boundaries.len());
-    let range = surfaces
-        .map(|n| problem.node_head_bounds(n, 0))
+    let lakes = (0..system.reservoirs.len()).map(|n| problem.node_head_bounds(n, 0));
+    let boundaries = (first..first + system.boundaries.len())
+        .flat_map(|n| (0..problem.case().intervals()).map(move |j| problem.node_head_bounds(n, j)));
+    let range = lakes
+        .chain(boundaries)
         .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |a, b| {
             Bounds::new(a.min.min(b.min), a.max.max(b.max))
         });

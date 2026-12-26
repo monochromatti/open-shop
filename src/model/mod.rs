@@ -222,6 +222,9 @@ pub struct Reservoir {
     #[serde(default, skip_serializing_if = "History::is_empty")]
     pub history: History,
     pub level: StorageCurve,
+    /// Natural inflow, m³/s.
+    #[serde(default)]
+    pub inflow: crate::Series,
     /// Terminal marginal value, in currency/m³.
     #[serde(default)]
     pub water_value: f64,
@@ -231,7 +234,8 @@ pub struct Reservoir {
 #[serde(deny_unknown_fields)]
 pub struct Boundary {
     pub name: String,
-    pub head: f64,
+    /// Prescribed water level, m, which may follow a tide or a forecast.
+    pub head: crate::Series,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -658,11 +662,8 @@ pub struct ScheduleCase {
     /// long as the first interval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_interval_hours: Option<f64>,
-    /// Currency/MWh, one value per control interval.
-    pub prices: Vec<f64>,
-    /// Reservoir inflows in m³/s; omitted reservoirs have zero inflow.
-    #[serde(default)]
-    pub inflows: BTreeMap<String, Vec<f64>>,
+    /// Price of electricity, currency/MWh.
+    pub prices: crate::Series,
     /// Prescribed on/off states. Unspecified units are optimized.
     #[serde(default)]
     pub commitment: BTreeMap<String, Vec<bool>>,
@@ -673,34 +674,31 @@ fn default_transport_substeps() -> usize {
 }
 
 impl ScheduleCase {
-    /// Construct case data from a watercourse, control grid and electricity prices.
-    /// Add inflows, prescribed commitments and operating restrictions through the
-    /// public fields. `SchedulingProblem::new` validates the complete case.
+    /// Construct case data from a watercourse, control grid and one electricity
+    /// price for each interval. Set `prices` to another [`Series`](crate::Series)
+    /// if they change at other times. Add prescribed commitments and operating
+    /// restrictions through the public fields. `SchedulingProblem::new` validates
+    /// the complete case.
     pub fn new(system: HydroSystem, grid: Vec<f64>, prices: Vec<f64>) -> Self {
         Self {
             system,
+            prices: crate::Series::on_grid(&grid, prices),
             grid,
             previous_interval_hours: None,
-            prices,
             terminal_values: vec![],
-            inflows: BTreeMap::new(),
             commitment: BTreeMap::new(),
             transport_substeps: 1,
             limits: vec![],
             reserve_groups: vec![],
         }
     }
-    /// Add operating boundaries within the same horizon. Prices, inflows and
-    /// prescribed unit states retain their values on each original interval.
-    /// Absolute operating times and the averaging windows of arrivals are kept.
+    /// Add operating boundaries within the same horizon. Prescribed unit
+    /// states retain their values on each original interval. Values over time
+    /// and the averaging windows of arrivals are kept.
     /// The refined grid permits free controls to change at its new boundaries.
     pub fn with_grid(&self, grid: Vec<f64>) -> Result<Self, Error> {
         let mesh = crate::numerics::time_grid::TimeDiscretization::new(&self.grid, &grid)?;
         let mut case = self.clone();
-        case.prices = mesh.hold_row(&self.prices)?;
-        for rates in case.inflows.values_mut() {
-            *rates = mesh.hold_row(rates)?;
-        }
         for on in case.commitment.values_mut() {
             *on = mesh.hold_row(on)?;
         }
@@ -727,9 +725,13 @@ impl ScheduleCase {
             .unwrap_or(self.grid[1] - self.grid[0])
     }
 
-    pub(crate) fn inflow(&self, r: usize, t: usize) -> f64 {
-        self.inflows
-            .get(&self.system.reservoirs[r].name)
-            .map_or(0., |v| v[t])
+    /// Range of a series over the horizon.
+    pub(crate) fn over_horizon(&self, series: &crate::Series) -> Bounds {
+        series.range(self.grid[0], self.grid[self.intervals()])
+    }
+
+    /// Number of operating intervals.
+    pub(crate) fn intervals(&self) -> usize {
+        self.grid.len() - 1
     }
 }

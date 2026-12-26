@@ -344,7 +344,7 @@ impl PreparedProblem<'_> {
         let recovery_seconds = options.time_limit * 0.5;
         let recovery = Deadline::after(started, recovery_seconds);
         let problem = self.on_mesh_before(&self.mesh.grid, 1, recovery).ok()?;
-        let n = self.case().prices.len();
+        let n = self.case().intervals();
         let grid = &self.case().grid;
         let span = problem.routing.paths.longest_delay;
         let mut required = Vec::new();

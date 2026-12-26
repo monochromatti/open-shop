@@ -1,6 +1,7 @@
 use openshop::*;
 fn lake() -> Reservoir {
     Reservoir {
+        inflow: Default::default(),
         name: "Lake".into(),
         storage: Bounds::new(0., 1e6),
         initial_storage: 5e5,
@@ -21,7 +22,7 @@ fn case() -> ScheduleCase {
             reservoirs: vec![lake()],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![Plant::new("Station", "Lake", "Sea")],
             units: vec![Unit::new(
@@ -91,7 +92,7 @@ fn closure_waits_interact_with_minimum_operating_times() {
 fn a_pending_wait_uses_history_and_survives_reopening() {
     let mut c = case();
     c.grid = vec![0., 0.5, 1., 1.5];
-    c.prices = vec![100.; 3];
+    c.prices = Series::on_grid(&c.grid, vec![100.; 3]);
     c.system.tunnels[0].opening = 0.0.into();
     // The gate closed, and the unit stopped, a quarter of an hour ago.
     c.system.tunnels[0].opening_history = History::steps(vec![-1., -0.25, 0.], vec![1., 0.]);
@@ -118,7 +119,7 @@ fn positive_positions_count_as_open_at_zero_flow() {
     c.system.units.clear();
     c.system.plants.clear();
     c.grid = vec![0., 1.];
-    c.prices = vec![0.];
+    c.prices = Series::on_grid(&c.grid, vec![0.]);
     c.system.junctions.push(Junction {
         name: "Hub".into(),
         head: Bounds::new(0., 200.),
@@ -140,7 +141,7 @@ fn time_dependent_open_counts_choose_one_then_two_parallel_tunnels() {
     c.system.units.clear();
     c.system.plants.clear();
     c.grid = vec![0., 1., 2.];
-    c.prices = vec![0.; 2];
+    c.prices = Series::on_grid(&c.grid, vec![0.; 2]);
     c.system.tunnels[0].opening = 0.0.into();
     c.system.tunnels[0].gate_positions = vec![0., 1.];
     let mut other = c.system.tunnels[0].clone();

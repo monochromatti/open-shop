@@ -2,6 +2,7 @@ use openshop::*;
 
 fn reservoir(name: &str, level: f64) -> Reservoir {
     Reservoir {
+        inflow: Default::default(),
         history: Default::default(),
         name: name.into(),
         storage: Bounds::new(0., 1e8),

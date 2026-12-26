@@ -19,7 +19,7 @@ impl ReserveData {
         case: &crate::ScheduleCase,
         capacity: Option<&'a ReserveCapacity>,
     ) -> Result<std::borrow::Cow<'a, ReserveCapacity>, Error> {
-        let nt = case.prices.len();
+        let nt = case.intervals();
         let zeros = || {
             self.groups
                 .iter()
@@ -56,9 +56,7 @@ impl ReserveData {
         capacity: &ReserveCapacity,
     ) -> Result<MarketAssessment, Error> {
         let mut reported = MarketAssessment {
-            shortfall: std::array::from_fn(|_| {
-                vec![vec![0.; case.prices.len()]; self.groups.len()]
-            }),
+            shortfall: std::array::from_fn(|_| vec![vec![0.; case.intervals()]; self.groups.len()]),
             revenue: 0.,
             cost: 0.,
             violation: 0.,
@@ -114,7 +112,7 @@ impl ReserveData {
         capacity: Option<&ReserveCapacity>,
     ) -> Result<ReserveCheck, Error> {
         let case = problem.case();
-        let nt = case.prices.len();
+        let nt = case.intervals();
         let mut shortfall = vec![vec![[0.; 2]; nt]; case.system.units.len()];
         let none = ReserveCheck {
             schedule: None,

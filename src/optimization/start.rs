@@ -237,6 +237,7 @@ mod tests {
     #[test]
     fn a_starting_point_keeps_the_openings_of_adjustable_gates() {
         let lake = |name: &str, elevation: f64| Reservoir {
+            inflow: Default::default(),
             name: name.into(),
             storage: Bounds::new(0., 1e6),
             initial_storage: 5e5,

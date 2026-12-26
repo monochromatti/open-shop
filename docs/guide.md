@@ -6,8 +6,9 @@ watercourse connections. Input collection order determines result row order.
 
 ## Solve a case
 
-Construct a `ScheduleCase::new(system, grid, prices)`, add inflows and limits,
-and prepare it once.
+Construct a `ScheduleCase::new(system, grid, prices)` with one price for each interval
+of the grid, add limits, and prepare it once. Inflows and boundary levels belong to
+the system; all of them [may change over time](#values-over-time).
 
 ```rust,no_run
 use openshop::{ScheduleCase, SchedulingProblem, SolveOptions};
@@ -543,6 +544,40 @@ before the start. That interval is as long as the first one, unless
 known part counts. If nothing is known, the first change is free. A restart sets
 the length and extends the histories.
 
+## Values over time
+
+Prices, inflows, boundary levels, gate openings, bounds, costs and reserve
+requirements can all change over time. Each is a `Series`: one number, or values
+that hold from their times on.
+
+```rust
+use openshop::{Boundary, ScheduleCase, Series};
+
+fn forecast(case: &mut ScheduleCase) {
+    // Currency/MWh, from hour 0, 6 and 22.
+    case.prices = Series::steps(vec![0., 6., 22.], vec![35., 60., 40.]);
+    // One inflow in m³/s for each interval of the grid.
+    let rates = case.grid.windows(2).map(|w| if w[0] < 12. { 8. } else { 5. });
+    case.system.reservoirs[0].inflow = Series::on_grid(&case.grid, rates.collect());
+    // The level of the sea in m.
+    case.system.boundaries.push(Boundary {
+        name: "Sea".into(),
+        head: Series::steps(vec![0., 6., 12., 18.], vec![0.6, -0.4, 0.7, -0.5]),
+    });
+}
+```
+
+```json
+"prices": {"times": [0, 6, 22], "values": [35, 60, 40]},
+"boundaries": [{"name": "Sea", "head": 0.6}]
+```
+
+Times are absolute hours. The last value holds from then on, so a forecast may be
+longer than the horizon, and one that begins earlier needs no change at a restart. A
+series has no value before its first time; only limits may begin after the start.
+The operating grid must contain every change within the horizon. `at(time)` returns
+the value from a time on.
+
 ## Limits
 
 `ScheduleCase::limits` holds every restriction on operation, and every price of
@@ -653,14 +688,10 @@ A rolling mean is checked whenever one of its edges passes a change of the flow,
 where a mean of held flows has its extrema. If travel times disperse the arrivals,
 the mean can be slightly greater between these times.
 
-### Changes over time and conditions
+### Changes and conditions
 
-A `Series` is a constant, or values that hold from their times on. It has no value
-before the first time, so a limit begins there. If a limit changes within a window,
-its mean over the window counts. The operating grid must contain every change
-within the horizon. The same type states changing inputs elsewhere, such as
-`river.inflow`, `tunnel.opening`, `startup_cost` and reserve requirements. Those
-need a value from the start.
+A limit whose bound is a [`Series`](#values-over-time) begins at its first time. If
+the bound changes within a window, its mean over the window counts.
 
 `while_running(name)` applies a limit only while a unit or plant runs. A minimum
 without it forces the unit to run. `when_starting(unit)` applies to a head

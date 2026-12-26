@@ -29,20 +29,18 @@ pub(crate) struct Topology {
 impl ScheduleCase {
     pub(crate) fn topology(&self) -> Result<Topology, Error> {
         let s = &self.system;
-        let periods = self.prices.len();
-        if periods == 0
-            || self.grid.len() != periods + 1
+        if self.grid.len() < 2
             || !self.grid.iter().all(|v| v.is_finite())
             || !self
                 .grid
                 .windows(2)
                 .all(|w| w[1] > w[0] && (3600. * (w[1] - w[0])).is_finite())
-            || !self.prices.iter().all(|v| v.is_finite())
         {
             return Err(Error::Input(
-                "finite increasing grid and one price per interval required".into(),
+                "a finite increasing grid of at least one interval is required".into(),
             ));
         }
+        let periods = self.intervals();
         if self
             .previous_interval_hours
             .is_some_and(|h| !h.is_finite() || h <= 0.)
@@ -87,9 +85,6 @@ impl ScheduleCase {
                     r.name
                 )));
             }
-        }
-        if s.boundaries.iter().any(|b| !b.head.is_finite()) {
-            return Err(Error::Input("finite boundary heads required".into()));
         }
         for j in &s.junctions {
             j.head.validate(&j.name)?;
@@ -284,16 +279,6 @@ impl ScheduleCase {
                 }
             }
             exclusions.push(groups);
-        }
-        for (name, values) in &self.inflows {
-            if !s.reservoirs.iter().any(|r| &r.name == name)
-                || values.len() != periods
-                || !values.iter().all(|v| v.is_finite() && *v >= 0.)
-            {
-                return Err(Error::Input(format!(
-                    "{name}: reservoir inflow must contain one finite nonnegative rate per interval"
-                )));
-            }
         }
         for (name, values) in &self.commitment {
             if !unit_names.contains_key(name.as_str()) || values.len() != periods {

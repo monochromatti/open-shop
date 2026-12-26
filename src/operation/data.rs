@@ -83,12 +83,18 @@ impl TunnelPosition {
 }
 
 /// The highest head that either of two nodes may have.
-fn highest_head(system: &crate::HydroSystem, (a, b): (usize, usize)) -> f64 {
+fn highest_head(case: &ScheduleCase, (a, b): (usize, usize)) -> f64 {
+    let system = &case.system;
     let lakes = system.reservoirs.iter();
     let highest: Vec<f64> = lakes
         .map(|r| r.level.trial_level(r.storage.max))
         .chain(system.junctions.iter().map(|j| j.head.max))
-        .chain(system.boundaries.iter().map(|b| b.head))
+        .chain(
+            system
+                .boundaries
+                .iter()
+                .map(|b| case.over_horizon(&b.head).max),
+        )
         .collect();
     highest[a].max(highest[b])
 }
@@ -158,6 +164,10 @@ fn half(previous: Option<Previous>) -> f64 {
 pub(crate) struct OperatingData {
     /// The input limits, with names resolved.
     pub limits: Arc<[ResolvedLimit]>,
+    /// Price of electricity in each interval, currency/MWh.
+    pub prices: Vec<f64>,
+    /// Water level of each boundary in each interval, m.
+    pub boundaries: Vec<Vec<f64>>,
     pub heads: Vec<HeadLimit>,
     pub units: Vec<Vec<MachineInterval>>,
     pub machine_domains: Vec<crate::hydraulics::head_limits::MachineDomain>,
@@ -366,13 +376,22 @@ impl<'a> OutputLimits<'a> {
 }
 
 impl OperatingData {
+    /// Water level of every boundary in one interval.
+    pub fn boundary_heads(&self, interval: usize) -> impl Iterator<Item = f64> + '_ {
+        self.boundaries.iter().map(move |heads| heads[interval])
+    }
+
     pub fn new(case: &ScheduleCase, topology: &Topology) -> Result<Self, Error> {
         let system = &case.system;
         let grid = &case.grid;
-        let nt = case.prices.len();
+        let nt = case.intervals();
         let hours = case.previous_hours();
         let limits: Arc<[ResolvedLimit]> = resolve(case)?.into();
         let nonnegative = |v: f64| v >= 0.;
+        let prices = case.prices.intervals("prices", grid, |_| true)?;
+        let boundaries = (system.boundaries.iter())
+            .map(|b| b.head.intervals(&b.name, grid, |_| true))
+            .collect::<Result<_, _>>()?;
 
         let mut units = Vec::new();
         let mut unit_previous = Vec::new();
@@ -522,7 +541,9 @@ impl OperatingData {
                     .iter()
                     .map(|&t| range(t))
                     .collect::<Result<_, _>>()?,
-                inflow: (0..nt).map(|t| case.inflow(r, t)).collect(),
+                inflow: reservoir
+                    .inflow
+                    .intervals(&reservoir.name, grid, nonnegative)?,
             });
         }
 
@@ -620,7 +641,7 @@ impl OperatingData {
                     // A passage has no resistance of its own. State the least
                     // over all levels; near its sill it has no greatest.
                     let law = topology.passages[e].as_ref().expect("a prepared passage");
-                    let highest = highest_head(system, topology.tunnel_nodes[e]);
+                    let highest = highest_head(case, topology.tunnel_nodes[e]);
                     for position in positions.iter_mut().filter(|p| p.opening > 0.) {
                         position.resistance = law.law(position.range.max).least_loss(highest);
                         position.resistance_max = f64::INFINITY;
@@ -720,6 +741,8 @@ impl OperatingData {
                 .map(crate::hydraulics::head_limits::required_constraints)
                 .collect(),
             limits,
+            prices,
+            boundaries,
             heads,
             units,
             plants,

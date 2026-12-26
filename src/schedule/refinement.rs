@@ -369,7 +369,7 @@ impl PreparedProblem<'_> {
                     .map(|k| coarse.unit_power[g][k] * before.dt[k])
                     .sum();
                 let j = self.layout.operating.cell_at(mesh.grid[cells.start]);
-                let defect = ((energy - old) * self.case().prices[j]).abs()
+                let defect = ((energy - old) * self.data.operating.prices[j]).abs()
                     / (accuracy.relative_objective * coarse.objective.abs().max(1.));
                 for &c in &components {
                     if c >= grids.len() {
@@ -783,6 +783,7 @@ mod tests {
     fn physical_storage_violation_is_not_transport_quadrature_error() {
         let system = HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1000.),
                 initial_storage: 900.,
@@ -797,7 +798,7 @@ mod tests {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             rivers: vec![River {
                 passage: None,
@@ -821,7 +822,7 @@ mod tests {
             ..Default::default()
         };
         let mut case = ScheduleCase::new(system, vec![0., 1.], vec![0.]);
-        case.inflows.insert("Lake".into(), vec![1.]);
+        case.system.reservoirs[0].inflow = 1.0.into();
         let problem = PreparedProblem::new(&case).unwrap();
         let controls = Controls {
             reserve_capacity: None,
@@ -848,6 +849,7 @@ mod tests {
     fn exact_stationary_replay_and_invalid_numerical_inputs() {
         let system = HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1000.),
                 initial_storage: 500.,

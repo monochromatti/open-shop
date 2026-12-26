@@ -324,7 +324,8 @@ impl crate::PreparedProblem<'_> {
         } else if node < s.reservoirs.len() + s.junctions.len() {
             s.junctions[node - s.reservoirs.len()].head
         } else {
-            let head = s.boundaries[node - s.reservoirs.len() - s.junctions.len()].head;
+            let boundary = node - s.reservoirs.len() - s.junctions.len();
+            let head = self.data.operating.boundaries[boundary][interval];
             Bounds::new(head, head)
         }
     }

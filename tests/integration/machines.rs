@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 fn pumped_case() -> ScheduleCase {
     let reservoirs = vec![
         Reservoir {
+            inflow: Default::default(),
             history: Default::default(),
             name: "Upper".into(),
             storage: Bounds::new(1e6, 20e6),
@@ -17,6 +18,7 @@ fn pumped_case() -> ScheduleCase {
             water_value: 0.018,
         },
         Reservoir {
+            inflow: Default::default(),
             history: Default::default(),
             name: "Lower".into(),
             storage: Bounds::new(1e6, 20e6),
@@ -104,12 +106,12 @@ fn pumped_cycle_conserves_water_and_pays_for_electrical_input() {
         if t < 2 {
             let p = 0.00981 * 20. * head / (0.88 * 0.96);
             assert!((result.unit_power[1][t] - p).abs() < 1e-7);
-            value -= case.prices[t] * p;
+            value -= case.prices.at(case.grid[t]).unwrap() * p;
             consumed += p;
         } else {
             let p = 0.00981 * 20. * head * 0.91;
             assert!((result.unit_power[0][t] - p).abs() < 1e-7);
-            value += case.prices[t] * p;
+            value += case.prices.at(case.grid[t]).unwrap() * p;
             produced += p;
         }
     }
@@ -171,7 +173,7 @@ fn fixed_speed_pump_flow_follows_storage_and_shared_tailwater() {
         .unwrap(),
     );
     case.grid = vec![0., 0.5, 1.25, 2.];
-    case.prices = vec![-50., 20., -50.];
+    case.prices = Series::on_grid(&case.grid, vec![-50., 20., -50.]);
     case.commitment = BTreeMap::from([("Pump".into(), vec![true, false, true])]);
     let result = SchedulingProblem::new(&case)
         .unwrap()
@@ -207,7 +209,7 @@ fn plant_caps_apply_to_parallel_units_and_share_the_outlet_level() {
     case.system.plants.remove(1);
     case.system.commitment_exclusions.clear();
     case.grid = vec![0., 1.];
-    case.prices = vec![100.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
     case.commitment.clear();
     let station = case.system.plants[0].name.clone();
     case.limits = vec![
@@ -277,6 +279,7 @@ fn minimum_power_case(table: TableCurve) -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 history: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
@@ -291,7 +294,7 @@ fn minimum_power_case(table: TableCurve) -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![unit],
@@ -386,7 +389,7 @@ fn motor_curve_case(motor: TableCurve) -> ScheduleCase {
         .unwrap(),
     );
     case.grid = vec![0., 0.5, 1.25, 2.];
-    case.prices = vec![-50., 20., -50.];
+    case.prices = Series::on_grid(&case.grid, vec![-50., 20., -50.]);
     case.commitment = BTreeMap::from([("Pump".into(), vec![true, false, true])]);
     case
 }
@@ -447,7 +450,7 @@ fn a_pump_motor_table_sets_electrical_input_without_changing_the_water() {
     let case = motor_curve_case(TableCurve::new(vec![1., 20.], vec![0.9, 0.96]).unwrap());
     let change: f64 = (0..3)
         .map(|t| {
-            -case.prices[t]
+            -case.prices.at(case.grid[t]).unwrap()
                 * (case.grid[t + 1] - case.grid[t])
                 * (schedules[1].unit_power[0][t] - schedules[0].unit_power[0][t])
         })

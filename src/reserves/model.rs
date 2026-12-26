@@ -68,7 +68,7 @@ pub(crate) fn allocate<'a>(
 ) -> Result<ReserveVariables<'a>, Error> {
     let case = problem.case();
     let data = &problem.data.reserves;
-    let nc = case.prices.len();
+    let nc = case.intervals();
     let nu = case.system.units.len();
     let mut ids = [Vec::new(), Vec::new()];
     let mut total = [vec![vec![zero; nc]; nu], vec![vec![zero; nc]; nu]];

@@ -23,11 +23,14 @@ def cascade(hours, distributed):
     source = Path(__file__).resolve().parents[1] / "examples/data/cascade.json"
     case = json.loads(source.read_text())
     case["grid"] = list(range(hours + 1))
-    case["prices"] = [
+    prices = [
         60 + 45 * math.sin((t - 8) * math.pi / 12) + 12 * math.sin(t * math.pi / 6)
         for t in range(hours)
     ]
-    case["inflows"] = {"Upper A": [9] * hours, "Upper B": [6] * hours}
+    case["prices"] = {"times": list(range(hours)), "values": prices}
+    inflows = {"Upper A": 9, "Upper B": 6}
+    for reservoir in case["system"]["reservoirs"]:
+        reservoir["inflow"] = inflows.get(reservoir["name"], 0)
     if distributed:
         for river in case["system"]["rivers"]:
             delay = river["transport"]["delay"]

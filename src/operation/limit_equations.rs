@@ -737,7 +737,7 @@ impl LimitEquations {
     /// finds extrema between the knots.
     fn observe_moments(&mut self, integrals: &Integrals<'_>, limit: &ResolvedLimit) {
         let case = integrals.case;
-        let nt = case.prices.len();
+        let nt = case.intervals();
         let bounds: Vec<_> = case.grid[..nt].iter().map(|&t| limit.bounds(t)).collect();
         let Measured::Flow { through, arriving } = &limit.measured else {
             unreachable!("a flow")

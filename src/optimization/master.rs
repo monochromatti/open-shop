@@ -124,7 +124,7 @@ impl<'m> Master<'m> {
         let nr = system.reservoirs.len();
         let nu = system.units.len();
         let nt = problem.mesh.dt.len();
-        let nc = problem.case().prices.len();
+        let nc = problem.case().intervals();
         variable!(model, 0. <= storage[r in 0..nr,t in 0..=nt] <= 1.);
         variable!(model, flow[g in 0..nu,t in 0..nt] >= 0.);
         variable!(model, power[g in 0..nu,t in 0..nt] >= 0.);
@@ -178,7 +178,7 @@ impl<'m> Master<'m> {
             &problem.data.operating,
             &problem.mesh,
         );
-        let nc = case.prices.len();
+        let nc = case.intervals();
         let nt = mesh.dt.len();
         let mut value = zero;
         let mut energy = zero;
@@ -245,7 +245,7 @@ impl<'m> Master<'m> {
                 unit_flow.push((q * flow_scale).into());
                 unit_power.push((p * power_scale).into());
                 energy = energy
-                    + p * (power_scale * unit.mode.power_sign() * case.prices[j] * mesh.dt[t]);
+                    + p * (power_scale * unit.mode.power_sign() * operating.prices[j] * mesh.dt[t]);
             }
             all_power.push(unit_power);
             all_flow.push(unit_flow);
@@ -549,7 +549,7 @@ impl<'m> Master<'m> {
             &problem.routing,
         );
         let nr = system.reservoirs.len();
-        let nc = case.prices.len();
+        let nc = case.intervals();
         let nt = mesh.dt.len();
         let storage_domains = StorageDomains::new(problem, column_bounds, volumes)?;
         for (r, reservoir) in system.reservoirs.iter().enumerate() {

@@ -6,6 +6,7 @@ fn case() -> ScheduleCase {
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
+                    inflow: Default::default(),
                     name: "Lake".into(),
                     storage: Bounds::new(0., 1e6),
                     initial_storage: 5e5,
@@ -20,7 +21,7 @@ fn case() -> ScheduleCase {
                 }],
                 boundaries: vec![Boundary {
                     name: "Sea".into(),
-                    head: 0.,
+                    head: 0.0.into(),
                 }],
                 plants: vec![Plant::new("Station", "Lake", "Sea")],
                 units: vec![Unit::new(
@@ -72,7 +73,7 @@ fn level_ranges_constrain_polynomial_and_tabulated_surfaces() {
 #[test]
 fn a_zero_level_range_keeps_inflow_and_discharge_balanced() {
     let mut c = case();
-    c.inflows.insert("Lake".into(), vec![4., 0.]);
+    crate::set_inflow(&mut c, "Lake", vec![4., 0.]);
     c.limits.push(range(0., 1., 0.));
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
@@ -102,7 +103,7 @@ fn a_level_window_extending_past_the_horizon_constrains_its_known_prefix() {
 fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
     let mut c = case();
     c.grid = vec![0., 1.];
-    c.prices = vec![10.];
+    c.prices = Series::on_grid(&c.grid, vec![10.]);
     c.commitment.insert("Unit".into(), vec![true]);
     let r = &mut c.system.reservoirs[0];
     r.storage = Bounds::new(0., 2000.);

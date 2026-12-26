@@ -219,7 +219,10 @@ impl<'m> Network<'_, 'm> {
                     .map(|t| (head_scaled[[n, t]] * self.head_unit).into())
                     .collect()
             })
-            .chain(s.boundaries.iter().map(|b| vec![self.zero + b.head; nt]))
+            .chain(problem.data.operating.boundaries.iter().map(|heads| {
+                let cells = mesh.interval.iter();
+                cells.map(|&j| self.zero + heads[j]).collect()
+            }))
             .collect();
         for n in 0..nr + s.junctions.len() {
             for (t, row) in domains.iter().enumerate() {

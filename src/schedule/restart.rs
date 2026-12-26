@@ -30,7 +30,7 @@ impl PreparedProblem<'_> {
             .grid
             .iter()
             .position(|&x| x == time)
-            .filter(|&i| i > 0 && i < original.prices.len())
+            .filter(|&i| i > 0 && i < original.intervals())
             .ok_or_else(|| {
                 Error::Input("restart time must be an interior operating boundary".into())
             })?;
@@ -58,10 +58,6 @@ impl PreparedProblem<'_> {
         let mut next = original.clone();
         next.previous_interval_hours = Some(mesh.duration[previous]);
         next.grid.drain(..edge);
-        next.prices.drain(..edge);
-        for row in next.inflows.values_mut() {
-            row.drain(..edge);
-        }
         for row in next.commitment.values_mut() {
             row.drain(..edge);
         }

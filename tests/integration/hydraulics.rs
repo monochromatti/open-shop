@@ -5,6 +5,7 @@ fn pressure_loop() -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
@@ -23,7 +24,7 @@ fn pressure_loop() -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![Plant::new("Station", "Intake", "Sea")],
             units: vec![Unit::new(
@@ -84,7 +85,7 @@ fn prescribed_head_tunnel_checks_peak_discharge_between_mean_steps() {
     case.system.units.clear();
     case.system.tunnels = vec![Tunnel::new("Outlet", "Lake", "Sea", 3.1, 1.)];
     case.grid = vec![0., 1. / 60.];
-    case.prices = vec![0.];
+    case.prices = Series::on_grid(&case.grid, vec![0.]);
     let reservoir = &mut case.system.reservoirs[0];
     reservoir.storage = Bounds::new(0., 2000.);
     reservoir.initial_storage = 1000.;
@@ -297,7 +298,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
     case.system.tunnels.clear();
     case.system.plants[0].source = "Lake".into();
     case.grid = vec![0., 1.];
-    case.prices = vec![100.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
     let reservoir = &mut case.system.reservoirs[0];
     reservoir.initial_storage = 36000.;
     reservoir.level = StorageCurve::Polynomial {
@@ -420,7 +421,7 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
         Efficiency::constant(0.9),
     ));
     case.grid = vec![0., 1.];
-    case.prices = vec![100.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
     case.commitment.insert("Unit".into(), vec![true]);
     case.commitment.insert("Downstream unit".into(), vec![true]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
@@ -525,7 +526,7 @@ fn outlet_floor_case() -> (ScheduleCase, Controls) {
         Efficiency::constant(0.9),
     ));
     case.grid = vec![0., 1.];
-    case.prices = vec![100.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
     case.commitment.insert("Unit".into(), vec![true]);
     case.commitment.insert("Downstream unit".into(), vec![true]);
     let controls = Controls {
@@ -545,8 +546,7 @@ fn inflow_changes_the_time_of_peak_power() {
     // that instant net head rises, then it falls with the upper lake.
     let at_limit = |extra: f64| {
         let (mut case, mut controls) = outlet_floor_case();
-        case.inflows
-            .insert("Lower".into(), vec![0.1 + extra / 3600.]);
+        crate::set_inflow(&mut case, "Lower", vec![0.1 + extra / 3600.]);
         // Solve the scalar power limit independently of dispatch.
         let (mut lo, mut hi) = (8., 10.);
         for _ in 0..52 {
@@ -595,7 +595,7 @@ fn roundoff_at_full_storage_does_not_create_a_moving_level_crossing() {
     lower.level = StorageCurve::Table(
         TableCurve::new(vec![0., 72_000., 80_000.], vec![90., 120., 125.]).unwrap(),
     );
-    case.inflows.insert("Lower".into(), vec![10.]);
+    crate::set_inflow(&mut case, "Lower", vec![10.]);
     let problem = SchedulingProblem::new(&case).unwrap();
     let mut schedule = problem.reconstruct(&controls).unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
@@ -842,7 +842,7 @@ fn continuous_refinement_restores_infeasible_flows_before_improving_revenue() {
 fn serial_turbines() -> ScheduleCase {
     let mut c = pressure_loop();
     c.grid = vec![0., 1.];
-    c.prices = vec![100.];
+    c.prices = Series::on_grid(&c.grid, vec![100.]);
     c.system.reservoirs[0].level = StorageCurve::Polynomial {
         reference_volume: 0.,
         elevation: 100.,
@@ -853,7 +853,7 @@ fn serial_turbines() -> ScheduleCase {
         name: "Intermediate".into(),
         head: Bounds::new(21., 99.),
     }];
-    c.system.boundaries[0].head = 20.;
+    c.system.boundaries[0].head = 20.0.into();
     c.system.tunnels.clear();
     c.system.plants = vec![
         Plant::new("Upper", "Lake", "Intermediate"),
@@ -1010,7 +1010,7 @@ fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
         .unwrap();
     let mut fine_case = c.clone();
     fine_case.grid = vec![0., 0.25, 1., 1.25, 1.5];
-    fine_case.prices = vec![100., 100., 20., 20.];
+    fine_case.prices = Series::on_grid(&fine_case.grid, vec![100., 100., 20., 20.]);
     let fine_controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -1038,9 +1038,8 @@ fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
     }
     let energy_revenue: f64 = mean_power
         .iter()
-        .zip(&c.prices)
         .zip(c.grid.windows(2))
-        .map(|((p, price), w)| p * price * (w[1] - w[0]))
+        .map(|(p, w)| p * c.prices.at(w[0]).unwrap() * (w[1] - w[0]))
         .sum();
     assert!((energy_revenue - fine.objective).abs() < 1e-7);
     let problem = SchedulingProblem::new(&c).unwrap();
@@ -1063,7 +1062,7 @@ fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
 fn head_starting_profiles_use_time_window_means_on_different_partitions() {
     let mut c = serial_turbines();
     c.grid = vec![0., 0.5, 1.];
-    c.prices = vec![100.; 2];
+    c.prices = Series::on_grid(&c.grid, vec![100.; 2]);
     c.commitment = BTreeMap::from([
         ("Upper".into(), vec![true; 2]),
         ("Lower".into(), vec![true; 2]),

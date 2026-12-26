@@ -40,7 +40,7 @@ impl GateInterlocks {
         limits: &[ResolvedLimit],
     ) -> Result<Self, Error> {
         let s = &case.system;
-        let nt = case.prices.len();
+        let nt = case.intervals();
         let start = case.grid[0];
         let mut data = Self::default();
         let mut closing = BTreeSet::new();

@@ -519,7 +519,7 @@ fn reference_fluxes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Boundary, Bounds, HydroSystem, Reservoir, River, StorageCurve};
+    use crate::{Boundary, Bounds, HydroSystem, Reservoir, River, Series, StorageCurve};
 
     fn reach(name: &str, source: &str, target: &str, delay: f64) -> River {
         River {
@@ -541,6 +541,7 @@ mod tests {
         ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
+                    inflow: Default::default(),
                     history: Default::default(),
                     name: "Lake".into(),
                     storage: Bounds::new(0., 1e6),
@@ -555,7 +556,7 @@ mod tests {
                 }],
                 boundaries: vec![Boundary {
                     name: "Sea".into(),
-                    head: 0.,
+                    head: 0.0.into(),
                 }],
                 rivers,
                 ..Default::default()
@@ -591,8 +592,9 @@ mod tests {
         )]));
         let mut c = case(vec![incoming, outlet]);
         c.grid = vec![0., 1., 2., 3., 4.];
-        c.prices = vec![0.; 4];
+        c.prices = Series::on_grid(&c.grid, vec![0.; 4]);
         let basin = |name: &str, elevation, storage| Reservoir {
+            inflow: Default::default(),
             name: name.into(),
             storage: Bounds::new(0., 2400.),
             initial_storage: storage,
@@ -615,8 +617,10 @@ mod tests {
             20.,
             0.002,
         ));
-        c.inflows.insert("Upper".into(), vec![0., 0.5, 0., 0.5]);
-        c.inflows.insert("Lake".into(), vec![8., 8.5, 9., 8.]);
+        let inflow = [vec![8., 8.5, 9., 8.], vec![0., 0.5, 0., 0.5]];
+        for (lake, rates) in c.system.reservoirs.iter_mut().zip(&inflow) {
+            lake.inflow = Series::on_grid(&c.grid, rates.clone());
+        }
         let controls = crate::Controls {
             head_guess: None,
             reserve_capacity: None,
@@ -655,7 +659,7 @@ mod tests {
             .map(|r| r.initial_storage)
             .sum::<f64>()
             + resolved.river_storage.iter().map(|row| row[0]).sum::<f64>();
-        let inflow: f64 = c.inflows.values().flatten().sum::<f64>() * 3600.;
+        let inflow: f64 = inflow.iter().flatten().sum::<f64>() * 3600.;
         let final_water: f64 = resolved
             .storage
             .iter()
@@ -740,7 +744,7 @@ mod tests {
             curvature: 0.,
         };
         c.system.reservoirs.push(lower);
-        c.inflows.insert("Lake".into(), vec![8., 12., 9.]);
+        c.system.reservoirs[0].inflow = Series::on_grid(&c.grid, vec![8., 12., 9.]);
         let p = crate::PreparedProblem::new(&c).unwrap();
         let controls = crate::Controls {
             head_guess: None,

@@ -5,6 +5,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
     let case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
@@ -19,7 +20,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![Unit::new(
@@ -112,6 +113,7 @@ fn penstock_case() -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
@@ -130,7 +132,7 @@ fn penstock_case() -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             tunnels: vec![Tunnel::new("Penstock", "Lake", "Intake", 10., 0.2)],
             plants: vec![Plant::new("Plant", "Intake", "Sea")],
@@ -199,6 +201,7 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 100_000.),
                 initial_storage: 100_000.,
@@ -210,7 +213,7 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![Unit::new(
@@ -259,6 +262,7 @@ fn parallel_case() -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
@@ -279,7 +283,7 @@ fn parallel_case() -> ScheduleCase {
                 .to_vec(),
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             tunnels: vec![
                 Tunnel::new("Supply", "Lake", "Fork", 12., 0.05),
@@ -517,7 +521,7 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
 fn stored_energy_bounds_partial_load_over_unequal_steps() {
     let mut case = penstock_case();
     case.grid = vec![0., 0.5, 2.];
-    case.prices = vec![100.; 2];
+    case.prices = Series::on_grid(&case.grid, vec![100.; 2]);
     case.system.junctions.clear();
     case.system.tunnels.clear();
     case.system.plants[0].source = "Lake".into();
@@ -582,6 +586,7 @@ fn shallow_lake_case() -> ScheduleCase {
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 3e5),
                 initial_storage: 2.4e5,
@@ -600,7 +605,7 @@ fn shallow_lake_case() -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             tunnels: vec![Tunnel::new("Headrace", "Lake", "Intake", 40., 0.01)],
             plants: vec![Plant::new("Plant", "Intake", "Sea")],
@@ -610,7 +615,7 @@ fn shallow_lake_case() -> ScheduleCase {
         vec![0., 1., 2., 3.],
         vec![42., 60., 45.],
     );
-    case.inflows.insert("Lake".into(), vec![4.; 3]);
+    crate::set_inflow(&mut case, "Lake", vec![4.; 3]);
     case
 }
 
@@ -618,7 +623,7 @@ fn shallow_lake_case() -> ScheduleCase {
 fn no_commitment_exceeds_the_reported_bound() {
     let case = shallow_lake_case();
     let options = SolveOptions::default();
-    let intervals = case.prices.len();
+    let intervals = case.grid.len() - 1;
     let mut best = f64::NEG_INFINITY;
     let mut solved = 0;
     for plan in 0_u32..1 << (2 * intervals) {
@@ -702,6 +707,7 @@ fn equal_units_case() -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e5),
                 initial_storage: 3.6e4,
@@ -716,7 +722,7 @@ fn equal_units_case() -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![unit("First"), unit("Second")],
@@ -812,10 +818,9 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
             "operation": { "startup_cost": 73., "history": { "on": { "times": [-1., 0.], "values": [1.] } } }
         })
     };
-    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+    let mut case: ScheduleCase = serde_json::from_value(serde_json::json!({
         "grid": [0., 1., 2., 3.],
-        "prices": [26., 22., 72.],
-        "inflows": { "Lake": [10.5, 13., 2.4] },
+        "prices": { "times": [0., 1., 2.], "values": [26., 22., 72.] },
         "system": {
             "reservoirs": [
                 lake("Lake", 60., 4.5e4, 8.4e-5, 0.007),
@@ -829,6 +834,7 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
         }
     }))
     .unwrap();
+    crate::set_inflow(&mut case, "Lake", vec![10.5, 13., 2.4]);
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(
@@ -859,10 +865,9 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
             "operation": { "startup_cost": 90. }
         })
     };
-    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+    let mut case: ScheduleCase = serde_json::from_value(serde_json::json!({
         "grid": [0., 1., 2.],
-        "prices": [71., 1.],
-        "inflows": { "Lake": [14., 3.] },
+        "prices": { "times": [0., 1.], "values": [71., 1.] },
         "reserve_groups": [{
             "name": "Reserve", "units": ["Second"], "down_requirement": 0.3,
             "response_hours": 0.2, "shortfall_cost": 80.
@@ -888,6 +893,7 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
         }
     }))
     .unwrap();
+    crate::set_inflow(&mut case, "Lake", vec![14., 3.]);
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(&SolveOptions::default(), 1e-3)
@@ -905,11 +911,13 @@ fn the_size_of_a_bypass_that_no_good_schedule_uses_does_not_loosen_the_bound() {
         let price = |t: i32| 40. + 15. * (f64::from(t) * 0.5).sin();
         let case: ScheduleCase = serde_json::from_value(serde_json::json!({
             "grid": (0..=hours).map(f64::from).collect::<Vec<_>>(),
-            "prices": (0..hours).map(price).collect::<Vec<_>>(),
-            "inflows": { "Lake": vec![12.; hours as usize] },
+            "prices": {
+                "times": (0..hours).map(f64::from).collect::<Vec<_>>(),
+                "values": (0..hours).map(price).collect::<Vec<_>>()
+            },
             "system": {
                 "reservoirs": [{
-                    "name": "Lake", "initial_storage": 5e6, "water_value": 0.004,
+                    "name": "Lake", "initial_storage": 5e6, "water_value": 0.004, "inflow": 12.,
                     "storage": { "min": 0., "max": 1e7 },
                     "level": {
                         "kind": "polynomial", "elevation": 60., "slope": 4e-6,
@@ -990,7 +998,7 @@ fn joined_case(
     };
     serde_json::from_value(serde_json::json!({
         "grid": grid,
-        "prices": prices,
+        "prices": Series::on_grid(&grid, prices),
         "system": {
             "reservoirs": lakes.iter().map(lake).collect::<Vec<_>>(),
             "tunnels": lakes.iter().map(tunnel).collect::<Vec<_>>(),

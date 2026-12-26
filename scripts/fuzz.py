@@ -30,22 +30,22 @@ def run(executable, arguments, timeout):
         return None, record
 
 
+def scaled(series, factor):
+    """Multiply a number, or values over time, by the results of `factor`."""
+    if not isinstance(series, dict):
+        return series * factor()
+    return {**series, "values": [value * factor() for value in series["values"]]}
+
+
 def perturb(base, rng):
     case = copy.deepcopy(base)
-    case["prices"] = [price * rng.uniform(0.75, 1.25) for price in case["prices"]]
-    for rates in case.get("inflows", {}).values():
+    case["prices"] = scaled(case["prices"], lambda: rng.uniform(0.75, 1.25))
+    for reservoir in case["system"]["reservoirs"]:
         scale = rng.uniform(0.9, 1.1)
-        rates[:] = [rate * scale for rate in rates]
-    case.setdefault("operations", [])
-    scheduled = {
-        tuple(op["object"].items())[0]
-        for op in case["operations"] if op["attribute"] == "opening"
-    }
+        reservoir["inflow"] = scaled(reservoir.get("inflow", 0.0), lambda: scale)
     for tunnel in case["system"].get("tunnels", []):
-        opening = tunnel.get("opening", 1.0)
-        if (opening == 1.0 and tunnel.get("initial_opening") in (None, 1.0)
-                and not tunnel.get("gate_positions")
-                and ("tunnel", tunnel["name"]) not in scheduled):
+        if (tunnel.get("opening", 1.0) == 1.0 and not tunnel.get("opening_history")
+                and not tunnel.get("gate_positions") and not tunnel.get("continuous_opening")):
             # Leave the original geometry available. The solve may try a
             # partially open gate while respecting the actual pressure law.
             tunnel["gate_positions"] = [rng.uniform(0.65, 0.95), 1.0]
@@ -53,28 +53,26 @@ def perturb(base, rng):
 
 
 def restrict(case, witness, rng):
+    """Add limits that the witness meets, so that the case stays feasible."""
     case = copy.deepcopy(case)
     system = case["system"]
-    operations = case.setdefault("operations", [])
-    existing = {(next(iter(op["object"].items())), op["attribute"]) for op in operations}
-    cells = [witness["grid"].index(t) for t in case["grid"][:-1]]
+    limits = case.setdefault("limits", [])
+    starts = case["grid"][:-1]
+    cells = [witness["grid"].index(t) for t in starts]
 
-    def add(kind, name, attribute, times, values):
-        if ((kind, name), attribute) not in existing:
-            operations.append(dict(object={kind: name}, attribute=attribute,
-                                   times=times, values=values))
+    def add(name, quantity, values, sides):
+        series = dict(times=starts, values=values)
+        limits.append(dict(name=name, quantity=quantity, **{side: series for side in sides}))
 
     for u, unit in enumerate(system.get("units", [])):
         if rng.random() < 0.55 and not unit.get("pump_characteristic"):
-            add("unit", unit["name"], "discharge", case["grid"][:-1],
-                [witness["unit_flow"][u][t] for t in cells])
+            add(f"{unit['name']} given flow", dict(flow=dict(through=[unit["name"]])),
+                [witness["unit_flow"][u][t] for t in cells], ("min", "max"))
     for e, tunnel in enumerate(system.get("tunnels", [])):
         if tunnel.get("gate_positions") and rng.random() < 0.5:
-            add("tunnel", tunnel["name"], "opening", case["grid"][:-1],
-                [witness["tunnel_opening"][e][t] for t in cells])
+            add(f"{tunnel['name']} given opening", dict(opening=tunnel["name"]),
+                [witness["tunnel_opening"][e][t] for t in cells], ("min", "max"))
     for r, river in enumerate(system.get("rivers", [])):
-        if isinstance(river.get("law"), dict) and river["law"].get("kind") == "delta":
-            continue
         if rng.random() < 0.45:
             minima = []
             for j, start in enumerate(cells):
@@ -82,9 +80,8 @@ def restrict(case, witness, rng):
                 volume = sum(witness["river_arrival_volume"][r][start:end])
                 mean = volume / (3600.0 * (case["grid"][j + 1] - case["grid"][j]))
                 minima.append(max(0.0, mean * rng.uniform(0.5, 0.9)))
-            operation = river.get("operation", {})
-            if operation.get("arrival_policy") != "pointwise" and not operation.get("arrival_window_grid"):
-                add("river", river["name"], "min_arrival", case["grid"][:-1], minima)
+            add(f"{river['name']} least arrival", dict(flow=dict(arriving=[river["name"]])),
+                minima, ("min",))
     return case
 
 
@@ -141,7 +138,7 @@ def main():
                     record["solve"].update(
                         feasible=result["validation"]["feasible"], objective=result["objective"],
                     )
-                if args.replan and len(case["prices"]) >= 2:
+                if args.replan and len(case["grid"]) > 2:
                     scenario = ("forecast", "outage", "restriction")[i % 3]
                     replanned, record["replan"] = run(
                         args.replan, [original, witness, args.seconds, scenario, directory / "restart_case.json"],

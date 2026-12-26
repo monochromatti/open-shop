@@ -987,6 +987,6 @@ pub(crate) fn level_range(case: &ScheduleCase, node: usize) -> Bounds {
             r.level.trial_level(r.storage.max),
         );
     }
-    let h = s.boundaries[node - s.reservoirs.len() - s.junctions.len()].head;
-    Bounds::new(h, h)
+    let h = &s.boundaries[node - s.reservoirs.len() - s.junctions.len()].head;
+    case.over_horizon(h)
 }
