@@ -224,10 +224,11 @@ pub(crate) fn assemble(
         columns: &columns,
         power: &operating_power,
         storage: &vertex_volumes,
-        level: Some(&vertex_levels),
+        level: &vertex_levels,
         on: &units.on,
         plant_on: &units.plant_on,
         zero,
+        bounded: false,
     };
     let reference = f.start.map(|_| reference_columns.as_slice());
     revenue = revenue - problem.limits.constrain(&m, &limits, reference)?;

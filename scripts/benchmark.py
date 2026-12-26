@@ -12,34 +12,12 @@ process.
 
 import argparse
 import json
-import math
 import re
 from pathlib import Path
 import subprocess
 import time
 
-
-def cascade(hours, distributed):
-    source = Path(__file__).resolve().parents[1] / "examples/data/cascade.json"
-    case = json.loads(source.read_text())
-    case["grid"] = list(range(hours + 1))
-    prices = [
-        60 + 45 * math.sin((t - 8) * math.pi / 12) + 12 * math.sin(t * math.pi / 6)
-        for t in range(hours)
-    ]
-    case["prices"] = {"times": list(range(hours)), "values": prices}
-    inflows = {"Upper A": 9, "Upper B": 6}
-    for reservoir in case["system"]["reservoirs"]:
-        reservoir["inflow"] = inflows.get(reservoir["name"], 0)
-    if distributed:
-        for river in case["system"]["rivers"]:
-            delay = river["transport"]["delay"]
-            # Uniform travel time with the same mean as the fixed delay.
-            river["transport"] = {
-                "kind": "distributed",
-                "curves": [{"reference_flow": 0, "edges": [0, 2 * delay], "weights": [1]}],
-            }
-    return case
+from watercourses import CASES
 
 
 def classify(schedule):
@@ -116,6 +94,8 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--input", action="append", type=Path, default=[])
     parser.add_argument("--hours", nargs="*", type=int, default=[24, 168, 336])
+    parser.add_argument("--watercourse", action="append", choices=CASES,
+                        help="synthetic watercourse to run; repeat for several, default all")
     parser.add_argument("--seconds", type=float, default=30)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--gap", type=float, help="run bounded binaries (check_gap) to this relative gap")
@@ -126,9 +106,9 @@ def main():
     if args.fixtures:
         cases += sorted((Path(__file__).resolve().parents[1] / "examples/data/parity").glob("*.json"))
     for hours in args.hours:
-        for kind in ("fixed", "distributed"):
+        for kind in args.watercourse or CASES:
             path = args.output / f"{kind}-{hours}.json"
-            path.write_text(json.dumps(cascade(hours, kind == "distributed")))
+            path.write_text(json.dumps(CASES[kind](hours)))
             cases.append(path)
     binaries = list(enumerate(args.binaries))
     for trial in range(args.repeat):

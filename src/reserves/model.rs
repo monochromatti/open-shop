@@ -92,6 +92,9 @@ pub(crate) fn allocate<'a>(
                         model.set_initial(r, capacity)?;
                     }
                     let bound = case.system.units[g].power.max * f64::from(data.available[g][j]);
+                    // Implied by the row below. Plans are completed only in a
+                    // model where every column has limits.
+                    model.set_bounds(r, 0., bound)?;
                     constraint!(model, r <= on[g][j] * bound);
                     allocated[j] = allocated[j] + r;
                     total[d][g][j] = total[d][g][j] + r;

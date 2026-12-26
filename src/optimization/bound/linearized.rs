@@ -4,7 +4,9 @@
 //! The rows of the master must hold for every schedule, so they allow a range
 //! of tunnel flows at given levels. A plan chosen in that range can count on
 //! water that never arrives, or fill a lake that then spills. The simulation
-//! of a plan's controls gives heads `h°` that the plan will nearly have.
+//! of the relaxation's own flows gives heads `h°` that the plan will nearly
+//! have. These flows balance the water. Rounded ones would not, and would fill
+//! a small lake a thousand times over.
 //!
 //! ```text
 //!   law        R q|q| = D(h_a, h_b),       D = h_a − h_b in a submerged tunnel
@@ -29,7 +31,10 @@
 //! depends on the opening instead. Its slopes vanish at the sill, so they are
 //! means as well, over a share of the reachable levels.
 //!
-//! Here `M` exceeds the residual of a position that carries no water. The
+//! Here `M` exceeds the residual of a position that carries no water. A mean
+//! flow can keep within the capacity `C` when the flow at an end of the step does
+//! not. A gate with a choice needs `|D| ≤ R_max C²` at both ends, where `D` follows
+//! from the volumes there. The
 //! changes of the heads are
 //!
 //! ```text
@@ -51,20 +56,33 @@
 //!
 //! for every line `s q + c` of the envelope. `M` exceeds the head term.
 //!
+//! The master limits storage at the ends of the hydraulic steps and at sample
+//! points within them. A small lake can overflow in between when water arrives
+//! unevenly. Its volume over a step is a piecewise polynomial, which lies
+//! between its Bernstein coefficients, so limit these too:
+//!
+//! ```text
+//!   V_min ≤ (1 − f) V_t + f V_{t+1} + c_f(flows) ≤ V_max
+//! ```
+//!
+//! This is sufficient, not necessary.
+//!
 //! The rows are approximate. They guide the choice of a plan and never enter
 //! the bound.
 
 use super::{
     curves::upper_envelope,
-    dual::Row,
     gates::{Branch, Gates},
     hydraulics::Network,
+    ranges::Row,
 };
 use crate::{
     Bounds, Error, PreparedProblem, Schedule, StorageCurve, UnitMode,
+    deadline::Deadline,
     hydraulics::passage::TunnelLaw,
     numerics::{accuracy::SHARE, time_grid::TimeDiscretization},
     operation::data::GateLaw,
+    optimization::nlp::linear_expression,
 };
 use oximo::{
     expr::{LinearTerms, extract_linear},
@@ -132,8 +150,12 @@ pub(super) struct LocalLaws<'p> {
     heads: &'p [Vec<Bounds>],
     /// Mean volume by reservoir and hydraulic step.
     volume: Vec<Vec<LinearTerms<'static>>>,
+    /// Volume by reservoir and end of a hydraulic step.
+    vertex: Vec<Vec<LinearTerms<'static>>>,
     conduits: Vec<Conduit>,
     machines: Vec<Machine>,
+    /// Limits of storage within the steps.
+    storage: Vec<Row>,
     /// Number of columns in the master.
     columns: usize,
 }
@@ -220,12 +242,20 @@ impl<'p> LocalLaws<'p> {
         network: &Network<'_, '_>,
         gates: &Gates<'_>,
         heads: &'p [Vec<Bounds>],
+        deadline: Deadline<'_>,
     ) -> Option<Self> {
         let terms = |x: Expr<'_>| extract_linear(&model.arena(), x.id).map(LinearTerms::into_owned);
         let mean = |r: usize| move |t: usize| terms(network.mean_volume(problem, r, t));
         let volume = (0..problem.case().system.reservoirs.len())
             .map(|r| (0..problem.mesh.dt.len()).map(mean(r)).collect())
             .collect::<Option<_>>()?;
+        let ends = |(r, lake): (usize, &crate::Reservoir)| {
+            let Bounds { min, max } = lake.storage;
+            let volume = |share: &Expr<'_>| terms(*share * (max - min) + min);
+            network.storage[r].iter().map(volume).collect()
+        };
+        let lakes = problem.case().system.reservoirs.iter().enumerate();
+        let vertex = lakes.map(ends).collect::<Option<_>>()?;
         let conduit = |tunnel: usize, t: usize, branch: &Branch<'_>| {
             let interval = problem.mesh.interval[t];
             let first = problem.mesh.cells[interval].start == t;
@@ -269,11 +299,36 @@ impl<'p> LocalLaws<'p> {
                 }
             }
         }
-        Some(Self {
+        let mut storage = Vec::new();
+        let mut linear = true;
+        problem
+            .routing
+            .paths
+            .storage_control_points(&problem.layout, deadline, |r, t, f, change| {
+                let volume = problem.case().system.reservoirs[r].storage;
+                let limits =
+                    problem.data.operating.reservoirs[r].interval_storage[problem.mesh.interval[t]];
+                let range = volume.max - volume.min;
+                let ends = &network.storage[r];
+                let share = ends[t] * (1. - f)
+                    + ends[t + 1] * f
+                    + linear_expression(change, network.columns, network.zero) / range;
+                let Some(share) = terms(share) else {
+                    linear = false;
+                    return;
+                };
+                let limit = |v: f64| (v - volume.min) / range - share.constant;
+                let row = share.coeffs.iter().map(|&(v, a)| (v.index(), a)).collect();
+                storage.push(Row::between(row, limit(limits.min), limit(limits.max)));
+            })
+            .ok()?;
+        linear.then_some(Self {
             machines,
+            storage,
             problem,
             heads,
             volume,
+            vertex,
             conduits,
             columns: model.resolved_variables().len(),
         })
@@ -283,7 +338,7 @@ impl<'p> LocalLaws<'p> {
     pub fn near(&self, trajectory: &Schedule) -> Result<Linearization, Error> {
         let problem = self.problem;
         let head = self.step_means(&trajectory.head, |n| trajectory.time.node(n))?;
-        let mut rows = Vec::new();
+        let mut rows = self.storage.clone();
         let mut throttled = Vec::new();
         for conduit in &self.conduits {
             let [widest, narrowest] = self.extreme_laws(conduit);
@@ -291,8 +346,8 @@ impl<'p> LocalLaws<'p> {
                 rows.push(self.residual(conduit, &widest, &head).0);
                 continue;
             }
-            for (law, side) in [(widest, -1.), (narrowest, 1.)] {
-                let (residual, sign, most) = self.residual(conduit, &law, &head);
+            for (law, side) in [(&widest, -1.), (&narrowest, 1.)] {
+                let (residual, sign, most) = self.residual(conduit, law, &head);
                 // side σ r + M w ≤ M
                 let mut row = residual.at_most(side * sign);
                 if let Some(w) = conduit.chosen {
@@ -301,12 +356,16 @@ impl<'p> LocalLaws<'p> {
                 }
                 rows.push(row);
             }
+            if let Some(w) = conduit.chosen {
+                rows.extend(self.capacity_at_ends(conduit, w, &narrowest, &head));
+            }
             if conduit.adjustable {
                 let (a, b) = problem.data.topology.tunnel_nodes[conduit.tunnel];
                 let end = |n: usize| {
-                    let (h, mut change) = (head[n][conduit.t], Row::zero());
-                    self.add_head_change(&mut change, 1., n, conduit.t, h);
-                    (h, change)
+                    let (t, mut change) = (conduit.t, Row::zero());
+                    let volume = self.volume.get(n).map(|v| &v[t]);
+                    self.add_head_change(&mut change, 1., n, t, head[n][t], volume);
+                    (head[n][t], change)
                 };
                 throttled.push(Throttled {
                     tunnel: conduit.tunnel,
@@ -364,7 +423,8 @@ impl<'p> LocalLaws<'p> {
             let mut largest = 0.;
             for (n, sign) in [(a, 1.), (b, -1.)] {
                 let (h, reachable) = (head[n][t], self.heads[t][n]);
-                self.add_head_change(&mut change, -sign * by_head, n, t, h);
+                let volume = self.volume.get(n).map(|v| &v[t]);
+                self.add_head_change(&mut change, -sign * by_head, n, t, h, volume);
                 largest += by_head * (reachable.max - h).abs().max((h - reachable.min).abs());
             }
             change.add_change(1., &machine.power, 0.);
@@ -394,7 +454,7 @@ impl<'p> LocalLaws<'p> {
     /// `r(R) = 0` as a row, with `σ` and `M`.
     fn residual(&self, conduit: &Conduit, law: &Law<'_>, head: &[Vec<f64>]) -> (Row, f64, f64) {
         let resistance = law.resistance;
-        let drive = self.drive(conduit, law, head);
+        let drive = self.drive(conduit, law, head, &self.volume, conduit.t);
         let flow = flow_at(resistance, drive.reference);
         let slope = mean_slope(resistance, flow, conduit.reach);
         let mut row = drive.change;
@@ -403,8 +463,55 @@ impl<'p> LocalLaws<'p> {
         (row, drive.reference.signum(), most)
     }
 
-    /// The driving head near the heads `h°`.
-    fn drive(&self, conduit: &Conduit, law: &Law<'_>, head: &[Vec<f64>]) -> Drive {
+    /// The capacity `C` at both ends of a step,
+    ///
+    /// ```text
+    ///   ±D ≤ R C² + M (1 − w)
+    /// ```
+    ///
+    /// with the `law` at the narrowest opening, for tunnels between lakes and
+    /// boundaries. Junctions have no head there.
+    fn capacity_at_ends(
+        &self,
+        conduit: &Conduit,
+        w: VarId,
+        law: &Law<'_>,
+        head: &[Vec<f64>],
+    ) -> Vec<Row> {
+        let (e, t) = (conduit.tunnel, conduit.t);
+        let topology = &self.problem.data.topology;
+        let (a, b) = topology.tunnel_nodes[e];
+        let lakes = self.problem.case().system.reservoirs.len();
+        let junctions = lakes..lakes + topology.junctions.len();
+        if junctions.contains(&a) || junctions.contains(&b) {
+            return Vec::new();
+        }
+        let interval = self.problem.mesh.interval[t];
+        let capacity = self.problem.data.operating.tunnels[e][interval].capacity;
+        let most = law.resistance * capacity * capacity;
+        let limit = |end: usize| {
+            let drive = self.drive(conduit, law, head, &self.vertex, end);
+            [1., -1.].map(|sign| {
+                let mut row = drive.change.clone().at_most(sign);
+                let room = most - sign * drive.reference;
+                let free = (drive.largest - room).max(0.);
+                row.terms.push((w.index(), free));
+                row.upper += room + free;
+                row
+            })
+        };
+        [t, t + 1].into_iter().flat_map(limit).collect()
+    }
+
+    /// The driving head near the heads `h°`, with each lake `n` at `volume[n][at]`.
+    fn drive(
+        &self,
+        conduit: &Conduit,
+        law: &Law<'_>,
+        head: &[Vec<f64>],
+        volume: &[Vec<LinearTerms<'static>>],
+        at: usize,
+    ) -> Drive {
         let (e, t) = (conduit.tunnel, conduit.t);
         let (a, b) = self.problem.data.topology.tunnel_nodes[e];
         let h = [head[a][t], head[b][t]];
@@ -433,7 +540,8 @@ impl<'p> LocalLaws<'p> {
         };
         for (n, slope) in [(a, slopes[0]), (b, slopes[1])] {
             let (h, range) = (head[n][t], self.heads[t][n]);
-            self.add_head_change(&mut drive.change, slope, n, t, h);
+            let volume = volume.get(n).map(|v| &v[at]);
+            self.add_head_change(&mut drive.change, slope, n, t, h, volume);
             drive.largest += slope.abs() * (range.max - h).abs().max((h - range.min).abs());
         }
         drive
@@ -454,16 +562,23 @@ impl<'p> LocalLaws<'p> {
             .collect()
     }
 
-    /// Add `factor (h − h°)` for node `n` in step `t`.
-    fn add_head_change(&self, row: &mut Row, factor: f64, n: usize, t: usize, h: f64) {
+    /// Add `factor (h − h°)` for node `n` in step `t`, a lake at `volume`.
+    fn add_head_change(
+        &self,
+        row: &mut Row,
+        factor: f64,
+        n: usize,
+        t: usize,
+        h: f64,
+        volume: Option<&LinearTerms<'static>>,
+    ) {
         let system = &self.problem.case().system;
-        let (lakes, junctions) = (
-            system.reservoirs.len(),
-            self.problem.data.topology.junctions.len(),
-        );
-        if let Some(lake) = system.reservoirs.get(n) {
-            let (volume, slope) = tangent(&lake.level, h, lake.storage);
-            row.add_change(factor * slope, &self.volume[n][t], volume);
+        let lakes = system.reservoirs.len();
+        let junctions = self.problem.data.topology.junctions.len();
+        if let Some(volume) = volume {
+            let lake = &system.reservoirs[n];
+            let (reference, slope) = tangent(&lake.level, h, lake.storage);
+            row.add_change(factor * slope, volume, reference);
         } else if n < lakes + junctions {
             let column = self.columns + t * junctions + (n - lakes);
             row.terms.push((column, factor));

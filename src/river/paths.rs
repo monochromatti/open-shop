@@ -19,7 +19,6 @@ pub(crate) struct RiverPaths {
     /// Inlet wave before a flow-dependent response projects it to held rates.
     inlet: Vec<Option<RiverWave>>,
     reservoir: Vec<Option<RiverWave>>,
-    pub(crate) longest_delay: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,7 +225,6 @@ pub(super) fn build(
         arrival: routed.into_iter().map(Option::unwrap).collect(),
         inlet,
         reservoir,
-        longest_delay: delay.into_iter().fold(0., f64::max),
     };
     let has_dispersion = system
         .rivers
@@ -395,9 +393,10 @@ impl RiverPaths {
         })
     }
 
-    /// Rows relative to the hydraulic endpoint chord. Bounding each Bernstein
-    /// coefficient bounds the entire storage curve; these are candidate rows
-    /// only, not necessary constraints for bounding the original objective.
+    /// Storage within each step, as changes from the straight line between the
+    /// volumes at its ends. `add` receives the reservoir, the step, the place
+    /// in it from 0 to 1 and the change of every inner Bernstein coefficient.
+    /// The storage curve lies between the least and greatest of them.
     pub(crate) fn storage_control_points(
         &self,
         layout: &HydraulicLayout,

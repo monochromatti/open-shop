@@ -67,7 +67,7 @@ physical validation separately.
 `first_verified`, the time at which a step first produced a schedule that
 passed reconstruction and finer replay, and `elapsed`. Both start after case
 preparation. `report.events` lists each finished step with its elapsed time:
-`WarmStart`, `InitialPlan` (water plan), `Dispatch` and `Refinement`. A step
+`WarmStart`, `Dispatch` and `Refinement`. A step
 without a schedule carries `None`; otherwise a `Trial` gives `verified`,
 objective, iterations and `solver_status`. Use the verified schedule for
 income and the case-wide bound for a numerical gap.
@@ -276,25 +276,24 @@ Invalid inputs, failed solver calls and absence of any finite upper bound
 still return errors. The report times start at the search, after case preparation.
 `timings.first_verified` includes revalidation of an existing plan on a warm
 start and is absent if no plan was verified. `timings.bounding` includes
-model construction and any later bound tightening. `water_planning` measures
-candidate construction and local replay for affine outfall networks.
+model construction and any later bound tightening.
 `reconstruction` and `replay` measure common-grid preparation and verification,
 and `dispatch` measures adaptive continuous recovery including its own checks.
 Several plans are checked and dispatched at once beside the search, so these
 three times are sums over plans and can exceed `timings.elapsed`.
 
 The case-wide bound keeps all operating intervals. It rechecks an existing
-plan on the common grid. For affine outfall networks the cold search first
-looks for water plans with blocks of shared outfall commands. The solver chooses
-these commands without historical targets, then releases the shared-command
-constraints as time permits. Only plans that pass reconstruction and finer
-replay can be used with a bound.
+plan on the common grid. Only plans that pass reconstruction and finer replay
+can be used with a bound.
 
 A bound holds only for the time steps on which it was computed, and a plan can
 need finer steps than the case. Without a plan, the search therefore first finds
 one verified schedule. Its time steps, divided further if its accuracy requires,
 become the common grid for the search and the bound. If a better plan needs finer
-steps still, the search continues from that plan on its steps.
+steps still, the search continues from that plan on its steps. If time runs out
+before these steps have a bound, the report holds the better plan and the bound of
+the earlier steps. `bound.covers(&schedule)` is then false, the reported gap is only
+indicative, and `solve_with_gap` does not accept it.
 
 One search tree decides unit states, listed gate positions and river
 operating states, and dispatches each plan it finds. An existing plan sets

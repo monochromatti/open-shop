@@ -211,10 +211,10 @@ impl OperatingData {
     }
 }
 
-/// Limits on power computed with coarser time steps, so that power on finer
-/// steps obeys `physical`. With `P_fine = P_coarse + δ`, a plan with
-/// `P_coarse = P_max` exceeds the limit by `δ`; impose `P_coarse ≤ P_max − δ`.
-/// A limit never crosses the opposite one, so prescribed power stays put.
+/// Limits on a quantity computed with coarser time steps, so that it obeys
+/// `physical` on finer steps. With `x_fine = x_coarse + δ`, a plan with
+/// `x_coarse = x_max` exceeds the limit by `δ`; impose `x_coarse ≤ x_max − δ`.
+/// A limit never crosses the opposite one, so prescribed values stay put.
 fn move_inward(limits: &mut Bounds, physical: Bounds, coarse: Bounds, fine: Bounds) {
     if fine.max > physical.max {
         let limit = physical.max - (fine.max - coarse.max);
@@ -371,10 +371,11 @@ fn check_prescribed_states(
 
 impl OperatingData {
     /// Limits for a new solve on coarser time steps, after the plan of the last
-    /// one exceeded the `physical` limits on `fine` steps. Discharge and gate
-    /// openings are held over each operating interval, but head depends on the
-    /// time steps, and with it tunnel flow, stored volume, power, the discharges that the efficiency tables admit and the
-    /// power that activated reserves reach. `None` if no limit moves.
+    /// one exceeded the `physical` limits on `fine` steps. Discharge is held
+    /// over each operating interval, but storage, tunnel flow and head depend
+    /// on the time steps, and with them power, the discharges that the efficiency
+    /// tables admit and the power that activated reserves reach. `None` if no
+    /// limit moves.
     pub fn restricted(
         &self,
         physical: &Self,
@@ -383,6 +384,41 @@ impl OperatingData {
     ) -> Option<Self> {
         let mut out = self.clone();
         let mut moved = false;
+        let mut inward = |limits: &mut Bounds, physical, coarse, fine| {
+            let before = *limits;
+            move_inward(limits, physical, coarse, fine);
+            moved |= before != *limits;
+        };
+        for (r, lake) in out.reservoirs.iter_mut().enumerate() {
+            let physical = &physical.reservoirs[r];
+            let at = |ranges: &OperatingRanges, j: usize| {
+                let volume = ranges.storage[r][j];
+                Bounds::new(volume, volume)
+            };
+            for (j, limits) in lake.storage.iter_mut().enumerate() {
+                inward(limits, physical.storage[j], at(coarse, j), at(fine, j));
+            }
+            for (t, limits) in lake.interval_storage.iter_mut().enumerate() {
+                let (coarse, fine) = (coarse.interval_storage[r][t], fine.interval_storage[r][t]);
+                inward(limits, physical.interval_storage[t], coarse, fine);
+            }
+        }
+        for (j, row) in out.junctions.iter_mut().enumerate() {
+            for (t, limits) in row.iter_mut().enumerate() {
+                let (coarse, fine) = (coarse.junction_head[j][t], fine.junction_head[j][t]);
+                inward(limits, physical.junctions[j][t], coarse, fine);
+            }
+        }
+        for (e, row) in out.tunnels.iter_mut().enumerate() {
+            for (t, interval) in row.iter_mut().enumerate() {
+                let either_way = |capacity: f64| Bounds::new(-capacity, capacity);
+                let mut limits = either_way(interval.capacity);
+                let physical = either_way(physical.tunnels[e][t].capacity);
+                let (coarse, fine) = (coarse.tunnel_flow[e][t], fine.tunnel_flow[e][t]);
+                inward(&mut limits, physical, coarse, fine);
+                interval.capacity = limits.max.min(-limits.min);
+            }
+        }
         for (g, row) in out.units.iter_mut().enumerate() {
             for (t, limits) in row.iter_mut().enumerate() {
                 let before = (limits.power, limits.flow, limits.reserve_margin);
@@ -409,34 +445,6 @@ impl OperatingData {
                 let (coarse_power, fine_power) = (coarse.plant_power[i][t], fine.plant_power[i][t]);
                 move_inward(&mut limits.power, power, coarse_power, fine_power);
                 moved |= before != limits.power;
-            }
-        }
-        for (e, row) in out.tunnels.iter_mut().enumerate() {
-            for (t, limits) in row.iter_mut().enumerate() {
-                let mut flow = Bounds::new(0., limits.capacity);
-                let capacity = Bounds::new(0., physical.tunnels[e][t].capacity);
-                let (coarse, fine) = (coarse.tunnel_flow[e][t], fine.tunnel_flow[e][t]);
-                move_inward(&mut flow, capacity, coarse, fine);
-                moved |= flow.max != limits.capacity;
-                limits.capacity = flow.max;
-            }
-        }
-        for (r, limits) in out.reservoirs.iter_mut().enumerate() {
-            let physical = &physical.reservoirs[r];
-            for t in 0..limits.interval_storage.len() {
-                let (coarse, fine) = (coarse.storage[r][t], fine.storage[r][t]);
-                for (limit, physical, k) in [
-                    (
-                        &mut limits.interval_storage[t],
-                        physical.interval_storage[t],
-                        0,
-                    ),
-                    (&mut limits.storage[t + 1], physical.storage[t + 1], 1),
-                ] {
-                    let before = *limit;
-                    move_inward(limit, physical, coarse[k], fine[k]);
-                    moved |= before != *limit;
-                }
             }
         }
         moved.then_some(out)

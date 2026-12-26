@@ -2,6 +2,7 @@
 //! executable because linking the native solvers for each file is slow.
 
 mod boundary_levels;
+mod finer_steps;
 mod flow_costs;
 mod flow_limits;
 mod gate_interlocks;

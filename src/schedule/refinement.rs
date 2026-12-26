@@ -543,7 +543,7 @@ impl PreparedProblem<'_> {
         }
     }
 
-    /// Resolve the time discretization of a supplied water plan before using
+    /// Resolve the time discretization of a supplied schedule before using
     /// it to initialize the nonlinear optimization. No control is adjusted.
     pub(crate) fn resolve_controls(
         &self,

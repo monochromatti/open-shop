@@ -42,7 +42,7 @@
 //!   Q ≤ α H_s + β H_r + γ − (1 − w) m.
 //! ```
 
-use super::cuts::Row;
+use super::cuts::Cut;
 use crate::Bounds;
 use crate::hydraulics::passage::{PassageLaw, PreparedPassage};
 use crate::numerics::accuracy::PHYSICAL;
@@ -120,7 +120,7 @@ impl PassageStep {
     }
 
     /// Planes that are close in the middle and at the ends of the levels.
-    pub fn initial(&self, scale: f64) -> Vec<Row> {
+    pub fn initial(&self, scale: f64) -> Vec<Cut> {
         let (wide, narrow) = self.laws();
         let middle = |b: Bounds| (b.min + b.max) / 2.;
         let mut rows = Vec::new();
@@ -146,7 +146,7 @@ impl PassageStep {
 
     /// The planes that a point of the master exceeds by more than `tolerance`,
     /// in m³/s. `scale` is the unit of the flow column.
-    pub fn violated(&self, x: impl Fn(VarId) -> f64, scale: f64, tolerance: f64) -> Vec<Row> {
+    pub fn violated(&self, x: impl Fn(VarId) -> f64, scale: f64, tolerance: f64) -> Vec<Cut> {
         let share = self.chosen.map_or(1., &x);
         if share < PHYSICAL {
             return vec![];
@@ -181,7 +181,7 @@ impl PassageStep {
         (supplying, receiving): (&End, &End),
         sign: f64,
         scale: f64,
-    ) -> Row {
+    ) -> Cut {
         let mut terms = vec![(self.flow, sign)];
         let mut upper = plane.constant;
         for (slope, form, datum) in [
@@ -207,7 +207,7 @@ impl PassageStep {
             }
             same
         });
-        Row {
+        Cut {
             terms,
             upper: upper / scale,
         }

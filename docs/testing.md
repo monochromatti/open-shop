@@ -20,8 +20,8 @@ nix develop .#data -c python3 scripts/fuzz.py \
 ```
 
 The default inputs are the bundled cascades with pressure loops, delayed
-rivers, split and merge connections, and a small forebay. Pass `--input`
-once per case to include other networks, pumping schedules, reserve groups,
+rivers, split and merge connections, and, in the tabulated one, a small
+forebay. Pass `--input` once per case to include other networks, pumping schedules, reserve groups,
 or an imported Tokke–Vinje case. The output directory must be outside the
 repository and new or empty. Each seed retains exact JSON inputs, the
 reference and short-budget schedules when available, and process diagnostics.
@@ -53,12 +53,21 @@ python3 scripts/benchmark.py /tmp/baseline/schedule /tmp/candidate/schedule \
   --input /tmp/tokke/tokke_vinje_168h.json > /tmp/comparison.jsonl
 ```
 
-The script generates hourly 24, 168 and 336 hour cases from the bundled
-cascade, with two daily price harmonics and constant inflows of 9 and 6 m³/s.
-One case retains the five fixed delays. The other replaces each delay by
-a uniform distribution of the same mean. Both retain the original 1,000 m³
-forebay and release histories. These cases differ from the unpublished
-synthetic fixtures in [issue 101](https://github.com/monochromatti/open-shop/issues/101).
+The script generates hourly 24, 168 and 336 hour cases from
+[`scripts/watercourses.py`](../scripts/watercourses.py), with two daily price
+harmonics and constant inflows:
+
+| Name | Watercourse |
+| --- | --- |
+| `fixed` | The bundled cascade: two lakes, five fixed river delays, a 200,000 m³ forebay with a spillway |
+| `distributed` | The same, each delay spread uniformly with the same mean |
+| `small-forebay`, `small-forebay-distributed` | The same two with a 1,000 m³ forebay, no spillway and nearly worthless stored water. A stress test: units can hardly start or stop |
+| `joined-lakes` | Two lakes joined by an open tunnel, two units |
+| `shared-tunnel` | One lake and four units behind one headrace tunnel |
+| `river-lakes` | Three lakes in series, joined by delayed rivers, four units |
+| `adjustable-gates` | Two lakes feeding two units through continuously adjustable gates |
+
+Pass `--watercourse NAME`, repeated as needed, to run only some of them.
 The script also accepts other JSON inputs. Pass an empty `--hours` list to run
 only the supplied files.
 

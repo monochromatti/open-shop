@@ -48,20 +48,25 @@ pub(crate) struct OperatingPoints {
     cuts: Arc<[Vec<f64>]>,
 }
 
-/// Quantities that depend on head while discharge is held, over the operating
-/// points of each operating interval. Without a running unit, a range of power
-/// is empty: its least value exceeds its largest.
+/// Quantities that depend on the time steps while discharge is held: storage,
+/// tunnel flow and head, and what depends on head. Ranges are over each operating
+/// interval. Without a running unit, a range of power is empty: its least value
+/// exceeds its largest.
 pub(crate) struct OperatingRanges {
+    /// Storage of each reservoir at the operating times, m³.
+    pub storage: Vec<Vec<f64>>,
+    /// Storage of each reservoir over each interval with its ends, m³.
+    pub interval_storage: Vec<Vec<Bounds>>,
+    /// Flow of each tunnel, m³/s.
+    pub tunnel_flow: Vec<Vec<Bounds>>,
+    /// Head of each junction, m.
+    pub junction_head: Vec<Vec<Bounds>>,
     /// Power of each unit, MW.
     pub unit_power: Vec<Vec<Bounds>>,
     /// Discharges that the efficiency table admits at every head, m³/s.
     pub unit_flow: Vec<Vec<Bounds>>,
     /// Power of each plant, MW.
     pub plant_power: Vec<Vec<Bounds>>,
-    /// Magnitude of each tunnel's flow, m³/s, from zero to its largest.
-    pub tunnel_flow: Vec<Vec<Bounds>>,
-    /// Volume of each reservoir during an interval and at its end, m³.
-    pub storage: Vec<Vec<[Bounds; 2]>>,
     /// Power that activated reserve lacks, by unit, MW upward and downward.
     pub reserve_shortfall: Vec<Vec<[f64; 2]>>,
 }
@@ -253,6 +258,14 @@ impl OperatingPoint {
             })
             .collect();
         Ok((state, power))
+    }
+
+    /// Whether the point lies within a step over which dispersed arrivals bend
+    /// the storage path. Its extremes then move with the flows, while those of
+    /// a straight path stay at the vertices that the balance already limits.
+    fn on_curved_storage(&self, p: &PreparedProblem<'_>, r: usize) -> bool {
+        let fraction = self.storage[r].1;
+        p.routing.has_dispersion && fraction > 0. && fraction < 1.
     }
 
     fn volume(&self, r: usize, storage: &[f64], columns: &[f64]) -> f64 {
@@ -543,12 +556,21 @@ impl OperatingPoints {
         let units = &p.case().system.units;
         let empty = Bounds::new(f64::INFINITY, f64::NEG_INFINITY);
         let unbounded = Bounds::new(f64::NEG_INFINITY, f64::INFINITY);
+        let lakes = 0..p.case().system.reservoirs.len();
         let mut ranges = OperatingRanges {
+            storage: lakes
+                .clone()
+                .map(|r| {
+                    let vertices = &p.layout.node(r).vertices;
+                    vertices.iter().map(|&t| schedule.storage[r][t]).collect()
+                })
+                .collect(),
+            interval_storage: vec![vec![empty; intervals]; lakes.len()],
+            tunnel_flow: vec![vec![empty; intervals]; topology.tunnel_nodes.len()],
+            junction_head: vec![vec![empty; intervals]; topology.junctions.len()],
             unit_power: vec![vec![empty; intervals]; units.len()],
             unit_flow: vec![vec![unbounded; intervals]; units.len()],
             plant_power: vec![vec![empty; intervals]; topology.plant_units.len()],
-            tunnel_flow: vec![vec![Bounds::new(0., 0.); intervals]; schedule.tunnel_flow.len()],
-            storage: vec![vec![[empty; 2]; intervals]; schedule.storage.len()],
             reserve_shortfall: p
                 .data
                 .reserves
@@ -559,25 +581,69 @@ impl OperatingPoints {
             range.min = range.min.min(value);
             range.max = range.max.max(value);
         };
-        for (e, row) in ranges.tunnel_flow.iter_mut().enumerate() {
-            let flows = schedule.tunnel_flow[e].iter();
-            for (&t, q) in p.layout.tunnel(e).interval.iter().zip(flows) {
-                include(&mut row[t], q.abs());
+        let nr = lakes.len();
+        for (e, flow) in schedule.tunnel_flow.iter().enumerate() {
+            for (&q, &t) in flow.iter().zip(&p.layout.tunnel(e).interval) {
+                include(&mut ranges.tunnel_flow[e][t], q);
             }
         }
-        for (r, row) in ranges.storage.iter_mut().enumerate() {
-            let volumes = schedule.storage[r].windows(2);
-            for (&t, ends) in p.layout.node(r).interval.iter().zip(volumes) {
-                let [during, end] = &mut row[t];
-                include(during, ends[0]);
-                include(during, ends[1]);
-                // The last step of the interval decides.
-                *end = Bounds::new(ends[1], ends[1]);
+        for (j, row) in ranges.junction_head.iter_mut().enumerate() {
+            for (&h, &t) in schedule.head[nr + j]
+                .iter()
+                .zip(&p.layout.node(nr + j).interval)
+            {
+                include(&mut row[t], h);
+            }
+        }
+        for r in lakes {
+            let volume = &schedule.storage[r];
+            for (t, path) in p.routing.storage_shape[r].iter().enumerate() {
+                let range = &mut ranges.interval_storage[r][p.layout.node(r).interval[t]];
+                include(range, volume[t]);
+                include(range, volume[t + 1]);
+                for (f, correction) in path {
+                    let line = (1. - f) * volume[t] + f * volume[t + 1];
+                    include(range, line + correction.value(&columns));
+                }
+            }
+        }
+        // Discharges that a unit's efficiency table admits at a head.
+        let admit = |flow: &mut Bounds, g: usize, head: f64| {
+            if units[g].pump_characteristic.is_none()
+                && let crate::Efficiency::Table(table) = &units[g].efficiency
+            {
+                flow.min = flow.min.max(table.envelope_data(head, false).value);
+                flow.max = flow.max.min(table.envelope_data(head, true).value);
+            }
+        };
+        // Limits hold for the means over the hydraulic steps, and at every
+        // instant.
+        for (i, members) in topology.plant_units.iter().enumerate() {
+            for (s, &t) in p.layout.plant(i).interval.iter().enumerate() {
+                let running = |g: &&usize| controls.commitment[**g][t];
+                for &g in members.iter().filter(running) {
+                    include(&mut ranges.unit_power[g][t], schedule.unit_power[g][s]);
+                    admit(&mut ranges.unit_flow[g][t], g, schedule.unit_head[g][s]);
+                }
+                if members.iter().any(|g| running(&g)) {
+                    include(&mut ranges.plant_power[i][t], schedule.plant_power[i][s]);
+                }
             }
         }
         for point in &full.points {
             let t = p.mesh.interval[point.interval];
             let (state, power) = point.evaluate(p, &pressure, &controls, schedule, &columns)?;
+            let solved = |node: usize| point.groups[p.layout.component(node)];
+            for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
+                if solved(a.min(b)) {
+                    include(&mut ranges.tunnel_flow[e][t], state.tunnel_flow[e]);
+                }
+            }
+            for (j, row) in ranges.junction_head.iter_mut().enumerate() {
+                if solved(nr + j) {
+                    include(&mut row[t], state.head[nr + j]);
+                }
+            }
             for (i, members) in topology.plant_units.iter().enumerate() {
                 let running = |g: &&usize| controls.commitment[**g][t];
                 if !point.plants[i] || !members.iter().any(|g| running(&g)) {
@@ -585,15 +651,8 @@ impl OperatingPoints {
                 }
                 for &g in members.iter().filter(running) {
                     include(&mut ranges.unit_power[g][t], power[g]);
-                    if units[g].pump_characteristic.is_none()
-                        && let crate::Efficiency::Table(table) = &units[g].efficiency
-                    {
-                        let h =
-                            crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow);
-                        let flow = &mut ranges.unit_flow[g][t];
-                        flow.min = flow.min.max(table.envelope_data(h, false).value);
-                        flow.max = flow.max.min(table.envelope_data(h, true).value);
-                    }
+                    let h = crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow);
+                    admit(&mut ranges.unit_flow[g][t], g, h);
                 }
                 let total = members.iter().map(|&g| power[g]).sum();
                 include(&mut ranges.plant_power[i][t], total);
@@ -1033,6 +1092,13 @@ impl OperatingPoints {
                 if !node_active(point, r) {
                     continue;
                 }
+                if point.on_curved_storage(p, r) {
+                    let bounds = p.data.operating.reservoirs[r].interval_storage[operating_t];
+                    let range = reservoir.storage.max - reservoir.storage.min;
+                    let share = (fixed_volume(r) - reservoir.storage.min) / range;
+                    constraint!(m, share >= (bounds.min - reservoir.storage.min) / range);
+                    constraint!(m, share <= (bounds.max - reservoir.storage.min) / range);
+                }
                 let lo = reservoir.level.trial_level(reservoir.storage.min);
                 let hi = reservoir.level.trial_level(reservoir.storage.max);
                 if reservoir_vertex(point, r) == Some(0) {
@@ -1419,6 +1485,15 @@ impl OperatingPoints {
             let t = point.interval;
             let operating_t = p.mesh.interval[t];
             let (state, power) = point.evaluate(p, &pressure, &controls, schedule, columns)?;
+            for (r, reservoir) in s.reservoirs.iter().enumerate() {
+                if point.groups[p.layout.component(r)] && point.on_curved_storage(p, r) {
+                    let limits = p.data.operating.reservoirs[r].interval_storage[operating_t];
+                    excess = excess.max(limits.excess(
+                        point.volume(r, &schedule.storage[r], columns),
+                        (reservoir.storage.max - reservoir.storage.min).max(1.),
+                    ));
+                }
+            }
             for (g, u) in s.units.iter().enumerate() {
                 if !point.plants[p.data.topology.unit_plants[g]] {
                     continue;

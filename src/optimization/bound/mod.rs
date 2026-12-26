@@ -18,6 +18,7 @@
 //!                 plan by nonlinear dispatch                     (search.rs);
 //!                 completion.rs finds first plans near the relaxation,
 //!                 with the tunnel laws near a simulation        (linearized.rs)
+//!                 and what contradictions teach                 (decisions.rs)
 //! 4. bound only   without dispatch, add pressure envelopes and the coupled
 //!                 hydraulics (hydraulics.rs) and let SCIP branch spatially
 //!                 on the resulting MINLP
@@ -29,6 +30,7 @@
 mod completion;
 mod curves;
 mod cuts;
+mod decisions;
 mod dispatcher;
 mod dual;
 mod energy;
@@ -38,6 +40,8 @@ mod linearized;
 mod master;
 mod model;
 mod passages;
+mod program;
+mod ranges;
 mod relaxation;
 mod search;
 mod spill;
@@ -48,7 +52,7 @@ pub(crate) use master::Candidate;
 
 pub(crate) use relaxation::StorageDomains;
 
-use crate::{Error, Schedule};
+use crate::{Error, Schedule, numerics::accuracy::INCOME};
 use serde::{Deserialize, Serialize};
 
 /// A cold search needs a complete set of control decisions. A bound-only
@@ -106,6 +110,7 @@ pub enum BoundScope {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObjectiveBound {
     pub scope: BoundScope,
+    /// Time steps of the model that was bounded, in hours.
     pub hydraulic_grid: Vec<f64>,
     pub transport_substeps: usize,
     pub feasible_value: f64,
@@ -119,7 +124,9 @@ pub struct ObjectiveBound {
     pub relative_gap: f64,
 }
 
-/// A verified dispatch and an enclosing numerical bound at the same resolution.
+/// The best verified schedule and a numerical upper bound. The bound can be for
+/// coarser time steps if time ran out before the steps of the schedule had one.
+/// See [`ObjectiveBound::covers`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BoundedSchedule {
     pub schedule: Schedule,
@@ -132,23 +139,36 @@ pub(crate) struct Relaxation {
 }
 
 impl ObjectiveBound {
+    /// Whether the bound was computed on the time steps of `schedule`.
+    pub fn covers(&self, schedule: &Schedule) -> bool {
+        self.hydraulic_grid == schedule.grid
+            && self.transport_substeps == schedule.transport_substeps
+    }
+
+    /// Compare `schedule` with the bound of `model`. Replay accepts limits
+    /// exceeded by `PHYSICAL`, so a verified income can pass the bound for
+    /// exact limits by `INCOME`. A larger excess means an invalid bound.
     pub(crate) fn new(
+        model: &crate::PreparedProblem,
         schedule: &Schedule,
         scope: BoundScope,
         relaxation: &Relaxation,
     ) -> Result<Self, Error> {
-        let upper_bound = relaxation.upper_bound;
         let feasible_value = schedule.objective;
-        if !feasible_value.is_finite() || !upper_bound.is_finite() || upper_bound < feasible_value {
+        let accuracy = INCOME * (1e-3 * model.income_unit() + relaxation.upper_bound.abs());
+        let excess = feasible_value - relaxation.upper_bound;
+        if !excess.is_finite() || excess > accuracy {
             return Err(Error::Numerical(format!(
-                "the numerical upper bound {upper_bound} is below the reconstructed objective {feasible_value}"
+                "the numerical upper bound {} is below the reconstructed objective {feasible_value}",
+                relaxation.upper_bound
             )));
         }
+        let upper_bound = relaxation.upper_bound.max(feasible_value);
         let absolute_gap = upper_bound - feasible_value;
         Ok(Self {
             scope,
-            hydraulic_grid: schedule.grid.clone(),
-            transport_substeps: schedule.transport_substeps,
+            hydraulic_grid: model.mesh.grid.to_vec(),
+            transport_substeps: model.routing.transport_substeps,
             feasible_value,
             upper_bound,
             coupled_upper_bound: relaxation.coupled_upper_bound,

@@ -890,10 +890,11 @@ impl<'m> Network<'_, 'm> {
             columns: self.columns,
             power: &problem.mesh.means(self.power, self.zero)?,
             storage: volumes,
-            level: Some(target_levels),
+            level: target_levels,
             on: self.unit_on,
             plant_on: self.plant_on,
             zero: self.zero,
+            bounded: true,
         };
         let cost = problem.limits.constrain(model, &limits, None)?;
         Ok((river_cost + cost, on))

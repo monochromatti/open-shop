@@ -58,18 +58,17 @@ impl PreparedProblem<'_> {
         } else {
             Purpose::Optimum
         };
-        let physical = match self.reconstruct_before(controls, deadline) {
-            Ok(s) => s,
+        let (refined, physical) = match self.reconstruct_before(controls, deadline) {
+            Ok(s) => (None, s),
             Err(Error::HydraulicStep { .. }) => {
-                self.reconstruct_refining(
+                let grids = self.layout.schedule_time(&self.data.topology);
+                let (finer, s) = self.reconstruct_refining(
                     controls,
-                    self.layout
-                        .schedule_time(&self.data.topology)
-                        .component_grids(),
+                    grids.component_grids(),
                     self.routing.transport_substeps,
                     deadline,
-                )?
-                .1
+                )?;
+                (Some(finer), s)
             }
             // Commands of a relaxation need not have a physical state.
             Err(error)
@@ -81,9 +80,9 @@ impl PreparedProblem<'_> {
             Err(error) => return Err(error),
         };
         // If replay exposes a limit violation, let dispatch change the flows.
-        // Repeatedly subdividing a fixed water plan cannot repair an excursion.
+        // Repeatedly subdividing its time steps cannot repair an excursion.
         let mut physical = if physical.validation.feasible {
-            self.integrate_controls(
+            refined.as_ref().unwrap_or(self).integrate_controls(
                 physical,
                 controls,
                 &options.time_accuracy,
@@ -223,8 +222,6 @@ impl PreparedProblem<'_> {
         let mut warm = None;
         let mut last = None;
         let mut best_feasible: Option<Schedule> = None;
-        let mut started_verified = false;
-        let mut started_lowest = false;
         let mut remaining = gain;
         loop {
             let mut budget = options.clone();
@@ -257,62 +254,15 @@ impl PreparedProblem<'_> {
             if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
                 return Ok(best_feasible.unwrap_or(result));
             }
-            // No small change of this water plan reduces its excess, and more
-            // observations only add limits. Approach the limits from the other
-            // side once.
-            if result.solver_status == Some(nlp::SolverStatus::LocalInfeasibility)
-                && best_feasible.is_none()
-                && !started_lowest
-            {
-                started_lowest = true;
-                if let Some(lowest) = self.lowest_discharge(&result, &controls, deadline)? {
-                    warm = Some(lowest);
-                    remaining = gain;
-                    last = Some(result);
-                    continue;
-                }
-            }
-            if let Some(refined) = points.with_violations(self, &result, deadline)? {
-                // The new observations add limits to a plan that has its income.
-                // Only return to them.
-                points = refined;
-                warm = Some(StartingPoint::from_schedule(self, &result)?);
-                remaining = f64::INFINITY;
-                started_verified = false;
-            } else if let Some(verified) = best_feasible.as_ref().filter(|_| !started_verified) {
-                // No crossing is missing: the solve failed to restore the
-                // observed limits from a violating start. A verified schedule
-                // obeys them at every crossing, so start from it instead.
-                warm = Some(StartingPoint::from_schedule(self, verified)?);
-                remaining = gain;
-                started_verified = true;
-            } else {
+            let Some(refined) = points.with_violations(self, &result, deadline)? else {
                 return Ok(best_feasible.unwrap_or(result));
-            }
+            };
+            // The new observations add limits to a plan that has its income.
+            // Only return to them.
+            points = refined;
+            warm = Some(StartingPoint::from_schedule(self, &result)?);
+            remaining = f64::INFINITY;
             last = Some(result);
-        }
-    }
-
-    /// The water plan of `schedule` with every running unit at its lowest
-    /// discharge, where all upper limits on flow and power are slack.
-    fn lowest_discharge(
-        &self,
-        schedule: &Schedule,
-        plan: &DiscreteControls,
-        deadline: Deadline,
-    ) -> Result<Option<StartingPoint>, Error> {
-        let mut controls = schedule.controls()?;
-        for (g, row) in controls.unit_flow.iter_mut().enumerate() {
-            for (t, q) in row.iter_mut().enumerate() {
-                if plan.unit_on[g][t] {
-                    *q = self.data.operating.units[g][t].flow.min;
-                }
-            }
-        }
-        match self.reconstruct_before(&controls, deadline) {
-            Ok(physical) => StartingPoint::from_schedule(self, &physical).map(Some),
-            Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => Ok(None),
-            Err(error) => Err(error),
         }
     }
 
@@ -370,10 +320,11 @@ impl PreparedProblem<'_> {
 /// Repeated solves for one set of fixed decisions:
 ///
 /// ```text
-///   restore   find a schedule that keeps the limits, on the present steps
+///   approach  find a schedule that keeps the limits, on the present steps
 ///   check     replay it on finer steps
 ///   improve   accepted: raise its income and check again
-///   refine    rejected: divide steps or move limits inward, then restore
+///   refine    rejected: divide steps, or move limits inward, and approach them
+///             again (`Goal`)
 /// ```
 struct Improvement<'a, 'c> {
     case: &'a PreparedProblem<'c>,
@@ -384,7 +335,7 @@ struct Improvement<'a, 'c> {
     started: Instant,
     /// The case on the present steps, unless they are its own.
     steps: Option<PreparedProblem<'c>>,
-    /// Machine limits moved inward by the excess that finer steps showed, and
+    /// Limits moved inward by the excess that finer steps showed, and
     /// the present steps with them. Solves use these limits; the check on
     /// finer steps uses the physical ones.
     limits: Option<OperatingData>,
@@ -394,6 +345,15 @@ struct Improvement<'a, 'c> {
     /// Share of income that the last solve may have left.
     accuracy: f64,
     best: Option<Schedule>,
+}
+
+/// What a solve is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Goal {
+    /// Keep the limits after the smallest change.
+    Limits,
+    /// Raise income as well.
+    Income,
 }
 
 /// What a replay on finer steps says about a schedule.
@@ -431,10 +391,12 @@ impl Improvement<'_, '_> {
         start: Option<&StartingPoint>,
         found: &mut dyn FnMut(&Schedule),
     ) -> Result<Schedule, Error> {
+        // A start within the limits is taken as it is, so whether this raised
+        // income is unknown.
         let mut result = self
-            .restore(start, self.accuracy)?
+            .approach(start, Goal::Income)?
             .ok_or(Error::TimeLimit)?;
-        let mut restored = true;
+        let mut goal = Goal::Limits;
         loop {
             // Step differences estimate discretization error only after the
             // algebraic water and pressure equations have been solved. A
@@ -445,20 +407,24 @@ impl Improvement<'_, '_> {
             {
                 return Ok(self.best.take().unwrap_or(result));
             }
-            let next = if !result.validation.feasible && !restored && !self.out_of_time() {
-                // Restore the improved water plan with its current crossing
-                // observations before accepting or discarding its revenue.
-                StartingPoint::from_schedule(self.problem(), &result)?
+            let failed = !result.validation.feasible && goal == Goal::Income;
+            let next;
+            (next, goal) = if failed && !self.out_of_time() {
+                // Return the improved schedule to the limits, with its current
+                // crossing observations, before accepting or discarding its
+                // income.
+                let point = StartingPoint::from_schedule(self.problem(), &result)?;
+                (point, Goal::Limits)
             } else {
                 let check = self.check(&mut result)?;
                 if matches!(check, Check::Accepted) {
-                    let settled = self.accept(&result, restored);
+                    let settled = self.accept(&result, goal);
                     found(&result);
                     if settled || self.out_of_time() {
                         return Ok(self.best.take().unwrap());
                     }
                     result = self.improve(&result)?;
-                    restored = false;
+                    goal = Goal::Income;
                     self.deadline.check()?;
                     continue;
                 }
@@ -477,19 +443,21 @@ impl Improvement<'_, '_> {
                 next
             };
             self.deadline.check()?;
-            // The steps or limits changed, not the plan. Only return to them,
-            // so that the steps can settle.
-            let Some(schedule) = self.restore(Some(&next), f64::INFINITY)? else {
+            let Some(schedule) = self.approach(Some(&next), goal)? else {
                 return Ok(self.best.take().unwrap_or(result));
             };
-            (result, restored) = (schedule, true);
+            result = schedule;
         }
     }
 
     /// A schedule with the fixed decisions near `start`: its reconstruction if
-    /// that keeps the limits, else a solve that may leave the share `gain` of
-    /// income. `None` without time for either.
-    fn restore(&self, start: Option<&StartingPoint>, gain: f64) -> Result<Option<Schedule>, Error> {
+    /// that keeps the limits, else a solve for `goal`. `None` without time for
+    /// either.
+    fn approach(
+        &self,
+        start: Option<&StartingPoint>,
+        goal: Goal,
+    ) -> Result<Option<Schedule>, Error> {
         if self.out_of_time() {
             return Ok(None);
         }
@@ -516,7 +484,7 @@ impl Improvement<'_, '_> {
         if feasible || self.out_of_time() {
             return Ok(physical);
         }
-        self.solve(projected.as_ref().or(start), self.remaining(), gain)
+        self.solve(projected.as_ref().or(start), self.remaining(), goal)
             .map(Some)
     }
 
@@ -524,15 +492,34 @@ impl Improvement<'_, '_> {
         &self,
         start: Option<&StartingPoint>,
         time_limit: f64,
-        gain: f64,
+        goal: Goal,
     ) -> Result<Schedule, Error> {
+        // Share of income that the solve may leave.
+        let gain = match goal {
+            Goal::Limits => f64::INFINITY,
+            Goal::Income => self.accuracy,
+        };
         let budget = SolveOptions {
             time_limit,
             ..self.options.clone()
         };
         let controls = self.controls.clone();
-        self.problem()
-            .dispatch_on_grid(controls, start, &budget, gain, self.deadline)
+        let solved =
+            self.problem()
+                .dispatch_on_grid(controls, start, &budget, gain, self.deadline)?;
+        if solved.validation.feasible || self.limits.is_none() {
+            return Ok(solved);
+        }
+        // Limits moved inward only guide the solve. The physical ones judge it.
+        match (self.physics()).reconstruct_before(&solved.controls()?, self.deadline) {
+            Ok(schedule) => Ok(Schedule {
+                solver_status: solved.solver_status,
+                iterations: solved.iterations,
+                ..schedule
+            }),
+            Err(error) if error.failed_replay() => Ok(solved),
+            Err(error) => Err(error),
+        }
     }
 
     /// Replay on finer steps, with the physical limits.
@@ -544,11 +531,6 @@ impl Improvement<'_, '_> {
         {
             Ok((fine, error, refinement)) => {
                 let converged = error.converged();
-                if converged && fine.validation.feasible && !result.validation.feasible {
-                    // Limits moved inward guide the solver. The physical ones
-                    // decide.
-                    self.release(result)?;
-                }
                 result.time_error = Some(error);
                 let feasible = [result.validation.feasible, fine.validation.feasible];
                 Ok(match (converged, feasible) {
@@ -568,28 +550,9 @@ impl Improvement<'_, '_> {
         }
     }
 
-    /// Judge a schedule that misses limits moved inward by the physical ones.
-    fn release(&self, result: &mut Schedule) -> Result<(), Error> {
-        if self.restricted.is_none() {
-            return Ok(());
-        }
-        let controls = result.controls()?;
-        match self.physics().reconstruct_before(&controls, self.deadline) {
-            Ok(physical) if physical.validation.feasible => {
-                let (status, iterations) = (result.solver_status, result.iterations);
-                *result = physical;
-                (result.solver_status, result.iterations) = (status, iterations);
-                Ok(())
-            }
-            Ok(_) => Ok(()),
-            Err(error) if error.failed_attempt() || matches!(error, Error::Input(_)) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Keep an accepted schedule if it is the best. Returns whether more
     /// accurate solves have nothing to add.
-    fn accept(&mut self, result: &Schedule, restored: bool) -> bool {
+    fn accept(&mut self, result: &Schedule, goal: Goal) -> bool {
         // Value a plan first as accurately as time steps must be, then to the
         // error that finer steps showed. Plans cannot be told apart below that
         // error.
@@ -606,7 +569,7 @@ impl Improvement<'_, '_> {
         // A repair costs income, so its result is not as accurate as the solve
         // before it. Repeat both while that raises income.
         let settled = result.solver_status == Some(nlp::SolverStatus::Optimal)
-            || if restored {
+            || if goal == Goal::Limits {
                 gain <= accuracy.max(INCOME) * income
             } else {
                 self.accuracy <= 2. * accuracy
@@ -624,12 +587,16 @@ impl Improvement<'_, '_> {
     /// that these expose.
     fn improve(&self, result: &Schedule) -> Result<Schedule, Error> {
         let point = StartingPoint::from_schedule(self.problem(), result)?;
-        self.solve(Some(&point), self.remaining() / 2., self.accuracy)
+        self.solve(Some(&point), self.remaining() / 2., Goal::Income)
     }
 
-    /// Change the steps or limits that a check rejected and return the point to
-    /// go on from. `None` if there is nothing left to change.
-    fn refine(&mut self, result: &Schedule, check: Check) -> Result<Option<StartingPoint>, Error> {
+    /// Change the steps or limits that a check rejected. Returns the point to
+    /// go on from and what for. `None` if there is nothing left to change.
+    fn refine(
+        &mut self,
+        result: &Schedule,
+        check: Check,
+    ) -> Result<Option<(StartingPoint, Goal)>, Error> {
         let (fine, component) = match check {
             Check::Refine(fine) => (Some(*fine), None),
             Check::Failed(component) => (None, component),
@@ -641,7 +608,7 @@ impl Improvement<'_, '_> {
             .as_ref()
             .map_or(f64::INFINITY, |(fine, _)| fine.validation.operating_limits);
         let resolved = fine.as_ref().is_some_and(|(_, r)| r.resolved());
-        // Where the steps resolve the water plan and only its limits remain
+        // Where the steps resolve the flows and only the limits remain
         // exceeded, moving them inward suffices while that works.
         let limits_only = resolved && excess <= self.excess / 2.;
         self.excess = excess;
@@ -684,6 +651,14 @@ impl Improvement<'_, '_> {
             .map(|limits| steps.with_limits(limits, self.deadline))
             .transpose()?;
         self.steps = Some(steps);
-        Ok(Some(point))
+        // Only return to the limits after a change of steps, so that the steps
+        // can settle. Limits alone move so little that an improved schedule can
+        // keep its income, so solve for it again.
+        let goal = if same_steps && self.best.is_some() {
+            Goal::Income
+        } else {
+            Goal::Limits
+        };
+        Ok(Some((point, goal)))
     }
 }

@@ -3,16 +3,17 @@
 //! messages with the tree.
 
 use super::{
-    completion::complete,
-    dual::Program,
+    completion::Completion,
     linearized::Linearization,
     master::{Candidate, CommandColumns},
+    program::Program,
 };
-use crate::{Error, deadline::Deadline, optimization::start::DiscreteControls};
+use crate::{Controls, Error, deadline::Deadline, optimization::start::DiscreteControls};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, channel},
     },
 };
@@ -20,8 +21,8 @@ use std::{
 /// Value of a plan's verified schedule in currency.
 pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
 
-/// Tunnel and unit laws near the simulated trajectory of a plan.
-pub(super) type Laws<'a> = dyn Fn(&Candidate) -> Option<Linearization> + Sync + 'a;
+/// Tunnel and unit laws near the trajectory that follows from controls.
+pub(super) type Laws<'a> = dyn Fn(&Controls) -> Option<Linearization> + Sync + 'a;
 
 /// A continuous master and its solution.
 pub(super) type Start = Box<(Program, Vec<f64>)>;
@@ -77,9 +78,11 @@ impl Work {
     }
 }
 
-struct Answer {
-    value: Option<f64>,
-    stop: bool,
+enum Answer {
+    /// Income of a verified schedule.
+    Income(f64),
+    /// A request is finished. `stop` if the rest of the search is unnecessary.
+    Done { stop: bool },
 }
 
 /// Closes the queue if its thread panics, so that no one waits for its answer.
@@ -127,27 +130,44 @@ impl Dispatcher {
         let work = Arc::new(Work::default());
         // The same plan can appear in several parts of the tree.
         let dispatched = Arc::new(Mutex::new(HashSet::<DiscreteControls>::new()));
+        let found = Arc::new(AtomicBool::new(known.is_some()));
         let (answer, reply) = channel();
         for _ in 0..threads {
             let (worker, dispatched) = (Worker(Arc::clone(&work)), Arc::clone(&dispatched));
             let (answer, columns) = (answer.clone(), columns.clone());
+            let found = Arc::clone(&found);
             scope.spawn(move || {
                 let work = &worker.0;
+                // Dispatch a plan that is new and report its income at once.
+                let value = |c: Candidate| {
+                    let new = dispatched.lock().unwrap().insert(c.plan.clone());
+                    if let Some(income) = new.then(|| dispatch(&c)).flatten() {
+                        found.store(true, Ordering::Relaxed);
+                        // The receiver is gone only when the search has ended.
+                        let _ = answer.send(Answer::Income(income / scale));
+                    }
+                };
                 while let Some(request) = work.take() {
-                    let candidate = match request {
-                        Request::Plan(candidate) => Some(*candidate),
+                    match request {
+                        Request::Plan(candidate) => value(*candidate),
                         Request::Complete(start) => {
                             let (program, point) = *start;
                             // A complete plan from the tree takes precedence.
                             let abandon = || work.plan_waits() || deadline.check().is_err();
-                            complete(program, point, &columns, laws, abandon)
+                            let plan = Completion::near(program, point, &columns, laws, abandon);
+                            if let Some(mut plan) = plan {
+                                // A first schedule should not wait for a
+                                // better plan.
+                                if !found.load(Ordering::Relaxed) {
+                                    value(plan.candidate(&columns));
+                                }
+                                plan.improve(abandon);
+                                value(plan.candidate(&columns));
+                            }
                         }
-                    };
-                    let new = |c: &Candidate| dispatched.lock().unwrap().insert(c.plan.clone());
-                    let value = candidate.filter(new).and_then(|c| dispatch(&c));
-                    let value = value.map(|v| v / scale);
+                    }
                     let stop = deadline.stopped();
-                    if answer.send(Answer { value, stop }).is_err() {
+                    if answer.send(Answer::Done { stop }).is_err() {
                         break;
                     }
                 }
@@ -164,20 +184,20 @@ impl Dispatcher {
         }
     }
 
-    /// Use an idle thread to complete and value a plan near a point of the
-    /// master. Returns the start if every thread is busy.
-    pub fn complete(&mut self, start: Start) -> Option<Start> {
-        self.collect();
-        if self.pending >= self.threads {
-            return Some(start);
-        }
-        self.send(Request::Complete(start));
-        None
+    /// Queue a plan to be valued.
+    pub fn submit(&mut self, candidate: Candidate) {
+        self.send(Request::Plan(Box::new(candidate)));
     }
 
-    /// Complete and value a plan while the tree is set up.
-    pub fn queue(&mut self, start: Start) {
+    /// Queue a point of the master, near which to complete and value a plan.
+    pub fn complete(&mut self, start: Start) {
         self.send(Request::Complete(start));
+    }
+
+    /// Whether a thread has nothing to do.
+    pub fn idle(&mut self) -> bool {
+        self.collect();
+        self.pending < self.threads
     }
 
     fn send(&mut self, request: Request) {
@@ -185,24 +205,13 @@ impl Dispatcher {
         self.pending += 1;
     }
 
-    /// Queue a plan.
-    pub fn submit(&mut self, candidate: Candidate) {
-        self.send(Request::Plan(Box::new(candidate)));
-    }
-
-    /// Use an idle thread for a plan that need not be valued.
-    pub fn offer(&mut self, candidate: impl FnOnce() -> Candidate) {
-        self.collect();
-        if self.pending < self.threads {
-            self.submit(candidate());
-        }
-    }
-
     fn receive(&mut self, answer: Answer) {
-        self.pending -= 1;
-        self.stopped |= answer.stop;
-        if let Some(v) = answer.value {
-            self.best = self.best.max(v);
+        match answer {
+            Answer::Income(income) => self.best = self.best.max(income),
+            Answer::Done { stop } => {
+                self.pending -= 1;
+                self.stopped |= stop;
+            }
         }
     }
 

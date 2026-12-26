@@ -15,6 +15,12 @@ def flow(name):
     return {"flow": {"through": [name]}}
 
 
+def mouth(elevation, width):
+    """The end of a tunnel in a lake: water enters over a crest of this width."""
+    return dict(kind="opening", floor=elevation,
+                section=dict(width=dict(x=[0.0, 1.0], y=[width, width]), open_top=True))
+
+
 def schedule_case(case):
     volume = CUBIC_METRES_PER_MILLION
     grid = case["grid"]
@@ -88,7 +94,11 @@ def schedule_case(case):
     tunnels = [
         dict(name=t["name"], source=t["source"], target=t["target"],
              capacity=t["capacity"],
-             passage=[dict(kind="loss", factor=t["resistance"])] if t["resistance"] else [])
+             passage=[
+                 *([mouth(**t["source_mouth"])] if "source_mouth" in t else []),
+                 *([dict(kind="loss", factor=t["resistance"])] if t["resistance"] else []),
+                 *([mouth(**t["target_mouth"])] if "target_mouth" in t else []),
+             ])
         for t in case["tunnels"]
     ]
     rivers = []

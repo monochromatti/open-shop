@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from benchmark import classify, first_verified, parse_bounded  # noqa: E402
+from watercourses import CASES  # noqa: E402
 
 
 class Outcomes(unittest.TestCase):
@@ -34,6 +35,32 @@ class Outcomes(unittest.TestCase):
         none = "objective=none upper=120.00 gap=none controls_available=false first_verified=none"
         self.assertEqual(parse_bounded(none, 1)["outcome"], "expired_unverified")
         self.assertEqual(parse_bounded("", 1)["outcome"], "error")
+
+
+class Watercourses(unittest.TestCase):
+    def test_every_series_covers_the_horizon_and_names_resolve(self):
+        for name, build in CASES.items():
+            with self.subTest(name=name):
+                case = build(48)
+                system = case["system"]
+                self.assertEqual(case["grid"], list(range(49)))
+                self.assertEqual(len(case["prices"]["values"]), 48)
+                lakes = {r["name"]: r for r in system["reservoirs"]}
+                for lake in lakes.values():
+                    self.assertLessEqual(lake["storage"]["min"], lake["initial_storage"])
+                    self.assertLessEqual(lake["initial_storage"], lake["storage"]["max"])
+                plants = {p["name"] for p in system["plants"]}
+                self.assertTrue(all(u["plant"] in plants for u in system["units"]))
+
+    def test_only_the_stress_case_has_a_tiny_forebay(self):
+        def seconds(name):
+            system = CASES[name](24)["system"]
+            forebay = next(r for r in system["reservoirs"] if r["name"] == "Forebay")
+            flow = next(u for u in system["units"] if u["name"] == "Lower")["flow"]["max"]
+            return forebay["storage"]["max"] / flow
+
+        self.assertGreater(seconds("fixed"), 3600)
+        self.assertLess(seconds("small-forebay"), 60)
 
 
 if __name__ == "__main__":

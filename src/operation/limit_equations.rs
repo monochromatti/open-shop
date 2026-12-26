@@ -182,15 +182,17 @@ pub(crate) struct LimitEquations {
     pub recorded: Vec<Option<Vec<Piece>>>,
 }
 
-/// State of a model. In a water plan levels are not modelled.
+/// State of a model.
 pub(crate) struct LimitVariables<'v, 'm> {
     pub columns: &'v [Expr<'m>],
     pub power: &'v [Vec<Expr<'m>>],
     pub storage: &'v [Vec<Expr<'m>>],
-    pub level: Option<&'v [Vec<Expr<'m>>]>,
+    pub level: &'v [Vec<Expr<'m>>],
     pub on: &'v [Vec<Expr<'m>>],
     pub plant_on: &'v [Vec<Expr<'m>>],
     pub zero: Expr<'m>,
+    /// Whether each deviation gets its greatest possible value as limit.
+    pub bounded: bool,
 }
 
 /// State of a plan by operating interval or boundary.
@@ -801,6 +803,7 @@ impl LimitEquations {
             on,
             plant_on,
             zero,
+            bounded,
         } = *variables;
         for row in &self.rows {
             let value = linear_expression(&row.expression, columns, zero) / FLOW;
@@ -811,11 +814,7 @@ impl LimitEquations {
                 constraint!(model, value <= row.bounds.max / FLOW);
             }
         }
-        let imposed: Vec<&Observation> = self
-            .observations
-            .iter()
-            .filter(|o| o.imposed && (level.is_some() || o.sum.level.is_empty()))
-            .collect();
+        let imposed: Vec<&Observation> = self.observations.iter().filter(|o| o.imposed).collect();
         // One deviation for each priced side, or for both together.
         let priced: usize = imposed
             .iter()
@@ -834,25 +833,33 @@ impl LimitEquations {
         let mut cost = zero;
         for o in imposed {
             let flow = linear_expression(&o.sum.flow, columns, zero);
-            let value = o.sum.value(flow, power, storage, level.unwrap_or(&[])) / o.scale;
+            let value = o.sum.value(flow, power, storage, level) / o.scale;
             let known = reference
                 .filter(|_| {
                     o.sum.power.is_empty() && o.sum.storage.is_empty() && o.sum.level.is_empty()
                 })
                 .map(|columns| o.sum.flow.value(columns));
-            let mut buy = |distance: Option<f64>, allowance: f64| -> Result<_, crate::Error> {
+            let below = |bound: f64| (bound - o.possible.min).max(0.);
+            let above = |bound: f64| (o.possible.max - bound).max(0.);
+            let mut buy = |distance: Option<f64>, allowance: f64, most: f64| {
                 let slack = deviation[[next]];
                 next += 1;
-                if allowance.is_finite() {
-                    model.set_bounds(slack, 0., allowance / o.scale)?;
+                let limit = if bounded {
+                    allowance.min(most)
+                } else {
+                    allowance
+                };
+                if limit.is_finite() {
+                    model.set_bounds(slack, 0., limit / o.scale)?;
                 }
                 if let Some(distance) = distance {
                     model.set_initial(slack, distance.clamp(0., allowance) / o.scale)?;
                 }
-                Ok(slack)
+                Ok::<_, crate::Error>(slack)
             };
             if let Some(side) = o.absolute() {
-                let slack = buy(known.map(|x| (x - side.bound).abs()), side.allowance)?;
+                let most = below(side.bound).max(above(side.bound));
+                let slack = buy(known.map(|x| (x - side.bound).abs()), side.allowance, most)?;
                 constraint!(model, slack >= value - side.bound / o.scale);
                 constraint!(model, slack >= side.bound / o.scale - value);
                 cost = cost + slack * (o.scale * side.cost);
@@ -880,7 +887,9 @@ impl LimitEquations {
                     continue;
                 }
                 let slack = if side.cost > 0. {
-                    let slack = buy(known.map(|x| sign * (side.bound - x)), side.allowance)?;
+                    let distance = known.map(|x| sign * (side.bound - x));
+                    let most = [below(side.bound), above(side.bound)][k];
+                    let slack = buy(distance, side.allowance, most)?;
                     cost = cost + slack * (o.scale * side.cost);
                     zero + slack
                 } else {

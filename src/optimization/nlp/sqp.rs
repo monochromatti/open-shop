@@ -46,7 +46,7 @@ use crate::{
     deadline::Deadline,
     optimization::nlp::{
         NlpSolution, Replay, SolverStatus,
-        piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus},
+        piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus, QUICK_PROOF},
         reduce::{
             EqualityRow, InequalityRow, NEARBY, QpProblem, ReducedQp, ReductionHints, reduce_qp,
         },
@@ -62,22 +62,48 @@ use std::{
 /// A nearby knot of a piecewise-linear law: the discharge of a turbine table,
 /// or the head of a spillway rating.
 ///
-/// For the variable `x[flow]` at its current value, the knot sits at `target = x[flow] + delta`,
-/// and `coeff` is the left slope less the right slope:
+/// The law's input `z = Σ a x + constant` is one variable, or a combination such
+/// as the mean level over a step. The knot sits at `Σ a x = target`, which is
+/// `delta` above the current value, and `coeff` is the left slope less the right slope:
 /// - `delta <= 0`: local Jacobian uses the right slope; crossing left adds
-///   `coeff * min(d[flow] - delta, 0)` to constraint `row`.
+///   `coeff * min(Σ a d - delta, 0)` to constraint `row`.
 /// - `delta > 0`: local Jacobian uses the left slope; crossing right adds
-///   `coeff * min(delta - d[flow], 0)` to constraint `row`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DischargeKink {
+///   `coeff * min(delta - Σ a d, 0)` to constraint `row`.
+#[derive(Clone, Debug)]
+pub(crate) struct Kink {
     pub(crate) row: usize,
-    pub(crate) flow: usize,
+    /// Columns and `a`, with `Σ |a| = 1`.
+    pub(crate) input: Vec<(usize, f64)>,
     pub(crate) delta: f64,
     pub(crate) target: f64,
     pub(crate) coeff: f64,
     /// Whether the law is a release rating. Its slope can change from zero to
     /// hundreds of m³/s per metre, and a step that ignores this creates water.
     pub(crate) release: bool,
+}
+
+impl Kink {
+    /// Divide `Σ a x` by `Σ |a|`. The knot is then within reach of steps up to
+    /// `Δ` in every column where `|delta| ≤ Δ`.
+    pub(crate) fn normalize(&mut self) {
+        let sum: f64 = self.input.iter().map(|(_, a)| a.abs()).sum();
+        for (_, a) in &mut self.input {
+            *a /= sum;
+        }
+        self.delta /= sum;
+        self.target /= sum;
+        self.coeff *= sum;
+    }
+
+    /// The column that is the input itself. A step can land on a knot of one
+    /// column exactly, and the optimality test then takes any slope between
+    /// those at its sides. Neither is done for a combination.
+    fn single_column(&self) -> Option<usize> {
+        match self.input[..] {
+            [(column, 1.)] => Some(column),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) trait SqpProblem: TNLP {
@@ -99,11 +125,7 @@ pub(crate) trait SqpProblem: TNLP {
         Vec::new()
     }
 
-    fn nearby_discharge_kinks(
-        &self,
-        _x: &[f64],
-        _radius: f64,
-    ) -> Result<Vec<DischargeKink>, Error> {
+    fn nearby_kinks(&self, _x: &[f64], _radius: f64) -> Result<Vec<Kink>, Error> {
         Ok(Vec::new())
     }
 }
@@ -341,15 +363,6 @@ fn quad_form_upper(p: &CscMatrix, s: &[f64]) -> f64 {
     sum
 }
 
-/// Solution of the unified exact L1 + L2 elastic subproblem.
-struct UnifiedQpSolution {
-    sol: PiqpSolution,
-    /// Maximum elastic constraint slack across all equalities and active inequalities.
-    r_inf: f64,
-    /// Their sum: the violation that the linearized constraints retain.
-    r_l1: f64,
-}
-
 /// Reusable elastic reduced-QP workspace for one linearization.
 ///
 /// Solves the exact L1 + L2 elastic reduced QP:
@@ -358,6 +371,9 @@ struct UnifiedQpSolution {
 /// `s.t. A s + r_a^+ - r_a^- = b`,
 /// `     h_l <= G s + r_{gl} - r_{gu} <= h_u`,
 /// `     s_l <= s <= s_u`, `r >= 0`.
+///
+/// Equations that `s = 0` satisfies to the accuracy of the solver get no
+/// slack `r_a`.
 ///
 /// Limits exceeded by less than the step's reach can usually be obeyed at once.
 /// The program is then solved without the slacks, which return if it has no
@@ -446,7 +462,11 @@ impl ElasticQp {
             a.append_column(equality);
             g.append_column(inequality);
         };
-        for (row, &scale) in reduced.eq_row_scales.iter().enumerate() {
+        // An equation that holds without a step keeps holding. With a price,
+        // the program would break a law of physics to obey a limit.
+        let violated = |&(row, _): &(usize, _)| reduced.b_red[row].abs() > model.qp.eps_abs;
+        let scales = reduced.eq_row_scales.iter().enumerate();
+        for (row, &scale) in scales.filter(violated) {
             for sign in [1., -1.] {
                 add_slack(scale, Some((row, sign)), None);
             }
@@ -467,7 +487,7 @@ impl ElasticQp {
         solver: &mut PiqpSolver,
         reduced: &ReducedQp,
         model: &LocalModel,
-    ) -> Result<UnifiedQpSolution, Error> {
+    ) -> Result<PiqpSolution, Error> {
         let (n_base, b_red, cfg) = (reduced.n_red, &reduced.b_red, model.qp);
         let (h_l, h_u) = (&reduced.h_l, &reduced.h_u);
         let m_g = h_l.len();
@@ -494,9 +514,6 @@ impl ElasticQp {
                 self.factored = false;
                 continue;
             }
-            let slacks = &res.x[n_base..];
-            let r_inf = slacks.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            let r_l1 = slacks.iter().map(|v| v.abs()).sum();
             let n_ws = self.ws_rows.len();
 
             if res.status == PiqpStatus::Solved {
@@ -540,11 +557,7 @@ impl ElasticQp {
             for (r, binding) in self.binding.iter_mut().enumerate() {
                 *binding = res.z_l[r] > self.g_s[r] - h_l[r] || res.z_u[r] > h_u[r] - self.g_s[r];
             }
-            return Ok(UnifiedQpSolution {
-                sol: res,
-                r_inf,
-                r_l1,
-            });
+            return Ok(res);
         }
     }
 }
@@ -972,23 +985,26 @@ impl<'a, 'f> Sqp<'a, 'f> {
     }
 
     fn exact_kink_slacks(&self, x: &[f64], lambda: &[f64]) -> Vec<f64> {
-        let Ok(kinks) = self.evaluator.nearby_discharge_kinks(x, 0.0) else {
+        let Ok(kinks) = self.evaluator.nearby_kinks(x, 0.0) else {
             return Vec::new();
         };
         if kinks.is_empty() {
             return Vec::new();
         }
-        let mut by_flow_row = BTreeMap::<(usize, usize), f64>::new();
+        let mut by_column_and_row = BTreeMap::<(usize, usize), f64>::new();
         for k in kinks {
-            if k.delta == 0.0 && k.row < lambda.len() {
-                *by_flow_row.entry((k.flow, k.row)).or_default() += k.coeff;
+            if let Some(column) = k.single_column()
+                && k.delta == 0.0
+                && k.row < lambda.len()
+            {
+                *by_column_and_row.entry((column, k.row)).or_default() += k.coeff;
             }
         }
         let mut slacks = vec![0.0; self.structure.n];
-        for ((flow, row), coeff) in by_flow_row {
+        for ((column, row), coeff) in by_column_and_row {
             let s = -lambda[row] * coeff;
             if s > 0.0 && s.is_finite() {
-                slacks[flow] += s;
+                slacks[column] += s;
             }
         }
         slacks
@@ -1020,7 +1036,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let lambda = self.iterate.lambda.as_deref();
         let kinks = self
             .evaluator
-            .nearby_discharge_kinks(&self.iterate.x, self.trust_radius)?;
+            .nearby_kinks(&self.iterate.x, self.trust_radius)?;
         if kinks.is_empty() {
             return Ok(0);
         }
@@ -1028,23 +1044,23 @@ impl<'a, 'f> Sqp<'a, 'f> {
         for (idx, (orig_row, _, _)) in equalities.iter().enumerate() {
             eq_pos.insert(*orig_row, idx);
         }
-        // Group kinks by `(flow, is_right, target_bits)` so multiple cells or
-        // equations sharing one discharge knot share a single auxiliary `w`.
-        let mut groups = BTreeMap::<(usize, bool, u64), (f64, f64, BTreeMap<usize, f64>)>::new();
+        // Cells or equations that share one knot share a single auxiliary `w`.
+        type Knot = (Vec<(usize, u64)>, bool, u64);
+        let mut groups = BTreeMap::<Knot, (Kink, BTreeMap<usize, f64>)>::new();
         for k in kinks {
             if !eq_pos.contains_key(&k.row) || (lambda.is_none() && !k.release) {
                 continue;
             }
-            let key = (k.flow, k.delta > 0.0, k.target.to_bits());
-            let entry = groups
-                .entry(key)
-                .or_insert_with(|| (k.delta, k.target, BTreeMap::new()));
-            *entry.2.entry(k.row).or_default() += k.coeff;
+            let input = k.input.iter().map(|&(j, a)| (j, a.to_bits())).collect();
+            let key = (input, k.delta > 0.0, k.target.to_bits());
+            let (row, coeff) = (k.row, k.coeff);
+            let (_, rows) = groups.entry(key).or_insert((k, BTreeMap::new()));
+            *rows.entry(row).or_default() += coeff;
         }
         let n = self.structure.n;
         let m = self.structure.m;
         let mut added = 0usize;
-        for ((flow, is_right, _), (delta, target, row_coeffs)) in groups {
+        for ((_, is_right, _), (kink, row_coeffs)) in groups {
             let sigma = lambda.map_or(f64::NEG_INFINITY, |lambda| {
                 row_coeffs
                     .iter()
@@ -1074,13 +1090,13 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     equalities[eq_pos[&row]].1.push((var, coeff * unit));
                 }
             }
-            let (entries, upper) = if is_right {
-                (vec![(var, unit), (flow, 1.0)], delta)
-            } else {
-                (vec![(var, unit), (flow, -1.0)], -delta)
-            };
-            inequalities.push((ineq_id, entries, f64::NEG_INFINITY, upper));
-            self.knots.push((flow, target));
+            let side = if is_right { 1. } else { -1. };
+            let mut entries = vec![(var, unit)];
+            entries.extend(kink.input.iter().map(|&(j, a)| (j, side * a)));
+            inequalities.push((ineq_id, entries, f64::NEG_INFINITY, side * kink.delta));
+            if let Some(column) = kink.single_column() {
+                self.knots.push((column, kink.target));
+            }
             added += 1;
         }
         Ok(added)
@@ -1167,6 +1183,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 eps_rel: accuracy,
                 eps_duality_gap_abs: gap,
                 eps_duality_gap_rel: gap,
+                eps_infeasible: QUICK_PROOF,
                 max_iter: QP_MAX_ITERATIONS,
             },
         }
@@ -1190,8 +1207,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 return Ok(Step::Stop(SolverStatus::TimeLimit));
             }
             reduced.limit_step(qp, self.trust_radius);
-            let UnifiedQpSolution { sol, r_inf, r_l1 } =
-                elastic.solve(&mut self.qp_solver, reduced, &model)?;
+            let sol = elastic.solve(&mut self.qp_solver, reduced, &model)?;
             if sol.status != PiqpStatus::Solved {
                 self.trust_radius *= 0.5;
                 continue;
@@ -1211,7 +1227,10 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 &sol.z_bu[..reduced.n_red],
             );
             expanded.lambda.truncate(self.structure.m);
-            let obeyed = r_inf <= tol;
+            // What the linearized limits still exceed after the step. Without a
+            // step this is the present violation.
+            let (left_inf, left_l1) = qp.violations(&expanded.d);
+            let obeyed = left_inf <= tol;
             let earning = obeyed && self.landing.is_none();
             if earning && self.iterate.lambda.is_none() {
                 self.iterate.lambda = Some(expanded.lambda);
@@ -1246,7 +1265,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
                     (it.f - merit.f) / gain,
                 )
             } else {
-                let ratio = (it.v_l1 - merit.v_l1) / (it.v_l1 - r_l1);
+                // Where no reduction is predicted, any reduction is accepted.
+                let ratio = (it.v_l1 - merit.v_l1) / (it.v_l1 - left_l1).max(0.);
                 (merit.v_inf <= tol || ratio >= SHARE, ratio)
             };
             if !accepted {

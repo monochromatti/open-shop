@@ -25,6 +25,103 @@ search or for a saved schedule. It exits unsuccessfully when the gap exceeds
 its last argument. Plans are dispatched in parallel beside the search, so the
 times it prints do not add up to `elapsed`.
 
+## Current inputs
+
+Results with the inputs that the repository now generates. The gap is that of
+`check_gap` with a target of 0.1%.
+
+| Case | Allowance (s) | Income | Gap | First schedule (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Tokke–Vinje, 1 September 2024, 7 days | 45 | 5,763,847 | 0.82% | 16.2 |
+| The same, 14 days | 90 | 12,667,839 | 1.33% | 32.9 |
+| Tokke–Vinje, 15 January 2024, 2 days | 45 | 1,105,698 | 2.6% | 3.3 |
+| The same, 7 days | 100 | 4,082,411 | 3.4% | 26.3 |
+| Tokke–Vinje, 15 March 2024, 7 days | 100 | 1,669,008 | 7.2% | 15.7 |
+| Tokke–Vinje, 15 April 2020, 7 days | 100 | 93,702 | 5.3% | 9.0 |
+| Tokke–Vinje, 15 April 2021, 7 days | 45 | 1,631,398 | 7.2% | 14.8 |
+| Tokke–Vinje, 15 May 2022, 7 days | 45 | 29,292,261 | 1.1% | 11.2 |
+| `fixed`, 7 days | 15 | 493,918 | 1.18% | 0.7 |
+| `distributed`, 7 days | 15 | 493,417 | 1.24% | 2.0 |
+| `joined-lakes`, 7 days | 15 | 462,267 | 0.12% | 0.3 |
+| `shared-tunnel`, 7 days | 15 | 967,775 | 0.07% | 0.7 |
+| `river-lakes`, 7 days | 15 | 539,437 | 0.83% | 0.7 |
+| `adjustable-gates`, 7 days | 15 | 599,924 | 2.26% | 0.7 |
+| `small-forebay`, 7 days | 15 | 435,485 | 4.31% | 0.5 |
+| `small-forebay-distributed`, 7 days | 15 | 443,932 | 7.86% | 4.1 |
+
+Times and gaps vary between runs: one bound step can finish just before or
+after the time limit. The September week also ended at 2.0%. After only 60
+seconds, the April 2020 week had an income of 83,000–92,000 and a gap of 8–19%.
+
+The winter starts gave no schedule before. Våmarvatn is then nearly empty, and
+the best plans draw it down to its lowest level. Its inflow through the open
+tunnel from Totak depends on the time steps, so finer steps showed it some
+cubic metres below that level and every plan was rejected. Limits on storage,
+tunnel flow and intake head now move inward by such differences, as limits on
+power did. In a four-hour case with a lake that can be emptied, income rose from
+1,965 to 3,601.
+
+The January and March gaps were 13–18% while the bound had no flow law for the
+tunnel from Totak to Våmarvatn, whose far mouth is above the water. The
+tunnel may carry 246 m³/s, but the head drives about 80 m³/s. The better law also
+raised income by 3–4% in January, because plans are rounded solutions of
+the same relaxation.
+
+The April 2020 gap had another cause: prices are close to the value of the stored
+water, and the plan ran several units at a loss. In a linear program of this
+size the tree search does not get past its first node, so nothing corrected the
+rounding. Plans are now improved by switching the states that raise income
+(`completion.rs`). That raised the income of this week from 83,205 to 93,702
+and closed most of the gap. In the March week it raised income from 1,616,944
+to 1,669,008. The September and May weeks lost about 0.1%, because their
+rounded plans are already good and the improvement takes time from dispatch.
+
+### What the remaining gaps consist of
+
+`objective_bound` with the scope `ScheduleUnitCommitment` keeps the on/off plan of
+the best schedule. The gap that remains comes from the simplified physics of the
+bound or from flows that dispatch did not improve. No search over plans can
+close it. The bound had 40 seconds, and 25 in March.
+
+| Tokke–Vinje case | Allowance (s) | Gap | Gap with the plan kept | Difference |
+| --- | ---: | ---: | ---: | ---: |
+| 15 April 2020, 7 days | 100 | 5.0% | 1.8% | 3.2% |
+| 15 March 2024, 7 days | 100 | 6.4% | 3.8% | 2.6% |
+| 15 April 2021, 7 days | 45 | 6.4% | 2.3% | 4.1% |
+| 15 January 2024, 2 days | 30 | 3.2% | 2.0% | 1.2% |
+| 1 September 2024, 7 days | 45 | 0.8% | 0.4% | 0.4% |
+
+The difference is the most that better plans and branching could close together.
+
+In March, most of the gap with the plan kept comes from water that the bound
+sends uphill through an open tunnel, from Totak to the higher Våmarvatn. This
+raises the head of the Vinje plant. The bound used to limit such flow to zero or
+more, although the water must run back. Requiring the return flow reduced the gap
+of that week from 7.2% to 6.4%, and with the plan kept from 5.1% to 3.8%. The
+other weeks changed by 0.2 percentage points or less. About 33 of the 39 million
+m³ of uphill flow remain, because the levels can range over several metres and
+the lines above the flow law are loose over such a range. Narrower ranges of
+volume, from the rule that a tunnel cannot lift a lake above its supplier,
+changed no bound and were not kept.
+
+The tree search does nothing on the week-long cases. For April 2020 its first
+linear program, with 47,000 columns and 138,000 rows, took 184 seconds and
+85,000 simplex iterations. After 464 seconds it was still at the first node and
+the bound had not changed. The interior-point solver needs 2–7 seconds for such a
+program, but cannot start from the solution of a neighbouring node.
+
+An experiment took the tunnel and unit laws again near the dispatched trajectory
+of an improved plan, improved it once more, and repeated this while income rose.
+With 120–135 seconds, the income of the April 2020, April 2021, March and
+September weeks was the same as without it. It was not kept.
+
+The sections below were measured before these inputs changed. Their
+Tokke–Vinje cases have the previous inflow scaling, and their two cascades are
+the present `small-forebay` cases. The files of the other four synthetic cases
+were not kept, so those rows cannot be reproduced. The present
+`joined-lakes`, `shared-tunnel`, `river-lakes` and `adjustable-gates` cases
+have the same kinds of watercourse but other data.
+
 ## Comparison with the previous search
 
 The previous version (commit `027d57c`) proposed on/off plans with a linear
@@ -117,10 +214,9 @@ than the bound. Within two seconds, `solve_with_gap` missed the best plan by
 more than 0.2% in 14 cases, by up to a third.
 
 The present version was run on 132 such cases. All gave a schedule, and none
-earned more than the bound. Two missed the best plan by more than 0.2%, by 1.6%
-and 2.5%. In the first, dispatch of the same on/off plan ended in another local
-optimum. The second did not try the best plan in time, and its bound was too
-loose to point there. With ten seconds one of two runs found it.
+earned more than the bound. One missed the best plan by more than 0.2%, by
+2.5%. It did not try the best plan in time, and its bound was too loose to point
+there. With ten seconds one of two earlier runs found it.
 
 ## Time
 
@@ -129,6 +225,50 @@ days and 40 over fourteen. Two linear programs take 5 and 10 seconds of that.
 Most of the rest are quadratic programs of the dispatch. Over fourteen days
 one iteration costs twice as much, and half as many again are needed. Sixty
 seconds are barely enough there.
+
+## Small ponds below delayed rivers
+
+The bundled cascade was run for seven days with one hour of delay in every
+river, so that water needs three hours to a pond of 1,000 m³, and with ponds up
+to a thousand times as large over the same levels. Plans are bounded on common
+steps, for 15 seconds before and 8 now.
+
+| Case | Income before | Income now | Gap now |
+| --- | --- | --- | --- |
+| One-hour delays, 1,000 m³ | no schedule | 534,081 | 1.4% |
+| Original delays, 1,000 m³ | 435,485 | 435,485 | 4.6% |
+| Original delays, 10,000 m³ | 394,304 | 545,712 | 1.5% |
+| Spread-out delays, 1,000 m³ | 417,807 | 417,807 | 14.6% |
+
+The larger pond earned less before, although it can follow every plan of the
+smaller one. Plans were rounded before their simulation, which filled the pond
+far beyond its size, and no plan obeyed the laws written near such levels.
+
+Another pond must keep the unit above it running, because the water of the last
+half hour would arrive after the pond is empty. Fixing one decision after the
+other never finds this. SCIP's own searches for plans did, within a second or
+two, and a separate planner for water alone found plans for the spread-out
+delays. Both are gone. The completion of a plan now
+[learns from each contradiction](https://doi.org/10.1016/j.disopt.2006.10.006),
+which serves every watercourse in the same way. After a contradiction it
+continues from the point nearest to the failed plan, as the
+[feasibility pump](https://doi.org/10.1007/s10107-004-0570-3) does. Continuing
+from the best income instead took up to 27 seconds to the first schedule.
+
+The table compares both on the pond of 1,000 m³ with spread-out delays, over
+seven days and with 15 seconds for each run. Five cases have random prices and
+inflows. The first schedule comes later than from the planner, but earns more.
+
+| Prices and inflows | Income before | Income now | First schedule before | now |
+| --- | --- | --- | --- | --- |
+| Original | 417,807 | 443,314 | 0.5 s | 3.2 s |
+| Random 1 | 413,284 | 424,412 | 0.6 s | 2.3 s |
+| Random 2 | 379,414 | 390,274 | 0.7 s | 5.4 s |
+| Random 3 | 388,146 | 405,210 | 0.7 s | 2.5 s |
+| Random 4 | 460,111 | 481,355 | 0.6 s | 4.8 s |
+| Random 5 | 418,152 | 437,496 | 0.7 s | 4.3 s |
+
+Over six days with the original prices, income is 0.4% lower than before.
 
 ## Where the gap comes from
 
@@ -167,7 +307,15 @@ about ten seconds.
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
-Three parts look like special cases but are needed. Without the restart from
-the lowest discharge, or without the restart from a verified schedule, some
-dispatches miss limits that depend on the level. Without the separate water
-planner, the cascade with spread-out delays gets no schedule in 15 seconds.
+Dispatch once restarted from the lowest discharge when it could not reach the
+limits, and from a verified schedule when it could not return to them. Both only
+covered for a flaw: a step could break the power law to obey a power limit, and
+the simulation then undid it. With that corrected, 4,176 fixed on/off plans of
+78 random watercourses give the same schedules without the restarts, five more
+plans get one, and the solves take a fifth less time.
+
+One known weakness remains. A dispatch can end where every small change raises
+the violation, although a schedule exists elsewhere. This happens for a lake
+whose level falls 50 m over 18,000 m³ within an hour. At high flow the lake below
+stays full, at low flow it drains and the head rises, and only the lowest flows
+obey the power limit. The restart from the lowest discharge found them.

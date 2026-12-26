@@ -915,3 +915,28 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
     close(released, 3. * 3600. * 2., 1e-5);
     assert!((released - received - s.river_storage[0].last().unwrap()).abs() < 1e-6);
 }
+
+#[test]
+fn flow_over_a_crest_is_bounded_by_its_passage() {
+    // The tunnel may carry 20 m³/s. The fall of A above the dry crest at 80 m
+    // drives about 2 m³/s, and an inlet crest 0.6 m wide with 1 m of water
+    // admits 1 m³/s.
+    let lake = |name: &str, level: f64, value: f64| Reservoir {
+        water_value: value,
+        ..lake(name, level, 1e-7)
+    };
+    let crest = |floor, width| Element::opening(floor, Section::channel(width).unwrap());
+    let options = SolveOptions {
+        time_limit: 10.,
+        ..Default::default()
+    };
+    for inlet in [None, Some(crest(99., 0.6))] {
+        let elements = [inlet, Some(Element::loss(5.)), Some(crest(80., 60.))];
+        let passage = Passage::new(elements.into_iter().flatten().collect());
+        let mut c = case(passage, lake("A", 100., 0.), lake("B", 20., 0.01), 60);
+        c.system.tunnels[0].capacity = 20.;
+        let mut problem = SchedulingProblem::new(&c).unwrap();
+        let result = problem.solve_with_gap(&options, 0.01);
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+}

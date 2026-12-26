@@ -100,13 +100,12 @@ impl<'a> SchedulingProblem<'a> {
 
     /// Solve, then require a case-wide numerical upper bound within the
     /// requested relative gap. On failure the saved plan remains unchanged.
-    /// The gap applies only to the returned common hydraulic grid. It is
+    /// The gap applies only to the returned common hydraulic grid, so a bound
+    /// for other time steps does not count. It is
     /// (upper bound - verified value) / max(1, |verified value|).
     ///
-    /// Uses the current verified schedule if present. On affine outfall
-    /// networks, a cold search first tries water plans with blocks of shared
-    /// commands. Otherwise it finds one verified schedule first. Its time
-    /// steps, divided further if its accuracy requires, become the common
+    /// Uses the current verified schedule if present, and otherwise
+    /// finds one first. Its time steps, divided further if its accuracy requires, become the common
     /// grid. Reconstruction, replay, bounding and dispatch share the
     /// cooperative time limit in `options`.
     pub fn solve_with_gap(
@@ -123,7 +122,8 @@ impl<'a> SchedulingProblem<'a> {
             }
         };
         let gap = result.bound.relative_gap;
-        if !gap.is_finite() || gap > max_relative_gap {
+        let covered = result.bound.covers(&result.schedule);
+        if !covered || !gap.is_finite() || gap > max_relative_gap {
             return Err(Error::GapNotReached {
                 gap,
                 requested: max_relative_gap,
