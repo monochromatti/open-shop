@@ -1,5 +1,6 @@
 //! Discrete decisions and the trajectory from which nonlinear dispatch starts.
 
+use crate::numerics::time_grid::map_rows;
 use crate::{Bounds, Error, Schedule};
 
 /// Decisions dispatch holds fixed.
@@ -58,12 +59,9 @@ impl StartingPoint {
             reserve_capacity: self.reserve_capacity.clone(),
             head_guess: Some(crate::HeadGuess {
                 grid: self.grid.clone(),
-                head: self
-                    .head
-                    .iter()
-                    .enumerate()
-                    .map(|(n, row)| mesh(self.time.node(n))?.project_rates(row, &target))
-                    .collect::<Result<Vec<_>, _>>()?,
+                head: map_rows(&self.head, |n, row| {
+                    mesh(self.time.node(n))?.project_rates(row, &target)
+                })?,
             }),
             commitment: self.controls.unit_on.clone(),
             unit_flow: means(&self.flow, &|g| mesh(self.time.unit_flow(g)), &|g, t| {
@@ -102,18 +100,13 @@ impl StartingPoint {
         result: &Schedule,
     ) -> Result<Self, Error> {
         let physical_controls = result.controls()?;
-        let release = result
-            .river_release
-            .iter()
-            .enumerate()
-            .map(|(e, row)| {
-                crate::numerics::time_grid::TimeDiscretization::new(
-                    &problem.case().grid,
-                    result.time.river_arrival(e),
-                )?
-                .mean_row(row, 0.)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let release = map_rows(&result.river_release, |e, row| {
+            crate::numerics::time_grid::TimeDiscretization::new(
+                &problem.case().grid,
+                result.time.river_arrival(e),
+            )?
+            .mean_row(row, 0.)
+        })?;
         let gate_position = problem
             .data
             .operating
@@ -163,52 +156,25 @@ impl StartingPoint {
         let project = |row: &[f64], source: &[f64], target: &[f64]| {
             mesh(source)?.project_rates(row, &mesh(target)?)
         };
+        let rates = |rows: &[Vec<f64>], part: fn(&crate::ScheduleTime, usize) -> &[f64]| {
+            let rows = rows.iter().enumerate();
+            rows.map(|(i, row)| project(row, part(&self.time, i), part(time, i)))
+                .collect::<Result<Vec<_>, _>>()
+        };
         Ok(Self {
             grid: grid.to_vec(),
             time: time.clone(),
             transport_substeps: self.transport_substeps,
             controls: self.controls.clone(),
             tunnel_opening: self.tunnel_opening.clone(),
-            storage: self
-                .storage
-                .iter()
-                .enumerate()
-                .map(|(r, row)| mesh(self.time.node(r))?.project_states(row, &mesh(time.node(r))?))
-                .collect::<Result<Vec<_>, _>>()?,
-            flow: self
-                .flow
-                .iter()
-                .enumerate()
-                .map(|(g, row)| project(row, self.time.unit_flow(g), time.unit_flow(g)))
-                .collect::<Result<Vec<_>, _>>()?,
-            tunnel_flow: self
-                .tunnel_flow
-                .iter()
-                .enumerate()
-                .map(|(e, row)| project(row, self.time.tunnel(e), time.tunnel(e)))
-                .collect::<Result<Vec<_>, _>>()?,
-            river_withdrawal: self
-                .river_withdrawal
-                .iter()
-                .enumerate()
-                .map(|(e, row)| {
-                    project(row, self.time.river_withdrawal(e), time.river_withdrawal(e))
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            river_opening: self
-                .river_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| {
-                    project(row, self.time.river_withdrawal(e), time.river_withdrawal(e))
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            head: self
-                .head
-                .iter()
-                .enumerate()
-                .map(|(n, row)| project(row, self.time.node(n), time.node(n)))
-                .collect::<Result<Vec<_>, _>>()?,
+            storage: map_rows(&self.storage, |r, row| {
+                mesh(self.time.node(r))?.project_states(row, &mesh(time.node(r))?)
+            })?,
+            flow: rates(&self.flow, |time, g| time.unit_flow(g))?,
+            tunnel_flow: rates(&self.tunnel_flow, |time, e| time.tunnel(e))?,
+            river_withdrawal: rates(&self.river_withdrawal, |time, r| time.river_withdrawal(r))?,
+            river_opening: rates(&self.river_opening, |time, r| time.river_withdrawal(r))?,
+            head: rates(&self.head, |time, n| time.node(n))?,
             reserve_capacity: self.reserve_capacity.clone(),
         })
     }

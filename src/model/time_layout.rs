@@ -525,7 +525,9 @@ impl HydraulicLayout {
                 .position(|r| r.name == name)
                 .map(|r| node_grid[r])
         };
-        let outlet_grid: Vec<_> = s.rivers.iter().map(|r| reservoir_grid(&r.source)).collect();
+        let outlet_grid: Vec<_> = (topology.river_sources.iter())
+            .map(|r| r.map(|r| node_grid[r]))
+            .collect();
         // Emitting partitions propagate only through river junctions. A
         // reservoir terminates that propagation and starts a new release.
         // Terminal river observations follow their own emission resolution,

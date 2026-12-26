@@ -186,21 +186,14 @@ impl<'m> Master<'m> {
                 .iter()
                 .enumerate()
                 .filter_map(|(k, &r)| {
-                    let river = &system.rivers[r];
-                    let passage = problem.data.topology.river_passages[r].as_ref()?;
-                    river
+                    system.rivers[r]
                         .passage
                         .as_ref()?
                         .has_gate()
-                        .then_some((k, r, river, passage))
-                })
-                .map(|(k, r, river, passage)| {
-                    let source = system
-                        .reservoirs
-                        .iter()
-                        .position(|v| v.name == river.source)
-                        .unwrap();
-                    Outlet {
+                        .then_some(())?;
+                    let passage = problem.data.topology.river_passages[r].as_ref()?;
+                    let source = problem.data.topology.river_sources[r].unwrap();
+                    Some(Outlet {
                         river: r,
                         passage: std::sync::Arc::clone(passage),
                         level: system.reservoirs[source].level.clone(),
@@ -217,7 +210,7 @@ impl<'m> Master<'m> {
                             })
                             .collect(),
                         flow_scale: self.flow_scale,
-                    }
+                    })
                 })
                 .collect(),
             positions: gates.positions.clone(),

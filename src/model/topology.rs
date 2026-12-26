@@ -18,6 +18,8 @@ pub(crate) struct Topology {
     pub unit_outfalls: Vec<Option<usize>>,
     /// What the water passes from the machines of each plant to its target.
     pub outlets: Vec<Option<std::sync::Arc<PreparedPassage>>>,
+    /// The reservoir from which a river starts. None after a river junction.
+    pub river_sources: Vec<Option<usize>>,
     /// Free outfalls from reservoirs into rivers, by river.
     pub river_passages: Vec<Option<std::sync::Arc<PreparedPassage>>>,
 }
@@ -385,6 +387,11 @@ impl ScheduleCase {
                     let prepared = PreparedPassage::new(passage);
                     Some(std::sync::Arc::new(prepared))
                 })
+                .collect(),
+            river_sources: s
+                .rivers
+                .iter()
+                .map(|river| s.reservoirs.iter().position(|r| r.name == river.source))
                 .collect(),
             river_passages: s
                 .rivers

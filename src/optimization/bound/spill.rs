@@ -158,11 +158,7 @@ impl<'m> Network<'_, 'm> {
             let Some(passage) = &problem.data.topology.river_passages[e] else {
                 continue;
             };
-            let r = system
-                .reservoirs
-                .iter()
-                .position(|r| r.name == river.source)
-                .unwrap();
+            let r = problem.data.topology.river_sources[e].unwrap();
             let level = &system.reservoirs[r].level;
             let reachable = system.reservoirs[r].storage;
             let reachable = Bounds::new(

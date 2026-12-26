@@ -7,7 +7,7 @@ use crate::{
     deadline::Deadline,
     economics::gate_adjustment_cost,
     hydraulics::{hydraulic_heads, machine::machine_excess},
-    numerics::time_grid::TimeDiscretization,
+    numerics::time_grid::{TimeDiscretization, map_rows},
     operation::{
         limit_equations::LimitValues,
         limits::{Part, State},
@@ -38,16 +38,11 @@ impl OperatingValues {
                 .collect()
         };
         Ok(Self {
-            storage: s
-                .storage
-                .iter()
-                .enumerate()
-                .map(|(r, row)| {
-                    TimeDiscretization::new(&s.operating_grid, s.time.node(r))?
-                        .states(std::slice::from_ref(row))
-                        .map(|mut rows| rows.remove(0))
-                })
-                .collect::<Result<Vec<_>, _>>()?,
+            storage: map_rows(&s.storage, |r, row| {
+                TimeDiscretization::new(&s.operating_grid, s.time.node(r))?
+                    .states(std::slice::from_ref(row))
+                    .map(|mut rows| rows.remove(0))
+            })?,
             unit_flow: means(&s.unit_flow, &|g| s.time.unit_flow(g))?,
             unit_power: means(&s.unit_power, &|g| s.time.unit_power(g))?,
             river_release: means(&s.river_release, &|e| s.time.river_arrival(e))?,
@@ -431,13 +426,7 @@ fn validate(
     result.limit(routing.paths.operating_residual(case, operating, &columns));
     for &e in &routing.outlets {
         let mesh = layout.outlet(e).unwrap();
-        let river = &case.system.rivers[e];
-        let source = case
-            .system
-            .reservoirs
-            .iter()
-            .position(|r| r.name == river.source)
-            .unwrap();
+        let source = topology.river_sources[e].unwrap();
         for t in 0..mesh.dt.len() {
             let j = mesh.interval[t];
             let h = schedule.head[source][t];
@@ -822,24 +811,15 @@ impl PreparedProblem<'_> {
                 .iter()
                 .map(|range| columns[range.clone()].to_vec())
                 .collect(),
-            tunnel_opening: controls
-                .tunnel_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| layout.tunnel(e).hold_row(row))
-                .collect::<Result<Vec<_>, _>>()?,
-            river_opening: controls
-                .river_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| river_mesh(e).hold_row(row))
-                .collect::<Result<Vec<_>, _>>()?,
-            commitment: controls
-                .commitment
-                .iter()
-                .enumerate()
-                .map(|(g, row)| layout.unit_flow(g).hold_row(row))
-                .collect::<Result<Vec<_>, _>>()?,
+            tunnel_opening: map_rows(&controls.tunnel_opening, |e, row| {
+                layout.tunnel(e).hold_row(row)
+            })?,
+            river_opening: map_rows(&controls.river_opening, |e, row| {
+                river_mesh(e).hold_row(row)
+            })?,
+            commitment: map_rows(&controls.commitment, |g, row| {
+                layout.unit_flow(g).hold_row(row)
+            })?,
             tunnel_flow: self
                 .routing
                 .columns

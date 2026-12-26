@@ -30,6 +30,15 @@ pub(crate) struct TimeDiscretization {
     pub dt: Vec<f64>,
     pub duration: Vec<f64>,
 }
+/// Apply `f` to each row and its index.
+pub(crate) fn map_rows<T, R>(
+    rows: &[T],
+    mut f: impl FnMut(usize, &T) -> Result<R, Error>,
+) -> Result<Vec<R>, Error> {
+    let rows = rows.iter().enumerate();
+    rows.map(|(i, row)| f(i, row)).collect()
+}
+
 impl TimeDiscretization {
     pub fn new(operating: &[f64], hydraulic: &[f64]) -> Result<Self, Error> {
         check_grid(operating)?;

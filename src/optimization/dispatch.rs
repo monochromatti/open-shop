@@ -893,19 +893,13 @@ impl<'a, 'm> Formulation<'a, 'm> {
     /// a square-root lift `ρ² = wet depth` so wet derivatives stay finite.
     fn outlet_laws(&mut self, head: &Rows<'m>) -> Result<(), Error> {
         let (m, problem) = (self.m, self.problem);
-        let (s, routing, operating) = (
-            &problem.case().system,
-            &problem.routing,
-            &problem.data.operating,
-        );
+        let (routing, operating) = (&problem.routing, &problem.data.operating);
         let layout = &problem.layout;
         let head_at = |node: usize, time: f64| head[node][layout.node(node).cell_at(time)];
-        let reservoir = |name: &str| s.reservoirs.iter().position(|r| r.name == name).unwrap();
         for (k, &e) in routing.outlets.iter().enumerate() {
             self.deadline.check()?;
-            let river = &s.rivers[e];
             let mesh = layout.outlet(e).unwrap();
-            let source = reservoir(&river.source);
+            let source = problem.data.topology.river_sources[e].unwrap();
             for t in 0..mesh.dt.len() {
                 let j = mesh.interval[t];
                 let q = self.x.withdrawal[k][t];

@@ -134,11 +134,7 @@ impl<'a> StepDomain<'a> {
             .iter()
             .enumerate()
             .filter_map(|(k, &e)| {
-                let source = s
-                    .reservoirs
-                    .iter()
-                    .position(|r| r.name == s.rivers[e].source)
-                    .unwrap();
+                let source = p.data.topology.river_sources[e].unwrap();
                 (layout.component(source) == group).then_some(k)
             })
             .collect();
@@ -439,12 +435,7 @@ impl HydraulicStep<'_, '_> {
         }
         for (k, &o) in domain.outlets.iter().enumerate() {
             let e = routing.outlets[o];
-            let river = &s.rivers[e];
-            let source = s
-                .reservoirs
-                .iter()
-                .position(|r| r.name == river.source)
-                .unwrap();
+            let source = topology.river_sources[e].unwrap();
             let h = w.head[source];
             let rate = match &topology.river_passages[e] {
                 Some(passage) => {
@@ -904,11 +895,7 @@ fn hydraulic_step_in_domain(
     for (k, &o) in domain.outlets.iter().enumerate() {
         let e = domain.routing.outlets[o];
         let river = &s.rivers[e];
-        let source = s
-            .reservoirs
-            .iter()
-            .position(|r| r.name == river.source)
-            .unwrap();
+        let source = topology.river_sources[e].unwrap();
         let scale = river.capacity.max(1.);
         let q = match &topology.river_passages[e] {
             Some(passage) => passage.free_discharge(head[source], controls.river_opening[e][j]),

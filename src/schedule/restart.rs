@@ -1,6 +1,7 @@
 //! Continue a scheduling horizon from independently reconstructed history.
 
 use crate::numerics::accuracy::PHYSICAL;
+use crate::numerics::time_grid::map_rows;
 use crate::operation::limits::{Limit, Measure, Quantity, Window};
 use crate::{Error, History, PreparedProblem, Schedule, ScheduleCase};
 
@@ -129,23 +130,15 @@ impl PreparedProblem<'_> {
             }
         }
 
-        let unit_flow = physical
-            .unit_flow
-            .iter()
-            .enumerate()
-            .map(|(g, row)| problem.layout.unit_flow(g).mean_row(row, 0.))
-            .collect::<Result<Vec<_>, _>>()?;
-        let unit_power = physical
-            .unit_power
-            .iter()
-            .enumerate()
-            .map(|(g, row)| {
-                problem
-                    .layout
-                    .plant(problem.data.topology.unit_plants[g])
-                    .mean_row(row, 0.)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let unit_flow = map_rows(&physical.unit_flow, |g, row| {
+            problem.layout.unit_flow(g).mean_row(row, 0.)
+        })?;
+        let unit_power = map_rows(&physical.unit_power, |g, row| {
+            problem
+                .layout
+                .plant(problem.data.topology.unit_plants[g])
+                .mean_row(row, 0.)
+        })?;
         for (g, unit) in next.system.units.iter_mut().enumerate() {
             let history = &mut unit.history;
             if history.on.is_empty() {

@@ -707,11 +707,7 @@ impl<'m> Network<'_, 'm> {
                 continue;
             };
             let river = &s.rivers[r];
-            let source = s
-                .reservoirs
-                .iter()
-                .position(|v| v.name == river.source)
-                .unwrap();
+            let source = problem.data.topology.river_sources[r].unwrap();
             for j in 0..problem.case().intervals() {
                 let gate = problem.data.operating.river_opening[r][j];
                 model.set_bounds(outlet_gate[[k, j]], gate.min, gate.max)?;

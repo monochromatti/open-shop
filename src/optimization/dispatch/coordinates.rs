@@ -1,6 +1,7 @@
 //! Project physical trajectories to solver coordinates and decode solver iterates.
 
 use crate::numerics::accuracy::PHYSICAL;
+use crate::numerics::time_grid::map_rows;
 use crate::optimization::start::{DiscreteControls, StartingPoint};
 use crate::{Error, PreparedProblem, Schedule, Validation, deadline::Deadline};
 use oximo::expr::VarId;
@@ -225,11 +226,7 @@ impl DispatchVariables {
             head_guess,
             reserve_capacity,
             commitment: controls.unit_on.clone(),
-            unit_flow: unit_flow
-                .iter()
-                .enumerate()
-                .map(|(g, row)| layout.unit_flow(g).mean_row(row, 0.))
-                .collect::<Result<Vec<_>, _>>()?,
+            unit_flow: map_rows(&unit_flow, |g, row| layout.unit_flow(g).mean_row(row, 0.))?,
             river_withdrawal,
             river_opening,
             tunnel_opening,
@@ -296,23 +293,17 @@ impl DispatchVariables {
             storage,
             unit_flow,
             tunnel_flow,
-            tunnel_opening: physical_controls
-                .tunnel_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| layout.tunnel(e).hold_row(row))
-                .collect::<Result<Vec<_>, _>>()?,
+            tunnel_opening: map_rows(&physical_controls.tunnel_opening, |e, row| {
+                layout.tunnel(e).hold_row(row)
+            })?,
             gate_adjustment_cost: 0.,
             reserves: None,
             river_withdrawal: (0..case.system.rivers.len())
                 .map(|e| vec![0.; river_mesh(e).dt.len()])
                 .collect(),
-            river_opening: physical_controls
-                .river_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| river_mesh(e).hold_row(row))
-                .collect::<Result<Vec<_>, _>>()?,
+            river_opening: map_rows(&physical_controls.river_opening, |e, row| {
+                river_mesh(e).hold_row(row)
+            })?,
             limits: Vec::new(),
             river_release: Vec::new(),
             river_arrival_volume: Vec::new(),
@@ -322,12 +313,9 @@ impl DispatchVariables {
             plant_flow: Vec::new(),
             plant_power: Vec::new(),
             head: Vec::new(),
-            commitment: controls
-                .unit_on
-                .iter()
-                .enumerate()
-                .map(|(g, row)| layout.unit_flow(g).hold_row(row))
-                .collect::<Result<Vec<_>, _>>()?,
+            commitment: map_rows(&controls.unit_on, |g, row| {
+                layout.unit_flow(g).hold_row(row)
+            })?,
             terminal_income: Vec::new(),
             objective: 0.,
             solver_status: None,

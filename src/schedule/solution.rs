@@ -1,5 +1,6 @@
 //! Physical controls, returned trajectories, and time-axis conversions.
 
+use crate::numerics::time_grid::map_rows;
 use crate::{Error, PreparedProblem, ScheduleCase, numerics::time_grid::TimeDiscretization};
 use serde::{Deserialize, Serialize};
 
@@ -72,18 +73,13 @@ impl Schedule {
                 "unit power axes do not match the case".into(),
             ));
         }
-        let power = self
-            .unit_power
-            .iter()
-            .enumerate()
-            .map(|(g, row)| {
-                crate::numerics::time_grid::TimeDiscretization::new(
-                    &case.grid,
-                    self.time.unit_power(g),
-                )?
-                .mean_row(row, 0.)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let power = map_rows(&self.unit_power, |g, row| {
+            crate::numerics::time_grid::TimeDiscretization::new(
+                &case.grid,
+                self.time.unit_power(g),
+            )?
+            .mean_row(row, 0.)
+        })?;
         Ok((0..case.intervals())
             .map(|t| {
                 case.system
@@ -230,47 +226,27 @@ impl Schedule {
             reserve_capacity: self.reserves.as_ref().map(|r| r.capacity.clone()),
             head_guess: Some(HeadGuess {
                 grid: self.grid.clone(),
-                head: self
-                    .head
-                    .iter()
-                    .enumerate()
-                    .map(|(n, row)| mesh(self.time.node(n))?.project_rates(row, &report))
-                    .collect::<Result<Vec<_>, _>>()?,
+                head: map_rows(&self.head, |n, row| {
+                    mesh(self.time.node(n))?.project_rates(row, &report)
+                })?,
             }),
-            commitment: self
-                .commitment
-                .iter()
-                .enumerate()
-                .map(|(g, row)| held(&mesh(self.time.unit_flow(g))?, row))
-                .collect::<Result<Vec<_>, _>>()?,
-            unit_flow: self
-                .unit_flow
-                .iter()
-                .enumerate()
-                .map(|(g, row)| mesh(self.time.unit_flow(g))?.mean_row(row, 0.))
-                .collect::<Result<Vec<_>, _>>()?,
-            river_withdrawal: self
-                .river_withdrawal
-                .iter()
-                .enumerate()
-                .map(|(e, row)| {
-                    // Only a passage lets the withdrawal vary within an interval.
-                    let mesh = mesh(self.time.river_withdrawal(e))?;
-                    held(&mesh, row).or_else(|_| mesh.mean_row(row, 0.))
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            river_opening: self
-                .river_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| held(&mesh(self.time.river_withdrawal(e))?, row))
-                .collect::<Result<Vec<_>, _>>()?,
-            tunnel_opening: self
-                .tunnel_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| held(&mesh(self.time.tunnel(e))?, row))
-                .collect::<Result<Vec<_>, _>>()?,
+            commitment: map_rows(&self.commitment, |g, row| {
+                held(&mesh(self.time.unit_flow(g))?, row)
+            })?,
+            unit_flow: map_rows(&self.unit_flow, |g, row| {
+                mesh(self.time.unit_flow(g))?.mean_row(row, 0.)
+            })?,
+            river_withdrawal: map_rows(&self.river_withdrawal, |e, row| {
+                // Only a passage lets the withdrawal vary within an interval.
+                let mesh = mesh(self.time.river_withdrawal(e))?;
+                held(&mesh, row).or_else(|_| mesh.mean_row(row, 0.))
+            })?,
+            river_opening: map_rows(&self.river_opening, |e, row| {
+                held(&mesh(self.time.river_withdrawal(e))?, row)
+            })?,
+            tunnel_opening: map_rows(&self.tunnel_opening, |e, row| {
+                held(&mesh(self.time.tunnel(e))?, row)
+            })?,
         })
     }
 }
