@@ -11,9 +11,9 @@
   reachable levels. In the January 2024 week it counts on 140 m³/s through a tunnel
   that carries 87. Tighten these planes, and find out why the plans of March 2024
   and April 2020 earn 3% and 10% less than the best known.
-- A better plan on finer time steps starts the search again, which forgets the
-  plans already dispatched. Within a few seconds, small watercourses can then miss
-  their best plan, depending on which thread finishes first.
+- Within a few seconds, small watercourses can miss their best plan, depending on
+  which thread finishes first. A better plan on finer time steps starts the search
+  again on larger linear programs. Compare versions over repeated runs.
 - The tree search does not get past its first linear program on week-long
   watercourses, and cannot be interrupted when a plan with finer time steps makes
   the rest of the search unnecessary.
