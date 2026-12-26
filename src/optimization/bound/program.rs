@@ -104,15 +104,28 @@ impl Program {
         // Small errors in every column can outweigh a contradiction, so a
         // quick proof need not hold.
         for proof in [QUICK_PROOF, PHYSICAL] {
-            let (solution, solved) = self.solve(PHYSICAL, proof).ok_or(None)?;
-            if solved {
+            let (solution, status) = self.solve(PHYSICAL, proof).ok_or(None)?;
+            // Rounding can keep the solver from proving that a good point is
+            // the optimum, so check the point itself.
+            if status == PiqpStatus::Solved || self.obeyed(&solution.point) {
                 return Ok(solution.point);
             }
             if let Some(row) = self.contradiction(&solution.prices) {
                 return Err(Some(row));
             }
+            // Only a doubtful proof ends differently with a stricter one.
+            if status != PiqpStatus::PrimalInfeasible {
+                break;
+            }
         }
         Err(None)
+    }
+
+    /// Whether a point obeys every row and range.
+    fn obeyed(&self, point: &[f64]) -> bool {
+        let mut ranges = self.lb.iter().zip(&self.ub).zip(point);
+        ranges.all(|((l, u), x)| (l - x).max(x - u) <= PHYSICAL * (u - l).max(LINEAR))
+            && self.rows.list.iter().all(|row| row.redundant(point, point))
     }
 
     /// The point with states nearest to those of a plan,
@@ -123,9 +136,53 @@ impl Program {
             distance[state.index()] = 1. - 2. * value;
         }
         let cost = std::mem::replace(&mut self.cost, distance);
-        let point = self.point();
+        let nearest = self.optimum();
         self.cost = cost;
-        point.ok()
+        let nearest = nearest?;
+        let possible = self.contradiction(&nearest.prices).is_none();
+        possible.then_some(nearest.point)
+    }
+
+    /// The objective of the master at a point, less its constant.
+    pub fn income(&self, point: &[f64]) -> f64 {
+        -self.cost.iter().zip(point).map(|(c, x)| c * x).sum::<f64>()
+    }
+
+    /// Relative accuracy of an optimum.
+    pub fn accuracy(&self) -> f64 {
+        self.accuracy
+    }
+
+    /// The optimum with every state within `reach` of a plan and, together,
+    /// at most `reach · switches` from it.
+    pub fn near(
+        &self,
+        states: &[VarId],
+        plan: &[f64],
+        reach: f64,
+        switches: Option<f64>,
+    ) -> Option<Vec<f64>> {
+        let mut near = self.clone();
+        near.rows.whole.fill(false);
+        // |x − 0| = x and |x − 1| = 1 − x
+        let (mut distance, mut on) = (vec![], 0.);
+        for state in states {
+            let j = state.index();
+            let now = plan[j].round();
+            near.lb[j] = near.lb[j].max(now - reach);
+            near.ub[j] = near.ub[j].min(now + reach);
+            distance.push((j, 1. - 2. * now));
+            on += now;
+        }
+        if let Some(switches) = switches {
+            near.rows.push(Row::below(distance, reach * switches - on));
+        }
+        let mut work = Propagation::new(near.rows.list.len());
+        let all = 0..near.rows.list.len();
+        near.rows
+            .propagate(all, &mut near.lb, &mut near.ub, &mut work)
+            .ok()?;
+        near.optimum().map(|solution| solution.point)
     }
 
     pub fn fixed(&self, column: VarId) -> bool {
@@ -152,7 +209,7 @@ impl Program {
     /// solver receives neither. Decisions can determine a column up to
     /// rounding, and stretching such a range to one would turn the rounding
     /// into a contradiction.
-    fn solve(&self, margin: f64, proof: f64) -> Option<(Solution, bool)> {
+    fn solve(&self, margin: f64, proof: f64) -> Option<(Solution, PiqpStatus)> {
         let narrow = |l: f64, u: f64| {
             if u - l > 4. * margin {
                 (l + margin, u - margin)
@@ -210,7 +267,7 @@ impl Program {
         }
         let mut prices = vec![0.; self.rows.list.len()];
         if free.is_empty() {
-            return Some((Solution { point, prices }, true));
+            return Some((Solution { point, prices }, PiqpStatus::Solved));
         }
         let cost: Vec<_> = free.iter().map(|&j| self.cost[j] * width(j)).collect();
         let (lb, ub): (Vec<_>, Vec<_>) = free.iter().map(|_| narrow(0., 1.)).unzip();
@@ -234,11 +291,12 @@ impl Program {
                     eps_duality_gap_abs: PHYSICAL,
                     eps_duality_gap_rel: self.accuracy,
                     eps_infeasible: proof,
-                    max_iter: 200,
+                    // Solves that converge need about 50. Others stop at
+                    // rounding, and more iterations change nothing.
+                    max_iter: 100,
                 },
             )
             .ok()?;
-        let solved = solution.status == PiqpStatus::Solved;
         for (&j, y) in free.iter().zip(solution.x) {
             point[j] += width(j) * y;
         }
@@ -248,7 +306,7 @@ impl Program {
         for (&(i, scale), (hi, lo)) in ranged.iter().zip(solution.z_u.iter().zip(&solution.z_l)) {
             prices[i] = (hi - lo) * scale;
         }
-        Some((Solution { point, prices }, solved))
+        Some((Solution { point, prices }, solution.status))
     }
 
     /// The rows added up with the multipliers `y` of an infeasible solve,

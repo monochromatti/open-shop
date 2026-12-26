@@ -32,27 +32,26 @@ Results with the inputs that the repository now generates. The gap is that of
 
 | Case | Allowance (s) | Income | Gap | First schedule (s) |
 | --- | ---: | ---: | ---: | ---: |
-| Tokke–Vinje, 1 September 2024, 7 days | 45 | 5,769,570 | 0.72% | 16.5 |
-| The same, 14 days | 90 | 12,667,839 | 1.33% | 37.7 |
-| Tokke–Vinje, 15 January 2024, 2 days | 45 | 1,101,895 | 3.0% | 4.6 |
-| The same, 7 days | 100 | 4,082,383 | 5.5% | 27.2 |
-| Tokke–Vinje, 15 March 2024, 7 days | 100 | 1,616,944 | 10.6% | 18.8 |
-| Tokke–Vinje, 15 April 2020, 7 days | 100 | 83,205 | 18.6% | 9.0 |
-| Tokke–Vinje, 15 April 2021, 7 days | 45 | 1,631,398 | 7.8% | 17.2 |
-| Tokke–Vinje, 15 May 2022, 7 days | 45 | 29,309,509 | 1.0% | 12.4 |
+| Tokke–Vinje, 1 September 2024, 7 days | 45 | 5,763,847 | 0.82% | 16.2 |
+| The same, 14 days | 90 | 12,667,839 | 1.33% | 32.9 |
+| Tokke–Vinje, 15 January 2024, 2 days | 45 | 1,105,698 | 2.6% | 3.3 |
+| The same, 7 days | 100 | 4,082,411 | 3.4% | 26.3 |
+| Tokke–Vinje, 15 March 2024, 7 days | 100 | 1,669,008 | 7.2% | 15.7 |
+| Tokke–Vinje, 15 April 2020, 7 days | 100 | 93,702 | 5.3% | 9.0 |
+| Tokke–Vinje, 15 April 2021, 7 days | 45 | 1,631,398 | 7.2% | 14.8 |
+| Tokke–Vinje, 15 May 2022, 7 days | 45 | 29,292,261 | 1.1% | 11.2 |
 | `fixed`, 7 days | 15 | 493,918 | 1.18% | 0.7 |
-| `distributed`, 7 days | 15 | 493,266 | 1.28% | 2.0 |
+| `distributed`, 7 days | 15 | 493,417 | 1.24% | 2.0 |
 | `joined-lakes`, 7 days | 15 | 462,267 | 0.12% | 0.3 |
 | `shared-tunnel`, 7 days | 15 | 967,775 | 0.07% | 0.7 |
 | `river-lakes`, 7 days | 15 | 539,437 | 0.83% | 0.7 |
 | `adjustable-gates`, 7 days | 15 | 599,924 | 2.26% | 0.7 |
 | `small-forebay`, 7 days | 15 | 435,485 | 4.31% | 0.5 |
-| `small-forebay-distributed`, 7 days | 15 | 443,932 | 7.86% | 4.0 |
+| `small-forebay-distributed`, 7 days | 15 | 443,932 | 7.86% | 4.1 |
 
 Times and gaps vary between runs: one bound step can finish just before or
-after the time limit. The September week also ended at 2.0% once, and the
-January week at 3.6%. After only 45 seconds, the bound of the April 2020 week was
-27.5% above the income in two runs and 82% in a third.
+after the time limit. The September week also ended at 2.0%. After only 60
+seconds, the April 2020 week had an income of 83,000–92,000 and a gap of 8–19%.
 
 The winter starts gave no schedule before. Våmarvatn is then nearly empty, and
 the best plans draw it down to its lowest level. Its inflow through the open
@@ -68,12 +67,14 @@ tunnel may carry 246 m³/s, but the head drives about 80 m³/s. The better law a
 raised income by 3–4% in January, because plans are rounded solutions of
 the same relaxation.
 
-The April 2020 gap has another cause: prices are close to the value of the stored
-water, and the plan runs several units at a loss. In a linear program of this
-size the tree search does not get past its first node, so nothing corrects the
-rounding. In an experiment, each on/off state could move by 0.3 from the present
-plan, and the states that used most of that room were switched. This raised the
-verified income to 89,516, but the method is not reliable on the other weeks yet.
+The April 2020 gap had another cause: prices are close to the value of the stored
+water, and the plan ran several units at a loss. In a linear program of this
+size the tree search does not get past its first node, so nothing corrected the
+rounding. Plans are now improved by switching the states that raise income
+(`completion.rs`). That raised the income of this week from 83,205 to 93,702
+and closed most of the gap. In the March week it raised income from 1,616,944
+to 1,669,008. The September and May weeks lost about 0.1%, because their
+rounded plans are already good and the improvement takes time from dispatch.
 
 The sections below were measured before these inputs changed. Their
 Tokke–Vinje cases have the previous inflow scaling, and their two cascades are

@@ -288,7 +288,10 @@ A bound holds only for the time steps on which it was computed, and a plan can
 need finer steps than the case. Without a plan, the search therefore first finds
 one verified schedule. Its time steps, divided further if its accuracy requires,
 become the common grid for the search and the bound. If a better plan needs finer
-steps still, the search continues from that plan on its steps.
+steps still, the search continues from that plan on its steps. If time runs out
+before these steps have a bound, the report holds the better plan and the bound of
+the earlier steps. `bound.covers(&schedule)` is then false, the reported gap is only
+indicative, and `solve_with_gap` does not accept it.
 
 One search tree decides unit states, listed gate positions and river
 operating states, and dispatches each plan it finds. An existing plan sets

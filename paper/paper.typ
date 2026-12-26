@@ -1470,6 +1470,23 @@ piecewise linear inflow, so storage within a step is a piecewise quadratic
 curve. Each piece lies between its smallest and largest Bernstein coefficients,
 and we limit these.
 
+Rounding ignores what a decision earns, so we then improve the plan. Let
+$x^circle.small$ be its on/off states and $V(x)$ the greatest income of the
+completion program with states $x$, a concave function. We solve
+
+$ max V(x) quad "with" quad abs(x_i - x_i^circle.small) <= Delta, quad
+  sum_i abs(x_i - x_i^circle.small) <= Delta n, $
+
+with $Delta = 0.3$, and complete a plan near
+$x^circle.small + (x - x^circle.small) \/ Delta$, which switches the states that
+used most of their room. A whole switch moves $1 \/ Delta$ times the water of
+a small move, so $n$ limits the number of switches. It is first the sum of the
+moves without this limit. Let $s = (V(x) - V(x^circle.small)) \/ Delta$ be the
+slope and let $m$ switches change income by $c$. The parabola through both has
+its top at $n = m s \/ (2 (s - c))$, the next limit. We keep a plan that
+earns more. We stop when a small move gains less than the accuracy of the
+programs, when less than one switch is left, or when no plan is found.
+
 The rows for tunnels, units and storage within steps are approximate or stricter
 than the physics. They guide the completion of a plan only and never enter the
 bound.
