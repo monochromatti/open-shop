@@ -17,7 +17,8 @@ fn reservoir(name: &str, head: f64, volume: f64, slope: f64) -> Reservoir {
 }
 fn river(source: &str, target: &str, element: Option<Element>) -> River {
     River {
-        operation: Default::default(),
+        minimum_flow: 0.,
+        switching: Default::default(),
         name: "Reach".into(),
         source: source.into(),
         target: target.into(),

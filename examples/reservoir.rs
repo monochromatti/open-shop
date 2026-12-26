@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Bounds::new(35., 105.),
         Efficiency::constant(0.9),
     );
-    unit.operation.startup_cost = 100.0.into();
+    unit.switching.startup_cost = 100.0.into();
     let system = HydroSystem {
         reservoirs: vec![Reservoir {
             inflow: Default::default(),

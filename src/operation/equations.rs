@@ -1,5 +1,6 @@
 //! The same unit and aggregate operating equations for commitment and dispatch.
 
+use super::States;
 use crate::{ScheduleCase, model::Topology};
 use oximo::prelude::*;
 
@@ -13,6 +14,16 @@ pub(crate) struct OperatingExpressions<'a> {
     pub stops: Vec<Vec<Expr<'a>>>,
     pub plant_on: Vec<Vec<Expr<'a>>>,
 }
+
+/// Hold every state for its least time.
+pub(crate) fn hold_states<'a>(m: &Model, states: &States, on: &[Expr<'a>], zero: Expr<'a>) {
+    for row in &states.least_times {
+        let terms = row.coefficients.iter();
+        let lhs = terms.fold(zero, |sum, &(t, a)| sum + on[t] * a);
+        constraint!(m, lhs >= row.rhs);
+    }
+}
+
 pub(crate) fn constrain(
     m: &Model,
     case: &ScheduleCase,
@@ -33,13 +44,7 @@ pub(crate) fn constrain(
         let scale_q = u.flow.max.max(1.);
         let scale_p = u.power.max.max(1.);
         let zero = power[g][0] * 0.;
-        for row in &topology.unit_commitment[g] {
-            let lhs = row
-                .coefficients
-                .iter()
-                .fold(zero, |sum, &(t, a)| sum + on[g][t] * a);
-            constraint!(m, lhs >= row.rhs);
-        }
+        hold_states(m, &operating.unit_states[g], &on[g], zero);
         for t in 0..nt {
             let limits = &operating.units[g][t];
             if let Some(fixed) = limits.forced {
@@ -100,13 +105,7 @@ pub(crate) fn constrain(
         };
         let scale_q = total(|u| u.flow.max).max(1.);
         let scale_p = total(|u| u.power.max).max(1.);
-        for row in &topology.plant_commitment[i] {
-            let lhs = row
-                .coefficients
-                .iter()
-                .fold(zero, |sum, &(t, a)| sum + plant_on[i][t] * a);
-            constraint!(m, lhs >= row.rhs);
-        }
+        hold_states(m, &operating.plant_states[i], &plant_on[i], zero);
         for t in 0..nt {
             let limits = &operating.plants[i][t];
             if let Some(fixed) = limits.forced {

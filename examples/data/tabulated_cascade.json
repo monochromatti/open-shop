@@ -89,7 +89,7 @@
           "options": {"interpolation": "pchip"}
         },
         "loss_factor": 0.002,
-        "operation": {"startup_cost": 100.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}},
+        "switching": {"startup_cost": 100.0}, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}},
         "plant": "Station A"
       },
       {
@@ -111,7 +111,7 @@
           "flow": [{"min": 5.0, "max": 14.25}, {"min": 5.0, "max": 14.625}, {"min": 5.0, "max": 15.0}],
           "options": {"interpolation": "pchip"}
         },
-        "operation": {"startup_cost": 60.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}},
+        "switching": {"startup_cost": 60.0}, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}},
         "plant": "Station B"
       },
       {
@@ -136,7 +136,7 @@
           "flow": [{"min": 5.0, "max": 42.75}, {"min": 5.0, "max": 43.875}, {"min": 5.0, "max": 45.0}],
           "options": {"interpolation": "pchip"}
         },
-        "operation": {"startup_cost": 80.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}},
+        "switching": {"startup_cost": 80.0}, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}},
         "plant": "Lower station"
       }
     ],

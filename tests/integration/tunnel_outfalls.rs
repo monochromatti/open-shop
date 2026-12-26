@@ -28,7 +28,8 @@ fn case(transport: RiverTransport) -> ScheduleCase {
             tunnels: vec![tunnel],
             rivers: vec![River {
                 passage: None,
-                operation: Default::default(),
+                minimum_flow: 0.,
+                switching: Default::default(),
                 name: "Reach".into(),
                 source: "Outfall".into(),
                 target: "Lower".into(),

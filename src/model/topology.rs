@@ -2,16 +2,13 @@
 
 use super::{Bounds, ScheduleCase};
 use crate::Error;
-use crate::UnitHistory;
 use crate::hydraulics::passage::PreparedPassage;
-use crate::operation::commitment_inequalities;
 use std::collections::HashMap;
 
 pub(crate) struct Topology {
     pub unit_nodes: Vec<(usize, usize)>,
     pub unit_plants: Vec<usize>,
     pub plant_units: Vec<Vec<usize>>,
-    pub plant_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
     pub exclusions: Vec<Vec<Vec<usize>>>,
     pub incidence: Vec<Vec<(usize, f64)>>,
     pub tunnel_nodes: Vec<(usize, usize)>,
@@ -19,7 +16,6 @@ pub(crate) struct Topology {
     pub passages: Vec<Option<std::sync::Arc<PreparedPassage>>>,
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
     pub unit_outfalls: Vec<Option<usize>>,
-    pub unit_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
     /// What the water passes from the machines of each plant to its target.
     pub outlets: Vec<Option<std::sync::Arc<PreparedPassage>>>,
     /// Free outfalls from reservoirs into rivers, by river.
@@ -122,7 +118,7 @@ impl ScheduleCase {
             for (name, bounds) in [("flow", u.flow), ("power", u.power), ("head", u.head)] {
                 bounds.validate(&format!("{} {name}", u.name))?;
             }
-            u.operation.validate(&u.name, self.grid[0])?;
+            u.history.validate(&u.name, self.grid[0])?;
             if !u.minimum_efficiency.is_finite() || !(0. ..=1.).contains(&u.minimum_efficiency) {
                 return Err(Error::Input(format!(
                     "{}: invalid least efficiency",
@@ -181,7 +177,6 @@ impl ScheduleCase {
             unit_nodes.push((source, target));
             unit_outfalls.push(outfall);
         }
-        let mut plant_commitment = Vec::new();
         let mut outlets = Vec::new();
         for (i, p) in s.plants.iter().enumerate() {
             if plant_units[i].is_empty() {
@@ -208,14 +203,6 @@ impl ScheduleCase {
             }
             let prepare = |passage| std::sync::Arc::new(PreparedPassage::new(passage));
             outlets.push(p.outlet.as_ref().map(prepare));
-            p.operation.validate(&p.name)?;
-            let histories: Vec<_> = members.iter().map(|g| &g.operation.history).collect();
-            plant_commitment.push(commitment_inequalities(
-                UnitHistory::state(&histories),
-                p.operation.minimum_up_time,
-                p.operation.minimum_down_time,
-                &self.grid,
-            ));
         }
         let mut exclusions = Vec::new();
         let mut exclusion_names = std::collections::HashSet::new();
@@ -249,7 +236,7 @@ impl ScheduleCase {
             }
             if groups
                 .iter()
-                .filter(|group| group.iter().any(|&g| s.units[g].operation.history.was_on()))
+                .filter(|group| group.iter().any(|&g| s.units[g].history.was_on()))
                 .count()
                 > 1
             {
@@ -410,23 +397,10 @@ impl ScheduleCase {
             root[rb] = ra;
             fixed[ra] |= fixed[rb];
         }
-        let unit_commitment: Vec<_> = s
-            .units
-            .iter()
-            .map(|u| {
-                commitment_inequalities(
-                    UnitHistory::state(&[&u.operation.history]),
-                    u.operation.minimum_up_time,
-                    u.operation.minimum_down_time,
-                    &self.grid,
-                )
-            })
-            .collect();
         Ok(Topology {
             unit_nodes,
             unit_plants,
             plant_units,
-            plant_commitment,
             exclusions,
             incidence,
             tunnel_nodes,
@@ -447,7 +421,6 @@ impl ScheduleCase {
                 .collect::<Result<_, _>>()?,
             tunnel_incidence,
             unit_outfalls,
-            unit_commitment,
             outlets,
         })
     }

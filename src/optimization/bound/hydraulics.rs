@@ -886,10 +886,14 @@ impl<'m> Network<'_, 'm> {
         let starts: Vec<Vec<Expr<'m>>> = (0..nr)
             .map(|k| (0..nc).map(|j| river_start[[k, j]].into()).collect())
             .collect();
-        let river_cost =
-            problem
-                .limits
-                .constrain_states(model, self.columns, &on, &starts, self.zero);
+        let river_cost = problem.limits.constrain_states(
+            model,
+            &problem.data.operating,
+            self.columns,
+            &on,
+            &starts,
+            self.zero,
+        );
         let limits = LimitVariables {
             columns: self.columns,
             power: &problem.mesh.means(self.power, self.zero)?,

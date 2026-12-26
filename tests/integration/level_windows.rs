@@ -119,7 +119,8 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
         .push(Limit::new("Plan", Quantity::flow("Unit")).equal(0.3));
     c.system.rivers.push(River {
         passage: None,
-        operation: Default::default(),
+        minimum_flow: 0.,
+        switching: Default::default(),
         name: "Pulse".into(),
         source: "Upstream".into(),
         target: "Lake".into(),

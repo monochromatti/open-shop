@@ -43,10 +43,6 @@ impl Series {
         }
     }
 
-    pub(crate) fn is_constant(&self) -> bool {
-        self.values().windows(2).all(|v| v[0] == v[1])
-    }
-
     /// Value from `time` on, unless the series begins later.
     pub fn at(&self, time: f64) -> Option<f64> {
         match self {

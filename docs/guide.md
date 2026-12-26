@@ -437,8 +437,8 @@ discharge and negative hydraulic work.
 
 A `Plant::new(name, source, target)` groups units with common hydraulic
 endpoints. A [limit](#limits) that names a plant applies to the sum over its units.
-The plant is on if any member is on, and `operation` sets its minimum operating
-times.
+The plant runs while any member runs, and its `switching` sets the least times in each
+state and the [costs of starting and stopping](#starting-and-stopping).
 
 The machines of a plant discharge into its target. If the water first passes
 something on its way there, give the plant an `outlet`: a [passage](#passages)
@@ -500,13 +500,39 @@ A curve must cover the power range `[power.min, power.max]` of the running unit
 and give increasing shaft power there. It need not reach zero, because a stopped
 unit has exactly zero power.
 
-## Unit and plant operation
+## Starting and stopping
 
-`UnitOperation` defaults to a unit that has just been stopped, with no minimum
-operating times or transition costs. Set `minimum_up_time` and `minimum_down_time`
-in hours. An obligation may extend beyond the horizon; it is not necessary to finish
-every run before the end. `startup_cost` and `shutdown_cost` charge each start and
-stop once.
+A unit either runs within its range of flow and power, or stands still. A plant runs
+while any of its units runs. A river with a `minimum_flow` carries at least that flow
+or is dry. All three have the same `switching`:
+
+| Field | Meaning |
+| --- | --- |
+| `minimum_up_time`, `minimum_down_time` | Least hours in each state |
+| `startup_cost`, `shutdown_cost` | Cost of each start and stop, which may change over time |
+
+```rust
+use openshop::{HydroSystem, Series, Switching};
+
+fn switching(system: &mut HydroSystem) {
+    system.units[0].switching.startup_cost = 100.0.into();
+    // Charged once for the first unit of the plant, and dearer at night.
+    system.plants[0].switching.startup_cost =
+        Series::steps(vec![0., 6., 22.], vec![400., 250., 400.]);
+    system.rivers[0].minimum_flow = 4.;
+    system.rivers[0].switching = Switching {
+        minimum_up_time: 6.,
+        minimum_down_time: 12.,
+        ..Default::default()
+    };
+}
+```
+
+A minimum time may extend beyond the horizon; it is not necessary to finish every run
+before the end. The [history](#before-the-start) gives the state before the start. A
+unit without a history has just been stopped, and a river without one was dry.
+A limit on `Quantity::running(name)` prescribes a state. Natural inflow and water from
+upstream count in the flow of a river, so a dry state cannot erase them.
 
 `Unit::minimum_efficiency` restricts the machine's actual hydraulic efficiency;
 it does not replace low curve values with a floor. The same restriction applies
@@ -530,8 +556,8 @@ river flow. In Rust, use `History::steps(times, values)` for constant values and
 
 | Field | Quantity | Used for |
 | --- | --- | --- |
-| `unit.operation.history.on` | 1 running, 0 stopped | minimum times, start costs |
-| `unit.operation.history.flow`, `.power` | m³/s, MW | the first change, earlier periods |
+| `unit.history.on` | 1 running, 0 stopped | minimum times, start costs |
+| `unit.history.flow`, `.power` | m³/s, MW | the first change, earlier periods |
 | `river.history` | release, m³/s | water on its way, the first change, earlier periods |
 | `reservoir.history` | storage, m³ | range of the level |
 | `tunnel.opening_history` | gate opening | closure waits, adjustment cost |
@@ -646,7 +672,7 @@ The same in JSON:
 | `head(from, to)` | m | Level of one reservoir or boundary above another |
 | `opening` | 0 to 1 | Gate of a tunnel or river |
 | `OpenGates` | number | Tunnels with an open gate, also when no water flows |
-| `running` | 0 or 1 | State of a unit or plant |
+| `running` | 0 or 1 | State of a unit, a plant or a river with a `minimum_flow` |
 
 `Quantity::Flow { through, arriving, inflow }` sums flows of both kinds and adds a
 known `inflow`, for example at a gauge below several outlets. A limit names each
@@ -727,11 +753,6 @@ fn heads() -> [Limit; 2] {
 
 These are differences between water levels, before losses in tunnels and machines.
 A pump lifts water, so its head runs from the upper level to the lower one.
-
-A river with a limit `min(4.).while_running("Bypass")` on its own flow is either dry
-or carries at least 4 m³/s. Its `operation.startup_cost` and `shutdown_cost` then
-charge changes between these states, and its history must give the state before the
-start. Natural inflow and water from upstream remain; a dry state cannot erase them.
 
 ### Prices
 

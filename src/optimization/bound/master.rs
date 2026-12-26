@@ -627,7 +627,7 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
             && problem.data.operating.units[a] == problem.data.operating.units[b]
             && [a, b]
                 .iter()
-                .all(|&g| topology.unit_commitment[g].is_empty())
+                .all(|&g| problem.data.operating.unit_states[g].least_times.is_empty())
     };
     // A plant at the end of its own pipe can trade places with another one
     // when both have the same units.
@@ -649,8 +649,12 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
             && root(a) == root(b)
             && pipe(na).is_some()
             && equal_pipes(pipe(na), pipe(nb))
-            && topology.plant_commitment[p].is_empty()
-            && topology.plant_commitment[q].is_empty()
+            && problem.data.operating.plant_states[p]
+                .least_times
+                .is_empty()
+            && problem.data.operating.plant_states[q]
+                .least_times
+                .is_empty()
             && left.len() == right.len()
             && left.len() == topology.plant_units[p].len()
             && left

@@ -147,7 +147,7 @@ impl PreparedProblem<'_> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         for (g, unit) in next.system.units.iter_mut().enumerate() {
-            let history = &mut unit.operation.history;
+            let history = &mut unit.history;
             if history.on.is_empty() {
                 history.on = history.states().steps_of_state();
             }

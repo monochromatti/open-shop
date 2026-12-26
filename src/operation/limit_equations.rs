@@ -156,15 +156,13 @@ struct Moments {
     bounds: Vec<Bounds>,
 }
 
-/// Two states of a river: dry, or with at least its smallest flow.
-pub(crate) struct RiverState {
+/// Mean release of a river with two states in each interval, between its
+/// smallest flow and its capacity while it runs.
+pub(crate) struct RiverRows {
     pub river: usize,
     pub minimum: f64,
-    pub initial_on: bool,
     rates: Vec<LinearForm>,
     capacity: Vec<f64>,
-    startup_cost: Vec<f64>,
-    shutdown_cost: Vec<f64>,
 }
 
 struct Row {
@@ -178,7 +176,7 @@ pub(crate) struct LimitEquations {
     observations: Vec<Observation>,
     moments: Vec<Moments>,
     rows: Vec<Row>,
-    pub rivers: Vec<RiverState>,
+    pub rivers: Vec<RiverRows>,
     /// Mean flow in pieces of the horizon, for limits whose past flow the
     /// histories of their objects do not give.
     pub recorded: Vec<Option<Vec<Piece>>>,
@@ -238,7 +236,7 @@ impl<'a> Integrals<'a> {
             self.members(part)
                 .into_iter()
                 .map(|g| {
-                    let history = &self.case.system.units[g].operation.history;
+                    let history = &self.case.system.units[g].history;
                     if flow { &history.flow } else { &history.power }
                 })
                 .collect()
@@ -594,25 +592,6 @@ impl LimitEquations {
             data.recorded.push(record(&integrals, limit)?);
             match limit.place {
                 Place::Moments => data.observe_moments(&integrals, limit),
-                Place::RiverState(r) => {
-                    let intervals = case.grid.windows(2);
-                    data.rivers.push(RiverState {
-                        river: r,
-                        minimum: operating.river_minimum_on[r].unwrap(),
-                        initial_on: operating
-                            .river_on(r, operating.river_previous[r].unwrap().mean),
-                        rates: intervals
-                            .map(|w| {
-                                routing.releases[r]
-                                    .integral(w[0], w[1])
-                                    .scaled(1. / (w[1] - w[0]))
-                            })
-                            .collect(),
-                        capacity: operating.river_capacity[r].clone(),
-                        startup_cost: operating.river_startup_cost[r].clone(),
-                        shutdown_cost: operating.river_shutdown_cost[r].clone(),
-                    });
-                }
                 Place::Windows => data.observe(&integrals, i, limit, true)?,
                 Place::Narrowing
                     if matches!(limit.measured, Measured::Flow { .. } | Measured::Power(_)) =>
@@ -621,6 +600,21 @@ impl LimitEquations {
                 }
                 Place::Narrowing | Place::LevelRange | Place::Head | Place::OpenGates => {}
             }
+        }
+        for (r, river) in operating.river_states.iter().enumerate() {
+            let Some(river) = river else { continue };
+            let intervals = case.grid.windows(2);
+            data.rivers.push(RiverRows {
+                river: r,
+                rates: intervals
+                    .map(|w| {
+                        let volume = routing.releases[r].integral(w[0], w[1]);
+                        volume.scaled(1. / (w[1] - w[0]))
+                    })
+                    .collect(),
+                capacity: operating.river_capacity[r].clone(),
+                minimum: river.minimum,
+            });
         }
         let finite = |f: &LinearForm| {
             f.constant.is_finite() && f.coefficients.values().all(|c| c.is_finite())
@@ -1041,6 +1035,7 @@ impl LimitEquations {
     pub fn constrain_states<'a>(
         &self,
         model: &oximo::Model,
+        operating: &OperatingData,
         columns: &[Expr<'a>],
         on: &[Vec<Expr<'a>>],
         starts: &[Vec<Expr<'a>>],
@@ -1049,23 +1044,29 @@ impl LimitEquations {
         use oximo::prelude::*;
         let mut cost = zero;
         for (k, river) in self.rivers.iter().enumerate() {
+            let data = operating.river_states[river.river].as_ref().unwrap();
+            let states = &data.states;
+            super::equations::hold_states(model, states, &on[k], zero);
             for t in 0..river.rates.len() {
                 let scale = river.capacity[t].max(river.minimum).max(1.);
                 let q = linear_expression(&river.rates[t], columns, zero) / scale;
                 let state = on[k][t];
                 let start = starts[k][t];
                 let prior = if t == 0 {
-                    zero + if river.initial_on { 1. } else { 0. }
+                    zero + f64::from(states.initial.on)
                 } else {
                     on[k][t - 1]
                 };
+                if let Some(fixed) = data.forced[t] {
+                    constraint!(model, state == f64::from(fixed));
+                }
                 constraint!(model, q >= state * (river.minimum / scale));
                 constraint!(model, q <= state * (river.capacity[t] / scale));
                 constraint!(model, start >= state - prior);
                 constraint!(model, start <= state);
                 constraint!(model, start <= 1. - prior);
                 let stop = start - state + prior;
-                cost = cost + start * river.startup_cost[t] + stop * river.shutdown_cost[t];
+                cost = cost + start * states.startup_cost[t] + stop * states.shutdown_cost[t];
             }
         }
         cost

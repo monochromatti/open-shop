@@ -196,7 +196,7 @@ impl<'m> Master<'m> {
             for j in 0..nc {
                 let state = on[[g, j]];
                 let previous = if j == 0 {
-                    zero + f64::from(unit.operation.history.was_on())
+                    zero + f64::from(operating.unit_states[g].initial.on)
                 } else {
                     on[[g, j - 1]].into()
                 };
@@ -207,7 +207,9 @@ impl<'m> Master<'m> {
                 if let Some(fixed) = fixed {
                     model.fix(state, f64::from(fixed))?;
                 }
-                value = value - started * limits.startup_cost - stopped * limits.shutdown_cost;
+                let states = &operating.unit_states[g];
+                value =
+                    value - started * states.startup_cost[j] - stopped * states.shutdown_cost[j];
                 starts.push(started.into());
                 stops.push(stopped);
             }
@@ -270,6 +272,25 @@ impl<'m> Master<'m> {
                     .collect()
             })
             .collect();
+        // A plant starts with its first unit and stops with its last one.
+        let priced: Vec<_> = (0..system.plants.len())
+            .filter(|&p| operating.plant_states[p].priced())
+            .collect();
+        variable!(model, 0. <= plant_start[k in 0..priced.len(),j in 0..nc] <= 1.);
+        for (k, &p) in priced.iter().enumerate() {
+            let states = &operating.plant_states[p];
+            for j in 0..nc {
+                let previous = if j == 0 {
+                    zero + f64::from(states.initial.on)
+                } else {
+                    plant_on[[p, j - 1]].into()
+                };
+                let started = plant_start[[k, j]];
+                let stopped = commitment::transition(model, plant_on[[p, j]], previous, started);
+                value =
+                    value - started * states.startup_cost[j] - stopped * states.shutdown_cost[j];
+            }
+        }
         let reserve = if problem.data.reserves.groups.is_empty() {
             None
         } else {

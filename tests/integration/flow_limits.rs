@@ -118,7 +118,7 @@ fn a_period_crossing_the_start_uses_the_complete_flow_history() {
         if own {
             limit.history = history.clone();
         } else {
-            let past = &mut c.system.units[0].operation.history;
+            let past = &mut c.system.units[0].history;
             *past = UnitHistory::running(0., 1.);
             past.flow = history.clone();
         }
@@ -200,8 +200,8 @@ fn a_rolling_mean_limits_every_window_of_its_length() {
     c.grid = vec![0., 1., 2., 3., 4.];
     c.prices = Series::on_grid(&c.grid, vec![100., 90., 10., 80.]);
     crate::prescribe(&mut c, "Unit", vec![true; 4]);
-    c.system.units[0].operation.history = UnitHistory::running(0., 2.);
-    c.system.units[0].operation.history.flow = History::steps(vec![-2., 0.], vec![6.]);
+    c.system.units[0].history = UnitHistory::running(0., 2.);
+    c.system.units[0].history.flow = History::steps(vec![-2., 0.], vec![6.]);
     c.limits.push(gauge().window(Window::Rolling(2.)).max(8.));
     let s = solve(&c);
     // Two hours together pass at most 16: 10 after the past 6, then 6. The
@@ -252,8 +252,8 @@ fn limited_case() -> ScheduleCase {
     };
     c.system.reservoirs[0].water_value = 0.004;
     c.system.units[0].head = Bounds::new(80., 115.);
-    c.system.units[0].operation.history = UnitHistory::running(0., 1.);
-    c.system.units[0].operation.history.flow = History::steps(vec![-1., 0.], vec![9.]);
+    c.system.units[0].history = UnitHistory::running(0., 1.);
+    c.system.units[0].history.flow = History::steps(vec![-1., 0.], vec![9.]);
     let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., 1.);
     gate.continuous_opening = Some(Bounds::new(0.05, 1.));
     gate.gate_positions = vec![0.];

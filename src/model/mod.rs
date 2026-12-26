@@ -444,7 +444,7 @@ pub struct Plant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outlet: Option<crate::Passage>,
     #[serde(default)]
-    pub operation: crate::PlantOperation,
+    pub switching: crate::Switching,
 }
 impl Plant {
     pub fn new(
@@ -458,7 +458,7 @@ impl Plant {
             target: target.into(),
             discharge_river: None,
             outlet: None,
-            operation: Default::default(),
+            switching: Default::default(),
         }
     }
 }
@@ -491,7 +491,10 @@ pub struct Unit {
     #[serde(default)]
     pub loss_factor: f64,
     #[serde(default)]
-    pub operation: crate::UnitOperation,
+    pub switching: crate::Switching,
+    /// What is known about the unit before the start.
+    #[serde(default)]
+    pub history: crate::UnitHistory,
     #[serde(default)]
     pub reserve: crate::ReserveQualification,
 }
@@ -516,7 +519,8 @@ impl Unit {
             pump_characteristic: None,
             electrical_efficiency: Default::default(),
             loss_factor: 0.,
-            operation: Default::default(),
+            switching: Default::default(),
+            history: Default::default(),
             reserve: Default::default(),
         }
     }
@@ -598,8 +602,6 @@ pub struct HydroSystem {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct River {
-    #[serde(default)]
-    pub operation: crate::RiverOperation,
     /// What water passes on its way from the source reservoir into the reach,
     /// where it falls freely. Its discharge follows from the reservoir level
     /// and the opening of its gate, if it has one. Without a passage the
@@ -613,6 +615,13 @@ pub struct River {
     pub source: String,
     pub target: String,
     pub capacity: f64,
+    /// If positive, the river has two states: it runs and carries at least this
+    /// flow, m³/s, or it is dry. Natural inflow counts, and a river with inflow
+    /// cannot be dry.
+    #[serde(default)]
+    pub minimum_flow: f64,
+    #[serde(default)]
+    pub switching: crate::Switching,
     #[serde(default)]
     pub transport: crate::RiverTransport,
     #[serde(default = "one")]

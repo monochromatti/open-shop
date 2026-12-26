@@ -39,7 +39,7 @@ fn pumped_case() -> ScheduleCase {
         Bounds::new(200., 300.),
         Efficiency::constant(0.91),
     );
-    turbine.operation.startup_cost = 10.0.into();
+    turbine.switching.startup_cost = 10.0.into();
     let mut pump = Unit::new(
         "Pump",
         "Pumping",
@@ -50,7 +50,7 @@ fn pumped_case() -> ScheduleCase {
     );
     pump.mode = UnitMode::Pump;
     pump.electrical_efficiency = 0.96.into();
-    pump.operation.startup_cost = 10.0.into();
+    pump.switching.startup_cost = 10.0.into();
     ScheduleCase {
         limits: vec![
             crate::held("Turbine", true).equal(Series::steps(vec![0., 2.], vec![0., 1.])),

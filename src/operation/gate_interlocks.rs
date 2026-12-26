@@ -129,7 +129,7 @@ impl GateInterlocks {
                 let first = pending.iter().copied().fold(start, f64::min);
                 if !pending.is_empty()
                     && units.iter().any(|&g| {
-                        let state = UnitHistory::state(&[&s.units[g].operation.history]);
+                        let state = UnitHistory::state(&[&s.units[g].history]);
                         state.on || state.hours < start - first
                     })
                 {

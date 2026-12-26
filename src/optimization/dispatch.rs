@@ -523,6 +523,11 @@ impl<'a, 'm> Formulation<'a, 'm> {
     /// River operating states are fixed; return their transition cost.
     fn river_states(&self, columns: &[Expr<'m>]) -> Expr<'m> {
         let (zero, limits) = (self.zero, &self.problem.limits);
+        let operating = &self.problem.data.operating;
+        let states = |k: usize| {
+            let river = operating.river_states[limits.rivers[k].river].as_ref();
+            &river.unwrap().states
+        };
         let indicator = |on: bool| zero + if on { 1. } else { 0. };
         let river_on: Rows<'m> = self
             .controls
@@ -540,7 +545,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .enumerate()
                     .map(|(t, &on)| {
                         let prior = if t == 0 {
-                            limits.rivers[k].initial_on
+                            states(k).initial.on
                         } else {
                             row[t - 1]
                         };
@@ -549,7 +554,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .collect()
             })
             .collect();
-        limits.constrain_states(self.m, columns, &river_on, &river_starts, zero)
+        limits.constrain_states(self.m, operating, columns, &river_on, &river_starts, zero)
     }
 
     /// Every routed release within the river capacity of its interval.
@@ -1256,15 +1261,12 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 flows.push(flow);
                 revenue =
                     revenue + power * (u.mode.power_sign() * problem.data.operating.prices[j] * dt);
-                let (start, stop) = u.operation.transitions(&commitment[g], j);
-                if t == mesh.cells[j].start {
-                    revenue = revenue
-                        - if start { limits.startup_cost } else { 0. }
-                        - if stop { limits.shutdown_cost } else { 0. };
-                }
             }
+            let states = &operating.unit_states[g];
+            let [starts, stops] = states.costs(&commitment[g]);
+            revenue = revenue - (starts + stops);
             let transitions: Vec<_> = (0..self.nc)
-                .map(|j| u.operation.transitions(&commitment[g], j))
+                .map(|j| states.transitions(&commitment[g], j))
                 .collect();
             units.power.push(powers);
             units.flow.push(flows);
@@ -1358,9 +1360,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
     /// Limits on differences between water levels while they apply.
     fn head_limits(&mut self, operating_head: &[Vec<Expr<'m>>]) -> Result<(), Error> {
         let (m, problem) = (self.m, self.problem);
-        let units = &problem.case().system.units;
+        let operating = &problem.data.operating;
         let on = &self.controls.unit_on;
-        for limit in &problem.data.operating.heads {
+        for limit in &operating.heads {
             for (j, &bounds) in limit.bounds.iter().enumerate() {
                 let applies = match limit.when {
                     None => true,
@@ -1370,7 +1372,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         members.iter().any(|&g| on[g][j])
                     }
                     Some(State::Running(_)) => unreachable!("only units and plants run"),
-                    Some(State::Starting(g)) => units[g].operation.transitions(&on[g], j).0,
+                    Some(State::Starting(g)) => operating.unit_states[g].transitions(&on[g], j).0,
                 };
                 if !applies || !(bounds.min.is_finite() || bounds.max.is_finite()) {
                     continue;

@@ -150,10 +150,8 @@ impl StartingPoint {
                     .rivers
                     .iter()
                     .map(|d| {
-                        release[d.river]
-                            .iter()
-                            .map(|&q| problem.data.operating.river_on(d.river, q))
-                            .collect()
+                        let states = problem.data.operating.river_states[d.river].as_ref();
+                        states.unwrap().on(&release[d.river])
                     })
                     .collect(),
             },

@@ -279,9 +279,9 @@ fn refined_hydraulics_preserve_original_setpoints_ramps_targets_and_energy() {
     case.grid = vec![0., 0.5, 2.];
     case.prices = Series::on_grid(&case.grid, vec![80., 160.]);
     prescribe(&mut case, "Unit", vec![true; 2]);
-    case.system.units[0].operation.history = crate::UnitHistory::running(0., 1.);
-    case.system.units[0].operation.history.flow = crate::History::steps(vec![-1., 0.], vec![5.]);
-    case.system.units[0].operation.startup_cost = 100.0.into();
+    case.system.units[0].history = crate::UnitHistory::running(0., 1.);
+    case.system.units[0].history.flow = crate::History::steps(vec![-1., 0.], vec![5.]);
+    case.system.units[0].switching.startup_cost = 100.0.into();
     let ramp = |most: f64| rate("Ramp", Quantity::flow("Unit")).max(most);
     set_limits(
         &mut case,
@@ -415,7 +415,7 @@ fn refined_dispatch_holds_discharge_and_charges_startup_once() {
     case.grid = vec![0., 1., 2.];
     case.prices = Series::on_grid(&case.grid, vec![50., 100.]);
     prescribe(&mut case, "Unit", vec![false, true]);
-    case.system.units[0].operation.startup_cost = 123.0.into();
+    case.system.units[0].switching.startup_cost = 123.0.into();
     // Running flow is ten m³/s. Head decreases from 80 to 79.28 m,
     // so the original interval's requested power is its integrated mean.
     let expected_power = 0.00981 * 10. * 0.9 * (80. - 0.72 / 2.);
@@ -696,7 +696,8 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
             crate::TableCurve::new(vec![10., 20.], vec![0., 1.]).unwrap(),
         )])),
         gate: Bounds::new(1., 1.),
-        operation: Default::default(),
+        minimum_flow: 0.,
+        switching: Default::default(),
         transport: Default::default(),
         allocation: 1.,
         inflow: 0.0.into(),
@@ -825,12 +826,9 @@ fn elapsed_time_and_discharge_ramps_are_enforced_on_unequal_intervals() {
     case.grid = vec![0., 0.5, 1.5, 3.];
     case.prices = Series::on_grid(&case.grid, vec![-100., 200., 200.]);
     free_units(&mut case);
-    case.system.units[0].operation = crate::UnitOperation {
-        minimum_up_time: 1.,
-        history: crate::UnitHistory {
-            flow: crate::History::steps(vec![-0.5, 0.], vec![5.]),
-            ..Default::default()
-        },
+    case.system.units[0].switching.minimum_up_time = 1.;
+    case.system.units[0].history = crate::UnitHistory {
+        flow: crate::History::steps(vec![-0.5, 0.], vec![5.]),
         ..Default::default()
     };
     set_limits(
@@ -858,12 +856,9 @@ fn power_ramps_use_nonlinear_generation_and_unequal_interval_midpoints() {
     case.grid = vec![0., 0.5, 1.5, 3.];
     case.prices = Series::on_grid(&case.grid, vec![200.; 3]);
     free_units(&mut case);
-    case.system.units[0].operation = crate::UnitOperation {
-        minimum_up_time: 3.,
-        history: crate::UnitHistory {
-            power: crate::History::steps(vec![-0.5, 0.], vec![5.]),
-            ..Default::default()
-        },
+    case.system.units[0].switching.minimum_up_time = 3.;
+    case.system.units[0].history = crate::UnitHistory {
+        power: crate::History::steps(vec![-0.5, 0.], vec![5.]),
         ..Default::default()
     };
     set_limits(
@@ -917,12 +912,9 @@ fn historical_output_can_exceed_new_limits_but_transition_must_obey_ramps() {
     let mut case = reservoir_case();
     let unit = &mut case.system.units[0];
     unit.power.max = 8.;
-    unit.operation = crate::UnitOperation {
-        history: crate::UnitHistory {
-            flow: crate::History::steps(vec![-1., 0.], vec![25.]),
-            power: crate::History::steps(vec![-1., 0.], vec![15.]),
-            ..Default::default()
-        },
+    unit.history = crate::UnitHistory {
+        flow: crate::History::steps(vec![-1., 0.], vec![25.]),
+        power: crate::History::steps(vec![-1., 0.], vec![15.]),
         ..Default::default()
     };
     let power = |least: f64| rate("Power ramp", Quantity::power("Unit")).min(least);
@@ -950,7 +942,7 @@ fn historical_output_can_exceed_new_limits_but_transition_must_obey_ramps() {
 #[test]
 fn a_stopped_unit_cannot_supply_nonzero_historical_generation() {
     let mut case = reservoir_case();
-    case.system.units[0].operation.history = crate::UnitHistory {
+    case.system.units[0].history = crate::UnitHistory {
         on: crate::History::steps(vec![-1., 0.], vec![0.]),
         power: crate::History::steps(vec![-1., 0.], vec![1.]),
         ..Default::default()
@@ -967,7 +959,7 @@ fn a_start_requires_remaining_on_through_the_minimum_up_time() {
     case.grid = vec![0., 1., 2., 3., 4.];
     case.prices = Series::on_grid(&case.grid, vec![-100., 200., -100., 200.]);
     free_units(&mut case);
-    case.system.units[0].operation.minimum_up_time = 2.;
+    case.system.units[0].switching.minimum_up_time = 2.;
     let result = solve(
         &case,
         &SolveOptions {
@@ -987,8 +979,8 @@ fn initial_down_time_prevents_an_early_start() {
     case.grid = vec![0., 0.5, 1.5, 3.];
     case.prices = Series::on_grid(&case.grid, vec![200.; 3]);
     free_units(&mut case);
-    case.system.units[0].operation.minimum_down_time = 1.5;
-    case.system.units[0].operation.history.on = crate::History::steps(vec![-0.5, 0.], vec![0.]);
+    case.system.units[0].switching.minimum_down_time = 1.5;
+    case.system.units[0].history.on = crate::History::steps(vec![-0.5, 0.], vec![0.]);
     let result = solve(
         &case,
         &SolveOptions {
@@ -1005,12 +997,12 @@ fn initial_down_time_prevents_an_early_start() {
 fn shutdown_is_charged_once_and_prescribed_dwell_violations_are_rejected() {
     let mut case = reservoir_case();
     prescribe(&mut case, "Unit", vec![false]);
-    case.system.units[0].operation.history = crate::UnitHistory::running(0., 1.);
-    case.system.units[0].operation.shutdown_cost = 137.0.into();
+    case.system.units[0].history = crate::UnitHistory::running(0., 1.);
+    case.system.units[0].switching.shutdown_cost = 137.0.into();
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible);
     assert!((result.objective - (-137.)).abs() < 1e-6);
-    case.system.units[0].operation.minimum_up_time = 2.;
+    case.system.units[0].switching.minimum_up_time = 2.;
     assert!(matches!(
         SchedulingProblem::new(&case),
         Err(Error::Input(_))
@@ -1495,7 +1487,8 @@ fn delayed_forebay_case() -> ScheduleCase {
     case.system.units.push(lower);
     let mut river = crate::River {
         passage: None,
-        operation: Default::default(),
+        minimum_flow: 0.,
+        switching: Default::default(),
         gate: Bounds::new(0., 1.),
         name: "River".into(),
         source: "Outfall".into(),
@@ -1805,8 +1798,8 @@ fn measured_turbine_envelope_and_nonlinear_power_ramp_limit_generation() {
         .unwrap(),
     );
     unit.head = Bounds::new(80., 120.);
-    unit.operation.history = crate::UnitHistory::running(0., 1.);
-    unit.operation.history.power = crate::History::steps(vec![-1., 0.], vec![5.]);
+    unit.history = crate::UnitHistory::running(0., 1.);
+    unit.history.power = crate::History::steps(vec![-1., 0.], vec![5.]);
     set_limits(
         &mut case,
         vec![rate("Ramp", Quantity::power("Unit")).max(3.)],
@@ -2154,7 +2147,8 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
         target: "Sea".into(),
         capacity: 10.,
         gate: Bounds::new(0., 1.),
-        operation: Default::default(),
+        minimum_flow: 0.,
+        switching: Default::default(),
         transport: crate::RiverTransport::Fixed { delay: 1. },
         allocation: 1.,
         inflow: 0.0.into(),

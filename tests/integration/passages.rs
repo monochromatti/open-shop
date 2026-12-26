@@ -906,7 +906,8 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
     c.system.tunnels[0].discharge_river = Some("Reach".into());
     c.system.rivers.push(River {
         passage: None,
-        operation: Default::default(),
+        minimum_flow: 0.,
+        switching: Default::default(),
         name: "Reach".into(),
         source: "Outfall".into(),
         target: "B".into(),

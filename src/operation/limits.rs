@@ -377,8 +377,6 @@ pub(crate) enum State {
 pub(crate) enum Place {
     /// The range or rate of one unit, plant, gate, river or reservoir.
     Narrowing,
-    /// Smallest flow of a river that is not dry.
-    RiverState(usize),
     /// Flow of one tunnel or river at every moment.
     Moments,
     /// Range of a level over a period.
@@ -657,15 +655,20 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
                 .ok_or_else(|| format!("no tunnel is named {name}"))
         })?),
         Quantity::Running(name) => match part(case, name)? {
-            p @ (Part::Unit(_) | Part::Plant(_)) => Measured::Running(p),
-            _ => return Err("only units and plants are started and stopped".into()),
+            Part::Tunnel(_) => return Err("a tunnel is neither started nor stopped".into()),
+            p => Measured::Running(p),
         },
     };
     let when = match &limit.when {
         None => None,
         Some(When::Running(name)) => match part(case, name)? {
-            Part::Tunnel(_) => return Err("a tunnel is neither started nor stopped".into()),
-            p => Some(State::Running(p)),
+            p @ (Part::Unit(_) | Part::Plant(_)) => Some(State::Running(p)),
+            _ => {
+                return Err(
+                    "only the operation of units and plants can be a condition; a river states the flow while it runs in `minimum_flow`"
+                        .into(),
+                );
+            }
         },
         Some(When::Starting(name)) => match part(case, name)? {
             Part::Unit(g) => Some(State::Starting(g)),
@@ -816,29 +819,6 @@ fn place(
         if direct {
             return Ok(Place::Narrowing);
         }
-    }
-    if let ([Part::River(r)], Some(State::Running(Part::River(state)))) = (single, when) {
-        return if *r == state
-            && !priced
-            && !added
-            && limit.measure == Value
-            && *window == Intervals
-            && limit.max.is_none()
-            && limit
-                .min
-                .as_ref()
-                .is_some_and(|m| m.value.is_constant() && m.value.values()[0] > 0.)
-        {
-            Ok(Place::RiverState(*r))
-        } else {
-            Err(
-                "while its river carries water, a limit can only state one positive smallest flow"
-                    .into(),
-            )
-        };
-    }
-    if matches!(when, Some(State::Running(Part::River(_)))) {
-        return Err("only the flow of the river itself can depend on whether it is dry".into());
     }
     let unsupported = |message: &str| Err(message.to_string());
     match measured {

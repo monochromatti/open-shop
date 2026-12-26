@@ -781,7 +781,7 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
 #[test]
 fn continuous_refinement_cannot_remove_a_commitment_time_restriction() {
     let mut case = pressure_loop();
-    case.system.units[0].operation.minimum_up_time = 2.;
+    case.system.units[0].switching.minimum_up_time = 2.;
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -1165,7 +1165,8 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
     c.system.tunnels[0].discharge_river = Some("Spill".into());
     c.system.rivers.push(River {
         passage: None,
-        operation: Default::default(),
+        minimum_flow: 0.,
+        switching: Default::default(),
         name: "Spill".into(),
         source: "Outfall".into(),
         target: "Sea".into(),

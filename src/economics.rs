@@ -55,11 +55,10 @@ pub struct ObjectiveComponents {
     pub transit_value: f64,
     pub reserve_revenue: f64,
     pub reserve_shortfall_cost: f64,
-    pub unit_startup_cost: f64,
-    pub unit_shutdown_cost: f64,
+    /// Costs of starting and of stopping units, plants and rivers.
+    pub startup_cost: f64,
+    pub shutdown_cost: f64,
     pub gate_adjustment_cost: f64,
-    pub river_startup_cost: f64,
-    pub river_shutdown_cost: f64,
     /// Cost of what exceeds the limits, over all limits.
     pub limit_cost: f64,
 }
@@ -67,11 +66,9 @@ pub struct ObjectiveComponents {
 impl ObjectiveComponents {
     pub fn total(&self) -> f64 {
         self.energy_revenue + self.reservoir_value + self.transit_value + self.reserve_revenue
-            - self.unit_startup_cost
-            - self.unit_shutdown_cost
+            - self.startup_cost
+            - self.shutdown_cost
             - self.gate_adjustment_cost
-            - self.river_startup_cost
-            - self.river_shutdown_cost
             - self.limit_cost
             - self.reserve_shortfall_cost
     }

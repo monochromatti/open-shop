@@ -8,7 +8,6 @@
 mod head;
 pub(crate) use head::HeadRule;
 pub(crate) mod history;
-pub(crate) mod operation;
 mod paths;
 pub(crate) use paths::extrema;
 pub(crate) mod transport;
@@ -524,7 +523,8 @@ mod tests {
     fn reach(name: &str, source: &str, target: &str, delay: f64) -> River {
         River {
             passage: None,
-            operation: Default::default(),
+            minimum_flow: 0.,
+            switching: Default::default(),
             gate: Bounds::new(0., 1.),
             name: name.into(),
             source: source.into(),

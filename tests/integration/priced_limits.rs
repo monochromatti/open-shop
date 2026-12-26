@@ -279,7 +279,7 @@ fn an_unpriced_target_is_met_and_no_price_buys_storage_outside_the_reservoir() {
 fn prepared_penalties_and_objective_match_the_physical_costs() {
     let mut c = case();
     c.system.reservoirs[0].water_value = 0.01;
-    c.system.units[0].operation.startup_cost = 17.0.into();
+    c.system.units[0].switching.startup_cost = 17.0.into();
     c.limits.push(
         Limit::new("Discharge", Quantity::flow("Unit"))
             .between(0., 0.5)
@@ -292,7 +292,7 @@ fn prepared_penalties_and_objective_match_the_physical_costs() {
     schedule.objective = -1.;
     schedule.limits[1].cost = 0.;
     let parts = problem.objective_components(&schedule).unwrap();
-    assert_eq!(parts.unit_startup_cost, 17.);
+    assert_eq!(parts.startup_cost, 17.);
     assert!((parts.limit_cost - (8. - 5.) * 1800. * 0.2).abs() < 1e-8);
     let inventory_change = -(5. * 1800. + 15. * 5400.);
     assert!((parts.reservoir_value - 0.01 * inventory_change).abs() < 1e-8);

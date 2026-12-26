@@ -72,8 +72,8 @@ def schedule_case(case):
             ),
             minimum_efficiency=unit["min_efficiency"],
             electrical_efficiency=unit["generator_efficiency_curve"],
-            operation=dict(
-                history=dict(on=on),
+            history=dict(on=on),
+            switching=dict(
                 minimum_up_time=unit["minup"], minimum_down_time=unit["mindown"],
                 startup_cost=unit["startup"], shutdown_cost=unit["shutdown"],
             ),

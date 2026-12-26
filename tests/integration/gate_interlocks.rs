@@ -82,7 +82,7 @@ fn closing_a_gate_stops_protected_units_and_reopening_does_not_cancel_the_wait()
 #[test]
 fn closure_waits_interact_with_minimum_operating_times() {
     let mut c = case();
-    c.system.units[0].operation.minimum_up_time = 0.75;
+    c.system.units[0].switching.minimum_up_time = 0.75;
     positions(&mut c, 0, vec![0.5, 1.], vec![0., 1.]);
     wait(&mut c, 1.);
     let s = solve(&c);
@@ -97,12 +97,12 @@ fn a_pending_wait_uses_history_and_survives_reopening() {
     // The gate closed, and the unit stopped, a quarter of an hour ago.
     c.system.tunnels[0].opening_history = History::steps(vec![-1., -0.25, 0.], vec![1., 0.]);
     let stopped = |hours: f64| History::steps(vec![-hours, 0.], vec![0.]);
-    c.system.units[0].operation.history.on = stopped(0.25);
+    c.system.units[0].history.on = stopped(0.25);
     positions(&mut c, 0, vec![0.5], vec![1.]);
     wait(&mut c, 1.);
     let s = solve(&c);
     assert_eq!(s.commitment[0], vec![false, false, true]);
-    c.system.units[0].operation.history.on = stopped(0.1);
+    c.system.units[0].history.on = stopped(0.1);
     assert!(SchedulingProblem::new(&c).is_err());
 }
 #[test]
@@ -229,7 +229,7 @@ fn restart_carries_a_pending_closure_wait_and_gate_adjustment_cost() {
 #[test]
 fn successive_restarts_accumulate_running_time_and_past_closures() {
     let mut c = case();
-    c.system.units[0].operation.minimum_up_time = 1.;
+    c.system.units[0].switching.minimum_up_time = 1.;
     positions(&mut c, 0, vec![0.5, 1.], vec![0., 1.]);
     wait(&mut c, 0.5);
     crate::prescribe(&mut c, "Unit", vec![false, false, true, true]);
@@ -238,7 +238,7 @@ fn successive_restarts_accumulate_running_time_and_past_closures() {
     let next = problem.restart_case(&schedule, 0.5).unwrap();
     let problem = SchedulingProblem::new(&next).unwrap();
     let next = problem.restart_case(&solve(&next), 1.5).unwrap();
-    let unit = &next.system.units[0].operation.history;
+    let unit = &next.system.units[0].history;
     assert_eq!(unit.on, History::steps(vec![0., 1., 1.5], vec![0., 1.]));
     let gate = &next.system.tunnels[0].opening_history;
     assert_eq!(

@@ -1018,17 +1018,18 @@ wait in the continuation.
 
 == River operating states
 
-A routed river may have a minimum flowing rate $R_r^"min">0$. Binary state
+A routed river may have a smallest flow $R_r^"min">0$ while it runs. Binary state
 $z_(r t)$ then imposes
 
 $ R_r^"min" z_(r t) <= R_(r t) <= C_(r t) z_(r t). $
 
-Starts $a_(r t)^+$ and stops $a_(r t)^-$ obey the transition equations above
-with $z$ in place of $u$, and no minimum-duration requirement. They cost
+Starts $a_(r t)^+$ and stops $a_(r t)^-$ obey the transition equations and the
+minimum times above with $z$ in place of $u$. A river whose past release is unknown
+was dry. The plant state $U_(p t)$ of @eq:plantstate obeys the same equations. Together these changes cost
 
-$ C^"river" = sum_(r,t) (c_(r t)^"start" a_(r t)^+ + c_(r t)^"stop" a_(r t)^-), $
+$ C^"switch" = sum_(o,t) (c_(o t)^+ a_(o t)^+ + c_(o t)^- a_(o t)^-) $
 
-once per event. These costs require a known initial state.
+over plants and rivers $o$, once per event.
 
 = Spinning reserve capacity
 
@@ -1121,14 +1122,14 @@ reserve market purchases are outside its scope.
 Generation at price $pi_t$ per MWh earns $pi_t Delta_t P_(g t)$; pumping
 consumption incurs that amount. Let $sigma_g$ be the sign of the unit's plant
 mode. Net electrical exchange is $sum_g sigma_g P_(g t)$.
-Let $c^+,c^-$ be unit transition costs, $c^b$ nonnegative gate-movement costs,
+Let $c^+,c^-$ be unit transition costs, $C^"switch"$ those of plants and rivers, $c^b$ nonnegative gate-movement costs,
 $C_ell$ the cost @eq:limitcost of deviations from limit $ell$, and $v_i,v_r$ the values assigned
 to water in reservoirs and reaches, per $"Mm"^3$. We maximize
 
 $ cal(V) = & sum_t pi_t Delta_t sum_g sigma_g P_(g t)
   - sum_(g,t) (c_(g t)^+ s_(g t)^+ + c_(g t)^- s_(g t)^-) \
   & - sum_(e,t) c_(e t)^b abs(b_(e t) - b_(e,t-1))
-  - sum_ell C_ell - C^"river" \
+  - sum_ell C_ell - C^"switch" \
   & + sum_i v_i (V_(i T) - V_(i 0)) + sum_r v_r (W_(r T) - W_(r 0)) \
   & + sum_(k,t) Delta_t (pi_(k t)^+ sum_g r_(g k t)^+
       + pi_(k t)^- sum_g r_(g k t)^-

@@ -13,40 +13,101 @@ pub(crate) mod series;
 use crate::Error;
 use serde::{Deserialize, Serialize};
 
+/// How a unit, a plant or a river changes between running and standing still.
+/// A plant runs while any of its units runs, and a river while it carries at
+/// least its smallest flow.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct UnitOperation {
-    /// What is known about the unit before the start.
-    pub history: crate::UnitHistory,
+pub struct Switching {
+    /// Least time from a start to the next stop, hours.
     pub minimum_up_time: f64,
+    /// Least time from a stop to the next start, hours.
     pub minimum_down_time: f64,
-    /// Cost of each start and stop.
+    /// Cost of each start and each stop, in the currency of the case.
     pub startup_cost: crate::Series,
     pub shutdown_cost: crate::Series,
 }
 
-/// Least times in one state for a plant. It runs while any of its units runs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PlantOperation {
-    pub minimum_up_time: f64,
-    pub minimum_down_time: f64,
+impl Switching {
+    pub(crate) fn is_free(&self) -> bool {
+        let costs = self.startup_cost.values().iter();
+        self.minimum_up_time == 0.
+            && self.minimum_down_time == 0.
+            && costs.chain(self.shutdown_cost.values()).all(|c| *c == 0.)
+    }
 }
-impl PlantOperation {
-    pub(crate) fn validate(&self, name: &str) -> Result<(), Error> {
-        if ![self.minimum_up_time, self.minimum_down_time]
-            .iter()
-            .all(|v| v.is_finite() && *v >= 0.)
-        {
+
+/// The states xₜ ∈ {0, 1} of one object over the operating intervals:
+///
+/// ```text
+///   xₜ − xₜ₋₁ = yₜ − zₜ         start yₜ and stop zₜ, never both
+///   cost = Σₜ (aₜ yₜ + bₜ zₜ)
+/// ```
+///
+/// and linear inequalities on x that hold each state for its least time.
+#[derive(Clone)]
+pub(crate) struct States {
+    pub initial: history::InitialState,
+    pub least_times: Vec<CommitmentInequality>,
+    pub startup_cost: Vec<f64>,
+    pub shutdown_cost: Vec<f64>,
+}
+
+impl States {
+    pub fn new(
+        name: &str,
+        switching: &Switching,
+        initial: history::InitialState,
+        grid: &[f64],
+    ) -> Result<Self, Error> {
+        let (up, down) = (switching.minimum_up_time, switching.minimum_down_time);
+        if ![up, down].iter().all(|v| v.is_finite() && *v >= 0.) {
             return Err(Error::Input(format!(
-                "{name}: invalid plant operating restrictions"
+                "{name}: least operating times must be finite and nonnegative"
             )));
         }
-        Ok(())
+        let cost = |series: &crate::Series| series.intervals(name, grid, |v| v >= 0.);
+        Ok(Self {
+            initial,
+            least_times: commitment_inequalities(initial, up, down, grid),
+            startup_cost: cost(&switching.startup_cost)?,
+            shutdown_cost: cost(&switching.shutdown_cost)?,
+        })
+    }
+
+    /// Whether the object starts, and whether it stops, at the beginning of
+    /// interval `t`.
+    pub fn transitions(&self, on: &[bool], t: usize) -> (bool, bool) {
+        let previous = if t == 0 { self.initial.on } else { on[t - 1] };
+        (on[t] && !previous, previous && !on[t])
+    }
+
+    /// Costs of all starts and of all stops.
+    pub fn costs(&self, on: &[bool]) -> [f64; 2] {
+        let mut costs = [0.; 2];
+        for t in 0..on.len() {
+            let (start, stop) = self.transitions(on, t);
+            costs[0] += if start { self.startup_cost[t] } else { 0. };
+            costs[1] += if stop { self.shutdown_cost[t] } else { 0. };
+        }
+        costs
+    }
+
+    /// Whether any change of state costs something.
+    pub fn priced(&self) -> bool {
+        let costs = self.startup_cost.iter().chain(&self.shutdown_cost);
+        costs.into_iter().any(|c| *c > 0.)
+    }
+
+    /// Greatest violation of the least times, 0 if they are kept.
+    pub fn residual(&self, on: &[bool]) -> f64 {
+        let rows = self.least_times.iter();
+        rows.map(|row| row.residual(on)).fold(0., f64::max)
     }
 }
 
 /// Sum of the indexed on/off states times their coefficients must be >= rhs.
+#[derive(Clone)]
 pub(crate) struct CommitmentInequality {
     pub coefficients: Vec<(usize, f64)>,
     pub rhs: f64,
@@ -63,7 +124,7 @@ impl CommitmentInequality {
 }
 /// Inequalities on the on/off states that hold a state for its minimum time,
 /// including the time still to run from before the start.
-pub(crate) fn commitment_inequalities(
+fn commitment_inequalities(
     initial: history::InitialState,
     minimum_up_time: f64,
     minimum_down_time: f64,
@@ -110,29 +171,6 @@ pub(crate) fn commitment_inequalities(
         }
     }
     rows
-}
-
-impl UnitOperation {
-    pub(crate) fn validate(&self, name: &str, start: f64) -> Result<(), Error> {
-        self.history.validate(name, start)?;
-        if ![self.minimum_up_time, self.minimum_down_time]
-            .iter()
-            .all(|v| v.is_finite() && *v >= 0.)
-        {
-            return Err(Error::Input(format!(
-                "{name}: invalid unit operating restrictions"
-            )));
-        }
-        Ok(())
-    }
-    pub(crate) fn transitions(&self, on: &[bool], t: usize) -> (bool, bool) {
-        let previous = if t == 0 {
-            self.history.was_on()
-        } else {
-            on[t - 1]
-        };
-        (on[t] && !previous, previous && !on[t])
-    }
 }
 
 #[cfg(test)]

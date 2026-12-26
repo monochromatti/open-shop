@@ -33,7 +33,8 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 water_value: 0.,
                 history: openshop::History::steps(vec![-2., 0.], vec![0.]),
                 gate: Bounds::new(0., 1.),
-                operation: Default::default(),
+                minimum_flow: 0.,
+                switching: Default::default(),
             }],
             ..Default::default()
         },
@@ -51,11 +52,11 @@ fn least_arrival(window: Window, flow: impl Into<LimitValue>) -> Vec<Limit> {
 fn release() -> Limit {
     Limit::new("Release", Quantity::flow("Reach"))
 }
-/// The river is dry or carries at least 4 m³/s.
-fn dry_or_four() -> Limit {
-    Limit::new("Smallest flow", Quantity::flow("Reach"))
-        .min(4.)
-        .while_running("Reach")
+/// A river that is dry or carries at least 4 m³/s.
+fn dry_or_four() -> ScheduleCase {
+    let mut case = case(RiverTransport::default());
+    case.system.rivers[0].minimum_flow = 4.;
+    case
 }
 fn change_cost(price: impl Into<Series>) -> Limit {
     Limit::new("Change", Quantity::flow("Reach"))
@@ -383,8 +384,7 @@ fn invalid_release_history_and_ramp_data_return_input_errors() {
 
 #[test]
 fn river_release_is_zero_or_inside_its_on_state_domain() {
-    let mut c = case(RiverTransport::default());
-    c.limits = vec![dry_or_four()];
+    let c = dry_or_four();
     let p = SchedulingProblem::new(&c).unwrap();
     for rates in [vec![0., 4.], vec![20., 0.]] {
         let s = p
@@ -404,11 +404,11 @@ fn river_release_is_zero_or_inside_its_on_state_domain() {
 
 #[test]
 fn river_transitions_charge_time_dependent_start_and_stop_costs() {
-    let mut c = case(RiverTransport::default());
-    c.limits = vec![dry_or_four()];
-    c.system.rivers[0].operation = RiverOperation {
+    let mut c = dry_or_four();
+    c.system.rivers[0].switching = Switching {
         startup_cost: 12.0.into(),
         shutdown_cost: Series::steps(vec![0., 1.], vec![7., 9.]),
+        ..Default::default()
     };
     let s = SchedulingProblem::new(&c)
         .unwrap()
@@ -420,15 +420,13 @@ fn river_transitions_charge_time_dependent_start_and_stop_costs() {
 
 #[test]
 fn river_commitment_is_searched_and_refinement_holds_the_selected_states() {
-    let mut c = case(RiverTransport::default());
-    c.system.rivers[0].operation = RiverOperation {
+    let mut c = dry_or_four();
+    c.system.rivers[0].switching = Switching {
         startup_cost: 12.0.into(),
         shutdown_cost: 7.0.into(),
+        ..Default::default()
     };
-    c.limits = vec![
-        dry_or_four(),
-        release().min(Series::steps(vec![0., 1.], vec![3., 0.])),
-    ];
+    c.limits = vec![release().min(Series::steps(vec![0., 1.], vec![3., 0.]))];
     let mut p = SchedulingProblem::new(&c).unwrap();
     let options = SolveOptions {
         time_limit: 5.,
@@ -446,9 +444,8 @@ fn river_commitment_is_searched_and_refinement_holds_the_selected_states() {
 
 #[test]
 fn natural_inflow_cannot_be_erased_by_an_off_river_state() {
-    let mut c = case(RiverTransport::default());
+    let mut c = dry_or_four();
     c.system.rivers[0].inflow = 2.0.into();
-    c.limits = vec![dry_or_four()];
     let s = SchedulingProblem::new(&c)
         .unwrap()
         .solve(&SolveOptions {
@@ -464,15 +461,12 @@ fn natural_inflow_cannot_be_erased_by_an_off_river_state() {
 }
 
 #[test]
-fn river_startup_cost_can_make_remaining_open_optimal() {
-    let mut c = case(RiverTransport::default());
+fn startup_cost_can_make_remaining_open_optimal() {
+    let mut c = dry_or_four();
     c.system.reservoirs[0].water_value = 0.0001;
     c.system.rivers[0].history = History::steps(vec![-1., 0.], vec![4.]);
-    c.system.rivers[0].operation.startup_cost = 10.0.into();
-    c.limits = vec![
-        dry_or_four(),
-        release().min(Series::steps(vec![0., 1.], vec![0., 4.])),
-    ];
+    c.system.rivers[0].switching.startup_cost = 10.0.into();
+    c.limits = vec![release().min(Series::steps(vec![0., 1.], vec![0., 4.]))];
     let s = SchedulingProblem::new(&c)
         .unwrap()
         .solve(&SolveOptions {
@@ -486,28 +480,84 @@ fn river_startup_cost_can_make_remaining_open_optimal() {
 }
 
 #[test]
-fn river_flow_commitment_requires_a_separated_domain_and_known_initial_state() {
-    let smallest = |flow: f64| Limit {
-        min: Some(flow.into()),
-        ..dry_or_four()
-    };
-    for (limits, startup_cost) in [
-        (vec![smallest(0.)], 0.),
-        (vec![smallest(21.)], 0.),
-        // Without a smallest flow, a river neither starts nor stops.
-        (vec![], 1.),
-    ] {
-        let mut c = case(RiverTransport::default());
-        c.limits = limits;
-        c.system.rivers[0].operation.startup_cost = startup_cost.into();
-        assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+fn river_states_need_a_smallest_flow_that_agrees_with_the_past() {
+    let error = |c: &ScheduleCase| matches!(SchedulingProblem::new(c), Err(Error::Input(_)));
+    for flow in [-1., 21.] {
+        let mut c = dry_or_four();
+        c.system.rivers[0].minimum_flow = flow;
+        assert!(error(&c));
     }
+    // Without a smallest flow, a river neither starts nor stops.
     let mut c = case(RiverTransport::default());
-    c.limits = vec![dry_or_four()];
+    c.system.rivers[0].switching.startup_cost = 1.0.into();
+    assert!(error(&c));
+    c = case(RiverTransport::default());
+    c.limits = vec![Limit::new("Wet", Quantity::running("Reach")).equal(1.)];
+    assert!(error(&c));
+    c = dry_or_four();
     c.system.rivers[0].history = History::steps(vec![-1., 0.], vec![2.]);
-    assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+    assert!(error(&c));
+    // Without a history no water was released, so the river was dry.
     c.system.rivers[0].history = History::default();
-    assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+    c.system.rivers[0].switching.startup_cost = 5.0.into();
+    let plan = SchedulingProblem::new(&c).unwrap();
+    let plan = plan.reconstruct(&controls(vec![0.2, 0.2])).unwrap();
+    assert!((plan.objective - (-2. * 4. * 3600. - 5.)).abs() < 1e-8);
+}
+
+/// A river must carry water for two hours after a start and stay dry for one
+/// and a half hours after a stop. Its state before the start counts.
+#[test]
+fn a_river_keeps_each_state_for_its_least_time() {
+    let mut c = dry_or_four();
+    c.grid = vec![0., 1., 2., 3., 4.];
+    c.system.rivers[0].switching = Switching {
+        minimum_up_time: 2.,
+        minimum_down_time: 1.5,
+        ..Default::default()
+    };
+    // Running for the last hour before the start.
+    c.system.rivers[0].history = History::steps(vec![-3., -1., 0.], vec![0., 5.]);
+    let feasible = |c: &ScheduleCase, on: [u8; 4]| {
+        let plan = on.map(|on| 0.2 * f64::from(on)).to_vec();
+        let problem = SchedulingProblem::new(c).unwrap();
+        problem
+            .reconstruct(&controls(plan))
+            .unwrap()
+            .validation
+            .feasible
+    };
+    for bits in 0..16_u8 {
+        let on = [0, 1, 2, 3].map(|t| bits >> t & 1);
+        let (mut state, mut changed, mut allowed) = (1, -1., true);
+        for (t, &next) in on.iter().enumerate() {
+            if next != state {
+                let least = if state == 1 { 2. } else { 1.5 };
+                allowed &= t as f64 - changed >= least;
+                (state, changed) = (next, t as f64);
+            }
+        }
+        assert_eq!(feasible(&c, on), allowed, "{on:?}");
+    }
+    // Water is worth keeping, so the search stops the river as soon as it may.
+    // It must run in the last hour, and therefore may not stop at 3 h.
+    c.limits =
+        vec![Limit::new("Wet", Quantity::running("Reach")).min(Series::steps(vec![3.], vec![1.]))];
+    let options = SolveOptions::default();
+    let mut problem = SchedulingProblem::new(&c).unwrap();
+    let result = problem.solve_with_gap(&options, 1e-3).unwrap().schedule;
+    for (q, wanted) in result.river_release[0].iter().zip([4., 0., 0., 4.]) {
+        assert!((q - wanted).abs() < 1e-3, "{:?}", result.river_release);
+    }
+    let next = problem.restart_case(&result, 2.).unwrap();
+    assert!(
+        !SchedulingProblem::new(&next)
+            .unwrap()
+            .reconstruct(&controls(vec![0., 0.]))
+            .unwrap()
+            .validation
+            .feasible
+    );
 }
 
 #[test]

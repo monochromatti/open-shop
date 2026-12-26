@@ -2,6 +2,8 @@
 //! Name lookup and input interpretation stop at this preparation boundary.
 
 use super::{
+    States,
+    history::{InitialState, UnitHistory},
     history::{Previous, previous_sum},
     limits::{
         ChangeLimit, FREE, Measure, Measured, Narrowing, Part, Place, ResolvedLimit, State,
@@ -18,8 +20,6 @@ pub(crate) struct MachineInterval {
     pub forced: Option<bool>,
     pub fixed_power: Option<f64>,
     pub fixed_flow: Option<f64>,
-    pub startup_cost: f64,
-    pub shutdown_cost: f64,
     pub stopping_power_min: f64,
     pub flow_change: ChangeLimit,
     pub power_change: ChangeLimit,
@@ -175,15 +175,14 @@ pub(crate) struct OperatingData {
     /// Means over the operating interval before the start, where known.
     pub unit_previous: Vec<PreviousOutput>,
     pub plant_previous: Vec<PreviousOutput>,
-    pub river_previous: Vec<Option<Previous>>,
+    pub unit_states: Vec<States>,
+    pub plant_states: Vec<States>,
     pub reservoirs: Vec<ReservoirData>,
     pub tunnels: Vec<Vec<TunnelInterval>>,
     pub river_capacity: Vec<Vec<f64>>,
     pub river_inflow: Vec<Vec<f64>>,
-    /// Smallest flow of a river that is not dry, where one is given.
-    pub river_minimum_on: Vec<Option<f64>>,
-    pub river_startup_cost: Vec<Vec<f64>>,
-    pub river_shutdown_cost: Vec<Vec<f64>>,
+    /// States of the rivers that have a smallest flow.
+    pub river_states: Vec<Option<RiverStates>>,
     pub river_gate: Vec<Vec<Bounds>>,
 }
 
@@ -202,11 +201,93 @@ fn move_inward(limits: &mut Bounds, physical: Bounds, coarse: Bounds, fine: Boun
     }
 }
 
+/// The two states of a river with a smallest flow: dry, or running.
+#[derive(Clone)]
+pub(crate) struct RiverStates {
+    /// Smallest flow while the river runs, m³/s.
+    pub minimum: f64,
+    pub states: States,
+    /// State prescribed by limits in each interval.
+    pub forced: Vec<Option<bool>>,
+}
+
+impl RiverStates {
+    fn new(
+        river: &crate::River,
+        previous: Option<Previous>,
+        limits: &[ResolvedLimit],
+        index: usize,
+        grid: &[f64],
+    ) -> Result<Option<Self>, Error> {
+        let invalid = |message: &str| Error::Input(format!("{}: {message}", river.name));
+        let state = |m: &Measured| matches!(m, Measured::Running(p) if *p == Part::River(index));
+        let running = Narrowing::new(limits, Measure::Value, state);
+        let minimum = river.minimum_flow;
+        if minimum == 0. {
+            if !river.switching.is_free() || !running.is_empty() {
+                return Err(invalid(
+                    "a river has states only with a positive smallest flow",
+                ));
+            }
+            return Ok(None);
+        }
+        let before = previous.map_or(0., |p| p.mean);
+        if !(minimum > 0. && minimum <= river.capacity) || (before != 0. && before < minimum) {
+            return Err(invalid(
+                "the smallest flow must lie within the capacity and agree with the flow before the start",
+            ));
+        }
+        let on = before >= minimum;
+        let history = &river.history;
+        let mut since = grid[0];
+        for w in history.times.windows(2).rev() {
+            let mean = history.integral(w[0], w[1])? / (w[1] - w[0]);
+            if (mean >= minimum / 2.) != on {
+                break;
+            }
+            since = w[0];
+        }
+        let initial = InitialState {
+            on,
+            hours: grid[0] - since,
+        };
+        let forced = grid[..grid.len() - 1]
+            .iter()
+            .map(|&time| match forced_states(&running, time)? {
+                (true, true) => Err(invalid("limits require the river to run and to be dry")),
+                (on, off) => Ok((on || off).then_some(on)),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Some(Self {
+            minimum,
+            states: States::new(&river.name, &river.switching, initial, grid)?,
+            forced,
+        }))
+    }
+
+    /// State in each interval, from the mean flow. Validation separately
+    /// rejects flows between zero and the minimum.
+    pub fn on(&self, flow: &[f64]) -> Vec<bool> {
+        flow.iter().map(|&q| q >= self.minimum / 2.).collect()
+    }
+}
+
+/// Whether limits on a state need it on, and whether they need it off.
+fn forced_states(running: &Narrowing<'_>, time: f64) -> Result<(bool, bool), Error> {
+    let range = intersect(running.range(time), Bounds::new(0., 1.));
+    let (on, off) = (range.min > 0., range.max < 1.);
+    Ok(match running.prescribed(time)? {
+        Some(state) => (on || state > 0., off || state < 1.),
+        None => (on, off),
+    })
+}
+
 /// Reject prescribed on and off states that contradict each other, so that the
 /// error names the unit or plant. The search decides the states left free.
 fn check_prescribed_states(
     case: &ScheduleCase,
     topology: &Topology,
+    [unit_states, plant_states]: [&[States]; 2],
     units: &[Vec<MachineInterval>],
     plants: &[Vec<PlantInterval>],
 ) -> Result<(), Error> {
@@ -227,17 +308,16 @@ fn check_prescribed_states(
         }
     };
     let row = |group: &[usize]| -> Option<Vec<bool>> { (0..nt).map(|t| state(group, t)).collect() };
-    let broken = |on: Option<Vec<bool>>, rules: &[super::CommitmentInequality]| {
-        on.is_some_and(|on| rules.iter().any(|rule| rule.residual(&on) > 0.))
-    };
+    let broken =
+        |on: Option<Vec<bool>>, states: &States| on.is_some_and(|on| states.residual(&on) > 0.);
     for (g, unit) in system.units.iter().enumerate() {
-        if broken(row(&[g]), &topology.unit_commitment[g]) {
+        if broken(row(&[g]), &unit_states[g]) {
             return conflict(&unit.name, "minimum operating times");
         }
     }
     for (p, plant) in system.plants.iter().enumerate() {
         let members = &topology.plant_units[p];
-        if broken(row(members), &topology.plant_commitment[p]) {
+        if broken(row(members), &plant_states[p]) {
             return conflict(&plant.name, "minimum operating times");
         }
         let opposite = |t: usize| {
@@ -375,11 +455,7 @@ impl<'a> OutputLimits<'a> {
     /// needs it running, and a maximum below the least output stops it.
     fn at(&self, time: f64, flow: Bounds, power: Bounds) -> Result<Output, Error> {
         let invalid = |message: &str| Error::Input(format!("{}: {message}", self.name));
-        let running = intersect(self.running.range(time), Bounds::new(0., 1.));
-        let (mut on, mut off) = (running.min > 0., running.max < 1.);
-        if let Some(state) = self.running.prescribed(time)? {
-            (on, off) = (on || state > 0., off || state < 1.);
-        }
+        let (mut on, mut off) = forced_states(&self.running, time)?;
         let mut narrow = |limits: &Narrowing<'_>, range: Bounds| {
             let limited = limits.range(time);
             on |= limits.unconditional_minimum(time) > 0.;
@@ -457,13 +533,13 @@ impl OperatingData {
 
         let mut units = Vec::new();
         let mut unit_previous = Vec::new();
+        let mut unit_states = Vec::new();
         for (g, u) in system.units.iter().enumerate() {
             let own = OutputLimits::new(&limits, Part::Unit(g), &u.name);
-            let previous = PreviousOutput::new([&u.operation.history].into_iter(), hours)?;
+            let previous = PreviousOutput::new([&u.history].into_iter(), hours)?;
             unit_previous.push(previous);
-            let cost = |series: &crate::Series| series.intervals(&u.name, grid, nonnegative);
-            let startup_cost = cost(&u.operation.startup_cost)?;
-            let shutdown_cost = cost(&u.operation.shutdown_cost)?;
+            let initial = UnitHistory::state(&[&u.history]);
+            unit_states.push(States::new(&u.name, &u.switching, initial, grid)?);
             let mut intervals: Vec<MachineInterval> = Vec::new();
             for t in 0..nt {
                 let output = own.at(grid[t], u.flow, u.power)?;
@@ -479,8 +555,6 @@ impl OperatingData {
                     forced: output.forced,
                     fixed_power: output.fixed_power,
                     fixed_flow: output.fixed_flow,
-                    startup_cost: startup_cost[t],
-                    shutdown_cost: shutdown_cost[t],
                     stopping_power_min,
                     flow_change,
                     power_change,
@@ -492,6 +566,7 @@ impl OperatingData {
 
         let mut plants = Vec::new();
         let mut plant_previous = Vec::new();
+        let mut plant_states = Vec::new();
         for (i, p) in system.plants.iter().enumerate() {
             let own = OutputLimits::new(&limits, Part::Plant(i), &p.name);
             let members = &topology.plant_units[i];
@@ -499,7 +574,9 @@ impl OperatingData {
                 Bounds::new(0., members.iter().map(|&g| value(&system.units[g])).sum())
             };
             let (flow, power) = (total(|u| u.flow.max), total(|u| u.power.max));
-            let histories = members.iter().map(|&g| &system.units[g].operation.history);
+            let histories = members.iter().map(|&g| &system.units[g].history);
+            let initial = UnitHistory::state(&histories.clone().collect::<Vec<_>>());
+            plant_states.push(States::new(&p.name, &p.switching, initial, grid)?);
             let previous = PreviousOutput::new(histories, hours)?;
             plant_previous.push(previous);
             let mut intervals = Vec::new();
@@ -519,7 +596,13 @@ impl OperatingData {
             plants.push(intervals);
         }
 
-        check_prescribed_states(case, topology, &units, &plants)?;
+        check_prescribed_states(
+            case,
+            topology,
+            [&unit_states, &plant_states],
+            &units,
+            &plants,
+        )?;
 
         let mut reservoirs = Vec::new();
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
@@ -698,24 +781,10 @@ impl OperatingData {
             tunnels.push(intervals);
         }
 
-        let mut river_minimum_on = vec![None; system.rivers.len()];
-        for limit in limits.iter() {
-            if let Place::RiverState(r) = limit.place {
-                let minimum = limit.input.min.as_ref().unwrap().value.values()[0];
-                if river_minimum_on[r].replace(minimum).is_some() {
-                    return Err(Error::Input(format!(
-                        "{}: another limit already states the smallest flow",
-                        limit.input.name
-                    )));
-                }
-            }
-        }
-        let mut river_previous = Vec::new();
         let mut river_gate = Vec::new();
         let mut river_capacity = Vec::new();
         let mut river_inflow = Vec::new();
-        let mut river_startup_cost = Vec::new();
-        let mut river_shutdown_cost = Vec::new();
+        let mut river_states = Vec::new();
         for (r, river) in system.rivers.iter().enumerate() {
             let gate = gate(Part::River(r));
             let invalid = |message: &str| Error::Input(format!("{}: {message}", river.name));
@@ -723,26 +792,7 @@ impl OperatingData {
                 mean: p.mean.max(0.),
                 ..p
             });
-            river_previous.push(prior);
-            let cost = |series: &crate::Series| series.intervals(&river.name, grid, nonnegative);
-            let startup = cost(&river.operation.startup_cost)?;
-            let shutdown = cost(&river.operation.shutdown_cost)?;
-            match river_minimum_on[r] {
-                Some(minimum)
-                    if minimum > river.capacity
-                        || prior.is_none_or(|p| p.mean != 0. && p.mean < minimum) =>
-                {
-                    return Err(invalid(
-                        "a smallest flow must lie within the capacity and agree with a known flow before the start",
-                    ));
-                }
-                None if startup.iter().chain(&shutdown).any(|&c| c > 0.) => {
-                    return Err(invalid(
-                        "costs of starting and stopping need a smallest flow while the river runs",
-                    ));
-                }
-                _ => {}
-            }
+            river_states.push(RiverStates::new(river, prior, &limits, r, grid)?);
             if !gate.is_empty() && system.reservoirs.iter().all(|x| x.name != river.source) {
                 return Err(invalid("only an outlet of a reservoir has a gate"));
             }
@@ -774,8 +824,6 @@ impl OperatingData {
             river_gate.push(gates);
             river_capacity.push(capacity);
             river_inflow.push(inflow);
-            river_startup_cost.push(startup);
-            river_shutdown_cost.push(shutdown);
         }
         Ok(Self {
             machine_domains: system
@@ -791,22 +839,15 @@ impl OperatingData {
             plants,
             unit_previous,
             plant_previous,
-            river_previous,
+            unit_states,
+            plant_states,
             reservoirs,
             tunnels,
             river_capacity,
             river_inflow,
-            river_minimum_on,
-            river_startup_cost,
-            river_shutdown_cost,
+            river_states,
             river_gate,
         })
-    }
-
-    /// Whether a river with a smallest flow carries water. Validation
-    /// separately rejects flows between zero and that minimum.
-    pub fn river_on(&self, river: usize, flow: f64) -> bool {
-        self.river_minimum_on[river].is_some_and(|q| flow >= q / 2.)
     }
 }
 

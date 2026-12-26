@@ -49,7 +49,8 @@ fn narrow_releases_and_small_late_tails_do_not_lose_volume_to_cancellation() {
 fn reach(name: &str, source: &str, target: &str, transport: RiverTransport) -> River {
     River {
         passage: None,
-        operation: Default::default(),
+        minimum_flow: 0.,
+        switching: Default::default(),
         name: name.into(),
         source: source.into(),
         target: target.into(),
@@ -384,7 +385,7 @@ fn exact_water_plan_shuts_down_a_unit_without_enough_water() {
     assert!(fine.validation.feasible && error.converged());
     // B starts on but has only 500 m³ and no inflow. A single hour at
     // 5 m³/s would require 18,000 m³, so no running hour is feasible.
-    assert!(case.system.units[1].operation.history.on.last() == Some(1.));
+    assert!(case.system.units[1].history.on.last() == Some(1.));
     assert!(fine.commitment[1].iter().all(|&on| !on));
     assert!(fine.objective > 10_000., "{}", fine.objective);
 }

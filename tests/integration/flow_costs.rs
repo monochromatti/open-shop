@@ -20,7 +20,8 @@ fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
 fn reach(name: &str) -> River {
     River {
         passage: None,
-        operation: Default::default(),
+        minimum_flow: 0.,
+        switching: Default::default(),
         name: name.into(),
         source: "Lake".into(),
         target: "Sea".into(),

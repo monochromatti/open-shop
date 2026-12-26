@@ -807,7 +807,8 @@ mod tests {
                 target: "Sea".into(),
                 capacity: 10.,
                 gate: Bounds::new(0., 0.),
-                operation: Default::default(),
+                minimum_flow: 0.,
+                switching: Default::default(),
                 transport: RiverTransport::Distributed {
                     curves: vec![
                         DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap(),

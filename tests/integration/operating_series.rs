@@ -97,8 +97,8 @@ fn changing_power_limits_are_enforced_in_nonlinear_dispatch() {
 fn ramp_rates_are_integrated_between_observation_midpoints() {
     let mut c = case();
     crate::prescribe(&mut c, "Unit", vec![true; 2]);
-    c.system.units[0].operation.history = UnitHistory::running(0., 1.);
-    c.system.units[0].operation.history.flow = History::steps(vec![-1., 0.], vec![5.]);
+    c.system.units[0].history = UnitHistory::running(0., 1.);
+    c.system.units[0].history.flow = History::steps(vec![-1., 0.], vec![5.]);
     crate::set_limits(
         &mut c,
         vec![
@@ -200,7 +200,8 @@ fn river_inflows_follow_their_original_release_intervals() {
     c.system.plants.clear();
     c.system.rivers.push(River {
         passage: None,
-        operation: Default::default(),
+        minimum_flow: 0.,
+        switching: Default::default(),
         gate: Bounds::new(0., 1.),
         name: "River".into(),
         source: "Natural".into(),
@@ -253,9 +254,9 @@ fn the_past_flow_and_power_of_a_plant_are_the_sums_over_its_units() {
     let mut c = case();
     crate::prescribe(&mut c, "Unit", vec![true; 2]);
     let unit = &mut c.system.units[0];
-    unit.operation.history = UnitHistory::running(0., 1.);
-    unit.operation.history.flow = History::steps(vec![-0.5, 0.], vec![5.]);
-    unit.operation.history.power = History::steps(vec![-2., 0.], vec![5.]);
+    unit.history = UnitHistory::running(0., 1.);
+    unit.history.flow = History::steps(vec![-0.5, 0.], vec![5.]);
+    unit.history.power = History::steps(vec![-2., 0.], vec![5.]);
     c.previous_interval_hours = Some(2.);
     for quantity in [Quantity::power("Station"), Quantity::flow("Station")] {
         let name = format!("{quantity:?}");
@@ -273,8 +274,8 @@ fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
     let mut c = case();
     crate::prescribe(&mut c, "Unit", vec![false; 2]);
     let unit = &mut c.system.units[0];
-    unit.operation.history = UnitHistory::running(0., 1.);
-    unit.operation.history.power = History::steps(vec![-1., 0.], vec![5.]);
+    unit.history = UnitHistory::running(0., 1.);
+    unit.history.power = History::steps(vec![-1., 0.], vec![5.]);
     crate::set_limits(
         &mut c,
         vec![
@@ -365,4 +366,61 @@ fn a_plant_may_share_its_name_with_its_only_unit() {
     second.name = "Second".into();
     c.system.units.push(second);
     assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+}
+
+/// Two units share the cost of starting their plant. Every plan of the three
+/// hours is solved, and the search finds the best of them.
+#[test]
+fn a_plant_is_charged_when_its_first_unit_starts_and_its_last_one_stops() {
+    let mut c = case();
+    let mut second = c.system.units[0].clone();
+    second.name = "Second".into();
+    second.efficiency = Efficiency::constant(0.8);
+    c.system.units.push(second);
+    c.system.reservoirs[0].water_value = 0.02;
+    c.grid = vec![0., 1., 2., 3.];
+    c.prices = Series::on_grid(&c.grid, vec![110., 60., 135.]);
+    c.system.plants[0].switching = Switching {
+        startup_cost: 350.0.into(),
+        shutdown_cost: Series::steps(vec![0., 2.], vec![150., 80.]),
+        ..Default::default()
+    };
+    let options = SolveOptions::default();
+    let mut best = (f64::NEG_INFINITY, 0);
+    for bits in 0..64_u32 {
+        let mut plan = c.clone();
+        for (g, unit) in ["Unit", "Second"].into_iter().enumerate() {
+            let on = (0..3).map(|t| bits >> (3 * g + t) & 1 == 1).collect();
+            crate::prescribe(&mut plan, unit, on);
+        }
+        let mut problem = SchedulingProblem::new(&plan).unwrap();
+        let schedule = problem.solve(&options).unwrap();
+        if !schedule.validation.feasible {
+            continue;
+        }
+        let parts = problem.objective_components(&schedule).unwrap();
+        let running = |t: u32| (bits >> t | bits >> (3 + t)) & 1 == 1;
+        let (mut starts, mut stops, mut before) = (0., 0., false);
+        for t in 0..3 {
+            starts += if running(t) && !before { 350. } else { 0. };
+            stops += match (before && !running(t), t) {
+                (true, 2) => 80.,
+                (true, _) => 150.,
+                _ => 0.,
+            };
+            before = running(t);
+        }
+        assert_eq!((parts.startup_cost, parts.shutdown_cost), (starts, stops));
+        if schedule.objective > best.0 {
+            best = (schedule.objective, bits);
+        }
+    }
+    let result = SchedulingProblem::new(&c)
+        .unwrap()
+        .solve_with_gap(&options, 1e-4)
+        .unwrap();
+    assert!((result.schedule.objective - best.0).abs() < 1e-3 * best.0.abs());
+    assert!(result.bound.upper_bound >= best.0 - 1e-6);
+    // The best plan starts the plant, and not in every hour.
+    assert!(best.1 != 0 && best.1 & 0b111 != 0b111);
 }

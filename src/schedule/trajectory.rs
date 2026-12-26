@@ -203,6 +203,7 @@ pub(crate) fn evaluate(
         &schedule,
         &values,
         operating,
+        &topology.plant_units,
         &problem.data.terminal,
         limit_cost(&schedule.limits),
     );
@@ -281,6 +282,7 @@ impl PreparedProblem<'_> {
             schedule,
             &values,
             &self.data.operating,
+            &self.data.topology.plant_units,
             &self.data.terminal,
             cost,
         );
@@ -292,6 +294,14 @@ impl PreparedProblem<'_> {
     }
 }
 
+/// Whether any member of a group runs, in each interval.
+fn any_running(on: &[Vec<bool>], members: &[usize]) -> Vec<bool> {
+    let intervals = 0..on.first().map_or(0, Vec::len);
+    intervals
+        .map(|t| members.iter().any(|&g| on[g][t]))
+        .collect()
+}
+
 fn limit_cost(outcomes: &[crate::LimitOutcome]) -> f64 {
     outcomes.iter().map(|o| o.cost).sum()
 }
@@ -301,6 +311,7 @@ fn objective_components(
     schedule: &Schedule,
     values: &OperatingValues,
     operating: &crate::operation::data::OperatingData,
+    plant_units: &[Vec<usize>],
     terminal: &crate::terminal::TerminalValues,
     limit_cost: f64,
 ) -> ObjectiveComponents {
@@ -313,33 +324,30 @@ fn objective_components(
     };
     for (g, unit) in case.system.units.iter().enumerate() {
         for (t, &price) in operating.prices.iter().enumerate() {
-            let (start, stop) = unit
-                .operation
-                .transitions(&values.controls.commitment[g], t);
             result.energy_revenue += price
                 * unit.mode.power_sign()
                 * values.unit_power[g][t]
                 * (case.grid[t + 1] - case.grid[t]);
-            if start {
-                result.unit_startup_cost += operating.units[g][t].startup_cost;
-            }
-            if stop {
-                result.unit_shutdown_cost += operating.units[g][t].shutdown_cost;
-            }
+        }
+    }
+    let on = &values.controls.commitment;
+    let mut change = |states: &crate::operation::States, on: &[bool]| {
+        let [startup, shutdown] = states.costs(on);
+        result.startup_cost += startup;
+        result.shutdown_cost += shutdown;
+    };
+    for (states, on) in operating.unit_states.iter().zip(on) {
+        change(states, on);
+    }
+    for (states, members) in operating.plant_states.iter().zip(plant_units) {
+        change(states, &any_running(on, members));
+    }
+    for (states, release) in operating.river_states.iter().zip(&values.river_release) {
+        if let Some(river) = states {
+            change(&river.states, &river.on(release));
         }
     }
     for r in 0..case.system.rivers.len() {
-        let mut before = operating.river_previous[r].is_some_and(|p| operating.river_on(r, p.mean));
-        for (t, &release) in values.river_release[r].iter().enumerate() {
-            let after = operating.river_on(r, release);
-            if after && !before {
-                result.river_startup_cost += operating.river_startup_cost[r][t];
-            }
-            if before && !after {
-                result.river_shutdown_cost += operating.river_shutdown_cost[r][t];
-            }
-            before = after;
-        }
         result.transit_value += terminal.transit[r]
             * (*schedule.river_storage[r].last().unwrap() - schedule.river_storage[r][0]);
     }
@@ -588,11 +596,8 @@ fn validate(
     }
     for (i, u) in case.system.units.iter().enumerate() {
         let mesh = layout.plant(topology.unit_plants[i]);
-        for row in &topology.unit_commitment[i] {
-            result.operating_limits = result
-                .operating_limits
-                .max(row.residual(&values.controls.commitment[i]).max(0.));
-        }
+        let residual = operating.unit_states[i].residual(&values.controls.commitment[i]);
+        result.operating_limits = result.operating_limits.max(residual);
         for t in 0..case.intervals() {
             let limits = &operating.units[i][t];
             let previous_q = if t == 0 {
@@ -614,7 +619,8 @@ fn validate(
                 Some(values.unit_power[i][t - 1])
             };
             if let Some(previous) = previous_p {
-                let (start, stop) = u.operation.transitions(&values.controls.commitment[i], t);
+                let (start, stop) =
+                    operating.unit_states[i].transitions(&values.controls.commitment[i], t);
                 result.operating_limits = result.operating_limits.max(violation(
                     values.unit_power[i][t] - previous,
                     limits.power_change.down.map_or(f64::NEG_INFINITY, |x| {
@@ -712,8 +718,7 @@ fn validate(
             let on = |g: usize| values.controls.commitment[g][j];
             let (applies, difference) = match limit.when {
                 Some(State::Starting(g)) => (
-                    case.system.units[g]
-                        .operation
+                    operating.unit_states[g]
                         .transitions(&values.controls.commitment[g], j)
                         .0,
                     level(limit.from, j) - level(limit.to, j),
@@ -736,14 +741,23 @@ fn validate(
             }
         }
     }
+    for (river, release) in operating.river_states.iter().zip(&values.river_release) {
+        let Some(river) = river else { continue };
+        let on = river.on(release);
+        let kept = river.forced.iter().zip(&on);
+        if kept
+            .clone()
+            .any(|(forced, on)| forced.is_some_and(|f| f != *on))
+        {
+            result.operating_limits = f64::INFINITY;
+        }
+        result.operating_limits = result.operating_limits.max(river.states.residual(&on));
+    }
     for i in 0..case.system.plants.len() {
         let members = &topology.plant_units[i];
-        let on: Vec<_> = (0..case.intervals())
-            .map(|t| members.iter().any(|&g| values.controls.commitment[g][t]))
-            .collect();
-        for row in &topology.plant_commitment[i] {
-            result.operating_limits = result.operating_limits.max(row.residual(&on).max(0.));
-        }
+        let on = any_running(&values.controls.commitment, members);
+        let residual = operating.plant_states[i].residual(&on);
+        result.operating_limits = result.operating_limits.max(residual);
         let q_scale = members
             .iter()
             .map(|&g| case.system.units[g].flow.max)
@@ -804,8 +818,7 @@ fn validate(
                 let jump_up: f64 = members
                     .iter()
                     .filter(|&&g| {
-                        case.system.units[g]
-                            .operation
+                        operating.unit_states[g]
                             .transitions(&values.controls.commitment[g], t)
                             .0
                     })
@@ -814,8 +827,7 @@ fn validate(
                 let jump_down: f64 = members
                     .iter()
                     .filter(|&&g| {
-                        case.system.units[g]
-                            .operation
+                        operating.unit_states[g]
                             .transitions(&values.controls.commitment[g], t)
                             .1
                     })
@@ -1196,7 +1208,8 @@ mod tests {
                     )],
                     rivers: vec![River {
                         passage: None,
-                        operation: Default::default(),
+                        minimum_flow: 0.,
+                        switching: Default::default(),
                         name: "Reach".into(),
                         source: "Lake".into(),
                         target: "Sea".into(),
