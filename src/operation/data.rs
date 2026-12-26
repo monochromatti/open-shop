@@ -311,8 +311,9 @@ impl OperatingData {
     /// Limits for a new solve on coarser time steps, after the plan of the last
     /// one exceeded the `physical` limits on `fine` steps. Discharge is held
     /// over each operating interval, but storage, tunnel flow and head depend
-    /// on the time steps, and with them power, the discharges that the efficiency tables admit and the
-    /// power that activated reserves reach. `None` if no limit moves.
+    /// on the time steps, and with them power, the discharges that the efficiency
+    /// tables admit and the power that activated reserves reach. `None` if no
+    /// limit moves.
     pub fn restricted(
         &self,
         physical: &Self,
