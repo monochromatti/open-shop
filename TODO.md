@@ -7,8 +7,6 @@
   in the March 2024 week (most of 3.8% of its 6.4% gap). The lines above the
   tunnel law are loose while the levels can range over metres. See
   `docs/solver-experiments.md`.
-- When all units stay off, rounding can put the income of a small case 4e-5 above
-  its bound, which is reported as an error.
 - A plan that dispatch rejects is excluded alone, without the reason. The next
   plans can fail in the same way. Learn from a rejected plan which decisions
   caused the excess (as in Benders decomposition).

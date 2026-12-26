@@ -295,6 +295,18 @@ The right side is continuous in both heads, zero for a dry supplying mouth,
 and equal to @eq:tunnel when both ends are submerged and the weirs do not bind.
 The global model writes the maxima and the clamp with exact positive parts.
 
+Equation @eq:mouths fixes only the square of the flow. With a dry mouth it reads
+$K_e Q abs(Q) = 0$, and a head error $epsilon$ would let $sqrt(epsilon \/ K_e)$
+pass. Dispatch, simulation and replay therefore solve
+
+$ "clamp"(E_v - E_w - K_e Q abs(Q),
+  -kappa_e (W_w + Q), kappa_e (W_v - Q)) = 0,
+  quad kappa_e = K_e max(overline(Q)_e, 1), $
+
+with the capacity $overline(Q)_e$ in $"m"^3\/"s"$. It has the same solutions,
+and where a mouth limits the flow its residual is proportional to the error in
+flow.
+
 A closed gate permits a head difference while stopping flow:
 
 $ b_(e t) = 0 ==> Q_(e t) = 0, quad

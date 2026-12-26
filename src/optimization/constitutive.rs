@@ -111,9 +111,7 @@ impl PhysicalFunction {
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
             Self::OutletTable(c) => crate::hydraulics::machine::table_value(c, x[0]) * x[1],
             Self::MouthLaw(t, r) => {
-                let q = x[2];
-                let magnitude = if q.re() < 0. { -q } else { q };
-                crate::hydraulics::physics::mouth_drive(t, *r, x[0], x[1]) - q * magnitude * *r
+                crate::hydraulics::physics::tunnel_residual(t, *r, x[0], x[1], x[2])
             }
             _ => unreachable!("this physical function uses analytic derivatives"),
         }
@@ -201,7 +199,7 @@ impl PhysicalFunction {
             Self::TunnelLoss => x[0] * x[0].abs(),
             Self::GateDrive(t) => x[0] / crate::operation::data::gate_resistance(t, x[1]),
             Self::MouthLaw(t, r) => {
-                crate::hydraulics::physics::mouth_drive(t, *r, x[0], x[1]) - r * x[2] * x[2].abs()
+                crate::hydraulics::physics::tunnel_residual(t, *r, x[0], x[1], x[2])
             }
             Self::MachineLoss => x[0] * x[0],
             Self::OutletFloor(floor) => x[0].max(*floor),
