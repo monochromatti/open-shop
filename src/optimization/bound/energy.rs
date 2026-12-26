@@ -471,21 +471,18 @@ impl<'a, 'm> Account<'a, 'm> {
             step.leaving[source] = step.leaving[source] + x;
             return Ok(());
         };
-        // Heads are received above the outlet floor. The least tailrace loss
-        // is part of the outlet head.
+        // Heads are received above the least level behind the machines. A loss
+        // there adds to the head that they may lack.
+        let units = &problem.data.operating.units;
         let p = topology.unit_plants[g];
-        let floor = problem.case().system.plants[p].outlet_head_floor;
-        let lowest = self.domains[t][target]
-            .min
-            .max(floor.unwrap_or(f64::NEG_INFINITY));
-        let rise = (self.domains[t][target].max - lowest).max(0.);
-        let tail = topology.tailwater[p]
-            .as_ref()
-            .map_or(Bounds::new(0., 0.), |curve| {
-                let units = &problem.data.operating.units;
-                let most = |&g: &usize| units[g][j].flow.max;
-                curve.range(0., topology.plant_units[p].iter().map(most).sum())
-            });
+        let plant_flow: f64 = topology.plant_units[p]
+            .iter()
+            .map(|&g| units[g][j].flow.max)
+            .sum();
+        let receiving = self.domains[t][target];
+        let behind = topology.outlet_levels(p, Bounds::new(0., plant_flow), receiving);
+        let lowest = behind.min;
+        let rise = (receiving.max - lowest).max(0.);
         model.set_bounds(outlet, 0., flow.max * rise / s)?;
         if rise > 0. {
             let shift = self.datum[target] - lowest;
@@ -519,7 +516,7 @@ impl<'a, 'm> Account<'a, 'm> {
 
         let discharge = problem.unit_discharge_bounds(g, j);
         let runs = discharge.max > 0. && discharge.min <= discharge.max;
-        rows.outlet.push(lowest + tail.min - self.datum[source]);
+        rows.outlet.push(lowest - self.datum[source]);
         rows.steps.push(runs.then(|| {
             let (resistance, root) = supply_resistance(problem, source, j);
             let highest = self.domains[t][root].max - self.datum[source];
@@ -530,7 +527,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 energy: id(drawn),
                 reach: Reach {
                     flow: discharge,
-                    head: Bounds::new(low - (tail.max - tail.min), highest),
+                    head: Bounds::new(from.range.min - (behind.max - lowest), highest),
                     resistance,
                     others: 0.,
                 },

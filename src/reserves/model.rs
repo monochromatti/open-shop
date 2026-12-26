@@ -240,9 +240,7 @@ pub(crate) fn constrain_hydraulics<'a>(
     zero: Expr<'a>,
 ) -> Result<(), Error> {
     use crate::{
-        Bounds,
-        optimization::constitutive::{Equation, PhysicalFunction, Term},
-        optimization::nlp::linear_form,
+        numerics::LinearForm, optimization::constitutive::Equation, optimization::nlp::linear_form,
     };
     use std::sync::Arc;
     let case = problem.case();
@@ -269,66 +267,57 @@ pub(crate) fn constrain_hydraulics<'a>(
             k
         })
         .collect();
+    let loses_head = |p: usize| {
+        let outlet = problem.data.topology.outlets[p].as_ref();
+        outlet.is_some_and(|o| o.loses_head())
+    };
     let mut head_count = 0;
     let head_index: Vec<_> = units
         .iter()
         .map(|&g| {
             let p = problem.data.topology.unit_plants[g];
-            (problem.data.topology.tailwater[p].is_some() || s.units[g].loss_factor > 0.).then(
-                || {
-                    let index = head_count;
-                    head_count += layout.plant(problem.data.topology.unit_plants[g]).dt.len();
-                    index
-                },
-            )
-        })
-        .collect();
-    let mut tail_count = 0;
-    let tail_index: Vec<_> = plants
-        .iter()
-        .map(|&(p, _)| {
-            problem.data.topology.tailwater[p].is_some().then(|| {
-                let index = tail_count;
-                tail_count += layout.plant(p).dt.len();
+            (loses_head(p) || s.units[g].loss_factor > 0.).then(|| {
+                let index = head_count;
+                head_count += layout.plant(problem.data.topology.unit_plants[g]).dt.len();
                 index
             })
         })
         .collect();
     variable!(model,reserve_q[d in 0..2,k in 0..flow_count]>=0.);
     variable!(model,reserve_head[d in 0..2,k in 0..head_count]);
-    variable!(model,reserve_tail[d in 0..2,k in 0..tail_count]);
     let machines: Vec<_> = units
         .iter()
         .map(|&g| Arc::new(s.units[g].clone()))
         .collect();
     let rates = [Attribute::FlowRampUp, Attribute::FlowRampDown];
     let mut offset = 0;
-    for (k, &(p, hours)) in plants.iter().enumerate() {
+    for &(p, hours) in &plants {
         let mesh = layout.plant(p);
         let plant = &s.plants[p];
         let station = Object::Plant(plant.name.clone());
         let members = &problem.data.topology.plant_units[p];
         let (source, target) = problem.data.topology.unit_nodes[members[0]];
-        let tail_curve = problem.data.topology.tailwater[p].clone();
         for (t, &j) in mesh.interval.iter().enumerate() {
             let limits = &problem.data.operating.plants[p][j];
             let running = members.iter().any(|&g| controls[g][j]);
             let time = mesh.grid[t] + mesh.dt[t] / 2.;
-            let outlet = plant.outlet_head_floor.map_or(
-                head[target][layout.node(target).cell_at(mesh.grid[t])],
-                |floor| {
-                    (head[target][layout.node(target).cell_at(mesh.grid[t])]
-                        + floor
-                        + (head[target][layout.node(target).cell_at(mesh.grid[t])] - floor).abs())
-                        * 0.5
-                },
-            );
-            let gross = head[source][layout.node(source).cell_at(mesh.grid[t])] - outlet;
+            let level = |node: usize| head[node][layout.node(node).cell_at(mesh.grid[t])];
+            let levels = [
+                linear_form(model, level(source))?,
+                linear_form(model, level(target))?,
+            ];
             for d in 0..2 {
                 let sign = if d == 0 { 1. } else { -1. };
                 let mut total = zero;
                 let mut change = zero;
-                let tail = tail_index[k].map(|i| reserve_tail[[d, i + t]]);
+                // Activation changes the discharge of the plant, not the
+                // scheduled levels.
+                let mut plant_flow = LinearForm::default();
+                for (i, &g) in members.iter().enumerate() {
+                    let q = reserve_q[[d, flow_index[offset + i] + t]];
+                    let scale = s.units[g].flow.max.max(1.);
+                    plant_flow.add_scaled(&linear_form(model, q.into())?, scale);
+                }
                 for (i, &g) in members.iter().enumerate() {
                     let a = offset + i;
                     let unit = &s.units[g];
@@ -358,12 +347,17 @@ pub(crate) fn constrain_hydraulics<'a>(
                     // With no discharge-dependent loss, activation has the
                     // same head as the nominal machine on these node heads.
                     let h: Expr<'_> = if let Some(h) = head_variable {
-                        let tail = tail.map_or(zero, |v| v.into());
-                        let net = gross - tail - flow.square() * unit.loss_factor;
                         model.set_bounds(h, unit.head.min, unit.head.max)?;
                         model
                             .set_initial(h, unit.head.min + (unit.head.max - unit.head.min) / 2.)?;
-                        constraint!(model, h == net);
+                        laws.push(Equation::machine_head(
+                            unit,
+                            problem.data.topology.outlets[p].as_ref(),
+                            linear_form(model, h.into())?,
+                            levels.clone(),
+                            plant_flow.clone(),
+                            &linear_form(model, flow)?,
+                        ));
                         h.into()
                     } else {
                         nominal_head[g][t]
@@ -415,26 +409,6 @@ pub(crate) fn constrain_hydraulics<'a>(
                     d,
                 ) {
                     constraint!(model, change / scale <= max / scale);
-                }
-                if let (Some(curve), Some(tail)) = (&tail_curve, tail) {
-                    // Activation changes the aggregate discharge, not the
-                    // scheduled receiving level.
-                    let range = curve.range(0., limits.flow.max);
-                    model.set_bounds(tail, range.min, range.max)?;
-                    let receiving = head[target][layout.node(target).cell_at(mesh.grid[t])];
-                    laws.push(Equation {
-                        linear: linear_form(model, (-tail).into())?,
-                        terms: vec![Term {
-                            function: PhysicalFunction::CurveFamily(Arc::clone(curve)),
-                            inputs: [
-                                linear_form(model, total)?,
-                                linear_form(model, receiving)?,
-                                Default::default(),
-                            ],
-                            weight: 1.,
-                        }],
-                        bounds: Bounds::new(0., 0.),
-                    });
                 }
             }
         }

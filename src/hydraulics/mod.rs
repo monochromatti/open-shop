@@ -497,23 +497,12 @@ pub(crate) fn machine_head<D: DualNum<Primitive = f64> + Copy>(
     let s = &p.case().system;
     let unit = &s.units[g];
     let plant = topology.unit_plants[g];
-    let spec = &s.plants[plant];
     let (a, b) = topology.unit_nodes[g];
-    let target = if spec
-        .outlet_head_floor
-        .is_some_and(|floor| head[b].re() < floor)
-    {
-        D::from(spec.outlet_head_floor.unwrap())
-    } else {
-        head[b]
-    };
     let total = topology.plant_units[plant]
         .iter()
         .fold(D::from(0.), |v, &g| v + flow[g]);
-    let tail = topology.tailwater[plant]
-        .as_ref()
-        .map_or(D::from(0.), |c| c.extended_value(total, head[b]));
-    (head[a] - target - tail - flow[g] * flow[g] * unit.loss_factor) * unit.mode.power_sign()
+    let outlet = topology.outlet_level(plant, total, head[b]);
+    (head[a] - outlet - flow[g] * flow[g] * unit.loss_factor) * unit.mode.power_sign()
 }
 
 fn newton(step: &HydraulicStep<'_, '_>, x: &mut [f64]) -> Result<usize, Error> {
@@ -633,9 +622,9 @@ fn pressure_references(
         if !controls.commitment[g][j] {
             continue;
         }
-        let plant = &s.plants[p.data.topology.unit_plants[g]];
+        let outlet = &p.data.topology.outlets[p.data.topology.unit_plants[g]];
         let (a, b) = (component[a], component[b]);
-        if a != b || plant.outlet_head_floor.is_some() {
+        if a != b || outlet.as_ref().is_some_and(|o| o.depends_on_elevation()) {
             anchored[a] = true;
             anchored[b] = true;
         }

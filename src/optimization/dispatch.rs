@@ -14,8 +14,7 @@
 //!   α[k,j] ∈ [0,1]  outlet gate opening  F[f]    routed transfer
 //!   H[n,t]          junction head        h̄[r,t]  mean reservoir level
 //!   h[g,t]          net machine head     P[g,·]  electrical power
-//!   T[p,t]          tailwater level      ℓ[r,j]  vertex level (tables)
-//!   ρ[k,t] ≥ 0      √(depth) above an orifice or weir crest
+//!   ℓ[r,j]          vertex level (tables)
 //!
 //! maximize  Σ price P Δt − startup and shutdown costs + water value
 //!           − observation, transition, soft-limit and gate costs
@@ -27,12 +26,10 @@
 //!   level change     |ℓ_{j+1} − ℓ_j| within limits
 //!   junction         Σ incident flows = 0
 //!   mean level       h̄ = mean level over the storage path           (law)
-//!   outlet           R = α (C − I) | curve(Δh) | table(h, α) | c ρ α | c ρ³,
-//!                    ρ² = wet depth
+//!   outlet           R = α (C − I), or R(h, α) through a passage     (law)
 //!   level band       floor ≤ mean level ≤ floor + Δ                 (law)
 //!   tunnel           Δh = r Q |Q|                                   (law)
-//!   tailwater        T = curve(Σ plant discharge)                   (law)
-//!   machine head     h = upstream − T − downstream − k q²           (law)
+//!   machine head     h = upstream − N(downstream, Σ q) − k q²       (law)
 //!   production       P = conversion(q, h) within power limits       (law)
 //!   gross head       operating and startup limits on running units
 //! ```
@@ -98,8 +95,6 @@ struct Variables<'m> {
     /// Electrical power of running units: per operating interval when
     /// `mean_power[g]`, otherwise on the plant partition.
     power: Vec<Vec<Option<Var<'m>>>>,
-    /// Tailwater level of each plant in `curved_plants`.
-    tailwater: Vec<Vec<Var<'m>>>,
     /// Vertex level of each reservoir in `level_reservoirs`.
     vertex_level: IndexedVar<'m, (usize, usize)>,
 
@@ -107,7 +102,6 @@ struct Variables<'m> {
     curves: Vec<Arc<StorageCurve>>,
     mean_power: Vec<bool>,
     level_reservoirs: Vec<usize>,
-    curved_plants: Vec<usize>,
 }
 
 /// Flow scales in m³/s: shared by transfers, per object otherwise.
@@ -202,8 +196,7 @@ pub(crate) fn assemble(
     f.outlet_laws(&head)?;
     f.level_bands(&storage_paths)?;
     f.tunnel_laws(&head)?;
-    let tailwater = f.tailwater(&head)?;
-    let (mut units, mut revenue) = f.units(&head, &tailwater)?;
+    let (mut units, mut revenue) = f.units(&head)?;
     units.plant_on = f.plant_states();
     problem
         .data
@@ -216,7 +209,6 @@ pub(crate) fn assemble(
         &volumes,
         &columns,
         &units.flow,
-        &tailwater,
         controls,
         &f.gate_positions(),
         f.start,
@@ -415,14 +407,6 @@ impl<'m> Variables<'m> {
             })
             .collect();
         variable!(m,pt_flat[k in 0..n_power_on]);
-        let curved_plants: Vec<_> = (0..s.plants.len())
-            .filter(|&p| problem.data.topology.tailwater[p].is_some())
-            .collect();
-        let nhw: Vec<_> = curved_plants
-            .iter()
-            .map(|&p| layout.plant(p).dt.len())
-            .collect();
-        variable!(m,hw_flat[k in 0..nhw.iter().sum::<usize>()]);
         // Tabulated levels at vertices, where level changes or soft limits need them.
         let level_reservoirs: Vec<_> = (0..nr)
             .filter(|&r| {
@@ -449,13 +433,11 @@ impl<'m> Variables<'m> {
             mean_level: rows(&nhm, |k| hm_flat[[k]]),
             unit_head: select(&ht_idx, &ht_flat),
             power: select(&pt_idx, &pt_flat),
-            tailwater: rows(&nhw, |k| hw_flat[[k]]),
             vertex_level: hv,
             curve_index,
             curves,
             mean_power,
             level_reservoirs,
-            curved_plants,
         }
     }
 }
@@ -1128,72 +1110,11 @@ impl<'a, 'm> Formulation<'a, 'm> {
         Ok(())
     }
 
-    /// Tailrace loss `T = L(Σ plant discharge, receiving level)` of plants
-    /// with a curve, in metres on the plant partition; zero otherwise.
-    fn tailwater(&mut self, head: &Rows<'m>) -> Result<Rows<'m>, Error> {
-        let (m, problem) = (self.m, self.problem);
-        let (s, layout, topology) = (
-            &problem.case().system,
-            &problem.layout,
-            &problem.data.topology,
-        );
-        let mut tailwater = (0..s.plants.len())
-            .map(|p| vec![self.zero; layout.plant(p).dt.len()])
-            .collect::<Vec<_>>();
-        for (k, &p) in self.x.curved_plants.iter().enumerate() {
-            let mesh = layout.plant(p);
-            let curve = topology.tailwater[p].clone().unwrap();
-            let units = &topology.plant_units[p];
-            let receiving = topology.unit_nodes[units[0]].1;
-            let receiving_mesh = layout.node(receiving);
-            for (t, slot) in tailwater[p].iter_mut().enumerate() {
-                let level = self.x.tailwater[k][t];
-                let range = curve.range(0., units.iter().map(|&g| s.units[g].flow.max).sum());
-                m.set_bounds(level, range.min, range.max)?;
-                let cell = receiving_mesh.cell_at(mesh.grid[t]);
-                let mut total = LinearForm::default();
-                for &g in units {
-                    let q = self.unit_flow_at(g, mesh.grid[t]);
-                    total.coefficients.insert(var_index(q), self.scale.unit[g]);
-                }
-                let guess = self.start.map_or(curve.curves()[0].values()[0], |start| {
-                    curve.extended_value(
-                        units
-                            .iter()
-                            .map(|&g| start.flow[g][layout.unit_flow(g).cell_at(mesh.grid[t])])
-                            .sum(),
-                        start.head[receiving][cell],
-                    )
-                });
-                m.set_initial(level, guess)?;
-                self.laws.push(Equation {
-                    linear: LinearForm::variable(var_index(level), -1.),
-                    terms: vec![Term {
-                        function: PhysicalFunction::CurveFamily(curve.clone()),
-                        inputs: [
-                            total,
-                            nlp::linear_form(m, head[receiving][cell])?,
-                            Default::default(),
-                        ],
-                        weight: 1.,
-                    }],
-                    bounds: Bounds::new(0., 0.),
-                });
-                *slot = level.into();
-            }
-        }
-        Ok(tailwater)
-    }
-
     /// Discharge bounds, gross-head limits, machine head and production laws
     /// of every unit on its plant partition. Returns unit power and flow in
     /// physical units, fixed commitment indicators without plant states, and
     /// the revenue net of startup and shutdown costs.
-    fn units(
-        &mut self,
-        head: &Rows<'m>,
-        tailwater: &Rows<'m>,
-    ) -> Result<(OperatingExpressions<'m>, Expr<'m>), Error> {
+    fn units(&mut self, head: &Rows<'m>) -> Result<(OperatingExpressions<'m>, Expr<'m>), Error> {
         let (m, zero, problem) = (self.m, self.zero, self.problem);
         let case = problem.case();
         let s = &case.system;
@@ -1244,7 +1165,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .map_or((lo + hi) / 2., |p| q_guess(p) / unit_scale);
                 m.set_initial(q, guess.clamp(lo, hi))?;
                 let flow: Expr<'m> = (q * unit_scale).into();
-                let p = &s.plants[plant];
                 if t == mesh.cells[j].start
                     && let Some(gross) = &topology.gross_heads[g]
                 {
@@ -1286,8 +1206,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     };
                     let upstream = node_guess(source, initial_head[source]);
                     let receiving = node_guess(target, initial_head[target]);
-                    let downstream =
-                        receiving.max(p.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
                     let total_flow = topology.plant_units[plant]
                         .iter()
                         .map(|&i| {
@@ -1297,14 +1215,12 @@ impl<'a, 'm> Formulation<'a, 'm> {
                                 })
                         })
                         .sum();
-                    let tail = topology.tailwater[plant]
-                        .as_ref()
-                        .map_or(0., |c| c.extended_value(total_flow, receiving));
+                    let downstream = topology.outlet_level(plant, total_flow, receiving);
                     let q0 = self
                         .start
                         .map_or((u.flow.min + u.flow.max) / 2., q_guess)
                         .clamp(u.flow.min, u.flow.max);
-                    let h0 = ((upstream - downstream - tail - u.loss_factor * q0 * q0)
+                    let h0 = ((upstream - downstream - u.loss_factor * q0 * q0)
                         * u.mode.power_sign())
                     .clamp(u.head.min, u.head.max);
                     m.set_initial(head_var, h0)?;
@@ -1320,12 +1236,20 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     }
                     let q_form = LinearForm::variable(var_index(q), unit_scale);
                     let h_form = LinearForm::variable(var_index(head_var), 1.);
+                    let mut plant_flow = LinearForm::default();
+                    for &i in &topology.plant_units[plant] {
+                        let q = var_index(self.unit_flow_at(i, mesh.grid[t]));
+                        plant_flow.coefficients.insert(q, self.scale.unit[i]);
+                    }
                     self.laws.push(Equation::machine_head(
                         u,
-                        p.outlet_head_floor,
+                        topology.outlets[plant].as_ref(),
                         h_form.clone(),
-                        nlp::linear_form(m, head_at(source, mesh.grid[t]) - tailwater[plant][t])?,
-                        nlp::linear_form(m, head_at(target, mesh.grid[t]))?,
+                        [
+                            nlp::linear_form(m, head_at(source, mesh.grid[t]))?,
+                            nlp::linear_form(m, head_at(target, mesh.grid[t]))?,
+                        ],
+                        plant_flow,
                         &q_form,
                     ));
                     if self.x.mean_power[g] {

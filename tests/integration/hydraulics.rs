@@ -518,7 +518,7 @@ fn outlet_floor_case() -> (ScheduleCase, Controls) {
     };
     case.system.reservoirs.push(lower);
     case.system.plants[0] = Plant::new("Station", "Lake", "Lower");
-    case.system.plants[0].outlet_head_floor = Some(100.);
+    case.system.plants[0].outlet = Some(Passage::new(vec![Element::Sill { level: 100. }]));
     case.system
         .plants
         .push(Plant::new("Downstream", "Lower", "Sea"));
@@ -622,7 +622,7 @@ fn roundoff_at_full_storage_does_not_create_a_moving_level_crossing() {
 }
 
 #[test]
-fn crossing_an_outlet_head_floor_cannot_hide_an_interior_power_peak() {
+fn crossing_an_outlet_sill_cannot_hide_an_interior_power_peak() {
     let (case, controls) = outlet_floor_case();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let physical = problem.reconstruct(&controls).unwrap();

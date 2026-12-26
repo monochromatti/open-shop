@@ -231,6 +231,8 @@ pub enum Friction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Element {
+    /// A crest at `level` that water passes without loss. No water passes below.
+    Sill { level: f64 },
     /// Loses `factor · Q|Q|` metres (s²/m⁵) at every level: always submerged.
     Loss { factor: f64 },
     /// Friction along a uniform reach with a horizontal floor.
@@ -370,6 +372,14 @@ impl Element {
             discharge,
         }
     }
+    /// A head loss (m) measured by flow (m³/s), the same at every water level.
+    pub fn measured_loss(loss: TableCurve) -> Self {
+        Self::MeasuredLoss {
+            reference: ReferenceLevel::default(),
+            levels: vec![0.],
+            loss: vec![loss],
+        }
+    }
     /// A channel known by its flow (m³/s) at differences between the source and
     /// target level (m), one curve per reference level. The flow must rise
     /// strictly with the difference.
@@ -399,8 +409,10 @@ impl Element {
     }
     /// Whether the flow can change without a change in the loss.
     fn sometimes_free(&self) -> bool {
-        let Self::MeasuredLoss { loss, .. } = self else {
-            return false;
+        let loss = match self {
+            Self::Sill { .. } => return true,
+            Self::MeasuredLoss { loss, .. } => loss,
+            _ => return false,
         };
         let mut steps = loss.iter().flat_map(|c| c.values().windows(2));
         steps.any(|w| w[1] <= w[0])
@@ -408,6 +420,7 @@ impl Element {
     fn validate(&self) -> Result<(), &'static str> {
         let positive = |v: f64| v.is_finite() && v > 0.;
         let valid = match self {
+            Self::Sill { level } => level.is_finite(),
             Self::Loss { factor } => positive(*factor),
             Self::Reach {
                 floor,
@@ -608,7 +621,7 @@ impl Element {
                     .collect();
                 Potential::from_discharge(points)
             }
-            Self::MeasuredLoss { .. } => None,
+            Self::Sill { .. } | Self::MeasuredLoss { .. } => None,
         }
     }
 }
@@ -651,23 +664,47 @@ impl Passage {
         Ok(PreparedPassage::outfall(self).free_discharge(source, opening))
     }
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        self.validate_elements()?;
+        if self.elements.iter().all(Element::sometimes_free) {
+            return Err("a passage needs an element whose loss always rises with the flow");
+        }
+        Ok(())
+    }
+    fn validate_elements(&self) -> Result<(), &'static str> {
         self.elements.iter().try_for_each(Element::validate)?;
         let gates = self.elements.iter().filter(|e| e.movable()).count();
         if self.elements.is_empty() || gates > 1 {
             return Err("a passage needs at least one element and at most one gate");
         }
-        if self.elements.iter().all(Element::sometimes_free) {
-            return Err("a passage needs an element whose loss always rises with the flow");
-        }
         Ok(())
+    }
+    /// Check a passage behind turbines or pumps, which set the flow. It may be
+    /// free of loss.
+    pub(crate) fn validate_outlet(&self) -> Result<(), &'static str> {
+        self.validate_elements()?;
+        if self.has_gate() {
+            return Err("the outlet of a plant has no gate");
+        }
+        self.validate_openings(Bounds::new(1., 1.))
+    }
+    /// The highest elevation below which no water passes at rest, without a gate.
+    pub(crate) fn highest_floor(&self) -> Option<f64> {
+        let floors = self.elements.iter().filter_map(|e| match e {
+            Element::Sill { level } => Some(*level),
+            e => e.potential(1., 0.).and_then(|e| e.floor),
+        });
+        floors.reduce(f64::max)
     }
     pub(crate) fn has_gate(&self) -> bool {
         self.elements.iter().any(Element::movable)
     }
     /// Check that water can fall freely from the last element.
     pub(crate) fn validate_outfall(&self) -> Result<(), &'static str> {
-        let last = self.elements.last().and_then(|e| e.potential(1., 0.));
-        if last.is_none_or(|e| e.floor.is_none()) {
+        let falls = |e: &Element| match e {
+            Element::Sill { .. } => true,
+            e => e.potential(1., 0.).is_some_and(|e| e.floor.is_some()),
+        };
+        if !self.elements.last().is_some_and(falls) {
             return Err("water can only fall freely from an element with a floor");
         }
         Ok(())
@@ -720,10 +757,10 @@ impl Passage {
             }
             Some(_) => true,
         };
-        let passable =
-            self.elements.iter().filter(|e| !e.movable()).all(|e| {
-                matches!(e, Element::MeasuredLoss { .. }) || e.potential(1., FILM).is_some()
-            });
+        let passable = self.elements.iter().filter(|e| !e.movable()).all(|e| {
+            matches!(e, Element::MeasuredLoss { .. } | Element::Sill { .. })
+                || e.potential(1., FILM).is_some()
+        });
         if !valid || !passable {
             return Err(
                 "a passage without a gate element is open (1) or shut (0); a gate opens within [0,1] and its measured range, where some water can pass",
@@ -742,7 +779,7 @@ impl Passage {
 ///
 /// The numbers `K` carry derivatives with respect to the opening of a gate.
 #[derive(Clone, Debug)]
-struct Potential<K = f64> {
+pub(crate) struct Potential<K = f64> {
     /// Level, root, its slope above the level, and `Φ`.
     knots: Vec<[K; 4]>,
     /// Whether the root is the free discharge.
@@ -909,11 +946,28 @@ impl<K: Number> Potential<K> {
     }
 }
 
+impl Potential {
+    /// The factor `R` if the loss is `R Q|Q|` at every level.
+    fn resistance(&self) -> Option<f64> {
+        let root = self.knots[0][1];
+        let constant = |k: &[f64; 4]| k[1] == root && k[2] == 0.;
+        let constant = self.floor.is_none() && self.knots.iter().all(constant);
+        constant.then(|| root.powi(-2))
+    }
+    pub fn floor(&self) -> Option<f64> {
+        self.floor
+    }
+    /// `Φ` at a level, m⁶/s².
+    pub fn at(&self, level: f64) -> f64 {
+        self.value(level)
+    }
+}
+
 /// Measured head loss `ℓ(Q, h) = H_source − H_target`.
 #[derive(Clone, Debug)]
-struct MeasuredLoss {
-    reference: ReferenceLevel,
-    curves: CurveFamily,
+pub(crate) struct MeasuredLoss {
+    pub reference: ReferenceLevel,
+    pub curves: CurveFamily,
     /// Whether the data start at zero flow and count in both directions.
     symmetric: bool,
 }
@@ -994,6 +1048,7 @@ impl MeasuredLoss {
 /// One element, prepared where the gate leaves it fixed.
 #[derive(Debug)]
 enum Stage {
+    Sill(f64),
     Fixed(Potential),
     Measured(MeasuredLoss),
     Gate,
@@ -1030,6 +1085,7 @@ impl PreparedPassage {
             .iter()
             .map(|e| match e {
                 e if e.movable() => Stage::Gate,
+                Element::Sill { level } => Stage::Sill(*level),
                 Element::MeasuredLoss {
                     reference,
                     levels,
@@ -1046,7 +1102,11 @@ impl PreparedPassage {
             })
         };
         let highest = |a: f64, e: &Potential| a.max(e.floor.unwrap_or(f64::NEG_INFINITY));
-        let sill = fixed().fold(f64::NEG_INFINITY, highest);
+        let crests = elements.iter().filter_map(|e| match e {
+            Stage::Sill(level) => Some(*level),
+            _ => None,
+        });
+        let sill = fixed().fold(crests.fold(f64::NEG_INFINITY, f64::max), highest);
         // The gate at its positions, from narrow to wide.
         let positions: Vec<Potential> = match &gate {
             None => vec![],
@@ -1087,6 +1147,10 @@ impl PreparedPassage {
                 (h, (loss + measured).sqrt().recip())
             })
             .collect();
+        // Without any loss the levels are compared as they are. Only the outlet
+        // of a plant, which sets the flow, can be so.
+        let lossless = |(h, root): (f64, f64)| (h, if root.is_finite() { root } else { 1. });
+        let points: Vec<_> = points.into_iter().map(lossless).collect();
         let full = points[points.len() - 1].1.powi(2);
         let comparison = Potential::new(floor, points, 0., FILM).expect("every element conducts");
         let rating = match passage.elements.as_slice() {
@@ -1155,6 +1219,106 @@ impl PreparedPassage {
     }
 }
 
+/// The passage from the turbines or pumps of a plant to the receiving water.
+/// The plant sets the flow `Q ≥ 0`.
+impl PreparedPassage {
+    /// The water level `N(H, Q)` behind the machines, for a receiving level `H`.
+    /// It rises with both.
+    pub fn outlet_level<D: Number>(&self, flow: D, receiving: D) -> D {
+        let law = self.law(1.);
+        let order = (0..self.elements.len()).rev();
+        order.fold(receiving, |level, i| law.raised(level, flow, i))
+    }
+    /// Range of the level behind the machines.
+    pub fn outlet_levels(&self, flow: Bounds, receiving: Bounds) -> Bounds {
+        Bounds::new(
+            self.outlet_level(flow.min, receiving.min),
+            self.outlet_level(flow.max, receiving.max),
+        )
+    }
+    /// Whether the level behind the machines depends on their discharge.
+    pub fn loses_head(&self) -> bool {
+        self.elements.iter().any(|e| !matches!(e, Stage::Sill(_)))
+    }
+    /// Whether the loss depends on the receiving level.
+    pub fn depends_on_elevation(&self) -> bool {
+        self.elements.iter().any(|e| match e {
+            Stage::Sill(_) => true,
+            // A gate with a loss factor for each opening.
+            Stage::Gate => self
+                .gate
+                .as_ref()
+                .and_then(|g| g.potential(1., 0.))
+                .is_none_or(|e| e.resistance().is_none()),
+            Stage::Fixed(e) => e.resistance().is_none(),
+            Stage::Measured(e) => e.curves.levels().len() > 1,
+        })
+    }
+    /// A line `a + s (H − H_min)` above `N(H, Q)` over the receiving levels, as
+    /// `[a, s]`. `N` is convex where the losses do not depend on the level.
+    /// Otherwise `N(x) ≤ N(b)` for `x` in a small interval `[a, b]`, and the
+    /// line has to lie above that value at `a`.
+    pub fn line_above_outlet(&self, flow: f64, receiving: Bounds) -> [f64; 2] {
+        const SAMPLES: usize = 64;
+        let level = |h: f64| self.outlet_level(flow, h);
+        let width = receiving.max - receiving.min;
+        let (low, high) = (level(receiving.min), level(receiving.max));
+        if width <= 0. {
+            return [high, 0.];
+        }
+        let convex = self.elements.iter().all(|e| match e {
+            Stage::Sill(_) => true,
+            Stage::Fixed(e) => e.resistance().is_some(),
+            Stage::Measured(e) => e.curves.levels().len() == 1,
+            Stage::Gate => false,
+        });
+        let at = |i: usize| i as f64 / SAMPLES as f64;
+        let excess =
+            |i: usize| level(receiving.min + at(i) * width) - low - (high - low) * at(i - 1);
+        let shift = if convex {
+            0.
+        } else {
+            (1..=SAMPLES).map(excess).fold(0., f64::max)
+        };
+        [low + shift, (high - low) / width]
+    }
+    /// The elements from the receiving water to the machines.
+    pub fn outlet_stages(&self) -> impl Iterator<Item = OutletStage<'_>> {
+        self.elements.iter().rev().map(|e| match e {
+            Stage::Sill(level) => OutletStage::Sill(*level),
+            Stage::Measured(loss) => OutletStage::Measured { loss },
+            Stage::Fixed(e) => match e.resistance() {
+                Some(factor) => OutletStage::Loss(factor),
+                None => OutletStage::Conducting(e),
+            },
+            Stage::Gate => unreachable!("the outlet of a plant has no gate"),
+        })
+    }
+}
+/// How one element raises the level `H` on its receiving side to `E`.
+pub(crate) enum OutletStage<'a> {
+    /// `E = max(H, z)`.
+    Sill(f64),
+    /// `E = H + R Q²`.
+    Loss(f64),
+    /// `E = H + ℓ(Q, h)` with `h = E` if measured on the supplying side.
+    Measured { loss: &'a MeasuredLoss },
+    /// `Φ(E) = Φ(H) + Q²`.
+    Conducting(&'a Potential),
+}
+
+impl OutletStage<'_> {
+    /// `E` for `H` and `Q ≥ 0`.
+    pub fn raise(&self, level: f64, flow: f64) -> f64 {
+        match self {
+            Self::Sill(crest) => level.max(*crest),
+            Self::Loss(factor) => level + factor * flow * flow,
+            Self::Measured { loss } => loss.raised(level, flow),
+            Self::Conducting(e) => e.level(e.value(level) + flow * flow),
+        }
+    }
+}
+
 impl PreparedPassage {
     /// `1/G_full`, s²/m⁵.
     pub fn full_loss(&self) -> f64 {
@@ -1200,6 +1364,7 @@ impl PreparedPassage {
     pub fn outlet_floor(&self) -> f64 {
         let floor = |e: Potential| e.floor;
         match self.elements.last() {
+            Some(Stage::Sill(level)) => Some(*level),
             Some(Stage::Fixed(e)) => e.floor,
             // The floor of a measured gate is lowest where it opens widest.
             Some(Stage::Gate) => self
@@ -1297,6 +1462,17 @@ impl<K: Number> PassageLaw<'_, K> {
     /// The level that element `i` needs on its supplying side.
     fn raised<D: Number + From<K>>(&self, level: D, flow: D, i: usize) -> D {
         match (&self.passage.elements[i], &self.gate) {
+            (Stage::Sill(crest), _) => {
+                let above = level.re() - crest;
+                // The slope at contact is the mean of both sides.
+                if above > 0. {
+                    level
+                } else if above < 0. {
+                    D::from(*crest)
+                } else {
+                    (level + *crest) / 2.
+                }
+            }
             (Stage::Fixed(fixed), _) => fixed.level(fixed.value(level) + flow * flow),
             (Stage::Measured(loss), _) => loss.raised(level, flow),
             (Stage::Gate, Some(gate)) => gate.level(gate.value(level) + flow * flow),
@@ -1324,6 +1500,7 @@ impl<K: Number> PassageLaw<'_, K> {
     fn needed_outfall<D: Number + From<K>>(&self, flow: D) -> D {
         let elements = &self.passage.elements;
         let floor = match (elements.last(), &self.gate) {
+            (Some(Stage::Sill(level)), _) => Some(*level),
             (Some(Stage::Fixed(e)), _) => e.floor,
             (Some(Stage::Gate), Some(gate)) => gate.floor,
             _ => None,
@@ -1376,6 +1553,7 @@ impl PassageLaw<'_> {
         let highest = highest.max(self.sill + FILM);
         let loss = |e: &Potential| e.greatest_root_conductance(highest).powi(-2);
         let stages = self.passage.elements.iter().map(|e| match e {
+            Stage::Sill(_) => 0.,
             Stage::Fixed(e) => loss(e),
             Stage::Measured(e) => e.greatest_root_conductance().powi(-2),
             Stage::Gate => self.gate.as_ref().map_or(0., loss),
@@ -1502,17 +1680,7 @@ impl<'a> TunnelLaw<'a> {
     pub fn depends_on_elevation(&self) -> bool {
         match self {
             Self::Resistance(..) => false,
-            Self::Passage(law) => {
-                let shifts = |e: &Potential| {
-                    let varies = |k: &[f64; 4]| k[1] != e.knots[0][1];
-                    e.floor.is_some() || e.knots.iter().any(varies)
-                };
-                law.passage.elements.iter().any(|e| match e {
-                    Stage::Fixed(e) => shifts(e),
-                    Stage::Measured(e) => e.curves.levels().len() > 1,
-                    Stage::Gate => law.gate.as_ref().is_some_and(shifts),
-                })
-            }
+            Self::Passage(law) => law.passage.depends_on_elevation(),
         }
     }
 }

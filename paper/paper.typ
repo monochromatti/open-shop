@@ -352,20 +352,8 @@ $Q_(e t)>=0$. A tunnel position may be prescribed or chosen from a finite
 set $cal(S)_e subset [0,1]$. Prescribed positions may take any value in
 $[0,1]$, but the optimizer searches only the listed positions.
 
-#block(breakable: false)[
-An instantaneous channel between reservoirs follows a supplied discharge law:
-
-$ X_(c t) = Phi_c (H_(v t) - H_(w t), H_("ref",t)), quad
-  abs(X_(c t)) <= C_(c t). $ <eq:channel>
-]
-
-$Phi_c$ is a family of curves indexed by a specified upstream or downstream
-reservoir level. Each curve gives discharge as a function of level difference,
-is nondecreasing and passes through $(0,0)$. Positive and negative responses
-need not be symmetric. We interpolate linearly along each curve and between
-reference levels. We extend the end segments beyond the tabulated level differences. Outside
-the reference-level range, we use the nearest curve. Water passes through
-the channel within the interval, without a separate transit inventory.
+A short channel between reservoirs is a passage with a measured loss. Water
+passes through it within the interval, without a separate transit inventory.
 
 == Energy conversion
 
@@ -375,17 +363,16 @@ share the same effective head. Each plant has one operating mode, with
 $sigma_p=1$ for generation and $sigma_p=-1$ for pumping:
 
 $ h_(p t) = sigma_p (H_("source"(p),t)
-  - max{H_("target"(p),t), h_p^"floor"}
-  - T_p (q_(p t), H_("target"(p),t))). $ <eq:nethead>
+  - N_p (H_("target"(p),t), q_(p t))). $ <eq:nethead>
 
-The target head is the outlet reference in @fig:network. If an outlet-level
-floor is specified, the maximum in @eq:nethead enforces it. Otherwise we use
-the target head alone. Total plant discharge raises the tailwater by
-$T_p (q_(p t), z)>=0$, nondecreasing in discharge. The loss may also depend on
-the raw receiving level $z=H_("target"(p),t)$: tabulated curves
-$T_p (dot, z_i)$ at levels $z_1<dots.c<z_m$ are interpolated linearly in $z$
-and the nearest curve holds outside $[z_1, z_m]$. A single curve is the
-flow-only case. We model shared penstocks as tunnels, whose friction
+The target head is the outlet reference in @fig:network. $N_p (H, q)$ is the level
+behind the machines. Without further data it equals $H$. Otherwise the plant's
+water passes elements in series on its way to the target, and $N_p$ is the level
+$H_0$ of @eq:passage for the flow $q$ into the level $H$. The machines set this
+flow, so the outlet has no gate and may be free of loss: a _sill_ at $z$ only
+replaces $H$ by $max{H, z}$. A tailrace may be a reach or an opening, or a
+measured loss that depends on discharge and possibly on a water level. $N_p$
+increases with both arguments. We model shared penstocks as tunnels, whose friction
 loss depends on the combined discharge of the units they supply. For pumping,
 @eq:nethead is destination head minus intake head plus the path loss.
 
@@ -1165,15 +1152,14 @@ cannot stop a unit or cross its minimum operating output. No monotonic
 relationship between power and discharge is assumed.
 
 The two points hold the scheduled hydraulic node heads fixed, while shared
-station tailwater is re-evaluated:
+outlet level is re-evaluated:
 
 $ h_(p t)^(plus.minus) = H_("source"(p),t)
-  - max{H_("target"(p),t), h_p^"floor"}
-  - T_p (sum_(g in cal(G)_p) q_(g t)^(plus.minus), H_("target"(p),t)). $ <eq:reservehead>
+  - N_p (H_("target"(p),t), sum_(g in cal(G)_p) q_(g t)^(plus.minus)). $ <eq:reservehead>
 
 Every operating unit in the station participates in these power equations.
 A unit with no allocation may change its operating discharge to hold nominal power
-when another unit changes shared tailwater. Summing allocations in
+when another unit changes the shared outlet level. Summing allocations in
 @eq:reservepoints prevents selling the same headroom in multiple groups.
 
 Let $theta_p$ be the minimum $theta_k$ among groups with at least one eligible
@@ -1185,7 +1171,8 @@ $ x_t^+ - x_t <= integral_(m_t)^(m_t+theta_p) r_x^+ (s) dif s, quad
   x_t - x_t^- <= integral_(m_t)^(m_t+theta_p) r_x^- (s) dif s. $ <eq:reserveresponse>
 
 The station-wide response is conservative for products with different
-response times and also limits units compensating another group's tailwater.
+response times and also limits units compensating another group's effect
+on the outlet level.
 Finer replay retains these physical response limits at its operating points.
 
 Optional sustained activation duration $delta_k^"act">=0$ is distinct from
@@ -1324,7 +1311,7 @@ equality gradients, including the rows fixing $u$, and let $G$ collect
 outward gradients of binding inequalities and variable bounds.
 
 A power limit can bind between hydraulic vertices. For example, a
-falling downstream level may expose the outlet floor. If the upstream
+falling downstream level may expose the sill of the outlet. If the upstream
 level is also falling, net head can reach its maximum at that instant.
 An inflow perturbation moves the maximum in time. Following the
 event-time sensitivity argument of @hiskens-pai, let $C(tau) = K$
@@ -1651,7 +1638,7 @@ For interval means and operating observations, the dispatch evaluator
 uses the same sparse chain rule for tunnel and machine heads. The signed
 tunnel loss $r q abs(q)$ has first derivative $2r abs(q)$ and second
 derivative $2r "sign"(q)$ away from zero. We use zero curvature at zero
-flow. For the larger of tail level and an outlet floor we use the
+flow. For the larger of the receiving level and a sill we use the
 symmetric slope $1/2$ at contact and zero curvature. These are numerical
 choices at nonsmooth points. Machine loss $k q^2$ has curvature $2k$.
 
@@ -2076,8 +2063,8 @@ when their full-range bounds or monotonicity establish the implication.
 
 This head-range condition is necessary, but does not bound a trajectory that
 turns beyond both observed heads. Plant totals can also peak between observations.
-Replay includes predicted crossings of reservoir level-table knots and reservoir
-outlet-head floors, where power can peak between ordinary samples. Calculate
+Replay includes predicted crossings of reservoir level-table knots and levels at
+plant sills, where power can peak between ordinary samples. Calculate
 crossing times from the storage interpolants and evaluate pressure
 at those volumes. These are additional algebraic observations, not short time
 steps. In replay, the union of consecutive net-head spans over an operating
@@ -2160,7 +2147,7 @@ Between arrival knots, a held-discharge storage path is polynomial; an
 extremum can lie inside a hydraulic step. If the path violates a limit,
 observe the extremum in the next solve. Locate extrema again after
 discharges change. Pressure observations at extrema, storage-table
-crossings and outlet-head floors are algebraic evaluations, not new
+crossings and sills are algebraic evaluations, not new
 control decisions. This is adaptive treatment of a path constraint,
 related to semi-infinite optimal control~@potschka.
 
@@ -2738,6 +2725,16 @@ for the chosen position and for one without flow. The planes use linear bounds o
 levels in the volumes and, at a pressure junction, the ends of its head range. A
 free outfall has the constant target level $z_n$. Its planes follow when a solution
 violates them if the outfall is dry in the middle of the reachable levels.
+
+For the outlet of a plant, $N_p (H, q)$ in @eq:nethead rises with $H$ and $q$. The
+least level behind the machines is thus the receiving level or, below a sill, the
+sill. From above we use a line in $H$ for the greatest discharge. It is the chord of
+$N_p$ where the losses do not depend on the level, since $N_p$ is then convex.
+Otherwise the chord is raised by the largest value of
+$N_p (H_(i+1)) - "chord"(H_i)$ over a fine sample $H_i$ of the levels. This suffices
+because $N_p <= N_p (H_(i+1))$ between two samples.
+The nonlinear network model states each element as it is, except that $Phi^"cd"$ of a
+partly full element lies between two tables.
 
 The planes are only as close as the range of levels, because the flow through a
 partly full passage is convex in the supplying level. @eq:volume-step

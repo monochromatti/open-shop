@@ -30,7 +30,7 @@ pub use hydraulics::turbine::{
 pub use model::time_layout::ScheduleTime;
 pub use model::{
     Boundary, Bounds, CommitmentExclusion, Efficiency, HydroSystem, Junction, Plant, Reservoir,
-    River, ScheduleCase, StorageCurve, TailraceLoss, Tunnel, Unit, UnitMode,
+    River, ScheduleCase, StorageCurve, Tunnel, Unit, UnitMode,
 };
 pub use numerics::curve::TableCurve;
 pub use operation::data::{Attribute, Object, OperationalSeries, ReservoirOperation};

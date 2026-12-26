@@ -48,17 +48,24 @@ pub(crate) fn table<'m>(
 }
 
 /// Tables below and above the discharge of a free outfall with a fixed opening,
-/// over a range of source levels. The discharge `Q(H)` increases, so between
-/// neighbouring levels of a fine sample `a < b` it lies in `[Q(a), Q(b)]`. The
-/// largest distance of such an interval from the table's chord separates both
-/// tables from the chords.
-pub(super) fn bracket(passage: &PreparedPassage, opening: f64, range: Bounds) -> [TableCurve; 2] {
-    const KNOTS: usize = 24;
-    const SAMPLES: usize = 256;
-    let discharge = |level| passage.free_discharge(level, opening);
-    // Discharge bends most just above the level at which it starts.
+/// over a range of source levels.
+pub(super) fn outfall_tables(
+    passage: &PreparedPassage,
+    opening: f64,
+    range: Bounds,
+) -> [TableCurve; 2] {
     let law = passage.least_law(opening);
     let sill = law.map_or(passage.outlet_floor(), |law| law.sill());
+    bracket(|level| passage.free_discharge(level, opening), sill, range)
+}
+
+/// Tables below and above an increasing function `f` of the water level, which
+/// bends most just above `sill`. Between neighbouring levels of a fine sample
+/// `a < b` it lies in `[f(a), f(b)]`. The largest distance of such an interval
+/// from the table's chord separates both tables from the chords.
+pub(super) fn bracket(f: impl Fn(f64) -> f64, sill: f64, range: Bounds) -> [TableCurve; 2] {
+    const KNOTS: usize = 24;
+    const SAMPLES: usize = 256;
     let base = sill.clamp(range.min, range.max);
     let level = |i: usize| base + (range.max - base) * (i as f64 / KNOTS as f64).powi(2);
     let mut levels: Vec<f64> = (0..=KNOTS).map(level).collect();
@@ -66,18 +73,18 @@ pub(super) fn bracket(passage: &PreparedPassage, opening: f64, range: Bounds) ->
     levels.dedup();
     let mut distance = 0_f64;
     for pair in levels.windows(2) {
-        let (low, high) = (discharge(pair[0]), discharge(pair[1]));
+        let (low, high) = (f(pair[0]), f(pair[1]));
         let chord = |i: usize| low + (high - low) * i as f64 / SAMPLES as f64;
         let mut before = low;
         for i in 1..=SAMPLES {
             let share = i as f64 / SAMPLES as f64;
-            let after = discharge(pair[0] + share * (pair[1] - pair[0]));
+            let after = f(pair[0] + share * (pair[1] - pair[0]));
             distance = distance.max(after - chord(i - 1)).max(chord(i) - before);
             before = after;
         }
     }
     [-distance, distance].map(|shift| {
-        let values = levels.iter().map(|&h| discharge(h) + shift).collect();
+        let values = levels.iter().map(|&h| f(h) + shift).collect();
         TableCurve::new(levels.clone(), values).expect("levels increase")
     })
 }
@@ -458,7 +465,7 @@ mod tests {
         ]));
         let range = Bounds::new(98., 106.);
         for opening in [0., 0.3, 1.] {
-            let [below, above] = bracket(&passage, opening, range);
+            let [below, above] = outfall_tables(&passage, opening, range);
             let most = passage.free_discharge(range.max, opening);
             for i in 0..=5000 {
                 let level = range.min + f64::from(i) / 5000. * (range.max - range.min);

@@ -201,12 +201,12 @@ impl<'m> Network<'_, 'm> {
         (datum + (mean - center) * (slope * range), residual)
     }
 
-    pub fn constrain_envelopes(
+    pub fn constrain_envelopes<'b>(
         &self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
-        domains: &[Vec<Bounds>],
-    ) -> Result<PressureVariables<'m>, Error> {
+        domains: &'b [Vec<Bounds>],
+    ) -> Result<PressureVariables<'b, 'm>, Error> {
         let case = problem.case();
         let s = &case.system;
         let mesh = &problem.mesh;
@@ -308,6 +308,7 @@ impl<'m> Network<'_, 'm> {
         let running_unit = self.constrain_power_envelopes(problem, model, &head, domains)?;
         Ok(PressureVariables {
             node: head,
+            range: domains,
             running_unit,
         })
     }
@@ -326,7 +327,6 @@ impl<'m> Network<'_, 'm> {
         for (g, unit) in s.units.iter().enumerate() {
             let (source, target) = problem.data.topology.unit_nodes[g];
             let plant_id = problem.data.topology.unit_plants[g];
-            let plant = &s.plants[plant_id];
             let pscale = unit.power.max.max(1.);
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let a = domains[t][source];
@@ -348,30 +348,30 @@ impl<'m> Network<'_, 'm> {
                     continue;
                 }
 
-                let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
-                // For generation use the higher of the receiving head and
-                // outlet floor. For pumping the direction is reversed.
-                let true_outlet = Bounds::new(b.min.max(floor), b.max.max(floor));
-                let outlet = if floor >= b.max {
-                    self.zero + floor
-                } else if floor <= b.min || unit.mode == crate::UnitMode::Generate {
+                // The level behind the machines lies between `E_low`, for no
+                // flow, and a line `E_high` for the greatest flow. Generation
+                // gains the most head from the lower one, pumping the least.
+                let topology = &problem.data.topology;
+                let limit: f64 = topology.plant_units[plant_id]
+                    .iter()
+                    .map(|&g| problem.data.operating.units[g][j].flow.max)
+                    .sum();
+                let least = topology.outlet_levels(plant_id, Bounds::new(0., 0.), b);
+                let low_outlet = if least.min >= least.max {
+                    self.zero + least.min
+                } else {
+                    head[target][t]
+                };
+                let [base, slope] = topology.outlets[plant_id]
+                    .as_ref()
+                    .map_or([b.min, 1.], |outlet| outlet.line_above_outlet(limit, b));
+                let high_outlet = if topology.outlets[plant_id].is_none() {
                     head[target][t]
                 } else {
-                    self.zero
-                        + floor
-                        + (head[target][t] - b.min) * ((b.max - floor) / (b.max - b.min))
+                    self.zero + base + (head[target][t] - b.min) * slope
                 };
-                let (tail_lo, tail_hi) =
-                    problem.data.topology.tailwater[plant_id]
-                        .as_ref()
-                        .map_or((0., 0.), |curve| {
-                            let limit: f64 = problem.data.topology.plant_units[plant_id]
-                                .iter()
-                                .map(|&g| problem.data.operating.units[g][j].flow.max)
-                                .sum();
-                            let range = curve.range(0., limit);
-                            (range.min, range.max)
-                        });
+                let highest = base.max(base + slope * (b.max - b.min));
+                let generates = unit.mode == crate::UnitMode::Generate;
                 let sign = unit.mode.power_sign();
                 // A valid upper bound on head for this on-state. A tangent
                 // to the square supplies a lower bound on generation loss.
@@ -383,29 +383,16 @@ impl<'m> Network<'_, 'm> {
                         - on * (limits.flow.min * limits.flow.max))
                         * unit.loss_factor
                 };
-                let tail = if unit.mode == crate::UnitMode::Generate {
-                    tail_lo
+                let outlet = if generates { low_outlet } else { high_outlet };
+                let gross = (head[source][t] - outlet - loss) * (sign / self.head_unit);
+                let inactive = if generates {
+                    a.min - highest
                 } else {
-                    tail_hi
-                };
-                let gross = (head[source][t] - outlet - tail - loss) * (sign / self.head_unit);
-                let inactive = if unit.mode == crate::UnitMode::Generate {
-                    a.min - true_outlet.max - tail
-                } else {
-                    true_outlet.min + tail - a.max
+                    least.min - a.max
                 };
                 constraint!(model, h <= gross + (1. - on) * (-inactive / self.head_unit));
                 // The complementary head inequality is needed by lower
                 // power bounds, in particular when pumping consumes energy.
-                let low_outlet = if floor >= b.max {
-                    self.zero + floor
-                } else if floor <= b.min || unit.mode == crate::UnitMode::Pump {
-                    head[target][t]
-                } else {
-                    self.zero
-                        + floor
-                        + (head[target][t] - b.min) * ((b.max - floor) / (b.max - b.min))
-                };
                 let lower_loss = if unit.mode == crate::UnitMode::Pump {
                     (q * (2. * midpoint) - on * (midpoint * midpoint)) * unit.loss_factor
                 } else {
@@ -413,17 +400,12 @@ impl<'m> Network<'_, 'm> {
                         - on * (limits.flow.min * limits.flow.max))
                         * unit.loss_factor
                 };
-                let tail = if unit.mode == crate::UnitMode::Pump {
-                    tail_lo
+                let outlet = if generates { high_outlet } else { low_outlet };
+                let gross = (head[source][t] - outlet - lower_loss) * (sign / self.head_unit);
+                let inactive = if generates {
+                    a.max - least.min
                 } else {
-                    tail_hi
-                };
-                let gross =
-                    (head[source][t] - low_outlet - tail - lower_loss) * (sign / self.head_unit);
-                let inactive = if unit.mode == crate::UnitMode::Generate {
-                    a.max - true_outlet.min - tail
-                } else {
-                    true_outlet.max + tail - a.min
+                    highest - a.min
                 };
                 constraint!(model, h >= gross - (1. - on) * (inactive / self.head_unit));
 

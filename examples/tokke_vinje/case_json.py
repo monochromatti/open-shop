@@ -32,7 +32,8 @@ def schedule_case(case):
     plants = [
         dict(
             name=p["name"], source=p["source"], target=p["target"],
-            power_max=p["pmax"], outlet_head_floor=p["outlet_head_floor"],
+            power_max=p["pmax"],
+            outlet=[dict(kind="sill", level=p["outlet_level"])],
             discharge_river=p.get("discharge_river"),
         )
         for p in case["plants"]

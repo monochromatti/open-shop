@@ -437,21 +437,42 @@ endpoints. Flow/power bounds, ramps and minimum operating times apply to the
 aggregate; the plant is on if any member is on. Supply aggregate history when
 members' historical intervals differ.
 
-`outlet_head_floor` is a minimum outlet elevation, while `tailwater_curve`
-adds head loss in metres as a function of total plant discharge. Neither
-changes the destination of the water. When the loss also depends on the
-downstream water level (SHOP's level-indexed `tailrace_loss`), give
-`tailrace_loss: TailraceLoss::new(receiving_levels, curves)` instead: one
-discharge (m³/s) to loss (m) curve per receiving level (m), each starting at
-zero discharge and covering the plant's total discharge. The loss is linear in
-the receiving level between tabulated levels and holds the nearest curve
-outside them. The receiving level is the raw target head, before
-`outlet_head_floor`; the loss is applied once per plant from its total
-discharge, also for reserve activation at the scheduled heads. Plant endpoints
-follow the water, so for a pump plant the receiving level is its delivery
-(upper) reservoir, not the intake. For distinct penstocks with a shared
-tailrace, use separate plants and a pressure junction at the outlet; model
-the shared loss once, not again in a tailwater curve.
+The machines of a plant discharge into its target. If the water first passes
+something on its way there, give the plant an `outlet`: a [passage](#passages)
+whose elements are listed from the machines to the target. All units share it.
+The machines set the flow, so an outlet has no gate, and the level behind them
+follows from the total discharge and the level of the target.
+
+```rust
+use openshop::{Element, Error, Passage, Plant, Section, TableCurve};
+
+fn outlets() -> Result<[Plant; 3], Error> {
+    let station = |outlet| Plant {
+        outlet: Some(Passage::new(outlet)),
+        ..Plant::new("Station", "Lake", "Fjord")
+    };
+    // The machines never meet a level below 12 m.
+    let sill = vec![Element::Sill { level: 12. }];
+    // A tailrace known by its head loss (m) at each total discharge (m³/s).
+    let loss = TableCurve::new(vec![0., 40., 80.], vec![0., 0.3, 1.2])?;
+    let tailrace = vec![Element::measured_loss(loss)];
+    // A partly filled tunnel, 300 m long, that ends above the fjord.
+    let section = Section::rectangle(6., 7.)?;
+    let tunnel = vec![
+        Element::reach(10., section.clone(), 300., 35.),
+        Element::opening(10., section),
+    ];
+    Ok([station(sill), station(tailrace), station(tunnel)])
+}
+```
+
+When a measured loss also depends on the water level, use
+`Element::MeasuredLoss` with one curve per level. Curves must cover the
+discharge of all units together. The outlet counts once per plant, also for
+reserve activation at the scheduled heads. Plant endpoints follow the water, so
+the outlet of a pumping plant leads to its upper reservoir. For distinct
+penstocks with a shared tailrace, use separate plants and a pressure junction at
+the outlet; model the shared loss once, not again in the outlets.
 
 Set `unit.mode = UnitMode::Pump` for pumping; endpoints follow water motion.
 Power is a positive magnitude in both modes; the objective subtracts pumping
@@ -578,6 +599,7 @@ below the highest floor.
 | `Element::reach_with_loss` | The same shape, scaled to a known loss factor R (s²/m⁵) of the full section |
 | `Element::opening` | `2g (μA)²` for wetted area `A`; an orifice, an inlet or, with `Section::channel`, a weir |
 | `Element::gate` | An opening whose upper edge stands at `opening` times the section height |
+| `Element::Sill` | Infinite above its level: a crest without loss |
 | `Element::Loss` | `1/R` at every level, for a part that always flows full |
 | `Element::gate_with_loss` | `1/R` at every level, for a known loss factor R at each gate opening |
 | `Element::Measured` | Tables of G by water level, one per gate opening |

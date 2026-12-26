@@ -3,7 +3,6 @@
 use super::{Bounds, ScheduleCase, UnitMode};
 use crate::Error;
 use crate::hydraulics::passage::PreparedPassage;
-use crate::numerics::curve::CurveFamily;
 use std::collections::HashMap;
 
 pub(crate) struct HeadReference {
@@ -26,9 +25,8 @@ pub(crate) struct Topology {
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
     pub unit_outfalls: Vec<Option<usize>>,
     pub unit_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
-    /// Common tailrace loss of each plant, m, as a function of total discharge
-    /// and receiving level. A flow-only curve is the one-level case.
-    pub tailwater: Vec<Option<std::sync::Arc<CurveFamily>>>,
+    /// What the water passes from the machines of each plant to its target.
+    pub outlets: Vec<Option<std::sync::Arc<PreparedPassage>>>,
     /// Free outfalls from reservoirs into rivers, by river.
     pub river_passages: Vec<Option<std::sync::Arc<PreparedPassage>>>,
 }
@@ -138,7 +136,6 @@ impl ScheduleCase {
                 || p.flow_max.is_some_and(|x| !x.is_finite() || x < p.flow_min)
                 || p.power_max
                     .is_some_and(|x| !x.is_finite() || x < p.power_min)
-                || p.outlet_head_floor.is_some_and(|x| !x.is_finite())
             {
                 return Err(Error::Input(format!("{}: invalid plant limits", p.name)));
             }
@@ -261,7 +258,7 @@ impl ScheduleCase {
         }
         let mut plant_operation = Vec::new();
         let mut plant_commitment = Vec::new();
-        let mut tailwater = Vec::new();
+        let mut outlets = Vec::new();
         for (i, p) in s.plants.iter().enumerate() {
             if plant_units[i].is_empty() {
                 return Err(Error::Input(format!("{}: plant has no units", p.name)));
@@ -273,32 +270,20 @@ impl ScheduleCase {
                     p.name
                 )));
             }
-            let family = match (&p.tailwater_curve, &p.tailrace_loss) {
-                (Some(_), Some(_)) => {
-                    return Err(Error::Input(format!(
-                        "{}: give either a tailwater curve or a level-dependent tailrace loss",
-                        p.name
-                    )));
-                }
-                (Some(c), None) => Some(CurveFamily::new(vec![0.], vec![c.clone()])),
-                (None, Some(loss)) => Some(loss.family()),
-                (None, None) => None,
-            };
-            if let Some(family) = &family {
+            if let Some(passage) = &p.outlet {
+                passage
+                    .validate_outlet()
+                    .map_err(|e| Error::Input(format!("{}: {e}", p.name)))?;
                 let maximum: f64 = members.iter().map(|g| g.flow.max).sum();
-                if family.curves().iter().any(|c| {
-                    c.coordinates()[0] != 0.
-                        || *c.coordinates().last().unwrap() < maximum
-                        || c.values().iter().any(|x| *x < 0.)
-                        || c.values().windows(2).any(|w| w[1] < w[0])
-                }) {
+                if passage.measured_flows().max < maximum {
                     return Err(Error::Input(format!(
-                        "{}: tailwater must be nonnegative, nondecreasing and cover aggregate flow",
+                        "{}: measured losses must cover the flow of all units",
                         p.name
                     )));
                 }
             }
-            tailwater.push(family.map(std::sync::Arc::new));
+            let prepare = |passage| std::sync::Arc::new(PreparedPassage::new(passage));
+            outlets.push(p.outlet.as_ref().map(prepare));
             let operation = p.operation.resolve(&members, &p.name)?;
             plant_commitment.push(operation.commitment_inequalities(&self.grid));
             plant_operation.push(operation);
@@ -593,7 +578,7 @@ impl ScheduleCase {
             tunnel_incidence,
             unit_outfalls,
             unit_commitment,
-            tailwater,
+            outlets,
         })
     }
 }
@@ -647,5 +632,28 @@ impl super::River {
             return Err(bad("measured losses must cover the capacity"));
         }
         Ok(Some(std::sync::Arc::new(PreparedPassage::outfall(passage))))
+    }
+}
+
+impl Topology {
+    /// Water level behind the machines of a plant, for its total discharge and
+    /// the level of its target.
+    pub fn outlet_level<D: crate::hydraulics::passage::Number>(
+        &self,
+        plant: usize,
+        flow: D,
+        receiving: D,
+    ) -> D {
+        match &self.outlets[plant] {
+            Some(passage) => passage.outlet_level(flow, receiving),
+            None => receiving,
+        }
+    }
+    /// Range of `outlet_level`.
+    pub fn outlet_levels(&self, plant: usize, flow: Bounds, receiving: Bounds) -> Bounds {
+        match &self.outlets[plant] {
+            Some(passage) => passage.outlet_levels(flow, receiving),
+            None => receiving,
+        }
     }
 }

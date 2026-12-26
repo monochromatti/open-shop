@@ -33,7 +33,9 @@ fn group(name: &str, units: &[&str], up: f64, down: f64, response_hours: f64) ->
 /// for frequency containment (FCR). FCR-N is symmetric: 2 MW up and 2 MW down.
 fn case() -> ScheduleCase {
     let mut plant = Plant::new("Station", "Lake", "Sea");
-    plant.tailwater_curve = Some(TableCurve::new(vec![0., 40.], vec![0., 4.]).unwrap());
+    plant.outlet = Some(Passage::new(vec![Element::measured_loss(
+        TableCurve::new(vec![0., 40.], vec![0., 4.]).unwrap(),
+    )]));
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {

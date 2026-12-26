@@ -78,7 +78,6 @@ impl MachineTrajectories {
             plant_power: vec![vec![]; s.plants.len()],
         };
         for (p, members) in topology.plant_units.iter().enumerate() {
-            let plant = &s.plants[p];
             let mesh = layout.plant(p);
             let (source, target) = topology.unit_nodes[members[0]];
             let mut q = vec![0.; members.len()];
@@ -88,16 +87,12 @@ impl MachineTrajectories {
                 }
                 let total: f64 = q.iter().sum();
                 let receiving = head[target][layout.node(target).cell_at(time)];
-                let tail = topology.tailwater[p]
-                    .as_ref()
-                    .map_or(0., |c| c.extended_value(total, receiving));
                 let upstream = head[source][layout.node(source).cell_at(time)];
-                let downstream =
-                    receiving.max(plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY));
+                let downstream = topology.outlet_level(p, total, receiving);
                 let mut plant_power = 0.;
                 for (i, &g) in members.iter().enumerate() {
                     let u = &s.units[g];
-                    let h = (upstream - downstream - tail - u.loss_factor * q[i].powi(2))
+                    let h = (upstream - downstream - u.loss_factor * q[i].powi(2))
                         * u.mode.power_sign();
                     let power = u.trial_power(q[i], h);
                     values.head[g].push(h);

@@ -382,7 +382,7 @@ fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     let mut case = parallel_case();
     case.system.tunnels[0].loss_factor = 0.;
     case.system.tunnels[2].capacity = 12.;
-    case.system.plants[1].outlet_head_floor = Some(5.);
+    case.system.plants[1].outlet = Some(Passage::new(vec![Element::Sill { level: 5. }]));
     case.commitment.insert("One".into(), vec![false]);
     // The lossless supply can deliver 12. At that reference flow the
     // minimum-loss split is (4, 8). The left plant is off, so only the

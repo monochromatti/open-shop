@@ -220,47 +220,36 @@ impl crate::PreparedProblem<'_> {
         let s = &self.case().system;
         let unit = &s.units[g];
         let p = self.data.topology.unit_plants[g];
-        let plant = &s.plants[p];
-        let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
-        let outlet = Bounds::new(outlet.min.max(floor), outlet.max.max(floor));
-        let tailwater =
-            self.data.topology.tailwater[p]
-                .as_ref()
-                .map_or(Bounds::new(0., 0.), |curve| {
-                    let mut max_flow: f64 = self.data.topology.plant_units[p]
-                        .iter()
-                        .map(|&j| self.data.operating.units[j][interval].flow.max)
-                        .sum();
-                    // Generating discharges are held over the operating interval.
-                    // Fixed-speed pumps can exceed the interval-average plant flow.
-                    if unit.mode == UnitMode::Generate {
-                        max_flow = max_flow.min(self.data.operating.plants[p][interval].flow.max);
-                    }
-                    curve.range(0., max_flow)
-                });
+        let mut max_flow: f64 = self.data.topology.plant_units[p]
+            .iter()
+            .map(|&j| self.data.operating.units[j][interval].flow.max)
+            .sum();
+        // Generating discharges are held over the operating interval.
+        // Fixed-speed pumps can exceed the interval-average plant flow.
+        if unit.mode == UnitMode::Generate {
+            max_flow = max_flow.min(self.data.operating.plants[p][interval].flow.max);
+        }
+        let topology = &self.data.topology;
+        let outlet = topology.outlet_levels(p, Bounds::new(0., max_flow), outlet);
         net_head_bounds(
             unit,
             source,
             outlet,
-            tailwater,
             self.data.operating.units[g][interval].flow,
         )
     }
 }
 
-/// Net head over the elevation, tailwater and discharge boxes of an operating
-/// interval. The outlet box already includes any minimum outlet level.
+/// Net head over the elevation and discharge boxes of an operating interval.
+/// The outlet box holds the level behind the machines.
 pub(crate) fn net_head_bounds(
     unit: &Unit,
     source: Bounds,
     outlet: Bounds,
-    tailwater: Bounds,
     discharge: Bounds,
 ) -> Bounds {
-    let low =
-        source.min - outlet.max - tailwater.max - unit.loss_factor * discharge.max * discharge.max;
-    let high =
-        source.max - outlet.min - tailwater.min - unit.loss_factor * discharge.min * discharge.min;
+    let low = source.min - outlet.max - unit.loss_factor * discharge.max * discharge.max;
+    let high = source.max - outlet.min - unit.loss_factor * discharge.min * discharge.min;
     let (low, high) = match unit.mode {
         UnitMode::Generate => (low, high),
         UnitMode::Pump => (-high, -low),

@@ -118,8 +118,9 @@ fn reserve_reconstruction_uses_station_tailwater_even_for_a_nonprovider() {
     let mut other = case.system.units[0].clone();
     other.name = "Other".into();
     case.system.units.push(other);
-    case.system.plants[0].tailwater_curve =
-        Some(TableCurve::new(vec![0., 40.], vec![0., 8.]).unwrap());
+    case.system.plants[0].outlet = Some(Passage::new(vec![Element::measured_loss(
+        TableCurve::new(vec![0., 40.], vec![0., 8.]).unwrap(),
+    )]));
     case.reserve_groups[0].up_requirement = 0.;
     case.reserve_groups[0].down_requirement = 0.;
     let controls = Controls {

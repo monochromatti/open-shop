@@ -11,7 +11,7 @@
 //!   q ≥ L(V̄) − δ max R′
 //! ```
 //!
-//! `R` is a table here, or lies just above one (`curves::bracket`).
+//! `R` is a table here, or lies just above one (`curves::outfall_tables`).
 //!
 //! The level is a mean over the step, and not the level at the mean volume.
 //! Write `level(V) − level(V̄) = σ(V) (V − V̄)` with `σ` a slope of the level
@@ -27,7 +27,7 @@
 //! length. Other paths may use the whole reachable range.
 
 use super::{
-    curves::{bracket, upper_envelope},
+    curves::{outfall_tables, upper_envelope},
     hydraulics::Network,
 };
 use crate::hydraulics::passage::PreparedPassage;
@@ -43,7 +43,7 @@ fn least_rating(passage: &PreparedPassage, opening: f64, range: Bounds) -> Optio
     let law = passage.least_law(opening)?;
     let Some(rating) = passage.rating() else {
         return (law.sill() < range.max).then(|| {
-            let [below, _] = bracket(passage, opening, range);
+            let [below, _] = outfall_tables(passage, opening, range);
             below
         });
     };

@@ -158,8 +158,9 @@ fn fixed_speed_pump_flow_follows_storage_and_shared_tailwater() {
         slope: 1e-6,
         curvature: 0.,
     };
-    case.system.plants[0].tailwater_curve =
-        Some(TableCurve::new(vec![0., 20.], vec![0., 1.]).unwrap());
+    case.system.plants[0].outlet = Some(Passage::new(vec![Element::measured_loss(
+        TableCurve::new(vec![0., 20.], vec![0., 1.]).unwrap(),
+    )]));
     let pump = &mut case.system.units[0];
     pump.flow = Bounds::new(9., 11.);
     pump.power = Bounds::new(1., 20.);
@@ -215,8 +216,9 @@ fn plant_caps_apply_to_parallel_units_and_share_the_outlet_level() {
     case.commitment.clear();
     case.system.plants[0].flow_max = Some(25.);
     case.system.plants[0].power_max = Some(55.);
-    case.system.plants[0].tailwater_curve =
-        Some(TableCurve::new(vec![0., 40.], vec![0., 4.]).unwrap());
+    case.system.plants[0].outlet = Some(Passage::new(vec![Element::measured_loss(
+        TableCurve::new(vec![0., 40.], vec![0., 4.]).unwrap(),
+    )]));
     let unit = &mut case.system.units[0];
     unit.flow = Bounds::new(5., 20.);
     unit.power = Bounds::new(1., 60.);

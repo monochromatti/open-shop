@@ -45,10 +45,10 @@ upward (or downward) activation must be deliverable at once.
 ## Hydraulics
 
 Each station's up and down operating points use the scheduled node heads,
-their own total discharge through the common tailrace (`tailwater_curve` or
-`tailrace_loss`), and the unit conversion laws. Holding node heads fixed
-during the response is an approximation: activation routing, reservoir level
-changes and pressure transients during the activation are not modeled.
+their own total discharge through the plant's `outlet`, and the unit conversion
+laws. Holding node heads fixed during the response is an approximation:
+activation routing, reservoir level changes and pressure transients during the
+activation are not modeled.
 
 ## What the groups do not encode
 

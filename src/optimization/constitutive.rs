@@ -24,9 +24,8 @@
 
 use crate::hydraulics::passage::PreparedPassage;
 use crate::{
-    Bounds, Error, TableCurve, TurbineTable, Unit,
-    numerics::LinearForm,
-    numerics::curve::{CurveFamily, Derivatives2},
+    Bounds, Error, TableCurve, TurbineTable, Unit, numerics::LinearForm,
+    numerics::curve::Derivatives2,
 };
 use nalgebra::{DMatrix, SVector};
 use num_dual::{DualNum, gradient, hessian};
@@ -64,7 +63,8 @@ pub(crate) enum PhysicalFunction {
     /// Machine loss `q²`.
     MachineLoss,
     /// Outlet level `max(h, floor)`.
-    OutletFloor(f64),
+    /// Plant discharge and receiving level to the level behind the machines.
+    OutletLevel(Arc<PreparedPassage>),
     /// Mean level over a linear storage path between volumes `(v₀, v₁)`.
     StorageMean(Arc<crate::StorageCurve>),
     /// Electrical work balance of flow, net head and power.
@@ -82,8 +82,6 @@ pub(crate) enum PhysicalFunction {
     Transfer(Arc<crate::river::transport::ReleaseFraction>),
     /// Piecewise-linear table of one input.
     Table(Arc<TableCurve>),
-    /// Plant discharge and receiving level to tailrace loss.
-    CurveFamily(Arc<CurveFamily>),
     /// Discharge of a free outfall, of the source level and the gate opening.
     Outfall(Arc<PreparedPassage>),
     /// Fixed-speed pump discharge as a function of head.
@@ -117,6 +115,7 @@ impl PhysicalFunction {
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
             Self::Outfall(p) => p.free_discharge(x[0], x[1]),
+            Self::OutletLevel(p) => p.outlet_level(x[0], x[1]),
             Self::PassageSupply(p) => p.law(x[2]).supplied(x[0], x[1]),
             Self::PassageDemand(p) => p.law(x[2]).received(x[0], x[1]),
             _ => unreachable!("this physical function uses analytic derivatives"),
@@ -129,6 +128,7 @@ impl PhysicalFunction {
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
             | Self::Outfall(_)
+            | Self::OutletLevel(_)
             | Self::PassageSupply(_)
             | Self::PassageDemand(_) => {
                 let (_, g) = gradient(|x| self.ad_value(&x), &SVector::from(x));
@@ -226,7 +226,7 @@ impl PhysicalFunction {
             Self::PassageSupply(p) => p.law(x[2]).supplied(x[0], x[1]),
             Self::PassageDemand(p) => p.law(x[2]).received(x[0], x[1]),
             Self::MachineLoss => x[0] * x[0],
-            Self::OutletFloor(floor) => x[0].max(*floor),
+            Self::OutletLevel(p) => p.outlet_level(x[0], x[1]),
             Self::Transfer(c) => c.data(x[0]).value,
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
             Self::Efficiency(u) => crate::hydraulics::machine::hydraulic_efficiency(u, x[0], x[1]),
@@ -234,7 +234,6 @@ impl PhysicalFunction {
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::StorageMean(c) => c.mean_data(x[0], x[1]).value,
             Self::Table(c) => c.extended_value(x[0]),
-            Self::CurveFamily(c) => c.extended_value(x[0], x[1]),
             Self::Outfall(p) => p.free_discharge(x[0], x[1]),
             Self::Characteristic(c) => c.trial_discharge(x[1]),
             Self::MinimumFlow(c) => c.envelope_data(x[1], false).value,
@@ -248,6 +247,7 @@ impl PhysicalFunction {
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
             | Self::Outfall(_)
+            | Self::OutletLevel(_)
             | Self::PassageSupply(_)
             | Self::PassageDemand(_) => {
                 let (_, g, h) = hessian(|x| self.ad_value(&x), &SVector::from(x));
@@ -256,14 +256,13 @@ impl PhysicalFunction {
                     hessian: std::array::from_fn(|i| std::array::from_fn(|j| h[(i, j)])),
                 }
             }
-            Self::TunnelLoss | Self::MachineLoss | Self::OutletFloor(_) => {
-                // Symmetric derivatives at the two kinks agree with the
+            Self::TunnelLoss | Self::MachineLoss => {
+                // The symmetric derivative at the kink agrees with the
                 // absolute-value convention in the algebraic formulation.
                 let sign = |q: f64| if q == 0. { 0. } else { q.signum() };
                 let (first, second) = match self {
                     Self::TunnelLoss => (2. * x[0].abs(), 2. * sign(x[0])),
                     Self::MachineLoss => (2. * x[0], 2.),
-                    Self::OutletFloor(floor) => (0.5 * (1. + sign(x[0] - floor)), 0.),
                     _ => unreachable!(),
                 };
                 Derivatives {
@@ -280,7 +279,6 @@ impl PhysicalFunction {
             Self::Characteristic(c) => c.discharge_data(x[1]).into(),
             Self::MinimumFlow(c) => c.envelope_data(x[1], false).into(),
             Self::MaximumFlow(c) => c.envelope_data(x[1], true).into(),
-            Self::CurveFamily(c) => c.data(x[0], x[1]).into(),
             Self::Table(c) => {
                 let coordinates = c.coordinates();
                 let i = coordinates
@@ -378,26 +376,26 @@ impl Equation {
         }
     }
 
-    /// The same machine head equation applies to cell means and operating
-    /// points. The outlet floor is applied before the tailwater correction.
+    /// `h = ±(H_source − N(ΣQ, H_target) − r q²)` with `N` the level behind the
+    /// machines. The same equation applies to cell means and operating points.
     pub fn machine_head(
         unit: &Unit,
-        floor: Option<f64>,
+        outlet: Option<&Arc<PreparedPassage>>,
         head: LinearForm,
-        upstream_less_tailwater: LinearForm,
-        downstream: LinearForm,
+        [upstream, downstream]: [LinearForm; 2],
+        plant_flow: LinearForm,
         flow: &LinearForm,
     ) -> Self {
         let sign = unit.mode.power_sign();
         let mut linear = head;
-        linear.add_scaled(&upstream_less_tailwater, -sign);
+        linear.add_scaled(&upstream, -sign);
         let mut terms = Vec::new();
-        if let Some(floor) = floor {
-            terms.push(Term::unary(
-                PhysicalFunction::OutletFloor(floor),
-                downstream,
-                sign,
-            ));
+        if let Some(outlet) = outlet {
+            terms.push(Term {
+                function: PhysicalFunction::OutletLevel(Arc::clone(outlet)),
+                inputs: [plant_flow, downstream, Default::default()],
+                weight: sign,
+            });
         } else {
             linear.add_scaled(&downstream, sign);
         }
@@ -1397,7 +1395,7 @@ impl TNLP for Nlp {
 mod tests {
     use super::*;
     use crate::optimization::nlp::sqp::SqpProblem;
-    use crate::{Element, Passage};
+    use crate::{Element, Passage, ReferenceLevel};
     use oximo::prelude::*;
 
     #[test]
@@ -1415,12 +1413,13 @@ mod tests {
             assert_eq!(machine.gradient(x)[0], 2. * q);
             assert_eq!(machine.data(x).hessian[0][0], 2.);
         }
-        let outlet = PhysicalFunction::OutletFloor(12.);
+        let sill = Passage::new(vec![Element::Sill { level: 12. }]);
+        let outlet = PhysicalFunction::OutletLevel(Arc::new(PreparedPassage::new(&sill)));
         for (level, slope) in [(11., 0.), (12., 0.5), (13., 1.)] {
-            let x = [level, 0., 0.];
+            let x = [3., level, 0.];
             assert_eq!(outlet.value(x), level.max(12.));
-            assert_eq!(outlet.gradient(x)[0], slope);
-            assert_eq!(outlet.data(x).hessian[0][0], 0.);
+            assert_eq!(outlet.gradient(x), [0., slope, 0.]);
+            assert_eq!(outlet.data(x).hessian[1][1], 0.);
         }
     }
 
@@ -1973,8 +1972,8 @@ mod tests {
         let reference =
             crate::optimization::nlp::linear_form(&m, (a * 10. + b * 3. + 80.).into()).unwrap();
         let curves = vec![
-            TableCurve::new(vec![-20., 0., 20.], vec![-4., 0., 8.]).unwrap(),
-            TableCurve::new(vec![-20., 0., 20.], vec![-8., 0., 16.]).unwrap(),
+            TableCurve::new(vec![0., 20.], vec![0., 8.]).unwrap(),
+            TableCurve::new(vec![0., 20.], vec![0., 16.]).unwrap(),
         ];
         let functions = [
             PhysicalFunction::Transfer(Arc::new(crate::river::transport::ReleaseFraction {
@@ -1991,7 +1990,14 @@ mod tests {
                         .into(),
                 ),
             ])))),
-            PhysicalFunction::CurveFamily(Arc::new(CurveFamily::new(vec![80., 160.], curves))),
+            PhysicalFunction::OutletLevel(Arc::new(PreparedPassage::new(&Passage::new(vec![
+                Element::Loss { factor: 0.01 },
+                Element::MeasuredLoss {
+                    reference: ReferenceLevel::Downstream,
+                    levels: vec![80., 160.],
+                    loss: curves,
+                },
+            ])))),
         ];
         let equations = functions
             .into_iter()

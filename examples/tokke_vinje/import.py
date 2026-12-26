@@ -949,7 +949,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                 "source": node,
                 "target": downstream,
                 "pmax": sum(model["generator"][u]["p_max"] for u in members),
-                "outlet_head_floor": plant["outlet_line"],
+                "outlet_level": plant["outlet_line"],
             }
             if len(outputs) == 1 and outputs[0]["to_type"] == "river":
                 plant_case["discharge_river"] = outputs[0]["to"]
@@ -1208,7 +1208,7 @@ def main():
             "Turbine efficiency curves are reconstructed from the upstream documented heuristic at nominal head; they are not measured plant efficiency data. Efficiency does not depend on head: the upstream curves at other heads are a fixed 5% penalty at the lowest reservoir head, however narrow the head range.",
             "Nominal turbine knots are preserved with piecewise-linear interpolation in discharge; SHOP spline semantics are not claimed.",
             "All source main losses and shared penstocks are compiled into exact quadratic tunnel/junction blocks; per-penstock plant groups preserve the sum of original unit power limits.",
-            "Source outlet_line is represented by the exact outlet_head_floor field of OpenSHOP.",
+            "Source outlet_line is represented exactly by a sill at the outlet of the plant.",
             "Startup and shutdown costs are preserved; initial commitment is an explicit all-off reconstruction policy with no dwell restrictions because source history is absent.",
             "No physical travel-time attribute is supplied; zero delay is used, not an invented calibrated delay.",
             "The source's r_Vest_Vassdraget reach is retained: Lio discharge, four bypass/spill arrivals and dated local inflow merge before reaching Bandak. Zero delay preserves the earlier eliminated-reach physics.",
@@ -1228,7 +1228,7 @@ def main():
                 "vol_head": "preserved source knots plus documented extra flood point; historic-max extension not needed for selected start",
             },
             "plant": {
-                "outlet_line": "exact outlet_head_floor",
+                "outlet_line": "exact sill at the plant outlet",
                 "main_loss": "exact additional shared quadratic tunnel",
                 "penstock_loss": "exact additional shared-penstock tunnel and grouped physical units",
             },

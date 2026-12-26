@@ -111,7 +111,11 @@ fn precompute_level_cuts(case: &crate::ScheduleCase) -> Arc<[Vec<f64>]> {
                 if plant.target != reservoir.name {
                     continue;
                 }
-                let Some(floor) = plant.outlet_head_floor else {
+                let floor = plant
+                    .outlet
+                    .as_ref()
+                    .and_then(crate::Passage::highest_floor);
+                let Some(floor) = floor else {
                     continue;
                 };
                 let (mut lo, mut hi) = (reservoir.storage.min, reservoir.storage.max);
@@ -750,7 +754,6 @@ impl OperatingPoints {
         storage: &[Vec<Expr<'_>>],
         river_columns: &[Expr<'_>],
         flow: &[Vec<Expr<'_>>],
-        tailwater: &[Vec<Expr<'_>>],
         controls: &crate::optimization::start::DiscreteControls,
         gate: &[Vec<Option<Expr<'_>>>],
         start: Option<&crate::optimization::dispatch::DispatchInitial>,
@@ -764,19 +767,6 @@ impl OperatingPoints {
             .iter()
             .map(|r| Arc::new(r.level.clone()))
             .collect();
-        let tailwater_curves = &p.data.topology.tailwater;
-        let plant_has_pump: Vec<bool> = p
-            .data
-            .topology
-            .plant_units
-            .iter()
-            .map(|members| {
-                members
-                    .iter()
-                    .any(|&g| s.units[g].pump_characteristic.is_some())
-            })
-            .collect();
-
         let mzero = storage[0][0] * 0.;
         let pumps: Vec<_> = s
             .units
@@ -928,10 +918,6 @@ impl OperatingPoints {
                 && aggregate_power[p.data.topology.unit_plants[g]][p.mesh.interval[point.interval]]
         });
         variable!(m,up_flat[k in 0..nup]);
-        let (tw, ntw) = layout_rows(s.plants.len(), &|point, j| {
-            plant_active(point, j) && tailwater_curves[j].is_some() && plant_has_pump[j]
-        });
-        variable!(m,tw_flat[k in 0..ntw]);
         let initial_controls = start
             .map(|v| -> Result<crate::Controls, Error> {
                 let mut initial = v.controls.clone();
@@ -1276,49 +1262,6 @@ impl OperatingPoints {
                 constraint!(m, net / scale == 0.);
             }
             let mut power = vec![mzero; nu];
-            let mut point_tw = vec![mzero; s.plants.len()];
-            for j in 0..s.plants.len() {
-                if !plant_active(point, j) {
-                    continue;
-                }
-                if let Some(idx) = tw[k][j] {
-                    let curve = tailwater_curves[j].as_ref().unwrap();
-                    let members = &p.data.topology.plant_units[j];
-                    let receiving = p.data.topology.unit_nodes[members[0]].1;
-                    let q = members.iter().fold(mzero, |a, &g| a + unit_flow[g]);
-                    laws.push(Equation {
-                        linear: LinearForm::variable(tw_flat[[idx]].var_id().unwrap().index(), -1.),
-                        terms: vec![Term {
-                            function: PhysicalFunction::CurveFamily(curve.clone()),
-                            inputs: [
-                                nlp::linear_form(m, q)?,
-                                nlp::linear_form(m, head[receiving])?,
-                                Default::default(),
-                            ],
-                            weight: 1.,
-                        }],
-                        bounds: Bounds::new(0., 0.),
-                    });
-                    let q0 = p.data.topology.plant_units[j]
-                        .iter()
-                        .map(|&g| {
-                            start.map_or((s.units[g].flow.min + s.units[g].flow.max) / 2., |v| {
-                                v.flow[g][point.rate_cell(p.layout.unit_flow(g))]
-                            })
-                        })
-                        .sum();
-                    let z0 = initial
-                        .as_ref()
-                        .map_or(curve.levels()[0], |v| v.head[receiving]);
-                    let largest = members.iter().map(|&g| s.units[g].flow.max).sum();
-                    let range = curve.range(0., largest);
-                    m.set_bounds(tw_flat[[idx]], range.min, range.max)?;
-                    m.set_initial(tw_flat[[idx]], curve.extended_value(q0, z0))?;
-                    point_tw[j] = tw_flat[[idx]].into();
-                } else if tailwater_curves[j].is_some() {
-                    point_tw[j] = tailwater[j][point.rate_cell(p.layout.plant(j))];
-                }
-            }
             for (g, u) in s.units.iter().enumerate() {
                 if !unit_active(point, g) || !controls.unit_on[g][operating_t] {
                     continue;
@@ -1326,7 +1269,6 @@ impl OperatingPoints {
                 let limits = &p.data.operating.units[g][operating_t];
                 let scale = u.power.max.max(1.);
                 let plant = p.data.topology.unit_plants[g];
-                let spec = &s.plants[plant];
                 let (a, b) = p.data.topology.unit_nodes[g];
                 let q = unit_flow[g];
                 let uh_var = uh_flat[[uh[k][g].unwrap()]];
@@ -1357,13 +1299,15 @@ impl OperatingPoints {
                     constraint!(m, q * uh_var / u.flow.max.max(1.) >= 0.);
                 }
                 let q = nlp::linear_form(m, q)?;
+                let members = &p.data.topology.plant_units[plant];
+                let plant_flow = members.iter().fold(mzero, |a, &g| a + unit_flow[g]);
                 let h = LinearForm::variable(uh_var.var_id().unwrap().index(), 1.);
                 laws.push(Equation::machine_head(
                     u,
-                    spec.outlet_head_floor,
+                    p.data.topology.outlets[plant].as_ref(),
                     h.clone(),
-                    nlp::linear_form(m, head[a] - point_tw[plant])?,
-                    nlp::linear_form(m, head[b])?,
+                    [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?],
+                    nlp::linear_form(m, plant_flow)?,
                     &q,
                 ));
                 let machine = machines[g].clone();

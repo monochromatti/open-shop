@@ -46,15 +46,6 @@ impl CurveFamily {
     pub fn curves(&self) -> &[TableCurve] {
         &self.curves
     }
-    /// Smallest value at `low` and largest value at `high` over all curves;
-    /// a range for nondecreasing curves at any level.
-    pub fn range(&self, low: f64, high: f64) -> crate::Bounds {
-        let at = |x: f64| self.curves.iter().map(move |c| c.extended_value(x));
-        crate::Bounds::new(
-            at(low).fold(f64::INFINITY, f64::min),
-            at(high).fold(f64::NEG_INFINITY, f64::max),
-        )
-    }
     /// The curves on both sides of a level, and the share of the second.
     fn neighbours<D: DualNum<Primitive = f64> + Copy>(&self, level: D) -> (usize, usize, D) {
         let (h, last) = (&self.levels, self.levels.len() - 1);
@@ -76,36 +67,6 @@ impl CurveFamily {
             return left;
         }
         left + share * (crate::hydraulics::machine::table_value(&self.curves[k], x) - left)
-    }
-    /// The value within the data of the curves next to the level.
-    pub fn value(&self, x: f64, level: f64) -> Result<f64, Error> {
-        let (j, k, share) = self.neighbours(level);
-        for (i, weight) in [(j, 1. - share), (k, share)] {
-            if weight != 0. {
-                self.curves[i].value(x)?;
-            }
-        }
-        Ok(self.extended_value(x, level))
-    }
-    /// Value and derivatives in `x` and the level.
-    pub fn data(&self, x: f64, level: f64) -> Derivatives2 {
-        let (j, k, share) = self.neighbours(level);
-        let column = |i: usize| {
-            let c = &self.curves[i];
-            (c.extended_value(x), c.slope(c.segment(x)))
-        };
-        let ((left, dl), (right, dr)) = (column(j), column(k));
-        let scale = if j == k {
-            0.
-        } else {
-            (self.levels[k] - self.levels[j]).recip()
-        };
-        let cross = (dr - dl) * scale;
-        Derivatives2 {
-            value: left + share * (right - left),
-            gradient: [dl + share * (dr - dl), (right - left) * scale],
-            hessian: [[0., cross], [cross, 0.]],
-        }
     }
     /// `TableCurve::nearby_kinks` of the curve at `level`.
     pub fn nearby_kinks(&self, x: f64, level: f64, radius: f64) -> Vec<(f64, f64)> {
@@ -243,39 +204,6 @@ impl TableCurve {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn derivatives_of_a_curve_family_match_differences_in_both_inputs() {
-        let c = CurveFamily::new(
-            vec![80., 120.],
-            vec![
-                TableCurve::new(vec![-5., 0., 5.], vec![-4., 0., 10.]).unwrap(),
-                TableCurve::new(vec![-5., 0., 5.], vec![-8., 0., 15.]).unwrap(),
-            ],
-        );
-        for point in [[-2., 95.], [2., 105.], [8., 130.], [-8., 70.]] {
-            let d = c.data(point[0], point[1]);
-            for j in 0..2 {
-                let h = 1e-4;
-                let mut left = point;
-                let mut right = point;
-                left[j] -= h;
-                right[j] += h;
-                let fd = (c.extended_value(right[0], right[1])
-                    - c.extended_value(left[0], left[1]))
-                    / (2. * h);
-                assert!((fd - d.gradient[j]).abs() < 1e-8);
-                let dl = c.data(left[0], left[1]);
-                let dr = c.data(right[0], right[1]);
-                for i in 0..2 {
-                    assert!(
-                        ((dr.gradient[i] - dl.gradient[i]) / (2. * h) - d.hessian[i][j]).abs()
-                            < 1e-8
-                    );
-                }
-            }
-        }
-        assert!((c.extended_value(2_f64, 70.) - 4.).abs() < 1e-12);
-    }
     #[test]
     fn measured_curve_integral_is_exact_symmetric_and_stable_at_equal_volumes() {
         let curve = TableCurve::new(vec![0., 1., 3.], vec![10., 12., 20.]).unwrap();
