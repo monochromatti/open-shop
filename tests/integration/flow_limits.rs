@@ -140,12 +140,8 @@ fn observations_retain_signed_tunnel_flow() {
         target: "Lake".into(),
         capacity: 10.,
         loss_factor: 6.25,
-        opening: 1.0.into(),
+        gate: None,
         discharge_river: None,
-        gate_positions: vec![],
-        continuous_opening: None,
-        opening_history: Default::default(),
-        gate_adjustment_cost: 0.,
         passage: None,
     });
     c.limits.push(
@@ -220,9 +216,7 @@ fn a_limit_on_one_object_can_depend_on_the_operation_of_another() {
     c.prices = Series::on_grid(&c.grid, vec![100., -100.]);
     c.system.reservoirs[0].water_value = 0.001;
     let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., 1.);
-    gate.continuous_opening = Some(Bounds::new(0.05, 1.));
-    gate.gate_positions = vec![0.];
-    gate.opening = 0.0.into();
+    gate.gate = Some(Gate::between(0.05, 1.).or_shut());
     c.system.tunnels.push(gate);
     c.limits.push(
         Limit::new("Bypass while running", Quantity::flow("Bypass"))
@@ -255,8 +249,7 @@ fn limited_case() -> ScheduleCase {
     c.system.units[0].history = UnitHistory::running(0., 1.);
     c.system.units[0].history.flow = History::steps(vec![-1., 0.], vec![9.]);
     let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., 1.);
-    gate.continuous_opening = Some(Bounds::new(0.05, 1.));
-    gate.gate_positions = vec![0.];
+    gate.gate = Some(Gate::between(0.05, 1.).or_shut());
     c.system.tunnels.push(gate);
     crate::set_limits(&mut c, serde_json::from_value(serde_json::json!([
         { "name": "Bypass", "quantity": { "flow": { "through": ["Bypass"] } },
@@ -346,6 +339,7 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
             reserve_capacity: None,
             commitment: vec![vec![all.commitment[0][1]]],
             unit_flow: last(&all.unit_flow),
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: last(&all.tunnel_opening),
         })

@@ -45,7 +45,7 @@
         "target": "Intake",
         "capacity": 35.0,
         "loss_factor": 0.0,
-        "opening": 0.5,
+        "gate": {"openings": [0.5]},
         "passage": [
           {"kind": "loss", "factor": 0.015},
           {
@@ -64,8 +64,7 @@
         "source": "Intake",
         "target": "Upper A",
         "capacity": 20.0,
-        "loss_factor": 0.06,
-        "opening": 1.0
+        "loss_factor": 0.06
       }
     ],
     "units": [

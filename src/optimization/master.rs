@@ -392,14 +392,12 @@ impl<'m> Master<'m> {
                 let capacity = operating.river_capacity[r][j];
                 let bounds = if commanded {
                     // Only the controllable portion is withdrawn from storage.
-                    let net = capacity - operating.river_inflow[r][j];
-                    let gate = operating.river_gate[r][j];
-                    // A single gate command is held across hydraulic steps.
+                    // A single command is held across hydraulic steps.
                     let first = mesh.cells[j].start;
                     if t != first {
                         constraint!(model, withdrawal[[e, t]] == withdrawal[[e, first]]);
                     }
-                    Bounds::new(net * gate.min, net * gate.max)
+                    Bounds::new(0., operating.greatest_withdrawal(r, j))
                 } else {
                     Bounds::new(0., capacity)
                 };

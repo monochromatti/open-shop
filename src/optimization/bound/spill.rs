@@ -169,7 +169,7 @@ impl<'m> Network<'_, 'm> {
                 level.trial_level(reachable.min),
                 level.trial_level(reachable.max),
             );
-            let gates = &problem.data.operating.river_gate[e];
+            let gates = &problem.data.operating.river_opening[e];
             let mut table = None;
             for (t, &j) in problem.mesh.interval.iter().enumerate() {
                 let range = self.storage_domain[r][t];

@@ -5,6 +5,7 @@
 //! follow from conservation and the constitutive laws. No operating bound is
 //! imposed by clipping a physical state.
 
+pub(crate) mod gate;
 pub(crate) mod head_limits;
 pub(crate) mod machine;
 pub(crate) mod passage;
@@ -445,13 +446,11 @@ impl HydraulicStep<'_, '_> {
                 .position(|r| r.name == river.source)
                 .unwrap();
             let h = w.head[source];
-            let g = self.controls.river_opening[e][j];
             let rate = match &topology.river_passages[e] {
-                Some(passage) => passage.free_discharge(h, D::from(g)),
-                None => D::from(
-                    g * (p.data.operating.river_capacity[e][j]
-                        - p.data.operating.river_inflow[e][j]),
-                ),
+                Some(passage) => {
+                    passage.free_discharge(h, D::from(self.controls.river_opening[e][j]))
+                }
+                None => D::from(self.controls.river_withdrawal[e][j]),
             };
             f[outlet + k] =
                 (x[outlet + k] * self.scales[outlet + k] - rate) / self.rows[outlet + k];
@@ -911,13 +910,9 @@ fn hydraulic_step_in_domain(
             .position(|r| r.name == river.source)
             .unwrap();
         let scale = river.capacity.max(1.);
-        let g = controls.river_opening[e][j];
         let q = match &topology.river_passages[e] {
-            Some(passage) => passage.free_discharge(head[source], g),
-            None => {
-                let operating = &p.data.operating;
-                g * (operating.river_capacity[e][j] - operating.river_inflow[e][j])
-            }
+            Some(passage) => passage.free_discharge(head[source], controls.river_opening[e][j]),
+            None => controls.river_withdrawal[e][j],
         };
         x.push(q / scale);
         scales.push(scale);

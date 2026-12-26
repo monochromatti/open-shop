@@ -811,7 +811,6 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                 "target": b,
                 "resistance": loss,
                 "capacity": cap,
-                "opening": 1.0,
             }
         )
 

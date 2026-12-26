@@ -137,6 +137,7 @@ impl<'m> Master<'m> {
         let nc = problem.case().intervals();
         let id = |e: Expr<'_>| e.var_id().unwrap();
         CommandColumns {
+            intervals: nc,
             on: (0..system.units.len())
                 .map(|g| (0..nc).map(|j| id(self.on[[g, j]].into())).collect())
                 .collect(),
@@ -169,15 +170,16 @@ impl<'m> Master<'m> {
                 .filter(|(_, r)| system.rivers[**r].passage.is_none())
                 .flat_map(|(k, &r)| {
                     (0..nc).filter_map(move |j| {
-                        let net = operating.river_capacity[r][j] - operating.river_inflow[r][j];
+                        let net = operating.greatest_withdrawal(r, j);
                         (net > 0.).then(|| {
                             let q = id(self.withdrawal[[k, mesh.cells[j].start]].into());
-                            (r, j, q, self.flow_scale / net)
+                            (r, j, q, net)
                         })
                     })
                 })
                 .collect(),
-            gate: operating.river_gate.clone(),
+            opening: operating.river_opening.clone(),
+            flow_scale: self.flow_scale,
             outlets: problem
                 .routing
                 .outlets
@@ -264,12 +266,16 @@ pub(crate) struct Candidate {
 #[derive(Clone)]
 pub(super) struct CommandColumns {
     pub on: Vec<Vec<VarId>>,
+    intervals: usize,
     /// Weighted columns of the mean discharge by unit and interval.
     flow: Vec<Vec<Vec<(VarId, f64)>>>,
     range: Vec<Vec<Bounds>>,
-    /// River, interval, withdrawal column and gate opening per unit of it.
+    /// River, interval, column and greatest value of a commanded withdrawal.
     release: Vec<(usize, usize, VarId, f64)>,
-    gate: Vec<Vec<Bounds>>,
+    /// Range of the opening of the passage into each river.
+    opening: Vec<Vec<Bounds>>,
+    /// Discharge per unit of a withdrawal column, m³/s.
+    flow_scale: f64,
     outlets: Vec<Outlet>,
     /// Tunnel, interval, gate position.
     positions: Vec<Vec<Vec<Position>>>,
@@ -481,7 +487,7 @@ impl CommandColumns {
     /// among interchangeable ones is rounded, not each unit: a continuous
     /// solution shares a fraction of the same start between all of them.
     fn controls(&self, x: impl Fn(VarId) -> f64) -> Controls {
-        let nc = self.on.first().map_or(0, Vec::len);
+        let nc = self.intervals;
         let mut commitment = vec![vec![false; nc]; self.on.len()];
         let mut unit_flow = vec![vec![0.; nc]; self.on.len()];
         for branches in &self.classes {
@@ -502,17 +508,18 @@ impl CommandColumns {
             }
         }
         let mut river_opening: Vec<Vec<f64>> = self
-            .gate
+            .opening
             .iter()
             .map(|row| row.iter().map(|b| b.min).collect())
             .collect();
-        for &(r, j, q, a) in &self.release {
-            river_opening[r][j] = (x(q) * a).clamp(self.gate[r][j].min, self.gate[r][j].max);
+        let mut river_withdrawal = vec![vec![0.; nc]; self.opening.len()];
+        for &(r, j, q, greatest) in &self.release {
+            river_withdrawal[r][j] = (x(q) * self.flow_scale).clamp(0., greatest);
         }
         for outlet in &self.outlets {
             let r = outlet.river;
             for (j, opening) in river_opening[r].iter_mut().enumerate() {
-                *opening = outlet.opening(j, self.gate[r][j], &x);
+                *opening = outlet.opening(j, self.opening[r][j], &x);
             }
         }
         let mut tunnel_opening: Vec<Vec<f64>> = self
@@ -540,6 +547,7 @@ impl CommandColumns {
                 .map(|ids| crate::reserves::read_capacity(ids, &x)),
             commitment,
             unit_flow,
+            river_withdrawal,
             river_opening,
             tunnel_opening,
         }

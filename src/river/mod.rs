@@ -525,7 +525,7 @@ mod tests {
             passage: None,
             minimum_flow: 0.,
             switching: Default::default(),
-            gate: Bounds::new(0., 1.),
+            gate: None,
             name: name.into(),
             source: source.into(),
             target: target.into(),
@@ -626,7 +626,8 @@ mod tests {
             reserve_capacity: None,
             commitment: vec![],
             unit_flow: vec![],
-            river_opening: vec![vec![0.08, 0.085, 0.09, 0.08], vec![1.; 4]],
+            river_withdrawal: vec![vec![8., 8.5, 9., 8.], vec![0.; 4]],
+            river_opening: vec![vec![1.; 4]; 2],
             tunnel_opening: vec![vec![1.; 4]],
         };
         let mut p = crate::SchedulingProblem::new(&c).unwrap();
@@ -752,7 +753,8 @@ mod tests {
             commitment: vec![],
             unit_flow: vec![],
             tunnel_opening: vec![],
-            river_opening: vec![vec![0.8, 0.5, 0.9], vec![0.02, 0.04, 0.07]],
+            river_withdrawal: vec![vec![80., 50., 90.], vec![2., 4., 7.]],
+            river_opening: vec![vec![1.; 3]; 2],
         };
         let fine = crate::numerics::time_grid::bisect(&crate::numerics::time_grid::bisect(&c.grid));
         for grids in [

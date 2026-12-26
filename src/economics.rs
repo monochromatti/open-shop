@@ -115,15 +115,18 @@ pub(crate) fn water_value_change(
     value
 }
 
+/// `Σ c |b_t − b_{t−1}|` over the gates that cost something to move. The first
+/// movement is free if the opening before the start is unknown.
 pub(crate) fn gate_adjustment_cost(tunnels: &[crate::Tunnel], openings: &[Vec<f64>]) -> f64 {
     tunnels
         .iter()
         .zip(openings)
-        .map(|(e, row)| {
-            let mut previous = e.previous_opening();
+        .filter_map(|(tunnel, row)| Some((tunnel.gate.as_ref()?, row)))
+        .map(|(gate, row)| {
+            let mut previous = gate.history.last().unwrap_or(row[0]);
             row.iter()
                 .map(|&a| {
-                    let cost = (a - previous).abs() * e.gate_adjustment_cost;
+                    let cost = (a - previous).abs() * gate.adjustment_cost;
                     previous = a;
                     cost
                 })

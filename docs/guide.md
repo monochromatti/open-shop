@@ -560,7 +560,7 @@ river flow. In Rust, use `History::steps(times, values)` for constant values and
 | `unit.history.flow`, `.power` | m³/s, MW | the first change, earlier periods |
 | `river.history` | release, m³/s | water on its way, the first change, earlier periods |
 | `reservoir.history` | storage, m³ | range of the level |
-| `tunnel.opening_history` | gate opening | closure waits, adjustment cost |
+| `gate.history` | gate opening | closure waits, adjustment cost |
 | `limit.history` | flow of the limit, m³/s | tunnels and arrivals in earlier periods |
 
 The past of a plant is the sum over its units; it ran while any unit ran.
@@ -795,9 +795,9 @@ Deviations are computed from the reconstructed flows, not copied from the solver
 
 A limit that cannot be imposed, such as a price on a state, is an input error.
 
-## Tunnel gates
+## Tunnels
 
-Tunnel positions are normalized to [0,1]. They are not actuator travel, area,
+The opening of a [gate](#gates) is normalized to [0,1]. It is not actuator travel, area
 or an inferred gate height. For signed discharge Q, the pressure loss is
 `H_source − H_target = R Q |Q|`, with `R = loss_factor / opening` for an open
 gate. A closed gate imposes zero flow, not equal heads. A [passage](#passages)
@@ -810,21 +810,38 @@ connected group of ideal links must be a tree with at most one reservoir or
 boundary. A loop or a path between two fixed heads has an undetermined flow
 split and is rejected; contract such nodes, or give a link resistance.
 
-A gate follows `opening`, which may change over time, unless `gate_positions` lists
-the positions to choose from. Then `opening` and the position before the start must be
-listed, and a [limit](#limits) on `Quantity::opening` can prescribe or restrict the
-choice. `opening_history` supplies the position before the start, by default the
-first `opening`, and `gate_adjustment_cost` prices absolute changes.
+## Gates
 
-`continuous_opening: Some(Bounds::new(min, max))`, with `0 < min < max ≤ 1`,
-makes the open position a continuous decision on `[min, max]` per control
-interval, held over hydraulic steps (SHOP's `continuous_gate`). The position
-is the same normalized opening that enters `loss_factor / opening` or moves the
-gate of a passage. Set `gate_positions: vec![0.]` to also permit exact closure:
-a closed gate has zero flow and no pressure equation; it is never represented
-by a small positive opening. A limit on the opening may prescribe `0` (when
-listed) or a position in the range. Reconstruction and replay use the chosen
-position's resistance. `Quantity::OpenGates` counts any positive position as open.
+`Tunnel::gate` and `River::gate` state where a gate can stand. Without one, the
+tunnel or passage is fully open.
+
+```rust
+use openshop::{Gate, History, Limit, Quantity, Series, Tunnel};
+
+fn gates(tunnel: &mut Tunnel) -> Limit {
+    // One of three positions; anywhere in a range, or shut; or always half open.
+    tunnel.gate = Some(Gate::positions([0., 0.5, 1.]));
+    tunnel.gate = Some(Gate::fixed(0.5));
+    let mut gate = Gate::between(0.2, 1.).or_shut();
+    // It was shut in the day before the start. Moving it all the way costs 10.
+    gate.history = History::steps(vec![-24., 0.], vec![0.]);
+    gate.adjustment_cost = 10.;
+    tunnel.gate = Some(gate);
+    // The gate follows a plan from the start, and another one from 12 h.
+    Limit::new("Gate plan", Quantity::opening(&tunnel.name))
+        .equal(Series::steps(vec![0., 12.], vec![0., 0.6]))
+}
+```
+
+In JSON the openings are numbers and ranges in increasing order:
+`"gate": {"openings": [0, {"min": 0.2, "max": 1}], "adjustment_cost": 10}`.
+
+The opening is held over each operating interval. A shut tunnel gate has zero flow
+and no pressure equation, so the range of a tunnel gate starts above 0 and the shut
+gate is listed apart from it. If the opening before the start is unknown, the first
+movement is free and does not count as a closure. The gate of a river needs one
+opening or one range, without a cost.
+
 Capacity bounds discharge magnitude. Without a passage, both tunnel ends are
 always submerged.
 
@@ -873,8 +890,8 @@ The contraction `μ` is 2/3, from critical flow over a crest; set `contraction` 
 height above the floor and may have an `open_top`. `rectangle`, `circle` and
 `channel` build common ones.
 
-A passage has at most one gate, driven by the tunnel's `opening`, listed positions,
-or continuous range. Without a gate it is open (1) or shut (0).
+A passage has at most one element that the tunnel's `gate` moves. Without such an
+element the tunnel can only be open (1) or shut (0).
 For measured gate losses `ΔH = R(b, h) Q|Q|`, supply `G = 1/R`; a zero loss cannot
 be represented. `G` may not fall as the level or the opening rises. Between data
 points `√G` is linear, as the wetted area is.
@@ -937,29 +954,29 @@ A `ClosureWait` in `system.closure_waits` names tunnels, protected plants and a 
 in hours. Closing any of the tunnels requires every unit in the protected plants to
 remain stopped throughout that wait. A later reopening does not cancel it. Changes
 between two positive positions do not count as closures. A closure in a gate's
-`opening_history` can still hold the plants at the start. Their units must then have
+`history` can still hold the plants at the start. Their units must then have
 been stopped since that closure.
 
 ## Reservoir outlets
 
 A river that starts at a reservoir has a `passage` if its release depends on the
 water level. Water falls freely from the last element into the reach, so that
-element needs a floor. A river without a passage has a commanded release: the
-opening times the capacity left by natural inflow.
+element needs a floor. Its [gate](#gates) moves the element that can move; a
+passage without one, such as a spillway, is always open.
 
-`River::gate` and limits on `Quantity::opening` bound the opening, which is
-held over each control interval. A passage without a gate element, such as a
-spillway, is always open. Natural inflow enters after the reservoir withdrawal and
+Without a passage the withdrawal from the reservoir is itself a decision, in m³/s,
+held over each control interval: `Controls::river_withdrawal`. Limits on
+`Quantity::flow` restrict or prescribe the release, which includes natural inflow. Natural inflow enters after the reservoir withdrawal and
 is included in downstream routing and capacity checks.
 
 ```rust
-use openshop::{Bounds, Element, Error, Passage, River, Section, TableCurve};
+use openshop::{Element, Error, Gate, Passage, River, Section, TableCurve};
 
 fn outlets(sluice: &mut River, spillway: &mut River) -> Result<(), Error> {
     // A bottom gate 2 m wide and 1.5 m high at 96 m.
     let section = Section::rectangle(2., 1.5)?;
     sluice.passage = Some(Passage::new(vec![Element::gate(96., section)]));
-    sluice.gate = Bounds::new(0., 1.);
+    sluice.gate = Some(Gate::between(0., 1.));
     // Measured spill, m³/s, by water level, m. The crest is at 104 m.
     let spill = TableCurve::new(vec![90., 104., 105.], vec![0., 0., 60.])?;
     spillway.passage = Some(Passage::new(vec![Element::rating(spill)]));

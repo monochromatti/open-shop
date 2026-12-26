@@ -703,7 +703,7 @@ impl<'a, 'm> Account<'a, 'm> {
         let lakes = &mut system.reservoirs.iter();
         let name = &system.rivers[r].source;
         let source = lakes.position(|v| &v.name == name).unwrap();
-        let openings = problem.data.operating.river_gate[r][step.j];
+        let openings = problem.data.operating.river_opening[r][step.j];
         let flow = self.master.withdrawal[[k, step.t]];
         let source = self.end(step, source)?;
         let highest = passage.free_discharge(source.range.max, openings.max);

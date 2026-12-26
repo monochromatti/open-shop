@@ -29,6 +29,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
             rivers: vec![River {
                 passage: None,
                 minimum_flow: 0.,
+                gate: None,
                 switching: Default::default(),
                 name: "Reach".into(),
                 source: "Outfall".into(),
@@ -38,7 +39,6 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 allocation: 1.,
                 inflow: 0.0.into(),
                 water_value: 0.,
-                gate: Bounds::new(0., 1.),
                 history: Default::default(),
             }],
             ..Default::default()
@@ -122,7 +122,7 @@ fn a_directed_outfall_cannot_create_reverse_river_release() {
         Err(Error::Infeasible(_))
     ));
     assert!(!solve(&c).validation.feasible);
-    c.system.tunnels[0].opening = 0.0.into();
+    c.system.tunnels[0].gate = Some(Gate::fixed(0.));
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.tunnel_flow[0].iter().all(|q| q.abs() < 1e-8));
@@ -191,7 +191,8 @@ fn restarting_preserves_delayed_arrivals_and_counted_observation_water() {
                 head_guess: None,
                 commitment: vec![],
                 unit_flow: vec![],
-                river_opening: vec![vec![0.]],
+                river_withdrawal: vec![vec![0.]],
+                river_opening: vec![vec![1.]],
                 tunnel_opening: vec![vec![1.]],
             })
             .unwrap();

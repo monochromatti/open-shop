@@ -40,6 +40,7 @@ impl Plan {
         for row in controls
             .unit_flow
             .iter_mut()
+            .chain(&mut controls.river_withdrawal)
             .chain(&mut controls.river_opening)
             .chain(&mut controls.tunnel_opening)
         {

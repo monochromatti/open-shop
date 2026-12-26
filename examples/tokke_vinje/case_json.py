@@ -92,16 +92,14 @@ def schedule_case(case):
             passage = [
                 dict(kind="rating", openings=[1.0], discharge=[r["discharge_curve"]])
             ]
-            gate = bounds(1.0, 1.0)
         elif law in {"controlled", "junction"}:
             passage = None
-            gate = bounds(0.0, 1.0)
         else:
             raise ValueError(f"{r['name']}: unsupported discharge law {law}")
         rivers.append(dict(
             name=r["name"], source=merge_nodes.get(r["name"], r["source"]),
             target=merge_nodes.get(r["target"], r["target"]), capacity=r["capacity"],
-            inflow=r.get("inflow", 0.0), passage=passage, gate=gate,
+            inflow=r.get("inflow", 0.0), passage=passage,
             transport=dict(kind="fixed", delay=r["deterministic_delay"]),
             water_value=r["water_value"] / volume,
         ))
@@ -134,8 +132,7 @@ def schedule_case(case):
             junctions=[dict(name=j["name"], head=bounds(j["hmin"], j["hmax"]))
                        for j in case["junctions"]],
             tunnels=[dict(name=t["name"], source=t["source"], target=t["target"],
-                          capacity=t["capacity"], loss_factor=t["resistance"],
-                          opening=t["opening"]) for t in case["tunnels"]],
+                          capacity=t["capacity"], loss_factor=t["resistance"]) for t in case["tunnels"]],
         ),
         grid=grid, prices=dict(times=grid[:-1], values=case["prices"]), limits=limits,
         terminal_values=terminal_values,

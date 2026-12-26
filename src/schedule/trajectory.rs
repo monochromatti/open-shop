@@ -465,12 +465,13 @@ fn validate(
             let gate = schedule.river_opening[e][t];
             let expected = match &topology.river_passages[e] {
                 Some(passage) => passage.free_discharge(h, gate),
-                None => gate * (operating.river_capacity[e][j] - operating.river_inflow[e][j]),
+                // A command is held over its operating interval.
+                None => schedule.river_withdrawal[e][mesh.cells[j].start].max(0.),
             };
             result.water_balance = result
                 .water_balance
                 .max((schedule.river_withdrawal[e][t] - expected).abs());
-            let limits = operating.river_gate[e][j];
+            let limits = operating.river_opening[e][j];
             result.operating_limits = result
                 .operating_limits
                 .max(violation(gate, limits.min, limits.max, 1.));
@@ -1116,6 +1117,7 @@ mod tests {
             reserve_capacity: None,
             commitment: vec![vec![true; 2]],
             unit_flow: vec![vec![10., 18.]],
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: vec![],
         };
@@ -1209,6 +1211,7 @@ mod tests {
                     rivers: vec![River {
                         passage: None,
                         minimum_flow: 0.,
+                        gate: None,
                         switching: Default::default(),
                         name: "Reach".into(),
                         source: "Lake".into(),
@@ -1219,7 +1222,6 @@ mod tests {
                         inflow: 2.0.into(),
                         water_value: 0.003,
                         history: crate::History::steps(vec![-1., 0.], vec![6.]),
-                        gate: Bounds::new(0., 1.),
                     }],
                     ..Default::default()
                 },
@@ -1234,7 +1236,8 @@ mod tests {
                 head_guess: None,
                 commitment: vec![vec![true; 2]],
                 unit_flow: vec![vec![10.; 2]],
-                river_opening: vec![vec![0.25, 0.75]],
+                river_withdrawal: vec![vec![4.5, 13.5]],
+                river_opening: vec![vec![1.; 2]],
                 tunnel_opening: vec![],
             })
             .unwrap();

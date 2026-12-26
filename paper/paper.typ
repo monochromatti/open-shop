@@ -271,9 +271,9 @@ requires $H_v<H_w$. In either direction, friction dissipates energy with a
 loss proportional to $Q^2$. Flows through branches and loops follow from
 these head equations and the junction balances.
 
-A continuous gate chooses $b_(e t) in [underline(b)_e, overline(b)_e]$ with
-$underline(b)_e>0$ when open, or $b_(e t)=0$ exactly if closure is listed. The
-open position enters @eq:tunnel directly, so dispatch solves
+A gate takes one of several openings, or any opening in one of several ranges
+$[underline(b)_e, overline(b)_e]$ with $underline(b)_e>0$. A shut gate, $b_(e t)=0$,
+is a position of its own. The open position enters @eq:tunnel directly, so dispatch solves
 $H_v-H_w=K_e (b) Q abs(Q)$ with $b$ as a variable. The commitment search
 chooses the discharge with a loss of at least $min_b K_e (b) abs(Q)^3$.
 The opening follows from the head difference and discharge, as in
@@ -520,13 +520,11 @@ in transit.
 A river _reach_ is a link with a defined entry and downstream destination.
 For a reach fed by a reservoir outlet, total entry is
 $R_(r t)=n_(r t)+d_(r t)$: natural reach inflow $n$ plus reservoir withdrawal
-$d$. The withdrawal is either commanded by the opening $a_(r t)$ or follows from
-the passage between the reservoir and the reach:
+$d$. The withdrawal is itself a decision with $0<=d_(r t)<=C_(r t)-n_(r t)$, held over
+each operating interval, or it follows from the passage between the reservoir and
+the reach:
 
-$ d_(r t) = cases(
-    (C_(r t) - n_(r t)) a_(r t) & "commanded release",
-    D_r (H_("source"(r),t), a_(r t)) & "free outfall of a passage".
-  ) $ <eq:outlets>
+$ d_(r t) = D_r (H_("source"(r),t), a_(r t)). $ <eq:outlets>
 
 Water falls freely from the last element, whose floor is $z_n$. The discharge
 $D_r (H, a)$ is therefore the flow $Q$ that solves $H = H_0 (z_n, Q, a)$ with
@@ -1137,7 +1135,7 @@ $ cal(V) = & sum_t pi_t Delta_t sum_g sigma_g P_(g t)
 ]
 
 Starts, stops and gate movements are charged once per event, without a duration
-multiplier. The first gate comparison uses its supplied initial position.
+multiplier. The first movement of a gate is free if its past opening is unknown.
 The reservoir-storage and reach-inventory terms value changes in stored water.
 A late release can still have value downstream after the horizon ends.
 The terminal values $v_i,v_r$ are inputs that account for this later use.
@@ -1704,13 +1702,9 @@ Using the rising segment at the crest would predict negative spill
 for a falling level. This would create water in the linearized balance
 and distort its marginal value.
 
-For a head-independent controlled outlet, $R=I+F alpha$, where $F=C-I>0$
-is the remaining capacity after natural inflow.
-A prescribed river state gives a release interval $ell_R<=R<=u_R$.
-We impose the equivalent gate bounds $(ell_R-I)/F<=alpha<=(u_R-I)/F$
-directly. At zero natural inflow, an off state fixes $alpha=0$; the outlet law
-then supplies $R=0$. This removes redundant bound slacks that can otherwise
-produce unnecessarily large multipliers during interior-point iterations~@haeser_multipliers.
+A commanded withdrawal has one variable for each operating interval, not one for
+each hydraulic step. With natural inflow $I$ and capacity $C$ its range is
+$0<=d<=C-I$.
 
 == Storage constraints between decisions
 
@@ -2721,13 +2715,10 @@ from the physical laws. An adjustable tunnel gate with discharge $Q$ and
 loss $ell$ must supply the resistance $ell\/abs(Q)^3$, and we take the
 opening whose $K_e (b)$ is nearest.
 
-For a controlled river with capacity $C_j$, natural inflow $I_j$ and
-gate opening $a_j$ held over operating interval $j$, the reservoir
-withdrawal is $w_t = (C_j-I_j) a_j$ for every hydraulic step $t$ in that
-interval. Equate these withdrawals. With $C_j>I_j$, recover the command
-as $a_j=w_t/(C_j-I_j)$. At equality the withdrawal vanishes for every
-permitted command. For a gate with a nonlinear law we find the opening
-that releases the chosen discharge at the relaxation's reservoir level.
+A commanded withdrawal is held over each operating interval, so the relaxation
+equates its values at the hydraulic steps of the interval. For a gate with a nonlinear
+law we find the opening that releases the chosen discharge at the relaxation's
+reservoir level.
 These openings are starting values. Dispatch optimizes the opening held in
 each interval.
 

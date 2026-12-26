@@ -21,11 +21,11 @@ fn reach(name: &str) -> River {
     River {
         passage: None,
         minimum_flow: 0.,
+        gate: None,
         switching: Default::default(),
         name: name.into(),
         source: "Lake".into(),
         target: "Sea".into(),
-        gate: Bounds::new(0., 1.),
         capacity: 10.,
         transport: RiverTransport::Fixed { delay: 0. },
         allocation: 1.,
@@ -112,7 +112,7 @@ fn the_cheaper_route_carries_the_required_release() {
 /// A closed tunnel between two lakes with a 6 m³/s floor on its observed flow.
 fn closed_tunnel(allowance: f64) -> ScheduleCase {
     let mut link = Tunnel::new("Link", "Upper", "Lower", 10., 5.);
-    link.opening = 0.0.into();
+    link.gate = Some(Gate::fixed(0.));
     ScheduleCase {
         limits: vec![
             Limit::new("Tunnel minimum", Quantity::flow("Link"))
@@ -170,7 +170,7 @@ fn a_priced_tunnel_floor_charges_the_shortfall_without_moving_water() {
 #[test]
 fn an_open_tunnel_meets_its_priced_floor_when_water_is_cheap() {
     let mut c = closed_tunnel(6.);
-    c.system.tunnels[0].gate_positions = vec![0., 1.];
+    c.system.tunnels[0].gate = Some(Gate::positions([0., 1.]));
     c.limits[0].min = Some(LimitValue::priced(3., 0.001));
     let s = solve(&c);
     // Full opening passes 4 m³/s, above the 3 m³/s floor: no penalty.

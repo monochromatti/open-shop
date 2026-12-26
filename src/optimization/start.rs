@@ -1,6 +1,6 @@
 //! Discrete decisions and the trajectory from which nonlinear dispatch starts.
 
-use crate::{Error, Schedule};
+use crate::{Bounds, Error, Schedule};
 
 /// Decisions dispatch holds fixed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -38,18 +38,22 @@ impl StartingPoint {
         use crate::numerics::time_grid::TimeDiscretization;
         let target = TimeDiscretization::new(&p.case().grid, &self.grid)?;
         let mesh = |grid: &[f64]| TimeDiscretization::new(&p.case().grid, grid);
-        let flow = self
-            .flow
-            .iter()
-            .enumerate()
-            .map(|(g, row)| mesh(self.time.unit_flow(g))?.mean_row(row, 0.))
-            .collect::<Result<Vec<_>, _>>()?;
-        let opening = self
-            .river_opening
-            .iter()
-            .enumerate()
-            .map(|(e, row)| mesh(self.time.river_withdrawal(e))?.mean_row(row, 0.))
-            .collect::<Result<Vec<_>, _>>()?;
+        // Means over the control intervals, moved into their ranges.
+        let means = |rows: &[Vec<f64>],
+                     mesh: &dyn Fn(usize) -> Result<TimeDiscretization, Error>,
+                     range: &dyn Fn(usize, usize) -> Bounds| {
+            let row = |(i, row): (usize, &Vec<f64>)| {
+                let means = mesh(i)?.mean_row(row, 0.)?;
+                let within = |(t, v): (usize, &f64)| v.clamp(range(i, t).min, range(i, t).max);
+                Ok(means.iter().enumerate().map(within).collect())
+            };
+            rows.iter()
+                .enumerate()
+                .map(row)
+                .collect::<Result<_, Error>>()
+        };
+        let outlet = |e| mesh(self.time.river_withdrawal(e));
+        let operating = &p.data.operating;
         Ok(crate::Controls {
             reserve_capacity: self.reserve_capacity.clone(),
             head_guess: Some(crate::HeadGuess {
@@ -62,36 +66,19 @@ impl StartingPoint {
                     .collect::<Result<Vec<_>, _>>()?,
             }),
             commitment: self.controls.unit_on.clone(),
-            unit_flow: flow
-                .iter()
-                .enumerate()
-                .map(|(g, row)| {
-                    row.iter()
-                        .enumerate()
-                        .map(|(t, &q)| {
-                            if self.controls.unit_on[g][t] {
-                                let limits = p.data.operating.units[g][t].flow;
-                                q.clamp(limits.min, limits.max)
-                            } else {
-                                0.
-                            }
-                        })
-                        .collect()
-                })
-                .collect(),
-            river_opening: opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| {
-                    row.iter()
-                        .enumerate()
-                        .map(|(t, &a)| {
-                            let limits = p.data.operating.river_gate[e][t];
-                            a.clamp(limits.min, limits.max)
-                        })
-                        .collect()
-                })
-                .collect(),
+            unit_flow: means(&self.flow, &|g| mesh(self.time.unit_flow(g)), &|g, t| {
+                if self.controls.unit_on[g][t] {
+                    operating.units[g][t].flow
+                } else {
+                    Bounds::new(0., 0.)
+                }
+            })?,
+            river_withdrawal: means(&self.river_withdrawal, &outlet, &|e, t| {
+                Bounds::new(0., operating.greatest_withdrawal(e, t))
+            })?,
+            river_opening: means(&self.river_opening, &outlet, &|e, t| {
+                operating.river_opening[e][t]
+            })?,
             tunnel_opening: p
                 .data
                 .operating
@@ -249,7 +236,7 @@ mod tests {
             history: Default::default(),
         };
         let mut tunnel = crate::Tunnel::new("Link", "Upper", "Lower", 10., 5.);
-        tunnel.continuous_opening = Some(Bounds::new(0.2, 1.));
+        tunnel.gate = Some(crate::Gate::between(0.2, 1.));
         let case = ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![lake("Upper", 100.), lake("Lower", 20.)],
@@ -266,6 +253,7 @@ mod tests {
             reserve_capacity: None,
             commitment: vec![],
             unit_flow: vec![],
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: opening.clone(),
         };

@@ -40,14 +40,26 @@ fn case() -> ScheduleCase {
         vec![100.; 4],
     )
 }
-/// Positions of a gate that follow the one it begins with.
+/// Let a gate follow a course that begins with where it stands.
 fn positions(c: &mut ScheduleCase, tunnel: usize, times: Vec<f64>, values: Vec<f64>) {
-    let before = c.system.tunnels[tunnel].opening.clone();
-    let Series::Constant(before) = before else {
+    let tunnel = &mut c.system.tunnels[tunnel];
+    let gate = tunnel.gate.get_or_insert(Gate::fixed(1.));
+    let [Opening::At(before)] = gate.openings[..] else {
         panic!("one course for each gate")
     };
     let times = [vec![0.], times].concat();
-    c.system.tunnels[tunnel].opening = Series::steps(times, [vec![before], values].concat());
+    let course = [vec![before], values].concat();
+    let mut openings = course.clone();
+    openings.sort_by(f64::total_cmp);
+    openings.dedup();
+    gate.openings = openings.into_iter().map(Opening::At).collect();
+    c.limits.push(
+        Limit::new(
+            format!("{} course", tunnel.name),
+            Quantity::opening(&tunnel.name),
+        )
+        .equal(Series::steps(times, course)),
+    );
 }
 fn wait(c: &mut ScheduleCase, hours: f64) {
     c.system.closure_waits.push(ClosureWait {
@@ -93,9 +105,10 @@ fn a_pending_wait_uses_history_and_survives_reopening() {
     let mut c = case();
     c.grid = vec![0., 0.5, 1., 1.5];
     c.prices = Series::on_grid(&c.grid, vec![100.; 3]);
-    c.system.tunnels[0].opening = 0.0.into();
+    c.system.tunnels[0].gate = Some(Gate::fixed(0.));
     // The gate closed, and the unit stopped, a quarter of an hour ago.
-    c.system.tunnels[0].opening_history = History::steps(vec![-1., -0.25, 0.], vec![1., 0.]);
+    c.system.tunnels[0].gate.as_mut().unwrap().history =
+        History::steps(vec![-1., -0.25, 0.], vec![1., 0.]);
     let stopped = |hours: f64| History::steps(vec![-hours, 0.], vec![0.]);
     c.system.units[0].history.on = stopped(0.25);
     positions(&mut c, 0, vec![0.5], vec![1.]);
@@ -125,8 +138,7 @@ fn positive_positions_count_as_open_at_zero_flow() {
         head: Bounds::new(0., 200.),
     });
     c.system.tunnels[0].target = "Hub".into();
-    c.system.tunnels[0].opening = 0.0.into();
-    c.system.tunnels[0].gate_positions = vec![0., 1.];
+    c.system.tunnels[0].gate = Some(Gate::positions([0., 1.]));
     let mut other = c.system.tunnels[0].clone();
     other.name = "Other".into();
     c.system.tunnels.push(other);
@@ -142,8 +154,7 @@ fn time_dependent_open_counts_choose_one_then_two_parallel_tunnels() {
     c.system.plants.clear();
     c.grid = vec![0., 1., 2.];
     c.prices = Series::on_grid(&c.grid, vec![0.; 2]);
-    c.system.tunnels[0].opening = 0.0.into();
-    c.system.tunnels[0].gate_positions = vec![0., 1.];
+    c.system.tunnels[0].gate = Some(Gate::positions([0., 1.]));
     let mut other = c.system.tunnels[0].clone();
     other.name = "Other".into();
     c.system.tunnels.push(other);
@@ -162,7 +173,7 @@ fn closing_a_zero_flow_gate_still_triggers_a_wait() {
     });
     c.system.tunnels[0].target = "Hub".into();
     let mut other = Tunnel::new("Other", "Lake", "Hub", 10., 5.);
-    other.opening = 0.0.into();
+    other.gate = Some(Gate::fixed(0.));
     c.system.tunnels.push(other);
     positions(&mut c, 0, vec![0.5], vec![0.]);
     positions(&mut c, 1, vec![0.5], vec![1.]);
@@ -214,7 +225,7 @@ fn restart_carries_a_pending_closure_wait_and_gate_adjustment_cost() {
     let mut c = case();
     positions(&mut c, 0, vec![0.5, 1.], vec![0., 1.]);
     wait(&mut c, 1.);
-    c.system.tunnels[0].gate_adjustment_cost = 12.;
+    c.system.tunnels[0].gate.as_mut().unwrap().adjustment_cost = 12.;
     let full = solve(&c);
     let problem = SchedulingProblem::new(&c).unwrap();
     let next = problem.restart_case(&full, 1.).unwrap();
@@ -240,10 +251,10 @@ fn successive_restarts_accumulate_running_time_and_past_closures() {
     let next = problem.restart_case(&solve(&next), 1.5).unwrap();
     let unit = &next.system.units[0].history;
     assert_eq!(unit.on, History::steps(vec![0., 1., 1.5], vec![0., 1.]));
-    let gate = &next.system.tunnels[0].opening_history;
+    let gate = next.system.tunnels[0].gate.as_ref().unwrap();
     assert_eq!(
-        *gate,
-        History::steps(vec![-0.5, 0.5, 1., 1.5], vec![1., 0., 1.])
+        gate.history,
+        History::steps(vec![0., 0.5, 1., 1.5], vec![1., 0., 1.])
     );
     // The unit has run for half an hour of the hour it must run.
     let mut stopped = next.clone();

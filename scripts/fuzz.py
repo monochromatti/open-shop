@@ -44,11 +44,10 @@ def perturb(base, rng):
         scale = rng.uniform(0.9, 1.1)
         reservoir["inflow"] = scaled(reservoir.get("inflow", 0.0), lambda: scale)
     for tunnel in case["system"].get("tunnels", []):
-        if (tunnel.get("opening", 1.0) == 1.0 and not tunnel.get("opening_history")
-                and not tunnel.get("gate_positions") and not tunnel.get("continuous_opening")):
+        if not tunnel.get("gate"):
             # Leave the original geometry available. The solve may try a
             # partially open gate while respecting the actual pressure law.
-            tunnel["gate_positions"] = [rng.uniform(0.65, 0.95), 1.0]
+            tunnel["gate"] = dict(openings=[rng.uniform(0.65, 0.95), 1.0])
     return case
 
 
@@ -69,7 +68,7 @@ def restrict(case, witness, rng):
             add(f"{unit['name']} given flow", dict(flow=dict(through=[unit["name"]])),
                 [witness["unit_flow"][u][t] for t in cells], ("min", "max"))
     for e, tunnel in enumerate(system.get("tunnels", [])):
-        if tunnel.get("gate_positions") and rng.random() < 0.5:
+        if tunnel.get("gate") and rng.random() < 0.5:
             add(f"{tunnel['name']} given opening", dict(opening=tunnel["name"]),
                 [witness["tunnel_opening"][e][t] for t in cells], ("min", "max"))
     for r, river in enumerate(system.get("rivers", [])):

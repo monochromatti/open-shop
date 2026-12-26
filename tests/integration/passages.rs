@@ -51,15 +51,20 @@ fn case(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> ScheduleC
 }
 /// Let the gate follow the given positions.
 fn replay(c: &mut ScheduleCase, openings: &[f64]) -> Schedule {
-    let times = c.grid[..openings.len()].to_vec();
-    c.system.tunnels[0].opening = Series::steps(times, openings.to_vec());
+    c.system.tunnels[0].gate.get_or_insert_with(|| {
+        let mut positions = openings.to_vec();
+        positions.sort_by(f64::total_cmp);
+        positions.dedup();
+        Gate::positions(positions)
+    });
     let others = c.system.tunnels.len() - 1;
     let controls = Controls {
         head_guess: None,
         reserve_capacity: None,
         commitment: vec![],
         unit_flow: vec![],
-        river_opening: vec![vec![0.; openings.len()]; c.system.rivers.len()],
+        river_withdrawal: vec![vec![0.; openings.len()]; c.system.rivers.len()],
+        river_opening: vec![vec![1.; openings.len()]; c.system.rivers.len()],
         tunnel_opening: [
             vec![openings.to_vec()],
             vec![vec![1.; openings.len()]; others],
@@ -339,15 +344,13 @@ fn reconstructed_shallow_flow_obeys_the_law() {
 #[test]
 fn closed_listed_and_continuous_gate_positions_are_replayed() {
     let mut c = case(gated(), lake("A", 104., 1e-6), lake("B", 101., 1e-6), 4);
-    c.system.tunnels[0].gate_positions = vec![0.];
-    c.system.tunnels[0].continuous_opening = Some(Bounds::new(0.05, 1.));
+    c.system.tunnels[0].gate = Some(Gate::between(0.05, 1.).or_shut());
     let s = replay(&mut c, &[1., 0.3, 0.1, 0.]);
     let q = &s.tunnel_flow[0];
     assert!(q[0] > q[1] && q[1] > q[2] && q[2] > 0.);
     assert_eq!(q[3], 0.);
     assert!(s.head[0][3] > s.head[1][3] + 2.);
-    c.system.tunnels[0].gate_positions = vec![0., 1.];
-    c.system.tunnels[0].continuous_opening = None;
+    c.system.tunnels[0].gate = Some(Gate::positions([0., 1.]));
     let s = replay(&mut c, &[1., 0., 1., 0.]);
     assert!(s.tunnel_flow[0][2] > 0. && s.tunnel_flow[0][3] == 0.);
 }
@@ -431,7 +434,7 @@ fn input_is_checked_and_survives_a_json_round_trip() {
     let through = |e: Vec<Element>| accepted(&|t| t.passage = Some(Passage::new(e.clone())));
     let gate = || Element::gate(FLOOR, section());
     let channel = || Section::channel(5.).unwrap();
-    assert!(accepted(&|t| t.opening = 0.3.into()));
+    assert!(accepted(&|t| t.gate = Some(Gate::fixed(0.3))));
     assert!(!accepted(&|t| t.loss_factor = 1e-3));
     assert!(!through(vec![
         Element::gate_with_loss(vec![0., 1.], vec![1., 2.]).unwrap()
@@ -451,7 +454,7 @@ fn input_is_checked_and_survives_a_json_round_trip() {
     for (opening, valid) in [(0., true), (0.5, false), (1., true)] {
         let set = accepted(&|t| {
             t.passage = Some(plain.clone());
-            t.opening = opening.into();
+            t.gate = Some(Gate::fixed(opening));
         });
         assert_eq!(set, valid);
     }
@@ -471,6 +474,7 @@ fn a_partly_open_passage_supplies_a_pressure_junction() {
         name: "Hub".into(),
         head: Bounds::new(60., 140.),
     });
+    c.system.tunnels[0].gate = Some(Gate::between(0.05, 1.));
     for (level, loss) in [(99., 1e-3), (101., 1e-3), (103., 0.05), (103., 1e-4)] {
         c.system.reservoirs[1] = lake("B", level, 1e-6);
         c.system.tunnels.truncate(1);
@@ -500,6 +504,7 @@ fn plan(c: &ScheduleCase, openings: &[f64], flow: f64) -> Controls {
         reserve_capacity: None,
         commitment: vec![vec![true; n]; units],
         unit_flow: vec![vec![flow; n]; units],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: [vec![openings.to_vec()], vec![vec![1.; n]; others]].concat(),
     }
@@ -507,7 +512,7 @@ fn plan(c: &ScheduleCase, openings: &[f64], flow: f64) -> Controls {
 /// The case with a continuous gate and a station from lake B to the sea.
 fn station(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> ScheduleCase {
     let mut c = case(passage, a, b, hours);
-    c.system.tunnels[0].continuous_opening = Some(Bounds::new(0.05, 1.));
+    c.system.tunnels[0].gate = Some(Gate::between(0.05, 1.));
     c.system.boundaries.push(Boundary {
         name: "Sea".into(),
         head: 20.0.into(),
@@ -558,14 +563,14 @@ fn dispatch_lowers_a_gate_that_hangs_clear_of_the_water() {
     };
     let (a, b) = (lake("A", 103., 1e-5), lake("B", 96., 1e-6));
     let mut c = case(gated(), valued(a.clone(), 0.02), valued(b.clone(), 0.01), 6);
-    c.system.tunnels[0].continuous_opening = Some(Bounds::new(0.05, 1.));
+    c.system.tunnels[0].gate = Some(Gate::between(0.05, 1.));
     let s = refine(&c, 1., 0.);
     assert!(s.tunnel_opening[0].iter().all(|b| *b < 0.0501));
 
     // Water is worth more in B, but A may give only part of it: the gate has
     // to throttle, and every start finds the full allowance.
     let mut c = case(gated(), a, valued(b, 0.01), 6);
-    c.system.tunnels[0].continuous_opening = Some(Bounds::new(0.05, 1.));
+    c.system.tunnels[0].gate = Some(Gate::between(0.05, 1.));
     let allowance = 1.1e5;
     c.system.reservoirs[0].storage.min = 5e6 - allowance;
     for start in [1., 0.6, 0.05] {
@@ -657,8 +662,7 @@ fn dispatch_passes_through_dry_filling_and_reversing_passages() {
     // Below the sill for good: the passage earns what a shut one earns.
     let dry = c(98., 95., 1e-7, [0., 5.]);
     let mut shut = dry.clone();
-    shut.system.tunnels[0].continuous_opening = None;
-    shut.system.tunnels[0].opening = 0.0.into();
+    shut.system.tunnels[0].gate = Some(Gate::fixed(0.));
     let shut = refine(&shut, 0., 15.).objective;
     for income in incomes(&dry, [false; 2]) {
         close(income, shut, 1e-8);
@@ -750,7 +754,7 @@ fn a_full_passage_is_bounded_like_its_resistance() {
         valued(lake("B", 120., 5e-7), 0.0085),
         12,
     );
-    c.system.tunnels[0].continuous_opening = None;
+    c.system.tunnels[0].gate = None;
     let (s, bound) = solve(&c);
     c.system.tunnels[0] = Tunnel::new("Link", "A", "B", 60., friction(2000.));
     let (submerged, limit) = solve(&c);
@@ -770,9 +774,10 @@ fn the_search_finds_the_best_of_all_gate_plans() {
     ] {
         let (a, b) = (lake("A", a, 2e-6), lake("B", b, 2e-6));
         let mut c = station(gated(), valued(a, value), valued(b, 0.005), 4);
-        c.system.tunnels[0].continuous_opening = None;
-        c.system.tunnels[0].gate_positions = vec![0., 0.4, 1.];
-        c.system.tunnels[0].gate_adjustment_cost = 3.;
+        let mut gate = Gate::positions([0., 0.4, 1.]);
+        gate.history = History::steps(vec![-1., 0.], vec![1.]);
+        gate.adjustment_cost = 3.;
+        c.system.tunnels[0].gate = Some(gate);
         c.system.units[0].flow = Bounds::new(20., 20.001);
         crate::free_units(&mut c);
         crate::prescribe(&mut c, "Unit", vec![true; 4]);
@@ -875,8 +880,7 @@ fn valued_station(passage: Passage, a: f64, b: f64) -> ScheduleCase {
 fn inflow_values_follow_the_water_through_a_passage() {
     let fixed = |level: f64, opening: f64| {
         let mut c = valued_station(gated(), level, level - 2.);
-        c.system.tunnels[0].continuous_opening = None;
-        c.system.tunnels[0].opening = opening.into();
+        c.system.tunnels[0].gate = Some(Gate::fixed(opening));
         c
     };
     check_inflow_values(&fixed(103., 0.3));
@@ -907,6 +911,7 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
     c.system.rivers.push(River {
         passage: None,
         minimum_flow: 0.,
+        gate: None,
         switching: Default::default(),
         name: "Reach".into(),
         source: "Outfall".into(),
@@ -916,7 +921,6 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
         allocation: 1.,
         inflow: 0.0.into(),
         water_value: 0.,
-        gate: Bounds::new(0., 1.),
         history: Default::default(),
     });
     let s = replay(&mut c, &[1.; 3]);

@@ -42,6 +42,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
         head_guess: None,
         commitment: vec![vec![false]],
         unit_flow: vec![vec![0.]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     };
@@ -153,6 +154,7 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
         head_guess: None,
         commitment: vec![vec![true]],
         unit_flow: vec![vec![5.]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.]],
     };
@@ -238,6 +240,7 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
             head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![10.]],
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: vec![],
         })
@@ -410,6 +413,7 @@ fn parallel_penstocks_enclose_the_analytic_optimum() {
             head_guess: None,
             commitment: vec![vec![true]; 2],
             unit_flow: vec![vec![4.], vec![8.]],
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: vec![vec![1.]; 3],
         })
@@ -495,6 +499,7 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
             head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![10.]],
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: vec![vec![1.]; 2],
         })
@@ -541,6 +546,7 @@ fn stored_energy_bounds_partial_load_over_unequal_steps() {
             head_guess: None,
             commitment: vec![vec![true; 2]],
             unit_flow: vec![vec![5.; 2]],
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: vec![],
         })
@@ -751,6 +757,7 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
             head_guess: None,
             commitment: vec![vec![false], vec![true]],
             unit_flow: vec![vec![0.], vec![5.]],
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: vec![],
         })
@@ -802,7 +809,7 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
     let pipe = |name, source| {
         serde_json::json!({
             "name": name, "source": source, "target": "Intake",
-            "capacity": 60., "loss_factor": 0.0028, "opening": 1.
+            "capacity": 60., "loss_factor": 0.0028
         })
     };
     let unit = |name| {
@@ -885,7 +892,7 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
             }],
             "tunnels": [{
                 "name": "Tunnel", "source": "Lake", "target": "Intake",
-                "capacity": 60., "loss_factor": 0.0072, "opening": 1.
+                "capacity": 60., "loss_factor": 0.0072
             }],
             "junctions": [{ "name": "Intake", "head": { "min": 0., "max": 300. } }],
             "boundaries": [{ "name": "Sea", "head": 0.2 }],
@@ -940,7 +947,6 @@ fn the_size_of_a_bypass_that_no_good_schedule_uses_does_not_loosen_the_bound() {
                 "rivers": [{
                     "name": "Bypass", "source": "Lake", "target": "Sea",
                     "capacity": capacity,
-                    "gate": { "min": 0., "max": 1. },
                     "transport": { "kind": "fixed", "delay": 0. }
                 }]
             }
@@ -982,7 +988,7 @@ fn joined_case(
     let tunnel = |&(name, _): &(&str, f64)| {
         serde_json::json!({
             "name": format!("{name} tunnel"), "source": name, "target": "Intake",
-            "capacity": 60., "loss_factor": 0.01, "opening": 1.
+            "capacity": 60., "loss_factor": 0.01
         })
     };
     let unit = |&(name, least, most, power): &(&str, f64, f64, f64)| {
@@ -1079,6 +1085,7 @@ fn a_better_plan_may_need_finer_steps_than_the_known_one() {
         head_guess: None,
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };

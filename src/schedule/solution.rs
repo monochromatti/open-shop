@@ -29,7 +29,8 @@ pub struct Schedule {
     pub gate_adjustment_cost: f64,
     /// River by hydraulic cell. Withdrawal excludes local river inflow/outfalls.
     pub river_withdrawal: Vec<Vec<f64>>,
-    /// Reservoir outlet gate fraction, river by hydraulic cell; zero for river junctions.
+    /// Opening of the gate through which each river leaves its reservoir, by
+    /// hydraulic cell; 1 without a gate.
     pub river_opening: Vec<Vec<f64>>,
     pub river_release: Vec<Vec<f64>>,
     /// Downstream arrival volume, m³, by reach and receiving time cell.
@@ -164,7 +165,14 @@ pub struct Controls {
     pub reserve_capacity: Option<crate::ReserveCapacity>,
     pub commitment: Vec<Vec<bool>>,
     pub unit_flow: Vec<Vec<f64>>,
+    /// Withdrawal from the source reservoir, m³/s. It is a command for a river
+    /// without a passage. Otherwise the entry has no effect: the level and the
+    /// opening determine what flows through a passage, and a river that starts
+    /// at a river junction withdraws nothing.
+    pub river_withdrawal: Vec<Vec<f64>>,
+    /// Opening of the gate of each river, 1 without a gate.
     pub river_opening: Vec<Vec<f64>>,
+    /// Opening of the gate of each tunnel, 1 without a gate.
     pub tunnel_opening: Vec<Vec<f64>>,
 }
 
@@ -226,6 +234,16 @@ impl Schedule {
                 .enumerate()
                 .map(|(g, row)| mesh(self.time.unit_flow(g))?.mean_row(row, 0.))
                 .collect::<Result<Vec<_>, _>>()?,
+            river_withdrawal: self
+                .river_withdrawal
+                .iter()
+                .enumerate()
+                .map(|(e, row)| {
+                    // Only a passage lets the withdrawal vary within an interval.
+                    let mesh = mesh(self.time.river_withdrawal(e))?;
+                    held(&mesh, row).or_else(|_| mesh.mean_row(row, 0.))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
             river_opening: self
                 .river_opening
                 .iter()
@@ -251,6 +269,7 @@ impl Controls {
             reserve_capacity: self.reserve_capacity.clone(),
             commitment: mesh.hold(&self.commitment)?,
             unit_flow: mesh.hold(&self.unit_flow)?,
+            river_withdrawal: mesh.hold(&self.river_withdrawal)?,
             river_opening: mesh.hold(&self.river_opening)?,
             tunnel_opening: mesh.hold(&self.tunnel_opening)?,
         };
@@ -269,6 +288,7 @@ impl Controls {
             || self.commitment.iter().any(|r| r.len() != nt)
             || [
                 (&self.unit_flow, s.units.len()),
+                (&self.river_withdrawal, s.rivers.len()),
                 (&self.river_opening, s.rivers.len()),
                 (&self.tunnel_opening, s.tunnels.len()),
             ]
@@ -296,13 +316,21 @@ impl Controls {
                 }
             }
         }
-        if self
-            .river_opening
-            .iter()
-            .flatten()
-            .any(|a| !(0. ..=1.).contains(a))
-        {
-            return Err(Error::Input("river gate openings must be in [0,1]".into()));
+        if self.river_withdrawal.iter().flatten().any(|&q| q < 0.) {
+            return Err(Error::Input("withdrawals must be nonnegative".into()));
+        }
+        for (river, row) in s.rivers.iter().zip(&self.river_opening) {
+            let range = if river.gate.is_some() {
+                crate::Bounds::new(0., 1.)
+            } else {
+                crate::Bounds::new(1., 1.)
+            };
+            if !row.iter().all(|&b| range.contains(b)) {
+                return Err(Error::Input(format!(
+                    "{}: the opening of a gate lies in [0,1], and is 1 without a gate",
+                    river.name
+                )));
+            }
         }
         for (e, row) in self.tunnel_opening.iter().enumerate() {
             for (t, a) in row.iter().enumerate() {

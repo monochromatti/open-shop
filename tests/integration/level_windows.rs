@@ -120,6 +120,7 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
     c.system.rivers.push(River {
         passage: None,
         minimum_flow: 0.,
+        gate: None,
         switching: Default::default(),
         name: "Pulse".into(),
         source: "Upstream".into(),
@@ -129,7 +130,6 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
         allocation: 1.,
         inflow: 0.1.into(),
         water_value: 0.,
-        gate: Bounds::new(0., 1.),
         history: openshop::History::steps(vec![-0.5, -0.25, 0.], vec![1., 0.]),
     });
     let s = solve(&c);

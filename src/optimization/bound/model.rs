@@ -87,10 +87,11 @@ impl PreparedProblem<'_> {
             .iter()
             .flatten()
             .all(|t| t.positions.len() == 1)
-            && self.routing.outlets.iter().all(|&r| {
-                self.case().system.rivers[r].passage.is_none()
-                    || operating.river_gate[r].iter().all(|b| b.min == b.max)
-            })
+            && self
+                .routing
+                .outlets
+                .iter()
+                .all(|&r| operating.river_opening[r].iter().all(|b| b.min == b.max))
     }
 
     /// A water-plan search on a restricted control partition, not an objective

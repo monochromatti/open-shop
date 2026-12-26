@@ -116,7 +116,8 @@ impl<'m> Gates<'m> {
             let mut positions = Vec::new();
             let mut branches = Vec::new();
             let mut open_row = Vec::new();
-            let mut previous = zero + tunnel.previous_opening();
+            let mut previous = tunnel.previous_opening().map(|b| zero + b);
+            let price = tunnel.movement_cost();
             for (j, interval) in intervals.iter().enumerate() {
                 let choice = interval.positions.len() > 1;
                 let lower = if topology.tunnel_outfalls[e].is_some() {
@@ -134,7 +135,7 @@ impl<'m> Gates<'m> {
                     if gate.opening > 0. {
                         open = open + weight;
                     }
-                    if gate.continuous() && tunnel.gate_adjustment_cost > 0. {
+                    if gate.continuous() && price > 0. {
                         let b = column(Bounds::new(gate.range.min.min(0.), gate.range.max))?;
                         constraint!(model, b >= weight * gate.range.min);
                         constraint!(model, b <= weight * gate.range.max);
@@ -155,13 +156,13 @@ impl<'m> Gates<'m> {
                 if choice {
                     constraint!(model, total == 1.);
                 }
-                if tunnel.gate_adjustment_cost > 0. {
+                if let Some(previous) = previous.filter(|_| price > 0.) {
                     let movement = column(Bounds::new(0., 1.))?;
                     constraint!(model, movement >= opening - previous);
                     constraint!(model, movement >= previous - opening);
-                    result.cost = result.cost + movement * tunnel.gate_adjustment_cost;
+                    result.cost = result.cost + movement * price;
                 }
-                previous = opening;
+                previous = Some(opening);
                 choices.retain(|(_, gate, _)| gate.opening > 0.);
                 for t in mesh.cells[j].clone() {
                     let discharge = master.tunnel[[e, t]];

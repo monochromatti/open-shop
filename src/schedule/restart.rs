@@ -160,18 +160,18 @@ impl PreparedProblem<'_> {
         }
 
         for (e, tunnel) in next.system.tunnels.iter_mut().enumerate() {
-            if tunnel.opening_history.is_empty() {
-                let before = original.grid[0] - original.previous_hours();
-                let opening = tunnel.opening.values()[0];
-                tunnel
-                    .opening_history
-                    .hold(before, original.grid[0], opening);
-            }
-            for (w, &opening) in executed().zip(&controls.tunnel_opening[e]) {
-                tunnel.opening_history.hold(w[0], w[1], opening);
+            if let Some(gate) = &mut tunnel.gate {
+                for (w, &opening) in executed().zip(&controls.tunnel_opening[e]) {
+                    gate.history.hold(w[0], w[1], opening);
+                }
             }
         }
         for (r, river) in next.system.rivers.iter_mut().enumerate() {
+            if let Some(gate) = &mut river.gate {
+                for (w, &opening) in executed().zip(&controls.river_opening[r]) {
+                    gate.history.hold(w[0], w[1], opening);
+                }
+            }
             problem
                 .routing
                 .record_release_history(r, time, &columns, river)?;

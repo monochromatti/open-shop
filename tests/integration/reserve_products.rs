@@ -161,6 +161,7 @@ fn prescribed(up: [[f64; 2]; 4], down: [[f64; 2]; 4]) -> Controls {
         head_guess: None,
         commitment: vec![vec![true], vec![true]],
         unit_flow: vec![vec![8.], vec![8.]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     }

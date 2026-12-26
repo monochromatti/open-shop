@@ -179,15 +179,14 @@ fn scheduled_gate_closure_disconnects_heads() {
         target: "Sea".into(),
         capacity: 50.,
         loss_factor: 1.,
-        opening: 1.0.into(),
+        gate: None,
         discharge_river: None,
-        gate_positions: vec![],
-        continuous_opening: None,
-        opening_history: Default::default(),
-        gate_adjustment_cost: 0.,
         passage: None,
     });
-    c.system.tunnels[0].opening = Series::steps(vec![0., 1.], vec![0.25, 0.]);
+    c.system.tunnels[0].gate = Some(Gate::positions([0., 0.25]));
+    let course = Series::steps(vec![0., 1.], vec![0.25, 0.]);
+    c.limits
+        .push(Limit::new("Opening", Quantity::opening("Gate")).equal(course));
     let result = solve(&c);
     assert!((result.tunnel_flow[0][0] - 5.).abs() < 1e-6);
     assert_eq!(result.tunnel_flow[0][1], 0.);
@@ -201,8 +200,8 @@ fn river_inflows_follow_their_original_release_intervals() {
     c.system.rivers.push(River {
         passage: None,
         minimum_flow: 0.,
+        gate: None,
         switching: Default::default(),
-        gate: Bounds::new(0., 1.),
         name: "River".into(),
         source: "Natural".into(),
         target: "Sea".into(),

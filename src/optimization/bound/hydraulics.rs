@@ -8,8 +8,8 @@
 //!   efficiency     η = on · η(q, h),  η ≥ η_min · on
 //!   power          P = 0.00981 h q η η_e(P)   (pump: P η η_m = 0.00981 h q)
 //!   reserve        the same laws at activated flows q ± Δq
-//!   outlet         R = α (c − inflow), or the rating R(h, α) of a passage that
-//!                  consists of one, else R(h, α_min) ≤ R ≤ R(h, α_max);
+//!   outlet         R = R(h, α) for a passage that is a rating,
+//!                  else R(h, α_min) ≤ R ≤ R(h, α_max);
 //!                  transfers and operating limits on heads
 //! ```
 //!
@@ -282,7 +282,8 @@ impl<'m> Network<'_, 'm> {
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
             let (a, b) = problem.data.topology.tunnel_nodes[e];
             let tunnel = &case.system.tunnels[e];
-            let mut previous = self.zero + tunnel.previous_opening();
+            let mut previous = tunnel.previous_opening().map(|b| self.zero + b);
+            let price = tunnel.movement_cost();
             // A continuous open range has position b and resistance r with
             // the exact link L / b = r.
             let gate_law = |gate: &crate::operation::data::TunnelPosition| -> Result<(Expr<'m>, Expr<'m>), Error> {
@@ -324,10 +325,10 @@ impl<'m> Network<'_, 'm> {
                         }
                     }
                 }
-                if tunnel.gate_adjustment_cost > 0. {
-                    cost = cost + (opening - previous).abs() * tunnel.gate_adjustment_cost;
+                if let Some(previous) = previous.filter(|_| price > 0.) {
+                    cost = cost + (opening - previous).abs() * price;
                 }
-                previous = opening;
+                previous = Some(opening);
                 let scale = interval.capacity.max(1.);
                 for t in mesh.cells[j].clone() {
                     let q = self.tunnel[e][t] / scale;
@@ -701,6 +702,10 @@ impl<'m> Network<'_, 'm> {
         let outlets = &problem.routing.outlets;
         variable!(model, outlet_gate[k in 0..outlets.len(),j in 0..problem.case().intervals()]);
         for (k, &r) in outlets.iter().enumerate() {
+            // The master holds a commanded withdrawal within its range.
+            let Some(passage) = &problem.data.topology.river_passages[r] else {
+                continue;
+            };
             let river = &s.rivers[r];
             let source = s
                 .reservoirs
@@ -708,7 +713,7 @@ impl<'m> Network<'_, 'm> {
                 .position(|v| v.name == river.source)
                 .unwrap();
             for j in 0..problem.case().intervals() {
-                let gate = problem.data.operating.river_gate[r][j];
+                let gate = problem.data.operating.river_opening[r][j];
                 model.set_bounds(outlet_gate[[k, j]], gate.min, gate.max)?;
             }
             let storage = s.reservoirs[source].storage;
@@ -719,37 +724,24 @@ impl<'m> Network<'_, 'm> {
                 let gate = outlet_gate[[k, j]];
                 let h = head[source][t];
                 let domain = problem.node_head_bounds(source, j);
-                let discharge: Expr<'_> = match &problem.data.topology.river_passages[r] {
-                    None => {
-                        let net = problem.data.operating.river_capacity[r][j]
-                            - problem.data.operating.river_inflow[r][j];
-                        (gate * net).into()
-                    }
-                    Some(passage) => {
-                        let Some(rating) = passage.rating() else {
-                            let q = self.withdrawal[k][t] / river.capacity.max(1.);
-                            let opening = problem.data.operating.river_gate[r][j];
-                            let mut limit = |opening: f64, i: usize| {
-                                let tables = tables.entry(opening.to_bits()).or_insert_with(|| {
-                                    curves::outfall_tables(passage, opening, reachable)
-                                });
-                                curves::table(h, domain, &tables[i], self.zero)
-                                    / river.capacity.max(1.)
-                            };
-                            let (below, above) = (limit(opening.min, 0), limit(opening.max, 1));
-                            constraint!(model, q - below >= 0.);
-                            constraint!(model, q - above <= 0.);
-                            continue;
-                        };
-                        let opening = problem.data.operating.river_gate[r][j];
-                        curves::interpolate_columns(
-                            self.zero + gate,
-                            opening,
-                            rating.levels(),
-                            |c| curves::table(h, domain, &rating.curves()[c], self.zero),
-                        )
-                    }
+                let opening = problem.data.operating.river_opening[r][j];
+                let Some(rating) = passage.rating() else {
+                    let q = self.withdrawal[k][t] / river.capacity.max(1.);
+                    let mut limit = |opening: f64, i: usize| {
+                        let tables = tables
+                            .entry(opening.to_bits())
+                            .or_insert_with(|| curves::outfall_tables(passage, opening, reachable));
+                        curves::table(h, domain, &tables[i], self.zero) / river.capacity.max(1.)
+                    };
+                    let (below, above) = (limit(opening.min, 0), limit(opening.max, 1));
+                    constraint!(model, q - below >= 0.);
+                    constraint!(model, q - above <= 0.);
+                    continue;
                 };
+                let discharge =
+                    curves::interpolate_columns(self.zero + gate, opening, rating.levels(), |c| {
+                        curves::table(h, domain, &rating.curves()[c], self.zero)
+                    });
                 equation(
                     model,
                     (self.withdrawal[k][t] - discharge) / river.capacity.max(1.),

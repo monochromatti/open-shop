@@ -53,6 +53,7 @@ fn prescribed_controls_reconstruct_pressure_loops_energy_and_reversed_flows() {
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
@@ -99,6 +100,7 @@ fn prescribed_head_tunnel_checks_peak_discharge_between_mean_steps() {
         head_guess: None,
         commitment: vec![],
         unit_flow: vec![],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.]],
     };
@@ -124,6 +126,7 @@ fn reconstruction_reports_overdraw_instead_of_clipping_storage() {
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
@@ -145,6 +148,7 @@ fn inconsistent_injection_at_a_disconnected_junction_cannot_be_hidden_by_a_press
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![1.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     };
@@ -202,6 +206,7 @@ fn invalid_axes_and_off_unit_flows_are_rejected_before_reconstruction() {
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
@@ -227,6 +232,7 @@ fn average_power_below_a_limit_does_not_hide_an_initial_power_peak() {
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![10.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
@@ -331,6 +337,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
         head_guess: None,
         commitment: vec![vec![true]],
         unit_flow: vec![vec![10.]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     };
@@ -429,6 +436,7 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
         head_guess: None,
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![10.], vec![20.]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     };
@@ -474,6 +482,7 @@ fn floating_pressure_reference_respects_absolute_bounds_without_changing_flow() 
         head_guess: None,
         commitment: vec![],
         unit_flow: vec![],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]],
     };
@@ -533,6 +542,7 @@ fn outlet_floor_case() -> (ScheduleCase, Controls) {
         head_guess: None,
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![10.], vec![20.]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     };
@@ -652,6 +662,7 @@ fn reconstruction_checks_prescribed_commitment_in_addition_to_water_and_pressure
         head_guess: None,
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
@@ -726,6 +737,7 @@ fn zero_efficiency_cannot_hide_uphill_transfer_through_a_generating_unit() {
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![20.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     };
@@ -746,6 +758,7 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![2.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
@@ -787,6 +800,7 @@ fn continuous_refinement_cannot_remove_a_commitment_time_restriction() {
         head_guess: None,
         commitment: vec![vec![true, false]],
         unit_flow: vec![vec![5., 0.]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
@@ -813,6 +827,7 @@ fn continuous_refinement_restores_infeasible_flows_before_improving_revenue() {
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![40.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
@@ -911,6 +926,7 @@ fn specified_intermediate_pressure_is_retained_when_series_discharge_does_not_de
             head_guess: None,
             commitment: vec![vec![true]; 2],
             unit_flow: vec![vec![20.]; 2],
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: vec![],
         };
@@ -936,6 +952,7 @@ fn pressure_guesses_select_a_free_allocation_without_overriding_fixed_heads() {
         }),
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![20.]; 2],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     };
@@ -959,6 +976,7 @@ fn an_incorrect_pressure_guess_cannot_replace_an_anchored_tunnel_pressure_equati
         }),
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
@@ -1002,6 +1020,7 @@ fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
     };
@@ -1017,6 +1036,7 @@ fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
         head_guess: None,
         commitment: vec![vec![true; 4]],
         unit_flow: vec![vec![30.; 4]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![1.; 4]; 2],
     };
@@ -1075,6 +1095,7 @@ fn head_starting_profiles_use_time_window_means_on_different_partitions() {
         }),
         commitment: vec![vec![true; 2]; 2],
         unit_flow: vec![vec![20.; 2]; 2],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     };
@@ -1092,7 +1113,7 @@ fn head_starting_profiles_use_time_window_means_on_different_partitions() {
 fn ideal_intake() -> ScheduleCase {
     let mut c = pressure_loop();
     let mut link = Tunnel::new("Link", "Lake", "Intake", 15., 0.);
-    link.gate_positions = vec![0., 1.];
+    link.gate = Some(Gate::positions([0., 1.]));
     c.system.tunnels = vec![link];
     c.system.reservoirs[0].level = StorageCurve::Polynomial {
         reference_volume: 0.,
@@ -1139,6 +1160,7 @@ fn a_shut_ideal_link_carries_no_flow_and_does_not_tie_heads() {
         head_guess: None,
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![vec![0.; 2]],
     };
@@ -1166,11 +1188,11 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
     c.system.rivers.push(River {
         passage: None,
         minimum_flow: 0.,
+        gate: None,
         switching: Default::default(),
         name: "Spill".into(),
         source: "Outfall".into(),
         target: "Sea".into(),
-        gate: Bounds::new(0., 1.),
         capacity: 20.,
         transport: RiverTransport::Fixed { delay: 0. },
         allocation: 1.,

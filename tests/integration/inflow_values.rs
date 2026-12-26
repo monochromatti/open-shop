@@ -220,7 +220,6 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
     // The orifice approaches equilibrium at 800 m³. Its changing discharge
     // requires smaller steps upstream than in the receiving reservoir.
     let river = &mut case.system.rivers[0];
-    river.gate = Bounds::new(1., 1.);
     river.passage = Some(Passage::new(vec![Element::reach_with_loss(
         89.98,
         Section::rectangle(1., 1e-3).unwrap(),
@@ -263,7 +262,6 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
 fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     let mut case = delayed_lake(500.);
     let river = &mut case.system.rivers[0];
-    river.gate = Bounds::new(1., 1.);
     river.passage = Some(Passage::new(vec![Element::reach_with_loss(
         89.98,
         Section::rectangle(1., 1e-3).unwrap(),
@@ -275,7 +273,6 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     spill.target = case.system.boundaries[0].name.clone();
     spill.capacity = 100.;
     spill.water_value = 0.;
-    spill.gate = Bounds::new(0., 1.);
     spill.passage = None;
     spill.transport = serde_json::from_value(json!({"kind":"fixed","delay":0.0})).unwrap();
     case.system.rivers.push(spill);
@@ -380,7 +377,6 @@ fn full_reservoir_at_spill_crest_cannot_generate_from_negative_spill() {
     case.terminal_values.clear();
     case.system.reservoirs[0].water_value = 0.05;
     let river = &mut case.system.rivers[0];
-    river.gate = Bounds::new(1., 1.);
     let crest = TableCurve::new(vec![90., 110., 111.], vec![0., 0., 50.]).unwrap();
     river.passage = Some(Passage::new(vec![Element::rating(crest)]));
 
@@ -394,7 +390,9 @@ fn turbine_knot() -> (ScheduleCase, Controls) {
     let mut case = lake(100_000., &[5.], &[100.]);
     case.terminal_values.clear();
     case.system.reservoirs[0].water_value = 0.05;
-    case.system.rivers[0].gate = Bounds::new(0., 0.);
+    let name = case.system.rivers[0].name.clone();
+    case.limits
+        .push(Limit::new("No release", Quantity::flow(name)).equal(0.));
     let curve = TableCurve::new(vec![0., 5., 10.], vec![0.8, 0.9, 0.9]).unwrap();
     case.system.units[0].efficiency = Efficiency::Table(
         TurbineTable::new(
@@ -486,12 +484,15 @@ fn pricing_checks_balance_at_the_replayed_storage() {
     case.terminal_values.clear();
     case.system.reservoirs[0].water_value = 0.05;
     crate::prescribe(&mut case, "G", vec![false]);
-    case.system.rivers[0].gate = Bounds::new(0., 0.);
+    let name = case.system.rivers[0].name.clone();
+    case.limits
+        .push(Limit::new("No release", Quantity::flow(name)).equal(0.));
     let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
         commitment: vec![vec![false]],
         unit_flow: vec![vec![0.]],
-        river_opening: vec![vec![0.]],
+        river_withdrawal: vec![vec![0.]],
+        river_opening: vec![vec![1.]],
         tunnel_opening: vec![],
         reserve_capacity: None,
         head_guess: None,

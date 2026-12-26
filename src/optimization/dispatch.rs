@@ -10,7 +10,8 @@
 //! Variables (stored scaled; per-object scale = capacity; heads in m)
 //!   V[r,t] ∈ [0,1]  storage fraction at node vertices
 //!   q[g,j]          discharge, held over j; fixed-speed pumps per step
-//!   Q[e,t]          tunnel flow          R[k,t]  outlet withdrawal
+//!   Q[e,t]          tunnel flow          R[k,·]  outlet withdrawal, held over j
+//!                                                without a passage
 //!   α[k,j] ∈ [0,1]  outlet gate opening  F[f]    routed transfer
 //!   H[n,t]          junction head        h̄[r,t]  mean reservoir level
 //!   h[g,t]          net machine head     P[g,·]  electrical power
@@ -25,7 +26,7 @@
 //!   storage path     V_min ≤ interior transport-knot storage ≤ V_max
 //!   junction         Σ incident flows = 0
 //!   mean level       h̄ = mean level over the storage path           (law)
-//!   outlet           R = α (C − I), or R(h, α) through a passage     (law)
+//!   outlet           R = R(h, α) through a passage                   (law)
 //!   level range      floor ≤ mean level ≤ floor + Δ                 (law)
 //!   tunnel           Δh = r Q |Q|                                   (law)
 //!   machine head     h = upstream − N(downstream, Σ q) − k q²       (law)
@@ -84,6 +85,7 @@ struct Variables<'m> {
     tunnel: Vec<Vec<Var<'m>>>,
     junction_head: Vec<Vec<Var<'m>>>,
     withdrawal: Vec<Vec<Var<'m>>>,
+    /// Gates of the outlets that have a passage.
     opening: Vec<Vec<Var<'m>>>,
     /// Open position of a continuous tunnel gate, per control interval, when
     /// the selected state is the continuous open range.
@@ -318,22 +320,32 @@ impl<'m> Variables<'m> {
             .map(|j| layout.node(nr + j).dt.len())
             .collect();
         variable!(m,hj_flat[k in 0..nhj.iter().sum::<usize>()]);
+        // A withdrawal through a passage varies with the level, and its gate is
+        // held. Otherwise the withdrawal itself is held.
+        let passage = |e: usize| problem.data.topology.river_passages[e].is_some();
+        let interval = |e: usize| &layout.outlet(e).unwrap().interval;
         let nqr: Vec<_> = routing
             .outlets
             .iter()
-            .map(|&e| layout.outlet(e).unwrap().dt.len())
+            .map(|&e| if passage(e) { interval(e).len() } else { nc })
             .collect();
         variable!(m,qr_flat[k in 0..nqr.iter().sum::<usize>()]);
-        variable!(m,0.<=gc[e in 0..routing.outlets.len(),j in 0..nc]<=1.);
-        let opening = routing
+        let nob: Vec<_> = routing
             .outlets
             .iter()
-            .enumerate()
-            .map(|(k, &e)| {
-                let intervals = &layout.outlet(e).unwrap().interval;
-                intervals.iter().map(|&j| gc[[k, j]]).collect()
-            })
+            .map(|&e| if passage(e) { nc } else { 0 })
             .collect();
+        variable!(m,0.<=ob_flat[k in 0..nob.iter().sum::<usize>()]<=1.);
+        let mut withdrawal = rows(&nqr, |k| qr_flat[[k]]);
+        let mut opening = rows(&nob, |k| ob_flat[[k]]);
+        for (k, &e) in routing.outlets.iter().enumerate() {
+            let held = if passage(e) {
+                &mut opening[k]
+            } else {
+                &mut withdrawal[k]
+            };
+            *held = interval(e).iter().map(|&j| held[j]).collect();
+        }
 
         // A straight storage curve or a constant level needs no mean-level unknown.
         let mut curves = Vec::new();
@@ -421,7 +433,7 @@ impl<'m> Variables<'m> {
             flow,
             tunnel: rows(&nqt, |k| qt_flat[[k]]),
             junction_head: rows(&nhj, |k| hj_flat[[k]]),
-            withdrawal: rows(&nqr, |k| qr_flat[[k]]),
+            withdrawal,
             opening,
             gate: vec![],
             mean_level: rows(&nhm, |k| hm_flat[[k]]),
@@ -464,8 +476,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
             let mesh = problem.layout.outlet(e).unwrap();
             for (t, &withdrawal) in self.x.withdrawal[k].iter().enumerate() {
                 let capacity = operating.river_capacity[e][mesh.interval[t]] / scale.river[e];
-                // Total-release bounds below impose capacity. Repeating these
-                // as withdrawal bounds makes closed outlets degenerate.
+                // Total-release bounds below impose capacity. Repeating these as
+                // bounds on flow through a passage makes dry outlets degenerate.
                 let guess = self
                     .start
                     .map_or(0., |p| p.river_withdrawal[e][t] / scale.river[e]);
@@ -896,25 +908,24 @@ impl<'a, 'm> Formulation<'a, 'm> {
             let source = reservoir(&river.source);
             for t in 0..mesh.dt.len() {
                 let j = mesh.interval[t];
-                let (opening, q) = (self.x.opening[k][t], self.x.withdrawal[k][t]);
-                let gate = operating.river_gate[e][j];
-                m.set_bounds(opening, gate.min, gate.max)?;
-                let guess = self
-                    .start
-                    .map_or((gate.min + gate.max) / 2., |p| p.river_opening[e][t]);
-                m.set_initial(opening, guess.clamp(gate.min, gate.max))?;
-                let h = head_at(source, mesh.grid[t]);
-                let withdrawal = q * self.scale.river[e];
+                let q = self.x.withdrawal[k][t];
                 let Some(passage) = &problem.data.topology.river_passages[e] else {
-                    let net = operating.river_capacity[e][j] - operating.river_inflow[e][j];
-                    constraint!(m, withdrawal - opening * net == 0.);
+                    let greatest = operating.greatest_withdrawal(e, j);
+                    m.set_bounds(q, 0., greatest / self.scale.river[e])?;
                     continue;
                 };
+                let (opening, range) = (self.x.opening[k][t], operating.river_opening[e][j]);
+                m.set_bounds(opening, range.min, range.max)?;
+                let guess = self
+                    .start
+                    .map_or((range.min + range.max) / 2., |p| p.river_opening[e][t]);
+                m.set_initial(opening, guess.clamp(range.min, range.max))?;
+                let h = head_at(source, mesh.grid[t]);
                 // The discharge rises with the level. If the highest feasible
                 // level is still dry, the slope above the crest would predict
                 // negative spill as the level falls.
                 let highest = problem.node_head_bounds(source, j).max;
-                if passage.free_discharge(highest, gate.max) == 0. {
+                if passage.free_discharge(highest, range.max) == 0. {
                     m.fix(q, 0.)?;
                     continue;
                 }
@@ -1511,19 +1522,16 @@ impl<'a, 'm> Formulation<'a, 'm> {
     fn gate_adjustment_cost(&self) -> Result<Expr<'m>, Error> {
         let m = self.m;
         let tunnels = &self.problem.case().system.tunnels;
-        let count = tunnels
-            .iter()
-            .filter(|t| t.gate_adjustment_cost > 0.)
-            .count()
-            * self.nc;
+        let count = tunnels.iter().filter(|t| t.movement_cost() > 0.).count() * self.nc;
         variable!(m, gate_change[k in 0..count] >= 0.);
         let mut next = 0;
         let mut cost = self.zero;
         for (e, tunnel) in tunnels.iter().enumerate() {
-            if tunnel.gate_adjustment_cost == 0. {
+            let price = tunnel.movement_cost();
+            if price == 0. {
                 continue;
             }
-            let mut previous: Expr<'m> = self.zero + tunnel.previous_opening();
+            let mut previous: Option<Expr<'m>> = tunnel.previous_opening().map(|b| self.zero + b);
             for (j, interval) in self.problem.data.operating.tunnels[e].iter().enumerate() {
                 let opening: Expr<'m> = match self.x.gate[e][j] {
                     Some(b) => b.into(),
@@ -1533,10 +1541,14 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 };
                 let change = gate_change[[next]];
                 next += 1;
-                constraint!(m, change >= opening - previous);
-                constraint!(m, change >= previous - opening);
-                cost = cost + change * tunnel.gate_adjustment_cost;
-                previous = opening;
+                if let Some(previous) = previous {
+                    constraint!(m, change >= opening - previous);
+                    constraint!(m, change >= previous - opening);
+                    cost = cost + change * price;
+                } else {
+                    m.fix(change, 0.)?;
+                }
+                previous = Some(opening);
             }
         }
         Ok(cost)

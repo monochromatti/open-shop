@@ -257,35 +257,25 @@ pub struct Tunnel {
     /// Forward water destination; target remains the pressure reference.
     #[serde(default)]
     pub discharge_river: Option<String>,
-    /// Gate position in `[0, 1]`. Without a passage the loss factor is
-    /// `loss_factor / opening`. A tunnel without adjustable positions can
-    /// follow a given course.
-    pub opening: crate::Series,
-    #[serde(default)]
-    pub gate_positions: Vec<f64>,
-    /// Continuously adjustable open range `[min, max]` with `min > 0`, chosen
-    /// per control interval and held over hydraulic steps. `gate_positions`
-    /// may then list only `0`, which permits exact closure.
-    #[serde(default)]
-    pub continuous_opening: Option<Bounds>,
-    /// Gate opening before the start. If empty, the gate stood at the first
-    /// value of `opening`.
-    #[serde(default, skip_serializing_if = "History::is_empty")]
-    pub opening_history: History,
-    #[serde(default)]
-    pub gate_adjustment_cost: f64,
+    /// Without a gate the tunnel is fully open. Without a passage a gate
+    /// raises the loss factor to `loss_factor / opening`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<crate::Gate>,
     /// Physical description that replaces `loss_factor`, which must then be
-    /// zero. `opening` moves its gate.
+    /// zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passage: Option<crate::Passage>,
 }
 
 impl Tunnel {
-    /// Opening just before the start.
-    pub(crate) fn previous_opening(&self) -> f64 {
-        self.opening_history
-            .last()
-            .unwrap_or_else(|| self.opening.values()[0])
+    /// Opening just before the start, if it is known.
+    pub(crate) fn previous_opening(&self) -> Option<f64> {
+        self.gate.as_ref()?.history.last()
+    }
+
+    /// Cost of moving the gate from shut to fully open.
+    pub(crate) fn movement_cost(&self) -> f64 {
+        self.gate.as_ref().map_or(0., |gate| gate.adjustment_cost)
     }
 
     pub fn new(
@@ -301,11 +291,7 @@ impl Tunnel {
             target: target.into(),
             capacity,
             loss_factor,
-            opening: 1.0.into(),
-            gate_positions: vec![],
-            continuous_opening: None,
-            opening_history: History::default(),
-            gate_adjustment_cost: 0.,
+            gate: None,
             discharge_river: None,
             passage: None,
         }
@@ -605,12 +591,12 @@ pub struct River {
     /// What water passes on its way from the source reservoir into the reach,
     /// where it falls freely. Its discharge follows from the reservoir level
     /// and the opening of its gate, if it has one. Without a passage the
-    /// release is commanded, as a fraction of the capacity left by `inflow`.
+    /// withdrawal from the reservoir, m³/s, is itself a decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passage: Option<crate::Passage>,
-    /// Range within `[0, 1]` of the gate opening or the commanded fraction.
-    #[serde(default = "gate_range")]
-    pub gate: Bounds,
+    /// Gate of the passage. Without it, the passage is fully open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<crate::Gate>,
     pub name: String,
     pub source: String,
     pub target: String,
@@ -636,10 +622,6 @@ pub struct River {
     /// its way. If empty, no water was released.
     #[serde(default, skip_serializing_if = "History::is_empty")]
     pub history: History,
-}
-
-fn gate_range() -> Bounds {
-    Bounds::new(0., 1.)
 }
 
 fn one() -> f64 {

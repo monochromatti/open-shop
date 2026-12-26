@@ -264,45 +264,17 @@ impl ScheduleCase {
                     tunnel.name
                 )));
             }
-            tunnel
-                .opening_history
-                .validate(&tunnel.name, self.grid[0])?;
-            if !tunnel
-                .gate_positions
-                .iter()
-                .all(|v| v.is_finite() && (0. ..=1.).contains(v))
-                || !tunnel.gate_positions.windows(2).all(|w| w[1] > w[0])
-                || !(0. ..=1.).contains(&tunnel.previous_opening())
-                || !tunnel.gate_adjustment_cost.is_finite()
-                || tunnel.gate_adjustment_cost < 0.
-                || (!tunnel.gate_positions.is_empty()
-                    && tunnel.continuous_opening.is_none()
-                    && (!tunnel
-                        .opening
-                        .values()
-                        .iter()
-                        .all(|b| tunnel.gate_positions.contains(b))
-                        || !tunnel.gate_positions.contains(&tunnel.previous_opening())))
-            {
-                return Err(Error::Input(format!(
-                    "{}: gate positions must be ordered in [0,1], contain initial/static positions, and have a finite nonnegative adjustment cost",
-                    tunnel.name
-                )));
-            }
-            if let Some(range) = tunnel.continuous_opening {
-                let admits = |b: f64| {
-                    (b == 0. && tunnel.gate_positions == [0.]) || (range.min <= b && b <= range.max)
-                };
-                if !(range.min.is_finite() && range.max.is_finite())
-                    || range.min <= 0.
-                    || range.max > 1.
-                    || range.min >= range.max
-                    || !(tunnel.gate_positions.is_empty() || tunnel.gate_positions == [0.])
-                    || !tunnel.opening.values().iter().all(|&b| admits(b))
-                    || !admits(tunnel.previous_opening())
+            if let Some(gate) = &tunnel.gate {
+                gate.validate(&tunnel.name, self.grid[0])?;
+                // Shut is a state without a pressure law, not the end of a range.
+                if gate
+                    .openings
+                    .iter()
+                    .map(|o| o.range())
+                    .any(|r| r.min == 0. && r.max > 0.)
                 {
                     return Err(Error::Input(format!(
-                        "{}: a continuous gate needs 0 < min < max <= 1, at most the closed position 0 listed, and static/initial openings it admits",
+                        "{}: list the shut gate, 0, apart from a range that starts above 0",
                         tunnel.name
                     )));
                 }
@@ -417,7 +389,7 @@ impl ScheduleCase {
             river_passages: s
                 .rivers
                 .iter()
-                .map(|r| r.outfall(s))
+                .map(|r| r.outfall(s, self.grid[0]))
                 .collect::<Result<_, _>>()?,
             tunnel_incidence,
             unit_outfalls,
@@ -427,23 +399,35 @@ impl ScheduleCase {
 }
 
 impl super::River {
+    /// Openings of the gate, which is fully open if there is none.
+    pub(crate) fn opening_range(&self) -> Bounds {
+        self.gate
+            .as_ref()
+            .map_or(Bounds::new(1., 1.), |gate| gate.openings[0].range())
+    }
+
     /// The passage through which the source reservoir releases into this reach.
     fn outfall(
         &self,
         system: &super::HydroSystem,
+        start: f64,
     ) -> Result<Option<std::sync::Arc<PreparedPassage>>, Error> {
         let bad = |message: &str| Error::Input(format!("{}: {message}", self.name));
-        self.gate.validate(&self.name)?;
-        if self.gate.min < 0. || self.gate.max > 1. {
-            return Err(bad("river gate bounds must lie in [0,1]"));
+        if let Some(gate) = &self.gate {
+            gate.validate(&self.name, start)?;
+            if !self.passage.as_ref().is_some_and(crate::Passage::has_gate) {
+                return Err(bad("only a passage with a movable element has a gate"));
+            }
+            if gate.openings.len() != 1 || gate.adjustment_cost != 0. {
+                return Err(bad(
+                    "the gate of a river needs one opening or one range, without a cost",
+                ));
+            }
         }
         let source = system.reservoirs.iter().find(|r| r.name == self.source);
         let Some(source) = source else {
             if self.passage.is_some() {
                 return Err(bad("a passage into a river needs a reservoir as source"));
-            }
-            if self.gate != Bounds::new(0., 1.) {
-                return Err(bad("river junctions have no independent gates"));
             }
             return Ok(None);
         };
@@ -453,17 +437,8 @@ impl super::River {
         passage
             .validate()
             .and_then(|()| passage.validate_outfall())
-            .and_then(|()| {
-                if passage.has_gate() {
-                    passage.validate_openings(self.gate)
-                } else {
-                    passage.validate_openings(Bounds::new(1., 1.))
-                }
-            })
+            .and_then(|()| passage.validate_openings(self.opening_range()))
             .map_err(bad)?;
-        if !passage.has_gate() && self.gate.max < 1. {
-            return Err(bad("a passage without a gate cannot be closed"));
-        }
         let level = |v: f64| source.level.trial_level(v);
         if let Some(range) = passage.rated_levels()
             && !(range.contains(level(source.storage.min))

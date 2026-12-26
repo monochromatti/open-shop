@@ -806,8 +806,8 @@ mod tests {
                 source: "Lake".into(),
                 target: "Sea".into(),
                 capacity: 10.,
-                gate: Bounds::new(0., 0.),
                 minimum_flow: 0.,
+                gate: None,
                 switching: Default::default(),
                 transport: RiverTransport::Distributed {
                     curves: vec![
@@ -830,7 +830,8 @@ mod tests {
             head_guess: None,
             commitment: vec![],
             unit_flow: vec![],
-            river_opening: vec![vec![0.]],
+            river_withdrawal: vec![vec![0.]],
+            river_opening: vec![vec![1.]],
             tunnel_opening: vec![],
         };
         let schedule = problem.reconstruct(&controls).unwrap();
@@ -872,6 +873,7 @@ mod tests {
             head_guess: None,
             commitment: vec![],
             unit_flow: vec![],
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: vec![],
         };

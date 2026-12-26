@@ -31,6 +31,8 @@ pub(crate) struct GateInterlocks {
     waits: Vec<ClosurePeriods>,
     closing_tunnels: Vec<usize>,
     closing_index: Vec<Option<usize>>,
+    /// Open before the start. An unknown opening counts as shut, so that no
+    /// closure is assumed at the start.
     initial_open: Vec<bool>,
 }
 impl GateInterlocks {
@@ -47,7 +49,11 @@ impl GateInterlocks {
         data.initial_open = s
             .tunnels
             .iter()
-            .map(|e| e.previous_opening() > 0.)
+            .map(|e| {
+                e.gate
+                    .as_ref()
+                    .is_none_or(|gate| gate.history.last().is_some_and(|b| b > 0.))
+            })
             .collect();
         for limit in limits {
             if let Measured::OpenGates(tunnels) = &limit.measured {
@@ -123,7 +129,8 @@ impl GateInterlocks {
                 // Gates that closed before the start and still hold the plants.
                 let pending: Vec<f64> = members
                     .iter()
-                    .flat_map(|&e| s.tunnels[e].opening_history.stops())
+                    .filter_map(|&e| s.tunnels[e].gate.as_ref())
+                    .flat_map(|gate| gate.history.stops())
                     .filter(|closed| closed + wait.hours > start)
                     .collect();
                 let first = pending.iter().copied().fold(start, f64::min);

@@ -143,6 +143,7 @@ fn a_transfer_changes_stored_value_by_the_difference_of_water_values() {
                 reserve_capacity: None,
                 commitment: vec![vec![q > 0.; 24], vec![false; 24]],
                 unit_flow: vec![vec![q; 24], vec![0.; 24]],
+                river_withdrawal: vec![],
                 river_opening: vec![],
                 tunnel_opening: vec![],
             })
@@ -169,7 +170,8 @@ fn a_delayed_release_splits_into_arrivals_and_transit_inventory() {
             reserve_capacity: None,
             commitment: vec![vec![false; 24]],
             unit_flow: vec![vec![0.; 24]],
-            river_opening: vec![vec![0.4; 24]],
+            river_withdrawal: vec![vec![10.; 24]],
+            river_opening: vec![vec![1.; 24]],
             tunnel_opening: vec![],
         })
         .unwrap();

@@ -68,6 +68,7 @@ fn reconstruct(c: &ScheduleCase, flows: [f64; 2]) -> Schedule {
         reserve_capacity: None,
         commitment: vec![vec![true]; 2],
         unit_flow: flows.iter().map(|&q| vec![q]).collect(),
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     };

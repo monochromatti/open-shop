@@ -50,6 +50,7 @@ fn controls() -> Controls {
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![5., 15.]],
+        river_withdrawal: vec![],
         river_opening: vec![],
         tunnel_opening: vec![],
     }

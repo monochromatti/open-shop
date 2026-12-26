@@ -222,6 +222,7 @@ fn efficiency_bounds_exclude_nonphysical_extrapolated_points_without_rejecting_t
             head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![5.]],
+            river_withdrawal: vec![],
             river_opening: vec![],
             tunnel_opening: vec![],
         })
