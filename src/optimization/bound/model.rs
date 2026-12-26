@@ -68,7 +68,7 @@ fn solver_options(
 
 impl PreparedProblem<'_> {
     /// Currency per unit of the objective in the models here.
-    fn income_unit(&self) -> f64 {
+    pub(super) fn income_unit(&self) -> f64 {
         let unit = commitment::income_unit(self.case());
         if unit > 0. { unit } else { 1. }
     }

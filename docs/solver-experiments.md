@@ -76,6 +76,45 @@ and closed most of the gap. In the March week it raised income from 1,616,944
 to 1,669,008. The September and May weeks lost about 0.1%, because their
 rounded plans are already good and the improvement takes time from dispatch.
 
+### What the remaining gaps consist of
+
+`objective_bound` with the scope `ScheduleUnitCommitment` keeps the on/off plan of
+the best schedule. The gap that remains comes from the simplified physics of the
+bound or from flows that dispatch did not improve. No search over plans can
+close it. The bound had 40 seconds, and 25 in March.
+
+| Tokke–Vinje case | Allowance (s) | Gap | Gap with the plan kept | Difference |
+| --- | ---: | ---: | ---: | ---: |
+| 15 April 2020, 7 days | 100 | 5.0% | 1.8% | 3.2% |
+| 15 March 2024, 7 days | 100 | 6.4% | 3.8% | 2.6% |
+| 15 April 2021, 7 days | 45 | 6.4% | 2.3% | 4.1% |
+| 15 January 2024, 2 days | 30 | 3.2% | 2.0% | 1.2% |
+| 1 September 2024, 7 days | 45 | 0.8% | 0.4% | 0.4% |
+
+The difference is the most that better plans and branching could close together.
+
+In March, most of the gap with the plan kept comes from water that the bound
+sends uphill through an open tunnel, from Totak to the higher Våmarvatn. This
+raises the head of the Vinje plant. The bound used to limit such flow to zero or
+more, although the water must run back. Requiring the return flow reduced the gap
+of that week from 7.2% to 6.4%, and with the plan kept from 5.1% to 3.8%. The
+other weeks changed by 0.2 percentage points or less. About 33 of the 39 million
+m³ of uphill flow remain, because the levels can range over several metres and
+the lines above the flow law are loose over such a range. Narrower ranges of
+volume, from the rule that a tunnel cannot lift a lake above its supplier,
+changed no bound and were not kept.
+
+The tree search does nothing on the week-long cases. For April 2020 its first
+linear program, with 47,000 columns and 138,000 rows, took 184 seconds and
+85,000 simplex iterations. After 464 seconds it was still at the first node and
+the bound had not changed. The interior-point solver needs 2–7 seconds for such a
+program, but cannot start from the solution of a neighbouring node.
+
+An experiment took the tunnel and unit laws again near the dispatched trajectory
+of an improved plan, improved it once more, and repeated this while income rose.
+With 120–135 seconds, the income of the April 2020, April 2021, March and
+September weeks was the same as without it. It was not kept.
+
 The sections below were measured before these inputs changed. Their
 Tokke–Vinje cases have the previous inflow scaling, and their two cascades are
 the present `small-forebay` cases. The files of the other four synthetic cases

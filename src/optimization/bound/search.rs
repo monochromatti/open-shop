@@ -22,7 +22,7 @@ use super::{
     master::CommandColumns,
     program::Program,
 };
-use crate::numerics::accuracy::{INCOME, LINEAR, PHYSICAL, SHARE, budget};
+use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
 use crate::{Bounds, Error, deadline::Deadline};
 use oximo::{
     ScipOptions, ScipSetting,
@@ -105,18 +105,6 @@ impl State {
     /// Value of the energy a point stores beyond the law of one reservoir.
     fn excess(&self, store: &Store, x: impl Fn(VarId) -> f64) -> f64 {
         (x(store.energy) - store.law(x(store.volume))) * store.price / self.dispatcher.scale
-    }
-
-    /// Replay accepts limits exceeded by `PHYSICAL`, so a verified value can
-    /// pass the bound for exact limits by `INCOME`. A larger excess would
-    /// mean an invalid bound and is left for the caller to report.
-    fn covering(&self, bound: f64) -> f64 {
-        let excess = self.dispatcher.best - bound;
-        if excess > 0. && excess <= INCOME * (1e-3 + bound.abs()) {
-            self.dispatcher.best
-        } else {
-            bound
-        }
     }
 
     /// Add the laws violated at `x`. Returns whether there are any.
@@ -410,7 +398,7 @@ pub(super) fn search(
     };
     let scale = state.dispatcher.scale;
     if deadline.remaining() < 0.01 || upper / scale <= state.target() {
-        return Ok(state.covering(upper / scale) * scale);
+        return Ok(upper);
     }
     let end = Instant::now() + Duration::from_secs_f64(deadline.remaining());
     let state = Rc::new(RefCell::new(state));
@@ -453,7 +441,7 @@ pub(super) fn search(
         .map_err(|e| Error::Solver(e.to_string()))?;
     let state = &mut *state.borrow_mut();
     if deadline.stopped() {
-        return Ok(state.covering(upper / scale) * scale);
+        return Ok(upper);
     }
     state.dispatcher.finish()?;
     let open = match result.best_bound {
@@ -462,5 +450,5 @@ pub(super) fn search(
         _ => f64::INFINITY,
     };
     let tree = open.max(state.removed).max(state.target());
-    Ok(state.covering(tree.min(upper / scale)) * scale)
+    Ok(tree.min(upper / scale) * scale)
 }

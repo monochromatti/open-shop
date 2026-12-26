@@ -3,9 +3,17 @@
 - Improve cold-start and short-budget reliability on large mixed pressure/river
   networks, including small forebays and fixed-speed pumps. Measure time to the
   first verified schedule and the objective at equal wall time.
-- Make the tree search count on week-long watercourses. Its first linear program
-  takes longer than the time limit, and cannot be interrupted when a plan with
-  finer time steps makes the rest of the search unnecessary.
+- With the on/off plan kept, the bound still sends water uphill between two lakes
+  in the March 2024 week (most of 3.8% of its 6.4% gap). The lines above the
+  tunnel law are loose while the levels can range over metres. See
+  `docs/solver-experiments.md`.
+- A tunnel whose open gate would pass more than its capacity must stay closed. The
+  linear master does not see this, because its rows for tunnels with mouths hold
+  for every gate position at once. A small random case with such a gate gets no
+  schedule. Write these rows by gate position.
+- The tree search does not get past its first linear program on week-long
+  watercourses, and cannot be interrupted when a plan with finer time steps makes
+  the rest of the search unnecessary.
 - Investigate conservative piecewise-linear transport of dispersed arrivals
   across successive reaches, avoiding unnecessary averaging.
 - Improve same-grid nonlinear objective bounds, measuring time to a useful

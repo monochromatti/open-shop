@@ -51,7 +51,7 @@ pub(crate) use master::Candidate;
 
 pub(crate) use relaxation::StorageDomains;
 
-use crate::{Error, Schedule};
+use crate::{Error, Schedule, numerics::accuracy::INCOME};
 use serde::{Deserialize, Serialize};
 
 /// A cold search needs a complete set of control decisions. A bound-only
@@ -144,20 +144,25 @@ impl ObjectiveBound {
             && self.transport_substeps == schedule.transport_substeps
     }
 
-    /// Compare `schedule` with the bound of `model`.
+    /// Compare `schedule` with the bound of `model`. Replay accepts limits
+    /// exceeded by `PHYSICAL`, so a verified income can pass the bound for
+    /// exact limits by `INCOME`. A larger excess means an invalid bound.
     pub(crate) fn new(
         model: &crate::PreparedProblem,
         schedule: &Schedule,
         scope: BoundScope,
         relaxation: &Relaxation,
     ) -> Result<Self, Error> {
-        let upper_bound = relaxation.upper_bound;
         let feasible_value = schedule.objective;
-        if !feasible_value.is_finite() || !upper_bound.is_finite() || upper_bound < feasible_value {
+        let accuracy = INCOME * (1e-3 * model.income_unit() + relaxation.upper_bound.abs());
+        let excess = feasible_value - relaxation.upper_bound;
+        if !excess.is_finite() || excess > accuracy {
             return Err(Error::Numerical(format!(
-                "the numerical upper bound {upper_bound} is below the reconstructed objective {feasible_value}"
+                "the numerical upper bound {} is below the reconstructed objective {feasible_value}",
+                relaxation.upper_bound
             )));
         }
+        let upper_bound = relaxation.upper_bound.max(feasible_value);
         let absolute_gap = upper_bound - feasible_value;
         Ok(Self {
             scope,

@@ -29,7 +29,7 @@ use super::{
     cuts::{EnergyRows, GRAVITY, Store, TunnelStep, UnitRows, UnitStep},
     gates::{Branch, Gates},
     hydraulics::Network,
-    mouths::{acting_head, friction_lines, weir_flow},
+    mouths::{Return, acting_head, friction_lines, weir_flow},
     relaxation::{storage_residual_bounds, tunnel_residual_bounds},
     surface::{PowerSurface, Reach},
 };
@@ -621,9 +621,18 @@ impl<'a, 'm> Account<'a, 'm> {
         let problem = self.problem;
         let tunnel = &problem.case().system.tunnels[e];
         let interval = &problem.data.operating.tunnels[e][step.j];
-        let open = interval.positions.iter().filter(|p| p.opening > 0.);
-        let resistance = open.map(|p| p.resistance).fold(f64::INFINITY, f64::min);
-        if !resistance.is_finite() {
+        // A closed gate resists every flow.
+        let positions = interval.positions.iter().map(|p| {
+            if p.opening > 0. {
+                Bounds::new(p.resistance, p.resistance_max)
+            } else {
+                Bounds::new(f64::INFINITY, f64::INFINITY)
+            }
+        });
+        let resistance = positions.fold(Bounds::new(f64::INFINITY, 0.), |range, p| {
+            Bounds::new(range.min.min(p.min), range.max.max(p.max))
+        });
+        if !resistance.min.is_finite() {
             return;
         }
         let (a, b) = problem.data.topology.tunnel_nodes[e];
@@ -641,18 +650,23 @@ impl<'a, 'm> Account<'a, 'm> {
             };
             let acting = acting_head(heads, inlet);
             let highest = acting.value + acting.slope * (heads.max - heads.min);
-            let mut lower_ends = vec![(target.below + self.datum[to], absolute(to, target.range))];
+            let back = outlet.map_or(Return::Free, |m| Return::Weir {
+                depth: acting.value - m.elevation,
+                coefficient: m.weir_coefficient,
+            });
+            let level = target.below + self.datum[to];
+            let mut lower_ends = vec![(level, absolute(to, target.range), back)];
             if let Some(m) = outlet {
                 let z = m.elevation;
-                lower_ends.push((self.network.zero + z, Bounds::new(z, z)));
+                lower_ends.push((self.network.zero + z, Bounds::new(z, z), Return::Dry));
             }
-            for (low, range) in lower_ends {
+            for (low, range, back) in lower_ends {
                 let drop = Bounds::new(acting.value - range.max, highest - range.min);
                 if drop.max <= 0. {
                     most(self.network.zero);
-                } else if resistance > 0. {
+                } else if resistance.min > 0. {
                     let head = depth * acting.slope + acting.value - low;
-                    for line in friction_lines(drop, resistance) {
+                    for line in friction_lines(drop, resistance, back) {
                         most((head - line.root) * line.slope);
                     }
                 }

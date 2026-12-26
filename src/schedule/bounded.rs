@@ -228,7 +228,7 @@ impl<'a> PreparedProblem<'a> {
             let best = best.as_ref().map_or(known, |b| b.objective);
             if finer.is_none()
                 && let Some(plan) = plan.filter(|p| relative_gap(p.objective, best) > resolution)
-                && let Ok(verified) = self.verify_bound_model(&plan, accuracy, deadline, timings)
+                && let Ok(verified) = self.settle_on_common_steps(&plan, options, deadline, timings)
                 && relative_gap(verified.1.objective, best) > resolution
             {
                 *finer = Some(verified);
@@ -271,7 +271,7 @@ impl<'a> PreparedProblem<'a> {
             timings.dispatch += clock.elapsed();
             // A plan that breaks a limit on the common steps is not verified.
             let verified = plan.and_then(|plan| {
-                self.verify_bound_model(&plan, accuracy, deadline, timings)
+                self.settle_on_common_steps(&plan, options, deadline, timings)
                     .ok()
             });
             let Some(verified) = verified else {
@@ -377,6 +377,43 @@ impl<'a> PreparedProblem<'a> {
                 problem.next_time_partitions(&schedule, finer, accuracy, deadline)?;
             (grid, substeps) = (self.common_grid(&grids), next);
         }
+    }
+
+    /// The same for a plan from dispatch, which kept its limits on the steps
+    /// of the separate hydraulic systems. If their common steps show an excess,
+    /// dispatch the plan again on these.
+    fn settle_on_common_steps(
+        &self,
+        plan: &Schedule,
+        options: &SolveOptions,
+        deadline: Deadline,
+        timings: &mut BoundedTimings,
+    ) -> Result<Verified<'a>, Error> {
+        let accuracy = &options.time_accuracy;
+        let settled = self.verify_bound_model(plan, accuracy, deadline, timings);
+        if settled.is_ok() || deadline.check().is_err() {
+            return settled;
+        }
+        let clock = Instant::now();
+        let common = self.on_mesh_before(&plan.grid, plan.transport_substeps, deadline)?;
+        let start = Candidate::from_schedule(self, plan)?;
+        let mut budget = options.clone();
+        budget.time_limit = deadline.remaining();
+        // The first verified schedule will do. The search improves it.
+        let (stop, mut first) = (AtomicBool::new(false), None);
+        let last = common.refine_until(
+            &start.controls,
+            Some(&start.plan),
+            &budget,
+            deadline.or(&stop),
+            &mut |schedule| {
+                first.get_or_insert_with(|| schedule.clone());
+                stop.store(true, Ordering::Relaxed);
+            },
+        );
+        timings.dispatch += clock.elapsed();
+        let plan = first.map_or(last, Ok)?;
+        self.verify_bound_model(&plan, accuracy, deadline, timings)
     }
 
     /// Accept only controls that pass reconstruction and independent step doubling.
