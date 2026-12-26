@@ -1489,7 +1489,11 @@ plan or with the proof that these rows allow none, unless time runs out or a
 linear program cannot be solved.
 
 These plans supply an early schedule while the tree is being prepared. In the
-tree, idle processors complete the solutions of its nodes in the same way.
+tree, idle processors complete the solutions of its nodes in the same way. Many
+of these solutions are near the same plan. Every plan dispatched so far is
+therefore excluded by the row below, so that each completion gives a new one.
+The rows near the simulated trajectory do not hold far from it. If they allow no
+new plan, we complete the solution without them.
 
 Several plans are dispatched at once, one on each processor besides the one
 that searches the tree. The starting point of a dispatch is the relaxation's own trajectory, which already respects

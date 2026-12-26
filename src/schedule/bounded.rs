@@ -170,8 +170,6 @@ impl<'a> PreparedProblem<'a> {
         let deadline = deadline.or(&superseded);
         let accuracy = &options.time_accuracy;
         let known = search.value().unwrap_or(f64::NEG_INFINITY);
-        // The time steps resolve no smaller improvement.
-        let resolution = max_relative_gap.max(accuracy.relative_objective);
         let clock = Instant::now();
         // The search values plans on this grid, on other threads.
         let shared = Mutex::new((&mut *timings, None::<Schedule>, None::<Verified>));
@@ -223,8 +221,9 @@ impl<'a> PreparedProblem<'a> {
             }
             let (timings, best, finer) = &mut *shared.lock().unwrap();
             timings.dispatch += clock.elapsed().saturating_sub(checking);
-            // If the plan is better on finer steps by more than the gap, this
-            // grid cannot reach the gap.
+            // Continue on finer steps if the plan is better there by more than
+            // the error of the time steps.
+            let resolution = accuracy.relative_objective;
             let best = best.as_ref().map_or(known, |b| b.objective);
             if finer.is_none()
                 && let Some(plan) = plan.filter(|p| relative_gap(p.objective, best) > resolution)
