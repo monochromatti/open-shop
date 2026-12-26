@@ -11,7 +11,7 @@ use super::{
     master::CommandColumns,
     program::Program,
     relative_gap,
-    search::search,
+    search::{order_equal_units, search},
 };
 use crate::numerics::accuracy::{PHYSICAL, SHARE, budget};
 use crate::optimization::{commitment, master::Master};
@@ -330,6 +330,7 @@ impl Cuts<'_> {
         known: Option<f64>,
         aim: Aim,
     ) -> Result<f64, Error> {
+        order_equal_units(self.model, &columns);
         let bound = std::thread::scope(|scope| {
             let mut dispatcher = Dispatcher::start(
                 scope,

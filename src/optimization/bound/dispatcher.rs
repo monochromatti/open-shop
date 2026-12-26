@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{Controls, Error, deadline::Deadline, optimization::start::DiscreteControls};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -129,7 +129,7 @@ impl Dispatcher {
         let threads = processors.saturating_sub(1).max(1);
         let work = Arc::new(Work::default());
         // The same plan can appear in several parts of the tree.
-        let dispatched = Arc::new(Mutex::new(HashSet::<DiscreteControls>::new()));
+        let dispatched = Arc::new(Mutex::new(BTreeSet::<DiscreteControls>::new()));
         let found = Arc::new(AtomicBool::new(known.is_some()));
         let (answer, reply) = channel();
         for _ in 0..threads {
@@ -151,10 +151,20 @@ impl Dispatcher {
                     match request {
                         Request::Plan(candidate) => value(*candidate),
                         Request::Complete(start) => {
-                            let (program, point) = *start;
+                            let (mut program, point) = *start;
+                            // Many points of the tree are near the same plan.
+                            for plan in &*dispatched.lock().unwrap() {
+                                program.exclude(columns.another_plan(plan));
+                            }
                             // A complete plan from the tree takes precedence.
                             let abandon = || work.plan_waits() || deadline.check().is_err();
-                            let plan = Completion::near(program, point, &columns, laws, abandon);
+                            let near = |laws| {
+                                let (program, point) = (program.clone(), point.clone());
+                                Completion::near(program, point, &columns, laws, abandon)
+                            };
+                            // The laws hold near one trajectory. Plans that
+                            // contradict them can be far from it.
+                            let plan = near(laws).or_else(|| near(&|_| None));
                             if let Some(mut plan) = plan {
                                 // A first schedule should not wait for a
                                 // better plan.

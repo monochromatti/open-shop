@@ -3,6 +3,7 @@
 //! solver are turned into a row that shows it.
 
 use super::{
+    cuts::Cut,
     dual::Solution,
     ranges::{Propagation, Row, Rows},
 };
@@ -86,6 +87,12 @@ impl Program {
             rows.push(row);
         }
         self.rows = Rows::new(rows, whole);
+    }
+
+    /// Leave the plan out that `other` cuts off.
+    pub fn exclude(&mut self, other: Cut) {
+        let terms = other.terms.iter().map(|&(v, a)| (v.index(), a));
+        self.rows.push(Row::below(terms.collect(), other.upper));
     }
 
     pub fn ranges(&self) -> (Vec<f64>, Vec<f64>) {
