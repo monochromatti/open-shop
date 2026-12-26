@@ -111,7 +111,7 @@ impl Row {
             .fold(0., |size: f64, v| size.max(v.abs()))
     }
 
-    /// Whether the row holds at every point within the ranges.
+    /// Whether the row holds, within its accuracy, at every point of the ranges.
     pub fn redundant(&self, lb: &[f64], ub: &[f64]) -> bool {
         let (least, most) = self.range(lb, ub);
         let error = PHYSICAL * self.size(least, most);

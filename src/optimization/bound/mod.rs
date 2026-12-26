@@ -109,6 +109,7 @@ pub enum BoundScope {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObjectiveBound {
     pub scope: BoundScope,
+    /// Time steps of the model that was bounded, in hours.
     pub hydraulic_grid: Vec<f64>,
     pub transport_substeps: usize,
     pub feasible_value: f64,
@@ -122,7 +123,9 @@ pub struct ObjectiveBound {
     pub relative_gap: f64,
 }
 
-/// A verified dispatch and an enclosing numerical bound at the same resolution.
+/// The best verified schedule and a numerical upper bound. The bound can be for
+/// coarser time steps if time ran out before the steps of the schedule had one.
+/// See [`ObjectiveBound::covers`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BoundedSchedule {
     pub schedule: Schedule,
@@ -135,7 +138,15 @@ pub(crate) struct Relaxation {
 }
 
 impl ObjectiveBound {
+    /// Whether the bound was computed on the time steps of `schedule`.
+    pub fn covers(&self, schedule: &Schedule) -> bool {
+        self.hydraulic_grid == schedule.grid
+            && self.transport_substeps == schedule.transport_substeps
+    }
+
+    /// Compare `schedule` with the bound of `model`.
     pub(crate) fn new(
+        model: &crate::PreparedProblem,
         schedule: &Schedule,
         scope: BoundScope,
         relaxation: &Relaxation,
@@ -150,8 +161,8 @@ impl ObjectiveBound {
         let absolute_gap = upper_bound - feasible_value;
         Ok(Self {
             scope,
-            hydraulic_grid: schedule.grid.clone(),
-            transport_substeps: schedule.transport_substeps,
+            hydraulic_grid: model.mesh.grid.to_vec(),
+            transport_substeps: model.routing.transport_substeps,
             feasible_value,
             upper_bound,
             coupled_upper_bound: relaxation.coupled_upper_bound,
