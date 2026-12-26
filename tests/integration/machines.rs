@@ -48,7 +48,7 @@ fn pumped_case() -> ScheduleCase {
         Efficiency::constant(0.88),
     );
     pump.mode = UnitMode::Pump;
-    pump.motor_efficiency = 0.96;
+    pump.electrical_efficiency = 0.96.into();
     pump.operation.startup_cost = 10.;
     ScheduleCase {
         commitment: BTreeMap::from([
@@ -160,7 +160,7 @@ fn fixed_speed_pump_flow_follows_storage_and_shared_tailwater() {
     pump.flow = Bounds::new(9., 11.);
     pump.power = Bounds::new(1., 20.);
     pump.head = Bounds::new(90., 110.);
-    pump.motor_efficiency = 0.95;
+    pump.electrical_efficiency = 0.95.into();
     pump.pump_characteristic = Some(
         PumpCharacteristic::new(
             vec![90., 100., 110.],
@@ -246,10 +246,6 @@ fn invalid_modes_and_conflicting_prescribed_commitments_are_rejected() {
     let mut case = pumped_case();
     case.commitment.insert("Turbine".into(), vec![true; 4]);
     assert!(SchedulingProblem::new(&case).is_err());
-    let mut case = pumped_case();
-    case.system.units[1].generator_efficiency_curve =
-        Some(TableCurve::new(vec![0., 65.], vec![0.9, 0.95]).unwrap());
-    assert!(SchedulingProblem::new(&case).is_err());
 }
 
 /// A generator whose electrical efficiency table covers only its on-state
@@ -263,7 +259,7 @@ fn minimum_power_case(table: TableCurve) -> ScheduleCase {
         Bounds::new(50., 150.),
         Efficiency::constant(0.9),
     );
-    unit.generator_efficiency_curve = Some(table);
+    unit.electrical_efficiency = table.into();
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
@@ -365,8 +361,7 @@ fn motor_curve_case(motor: TableCurve) -> ScheduleCase {
     pump.flow = Bounds::new(9., 11.);
     pump.power = Bounds::new(1., 20.);
     pump.head = Bounds::new(90., 110.);
-    pump.motor_efficiency = 1.;
-    pump.generator_efficiency_curve = Some(motor);
+    pump.electrical_efficiency = motor.into();
     pump.pump_characteristic = Some(
         PumpCharacteristic::new(
             vec![90., 100., 110.],
@@ -451,10 +446,9 @@ fn pump_motor_tables_are_validated_and_work_with_generation_exclusion() {
     // P η(P) falls near full input: a + 2bP < 0 at 20 MW.
     let falling = TableCurve::new(vec![1., 20.], vec![0.9, 0.01]).unwrap();
     assert!(SchedulingProblem::new(&motor_curve_case(falling)).is_err());
-    // A table and a constant motor efficiency are ambiguous together.
     let table = TableCurve::new(vec![1., 20.], vec![0.9, 0.96]).unwrap();
     let mut case = motor_curve_case(table.clone());
-    case.system.units[0].motor_efficiency = 0.95;
+    case.system.units[0].electrical_efficiency = 1.05.into();
     assert!(SchedulingProblem::new(&case).is_err());
     // A table starting above p_min leaves part of the on-state range uncovered.
     let short = TableCurve::new(vec![2., 20.], vec![0.9, 0.96]).unwrap();
@@ -466,9 +460,9 @@ fn pump_motor_tables_are_validated_and_work_with_generation_exclusion() {
     // Reversible pumped storage with a motor table on the pump.
     let mut case = pumped_case();
     case.commitment.clear();
-    case.system.units[1].motor_efficiency = 1.;
-    case.system.units[1].generator_efficiency_curve =
-        Some(TableCurve::new(vec![50., 65.], vec![0.95, 0.97]).unwrap());
+    case.system.units[1].electrical_efficiency = TableCurve::new(vec![50., 65.], vec![0.95, 0.97])
+        .unwrap()
+        .into();
     let s = SchedulingProblem::new(&case)
         .unwrap()
         .solve(&SolveOptions {
@@ -483,4 +477,35 @@ fn pump_motor_tables_are_validated_and_work_with_generation_exclusion() {
         assert!(!(s.commitment[0][t] && s.commitment[1][t]));
         assert!((s.storage[0][t] + s.storage[1][t] - 20e6).abs() < 1e-4);
     }
+}
+
+#[test]
+fn a_constant_electrical_efficiency_equals_a_flat_curve_in_both_modes() {
+    let solve = |case: &ScheduleCase| {
+        let s = SchedulingProblem::new(case)
+            .unwrap()
+            .solve(&SolveOptions {
+                time_limit: 4.,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(s.validation.feasible, "{:?}", s.validation);
+        s
+    };
+    let flat = |a, b| TableCurve::new(vec![a, b], vec![0.93; 2]).unwrap();
+    let mut constant = minimum_power_case(flat(5., 10.));
+    let curve = solve(&constant);
+    constant.system.units[0].electrical_efficiency = 0.93.into();
+    let schedule = solve(&constant);
+    assert!((schedule.objective - curve.objective).abs() < 1e-3);
+    for (t, &q) in schedule.unit_flow[0].iter().enumerate() {
+        let power = 0.93 * 0.9 * 0.00981 * q * 100.;
+        assert!((schedule.unit_power[0][t] - power).abs() < 1e-6);
+    }
+
+    let mut constant = motor_curve_case(flat(1., 20.));
+    let curve = solve(&constant);
+    constant.system.units[0].electrical_efficiency = 0.93.into();
+    let schedule = solve(&constant);
+    assert!((schedule.objective - curve.objective).abs() < 1e-3);
 }

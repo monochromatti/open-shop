@@ -243,17 +243,13 @@ fn conversion_bounds(unit: &crate::Unit, flow: Bounds, head: Bounds) -> Bounds {
     {
         let efficiency = table.efficiency_bounds(flow, head);
         let best = efficiency.max.clamp(unit.minimum_efficiency, 1.);
-        let electrical = unit.generator_efficiency_curve.as_ref();
-        let (least, most) = electrical.map_or((1., 1.), |c| {
-            let values = c.values().iter().copied();
-            (values.clone().fold(1., f64::min), values.fold(0., f64::max))
-        });
-        let peak = curves::peak_conversion(table, flow, head, most);
+        let electrical = unit.electrical_efficiency.range(unit.power);
+        let peak = curves::peak_conversion(table, flow, head, electrical.max);
         bounds.max = (bounds.max * best).min(peak);
         bounds.min = (0.00981
             * head.min.max(0.)
             * efficiency.min.clamp(unit.minimum_efficiency, best)
-            * least)
+            * electrical.min)
             .max(bounds.min);
     }
     bounds

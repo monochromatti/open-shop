@@ -389,7 +389,10 @@ impl<'m> Variables<'m> {
                 plant_mesh(g).dt.len() > nc
                     && problem.data.reserves.groups.is_empty()
                     && u.mode == UnitMode::Generate
-                    && u.generator_efficiency_curve.is_none()
+                    && matches!(
+                        u.electrical_efficiency,
+                        crate::ElectricalEfficiency::Constant(_)
+                    )
             })
             .collect();
         let mut n_power_on = 0;
@@ -1261,11 +1264,12 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             limits,
                             operating.machine_domains[g],
                         ));
+                        // A constant electrical efficiency needs no equation.
                         let weight = dt / mesh.duration[j] / scale;
                         energy.push(Term {
                             function: PhysicalFunction::ShaftPower(machine.clone()),
                             inputs: [q_form, h_form, Default::default()],
-                            weight,
+                            weight: weight * u.electrical_efficiency.at(0.),
                         });
                         initial_power += p0 * weight;
                         if t + 1 == mesh.cells[j].end {

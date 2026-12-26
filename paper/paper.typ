@@ -483,7 +483,7 @@ It is a separate piecewise-linear function of _electrical output_ $P$, so
 $P \/ e_g (P)$ to be strictly increasing over the on-state output range
 $[underline(P)_g, overline(P)_g]$; the off state $P=0$ needs no lookup.
 The scalar power equation then has at most one admissible solution.
-If no electrical-efficiency curve is given, $e_g=1$.
+Without such a curve, $e_g$ is a constant, by default one.
 
 Plant state $U_(p t)$ is one whenever at least one unit runs:
 

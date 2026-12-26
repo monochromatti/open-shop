@@ -59,7 +59,7 @@ def schedule_case(case):
                 options=dict(interpolation="linear", head_extrapolation=table["head_extrapolation"]),
             ),
             minimum_efficiency=unit["min_efficiency"],
-            generator_efficiency_curve=unit["generator_efficiency_curve"],
+            electrical_efficiency=unit["generator_efficiency_curve"],
             operation=dict(
                 history=dict(on=on),
                 minimum_up_time=unit["minup"], minimum_down_time=unit["mindown"],

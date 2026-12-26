@@ -271,8 +271,9 @@ fn electrical_efficiency_does_not_hide_an_instantaneous_power_limit() {
     let mut case = pressure_loop();
     let unit = &mut case.system.units[0];
     unit.power.max = 12.;
-    unit.generator_efficiency_curve =
-        Some(TableCurve::new(vec![0., 12.], vec![0.85, 0.96]).unwrap());
+    unit.electrical_efficiency = TableCurve::new(vec![0., 12.], vec![0.85, 0.96])
+        .unwrap()
+        .into();
     case.commitment.insert("Unit".into(), vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let result = problem

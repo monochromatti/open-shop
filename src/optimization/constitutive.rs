@@ -156,7 +156,6 @@ impl PhysicalFunction {
     }
     /// Coefficient of min(dq, 0) missing from the right Jacobian.
     fn discharge_kink(&self, [q, h, p]: [f64; 3]) -> f64 {
-        use crate::hydraulics::machine::{generator_efficiency, motor_efficiency};
         let (Self::Production(u) | Self::ShaftPower(u) | Self::Efficiency(u)) = self else {
             return 0.;
         };
@@ -170,9 +169,9 @@ impl PhysicalFunction {
         match self {
             Self::Efficiency(_) => jump,
             Self::Production(_) if u.mode == crate::UnitMode::Pump => {
-                -p * motor_efficiency(u, p) * jump
+                -p * u.electrical_efficiency.at(p) * jump
             }
-            Self::Production(_) => q * h * 0.00981 * generator_efficiency(u, p) * jump,
+            Self::Production(_) => q * h * 0.00981 * u.electrical_efficiency.at(p) * jump,
             _ => q * h * 0.00981 * jump,
         }
     }
@@ -181,7 +180,6 @@ impl PhysicalFunction {
     /// input: concave discharge knots of a turbine table, where `jump_coeff` at
     /// `q == q_knot` equals `discharge_kink`, or level knots of an outlet rating.
     fn nearby_discharge_kinks(&self, [q, h, p]: [f64; 3], radius_q: f64) -> Vec<(f64, f64)> {
-        use crate::hydraulics::machine::{generator_efficiency, motor_efficiency};
         if let Self::Outfall(passage) = self {
             let (level, opening) = (q, h);
             let rating = passage.rating();
@@ -203,9 +201,11 @@ impl PhysicalFunction {
                 let scaled = match self {
                     Self::Efficiency(_) => jump,
                     Self::Production(_) if u.mode == crate::UnitMode::Pump => {
-                        -p * motor_efficiency(u, p) * jump
+                        -p * u.electrical_efficiency.at(p) * jump
                     }
-                    Self::Production(_) => q_knot * h * 0.00981 * generator_efficiency(u, p) * jump,
+                    Self::Production(_) => {
+                        q_knot * h * 0.00981 * u.electrical_efficiency.at(p) * jump
+                    }
                     _ => q_knot * h * 0.00981 * jump,
                 };
                 (scaled != 0.0 && scaled.is_finite()).then_some((q_knot, scaled))
@@ -453,12 +453,7 @@ impl Equation {
         let mut equations =
             Self::machine_domain(unit.clone(), flow.clone(), head.clone(), flow_scale, domain);
         if unit.mode == crate::UnitMode::Generate {
-            let shaft = |p: f64| {
-                p / unit
-                    .generator_efficiency_curve
-                    .as_ref()
-                    .map_or(1., |c| c.extended_value(p))
-            };
+            let shaft = |p| unit.electrical_efficiency.generator_shaft(p);
             let limits = Bounds::new(shaft(bounds.min), shaft(bounds.max));
             let physical = domain.shaft_power_bounds(flow_bounds, unit.head);
             if limits.min <= physical.min && physical.max <= limits.max {
@@ -1938,8 +1933,9 @@ mod tests {
             crate::Efficiency::Table((*curve).clone()),
         );
         unit.minimum_efficiency = 0.6;
-        unit.generator_efficiency_curve =
-            Some(TableCurve::new(vec![0., 15., 30.], vec![0.88, 0.95, 0.97]).unwrap());
+        unit.electrical_efficiency = TableCurve::new(vec![0., 15., 30.], vec![0.88, 0.95, 0.97])
+            .unwrap()
+            .into();
         let equations = Equation::production(
             Arc::new(unit),
             flow,

@@ -501,10 +501,9 @@ pub struct Unit {
     pub startup_gross_head_min: Option<f64>,
     #[serde(default)]
     pub pump_characteristic: Option<crate::PumpCharacteristic>,
-    #[serde(default = "one")]
-    pub motor_efficiency: f64,
+    /// Efficiency of the generator or motor.
     #[serde(default)]
-    pub generator_efficiency_curve: Option<crate::TableCurve>,
+    pub electrical_efficiency: crate::ElectricalEfficiency,
     #[serde(default)]
     pub loss_factor: f64,
     #[serde(default)]
@@ -534,8 +533,7 @@ impl Unit {
             gross_head_max: None,
             startup_gross_head_min: None,
             pump_characteristic: None,
-            motor_efficiency: 1.,
-            generator_efficiency_curve: None,
+            electrical_efficiency: Default::default(),
             loss_factor: 0.,
             operation: Default::default(),
             reserve: Default::default(),
@@ -566,14 +564,10 @@ impl Unit {
             return Err(Error::Input("power requires physical hydraulic efficiency in [0,1], strictly positive for pumping".into()));
         }
         let hydraulic = 0.00981 * flow * head;
+        let electrical = &self.electrical_efficiency;
         match self.mode {
-            UnitMode::Pump => crate::hydraulics::machine::motor_input(self, hydraulic / eta),
-            UnitMode::Generate => match &self.generator_efficiency_curve {
-                Some(c) => {
-                    crate::hydraulics::machine::electrical_power(c, self.power, hydraulic * eta)
-                }
-                None => Ok(hydraulic * eta),
-            },
+            UnitMode::Pump => electrical.motor_input(self.power, hydraulic / eta),
+            UnitMode::Generate => electrical.generator_output(self.power, hydraulic * eta),
         }
     }
     pub(crate) fn trial_power(&self, flow: f64, head: f64) -> f64 {
@@ -586,19 +580,12 @@ impl Unit {
             self.efficiency.trial_value(flow, head)
         };
         let hydraulic = 0.00981 * flow * head;
+        let electrical = &self.electrical_efficiency;
         match self.mode {
-            UnitMode::Pump => {
-                crate::hydraulics::machine::motor_input(self, hydraulic / eta).unwrap_or(f64::NAN)
-            }
-            UnitMode::Generate => {
-                self.generator_efficiency_curve
-                    .as_ref()
-                    .map_or(hydraulic * eta, |c| {
-                        crate::hydraulics::machine::electrical_power(c, self.power, hydraulic * eta)
-                            .unwrap_or(f64::NAN)
-                    })
-            }
+            UnitMode::Pump => electrical.motor_input(self.power, hydraulic / eta),
+            UnitMode::Generate => electrical.generator_output(self.power, hydraulic * eta),
         }
+        .unwrap_or(f64::NAN)
     }
 }
 

@@ -22,7 +22,7 @@ mod schedule;
 use model::prepared::PreparedProblem;
 
 pub use economics::{ObjectiveComponents, energy_conversion_factor, volume_water_value};
-pub use hydraulics::machine::PumpCharacteristic;
+pub use hydraulics::machine::{ElectricalEfficiency, PumpCharacteristic};
 pub use hydraulics::passage::{Element, Friction, Passage, ReferenceLevel, Section};
 pub use hydraulics::turbine::{
     DischargeInterpolation, Extrapolation, TurbineOptions, TurbineTable,

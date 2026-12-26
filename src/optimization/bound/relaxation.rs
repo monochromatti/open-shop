@@ -431,12 +431,7 @@ impl<'m> Network<'_, 'm> {
                 if unit.mode == crate::UnitMode::Generate
                     && let crate::Efficiency::Table(table) = &unit.efficiency
                 {
-                    let electrical_max = unit
-                        .generator_efficiency_curve
-                        .as_ref()
-                        .map_or(1., |curve| {
-                            curve.values().iter().copied().fold(0., f64::max)
-                        });
+                    let electrical_max = unit.electrical_efficiency.range(unit.power).max;
                     for (a, b, c) in crate::optimization::bound::curves::power_planes(
                         table,
                         limits.flow,

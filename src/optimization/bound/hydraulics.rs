@@ -18,8 +18,8 @@
 use crate::hydraulics::passage::{OutletStage, PreparedPassage};
 use crate::numerics::accuracy::LINEAR;
 use crate::{
-    Attribute, Bounds, Efficiency, Error, Object, PreparedProblem, ReferenceLevel, StorageCurve,
-    UnitMode,
+    Attribute, Bounds, Efficiency, ElectricalEfficiency, Error, Object, PreparedProblem,
+    ReferenceLevel, StorageCurve, UnitMode,
     optimization::bound::StorageDomains,
     optimization::bound::curves::{self as curves, positive},
     optimization::master::{Generation, Master},
@@ -573,31 +573,18 @@ impl<'m> Network<'_, 'm> {
                         if range.min < 0. {
                             constraint!(model, hydraulic >= 0.);
                         }
+                        let electrical = match &unit.electrical_efficiency {
+                            ElectricalEfficiency::Constant(value) => self.zero + *value,
+                            ElectricalEfficiency::Curve(curve) => curves::table(
+                                p,
+                                Bounds::new(0., limits.power.max),
+                                curve,
+                                self.zero,
+                            ),
+                        };
                         if unit.mode == UnitMode::Pump {
-                            let motor = unit.generator_efficiency_curve.as_ref().map_or(
-                                self.zero + unit.motor_efficiency,
-                                |curve| {
-                                    curves::table(
-                                        p,
-                                        Bounds::new(0., limits.power.max),
-                                        curve,
-                                        self.zero,
-                                    )
-                                },
-                            );
-                            equation(model, (p / pscale) * eta_var * motor - hydraulic);
+                            equation(model, (p / pscale) * eta_var * electrical - hydraulic);
                         } else {
-                            let electrical = unit.generator_efficiency_curve.as_ref().map_or(
-                                self.zero + 1.,
-                                |curve| {
-                                    curves::table(
-                                        p,
-                                        Bounds::new(0., limits.power.max),
-                                        curve,
-                                        self.zero,
-                                    )
-                                },
-                            );
                             equation(model, p / pscale - hydraulic * eta_var * electrical);
                         }
                     }

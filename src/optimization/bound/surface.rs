@@ -17,7 +17,7 @@
 
 use super::curves;
 use crate::numerics::accuracy::LINEAR;
-use crate::{Bounds, Efficiency, TableCurve, Unit, hydraulics::machine::electrical_power};
+use crate::{Bounds, Efficiency, ElectricalEfficiency, Unit};
 
 /// Rows: powers of the discharge coordinate. Columns: powers of the head
 /// coordinate. Both coordinates run over [0, 1] on a cell.
@@ -251,8 +251,8 @@ fn power(unit: &Unit, flow: Bounds, head: Bounds) -> Polynomial {
             shaft.max = shaft.max.max(*value);
         }
     }
-    if let Some(curve) = &unit.generator_efficiency_curve {
-        let (slope, offset) = generator_line(curve, unit.power, shaft);
+    if unit.electrical_efficiency != ElectricalEfficiency::Constant(1.) {
+        let (slope, offset) = generator_line(&unit.electrical_efficiency, unit.power, shaft);
         for value in result.iter_mut().flatten() {
             *value = offset + slope * *value;
         }
@@ -264,9 +264,13 @@ fn power(unit: &Unit, flow: Bounds, head: Bounds) -> Polynomial {
 /// `shaft`, with the slope of the secant. On a segment `η = a + b P` the
 /// output is `P = a T / (1 − b T)`, so its distance to a line of slope `σ`
 /// peaks at an end of the segment or where `P' = a / (1 − b T)² = σ`.
-fn generator_line(curve: &TableCurve, rating: Bounds, shaft: Bounds) -> (f64, f64) {
+fn generator_line(efficiency: &ElectricalEfficiency, rating: Bounds, shaft: Bounds) -> (f64, f64) {
     let (lo, hi) = (shaft.min.max(0.), shaft.max.max(0.));
-    let output = |t: f64| electrical_power(curve, rating, t).unwrap_or(t);
+    let curve = match efficiency {
+        ElectricalEfficiency::Constant(value) => return (*value, 0.),
+        ElectricalEfficiency::Curve(curve) => curve,
+    };
+    let output = |t: f64| efficiency.generator_output(rating, t).unwrap_or(t);
     let slope = if hi > lo {
         ((output(hi) - output(lo)) / (hi - lo)).max(0.)
     } else {
@@ -320,8 +324,10 @@ mod tests {
                 )
                 .unwrap(),
             );
-            unit.generator_efficiency_curve =
-                Some(TableCurve::new(vec![0., 10., 40.], vec![0.93, 0.975, 0.985]).unwrap());
+            unit.electrical_efficiency =
+                TableCurve::new(vec![0., 10., 40.], vec![0.93, 0.975, 0.985])
+                    .unwrap()
+                    .into();
         }
         unit
     }

@@ -162,7 +162,7 @@
      "peak": 0.88
     },
     "mode": "pump",
-    "motor_efficiency": 0.97
+    "electrical_efficiency": 0.97
    }
   ],
   "tunnels": [

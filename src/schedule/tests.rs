@@ -1823,8 +1823,10 @@ fn electrical_efficiency_balance_recovers_when_a_trial_shaft_power_has_no_root()
         curvature: 0.,
     };
     case.system.units[0].power = Bounds::new(1., 10.);
-    case.system.units[0].generator_efficiency_curve =
-        Some(crate::TableCurve::new(vec![0., 10.], vec![0.2, 0.9]).unwrap());
+    case.system.units[0].electrical_efficiency =
+        crate::TableCurve::new(vec![0., 10.], vec![0.2, 0.9])
+            .unwrap()
+            .into();
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     assert!((result.unit_power[0][0] - 10.).abs() < 1e-5);

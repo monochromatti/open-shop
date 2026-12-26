@@ -475,21 +475,26 @@ the outlet; model the shared loss once, not again in the outlets.
 
 Set `unit.mode = UnitMode::Pump` for pumping; endpoints follow water motion.
 Power is a positive magnitude in both modes; the objective subtracts pumping
-consumption. `motor_efficiency` applies to pumps. `CommitmentExclusion` permits
+consumption. `CommitmentExclusion` permits
 at most one named group to run, while allowing parallel units within that group.
 
 A variable-flow pump uses the ordinary efficiency curve. A fixed-speed pump
 uses `PumpCharacteristic::new(heads, discharge, efficiency, head_extrapolation)`;
 its discharge follows head when on. A single head requires
-`Extrapolation::Constant`. The optional `generator_efficiency_curve` maps
-electrical power to efficiency. It must cover the on-state range
-`[power.min, power.max]` and give strictly increasing required shaft power
-there; it need not reach zero. A stopped unit has exactly zero power and is
-never looked up in the table. On a pump the same field is the motor
-efficiency over electrical input (SHOP's pump `gen_eff_curve`): it replaces
-`motor_efficiency` (which must then stay 1), must cover `[power.min,
-power.max]`, and must make shaft power `P η(P)` strictly increasing. The pump
-then satisfies `P η_motor(P) = 0.00981 Q H / η_pump`.
+`Extrapolation::Constant`.
+
+`electrical_efficiency` is the efficiency of the generator or motor, η(P), as a
+function of its electrical power P in MW. It is a constant (`0.97`, by default 1)
+or a `TableCurve`:
+
+| Mode | Balance |
+| --- | --- |
+| Generate | `P = η(P) · 0.00981 Q H η_turbine` |
+| Pump | `P η(P) η_pump = 0.00981 Q H` |
+
+A curve must cover the power range `[power.min, power.max]` of the running unit
+and give increasing shaft power there. It need not reach zero, because a stopped
+unit has exactly zero power.
 
 ## Unit and plant operation
 
