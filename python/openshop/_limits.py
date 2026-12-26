@@ -99,11 +99,26 @@ class HeadLimit(Limit):
         return replace(self, condition=condition)
 
 
+class ReserveLimit(Limit):
+    """An obligation to hold reserves, or the most that can be offered."""
+
+    def or_pay(self, price: float) -> Self:
+        """Charge a price for each MW that is missing, per hour.
+
+        An obligation up and one down in the same reserve have the same price.
+        """
+        return replace(self, price=price)
+
+
 @dataclass(frozen=True, eq=False)
 class AtMostOne:
     """At most one of several groups of units runs at any time."""
 
     groups: tuple[tuple[Machine, ...], ...]
+    label: str | None = None
+
+    def named(self, name: str) -> Self:
+        return replace(self, label=name)
 
 
 @dataclass(frozen=True, eq=False)
@@ -113,6 +128,10 @@ class WaitAfterClosing:
     gates: tuple[Tunnel, ...]
     plants: tuple[Plant, ...]
     wait: Duration
+    label: str | None = None
+
+    def named(self, name: str) -> Self:
+        return replace(self, label=name)
 
 
 type Rule = Limit | AtMostOne | WaitAfterClosing

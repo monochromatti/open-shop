@@ -21,49 +21,57 @@ from datetime import datetime, timedelta
 
 import openshop as op
 
-# 1. The watercourse. Water flows between Python objects, not between names.
-lake = op.Reservoir("Lake", storage=(1e6, 4e6), level={1e6: 60.0, 4e6: 120.0})
-sea = op.Boundary("Sea", level=20.0)
-g1 = op.Turbine("G1", flow=(5, 20), power=(1, 25), head=(35, 105),
-                efficiency=0.9, start_cost=100)
-station = op.Plant("Station", lake, sea, [g1])
 
-# 2. Limits and values, written with the quantities of those objects. An input
-#    is a number that each forecast gives anew.
-spot, cap = op.Input("spot"), op.Input("cap")
-problem = op.Problem(
-    [station],
-    price=spot - 2.5,
-    limits=[
-        station.power <= cap,
-        abs(station.power.rate()) <= 12,
-        (station.power.mean(every="12h") >= 6).or_pay(80),
-    ],
-    terminal_value=0.009 * lake.storage,
-)
+# 1. The watercourse is a class. Each part and each limit has the name of its attribute.
+class Valley(op.Watercourse):
+    spot = op.Input()  # a number that each forecast gives anew
+    cap = op.Input()
 
-# 3. A forecast, whose times are when decisions can change, and the present state.
+    lake = op.Reservoir(storage=(1e6, 4e6), level={1e6: 60.0, 4e6: 120.0})
+    sea = op.Boundary(level=20.0)
+    g1 = op.Turbine(flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9, start_cost=100)
+    station = op.Plant(lake, sea, [g1])
+
+    price = spot - 2.5
+    terminal_value = 0.009 * lake.storage
+
+    grid = station.power <= cap
+    ramp = abs(station.power.rate()) <= 12
+    firm = (station.power.mean(every="12h") >= 6).or_pay(80)
+
+
+valley = Valley()
+lake, station = valley.lake, valley.station
+
+# 2. A forecast, whose times are when decisions can change, and the present state.
 start = datetime(2026, 3, 2)
 noon = start + timedelta(hours=12)
 forecast = op.Forecast(
     op.times(start, start + timedelta(days=1), every="1h"),
     {
-        spot: [30.0] * 6 + [70.0] * 4 + [45.0] * 7 + [90.0] * 4 + [35.0] * 3,
-        cap: {start: 25.0, noon: 20.0},
+        valley.spot: [30.0] * 6 + [70.0] * 4 + [45.0] * 7 + [90.0] * 4 + [35.0] * 3,
+        valley.cap: {start: 25.0, noon: 20.0},
         lake.inflow: 6.0,
     },
 )
-schedule = problem.solve(forecast, op.State({lake.storage: 3e6}), time_limit="10s")
+valley.validate(forecast, {lake.storage: 3e6})  # optional: all input errors, no solving
+schedule = valley.solve(forecast, {lake.storage: 3e6}, time_limit="10s")
 
-# 4. Read the result with the same expressions.
-schedule[station.power.total(every="1d")]                      # MWh each day
-schedule.select(spot, lake.level, station.power)               # a dict of columns
-{limit: seen.cost for limit, seen in schedule.limits.items()}  # what each limit cost
+# 3. Read the result with the same expressions.
+schedule[station.power.total(every="1d")]                # MWh each day
+schedule.select(valley.spot, lake.level, station.power)  # a dict of columns
+schedule.limits[valley.firm].cost
 
-# 5. Continue from noon with a measured storage and other prices.
+# 4. Continue from noon with a measured storage and other prices.
 state = schedule.state_at(noon) | {lake.storage: 2.9e6}
-higher = forecast | {spot: [1.1 * price for price in forecast[spot]]}
-problem.solve(higher, state, start=schedule, time_limit="10s")
+higher = forecast | {valley.spot: [1.1 * price for price in forecast[valley.spot]]}
+valley.solve(higher, state, start=schedule, time_limit="10s")
+
+
+# 5. A study is a subclass.
+class Outage(Valley):
+    ramp = None                                          # lifted
+    outage = Valley.g1.running <= {start: 0, noon: 1}    # added
 ```
 
 ## The idea
@@ -78,7 +86,7 @@ prescribes it in a simulation:
 | Price of breaking a limit | `(station.power >= 6).or_pay(80, up_to=2)` |
 | Condition | `(station.power >= 6).when(g1.running)` |
 | Read | `schedule[station.power.mean(every="1d")]`, `schedule.trace(station.power)` |
-| Prescribe | `problem.simulate(forecast, state, {g1.flow: [12.0] * 24})` |
+| Prescribe | `valley.simulate(forecast, state, {g1.flow: [12.0] * 24})` |
 | Value of water | `0.009 * lake.storage`, `op.minimum(cut_1, cut_2)` |
 
 **Every run is told by quantity.** The past, the time ahead and a plan have the
@@ -87,14 +95,14 @@ same form, a mapping from a quantity to its course:
 ```python
 op.State({lake.storage: 3e6, g1.flow: 12.0})      # what has happened
 op.Forecast(times, {lake.inflow: 6.0, spot: prices})  # what is known to come
-problem.simulate(forecast, state, {g1.flow: plan})    # what we decide
+valley.simulate(forecast, state, {g1.flow: plan})    # what we decide
 ```
 
-**Inputs are objects.** `lake.inflow` belongs to the lake, and `op.Input("spot")`
+**Inputs are objects.** `lake.inflow` belongs to the lake, and an `op.Input()`
 to no component. A misspelt input is an undefined variable, which any editor
 marks. Inputs have the arithmetic `+ - * /`, enough for `0.9 * spot - 3`; anything
-else is done on the numbers before they enter the forecast. A forecast that
-lacks an input is refused, with the names of all that are missing.
+else is done on the numbers before they enter the forecast. `validate` and
+`solve` refuse a forecast that lacks an input, and name all that are missing.
 
 **Types state what the solver supports.** A limit that cannot be priced has no
 `or_pay`, a storage has no `mean`, and the range of a level can only be limited
@@ -106,10 +114,12 @@ from above. An editor then offers only what works, and `ty` reports the rest:
 | Storage | itself, `at(t)`, `rate()`, `change()` |
 | Level | as storage, and `range(every=)` |
 | `lake.level - sea.level` | a head, which may be limited `when` a unit runs or starts |
-| Gate opening, open gates, running | itself |
+| Head at a junction, gate opening, open gates, running | itself |
+| Reserve | itself; `or_pay` takes one number; `on(unit)` can be read and prescribed |
 
-**Nothing changes after it is made.** A `Problem` is the watercourse with its
-limits; `with_limits` returns another one. `forecast | {...}` and `state | {...}`
+**Runs do not change a watercourse.** It holds no forecast and no state, so one
+object serves every run, also in parallel. `with_limits` returns another one, and
+`forecast | {...}` and `state | {...}`
 return a scenario and a corrected state. A schedule starts at the time of its
 state, also within a forecast that began earlier, so a rolling horizon is a
 loop over `solve` and `state_at`.
@@ -118,6 +128,70 @@ loop over `solve` and `state_at`.
 reject a bare number. `every="1d"` follows midnight in the time zone of the
 forecast, also on the 23-hour day in spring. A period that is only partly inside the
 horizon is an error unless `partial="clip"` or `"drop"` says otherwise.
+
+## The watercourse as a class
+
+A class body already is what we need: a list of definitions, each with a name.
+Python users know it from `dataclass`, `Enum`, pydantic and Django.
+
+- **Names are written once.** `lake = op.Reservoir(...)` names the reservoir
+  `lake`, in tables and in errors. The same holds for limits, so an error says
+  `firm: ...` and a result is `schedule.limits[valley.firm]`.
+- **Studies are inheritance.** A subclass adds, replaces or lifts what it needs.
+- **Loops work.** A tuple counts as its items, `lakes[0]`, `lakes[1]` and so on:
+  `floors = tuple(lake.level >= 12 for lake in lakes)`.
+- **Arguments work.** `__init__` can pass `limits=` and `price=` on to
+  `super().__init__`, computed from its own arguments.
+
+As `Enum` and `NamedTuple` can also be called, a watercourse built from a database
+takes the same parts as arguments. Each part then needs a `name=`:
+
+```python
+lakes = [op.Reservoir(storage=row.storage, level=row.level, name=row.name) for row in rows]
+valley = op.Watercourse([*lakes, *plants], price=spot, limits=[...], terminal_value=...)
+```
+
+Two mistakes would pass silently in a class body, so both raise an error when the
+class is defined: comparing two quantities, which gives `False` and no limit, and
+an attribute that hides a method such as `solve`.
+
+## Reserves
+
+Power held back for a reserve is a quantity that the solver decides, `fcr.up`. An
+obligation, its price and the most that can be sold are then ordinary limits:
+
+```python
+fcr = op.Reserve([g1, g2], response="30s", up_price=fcr_price)
+owed = (fcr.up >= 3).or_pay(300)
+offered = fcr.up <= 6
+
+schedule.select(station.power, fcr.up, first=fcr.up.on(g1))
+```
+
+The core has one price for a shortfall in both directions of a reserve, and the
+package says so when they differ. [Reserve products](reserves.md) says how the
+Nordic products map to such groups.
+
+## Water values
+
+A cut table is the least of several expressions, and one that depends on the price
+of electricity is a mapping from prices to such tables:
+
+```python
+above = lake.storage - 3e6
+wet = 0.001 * op.last_week(lake.inflow)
+terminal_value = op.by_price(
+    {
+        30.0: op.minimum(24_000 + 0.007 * above + wet, 24_000 + 0.004 * above),
+        60.0: op.minimum(45_000 + 0.014 * above + wet, 45_000 + 0.008 * above),
+    },
+    transit={river.storage: lake.storage},
+)
+```
+
+`last_week` and `transit` follow the core, see [coupled terminal water
+values](guide.md#coupled-terminal-water-values). All amounts are in m³, not
+million m³. `examples/market.py` uses both reserves and prices.
 
 ## Data in and out
 
@@ -138,6 +212,23 @@ that also has `times` and `ends`. `select` gives a `Table`, a `dict` of columns
 that prints as a table, also in a notebook.
 
 ## Alternatives
+
+### Where the model lives
+
+The first versions had `op.Problem([station], price=..., limits=[...])`, after
+cvxpy. It gave every name twice, `lake = op.Reservoir("Lake")`, put limits
+without names in a list, and made a problem out of what users call a watercourse.
+These were compared on paper, except the class, which was tried first with `ty`.
+
+| Design | Judgement |
+| --- | --- |
+| `op.solve(parts, forecast, state, price=, limits=, terminal_value=)` | No new concept, but `solve`, `simulate` and `validate` all repeat the same arguments. |
+| `valley.reservoir("Lake")`, `valley.limit(...)`: an object that is filled | Familiar from gurobipy. Each cell of a notebook changes it, a second run adds everything twice, and names are strings. |
+| `limits` as a method that yields them | Plain Python, but `self.` on every quantity, and the limits have no names. |
+| **A class body** | Chosen. Names once, studies by inheritance, and still callable for data. |
+
+The price is a small metaclass, whose only task is to give names. Type checkers
+need to know nothing about it.
 
 ### How a limit is written
 
@@ -197,8 +288,8 @@ it as one row of text without an error, so `Table` is a true `dict`.
   compares them, so that quantities can be dictionary keys.
 - Every reservoir needs an inflow in the forecast, even 0, since a forgotten
   inflow would give a plausible but wrong plan. A river has none unless stated.
-- Values that a forecast gives but the problem does not use are ignored, so that
-  one forecast can serve several problems.
+- Values that a forecast gives but the watercourse does not use are ignored, so that
+  one forecast can serve several watercourses.
 - `-20 <= flow <= 20` cannot work in Python, which would drop one side. It is an
   error for `ty` and when run; use `flow.between(-20, 20)`.
 - Known data may stand on either side of a comparison, except a column of polars
@@ -209,8 +300,11 @@ it as one row of text without an error, so `Table` is a true `dict`.
 - The limits in the [user guide](guide.md#limits), written in Python, give the
   same JSON, and `examples/cascade.py` gives the case in
   `examples/data/cascade.json` and the same income as the Rust example.
-- `tests/typing_mistakes.py` holds 35 wrong lines that `ty` must reject. The
+- `tests/typing_mistakes.py` holds 45 wrong lines that `ty` must reject. The
   whole package passes with every `ty` rule but one set to an error.
+- Prescribing the plan of a schedule with reserves earns the same, units keep reserves
+  within their range, and the value of the remaining water equals a separate
+  calculation from the cut table.
 - Three rolled horizons balance water, and `state_at` keeps what the core's own
   `restart_case` keeps.
 - Checked once by hand, outside the tests: forecasts from NumPy, pandas, polars and
@@ -221,8 +315,8 @@ it as one row of text without an error, so `Table` is a true `dict`.
 ## Structure
 
 The Python layer is plain Python without dependencies. It writes a `ScheduleCase` as JSON and reads trajectories by
-name. The Rust module `_native` has three functions, `solve`, `simulate` and
-`circle`, and one class, `Solution`. Writing a case of 672 intervals takes
+name. The Rust module `_native` has four functions, `solve`, `simulate`,
+`check` and `circle`, and one class, `Solution`. Writing a case of 672 intervals takes
 about 20 ms. The interpreter lock is released during a solve, so threads can
 solve in parallel.
 
@@ -232,8 +326,10 @@ solve in parallel.
   until its time limit, since the core cannot be cancelled.
 - A limit that looks back on river arrivals needs the past arrivals in the state,
   although they follow from the past releases.
-- Not yet in Python: reserves, water values that depend on price or inflow, saving
-  a schedule, and progress during a solve.
+- `validate` names all missing inputs and storages at once, but only the first of
+  other errors.
+- Not yet in Python: which cut decided the value of the remaining water, saving a
+  schedule, and progress during a solve.
 - There are no wheels. The package builds inside `nix develop`, which supplies
   SCIP and PIQP, and CI does not run its tests.
 
@@ -252,4 +348,6 @@ In order of value to Python:
 4. **Start from a schedule on a shifted horizon.** `controls_on` in
    `python/src/lib.rs` maps controls by name and time, and belongs in the core.
 5. **Past arrivals from past releases**, computed by the river equations.
-6. **Errors that name the limit or object as data**, not only in the message.
+6. **Limits on reserves in the one form of `Limit`.** Requirements, maxima and
+   shortfall prices would then be ordinary limits, with a price for each direction.
+7. **Errors that name the limit or object as data**, not only in the message.

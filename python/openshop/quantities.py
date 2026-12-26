@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import functools
 import operator
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Literal, cast, overload
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 from ._clock import Duration, Time
 from ._limits import (
@@ -23,10 +23,16 @@ from ._limits import (
     Limit,
     OperatingLimit,
     PriceableLimit,
+    ReserveLimit,
 )
-from .inputs import Data, Known, is_data, negative
+from .inputs import Data, Inflow, Known, is_data, negative
 
-type Kind = Literal["flow", "power", "storage", "level", "head", "opening", "open_gates", "running"]
+if TYPE_CHECKING:
+    from .components import Turbine
+
+type Kind = Literal[
+    "flow", "power", "storage", "level", "head", "opening", "open_gates", "running", "reserve"
+]
 type Measure = Literal["value", "rate", "change", "range"]
 type Partial = Literal["error", "clip", "drop"]
 """What to do with a period that reaches outside the known time."""
@@ -36,9 +42,15 @@ type Partial = Literal["error", "clip", "drop"]
 class Part:
     """One object that carries, stores or switches something."""
 
-    group: Literal["unit", "plant", "tunnel", "river", "reservoir", "boundary"]
+    group: Literal[
+        "unit", "plant", "tunnel", "river", "reservoir", "boundary", "junction", "reserve"
+    ]
     name: str
     arriving: bool = False
+    direction: Literal["up", "down"] | None = None
+    """Of a reserve."""
+    member: str | None = None
+    """The unit whose part of a reserve this is."""
 
 
 @dataclass(frozen=True)
@@ -100,6 +112,10 @@ class Subject:
     def __repr__(self) -> str:
         if self.kind == "head":
             text = " - ".join(f"{p.name}.level" for p in self.parts)
+        elif self.kind == "reserve":
+            owner = self.parts[0]
+            text = f"{owner.name}.{owner.direction}"
+            text += f".on({owner.member})" if owner.member is not None else ""
         else:
             name = "is_open" if self.kind == "open_gates" else self.kind
             terms = [f"{p.name}.{'arrival' if p.arriving else name}" for p in self.parts]
@@ -359,27 +375,52 @@ class WaterValue:
 
     slopes: tuple[tuple[Part, float], ...]
     constant: float = 0.0
+    inflow: tuple[tuple[Part, float], ...] = ()
+    """Income for each m³ of natural inflow in the last week."""
 
     def __add__(self, other: WaterValue | float) -> WaterValue:
         if isinstance(other, (int, float)):
-            return WaterValue(self.slopes, self.constant + other)
+            return WaterValue(self.slopes, self.constant + other, self.inflow)
         if not isinstance(other, WaterValue):
             return NotImplemented
-        slopes = dict(self.slopes)
-        for part, slope in other.slopes:
-            slopes[part] = slopes.get(part, 0.0) + slope
-        return WaterValue(tuple(slopes.items()), self.constant + other.constant)
+        return WaterValue(
+            _added(self.slopes, other.slopes),
+            self.constant + other.constant,
+            _added(self.inflow, other.inflow),
+        )
 
     __radd__ = __add__
 
     def __mul__(self, factor: float) -> WaterValue:
-        slopes = tuple((part, factor * slope) for part, slope in self.slopes)
-        return WaterValue(slopes, factor * self.constant)
+        slopes, inflow = (
+            tuple((part, factor * slope) for part, slope in terms)
+            for terms in (self.slopes, self.inflow)
+        )
+        return WaterValue(slopes, factor * self.constant, inflow)
 
     __rmul__ = __mul__
 
     def __sub__(self, other: WaterValue | float) -> WaterValue:
         return self + -1.0 * other
+
+
+type _Terms = tuple[tuple[Part, float], ...]
+
+
+def _added(a: _Terms, b: _Terms) -> _Terms:
+    slopes = dict(a)
+    for part, slope in b:
+        slopes[part] = slopes.get(part, 0.0) + slope
+    return tuple(slopes.items())
+
+
+def last_week(inflow: Inflow) -> WaterValue:
+    """Natural inflow in the last 168 hours of the horizon, m³, to be multiplied by a price.
+
+    It tells how a wet or dry end of the horizon changes a cut. A shorter horizon
+    counts as a week with the same mean inflow.
+    """
+    return WaterValue((), 0.0, ((Part(inflow.group, inflow.name), 1.0),))
 
 
 class Storage(_Stored):
@@ -488,32 +529,73 @@ class Starting:
         return f"{self.part.name}.starting"
 
 
+class Reserved(Observation[ReserveLimit]):
+    """Power that units hold back as a reserve, MW."""
+
+    def __init__(self, part: Part) -> None:
+        super().__init__(Subject("reserve", (part,)), ReserveLimit)
+
+    def on(self, unit: Turbine) -> Allocation:
+        """The part of one unit."""
+        return Allocation(Subject("reserve", (replace(self._subject.parts[0], member=unit.name),)))
+
+
+@dataclass(frozen=True)
+class Allocation:
+    """The part of one unit in a reserve, MW. It can be read and prescribed, not limited."""
+
+    _subject: Subject
+
+    def __repr__(self) -> str:
+        return repr(self._subject)
+
+
 type Quantity = Flow | Power | Storage | Opening | Running
 """What a state can give. The level of a reservoir follows from its storage."""
 
 
-def sum[Q: (Flow, Power, OpenGates)](terms: Iterable[Q]) -> Q:
-    """Sum of flows, powers or open gates. Unlike the built-in `sum`, it is never 0."""
+def sum[Q: (Flow, Power, OpenGates, WaterValue)](terms: Iterable[Q]) -> Q:
+    """Sum of quantities of one kind. Unlike the built-in `sum`, it is never 0."""
     return functools.reduce(operator.add, terms)
 
 
+type Transits = Mapping[Transit, Storage]
+
+
 @dataclass(frozen=True)
-class LeastValue:
+class _JointValue:
+    """A value that several reservoirs share."""
+
+    def __add__(self, other: TerminalValue) -> TerminalSum:
+        return TerminalSum((cast(JointValue, self),)) + other
+
+    __radd__ = __add__
+
+
+@dataclass(frozen=True)
+class LeastValue(_JointValue):
     """The least of several values of stored water: concave, as in cut tables."""
 
     cuts: tuple[WaterValue, ...]
+    transit: tuple[tuple[Transit, Storage], ...] = ()
 
-    def __add__(self, other: TerminalValue) -> TerminalSum:
-        return TerminalSum((self,)) + other
 
-    __radd__ = __add__
+@dataclass(frozen=True)
+class PricedValue(_JointValue):
+    """Values of stored water at several prices of electricity."""
+
+    levels: tuple[tuple[float, LeastValue], ...]
+    transit: tuple[tuple[Transit, Storage], ...] = ()
+
+
+type JointValue = LeastValue | PricedValue
 
 
 @dataclass(frozen=True)
 class TerminalSum:
     """Sum of water values that concern different reservoirs."""
 
-    terms: tuple[WaterValue | LeastValue, ...]
+    terms: tuple[WaterValue | JointValue, ...]
 
     def __add__(self, other: TerminalValue) -> TerminalSum:
         return TerminalSum(
@@ -523,10 +605,38 @@ class TerminalSum:
     __radd__ = __add__
 
 
-type TerminalValue = WaterValue | LeastValue | TerminalSum
+type TerminalValue = WaterValue | JointValue | TerminalSum
 """Income after the horizon from the water that is left."""
 
 
-def minimum(*cuts: WaterValue) -> LeastValue:
-    """The least of several water values, each an upper bound on future income."""
-    return LeastValue(cuts)
+def minimum(*cuts: WaterValue, transit: Transits | None = None) -> LeastValue:
+    """The least of several water values, each an upper bound on future income.
+
+    Args:
+        transit: `{river.storage: lake.storage}` values water on its way like water in
+            the reservoir that it will reach, at the slope of the initial state.
+    """
+    return LeastValue(cuts, tuple((transit or {}).items()))
+
+
+def by_price(
+    levels: Mapping[float, WaterValue | LeastValue], *, transit: Transits | None = None
+) -> PricedValue:
+    """A water value that depends on the price of electricity.
+
+    The mean price of the last week, or of a shorter horizon, selects the two nearest
+    levels, and the income is interpolated between them. Beyond the levels the nearest holds.
+
+    ```python
+    by_price({20.0: minimum(cut_1, cut_2), 60.0: minimum(cut_3, cut_4)})
+    ```
+
+    Args:
+        levels: Water values by price, currency/MWh.
+        transit: As in `minimum`.
+    """
+    found = {
+        price: value if isinstance(value, LeastValue) else LeastValue((value,))
+        for price, value in sorted(levels.items())
+    }
+    return PricedValue(tuple(found.items()), tuple((transit or {}).items()))

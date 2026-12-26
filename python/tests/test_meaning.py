@@ -9,19 +9,26 @@ import pytest
 import openshop as op
 from openshop._json import Json
 
-lake = op.Reservoir("Lake", storage=(1e6, 4e6), level={1e6: 60.0, 4e6: 120.0})
-upper = op.Reservoir("Upper", storage=(1e6, 4e6), level={1e6: 160.0, 4e6: 220.0})
-fjord = op.Boundary("Fjord", level=20.0)
-bypass = op.River("Bypass", lake, fjord, capacity=30, minimum_flow=1.0)
-brook = op.River("Brook", op.RiverJunction("Below the dam"), fjord, capacity=30, delay="2h")
-g1 = op.Turbine("G1", flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9)
-g2 = op.Turbine("G2", flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9)
-station = op.Plant("Station", lake, fjord, [g1, g2])
+lake = op.Reservoir(storage=(1e6, 4e6), level={1e6: 60.0, 4e6: 120.0}, name="Lake")
+upper = op.Reservoir(storage=(1e6, 4e6), level={1e6: 160.0, 4e6: 220.0}, name="Upper")
+fjord = op.Boundary(level=20.0, name="Fjord")
+bypass = op.River(lake, fjord, capacity=30, minimum_flow=1.0, name="Bypass")
+brook = op.River(
+    op.RiverJunction(name="Below the dam"), fjord, capacity=30, delay="2h", name="Brook"
+)
+g1 = op.Turbine(flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9, name="G1")
+g2 = op.Turbine(flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9, name="G2")
+station = op.Plant(lake, fjord, [g1, g2], name="Station")
 gate = op.Tunnel(
-    "Gate", upper, lake, capacity=20, passage=op.Loss(0.05, gate=True), gate=op.Gate([0, (0.2, 1)])
+    upper,
+    lake,
+    capacity=20,
+    passage=op.Loss(0.05, gate=True),
+    gate=op.Gate([0, (0.2, 1)]),
+    name="Gate",
 )
 side = op.Tunnel(
-    "Side", upper, lake, capacity=20, passage=op.Loss(0.05, gate=True), gate=op.Gate([0, 1])
+    upper, lake, capacity=20, passage=op.Loss(0.05, gate=True), gate=op.Gate([0, 1]), name="Side"
 )
 
 COMPONENTS: list[op.Component] = [station, bypass, brook, gate, side]
@@ -34,8 +41,8 @@ STATE = op.State({lake.storage: 3e6, upper.storage: 3e6})
 
 
 def stated(limit: op.Rule, state: op.State = STATE) -> dict[str, Json]:
-    problem = op.Problem(COMPONENTS, price=50.0, limits=[limit])
-    limits = problem._case(FORECAST, state)[0]["limits"]
+    valley = op.Watercourse(COMPONENTS, price=50.0, limits=[limit])
+    limits = valley._case(FORECAST, state)[0]["limits"]
     assert isinstance(limits, list)
     row = limits[0]
     assert isinstance(row, dict)
@@ -209,7 +216,7 @@ def test_rules_between_objects() -> None:
         op.at_most_one(g1, [g2]),
         op.wait_after_closing([gate], plants=[station], wait="3h"),
     ]
-    case = op.Problem(COMPONENTS, price=50.0, limits=rules)._case(FORECAST, STATE)[0]
+    case = op.Watercourse(COMPONENTS, price=50.0, limits=rules)._case(FORECAST, STATE)[0]
     system = case["system"]
     assert isinstance(system, dict)
     assert system["commitment_exclusions"] == [
@@ -222,8 +229,8 @@ def test_cut_table_states_marginal_values() -> None:
     """The example of "Coupled terminal water values" in docs/guide.md."""
     above = lake.storage - 482_000
     value = op.minimum(10_000 + 0.04 * above, 10_000 + 0.01 * above)
-    problem = op.Problem(COMPONENTS, price=50.0, terminal_value=value + 0.02 * upper.storage)
-    case = problem._case(FORECAST, STATE)[0]
+    valley = op.Watercourse(COMPONENTS, price=50.0, terminal_value=value + 0.02 * upper.storage)
+    case = valley._case(FORECAST, STATE)[0]
     assert case["terminal_values"] == [
         {
             "name": "terminal value 1",
@@ -233,10 +240,12 @@ def test_cut_table_states_marginal_values() -> None:
                         {
                             "rhs": pytest.approx(10_000 - 0.04 * 482_000),
                             "storage": {"Lake": {"reference_mm3": 0.0, "value_per_mm3": 40_000}},
+                            "inflow_per_mm3": {},
                         },
                         {
                             "rhs": pytest.approx(10_000 - 0.01 * 482_000),
                             "storage": {"Lake": {"reference_mm3": 0.0, "value_per_mm3": 10_000}},
+                            "inflow_per_mm3": {},
                         },
                     ]
                 }
@@ -254,7 +263,7 @@ def _plain(value: Any) -> Any:
     """Without order of objects, defaults of the core and rounding."""
     if isinstance(value, dict):
         kept = {k: _plain(v) for k, v in value.items()}
-        defaults = {"allocation": 1.0, "electrical_efficiency": 1.0}
+        defaults = {"allocation": 1.0, "electrical_efficiency": 1.0, "available": 1.0}
         return {
             k: v
             for k, v in sorted(kept.items())
@@ -267,9 +276,72 @@ def _plain(value: Any) -> Any:
     return round(value, 12) if isinstance(value, float) else value
 
 
+def _as_attributes(value: Any) -> Any:
+    """`"Upper A"` is `upper_a` in a class."""
+    if isinstance(value, dict):
+        return {k: _as_attributes(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_as_attributes(v) for v in value]
+    return value.lower().replace(" ", "_") if isinstance(value, str) else value
+
+
+def test_a_reserve_states_its_market() -> None:
+    """The example of "Spinning reserve capacity" in docs/guide.md, with a price for what lacks."""
+    spinning = op.Reserve([g1], response="15m", up_price=25.0, name="Spinning")
+    limits = [
+        (spinning.up >= 3).or_pay(300),
+        spinning.up <= least,
+        (spinning.down >= 2).or_pay(300),
+    ]
+    case = op.Watercourse([*COMPONENTS, spinning], price=50.0, limits=limits)._case(FORECAST, STATE)
+    assert case[0]["limits"] == []
+    assert json.loads(json.dumps(case[0]["reserve_groups"])) == [
+        {
+            "name": "Spinning",
+            "units": ["G1"],
+            "response_hours": 0.25,
+            "activation_hours": 0.0,
+            "up_price": 25.0,
+            "down_price": 0.0,
+            "up_requirement": 3.0,
+            "down_requirement": 2.0,
+            "up_max": {"times": [0, 12], "values": [4, 6]},
+            "shortfall_cost": 300.0,
+        }
+    ]
+    uneven = [(spinning.up >= 3).or_pay(300), spinning.down >= 2]
+    with pytest.raises(op.InputError, match="costs the same up and down"):
+        op.Watercourse([*COMPONENTS, spinning], price=50.0, limits=uneven)._case(FORECAST, STATE)
+
+
+def test_water_values_by_price_and_inflow() -> None:
+    wet = 0.001 * op.last_week(lake.inflow)
+    value = op.by_price(
+        {60.0: 5_000 + 0.03 * lake.storage, 20.0: op.minimum(0.01 * lake.storage + wet)},
+        transit={brook.storage: lake.storage},
+    )
+    case = op.Watercourse(COMPONENTS, price=50.0, terminal_value=value)._case(FORECAST, STATE)[0]
+
+    def cut(rhs: float, slope: float, inflow: dict[str, float]) -> dict[str, object]:
+        storage = {"Lake": {"reference_mm3": 0.0, "value_per_mm3": pytest.approx(slope)}}
+        return {"rhs": rhs, "storage": storage, "inflow_per_mm3": inflow}
+
+    assert case["terminal_values"] == [
+        {
+            "name": "terminal value 1",
+            "slices": [
+                {"price": 20.0, "cuts": [cut(0.0, 10_000, {"Lake": 1000.0})]},
+                {"price": 60.0, "cuts": [cut(5_000, 30_000, {})]},
+            ],
+            "transit_to": {"Brook": "Lake"},
+        }
+    ]
+
+
 def test_cascade_is_the_case_of_the_rust_example() -> None:
     from examples import cascade
 
     path = Path(__file__).parents[2] / "examples/data/cascade.json"
-    case = cascade.problem._case(cascade.forecast, cascade.state)[0]
-    assert _plain(json.loads(json.dumps(case))) == _plain(json.loads(path.read_text()))
+    case = cascade.c._case(cascade.forecast, cascade.state)[0]
+    theirs = json.loads(path.read_text())
+    assert _plain(json.loads(json.dumps(case))) == _plain(_as_attributes(theirs))

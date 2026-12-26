@@ -1,4 +1,4 @@
-"""State a problem, a forecast and a state as a case of the core."""
+"""State a watercourse, a forecast and a state as a case of the core."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ from ._limits import AtMostOne, Limit, Rule
 from .components import (
     Boundary,
     Component,
-    Junction,
     Plant,
+    Reserve,
     Reservoir,
     River,
     RiverJunction,
@@ -28,8 +28,10 @@ from .quantities import (
     At,
     Between,
     Every,
+    JointValue,
     LeastValue,
     Part,
+    PricedValue,
     Rolling,
     Running,
     Subject,
@@ -43,18 +45,18 @@ CUBIC_METRES_PER_MM3 = 1e6
 
 
 @dataclass(frozen=True)
-class Watercourse:
-    """All components of a problem, each once."""
+class Network:
+    """All components of a watercourse, each once."""
 
     reservoirs: tuple[Reservoir, ...]
     boundaries: tuple[Boundary, ...]
-    junctions: tuple[Junction, ...]
     rivers: tuple[River, ...]
     tunnels: tuple[Tunnel, ...]
     plants: tuple[Plant, ...]
+    reserves: tuple[Reserve, ...]
 
     @classmethod
-    def of(cls, components: Iterable[Component]) -> Watercourse:
+    def of(cls, components: Iterable[Component]) -> Network:
         found: dict[tuple[str, str], Component] = {}
 
         def visit(component: Component) -> None:
@@ -79,10 +81,10 @@ class Watercourse:
         return cls(
             every(Reservoir),
             every(Boundary),
-            every(Junction),
             every(River),
             every(Tunnel),
             every(Plant),
+            every(Reserve),
         )
 
     def units_of(self, part: Part) -> list[Part]:
@@ -105,7 +107,7 @@ def explain[T](name: str, state: Callable[[], T]) -> T:
 class Lowering:
     """Knows everything that turns expressions into numbers on the clock of a case."""
 
-    watercourse: Watercourse
+    network: Network
     forecast: Forecast
     past: Histories
     names: dict[Limit, str] = field(default_factory=dict)
@@ -126,29 +128,33 @@ class Lowering:
     def json(
         self, price: Data, rules: Sequence[Rule], terminal: TerminalValue | None
     ) -> dict[str, Json]:
+        stated = [rule for rule in rules if isinstance(rule, Limit)]
+        reserved = [limit for limit in stated if limit.subject.kind == "reserve"]
+        limits = [limit for limit in stated if limit.subject.kind != "reserve"]
         system = self.system(rules)
         groups = self.terminal(terminal, system) if terminal is not None else []
         case: dict[str, Json] = {
             "system": system,
             "grid": self.grid,
             "prices": explain("price", lambda: self.values(price)),
-            "limits": self.limits([rule for rule in rules if isinstance(rule, Limit)]),
+            "limits": self.limits(limits),
             "terminal_values": groups,
+            "reserve_groups": self.reserves(reserved),
         }
         if self.past.state._previous_hours is not None:
             case["previous_interval_hours"] = self.past.state._previous_hours
         if unused := self.past.unused():
-            raise InputError(f"the state gives {', '.join(unused)}, which the problem lacks")
+            raise InputError(f"the state gives {', '.join(unused)}, which the watercourse lacks")
         return case
 
     def values(self, data: Data) -> Json:
         return self.forecast._held(data).json()
 
     def system(self, rules: Sequence[Rule]) -> dict[str, list[dict[str, Json]]]:
-        w, past, values = self.watercourse, self.past, self.values
+        w, past, values = self.network, self.past, self.values
 
         def stated(
-            component: Reservoir | Boundary | Junction | River | Tunnel | Plant,
+            component: Reservoir | Boundary | River | Tunnel | Plant,
         ) -> dict[str, Json]:
             return explain(component.name, lambda: component._json(values))
 
@@ -190,7 +196,7 @@ class Lowering:
         for rule in rules:
             if isinstance(rule, AtMostOne):
                 groups = [[unit.name for unit in group] for group in rule.groups]
-                name = f"at most one of {groups}"
+                name = rule.label or f"at most one of {groups}"
                 exclusions.append({"name": name, "groups": groups})
             elif not isinstance(rule, Limit):
                 waits.append(
@@ -203,7 +209,6 @@ class Lowering:
         return {
             "reservoirs": reservoirs,
             "boundaries": [stated(b) for b in w.boundaries],
-            "junctions": [stated(j) for j in w.junctions],
             "rivers": rivers,
             "tunnels": tunnels,
             "plants": [stated(p) for p in w.plants],
@@ -221,31 +226,82 @@ class Lowering:
         groups: list[Json] = []
         valued: set[Part] = set()
         for term in value.terms if isinstance(value, TerminalSum) else (value,):
-            cuts = term.cuts if isinstance(term, LeastValue) else (term,)
-            parts = list(dict.fromkeys(part for cut in cuts for part, _ in cut.slopes))
+            levels = _levels(term)
+            slopes = [cut.slopes for _, cuts in levels for cut in cuts]
+            parts = list(dict.fromkeys(part for cut in slopes for part, _ in cut))
             for part in parts:
                 if part in valued:
                     raise InputError(f"terminal value: {part.name}.storage is valued twice")
                 valued.add(part)
-            if isinstance(term, WaterValue):
+            if isinstance(term, WaterValue) and not term.inflow:
                 for part, slope in term.slopes:
-                    rows = system["rivers" if part.group == "river" else "reservoirs"]
-                    row = next((r for r in rows if r["name"] == part.name), None)
-                    if row is None:
-                        raise InputError(f"terminal value: the problem has no {part.name}")
-                    row["water_value"] = slope
+                    self.valued(system, part)["water_value"] = slope
                 continue
             if any(part.group == "river" for part in parts):
                 raise InputError(
-                    "terminal value: add the value of water in rivers outside minimum()"
+                    "terminal value: value water in rivers by minimum(..., transit=), "
+                    "or add it outside"
                 )
-            groups.append(
-                {
-                    "name": f"terminal value {len(groups) + 1}",
-                    "slices": [{"cuts": [_cut(cut, parts) for cut in cuts]}],
-                }
-            )
+            group: dict[str, Json] = {
+                "name": f"terminal value {len(groups) + 1}",
+                "slices": [
+                    {
+                        **({} if price is None else {"price": price}),
+                        "cuts": [_cut(cut, parts) for cut in cuts],
+                    }
+                    for price, cuts in levels
+                ],
+            }
+            if isinstance(term, (LeastValue, PricedValue)) and term.transit:
+                transit: dict[str, Json] = {}
+                for river, lake in term.transit:
+                    if river._part in valued:
+                        raise InputError(f"terminal value: {river!r} is valued twice")
+                    valued.add(river._part)
+                    self.valued(system, river._part)
+                    transit[river._part.name] = lake._subject.parts[0].name
+                group["transit_to"] = transit
+            groups.append(group)
         return groups
+
+    def valued(self, system: dict[str, list[dict[str, Json]]], part: Part) -> dict[str, Json]:
+        """The component whose water has a value."""
+        rows = system["rivers" if part.group == "river" else "reservoirs"]
+        row = next((r for r in rows if r["name"] == part.name), None)
+        if row is None:
+            raise InputError(f"terminal value: the watercourse has no {part.name}")
+        return row
+
+    # Reserves
+
+    def reserves(self, limits: Sequence[Limit]) -> list[Json]:
+        """Reserves with their obligations and greatest offers."""
+        rows = {
+            r.name: explain(r.name, lambda r=r: r._json(self.values)) for r in self.network.reserves
+        }
+        for limit in limits:
+            part = limit.subject.parts[0]
+            if part.name not in rows:
+                raise InputError(f"{limit.name}: the watercourse has no reserve {part.name}")
+            row = rows[part.name]
+            self.names[limit] = limit.name
+            for bound, key in ((limit.lower, "requirement"), (limit.upper, "max")):
+                if bound is None:
+                    continue
+                if f"{part.direction}_{key}" in row:
+                    raise InputError(f"{limit.name}: {limit.subject!r} already has such a limit")
+                row[f"{part.direction}_{key}"] = explain(limit.name, lambda b=bound: self.values(b))
+            if limit.lower is None:
+                if limit.price is not None:
+                    raise InputError(f"{limit.name}: only a missing reserve can have a price")
+                continue
+            price = self.values(limit.price) if limit.price is not None else None
+            if row.setdefault("shortfall_cost", price) != price:
+                raise InputError(
+                    f"{limit.name}: a missing reserve costs the same up and down, "
+                    "or is ruled out in both"
+                )
+        return [*rows.values()]
 
     # Limits
 
@@ -367,14 +423,14 @@ class Lowering:
         """Whether the past of a flow or power is known from `time` on."""
         if seen.kind not in ("flow", "power"):
             return False
-        parts = [unit for part in seen.parts for unit in self.watercourse.units_of(part)]
+        parts = [unit for part in seen.parts for unit in self.network.units_of(part)]
         return all(self.past.get(seen.kind, part).reaches(time) for part in parts)
 
     def summed_past(self, seen: Subject) -> History:
         """Past of a sum with tunnels or arrivals, which have no history of their own."""
         if not any(p.arriving or p.group == "tunnel" for p in seen.parts) or seen.added:
             return History()
-        parts = [unit for part in seen.parts for unit in self.watercourse.units_of(part)]
+        parts = [unit for part in seen.parts for unit in self.network.units_of(part)]
         terms = [self.past.get("flow", part) for part in parts]
         if not all(term.times for term in terms):
             return History()
@@ -384,6 +440,15 @@ class Lowering:
             tuple(edges),
             tuple(math.fsum(term.at(a) for term in terms) for a, _ in pairwise(edges)),
         )
+
+
+def _levels(
+    value: WaterValue | JointValue,
+) -> list[tuple[float | None, tuple[WaterValue, ...]]]:
+    """Cuts by price, or for every price."""
+    if isinstance(value, PricedValue):
+        return [(price, least.cuts) for price, least in value.levels]
+    return [(None, value.cuts if isinstance(value, LeastValue) else (value,))]
 
 
 def _cut(cut: WaterValue, parts: Sequence[Part]) -> Json:
@@ -397,11 +462,12 @@ def _cut(cut: WaterValue, parts: Sequence[Part]) -> Json:
             }
             for p in parts
         },
+        "inflow_per_mm3": {p.name: slope * CUBIC_METRES_PER_MM3 for p, slope in cut.inflow},
     }
 
 
-def inputs_of(watercourse: Watercourse, price: Data, rules: Sequence[Rule]) -> frozenset[Input]:
-    """All inputs to which a problem refers."""
+def inputs_of(network: Network, price: Data | None, rules: Sequence[Rule]) -> frozenset[Input]:
+    """All inputs to which a watercourse refers."""
     found: set[Input] = set()
 
     def note(data: Data | None) -> Json:
@@ -409,8 +475,8 @@ def inputs_of(watercourse: Watercourse, price: Data, rules: Sequence[Rule]) -> f
         return 0.0
 
     note(price)
-    w = watercourse
-    for component in (*w.reservoirs, *w.boundaries, *w.junctions, *w.rivers, *w.tunnels, *w.plants):
+    w = network
+    for component in (*w.reservoirs, *w.boundaries, *w.rivers, *w.tunnels, *w.plants, *w.reserves):
         component._json(note)
     for plant in w.plants:
         for unit in plant.units:
@@ -422,4 +488,4 @@ def inputs_of(watercourse: Watercourse, price: Data, rules: Sequence[Rule]) -> f
     return frozenset(found)
 
 
-__all__ = ["Lowering", "RiverJunction", "Watercourse", "inputs_of"]
+__all__ = ["Lowering", "Network", "RiverJunction", "inputs_of"]

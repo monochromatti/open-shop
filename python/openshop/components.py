@@ -2,9 +2,10 @@
 
 An argument such as `storage=(1e6, 4e6)` gives the range of a quantity, and the
 attribute of the same name, `lake.storage`, is the quantity itself. Components
-refer to each other directly, so a problem finds all of them from a few.
+refer to each other directly, so a watercourse finds all of them from a few.
 They hold no forecast and no state: values that change with each run, such as
-`lake.inflow`, are given to `Problem.solve`.
+`lake.inflow`, are given to `Watercourse.solve`. The body of a `Watercourse` names what
+is assigned in it. Elsewhere, pass `name=`.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ from collections.abc import Callable, Mapping, Sequence
 
 from ._clock import Duration, hours
 from ._json import Json
+from ._limits import Limit
+from ._names import Named
 from .hydraulics import (
     Curve,
     Delay,
@@ -30,13 +33,16 @@ from .inputs import Data, Inflow
 from .quantities import (
     Flow,
     Level,
+    Observation,
     OpenGates,
     Opening,
     Part,
     Power,
+    Reserved,
     Running,
     Starting,
     Storage,
+    Subject,
     Transit,
     WaterLevel,
 )
@@ -50,18 +56,12 @@ def _bounds(limits: Range) -> Json:
     return {"min": limits[0], "max": limits[1]}
 
 
-class _Named:
-    def __init__(self, name: str) -> None:
-        self.name = name
-
-    def __repr__(self) -> str:
-        return f"{type(self).__name__}({self.name!r})"
-
-
-class Reservoir(_Named):
+class Reservoir(Named):
     """A lake or pond."""
 
-    def __init__(self, name: str, *, storage: Range, level: Curve | Polynomial) -> None:
+    def __init__(
+        self, *, storage: Range, level: Curve | Polynomial, name: str | None = None
+    ) -> None:
         """
         Args:
             storage: Least and greatest storage, m³.
@@ -97,10 +97,10 @@ class Reservoir(_Named):
         }
 
 
-class Boundary(_Named):
+class Boundary(Named):
     """The sea, or other water whose level is known."""
 
-    def __init__(self, name: str, *, level: Data) -> None:
+    def __init__(self, *, level: Data, name: str | None = None) -> None:
         """
         Args:
             level: Water level, m.
@@ -116,35 +116,35 @@ class Boundary(_Named):
         return {"name": self.name, "head": resolve(self._level)}
 
 
-class Junction(_Named):
-    """A point where tunnels meet under pressure."""
+class Junction(Named):
+    """A point where tunnels and plants meet under pressure, without storing water."""
 
-    def __init__(self, name: str, *, head: Range) -> None:
-        """
-        Args:
-            head: Least and greatest pressure head, m.
-        """
+    def __init__(self, *, name: str | None = None) -> None:
         super().__init__(name)
-        self._head = head
 
-    def _json(self, resolve: Resolve) -> dict[str, Json]:
-        return {"name": self.name, "head": _bounds(self._head)}
+    @property
+    def level(self) -> Observation[Limit]:
+        """Pressure head, m. A limit holds at every moment."""
+        return Observation(Subject("level", (Part("junction", self.name),)), Limit)
 
 
-class RiverJunction(_Named):
+class RiverJunction(Named):
     """A point where rivers meet, part or begin below an outlet."""
+
+    def __init__(self, *, name: str | None = None) -> None:
+        super().__init__(name)
 
 
 type Node = Reservoir | Junction | Boundary
 """Where a tunnel or plant can end: a point with a water level or pressure."""
 
 
-class _Switched(_Named):
+class _Switched(Named):
     """Something that is started and stopped."""
 
     def __init__(
         self,
-        name: str,
+        name: str | None,
         start_cost: Data,
         stop_cost: Data,
         minimum_up: Duration,
@@ -170,7 +170,6 @@ class River(_Switched):
 
     def __init__(
         self,
-        name: str,
         source: Reservoir | RiverJunction,
         target: Reservoir | Boundary | RiverJunction,
         *,
@@ -182,6 +181,7 @@ class River(_Switched):
         stop_cost: Data = 0.0,
         minimum_up: Duration = "0h",
         minimum_down: Duration = "0h",
+        name: str | None = None,
     ) -> None:
         """
         Args:
@@ -240,12 +240,11 @@ class River(_Switched):
         }
 
 
-class Tunnel(_Named):
+class Tunnel(Named):
     """A tunnel, channel, gate, weir or spillway between two water levels."""
 
     def __init__(
         self,
-        name: str,
         source: Node,
         target: Node | River,
         *,
@@ -253,6 +252,7 @@ class Tunnel(_Named):
         passage: Passage = (),
         gate: Gate | None = None,
         into: River | None = None,
+        name: str | None = None,
     ) -> None:
         """
         Args:
@@ -348,7 +348,6 @@ class Turbine(_Machine):
 
     def __init__(
         self,
-        name: str,
         *,
         flow: Range,
         power: Range,
@@ -357,10 +356,13 @@ class Turbine(_Machine):
         generator: float | Curve = 1.0,
         penstock_loss: float = 0.0,
         minimum_efficiency: float = 0.0,
+        reserve_available: Data = 1.0,
+        reserve_energy: tuple[float, float] | None = None,
         start_cost: Data = 0.0,
         stop_cost: Data = 0.0,
         minimum_up: Duration = "0h",
         minimum_down: Duration = "0h",
+        name: str | None = None,
     ) -> None:
         """
         Args:
@@ -371,6 +373,9 @@ class Turbine(_Machine):
             generator: Electrical efficiency: a constant, or by power in MW.
             penstock_loss: Factor R of the head loss R·Q², s²/m⁵.
             minimum_efficiency: Least hydraulic efficiency while running.
+            reserve_available: 1 while the unit may hold reserves, otherwise 0.
+            reserve_energy: Energy up and down that the unit can deliver to all reserves
+                that last, MWh.
             start_cost: Cost of each start.
             stop_cost: Cost of each stop.
             minimum_up: Least time from a start to the next stop.
@@ -384,12 +389,17 @@ class Turbine(_Machine):
         self._electrical = generator
         self._penstock_loss = penstock_loss
         self._minimum_efficiency = minimum_efficiency
+        self._reserve_available = reserve_available
+        self._reserve_energy = reserve_energy
 
     def _json(self, plant: str, resolve: Resolve) -> dict[str, Json]:
+        up, down = self._reserve_energy or (None, None)
+        available = resolve(self._reserve_available)
         return {
             **self._common(plant, resolve),
             "efficiency": _efficiency(self._efficiency),
             "minimum_efficiency": self._minimum_efficiency,
+            "reserve": {"available": available, "up_energy": up, "down_energy": down},
         }
 
 
@@ -398,7 +408,6 @@ class Pump(_Machine):
 
     def __init__(
         self,
-        name: str,
         *,
         flow: Range,
         power: Range,
@@ -410,6 +419,7 @@ class Pump(_Machine):
         stop_cost: Data = 0.0,
         minimum_up: Duration = "0h",
         minimum_down: Duration = "0h",
+        name: str | None = None,
     ) -> None:
         """
         Args:
@@ -453,7 +463,6 @@ class Plant(_Switched):
 
     def __init__(
         self,
-        name: str,
         source: Node,
         target: Node,
         units: Sequence[Turbine] | Sequence[Pump],
@@ -464,6 +473,7 @@ class Plant(_Switched):
         stop_cost: Data = 0.0,
         minimum_up: Duration = "0h",
         minimum_down: Duration = "0h",
+        name: str | None = None,
     ) -> None:
         """
         Args:
@@ -508,4 +518,64 @@ class Plant(_Switched):
         }
 
 
-type Component = Reservoir | Boundary | Junction | RiverJunction | River | Tunnel | Plant
+class Reserve(Named):
+    """Power that running turbines keep ready, up or down, for a reserve market or an obligation.
+
+    `up` and `down` are the MW that all its units hold. Limit them to state an
+    obligation or the most that can be sold:
+
+    ```python
+    fcr = Reserve([g1, g2], response="30s", up_price=fcr_price)
+    obligation = (fcr.up >= 5).or_pay(300)
+    offer = fcr.up <= 12
+    ```
+    """
+
+    def __init__(
+        self,
+        units: Sequence[Turbine],
+        *,
+        response: Duration,
+        activation: Duration = "0h",
+        up_price: Data = 0.0,
+        down_price: Data = 0.0,
+        name: str | None = None,
+    ) -> None:
+        """
+        Args:
+            units: Turbines that may take part.
+            response: Time to reach the reserved power.
+            activation: How long the units must be able to deliver it. If positive, each
+                turbine needs a `reserve_energy`.
+            up_price: Income from power held for an increase, currency/MW per hour.
+            down_price: The same for a decrease.
+        """
+        super().__init__(name)
+        self.units = tuple(units)
+        self._response = response
+        self._activation = activation
+        self._up_price = up_price
+        self._down_price = down_price
+
+    @property
+    def up(self) -> Reserved:
+        """Power by which the units can increase, MW."""
+        return Reserved(Part("reserve", self.name, direction="up"))
+
+    @property
+    def down(self) -> Reserved:
+        """Power by which the units can decrease, MW."""
+        return Reserved(Part("reserve", self.name, direction="down"))
+
+    def _json(self, resolve: Resolve) -> dict[str, Json]:
+        return {
+            "name": self.name,
+            "units": [unit.name for unit in self.units],
+            "response_hours": hours(self._response),
+            "activation_hours": hours(self._activation),
+            "up_price": resolve(self._up_price),
+            "down_price": resolve(self._down_price),
+        }
+
+
+type Component = Reservoir | Boundary | Junction | RiverJunction | River | Tunnel | Plant | Reserve

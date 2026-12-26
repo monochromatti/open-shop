@@ -30,7 +30,7 @@ class Forecast:
         """
         Args:
             times: When each interval begins: dates, or numbers of hours.
-            values: Numbers for the inputs that a problem refers to.
+            values: Numbers for the inputs that a watercourse refers to.
             end: End of the last interval. By default, it is as long as the one before.
         """
         moments = [moment(t) for t in times]

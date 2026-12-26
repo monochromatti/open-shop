@@ -146,6 +146,13 @@ impl Solution {
                 let levels = s.storage[r].iter().map(level).collect::<PyResult<_>>()?;
                 (time.node(r).into(), levels)
             }
+            "junction.level" => {
+                let j = (system.junctions().iter())
+                    .position(|n| *n == name)
+                    .ok_or_else(|| InputError::new_err(format!("no junction {name}")))?;
+                let node = system.reservoirs.len() + j;
+                (time.node(node).into(), s.head[node].clone())
+            }
             "boundary.level" => {
                 let b = row(system.boundaries.iter().map(|x| &x.name), name)?;
                 let level = |t: &f64| system.boundaries[b].head.at(*t).unwrap_or(f64::NAN);
@@ -230,6 +237,23 @@ impl Solution {
     /// Everything except trajectories, as JSON.
     fn summary(&self) -> PyResult<String> {
         let s = &self.schedule;
+        let groups = &self.problem.case().reserve_groups;
+        let reserves: BTreeMap<_, _> = s
+            .reserves
+            .iter()
+            .flat_map(|r| {
+                groups.iter().enumerate().map(|(k, group)| {
+                    let row = json!({
+                        "units": group.units,
+                        "up": r.capacity.up[k],
+                        "down": r.capacity.down[k],
+                        "up_shortfall": r.up_shortfall[k],
+                        "down_shortfall": r.down_shortfall[k],
+                    });
+                    (&group.name, row)
+                })
+            })
+            .collect();
         let converged = s.time_error.as_ref().is_some_and(|e| e.converged());
         Ok(json!({
             "objective": s.objective,
@@ -241,6 +265,7 @@ impl Solution {
             "limits": s.limits,
             "income": self.problem.objective_components(s).map_err(raise)?,
             "bound": self.bound,
+            "reserves": reserves,
         })
         .to_string())
     }
@@ -322,6 +347,14 @@ fn solve(
     })
 }
 
+/// Prepare a case, which finds all input errors, without solving it.
+#[pyfunction]
+fn check(py: Python<'_>, case: &str) -> PyResult<()> {
+    let case: ScheduleCase = serde_json::from_str(case).map_err(malformed)?;
+    py.detach(|| SchedulingProblem::from_owned(case).map(drop))
+        .map_err(raise)
+}
+
 /// Simulate prescribed controls without optimizing.
 #[pyfunction]
 fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
@@ -351,5 +384,5 @@ fn circle(diameter: f64) -> PyResult<String> {
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::{Solution, circle, simulate, solve};
+    use super::{Solution, check, circle, simulate, solve};
 }

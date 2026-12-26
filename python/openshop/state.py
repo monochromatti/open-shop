@@ -78,6 +78,10 @@ class State:
         state._previous_hours = previous_hours
         return state
 
+    def _gives(self, quantity: Quantity) -> bool:
+        subject = quantity._subject
+        return (subject.kind, subject.parts[0]) in self._values
+
     def __or__[Q: Quantity](self, values: Mapping[Q, Past]) -> State:
         """The same state with other values, such as measurements.
 

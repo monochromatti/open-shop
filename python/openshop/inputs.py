@@ -2,8 +2,8 @@
 
 ```python
 spot = Input("spot")
-problem = Problem([station], price=spot - 3, limits=[station.power <= cap])
-problem.solve(Forecast(times, {spot: prices, cap: 40.0, lake.inflow: inflow}), state)
+valley = Watercourse([station], price=spot - 3, limits=[station.power <= cap])
+valley.solve(Forecast(times, {spot: prices, cap: 40.0, lake.inflow: inflow}), state)
 ```
 """
 
@@ -20,6 +20,7 @@ from typing import Literal, Protocol, cast
 
 from ._clock import Clock, Time
 from ._errors import InputError
+from ._names import Named
 from .tables import Series
 
 
@@ -83,21 +84,28 @@ class Known:
         return -1.0 * self
 
 
-@dataclass(frozen=True, repr=False)
-class Input(Known):
+class Input(Named, Known):
     """A value that each forecast gives anew, such as a price. Inputs of one name are the same."""
 
-    name: str
+    def __init__(self, name: str | None = None) -> None:
+        super().__init__(name)
+
+    def __eq__(self, other: object) -> bool:
+        return repr(self) == repr(other) if isinstance(other, Input) else NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(repr(self))
 
     def __repr__(self) -> str:
         return self.name
 
 
-@dataclass(frozen=True, repr=False)
 class Inflow(Input):
     """Natural inflow to a reservoir or river, m³/s."""
 
-    group: Literal["reservoir", "river"]
+    def __init__(self, name: str, group: Literal["reservoir", "river"]) -> None:
+        super().__init__(name)
+        self.group = group
 
     def __repr__(self) -> str:
         return f"{self.name}.inflow"

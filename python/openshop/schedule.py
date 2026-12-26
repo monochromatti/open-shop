@@ -20,11 +20,22 @@ from ._limits import Limit
 from .components import Reservoir
 from .forecast import Forecast
 from .inputs import Known
-from .quantities import Always, At, AtMost, Between, Every, Observation, Part, Rolling, Subject
+from .quantities import (
+    Allocation,
+    Always,
+    At,
+    AtMost,
+    Between,
+    Every,
+    Observation,
+    Part,
+    Rolling,
+    Subject,
+)
 from .state import Record, State
 from .tables import Cell, Series, Table
 
-type Readable = Observation[Limit] | AtMost[Limit] | Known
+type Readable = Observation[Limit] | AtMost[Limit] | Allocation | Known
 type Windows = Sequence[tuple[float, float]]
 
 
@@ -129,6 +140,16 @@ class _Bound(TypedDict):
     relative_gap: float
 
 
+class _Reserve(TypedDict):
+    """MW by unit and interval, and what is missing in each interval."""
+
+    units: list[str]
+    up: list[list[float]]
+    down: list[list[float]]
+    up_shortfall: list[float]
+    down_shortfall: list[float]
+
+
 class _Summary(TypedDict):
     """What the core reports beside trajectories."""
 
@@ -138,6 +159,7 @@ class _Summary(TypedDict):
     income: _Components
     bound: _Bound | None
     limits: list[_Outcome]
+    reserves: dict[str, _Reserve]
 
 
 class Schedule:
@@ -202,7 +224,7 @@ class Schedule:
 
     @cached_property
     def limits(self) -> Mapping[Limit, Outcome]:
-        """What each limit of the problem observed and cost.
+        """What each limit of the watercourse observed and cost.
 
         Limits at every moment, and those on heads, ranges, openings and states, have
         no values. A limit without any period in the schedule is left out.
@@ -210,6 +232,9 @@ class Schedule:
         reported = {outcome["name"]: outcome for outcome in self._summary["limits"]}
         found: dict[Limit, Outcome] = {}
         for limit, name in self._limits.items():
+            if limit.subject.kind == "reserve":
+                found[limit] = self._reserve_outcome(limit)
+                continue
             if name not in reported:
                 continue
             seen = reported[name]
@@ -221,6 +246,20 @@ class Schedule:
                 seen["cost"], self._series(windows, values), self._series(windows, deviations)
             )
         return MappingProxyType(found)
+
+    def _reserve_outcome(self, limit: Limit) -> Outcome:
+        part = limit.subject.parts[0]
+        reserve = self._summary["reserves"][part.name]
+        missing = reserve["up_shortfall" if part.direction == "up" else "down_shortfall"]
+        windows = list(pairwise(self._grid))
+        if limit.lower is None:
+            missing = [0.0] * len(windows)
+        price = limit.price if isinstance(limit.price, (int, float)) else 0.0
+        cost = math.fsum(price * mw * (b - a) for mw, (a, b) in zip(missing, windows, strict=True))
+        values = self._course("reserve", part).values
+        return Outcome(
+            cost, self._series(windows, values), self._series(windows, [-mw for mw in missing])
+        )
 
     # Reading quantities
 
@@ -272,7 +311,9 @@ class Schedule:
     def _course(self, kind: str, part: Part) -> Course:
         key = (kind, part)
         if key not in self._courses:
-            if part.group == "river" and kind == "running":
+            if part.group == "reserve":
+                self._courses[key] = Course(self._grid, self._reserved(part))
+            elif part.group == "river" and kind == "running":
                 flow = self._course("flow", part)
                 self._courses[key] = Course(flow.edges, [float(q > 0) for q in flow.values])
             else:
@@ -282,6 +323,16 @@ class Schedule:
                     values = [float(b > 0) for b in values]
                 self._courses[key] = Course(edges, values)
         return self._courses[key]
+
+    def _reserved(self, part: Part) -> list[float]:
+        reserve = self._summary["reserves"].get(part.name)
+        if reserve is None or part.member not in (None, *reserve["units"]):
+            raise InputError(f"the schedule has no such reserve: {part.name} {part.member or ''}")
+        rows = reserve["up" if part.direction == "up" else "down"]
+        chosen = [
+            r for u, r in zip(reserve["units"], rows, strict=True) if part.member in (None, u)
+        ]
+        return [math.fsum(column) for column in zip(*chosen, strict=True)]
 
     def _sum(self, seen: Subject) -> Course:
         kind = "level" if seen.kind == "head" else seen.kind
@@ -310,7 +361,7 @@ class Schedule:
         windows = self._windows(seen)
         course = self._sum(seen)
         value: Callable[[float, float], float] = (
-            course.mean if seen.kind in ("flow", "power") else lambda a, _: course.at(a)
+            course.mean if seen.kind in ("flow", "power", "reserve") else lambda a, _: course.at(a)
         )
         if seen.measure == "range":
             return windows, [_range(course, a, b) for a, b in windows]

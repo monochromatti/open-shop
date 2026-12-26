@@ -12,11 +12,13 @@ import openshop as op
 from openshop._clock import Clock
 
 spot = op.Input("spot")
-lake = op.Reservoir("Lake", storage=(1e6, 4e6), level={1e6: 60.0, 4e6: 120.0})
-sea = op.Boundary("Sea", level=20.0)
-g1 = op.Turbine("G1", flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9, start_cost=50)
-station = op.Plant("Station", lake, sea, [g1])
-bypass = op.River("Bypass", lake, sea, capacity=10, delay="90m")
+lake = op.Reservoir(storage=(1e6, 4e6), level={1e6: 60.0, 4e6: 120.0}, name="Lake")
+sea = op.Boundary(level=20.0, name="Sea")
+g1 = op.Turbine(
+    flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9, start_cost=50, name="G1"
+)
+station = op.Plant(lake, sea, [g1], name="Station")
+bypass = op.River(lake, sea, capacity=10, delay="90m", name="Bypass")
 state = op.State({lake.storage: 3e6})
 
 
@@ -27,14 +29,14 @@ def forecast(start: datetime, hours: int) -> op.Forecast:
     return op.Forecast(op.times(start, end, every="1h"), {spot: prices, lake.inflow: 6.0})
 
 
-def problem(*limits: op.Rule) -> op.Problem:
-    return op.Problem(
+def valley(*limits: op.Rule) -> op.Watercourse:
+    return op.Watercourse(
         [station, bypass], price=spot, limits=limits, terminal_value=0.01 * lake.storage
     )
 
 
 def windows(limit: op.Rule, known: op.Forecast, state: op.State = state) -> list[Any]:
-    limits = problem(limit)._case(known, state)[0]["limits"]
+    limits = valley(limit)._case(known, state)[0]["limits"]
     return cast(list[Any], json.loads(json.dumps(limits)))
 
 
@@ -57,7 +59,7 @@ def test_a_day_follows_the_calendar_when_clocks_change() -> None:
 
 def test_a_total_reads_back_in_its_own_unit() -> None:
     limit = station.power.total(every="1d") >= 180
-    schedule = problem(limit).solve(spring(), state, time_limit="10s")
+    schedule = valley(limit).solve(spring(), state, time_limit="10s")
     seen = schedule.limits[limit].values
     assert list(seen) == pytest.approx(list(schedule[station.power.total(every="1d")]))
     assert min(seen) >= 180 - 1e-3
@@ -93,7 +95,7 @@ def test_measured_past_comes_with_its_times() -> None:
             bypass.flow: dict(zip(past, [4.0, 5.0, 5.0], strict=True)),
         }
     )
-    system = cast(Any, problem()._case(forecast(start, 12), known)[0]["system"])
+    system = cast(Any, valley()._case(forecast(start, 12), known)[0]["system"])
     assert system["reservoirs"][0]["initial_storage"] == 3.1e6
     assert system["rivers"][0]["history"] == {"times": (-3, -2, 0), "values": (4, 5)}
 
@@ -107,7 +109,7 @@ def test_a_schedule_continues_as_the_core_continues_it() -> None:
     ]
     start = datetime(2026, 1, 1)
     known = forecast(start, 24)
-    plan = problem(*limits)
+    plan = valley(*limits)
     first = plan.solve(known, state, time_limit="2s")
     noon = start + timedelta(hours=7)
     core = json.loads(first._solution.remaining_case(7.0))
@@ -138,7 +140,7 @@ def _pair(history: dict[str, list[float]]) -> tuple[list[float], list[float]]:
 def test_rolling_horizon_carries_out_one_consistent_plan() -> None:
     """Each day is planned with a horizon that moves on. Water and income must add up."""
     start = datetime(2026, 1, 1)
-    plan = problem((station.power.mean(every="12h") >= 6).or_pay(80), bypass.flow >= 2)
+    plan = valley((station.power.mean(every="12h") >= 6).or_pay(80), bypass.flow >= 2)
     known, previous = state, None
     storages = []
     for k in range(3):
@@ -159,7 +161,7 @@ def test_rolling_horizon_carries_out_one_consistent_plan() -> None:
 def test_a_state_says_where_the_schedule_starts() -> None:
     start = datetime(2026, 1, 1)
     now = start + timedelta(hours=5, minutes=20)
-    schedule = problem().solve(
+    schedule = valley().solve(
         forecast(start, 12), op.State({lake.storage: 3e6}, time=now), time_limit="2s"
     )
     assert schedule.verified
@@ -168,7 +170,7 @@ def test_a_state_says_where_the_schedule_starts() -> None:
     assert schedule[spot].times[:2] == (now, start + timedelta(hours=6))
     assert list(schedule[spot]) == [70.0, 70.0, 70.0, 30.0, 30.0, 30.0, 30.0]
     with pytest.raises(op.InputError, match="the state is from"):
-        problem().solve(forecast(start, 5), op.State({lake.storage: 3e6}, time=now))
+        valley().solve(forecast(start, 5), op.State({lake.storage: 3e6}, time=now))
 
 
 def test_calendar_periods() -> None:
