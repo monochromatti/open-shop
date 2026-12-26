@@ -21,7 +21,7 @@ pub(crate) struct PressureComponents {
 impl PressureComponents {
     pub fn new(case: &crate::ScheduleCase, topology: &crate::model::Topology) -> Self {
         let system = &case.system;
-        let n = system.reservoirs.len() + system.junctions.len();
+        let n = system.reservoirs.len() + topology.junctions.len();
         let mut parent: Vec<_> = (0..n).collect();
         fn root(parent: &mut [usize], mut a: usize) -> usize {
             while parent[a] != a {

@@ -1,5 +1,6 @@
 //! Physical input data. Names are resolved once before numerical assembly.
 
+pub(crate) mod junctions;
 pub(crate) mod prepared;
 pub(crate) mod time_layout;
 
@@ -243,13 +244,6 @@ pub struct Boundary {
     pub name: String,
     /// Prescribed water level, m, which may follow a tide or a forecast.
     pub head: crate::Series,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Junction {
-    pub name: String,
-    pub head: Bounds,
 }
 
 /// Signed flow through a passive pressure connection. A closed opening
@@ -561,8 +555,6 @@ pub struct HydroSystem {
     #[serde(default)]
     pub commitment_exclusions: Vec<CommitmentExclusion>,
     pub reservoirs: Vec<Reservoir>,
-    #[serde(default)]
-    pub junctions: Vec<Junction>,
     #[serde(default)]
     pub boundaries: Vec<Boundary>,
     pub units: Vec<Unit>,

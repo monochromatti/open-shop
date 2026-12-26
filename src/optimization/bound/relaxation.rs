@@ -58,7 +58,9 @@ impl<'m> Network<'_, 'm> {
     ) -> Result<Vec<Vec<Bounds>>, Error> {
         let system = &problem.case().system;
         let topology = &problem.data.topology;
-        let count = system.reservoirs.len() + system.junctions.len() + system.boundaries.len();
+        let count = system.reservoirs.len()
+            + problem.data.topology.junctions.len()
+            + system.boundaries.len();
         problem
             .mesh
             .interval
@@ -147,7 +149,7 @@ impl<'m> Network<'_, 'm> {
                         if range.min > range.max {
                             return Err(Error::Infeasible(format!(
                                 "no head balances junction {} in interval {j}",
-                                system.junctions[n - system.reservoirs.len()].name
+                                topology.junctions[n - system.reservoirs.len()]
                             )));
                         }
                         if range.min > heads[n].min || range.max < heads[n].max {
@@ -213,8 +215,8 @@ impl<'m> Network<'_, 'm> {
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
         let nr = s.reservoirs.len();
-        variable!(model, head_scaled[n in 0..nr+s.junctions.len(),t in 0..nt]);
-        let head: Vec<Vec<Expr<'_>>> = (0..nr + s.junctions.len())
+        variable!(model, head_scaled[n in 0..nr+problem.data.topology.junctions.len(),t in 0..nt]);
+        let head: Vec<Vec<Expr<'_>>> = (0..nr + problem.data.topology.junctions.len())
             .map(|n| {
                 (0..nt)
                     .map(|t| (head_scaled[[n, t]] * self.head_unit).into())
@@ -225,7 +227,7 @@ impl<'m> Network<'_, 'm> {
                 cells.map(|&j| self.zero + heads[j]).collect()
             }))
             .collect();
-        for n in 0..nr + s.junctions.len() {
+        for n in 0..nr + problem.data.topology.junctions.len() {
             for (t, row) in domains.iter().enumerate() {
                 let b = row[n];
                 model.set_bounds(
@@ -750,7 +752,7 @@ impl StorageDomains {
             };
             rest.push((0..nt).map(net).collect());
         }
-        let nodes = nr + system.junctions.len() + system.boundaries.len();
+        let nodes = nr + problem.data.topology.junctions.len() + system.boundaries.len();
         // Change of volume over a step, whatever the levels.
         let change: Vec<Vec<Bounds>> = (0..nr)
             .map(|r| {

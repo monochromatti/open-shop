@@ -126,10 +126,6 @@ fn penstock_case() -> ScheduleCase {
                     curvature: 0.,
                 },
             }],
-            junctions: vec![Junction {
-                name: "Intake".into(),
-                head: Bounds::new(0., 100.),
-            }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
                 head: 0.0.into(),
@@ -281,12 +277,6 @@ fn parallel_case() -> ScheduleCase {
                     curvature: 0.,
                 },
             }],
-            junctions: ["Fork", "A", "B"]
-                .map(|name| Junction {
-                    name: name.into(),
-                    head: Bounds::new(0., 100.),
-                })
-                .to_vec(),
             boundaries: vec![Boundary {
                 name: "Sea".into(),
                 head: 0.0.into(),
@@ -492,7 +482,6 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
         Tunnel::new("Supply", "Lake", "Intake", 10., Element::loss(0.015)),
         Tunnel::new("Return", "Intake", "Lake", 10., Element::loss(0.06)),
     ];
-    case.system.junctions[0].head.max = 120.;
     case.system.units[0].head.max = 120.;
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
@@ -528,7 +517,6 @@ fn stored_energy_bounds_partial_load_over_unequal_steps() {
     let mut case = penstock_case();
     case.grid = vec![0., 0.5, 2.];
     case.prices = Series::on_grid(&case.grid, vec![100.; 2]);
-    case.system.junctions.clear();
     case.system.tunnels.clear();
     case.system.plants[0].source = "Lake".into();
     let lake = &mut case.system.reservoirs[0];
@@ -604,10 +592,6 @@ fn shallow_lake_case() -> ScheduleCase {
                     slope: 1.5e-4,
                     curvature: 0.,
                 },
-            }],
-            junctions: vec![Junction {
-                name: "Intake".into(),
-                head: Bounds::new(0., 200.),
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
@@ -839,7 +823,6 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
                 lake("Lake", 60., 4.5e4, 8.4e-5, 0.007),
                 lake("Side", 69.2, 5.1e4, 1.3e-4, 0.01)
             ],
-            "junctions": [{ "name": "Intake", "head": { "min": 0., "max": 300. } }],
             "boundaries": [{ "name": "Sea", "head": 2. }],
             "tunnels": [pipe("Lake tunnel", "Lake"), pipe("Side tunnel", "Side")],
             "plants": [{ "name": "Plant", "source": "Intake", "target": "Sea" }],
@@ -899,7 +882,6 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
                 "name": "Tunnel", "source": "Lake", "target": "Intake",
                 "capacity": 60., "passage": [{ "kind": "loss", "factor": 0.0072 }]
             }],
-            "junctions": [{ "name": "Intake", "head": { "min": 0., "max": 300. } }],
             "boundaries": [{ "name": "Sea", "head": 0.2 }],
             "plants": [{ "name": "Plant", "source": "Intake", "target": "Sea" }],
             "units": [unit("First"), unit("Second"), unit("Third")]
@@ -1014,7 +996,6 @@ fn joined_case(
         "system": {
             "reservoirs": lakes.iter().map(lake).collect::<Vec<_>>(),
             "tunnels": lakes.iter().map(tunnel).collect::<Vec<_>>(),
-            "junctions": [{ "name": "Intake", "head": { "min": 0., "max": 300. } }],
             "boundaries": [{ "name": "Sea", "head": 0. }],
             "plants": [{ "name": "Plant", "source": "Intake", "target": "Sea" }],
             "units": units.iter().map(unit).collect::<Vec<_>>()

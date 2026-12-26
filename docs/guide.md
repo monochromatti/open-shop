@@ -668,7 +668,7 @@ The same in JSON:
 | `flow`, `flows` | m³/s | Sum of flows through units, plants, tunnels and into rivers. A tunnel's flow has a sign |
 | `arrival` | m³/s | Flow out of the lower end of a river |
 | `power` | MW | Sum over units and plants. Pumps count as positive |
-| `storage`, `level` | m³, m | Of a reservoir |
+| `storage`, `level` | m³, m | Of a reservoir. `level` is also the head at a [junction](#junctions), at every moment |
 | `head(from, to)` | m | Level of one reservoir or boundary above another |
 | `opening` | 0 to 1 | Gate of a tunnel or river |
 | `OpenGates` | number | Tunnels with an open gate, also when no water flows |
@@ -823,7 +823,8 @@ The opening of a [gate](#gates) lies in [0,1]. It is not actuator travel, area
 or an inferred gate height. A closed gate imposes zero flow, not equal heads.
 
 An ideal link equates the end heads when open, and conservation at a pressure junction
-sets its signed flow, still bounded by `capacity`. Ideal links must connect through pressure junctions: each
+sets its signed flow, still bounded by `capacity`. Ideal links must connect through
+pressure junctions: each
 connected group of ideal links must be a tree with at most one reservoir or
 boundary. A loop or a path between two fixed heads has an undetermined flow
 split and is rejected; contract such nodes, or give a link resistance.
@@ -952,6 +953,27 @@ lakes meet, so set `time_limit` for long horizons.
 Water stored in the passage is not modeled; include it in the
 reservoir curves if it matters. See [model validity](model-validity.md) for the
 accuracy of the law.
+
+## Junctions
+
+Where tunnels and plants meet without a reservoir, give their ends the same name,
+such as `"Intake"` above. Any end that names no reservoir, boundary or river is a
+junction: it stores no water, so its flows sum to zero. At least two tunnels or
+plants must meet there, which also catches a misspelled name. `system.junctions()`
+lists them. In `Schedule::head` they follow the reservoirs and precede the
+boundaries.
+
+The range of the head follows from the levels around the junction, the losses of
+tunnels without a gate, and the greatest head of pumps. A limit on the level
+narrows it, for example to keep the roof of a tunnel submerged:
+
+```rust
+use openshop::{Limit, Quantity};
+
+fn submerged() -> Limit {
+    Limit::new("Submerged", Quantity::level("Intake")).min(939.)
+}
+```
 
 ## Tunnel outfalls
 

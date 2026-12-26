@@ -457,7 +457,10 @@ impl<'p> LocalLaws<'p> {
     /// Add `factor (h − h°)` for node `n` in step `t`.
     fn add_head_change(&self, row: &mut Row, factor: f64, n: usize, t: usize, h: f64) {
         let system = &self.problem.case().system;
-        let (lakes, junctions) = (system.reservoirs.len(), system.junctions.len());
+        let (lakes, junctions) = (
+            system.reservoirs.len(),
+            self.problem.data.topology.junctions.len(),
+        );
         if let Some(lake) = system.reservoirs.get(n) {
             let (volume, slope) = tangent(&lake.level, h, lake.storage);
             row.add_change(factor * slope, &self.volume[n][t], volume);
@@ -471,7 +474,7 @@ impl<'p> LocalLaws<'p> {
     fn junction_changes(&self, head: &[Vec<f64>]) -> Vec<Bounds> {
         let system = &self.problem.case().system;
         let lakes = system.reservoirs.len();
-        let junctions = lakes..lakes + system.junctions.len();
+        let junctions = lakes..lakes + self.problem.data.topology.junctions.len();
         let steps = self.heads.iter().enumerate();
         steps
             .flat_map(|(t, reachable)| {

@@ -556,7 +556,7 @@ impl<'m> Master<'m> {
             }
             model.fix(storage[[r, 0]], (reservoir.initial_storage - base) / range)?;
         }
-        for node in 0..nr + system.junctions.len() {
+        for node in 0..nr + topology.junctions.len() {
             for t in 0..nt {
                 let mut net = zero;
                 for &(g, sign) in &topology.incidence[node] {

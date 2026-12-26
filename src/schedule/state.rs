@@ -82,10 +82,7 @@ fn same_control_axes(a: &ScheduleCase, b: &ScheduleCase) -> bool {
             .iter()
             .map(|v| &v.name)
             .eq(y.reservoirs.iter().map(|v| &v.name))
-        && x.junctions
-            .iter()
-            .map(|v| &v.name)
-            .eq(y.junctions.iter().map(|v| &v.name))
+        && x.junctions() == y.junctions()
         && x.boundaries
             .iter()
             .map(|v| &v.name)

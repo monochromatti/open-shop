@@ -761,7 +761,11 @@ impl OperatingPoints {
         laws: &mut Vec<Equation>,
     ) -> Result<(), Error> {
         let s = &p.case().system;
-        let (nr, nj, nu) = (s.reservoirs.len(), s.junctions.len(), s.units.len());
+        let (nr, nj, nu) = (
+            s.reservoirs.len(),
+            p.data.topology.junctions.len(),
+            s.units.len(),
+        );
         let machines: Vec<_> = s.units.iter().cloned().map(Arc::new).collect();
         let levels: Vec<_> = s
             .reservoirs
@@ -1088,30 +1092,21 @@ impl OperatingPoints {
                 }
                 head[r] = Expr::from(hp_flat[[idx]]);
             }
-            for (j, junction) in s.junctions.iter().enumerate() {
+            for (j, ranges) in p.data.operating.junctions.iter().enumerate() {
                 if !node_active(point, nr + j) {
                     continue;
                 }
-                m.set_bounds(
-                    hp_flat[[hp[k][nr + j].unwrap()]],
-                    junction.head.min,
-                    junction.head.max,
-                )?;
-                m.set_initial(
-                    hp_flat[[hp[k][nr + j].unwrap()]],
-                    initial
-                        .as_ref()
-                        .map_or_else(
-                            || {
-                                start.map_or((junction.head.min + junction.head.max) / 2., |v| {
-                                    v.head[nr + j][point.rate_cell(p.layout.node(nr + j))]
-                                })
-                            },
-                            |v| v.head[nr + j],
-                        )
-                        .clamp(junction.head.min, junction.head.max),
-                )?;
-                head[nr + j] = hp_flat[[hp[k][nr + j].unwrap()]].into();
+                let variable = hp_flat[[hp[k][nr + j].unwrap()]];
+                let range = ranges[operating_t];
+                m.set_bounds(variable, range.min, range.max)?;
+                let started = || {
+                    start.map_or((range.min + range.max) / 2., |v| {
+                        v.head[nr + j][point.rate_cell(p.layout.node(nr + j))]
+                    })
+                };
+                let guess = initial.as_ref().map_or_else(started, |v| v.head[nr + j]);
+                m.set_initial(variable, guess.clamp(range.min, range.max))?;
+                head[nr + j] = variable.into();
             }
             let boundaries = p
                 .data
@@ -1496,11 +1491,12 @@ impl OperatingPoints {
                 };
                 excess = excess.max(limits.excess(q, s.tunnels[e].capacity.max(1.)));
             }
-            for (j, node) in s.junctions.iter().enumerate() {
+            for (j, ranges) in p.data.operating.junctions.iter().enumerate() {
                 if !point.groups[p.layout.component(s.reservoirs.len() + j)] {
                     continue;
                 }
-                excess = excess.max(node.head.excess(state.head[s.reservoirs.len() + j], HEAD));
+                excess = excess
+                    .max(ranges[operating_t].excess(state.head[s.reservoirs.len() + j], HEAD));
             }
             residuals[i] = excess;
         }

@@ -205,7 +205,8 @@ fn steepest(curve: &StorageCurve, range: Bounds) -> f64 {
 fn pressure_networks(problem: &PreparedProblem<'_>) -> Vec<usize> {
     let system = &problem.case().system;
     let topology = &problem.data.topology;
-    let count = system.reservoirs.len() + system.junctions.len() + system.boundaries.len();
+    let count =
+        system.reservoirs.len() + problem.data.topology.junctions.len() + system.boundaries.len();
     let mut group: Vec<usize> = (0..count).collect();
     for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
         if joined(problem, e) {
@@ -272,7 +273,7 @@ impl<'m> Network<'_, 'm> {
         let mesh = &problem.mesh;
         let (nr, nu, nt) = (system.reservoirs.len(), system.units.len(), mesh.dt.len());
         let ne = system.tunnels.len();
-        let junctions = nr..nr + system.junctions.len();
+        let junctions = nr..nr + problem.data.topology.junctions.len();
 
         variable!(model, unit_energy[g in 0..nu, t in 0..nt]);
         variable!(model, outlet_energy[g in 0..nu, t in 0..nt] >= 0.);
@@ -370,7 +371,7 @@ impl<'a, 'm> Account<'a, 'm> {
         let lowest = |n: usize| domains.iter().map(move |row| row[n].min);
         // The datum is the lowest head of a node with its own supply.
         let mut datum = vec![f64::INFINITY; nodes];
-        for n in (0..nr).chain(nr + system.junctions.len()..nodes) {
+        for n in (0..nr).chain(nr + problem.data.topology.junctions.len()..nodes) {
             datum[group[n]] = lowest(n).fold(datum[group[n]], f64::min);
         }
         for (n, datum) in datum.iter_mut().enumerate() {
@@ -393,7 +394,7 @@ impl<'a, 'm> Account<'a, 'm> {
     fn is_junction(&self, node: usize) -> bool {
         let system = &self.problem.case().system;
         let first = system.reservoirs.len();
-        (first..first + system.junctions.len()).contains(&node)
+        (first..first + self.problem.data.topology.junctions.len()).contains(&node)
     }
 
     fn step(&self, t: usize, j: usize) -> Result<Step<'m>, Error> {
@@ -945,7 +946,8 @@ impl<'a, 'm> Account<'a, 'm> {
         let (problem, group) = (self.problem, &self.group);
         let system = &problem.case().system;
         let topology = &problem.data.topology;
-        let junctions = system.reservoirs.len()..system.reservoirs.len() + system.junctions.len();
+        let junctions = system.reservoirs.len()
+            ..system.reservoirs.len() + problem.data.topology.junctions.len();
         let mut supply = None;
         for n in (0..group.len()).filter(|&n| group[n] == group[node]) {
             if junctions.contains(&n) {
@@ -976,7 +978,7 @@ fn supply_resistance(problem: &PreparedProblem<'_>, node: usize, j: usize) -> (f
     let system = &problem.case().system;
     let topology = &problem.data.topology;
     let nr = system.reservoirs.len();
-    let junction = |n: usize| (nr..nr + system.junctions.len()).contains(&n);
+    let junction = |n: usize| (nr..nr + problem.data.topology.junctions.len()).contains(&n);
     let other = |e: usize, n: usize| {
         let (a, b) = topology.tunnel_nodes[e];
         if a == n { b } else { a }

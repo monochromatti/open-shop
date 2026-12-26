@@ -134,12 +134,14 @@ def schedule_case(case):
         else:
             raise ValueError(f"{name}: unsupported operating attribute {attribute}")
 
+    # The ranges of the other heads follow from the levels around each junction.
+    limits.extend(
+        dict(name=f"{j['name']} submerged", quantity=dict(level=j["name"]), min=j["floor"])
+        for j in case["junctions"] if "floor" in j)
     return dict(
         system=dict(
             reservoirs=reservoirs, plants=plants, units=units, rivers=rivers,
             boundaries=case["boundaries"],
-            junctions=[dict(name=j["name"], head=bounds(j["hmin"], j["hmax"]))
-                       for j in case["junctions"]],
             tunnels=tunnels,
         ),
         grid=grid, prices=dict(times=grid[:-1], values=case["prices"]), limits=limits,

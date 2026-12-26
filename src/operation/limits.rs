@@ -41,7 +41,7 @@ pub enum Quantity {
     Power(Vec<String>),
     /// Water in a reservoir, m³.
     Storage(String),
-    /// Level of a reservoir, m.
+    /// Level of a reservoir, or head at a junction, m.
     Level(String),
     /// Level of one reservoir or boundary above another, m.
     Head { from: String, to: String },
@@ -81,8 +81,8 @@ impl Quantity {
     pub fn storage(reservoir: impl Into<String>) -> Self {
         Self::Storage(reservoir.into())
     }
-    pub fn level(reservoir: impl Into<String>) -> Self {
-        Self::Level(reservoir.into())
+    pub fn level(name: impl Into<String>) -> Self {
+        Self::Level(name.into())
     }
     pub fn head(from: impl Into<String>, to: impl Into<String>) -> Self {
         Self::Head {
@@ -611,7 +611,7 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
     let level = |name: &str| {
         reservoir(name).or_else(|_| {
             position(s.boundaries.iter().map(|x| &x.name), name)
-                .map(|i| s.reservoirs.len() + s.junctions.len() + i)
+                .map(|i| s.reservoirs.len() + s.junctions().len() + i)
                 .ok_or_else(|| format!("no reservoir or boundary is named {name}"))
         })
     };
@@ -644,7 +644,14 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
             Measured::Power(parts)
         }
         Quantity::Storage(name) => Measured::Storage(reservoir(name)?),
-        Quantity::Level(name) => Measured::Level(reservoir(name)?),
+        Quantity::Level(name) => {
+            let junction = || s.junctions().iter().position(|n| n == name);
+            let node = reservoir(name).ok();
+            let node = node.or_else(|| junction().map(|j| s.reservoirs.len() + j));
+            Measured::Level(
+                node.ok_or_else(|| format!("no reservoir or junction is named {name}"))?,
+            )
+        }
         Quantity::Head { from, to } => Measured::Head(level(from)?, level(to)?),
         Quantity::Opening(name) => match part(case, name)? {
             Part::Tunnel(e) => Measured::Opening(e),
@@ -830,6 +837,14 @@ fn place(
             }
             return Ok(Place::Head);
         }
+        Measured::Level(n)
+            if *n >= s.reservoirs.len()
+                && (priced || limit.measure != Value || *window != Always) =>
+        {
+            return unsupported(
+                "the head at a junction is limited at every moment, without a price",
+            );
+        }
         _ if matches!(when, Some(State::Starting(_))) => {
             return unsupported("only a head difference can be limited at a start");
         }
@@ -974,6 +989,6 @@ pub(crate) fn level_range(case: &ScheduleCase, node: usize) -> Bounds {
             r.level.trial_level(r.storage.max),
         );
     }
-    let h = &s.boundaries[node - s.reservoirs.len() - s.junctions.len()].head;
+    let h = &s.boundaries[node - s.reservoirs.len() - s.junctions().len()].head;
     case.over_horizon(h)
 }

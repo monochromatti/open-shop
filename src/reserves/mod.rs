@@ -143,7 +143,7 @@ impl ReserveData {
             .reservoirs
             .iter()
             .map(|x| x.name.as_str())
-            .chain(s.junctions.iter().map(|x| x.name.as_str()))
+            .chain(s.junctions())
             .chain(s.boundaries.iter().map(|x| x.name.as_str()))
             .chain(s.tunnels.iter().map(|x| x.name.as_str()))
             .chain(s.commitment_exclusions.iter().map(|x| x.name.as_str()))

@@ -817,7 +817,7 @@ impl<'m> Network<'_, 'm> {
             if node < s.reservoirs.len() {
                 levels[node][j]
             } else {
-                let boundary = node - s.reservoirs.len() - s.junctions.len();
+                let boundary = node - s.reservoirs.len() - problem.data.topology.junctions.len();
                 self.zero + problem.data.operating.boundaries[boundary][j]
             }
         };

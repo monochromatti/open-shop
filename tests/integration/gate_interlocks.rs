@@ -133,10 +133,6 @@ fn positive_positions_count_as_open_at_zero_flow() {
     c.system.plants.clear();
     c.grid = vec![0., 1.];
     c.prices = Series::on_grid(&c.grid, vec![0.]);
-    c.system.junctions.push(Junction {
-        name: "Hub".into(),
-        head: Bounds::new(0., 200.),
-    });
     c.system.tunnels[0].target = "Hub".into();
     c.system.tunnels[0].gate = Some(Gate::positions([0., 1.]));
     let mut other = c.system.tunnels[0].clone();
@@ -167,10 +163,6 @@ fn time_dependent_open_counts_choose_one_then_two_parallel_tunnels() {
 #[test]
 fn closing_a_zero_flow_gate_still_triggers_a_wait() {
     let mut c = case();
-    c.system.junctions.push(Junction {
-        name: "Hub".into(),
-        head: Bounds::new(0., 200.),
-    });
     c.system.tunnels[0].target = "Hub".into();
     let mut other = Tunnel::new("Other", "Lake", "Hub", 10., Element::loss_gate(5.));
     other.gate = Some(Gate::fixed(0.));

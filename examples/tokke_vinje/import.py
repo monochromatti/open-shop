@@ -846,6 +846,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
             floor = max(model["tunnel"][x["from"]]["end_height"] for x in inputs)
             ceiling = max(node_head_bounds[n][1] for n in feeding)
             upstream = junction("__" + name + "_tunnel_merge", floor, ceiling)
+            case["junctions"][-1]["floor"] = floor
             intake_bound_provenance.append(
                 {
                     "node": upstream,
