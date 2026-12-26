@@ -15,7 +15,7 @@ fn lake() -> ScheduleCase {
                     slope: 0.,
                     curvature: 0.,
                 },
-                operation: Default::default(),
+                history: Default::default(),
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),

@@ -1,120 +1,17 @@
-//! Resolve named time series into immutable interval and vertex data.
+//! Resolve limits and other named input into immutable interval and vertex data.
 //! Name lookup and input interpretation stop at this preparation boundary.
 
-use super::history::{Previous, previous_sum};
-use crate::{
-    Bounds, Error, RampRates, ScheduleCase, model::Topology, operation::points::OperatingRanges,
+use super::{
+    history::{Previous, previous_sum},
+    limits::{
+        ChangeLimit, FREE, Measure, Measured, Narrowing, Part, Place, ResolvedLimit, State,
+        intersect, possible, resolve,
+    },
 };
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use crate::{Bounds, Error, ScheduleCase, model::Topology, operation::points::OperatingRanges};
+use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Object {
-    Reservoir(String),
-    Unit(String),
-    Plant(String),
-    Tunnel(String),
-    River(String),
-    FlowRequirement(String),
-    TunnelInterlock(String),
-    ReserveGroup(String),
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Attribute {
-    StorageMin,
-    StorageMax,
-    FlowMin,
-    FlowMax,
-    PowerMin,
-    PowerMax,
-    ForcedOn,
-    Maintenance,
-    Power,
-    Discharge,
-    StartupCost,
-    ShutdownCost,
-    PowerRampUp,
-    PowerRampDown,
-    FlowRampUp,
-    FlowRampDown,
-    VolumeRampUp,
-    VolumeRampDown,
-    LevelRampUp,
-    LevelRampDown,
-    Opening,
-    Capacity,
-    Inflow,
-    GateMin,
-    GateMax,
-    GrossHeadMin,
-    GrossHeadMax,
-    StartupGrossHeadMin,
-    MinOpen,
-    MinRelease,
-    ReleasePenalty,
-    MinArrival,
-    FlowChangeCost,
-    FlowCost,
-    MaxOpen,
-    ReserveAvailable,
-    ReserveUpRequirement,
-    ReserveDownRequirement,
-    ReserveUpPrice,
-    ReserveDownPrice,
-    ReserveUpMax,
-    ReserveDownMax,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperationalSeries {
-    pub object: Object,
-    pub attribute: Attribute,
-    pub times: Vec<f64>,
-    pub values: Vec<f64>,
-}
-impl OperationalSeries {
-    pub(crate) fn at(&self, time: f64, default: Option<f64>, left: bool) -> Option<f64> {
-        let k = self
-            .times
-            .partition_point(|&t| if left { t < time } else { t <= time });
-        if k == 0 {
-            default
-        } else {
-            Some(self.values[k - 1])
-        }
-    }
-    pub(crate) fn integral(&self, a: f64, b: f64, default: Option<f64>) -> Option<f64> {
-        let mut k = self.times.partition_point(|&t| t <= a);
-        let mut rate = self.at(a, default, false)?;
-        let mut previous = a;
-        let mut integral = 0.;
-        while k < self.times.len() && self.times[k] < b {
-            integral += rate * (self.times[k] - previous);
-            previous = self.times[k];
-            rate = self.values[k];
-            k += 1;
-        }
-        Some(integral + rate * (b - previous))
-    }
-}
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ReservoirOperation {
-    pub volume_ramp: RampRates,
-    pub level_ramp: RampRates,
-    pub level_windows: Vec<crate::LevelWindow>,
-    /// Stored water before the start, m³. Level windows that begin earlier
-    /// need it. It ends at the initial storage.
-    pub history: crate::History,
-}
-#[derive(Clone, Copy, Default)]
-pub(crate) struct ChangeLimit {
-    pub up: Option<f64>,
-    pub down: Option<f64>,
-}
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct MachineInterval {
     pub flow: Bounds,
     pub power: Bounds,
@@ -124,16 +21,13 @@ pub(crate) struct MachineInterval {
     pub startup_cost: f64,
     pub shutdown_cost: f64,
     pub stopping_power_min: f64,
-    pub gross_head_min: Option<f64>,
-    pub gross_head_max: Option<f64>,
-    pub startup_gross_head_min: Option<f64>,
     pub flow_change: ChangeLimit,
     pub power_change: ChangeLimit,
     /// Power in MW that activation must reach beyond the reserve, upward and
     /// downward. Zero, but for a solve on coarser steps than its check.
     pub reserve_margin: [f64; 2],
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct PlantInterval {
     pub flow: Bounds,
     pub power: Bounds,
@@ -148,8 +42,17 @@ pub(crate) struct ReservoirData {
     pub storage: Vec<Bounds>,
     pub interval_storage: Vec<Bounds>,
     pub inflow: Vec<f64>,
-    pub volume_change: Vec<ChangeLimit>,
-    pub level_change: Vec<ChangeLimit>,
+}
+/// Limit on the difference between two water levels, m.
+#[derive(Clone)]
+pub(crate) struct HeadLimit {
+    pub from: usize,
+    pub to: usize,
+    pub when: Option<State>,
+    /// Range in each operating interval.
+    pub bounds: Vec<Bounds>,
+    /// Differences that the storage ranges permit.
+    pub possible: Bounds,
 }
 /// One selectable gate state. A fixed position has `range = [opening,
 /// opening]`. A continuous open range has `opening = range.max` as reference
@@ -253,6 +156,9 @@ fn half(previous: Option<Previous>) -> f64 {
 }
 #[derive(Clone)]
 pub(crate) struct OperatingData {
+    /// The input limits, with names resolved.
+    pub limits: Arc<[ResolvedLimit]>,
+    pub heads: Vec<HeadLimit>,
     pub units: Vec<Vec<MachineInterval>>,
     pub machine_domains: Vec<crate::hydraulics::head_limits::MachineDomain>,
     pub plants: Vec<Vec<PlantInterval>>,
@@ -264,17 +170,11 @@ pub(crate) struct OperatingData {
     pub tunnels: Vec<Vec<TunnelInterval>>,
     pub river_capacity: Vec<Vec<f64>>,
     pub river_inflow: Vec<Vec<f64>>,
-    pub river_min_release: Vec<Vec<f64>>,
-    pub river_release_penalty: Vec<Vec<f64>>,
-    pub river_min_arrival: Vec<Vec<f64>>,
-    pub river_flow_change: Vec<Vec<ChangeLimit>>,
-    pub river_change_cost: Vec<Vec<f64>>,
-    /// Usage cost of released water, currency per (m³/s)·hour.
-    pub river_flow_cost: Vec<Vec<f64>>,
+    /// Smallest flow of a river that is not dry, where one is given.
+    pub river_minimum_on: Vec<Option<f64>>,
     pub river_startup_cost: Vec<Vec<f64>>,
     pub river_shutdown_cost: Vec<Vec<f64>>,
     pub river_gate: Vec<Vec<Bounds>>,
-    pub observed_flow: Vec<Vec<crate::operation::flow_requirements::FlowInterval>>,
 }
 
 /// Limits on power computed with coarser time steps, so that power on finer
@@ -365,632 +265,331 @@ impl OperatingData {
         moved.then_some(out)
     }
 }
-type SeriesMap<'a> = HashMap<Attribute, &'a OperationalSeries>;
-fn value(
-    map: Option<&SeriesMap<'_>>,
-    attribute: Attribute,
-    t: f64,
-    default: Option<f64>,
-    left: bool,
-) -> Option<f64> {
-    map.and_then(|m| m.get(&attribute))
-        .map_or(default, |s| s.at(t, default, left))
+/// Flow and power of a unit or plant in one operating interval, as the limits
+/// on it leave them.
+struct Output {
+    flow: Bounds,
+    power: Bounds,
+    fixed_flow: Option<f64>,
+    fixed_power: Option<f64>,
+    forced: Option<bool>,
 }
-fn change(
-    map: Option<&SeriesMap<'_>>,
-    attribute: Attribute,
-    a: f64,
-    b: f64,
-    rate: Option<f64>,
-) -> Option<f64> {
-    map.and_then(|m| m.get(&attribute))
-        .map_or_else(|| rate.map(|r| r * (b - a)), |s| s.integral(a, b, rate))
+
+/// The limits on one unit or plant, by kind.
+struct OutputLimits<'a> {
+    name: &'a str,
+    flow: Narrowing<'a>,
+    power: Narrowing<'a>,
+    flow_rate: Narrowing<'a>,
+    power_rate: Narrowing<'a>,
+    running: Narrowing<'a>,
 }
-fn forced(map: Option<&SeriesMap<'_>>, time: f64) -> Result<Option<bool>, Error> {
-    let on = value(map, Attribute::ForcedOn, time, None, false)
-        .and_then(|v| if v < 0. { None } else { Some(v != 0.) });
-    let maintenance = value(map, Attribute::Maintenance, time, Some(0.), false).unwrap() != 0.;
-    if maintenance && on == Some(true) {
-        return Err(Error::Input(
-            "forced operation conflicts with maintenance".into(),
-        ));
+
+impl<'a> OutputLimits<'a> {
+    fn new(limits: &'a [ResolvedLimit], part: Part, name: &'a str) -> Self {
+        let running = |m: &Measured| matches!(m, Measured::Running(p) if *p == part);
+        Self {
+            name,
+            flow: Narrowing::flow(limits, part, Measure::Value),
+            power: Narrowing::power(limits, part, Measure::Value),
+            flow_rate: Narrowing::flow(limits, part, Measure::Rate),
+            power_rate: Narrowing::power(limits, part, Measure::Rate),
+            running: Narrowing::new(limits, Measure::Value, running),
+        }
     }
-    Ok(if maintenance { Some(false) } else { on })
+
+    /// Ranges while running, within those of the machines. A limit that also
+    /// binds a stopped machine decides whether it runs: a positive minimum
+    /// needs it running, and a maximum below the least output stops it.
+    fn at(&self, time: f64, flow: Bounds, power: Bounds) -> Result<Output, Error> {
+        let invalid = |message: &str| Error::Input(format!("{}: {message}", self.name));
+        let running = intersect(self.running.range(time), Bounds::new(0., 1.));
+        let (mut on, mut off) = (running.min > 0., running.max < 1.);
+        if let Some(state) = self.running.prescribed(time)? {
+            (on, off) = (on || state > 0., off || state < 1.);
+        }
+        let mut narrow = |limits: &Narrowing<'_>, range: Bounds| {
+            let limited = limits.range(time);
+            on |= limits.unconditional_minimum(time) > 0.;
+            let fixed = limits.prescribed(time)?;
+            if let Some(value) = fixed {
+                if value > 0. {
+                    on = true;
+                    if !range.contains(value) || !limited.contains(value) {
+                        return Err(invalid("prescribed output outside the operating range"));
+                    }
+                }
+                if value < 0. {
+                    return Err(invalid("prescribed output is negative"));
+                }
+            }
+            let mut within = intersect(range, limited);
+            if within.max < range.min {
+                off = true;
+                within = range;
+            }
+            if within.min > within.max {
+                return Err(invalid("limits leave no output while running"));
+            }
+            Ok((within, fixed))
+        };
+        let (flow, fixed_flow) = narrow(&self.flow, flow)?;
+        let (power, fixed_power) = narrow(&self.power, power)?;
+        if on && off {
+            return Err(invalid("limits require it both to run and to stand still"));
+        }
+        Ok(Output {
+            flow,
+            power,
+            fixed_flow,
+            fixed_power,
+            forced: (on || off).then_some(on),
+        })
+    }
+
+    /// Permitted changes of flow and power to the interval `t`. A change is
+    /// measured between the middles of the intervals.
+    fn changes(&self, grid: &[f64], t: usize, previous: PreviousOutput) -> [ChangeLimit; 2] {
+        let end = grid[t] + (grid[t + 1] - grid[t]) / 2.;
+        let start = |previous: Option<Previous>| {
+            if t > 0 {
+                (grid[t - 1] + grid[t]) / 2.
+            } else {
+                grid[0] - half(previous)
+            }
+        };
+        [
+            self.flow_rate.change(start(previous.flow), end),
+            self.power_rate.change(start(previous.power), end),
+        ]
+    }
 }
+
 impl OperatingData {
     pub fn new(case: &ScheduleCase, topology: &Topology) -> Result<Self, Error> {
-        use Attribute::*;
         let system = &case.system;
+        let grid = &case.grid;
         let nt = case.prices.len();
-        let mut series: HashMap<&Object, SeriesMap<'_>> = HashMap::new();
-        let mut seen = HashSet::new();
-        for s in &case.operations {
-            if !seen.insert((&s.object, s.attribute))
-                || s.times.is_empty()
-                || s.times.len() != s.values.len()
-                || !s.times.iter().chain(&s.values).all(|v| v.is_finite())
-                || !s.times.windows(2).all(|w| w[1] > w[0])
-            {
-                return Err(Error::Input(
-                    "operating series need unique attributes and paired, ordered finite data"
-                        .into(),
-                ));
-            }
-            if s.times
-                .iter()
-                .any(|&t| case.grid[0] < t && t < case.grid[nt] && !case.grid.contains(&t))
-            {
-                return Err(Error::Input(
-                    "control grid must include every operating change inside the horizon".into(),
-                ));
-            }
-            let allowed = match &s.object {
-                Object::Unit(name) => {
-                    system.units.iter().any(|x| &x.name == name)
-                        && matches!(
-                            s.attribute,
-                            GrossHeadMin
-                                | GrossHeadMax
-                                | StartupGrossHeadMin
-                                | FlowMin
-                                | FlowMax
-                                | PowerMin
-                                | PowerMax
-                                | ForcedOn
-                                | Maintenance
-                                | Power
-                                | Discharge
-                                | StartupCost
-                                | ShutdownCost
-                                | PowerRampUp
-                                | PowerRampDown
-                                | FlowRampUp
-                                | FlowRampDown
-                                | ReserveAvailable
-                        )
-                }
-                Object::Plant(name) => {
-                    system.plants.iter().any(|x| &x.name == name)
-                        && matches!(
-                            s.attribute,
-                            FlowMin
-                                | FlowMax
-                                | PowerMin
-                                | PowerMax
-                                | ForcedOn
-                                | Maintenance
-                                | Power
-                                | Discharge
-                                | PowerRampUp
-                                | PowerRampDown
-                                | FlowRampUp
-                                | FlowRampDown
-                        )
-                }
-                Object::Reservoir(name) => {
-                    system.reservoirs.iter().any(|x| &x.name == name)
-                        && matches!(
-                            s.attribute,
-                            StorageMin
-                                | StorageMax
-                                | Inflow
-                                | VolumeRampUp
-                                | VolumeRampDown
-                                | LevelRampUp
-                                | LevelRampDown
-                        )
-                }
-                Object::Tunnel(name) => {
-                    system.tunnels.iter().any(|x| &x.name == name)
-                        && matches!(s.attribute, Capacity | Opening)
-                }
-                Object::TunnelInterlock(name) => {
-                    system.tunnel_interlocks.iter().any(|r| &r.name == name)
-                        && matches!(s.attribute, MinOpen | MaxOpen)
-                }
-                Object::FlowRequirement(name) => {
-                    case.flow_requirements.iter().any(|r| &r.name == name)
-                        && matches!(s.attribute, FlowMin | FlowMax | Inflow)
-                }
-                Object::ReserveGroup(name) => {
-                    case.reserve_groups.iter().any(|group| &group.name == name)
-                        && matches!(
-                            s.attribute,
-                            ReserveUpRequirement
-                                | ReserveDownRequirement
-                                | ReserveUpPrice
-                                | ReserveDownPrice
-                                | ReserveUpMax
-                                | ReserveDownMax
-                        )
-                }
-                Object::River(name) => {
-                    system.rivers.iter().any(|x| {
-                        &x.name == name
-                            && (system.reservoirs.iter().any(|r| r.name == x.source)
-                                || !matches!(s.attribute, GateMin | GateMax))
-                            && (!matches!(s.attribute, StartupCost | ShutdownCost)
-                                || x.operation.minimum_on_flow.is_some())
-                    }) && matches!(
-                        s.attribute,
-                        Capacity
-                            | Inflow
-                            | GateMin
-                            | GateMax
-                            | MinRelease
-                            | ReleasePenalty
-                            | MinArrival
-                            | FlowRampUp
-                            | FlowRampDown
-                            | FlowChangeCost
-                            | FlowCost
-                            | StartupCost
-                            | ShutdownCost
-                    )
-                }
-            };
-            if !allowed {
-                return Err(Error::Input(format!(
-                    "unsupported operating attribute {:?} on {:?}",
-                    s.attribute, s.object
-                )));
-            }
-            if let Object::Tunnel(name) = &s.object
-                && s.attribute == Opening
-            {
-                let e = system.tunnels.iter().find(|e| &e.name == name).unwrap();
-                let admitted = |v: &f64| {
-                    e.gate_positions.contains(v)
-                        || e.continuous_opening
-                            .is_some_and(|r| r.min <= *v && *v <= r.max)
-                };
-                if (!e.gate_positions.is_empty() || e.continuous_opening.is_some())
-                    && !s.values.iter().all(admitted)
-                {
-                    return Err(Error::Input(format!(
-                        "{name}: opening schedule must select declared gate positions"
-                    )));
-                }
-            }
-            let valid = if matches!(s.object, Object::FlowRequirement(_))
-                && matches!(s.attribute, FlowMin | FlowMax)
-            {
-                true
-            } else {
-                match s.attribute {
-                    MinOpen | MaxOpen => s.values.iter().all(|v| *v >= 0. && v.fract() == 0.),
-                    ForcedOn => s.values.iter().all(|v| [-1., 0., 1.].contains(v)),
-                    ReserveUpPrice | ReserveDownPrice => true,
-                    Maintenance | ReserveAvailable => s.values.iter().all(|v| [0., 1.].contains(v)),
-                    Opening | GateMin | GateMax => s.values.iter().all(|v| (0. ..=1.).contains(v)),
-                    _ => s.values.iter().all(|v| *v >= 0.),
-                }
-            };
-            if !valid {
-                return Err(Error::Input(
-                    "invalid operating bound, rate or state".into(),
-                ));
-            }
-            let static_range = match &s.object {
-                Object::Unit(name) => {
-                    let u = system.units.iter().find(|u| &u.name == name).unwrap();
-                    match s.attribute {
-                        FlowMin => Some((u.flow.min, f64::INFINITY)),
-                        FlowMax => Some((0., u.flow.max)),
-                        PowerMin => Some((u.power.min, f64::INFINITY)),
-                        PowerMax => Some((0., u.power.max)),
-                        _ => None,
-                    }
-                }
-                Object::Reservoir(name) => {
-                    let r = system.reservoirs.iter().find(|r| &r.name == name).unwrap();
-                    match s.attribute {
-                        StorageMin => Some((r.storage.min, f64::INFINITY)),
-                        StorageMax => Some((0., r.storage.max)),
-                        _ => None,
-                    }
-                }
-                Object::Tunnel(name) if s.attribute == Capacity => Some((
-                    0.,
-                    system
-                        .tunnels
-                        .iter()
-                        .find(|r| &r.name == name)
-                        .unwrap()
-                        .capacity,
-                )),
-                Object::TunnelInterlock(name) => Some((
-                    0.,
-                    system
-                        .tunnel_interlocks
-                        .iter()
-                        .find(|r| &r.name == name)
-                        .unwrap()
-                        .tunnels
-                        .len() as f64,
-                )),
-                Object::FlowRequirement(_) | Object::ReserveGroup(_) => None,
-                Object::River(name) => {
-                    let r = system.rivers.iter().find(|r| &r.name == name).unwrap();
-                    match s.attribute {
-                        MinRelease => Some((0., r.capacity)),
-                        MinArrival | ReleasePenalty => Some((0., f64::INFINITY)),
-                        Capacity => Some((0., r.capacity)),
-                        GateMin => Some((r.gate.min, 1.)),
-                        GateMax => Some((0., r.gate.max)),
-                        _ => None,
-                    }
-                }
-                Object::Plant(name) => {
-                    let p = system.plants.iter().find(|p| &p.name == name).unwrap();
-                    match s.attribute {
-                        FlowMin => Some((p.flow_min, f64::INFINITY)),
-                        PowerMin => Some((p.power_min, f64::INFINITY)),
-                        FlowMax => Some((
-                            0.,
-                            p.flow_max.unwrap_or_else(|| {
-                                system
-                                    .units
-                                    .iter()
-                                    .filter(|u| u.plant == *name)
-                                    .map(|u| u.flow.max)
-                                    .sum()
-                            }),
-                        )),
-                        PowerMax => Some((
-                            0.,
-                            p.power_max.unwrap_or_else(|| {
-                                system
-                                    .units
-                                    .iter()
-                                    .filter(|u| u.plant == *name)
-                                    .map(|u| u.power.max)
-                                    .sum()
-                            }),
-                        )),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            if static_range.is_some_and(|(lo, hi)| s.values.iter().any(|v| *v < lo || *v > hi)) {
-                return Err(Error::Input(
-                    "operating bounds may only tighten the static domain, including future data"
-                        .into(),
-                ));
-            }
-            series.entry(&s.object).or_default().insert(s.attribute, s);
-        }
         let hours = case.previous_hours();
+        let limits: Arc<[ResolvedLimit]> = resolve(case)?.into();
+        let nonnegative = |v: f64| v >= 0.;
+
         let mut units = Vec::new();
         let mut unit_previous = Vec::new();
-        for u in &system.units {
+        for (g, u) in system.units.iter().enumerate() {
+            let own = OutputLimits::new(&limits, Part::Unit(g), &u.name);
             let previous = PreviousOutput::new([&u.operation.history].into_iter(), hours)?;
             unit_previous.push(previous);
-            let object = Object::Unit(u.name.clone());
-            let m = series.get(&object);
+            let cost = |series: &crate::Series| series.intervals(&u.name, grid, nonnegative);
+            let startup_cost = cost(&u.operation.startup_cost)?;
+            let shutdown_cost = cost(&u.operation.shutdown_cost)?;
             let mut intervals: Vec<MachineInterval> = Vec::new();
             for t in 0..nt {
-                let time = case.grid[t];
-                let b = time + (case.grid[t + 1] - time) / 2.;
-                let middle = (t > 0).then(|| (case.grid[t - 1] + time) / 2.);
-                let a = middle.unwrap_or(time - half(previous.flow));
-                let power_a = middle.unwrap_or(time - half(previous.power));
-                let flow = Bounds::new(
-                    value(m, FlowMin, time, Some(u.flow.min), false).unwrap(),
-                    value(m, FlowMax, time, Some(u.flow.max), false).unwrap(),
-                );
-                let power = Bounds::new(
-                    value(m, PowerMin, time, Some(u.power.min), false).unwrap(),
-                    value(m, PowerMax, time, Some(u.power.max), false).unwrap(),
-                );
-                if flow.min < u.flow.min
-                    || flow.max > u.flow.max
-                    || flow.min > flow.max
-                    || power.min < u.power.min
-                    || power.max > u.power.max
-                    || power.min > power.max
-                {
-                    return Err(Error::Input(format!(
-                        "{}: operating bounds may only tighten the static domain",
-                        u.name
-                    )));
-                }
-                let fixed_power = value(m, Power, time, None, false);
-                let fixed_flow = value(m, Discharge, time, None, false);
-                let mut state = forced(m, time)?;
-                if fixed_power.is_some_and(|p| p > 0.) || fixed_flow.is_some_and(|q| q > 0.) {
-                    if state == Some(false) {
-                        return Err(Error::Input(format!(
-                            "{}: positive output requested while stopped",
-                            u.name
-                        )));
-                    }
-                    state = Some(true);
-                }
+                let mut output = own.at(grid[t], u.flow, u.power)?;
                 if let Some(fixed) = case.commitment.get(&u.name) {
-                    if state.is_some_and(|on| on != fixed[t]) {
+                    if output.forced.is_some_and(|on| on != fixed[t]) {
                         return Err(Error::Input(format!(
-                            "{}: prescribed state conflicts with operating data",
+                            "{}: prescribed state conflicts with its limits",
                             u.name
                         )));
                     }
-                    state = Some(fixed[t]);
-                }
-                if fixed_power.is_some_and(|p| p != 0. && !power.contains(p))
-                    || fixed_flow.is_some_and(|q| q != 0. && !flow.contains(q))
-                {
-                    return Err(Error::Input(format!(
-                        "{}: requested output outside operating range",
-                        u.name
-                    )));
+                    output.forced = Some(fixed[t]);
                 }
                 let stopping_power_min = if t == 0 {
-                    value(m, PowerMin, time, Some(u.power.min), true).unwrap()
+                    own.power.range_before(grid[0]).min.max(u.power.min)
                 } else {
                     intervals[t - 1].power.min
                 };
-                let gross_head_min = value(m, GrossHeadMin, time, u.gross_head_min, false);
-                let gross_head_max = value(m, GrossHeadMax, time, u.gross_head_max, false);
-                if matches!((gross_head_min,gross_head_max),(Some(a),Some(b)) if a>b) {
-                    return Err(Error::Input(format!(
-                        "{}: inconsistent gross head limits",
-                        u.name
-                    )));
-                }
+                let [flow_change, power_change] = own.changes(grid, t, previous);
                 intervals.push(MachineInterval {
-                    gross_head_min,
-                    gross_head_max,
-                    startup_gross_head_min: value(
-                        m,
-                        StartupGrossHeadMin,
-                        time,
-                        u.startup_gross_head_min,
-                        false,
-                    ),
-                    flow,
-                    power,
-                    forced: state,
-                    fixed_power,
-                    fixed_flow,
-                    startup_cost: value(
-                        m,
-                        StartupCost,
-                        time,
-                        Some(u.operation.startup_cost),
-                        false,
-                    )
-                    .unwrap(),
-                    shutdown_cost: value(
-                        m,
-                        ShutdownCost,
-                        time,
-                        Some(u.operation.shutdown_cost),
-                        false,
-                    )
-                    .unwrap(),
+                    flow: output.flow,
+                    power: output.power,
+                    forced: output.forced,
+                    fixed_power: output.fixed_power,
+                    fixed_flow: output.fixed_flow,
+                    startup_cost: startup_cost[t],
+                    shutdown_cost: shutdown_cost[t],
                     stopping_power_min,
-                    flow_change: ChangeLimit {
-                        up: change(m, FlowRampUp, a, b, u.operation.flow_ramp.up),
-                        down: change(m, FlowRampDown, a, b, u.operation.flow_ramp.down),
-                    },
-                    power_change: ChangeLimit {
-                        up: change(m, PowerRampUp, power_a, b, u.operation.power_ramp.up),
-                        down: change(m, PowerRampDown, power_a, b, u.operation.power_ramp.down),
-                    },
+                    flow_change,
+                    power_change,
                     reserve_margin: [0.; 2],
                 });
             }
             units.push(intervals);
         }
+
         let mut plants = Vec::new();
         let mut plant_previous = Vec::new();
         for (i, p) in system.plants.iter().enumerate() {
-            let object = Object::Plant(p.name.clone());
-            let m = series.get(&object);
-            let mut intervals = Vec::new();
-            let qmax = p.flow_max.unwrap_or_else(|| {
-                topology.plant_units[i]
-                    .iter()
-                    .map(|&g| system.units[g].flow.max)
-                    .sum()
-            });
-            let pmax = p.power_max.unwrap_or_else(|| {
-                topology.plant_units[i]
-                    .iter()
-                    .map(|&g| system.units[g].power.max)
-                    .sum()
-            });
-            let op = &p.operation;
-            let members = topology.plant_units[i]
-                .iter()
-                .map(|&g| &system.units[g].operation.history);
-            let previous = PreviousOutput::new(members, hours)?;
+            let own = OutputLimits::new(&limits, Part::Plant(i), &p.name);
+            let members = &topology.plant_units[i];
+            let total = |value: fn(&crate::Unit) -> f64| {
+                Bounds::new(0., members.iter().map(|&g| value(&system.units[g])).sum())
+            };
+            let (flow, power) = (total(|u| u.flow.max), total(|u| u.power.max));
+            let histories = members.iter().map(|&g| &system.units[g].operation.history);
+            let previous = PreviousOutput::new(histories, hours)?;
             plant_previous.push(previous);
+            let mut intervals = Vec::new();
             for t in 0..nt {
-                let time = case.grid[t];
-                let b = time + (case.grid[t + 1] - time) / 2.;
-                let middle = (t > 0).then(|| (case.grid[t - 1] + time) / 2.);
-                let a = middle.unwrap_or(time - half(previous.flow));
-                let power_a = middle.unwrap_or(time - half(previous.power));
-                let flow = Bounds::new(
-                    value(m, FlowMin, time, Some(p.flow_min), false).unwrap(),
-                    value(m, FlowMax, time, Some(qmax), false).unwrap(),
-                );
-                let power = Bounds::new(
-                    value(m, PowerMin, time, Some(p.power_min), false).unwrap(),
-                    value(m, PowerMax, time, Some(pmax), false).unwrap(),
-                );
-                if flow.min < p.flow_min
-                    || flow.max > qmax
-                    || flow.min > flow.max
-                    || power.min < p.power_min
-                    || power.max > pmax
-                    || power.min > power.max
-                {
-                    return Err(Error::Input(format!(
-                        "{}: invalid plant operating bounds",
-                        p.name
-                    )));
-                }
-                let fixed_power = value(m, Power, time, None, false);
-                let fixed_flow = value(m, Discharge, time, None, false);
-                let mut state = forced(m, time)?;
-                if fixed_power.is_some_and(|v| v > 0.) || fixed_flow.is_some_and(|v| v > 0.) {
-                    if state == Some(false) {
-                        return Err(Error::Input(format!(
-                            "{}: positive output requested while stopped",
-                            p.name
-                        )));
-                    }
-                    state = Some(true);
-                }
-                if fixed_power.is_some_and(|v| v != 0. && !power.contains(v))
-                    || fixed_flow.is_some_and(|v| v != 0. && !flow.contains(v))
-                {
-                    return Err(Error::Input(format!(
-                        "{}: requested output outside plant limits",
-                        p.name
-                    )));
-                }
-                let members = &topology.plant_units[i];
-                if members
+                let output = own.at(grid[t], flow, power)?;
+                let states: Option<Vec<bool>> = members
                     .iter()
-                    .all(|&g| case.commitment.contains_key(&system.units[g].name))
+                    .map(|&g| Some(case.commitment.get(&system.units[g].name)?[t]))
+                    .collect();
+                if let (Some(states), Some(on)) = (states, output.forced)
+                    && states.contains(&true) != on
                 {
-                    let prescribed = members
-                        .iter()
-                        .any(|&g| case.commitment[&system.units[g].name][t]);
-                    if state.is_some_and(|state| state != prescribed) {
-                        return Err(Error::Input(format!(
-                            "{}: prescribed states conflict with plant operation",
-                            p.name
-                        )));
-                    }
+                    return Err(Error::Input(format!(
+                        "{}: prescribed states conflict with the limits of the plant",
+                        p.name
+                    )));
                 }
+                let [flow_change, power_change] = own.changes(grid, t, previous);
                 intervals.push(PlantInterval {
-                    flow,
-                    power,
-                    forced: state,
-                    fixed_power,
-                    fixed_flow,
-                    flow_change: ChangeLimit {
-                        up: change(m, FlowRampUp, a, b, op.flow_ramp.up),
-                        down: change(m, FlowRampDown, a, b, op.flow_ramp.down),
-                    },
-                    power_change: ChangeLimit {
-                        up: change(m, PowerRampUp, power_a, b, op.power_ramp.up),
-                        down: change(m, PowerRampDown, power_a, b, op.power_ramp.down),
-                    },
+                    flow: output.flow,
+                    power: output.power,
+                    forced: output.forced,
+                    fixed_power: output.fixed_power,
+                    fixed_flow: output.fixed_flow,
+                    flow_change,
+                    power_change,
                 });
             }
             plants.push(intervals);
         }
+
         let mut reservoirs = Vec::new();
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
-            let object = Object::Reservoir(reservoir.name.clone());
-            let m = series.get(&object);
-            let mut storage = Vec::new();
-            for &time in &case.grid {
-                let min = value(m, StorageMin, time, Some(reservoir.storage.min), false).unwrap();
-                let max = value(m, StorageMax, time, Some(reservoir.storage.max), false).unwrap();
-                let bound = if time == case.grid[0] {
-                    Bounds::new(min, max)
-                } else {
-                    Bounds::new(
-                        min.max(
-                            value(m, StorageMin, time, Some(reservoir.storage.min), true).unwrap(),
-                        ),
-                        max.min(
-                            value(m, StorageMax, time, Some(reservoir.storage.max), true).unwrap(),
-                        ),
-                    )
-                };
-                if bound.min < reservoir.storage.min
-                    || bound.max > reservoir.storage.max
-                    || bound.min > bound.max
-                {
+            let volumes = Narrowing::new(
+                &limits,
+                Measure::Value,
+                |m| matches!(m, Measured::Storage(i) if *i == r),
+            );
+            let levels = Narrowing::new(
+                &limits,
+                Measure::Value,
+                |m| matches!(m, Measured::Level(i) if *i == r),
+            );
+            let physical = reservoir.storage;
+            // The level rises with the volume, so its range is one of volumes.
+            let range = |time: f64| -> Result<Bounds, Error> {
+                let level = levels.range(time);
+                let curve = |v| reservoir.level.trial_level(v);
+                let at = |h| reservoir.level.volume_at(h, physical);
+                let mut range = intersect(physical, volumes.range(time));
+                if let Some(volume) = volumes.prescribed(time)? {
+                    range = intersect(range, Bounds::new(volume, volume));
+                }
+                if level.min > curve(physical.max) || level.max < curve(physical.min) {
+                    range = Bounds::new(1., 0.);
+                }
+                if level.min > curve(physical.min) {
+                    range.min = range.min.max(at(level.min));
+                }
+                if level.max < curve(physical.max) {
+                    range.max = range.max.min(at(level.max));
+                }
+                if range.min > range.max {
                     return Err(Error::Input(format!(
-                        "{}: invalid storage limits",
+                        "{}: limits leave no permitted storage",
                         reservoir.name
                     )));
                 }
-                storage.push(bound);
+                Ok(range)
+            };
+            // At a boundary the limits on both sides apply.
+            let mut storage = vec![range(grid[0])?];
+            for &time in &grid[1..] {
+                let bounds = intersect(range(time.next_down())?, range(time)?);
+                if bounds.min > bounds.max {
+                    return Err(Error::Input(format!(
+                        "{}: storage limits exclude each other at hour {time}",
+                        reservoir.name
+                    )));
+                }
+                storage.push(bounds);
             }
             if !storage[0].contains(reservoir.initial_storage) {
                 return Err(Error::Input(format!(
-                    "{}: initial volume outside operating limits",
+                    "{}: initial storage outside its limits",
                     reservoir.name
                 )));
             }
-            let mut interval_storage = Vec::new();
-            let mut inflow = Vec::new();
-            let mut volume_change = Vec::new();
-            let mut level_change = Vec::new();
-            for t in 0..nt {
-                let (a, b) = (case.grid[t], case.grid[t + 1]);
-                interval_storage.push(Bounds::new(
-                    value(m, StorageMin, a, Some(reservoir.storage.min), false).unwrap(),
-                    value(m, StorageMax, a, Some(reservoir.storage.max), false).unwrap(),
-                ));
-                inflow.push(value(m, Inflow, a, Some(case.inflow(r, t)), false).unwrap());
-                volume_change.push(ChangeLimit {
-                    up: change(m, VolumeRampUp, a, b, reservoir.operation.volume_ramp.up),
-                    down: change(
-                        m,
-                        VolumeRampDown,
-                        a,
-                        b,
-                        reservoir.operation.volume_ramp.down,
-                    ),
-                });
-                level_change.push(ChangeLimit {
-                    up: change(m, LevelRampUp, a, b, reservoir.operation.level_ramp.up),
-                    down: change(m, LevelRampDown, a, b, reservoir.operation.level_ramp.down),
-                });
-            }
             reservoirs.push(ReservoirData {
                 storage,
-                interval_storage,
-                inflow,
-                volume_change,
-                level_change,
+                interval_storage: grid[..nt]
+                    .iter()
+                    .map(|&t| range(t))
+                    .collect::<Result<_, _>>()?,
+                inflow: (0..nt).map(|t| case.inflow(r, t)).collect(),
             });
         }
+
+        let heads = limits
+            .iter()
+            .filter_map(|l| match l.measured {
+                Measured::Head(from, to) => Some(HeadLimit {
+                    from,
+                    to,
+                    when: l.when,
+                    bounds: grid[..nt].iter().map(|&t| l.bounds(t)).collect(),
+                    possible: possible(case, l),
+                }),
+                _ => None,
+            })
+            .collect();
+        let gate = |part: Part| {
+            Narrowing::new(
+                &limits,
+                Measure::Value,
+                move |m| matches!(m, Measured::Opening(p) if *p == part),
+            )
+        };
+        // Range at every moment of the flow in one tunnel or into one river.
+        let flow_at_all_times = |part: Part, time: f64| {
+            limits
+                .iter()
+                .filter(|l| {
+                    l.place == Place::Moments
+                        && matches!(&l.measured, Measured::Flow { through, .. } if through[..] == [part])
+                })
+                .fold(FREE, |range, l| intersect(range, l.bounds(time)))
+        };
+
         let mut tunnels = Vec::new();
         for (e, tunnel) in system.tunnels.iter().enumerate() {
-            let object = Object::Tunnel(tunnel.name.clone());
-            let m = series.get(&object);
+            let gate = gate(Part::Tunnel(e));
+            let adjustable =
+                !tunnel.gate_positions.is_empty() || tunnel.continuous_opening.is_some();
+            let invalid = |message: &str| Error::Input(format!("{}: {message}", tunnel.name));
+            let given = tunnel
+                .opening
+                .intervals(&tunnel.name, grid, |b| (0. ..=1.).contains(&b))?;
             let mut intervals = Vec::new();
-            for &time in &case.grid[..nt] {
-                let capacity = value(m, Capacity, time, Some(tunnel.capacity), false).unwrap();
-                if capacity > tunnel.capacity {
-                    return Err(Error::Input(format!(
-                        "{}: operating capacity exceeds static domain",
-                        tunnel.name
-                    )));
+            for (t, &time) in grid[..nt].iter().enumerate() {
+                let flow = flow_at_all_times(Part::Tunnel(e), time);
+                let mut admitted = gate.range(time);
+                if let Some(opening) = gate.prescribed(time)? {
+                    admitted = intersect(admitted, Bounds::new(opening, opening));
                 }
-                let prescribed = value(m, Opening, time, None, false);
-                let permitted =
-                    if tunnel.gate_positions.is_empty() && tunnel.continuous_opening.is_none() {
-                        vec![value(m, Opening, time, Some(tunnel.opening), false).unwrap()]
-                    } else if let Some(opening) = prescribed {
-                        vec![opening]
-                    } else {
-                        tunnel.gate_positions.clone()
-                    };
+                let permitted = if adjustable {
+                    tunnel.gate_positions.clone()
+                } else {
+                    vec![given[t]]
+                };
                 let mut positions = Vec::new();
                 for opening in permitted {
+                    if !admitted.contains(opening) {
+                        continue;
+                    }
                     let resistance = if opening == 0. {
                         tunnel.loss_factor
                     } else {
                         tunnel.loss_factor / opening
                     };
                     if !resistance.is_finite() {
-                        return Err(Error::Input(format!(
-                            "{}: nonfinite tunnel resistance",
-                            tunnel.name
-                        )));
+                        return Err(invalid("nonfinite tunnel resistance"));
                     }
                     positions.push(TunnelPosition {
                         opening,
@@ -999,13 +598,18 @@ impl OperatingData {
                         resistance_max: resistance,
                     });
                 }
-                if let (Some(range), None) = (tunnel.continuous_opening, prescribed) {
+                if let Some(range) = tunnel.continuous_opening.map(|r| intersect(r, admitted))
+                    && range.min <= range.max
+                {
                     positions.push(TunnelPosition {
                         opening: range.max,
                         resistance: tunnel.loss_factor / range.max,
                         range,
                         resistance_max: tunnel.loss_factor / range.min,
                     });
+                }
+                if positions.is_empty() {
+                    return Err(invalid("limits leave no permitted opening"));
                 }
                 if let Some(passage) = &tunnel.passage {
                     for position in &positions {
@@ -1023,191 +627,100 @@ impl OperatingData {
                     }
                 }
                 intervals.push(TunnelInterval {
-                    capacity,
+                    capacity: tunnel.capacity.min(flow.min.abs().max(flow.max.abs())),
                     positions,
                 });
             }
             tunnels.push(intervals);
         }
+
+        let mut river_minimum_on = vec![None; system.rivers.len()];
+        for limit in limits.iter() {
+            if let Place::RiverState(r) = limit.place {
+                let minimum = limit.input.min.as_ref().unwrap().value.values()[0];
+                if river_minimum_on[r].replace(minimum).is_some() {
+                    return Err(Error::Input(format!(
+                        "{}: another limit already states the smallest flow",
+                        limit.input.name
+                    )));
+                }
+            }
+        }
         let mut river_previous = Vec::new();
         let mut river_gate = Vec::new();
         let mut river_capacity = Vec::new();
         let mut river_inflow = Vec::new();
-        let mut river_min_release = Vec::new();
-        let mut river_release_penalty = Vec::new();
-        let mut river_min_arrival = Vec::new();
-        let mut river_flow_change = Vec::new();
-        let mut river_change_cost = Vec::new();
-        let mut river_flow_cost = Vec::new();
         let mut river_startup_cost = Vec::new();
         let mut river_shutdown_cost = Vec::new();
-        for river in &system.rivers {
-            river.operation.validate(&case.grid)?;
-            let object = Object::River(river.name.clone());
-            let m = series.get(&object);
-            let mut gates = Vec::new();
-            let mut cap = Vec::new();
-            let mut inflow = Vec::new();
-            let mut minimum = Vec::new();
-            let mut penalties = Vec::new();
-            let mut arrival = Vec::new();
-            let mut ramps = Vec::new();
-            let mut costs = Vec::new();
-            let mut usage = Vec::new();
-            let mut starts = Vec::new();
-            let mut stops = Vec::new();
+        for (r, river) in system.rivers.iter().enumerate() {
+            let gate = gate(Part::River(r));
+            let invalid = |message: &str| Error::Input(format!("{}: {message}", river.name));
             let prior = river.history.previous(hours)?.map(|p| Previous {
                 mean: p.mean.max(0.),
                 ..p
             });
             river_previous.push(prior);
-            if let Some(minimum) = river.operation.minimum_on_flow
-                && (minimum > river.capacity
-                    || prior.is_none_or(|p| p.mean != 0. && p.mean < minimum))
-            {
-                return Err(Error::Input("river flow commitment requires a positive on minimum within capacity and zero or on-state initial release".into()));
+            let cost = |series: &crate::Series| series.intervals(&river.name, grid, nonnegative);
+            let startup = cost(&river.operation.startup_cost)?;
+            let shutdown = cost(&river.operation.shutdown_cost)?;
+            match river_minimum_on[r] {
+                Some(minimum)
+                    if minimum > river.capacity
+                        || prior.is_none_or(|p| p.mean != 0. && p.mean < minimum) =>
+                {
+                    return Err(invalid(
+                        "a smallest flow must lie within the capacity and agree with a known flow before the start",
+                    ));
+                }
+                None if startup.iter().chain(&shutdown).any(|&c| c > 0.) => {
+                    return Err(invalid(
+                        "costs of starting and stopping need a smallest flow while the river runs",
+                    ));
+                }
+                _ => {}
+            }
+            if !gate.is_empty() && system.reservoirs.iter().all(|x| x.name != river.source) {
+                return Err(invalid("only an outlet of a reservoir has a gate"));
             }
             let always_open = river.passage.as_ref().is_some_and(|p| !p.has_gate());
-            for (t, &time) in case.grid[..nt].iter().enumerate() {
-                let c = value(m, Capacity, time, Some(river.capacity), false).unwrap();
-                let q = value(m, Inflow, time, Some(river.inflow), false).unwrap();
-                let minimum_release = value(m, MinRelease, time, Some(0.), false).unwrap();
-                let penalty = value(m, ReleasePenalty, time, Some(0.), false).unwrap();
-                let seconds = (case.grid[t + 1] - time) * 3600.;
-                if c > river.capacity
-                    || q > c
-                    || (minimum_release > c && penalty == 0.)
-                    || !(penalty * seconds * river.capacity).is_finite()
-                {
-                    return Err(Error::Input(format!(
-                        "{}: invalid river capacity/inflow",
-                        river.name
-                    )));
+            let inflow = river.inflow.intervals(&river.name, grid, nonnegative)?;
+            let (mut capacity, mut gates) = (Vec::new(), Vec::new());
+            for (t, &time) in grid[..nt].iter().enumerate() {
+                let limited = flow_at_all_times(Part::River(r), time);
+                let greatest = river.capacity.min(limited.max);
+                if inflow[t] > greatest || limited.min > greatest {
+                    return Err(invalid(
+                        "the capacity must admit its inflow and its least flow",
+                    ));
                 }
-                let lo = value(m, GateMin, time, Some(river.gate.min), false).unwrap();
-                let hi = value(m, GateMax, time, Some(river.gate.max), false).unwrap();
-                if lo < river.gate.min || hi > river.gate.max || lo > hi || (always_open && hi < 1.)
-                {
-                    return Err(Error::Input(format!(
-                        "{}: invalid river gate limits",
-                        river.name
-                    )));
+                let mut opening = intersect(river.gate, gate.range(time));
+                if let Some(value) = gate.prescribed(time)? {
+                    opening = intersect(opening, Bounds::new(value, value));
                 }
+                if opening.min > opening.max || (always_open && opening.max < 1.) {
+                    return Err(invalid("limits leave no permitted opening"));
+                }
+                capacity.push(greatest);
                 gates.push(if always_open {
                     Bounds::new(1., 1.)
                 } else {
-                    Bounds::new(lo, hi)
+                    opening
                 });
-                minimum.push(minimum_release);
-                penalties.push(penalty);
-                arrival.push(
-                    value(
-                        m,
-                        MinArrival,
-                        time,
-                        Some(river.operation.minimum_arrival),
-                        false,
-                    )
-                    .unwrap(),
-                );
-                let a = if t == 0 {
-                    time - half(prior)
-                } else {
-                    case.grid[t - 1] + (time - case.grid[t - 1]) / 2.
-                };
-                let b = time + (case.grid[t + 1] - time) / 2.;
-                let ramp = ChangeLimit {
-                    up: change(m, FlowRampUp, a, b, river.operation.flow_ramp.up),
-                    down: change(m, FlowRampDown, a, b, river.operation.flow_ramp.down),
-                };
-                if !a.is_finite()
-                    || !b.is_finite()
-                    || b <= a
-                    || ramp.up.into_iter().chain(ramp.down).any(|v| !v.is_finite())
-                {
-                    return Err(Error::Input(
-                        "river ramp observation times and allowances must be finite".into(),
-                    ));
-                }
-                ramps.push(ramp);
-                costs.push(
-                    value(
-                        m,
-                        FlowChangeCost,
-                        time,
-                        Some(river.operation.flow_change_cost),
-                        false,
-                    )
-                    .unwrap(),
-                );
-                let flow_cost =
-                    value(m, FlowCost, time, Some(river.operation.flow_cost), false).unwrap();
-                usage.push(flow_cost);
-                starts.push(
-                    value(
-                        m,
-                        StartupCost,
-                        time,
-                        Some(river.operation.startup_cost),
-                        false,
-                    )
-                    .unwrap(),
-                );
-                stops.push(
-                    value(
-                        m,
-                        ShutdownCost,
-                        time,
-                        Some(river.operation.shutdown_cost),
-                        false,
-                    )
-                    .unwrap(),
-                );
-                cap.push(c);
-                inflow.push(q);
             }
             river_gate.push(gates);
-            river_capacity.push(cap);
+            river_capacity.push(capacity);
             river_inflow.push(inflow);
-            river_min_release.push(minimum);
-            river_release_penalty.push(penalties);
-            river_min_arrival.push(arrival);
-            river_flow_change.push(ramps);
-            river_change_cost.push(costs);
-            river_flow_cost.push(usage);
-            river_startup_cost.push(starts);
-            river_shutdown_cost.push(stops);
-        }
-        let mut observed_flow = Vec::new();
-        for r in &case.flow_requirements {
-            let object = Object::FlowRequirement(r.name.clone());
-            let m = series.get(&object);
-            let mut intervals = Vec::new();
-            for &time in &case.grid[..nt] {
-                let bounds = Bounds::new(
-                    value(m, FlowMin, time, Some(r.min_flow), false).unwrap(),
-                    value(m, FlowMax, time, r.max_flow, false).unwrap_or(f64::INFINITY),
-                );
-                if bounds.min > bounds.max {
-                    return Err(Error::Input(format!(
-                        "{}: inconsistent observed flow bounds",
-                        r.name
-                    )));
-                }
-                intervals.push(crate::operation::flow_requirements::FlowInterval {
-                    inflow: value(m, Inflow, time, Some(r.inflow), false).unwrap(),
-                    bounds,
-                });
-            }
-            observed_flow.push(intervals);
+            river_startup_cost.push(startup);
+            river_shutdown_cost.push(shutdown);
         }
         Ok(Self {
-            observed_flow,
             machine_domains: system
                 .units
                 .iter()
                 .map(crate::hydraulics::head_limits::required_constraints)
                 .collect(),
+            limits,
+            heads,
             units,
             plants,
             unit_previous,
@@ -1217,16 +730,17 @@ impl OperatingData {
             tunnels,
             river_capacity,
             river_inflow,
-            river_min_release,
-            river_release_penalty,
-            river_min_arrival,
-            river_flow_change,
-            river_change_cost,
-            river_flow_cost,
+            river_minimum_on,
             river_startup_cost,
             river_shutdown_cost,
             river_gate,
         })
+    }
+
+    /// Whether a river with a smallest flow carries water. Validation
+    /// separately rejects flows between zero and that minimum.
+    pub fn river_on(&self, river: usize, flow: f64) -> bool {
+        self.river_minimum_on[river].is_some_and(|q| flow >= q / 2.)
     }
 }
 

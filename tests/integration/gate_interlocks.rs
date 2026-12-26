@@ -11,7 +11,7 @@ fn lake() -> Reservoir {
             curvature: 0.,
         },
         water_value: 0.,
-        operation: Default::default(),
+        history: Default::default(),
     }
 }
 fn case() -> ScheduleCase {
@@ -39,22 +39,25 @@ fn case() -> ScheduleCase {
         vec![100.; 4],
     )
 }
-fn series(c: &mut ScheduleCase, name: &str, times: Vec<f64>, values: Vec<f64>) {
-    c.operations.push(OperationalSeries {
-        object: Object::Tunnel(name.into()),
-        attribute: Attribute::Opening,
-        times,
-        values,
-    });
+/// Positions of a gate that follow the one it begins with.
+fn positions(c: &mut ScheduleCase, tunnel: usize, times: Vec<f64>, values: Vec<f64>) {
+    let before = c.system.tunnels[tunnel].opening.clone();
+    let Series::Constant(before) = before else {
+        panic!("one course for each gate")
+    };
+    let times = [vec![0.], times].concat();
+    c.system.tunnels[tunnel].opening = Series::steps(times, [vec![before], values].concat());
 }
 fn wait(c: &mut ScheduleCase, hours: f64) {
-    let mut rule = TunnelInterlock::new("Switch", vec!["Link".into()]);
-    rule.closures.push(ClosureWait {
+    c.system.closure_waits.push(ClosureWait {
         tunnels: vec!["Link".into()],
         plants: vec!["Station".into()],
         hours,
     });
-    c.system.tunnel_interlocks.push(rule);
+}
+fn open_gates() -> Limit {
+    let names = ["Link", "Other"].map(String::from).to_vec();
+    Limit::new("Open gates", Quantity::OpenGates(names))
 }
 fn solve(c: &ScheduleCase) -> Schedule {
     let s = SchedulingProblem::new(c)
@@ -70,7 +73,7 @@ fn solve(c: &ScheduleCase) -> Schedule {
 #[test]
 fn closing_a_gate_stops_protected_units_and_reopening_does_not_cancel_the_wait() {
     let mut c = case();
-    series(&mut c, "Link", vec![0.5, 1.], vec![0., 1.]);
+    positions(&mut c, 0, vec![0.5, 1.], vec![0., 1.]);
     wait(&mut c, 1.);
     let s = solve(&c);
     assert_eq!(s.commitment[0], vec![true, false, false, true]);
@@ -79,7 +82,7 @@ fn closing_a_gate_stops_protected_units_and_reopening_does_not_cancel_the_wait()
 fn closure_waits_interact_with_minimum_operating_times() {
     let mut c = case();
     c.system.units[0].operation.minimum_up_time = 0.75;
-    series(&mut c, "Link", vec![0.5, 1.], vec![0., 1.]);
+    positions(&mut c, 0, vec![0.5, 1.], vec![0., 1.]);
     wait(&mut c, 1.);
     let s = solve(&c);
     assert_eq!(s.commitment[0], vec![false, false, false, true]);
@@ -89,12 +92,12 @@ fn a_pending_wait_uses_history_and_survives_reopening() {
     let mut c = case();
     c.grid = vec![0., 0.5, 1., 1.5];
     c.prices = vec![100.; 3];
-    c.system.tunnels[0].opening = 0.;
+    c.system.tunnels[0].opening = 0.0.into();
     // The gate closed, and the unit stopped, a quarter of an hour ago.
     c.system.tunnels[0].opening_history = History::steps(vec![-1., -0.25, 0.], vec![1., 0.]);
     let stopped = |hours: f64| History::steps(vec![-hours, 0.], vec![0.]);
     c.system.units[0].operation.history.on = stopped(0.25);
-    series(&mut c, "Link", vec![0.5], vec![1.]);
+    positions(&mut c, 0, vec![0.5], vec![1.]);
     wait(&mut c, 1.);
     let s = solve(&c);
     assert_eq!(s.commitment[0], vec![false, false, true]);
@@ -104,7 +107,7 @@ fn a_pending_wait_uses_history_and_survives_reopening() {
 #[test]
 fn changing_between_positive_positions_is_not_a_closure() {
     let mut c = case();
-    series(&mut c, "Link", vec![0.5], vec![0.5]);
+    positions(&mut c, 0, vec![0.5], vec![0.5]);
     wait(&mut c, 1.);
     let s = solve(&c);
     assert!(s.commitment[0].iter().all(|on| *on));
@@ -121,15 +124,12 @@ fn positive_positions_count_as_open_at_zero_flow() {
         head: Bounds::new(0., 200.),
     });
     c.system.tunnels[0].target = "Hub".into();
-    c.system.tunnels[0].opening = 0.;
+    c.system.tunnels[0].opening = 0.0.into();
     c.system.tunnels[0].gate_positions = vec![0., 1.];
     let mut other = c.system.tunnels[0].clone();
     other.name = "Other".into();
     c.system.tunnels.push(other);
-    let mut r = TunnelInterlock::new("OneOpen", vec!["Link".into(), "Other".into()]);
-    r.min_open = 1;
-    r.max_open = Some(1);
-    c.system.tunnel_interlocks.push(r);
+    c.limits.push(open_gates().equal(1.));
     let s = solve(&c);
     assert_eq!(s.tunnel_opening.iter().filter(|row| row[0] > 0.).count(), 1);
     assert!(s.tunnel_flow.iter().flatten().all(|q| q.abs() < 1e-7));
@@ -141,23 +141,13 @@ fn time_dependent_open_counts_choose_one_then_two_parallel_tunnels() {
     c.system.plants.clear();
     c.grid = vec![0., 1., 2.];
     c.prices = vec![0.; 2];
-    c.system.tunnels[0].opening = 0.;
+    c.system.tunnels[0].opening = 0.0.into();
     c.system.tunnels[0].gate_positions = vec![0., 1.];
     let mut other = c.system.tunnels[0].clone();
     other.name = "Other".into();
     c.system.tunnels.push(other);
-    c.system.tunnel_interlocks.push(TunnelInterlock::new(
-        "Count",
-        vec!["Link".into(), "Other".into()],
-    ));
-    for attribute in [Attribute::MinOpen, Attribute::MaxOpen] {
-        c.operations.push(OperationalSeries {
-            object: Object::TunnelInterlock("Count".into()),
-            attribute,
-            times: vec![0., 1.],
-            values: vec![1., 2.],
-        });
-    }
+    c.limits
+        .push(open_gates().equal(Series::steps(vec![0., 1.], vec![1., 2.])));
     let s = solve(&c);
     assert_eq!(s.tunnel_opening.iter().filter(|row| row[0] > 0.).count(), 1);
     assert_eq!(s.tunnel_opening.iter().filter(|row| row[1] > 0.).count(), 2);
@@ -171,36 +161,34 @@ fn closing_a_zero_flow_gate_still_triggers_a_wait() {
     });
     c.system.tunnels[0].target = "Hub".into();
     let mut other = Tunnel::new("Other", "Lake", "Hub", 10., 5.);
-    other.opening = 0.;
+    other.opening = 0.0.into();
     c.system.tunnels.push(other);
-    series(&mut c, "Link", vec![0.5], vec![0.]);
-    series(&mut c, "Other", vec![0.5], vec![1.]);
+    positions(&mut c, 0, vec![0.5], vec![0.]);
+    positions(&mut c, 1, vec![0.5], vec![1.]);
     wait(&mut c, 1.);
     let s = solve(&c);
     assert_eq!(s.commitment[0], vec![true, false, false, true]);
     assert!(s.tunnel_flow.iter().flatten().all(|q| q.abs() < 1e-7));
 }
 #[test]
-fn inconsistent_counts_invalid_groups_and_fractional_count_schedules_are_rejected() {
+fn impossible_counts_and_unknown_tunnels_are_rejected() {
+    let gates = |names: &[&str]| {
+        let names = names.iter().map(|&n| n.into()).collect();
+        Limit::new("Count", Quantity::OpenGates(names))
+    };
+    for limit in [
+        gates(&["Link"]).min(2.),
+        gates(&["Link"]).equal(0.5),
+        gates(&["Link", "Link"]).max(1.),
+        gates(&["Unknown"]).max(1.),
+    ] {
+        let mut c = case();
+        c.limits.push(limit.clone());
+        assert!(SchedulingProblem::new(&c).is_err(), "{limit:?}");
+    }
     let mut c = case();
-    let mut r = TunnelInterlock::new("Count", vec!["Link".into()]);
-    r.min_open = 2;
-    c.system.tunnel_interlocks.push(r);
-    assert!(SchedulingProblem::new(&c).is_err());
-    c.system.tunnel_interlocks[0].min_open = 0;
-    c.operations.push(OperationalSeries {
-        object: Object::TunnelInterlock("Count".into()),
-        attribute: Attribute::MinOpen,
-        times: vec![0.],
-        values: vec![0.5],
-    });
-    assert!(SchedulingProblem::new(&c).is_err());
-    c.operations.clear();
-    c.system.tunnel_interlocks[0].closures.push(ClosureWait {
-        tunnels: vec!["Unknown".into()],
-        plants: vec!["Station".into()],
-        hours: 1.,
-    });
+    wait(&mut c, 1.);
+    c.system.closure_waits[0].tunnels = vec!["Unknown".into()];
     assert!(SchedulingProblem::new(&c).is_err());
 }
 
@@ -208,7 +196,7 @@ fn inconsistent_counts_invalid_groups_and_fractional_count_schedules_are_rejecte
 fn prescribed_units_cannot_bypass_a_gate_closure_wait() {
     let mut c = case();
     c.commitment.insert("Unit".into(), vec![true; 4]);
-    series(&mut c, "Link", vec![0.5], vec![0.]);
+    positions(&mut c, 0, vec![0.5], vec![0.]);
     wait(&mut c, 1.);
     let s = SchedulingProblem::new(&c)
         .unwrap()
@@ -223,7 +211,7 @@ fn prescribed_units_cannot_bypass_a_gate_closure_wait() {
 #[test]
 fn restart_carries_a_pending_closure_wait_and_gate_adjustment_cost() {
     let mut c = case();
-    series(&mut c, "Link", vec![0.5, 1.], vec![0., 1.]);
+    positions(&mut c, 0, vec![0.5, 1.], vec![0., 1.]);
     wait(&mut c, 1.);
     c.system.tunnels[0].gate_adjustment_cost = 12.;
     let full = solve(&c);
@@ -241,7 +229,7 @@ fn restart_carries_a_pending_closure_wait_and_gate_adjustment_cost() {
 fn successive_restarts_accumulate_running_time_and_past_closures() {
     let mut c = case();
     c.system.units[0].operation.minimum_up_time = 1.;
-    series(&mut c, "Link", vec![0.5, 1.], vec![0., 1.]);
+    positions(&mut c, 0, vec![0.5, 1.], vec![0., 1.]);
     wait(&mut c, 0.5);
     c.commitment
         .insert("Unit".into(), vec![false, false, true, true]);

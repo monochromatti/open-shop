@@ -87,8 +87,8 @@
           "options": {"interpolation": "pchip"}
         },
         "loss_factor": 0.002,
-        "operation": {"startup_cost": 100.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}, "power_ramp": {"up": 50, "down": 50}},
-        "plant": "A"
+        "operation": {"startup_cost": 100.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}},
+        "plant": "Station A"
       },
       {
         "name": "B",
@@ -109,8 +109,8 @@
           "flow": [{"min": 5.0, "max": 14.25}, {"min": 5.0, "max": 14.625}, {"min": 5.0, "max": 15.0}],
           "options": {"interpolation": "pchip"}
         },
-        "operation": {"startup_cost": 60.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}, "power_ramp": {"up": 50, "down": 50}},
-        "plant": "B"
+        "operation": {"startup_cost": 60.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}},
+        "plant": "Station B"
       },
       {
         "name": "Lower",
@@ -134,8 +134,8 @@
           "flow": [{"min": 5.0, "max": 42.75}, {"min": 5.0, "max": 43.875}, {"min": 5.0, "max": 45.0}],
           "options": {"interpolation": "pchip"}
         },
-        "operation": {"startup_cost": 80.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}, "power_ramp": {"up": 50, "down": 50}},
-        "plant": "Lower"
+        "operation": {"startup_cost": 80.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}},
+        "plant": "Lower station"
       }
     ],
     "rivers": [
@@ -185,12 +185,17 @@
       }
     ],
     "plants": [
-      {"source": "Intake", "target": "Tailwater", "name": "A", "discharge_river": "River A"},
-      {"source": "Upper B", "target": "Tailwater", "name": "B", "discharge_river": "River B"},
-      {"source": "Forebay", "target": "Sea", "name": "Lower"}
+      {"source": "Intake", "target": "Tailwater", "name": "Station A", "discharge_river": "River A"},
+      {"source": "Upper B", "target": "Tailwater", "name": "Station B", "discharge_river": "River B"},
+      {"source": "Forebay", "target": "Sea", "name": "Lower station"}
     ]
   },
   "grid": [0.0, 0.5, 1.0, 2.0, 3.0],
   "prices": [-20.0, 35.0, 150.0, 90.0],
-  "inflows": {"Upper A": [5.0, 5.0, 8.0, 8.0], "Upper B": [2.0, 2.0, 3.0, 3.0]}
+  "inflows": {"Upper A": [5.0, 5.0, 8.0, 8.0], "Upper B": [2.0, 2.0, 3.0, 3.0]},
+  "limits": [
+    {"name": "A ramp", "quantity": {"power": ["A"]}, "measure": "rate", "min": -50, "max": 50},
+    {"name": "B ramp", "quantity": {"power": ["B"]}, "measure": "rate", "min": -50, "max": 50},
+    {"name": "Lower ramp", "quantity": {"power": ["Lower"]}, "measure": "rate", "min": -50, "max": 50}
+  ]
 }

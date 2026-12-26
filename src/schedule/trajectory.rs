@@ -3,8 +3,14 @@
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{
     Controls, Error, ObjectiveComponents, PreparedProblem, Schedule, ScheduleCase, Validation,
-    deadline::Deadline, economics::gate_adjustment_cost, hydraulics::hydraulic_heads,
+    deadline::Deadline,
+    economics::gate_adjustment_cost,
+    hydraulics::hydraulic_heads,
     numerics::time_grid::TimeDiscretization,
+    operation::{
+        limit_equations::LimitValues,
+        limits::{Part, State},
+    },
 };
 
 /// Original-window quantities used by operating equations. Nonlinear physical
@@ -122,26 +128,6 @@ pub(crate) fn evaluate(
         &problem.data.operating,
     );
     let columns = routing.physical_columns(&schedule);
-    schedule.observed_flow = problem
-        .observations
-        .rates
-        .iter()
-        .map(|row| row.iter().map(|f| f.value(&columns)).collect())
-        .collect();
-    schedule.observed_volume = case
-        .flow_requirements
-        .iter()
-        .zip(&schedule.observed_flow)
-        .map(|(r, rates)| {
-            let mut total = r.initial_volume;
-            let mut volumes = vec![total];
-            for (q, w) in rates.iter().zip(case.grid.windows(2)) {
-                total += q * 3600. * (w[1] - w[0]);
-                volumes.push(total);
-            }
-            volumes
-        })
-        .collect();
     schedule.river_release = routing
         .releases
         .iter()
@@ -200,26 +186,24 @@ pub(crate) fn evaluate(
     let reserve_error = reserves.violation;
     schedule.reserves = reserves.schedule;
     let values = OperatingValues::new(&schedule)?;
-    let (slacks, penalty_cost, soft_excess) = problem.data.soft_limits.assess(
+    let (outcomes, excess) = problem.limits.assess(
         case,
-        &values.storage,
-        &values.unit_power,
-        &values.unit_flow,
-        &schedule.observed_flow,
+        &LimitValues {
+            columns: &columns,
+            power: &values.unit_power,
+            storage: &values.storage,
+            commitment: &values.controls.commitment,
+        },
+        &topology.plant_units,
     );
-    schedule.soft_slacks = slacks;
-    schedule.soft_penalty_cost = penalty_cost;
-    let (shortfalls, release_cost) = release_penalty(case, operating, &values.river_release);
-    schedule.release_shortfall_volume = shortfalls;
-    schedule.release_penalty_cost = release_cost;
+    schedule.limits = outcomes;
     let objective = objective_components(
         case,
         &schedule,
         &values,
         operating,
         &problem.data.terminal,
-        release_cost,
-        penalty_cost,
+        limit_cost(&schedule.limits),
     );
     schedule.gate_adjustment_cost = objective.gate_adjustment_cost;
     schedule.objective = objective.total();
@@ -228,9 +212,9 @@ pub(crate) fn evaluate(
     schedule.validation.operating_limits = schedule
         .validation
         .operating_limits
-        .max(soft_excess)
+        .max(excess)
         .max(reserve_error);
-    schedule.validation.feasible &= soft_excess.max(reserve_error) <= tolerance;
+    schedule.validation.feasible &= excess.max(reserve_error) <= tolerance;
     Ok(schedule)
 }
 
@@ -268,50 +252,36 @@ impl PreparedProblem<'_> {
             ));
         }
         let values = OperatingValues::new(schedule)?;
-        // Recompute named observations from the physical arrays on this
-        // problem's grid. A schedule on another grid (for example a finer
-        // replay) supplies interval averages, whose shape is checked.
+        // Recompute the limits from the physical arrays on this problem's grid.
+        // A schedule on another grid, for example a finer replay, supplies the
+        // values that it reports.
         let mut columns = self.routing.primary_column_values(
             &schedule.unit_flow,
             &schedule.tunnel_flow,
             &schedule.river_withdrawal,
         );
-        let observed: Vec<Vec<f64>> = if columns.len() == self.routing.primary_columns {
+        let plant_units = &self.data.topology.plant_units;
+        let commitment = &values.controls.commitment;
+        let cost = if columns.len() == self.routing.primary_columns {
             self.routing.complete_columns(&mut columns);
-            self.observations
-                .rates
-                .iter()
-                .map(|row| row.iter().map(|f| f.value(&columns)).collect())
-                .collect()
-        } else if schedule.observed_flow.len() == case.flow_requirements.len()
-            && schedule
-                .observed_flow
-                .iter()
-                .all(|row| row.len() == case.prices.len() && row.iter().all(|q| q.is_finite()))
-        {
-            schedule.observed_flow.clone()
+            let values = LimitValues {
+                columns: &columns,
+                power: &values.unit_power,
+                storage: &values.storage,
+                commitment,
+            };
+            limit_cost(&self.limits.assess(case, &values, plant_units).0)
         } else {
-            return Err(Error::Input(
-                "observed flows do not match the case's requirements and intervals".into(),
-            ));
+            self.limits
+                .reported_cost(&schedule.limits, commitment, plant_units)?
         };
-        let (_, soft_penalty_cost, _) = self.data.soft_limits.assess(
-            case,
-            &values.storage,
-            &values.unit_power,
-            &values.unit_flow,
-            &observed,
-        );
-        let (_, release_penalty_cost) =
-            release_penalty(case, &self.data.operating, &values.river_release);
         let mut result = objective_components(
             case,
             schedule,
             &values,
             &self.data.operating,
             &self.data.terminal,
-            release_penalty_cost,
-            soft_penalty_cost,
+            cost,
         );
         (result.reserve_revenue, result.reserve_shortfall_cost) = self
             .data
@@ -321,34 +291,8 @@ impl PreparedProblem<'_> {
     }
 }
 
-/// Priced shortages are missing water volume over the operating intervals.
-fn release_penalty(
-    case: &ScheduleCase,
-    operating: &crate::operation::data::OperatingData,
-    release: &[Vec<f64>],
-) -> (Vec<Vec<f64>>, f64) {
-    let mut cost = 0.;
-    let volumes = release
-        .iter()
-        .enumerate()
-        .map(|(r, rates)| {
-            rates
-                .iter()
-                .enumerate()
-                .map(|(t, &rate)| {
-                    let price = operating.river_release_penalty[r][t];
-                    if price == 0. {
-                        return 0.;
-                    }
-                    let volume = (operating.river_min_release[r][t] - rate).max(0.)
-                        * (3600. * (case.grid[t + 1] - case.grid[t]));
-                    cost += price * volume;
-                    volume
-                })
-                .collect()
-        })
-        .collect();
-    (volumes, cost)
+fn limit_cost(outcomes: &[crate::LimitOutcome]) -> f64 {
+    outcomes.iter().map(|o| o.cost).sum()
 }
 
 fn objective_components(
@@ -357,12 +301,10 @@ fn objective_components(
     values: &OperatingValues,
     operating: &crate::operation::data::OperatingData,
     terminal: &crate::terminal::TerminalValues,
-    release_penalty_cost: f64,
-    soft_penalty_cost: f64,
+    limit_cost: f64,
 ) -> ObjectiveComponents {
     let mut result = ObjectiveComponents {
-        release_penalty_cost,
-        soft_penalty_cost,
+        limit_cost,
         reserve_revenue: schedule.reserves.as_ref().map_or(0., |r| r.revenue),
         reserve_shortfall_cost: schedule.reserves.as_ref().map_or(0., |r| r.shortfall_cost),
         gate_adjustment_cost: gate_adjustment_cost(&case.system.tunnels, &schedule.tunnel_opening),
@@ -385,22 +327,17 @@ fn objective_components(
             }
         }
     }
-    for (r, river) in case.system.rivers.iter().enumerate() {
-        let mut prior = operating.river_previous[r].map(|p| p.mean);
+    for r in 0..case.system.rivers.len() {
+        let mut before = operating.river_previous[r].is_some_and(|p| operating.river_on(r, p.mean));
         for (t, &release) in values.river_release[r].iter().enumerate() {
-            result.river_usage_cost +=
-                operating.river_flow_cost[r][t] * release * (case.grid[t + 1] - case.grid[t]);
-            if let Some(q) = prior {
-                let (before, after) = (river.flow_on(q), river.flow_on(release));
-                result.river_change_cost += operating.river_change_cost[r][t] * (release - q).abs();
-                if after && !before {
-                    result.river_startup_cost += operating.river_startup_cost[r][t];
-                }
-                if before && !after {
-                    result.river_shutdown_cost += operating.river_shutdown_cost[r][t];
-                }
+            let after = operating.river_on(r, release);
+            if after && !before {
+                result.river_startup_cost += operating.river_startup_cost[r][t];
             }
-            prior = Some(release);
+            if before && !after {
+                result.river_shutdown_cost += operating.river_shutdown_cost[r][t];
+            }
+            before = after;
         }
         result.transit_value += terminal.transit[r]
             * (*schedule.river_storage[r].last().unwrap() - schedule.river_storage[r][0]);
@@ -461,7 +398,7 @@ fn validate(
     routing.complete_columns(&mut columns);
     result.operating_limits = result
         .operating_limits
-        .max(problem.observations.residual(&columns))
+        .max(problem.limits.residual_between(case, routing, &columns))
         .max(
             problem
                 .data
@@ -544,25 +481,6 @@ fn validate(
             result.operating_limits = result
                 .operating_limits
                 .max(violation(volume, bounds.min, bounds.max, scale));
-        }
-        for t in 0..case.prices.len() {
-            let volume = operating.reservoirs[r].volume_change[t];
-            let level = operating.reservoirs[r].level_change[t];
-            let dv = values.storage[r][t + 1] - values.storage[r][t];
-            let dz = reservoir.level.trial_level(values.storage[r][t + 1])
-                - reservoir.level.trial_level(values.storage[r][t]);
-            result.operating_limits = result.operating_limits.max(violation(
-                dv,
-                volume.down.map_or(f64::NEG_INFINITY, |x| -x),
-                volume.up.unwrap_or(f64::INFINITY),
-                scale,
-            ));
-            result.operating_limits = result.operating_limits.max(violation(
-                dz,
-                level.down.map_or(f64::NEG_INFINITY, |x| -x),
-                level.up.unwrap_or(f64::INFINITY),
-                HEAD,
-            ));
         }
         for (t, vertices) in routing.storage_shape[r].iter().enumerate() {
             for (f, c) in vertices {
@@ -768,42 +686,6 @@ fn validate(
                     result
                         .operating_limits
                         .max(violation(eta, u.minimum_efficiency, 1., 1.));
-                if let Some(reference) = &topology.gross_heads[i] {
-                    let gross = (values.head[reference.source][j]
-                        - values.head[reference.target][j])
-                        * u.mode.power_sign();
-                    result.operating_limits = result.operating_limits.max(violation(
-                        gross,
-                        limits.gross_head_min.unwrap_or(f64::NEG_INFINITY),
-                        limits.gross_head_max.unwrap_or(f64::INFINITY),
-                        HEAD,
-                    ));
-                    if t == mesh.cells[j].start
-                        && u.operation.transitions(&values.controls.commitment[i], j).0
-                        && let Some(lo) = limits.startup_gross_head_min
-                    {
-                        let at_vertex = |node: usize| {
-                            if node < case.system.reservoirs.len() {
-                                case.system.reservoirs[node]
-                                    .level
-                                    .trial_level(values.storage[node][j])
-                            } else {
-                                case.system.boundaries[node
-                                    - case.system.reservoirs.len()
-                                    - case.system.junctions.len()]
-                                .head
-                            }
-                        };
-                        let initial = (at_vertex(reference.source) - at_vertex(reference.target))
-                            * u.mode.power_sign();
-                        result.operating_limits = result.operating_limits.max(violation(
-                            initial,
-                            lo,
-                            f64::INFINITY,
-                            HEAD,
-                        ));
-                    }
-                }
             }
             if on {
                 result.operating_limits = result.operating_limits.max(violation(
@@ -812,6 +694,44 @@ fn validate(
                     u.head.max,
                     u.head.max.max(1.),
                 ));
+            }
+        }
+    }
+    for limit in &operating.heads {
+        let level = |node: usize, j: usize| {
+            if node < case.system.reservoirs.len() {
+                case.system.reservoirs[node]
+                    .level
+                    .trial_level(values.storage[node][j])
+            } else {
+                values.head[node][j]
+            }
+        };
+        for (j, bounds) in limit.bounds.iter().enumerate() {
+            let on = |g: usize| values.controls.commitment[g][j];
+            let (applies, difference) = match limit.when {
+                Some(State::Starting(g)) => (
+                    case.system.units[g]
+                        .operation
+                        .transitions(&values.controls.commitment[g], j)
+                        .0,
+                    level(limit.from, j) - level(limit.to, j),
+                ),
+                when => (
+                    match when {
+                        Some(State::Running(Part::Unit(g))) => on(g),
+                        Some(State::Running(Part::Plant(p))) => {
+                            topology.plant_units[p].iter().any(|&g| on(g))
+                        }
+                        _ => true,
+                    },
+                    values.head[limit.from][j] - values.head[limit.to][j],
+                ),
+            };
+            if applies {
+                result.operating_limits = result
+                    .operating_limits
+                    .max(violation(difference, bounds.min, bounds.max, HEAD));
             }
         }
     }
@@ -937,8 +857,6 @@ fn validate(
         .chain(&schedule.tunnel_flow)
         .chain(&schedule.tunnel_opening)
         .chain(&schedule.river_storage)
-        .chain(&schedule.observed_flow)
-        .chain(&schedule.observed_volume)
         .chain(&schedule.river_withdrawal)
         .chain(&schedule.river_arrival_volume)
         .chain(&schedule.river_release)
@@ -1084,8 +1002,7 @@ impl PreparedProblem<'_> {
                 .collect(),
             gate_adjustment_cost: 0.,
             reserves: None,
-            observed_flow: vec![],
-            observed_volume: vec![],
+            limits: vec![],
             river_release: vec![],
             river_arrival_volume: vec![],
             river_storage: vec![],
@@ -1094,10 +1011,6 @@ impl PreparedProblem<'_> {
             plant_flow: vec![],
             plant_power: vec![],
             head: vec![],
-            soft_slacks: vec![],
-            soft_penalty_cost: 0.,
-            release_shortfall_volume: vec![],
-            release_penalty_cost: 0.,
             terminal_income: Vec::new(),
             objective: 0.,
             solver_status: None,
@@ -1158,7 +1071,7 @@ mod tests {
             name: name.into(),
             storage: Bounds::new(0., 1e6),
             initial_storage: 5e5,
-            operation: Default::default(),
+            history: Default::default(),
             water_value: 0.,
             level: StorageCurve::Polynomial {
                 reference_volume: 0.,
@@ -1265,7 +1178,7 @@ mod tests {
                             curvature: 0.,
                         },
                         water_value: 0.002,
-                        operation: Default::default(),
+                        history: Default::default(),
                     }],
                     boundaries: vec![Boundary {
                         name: "Sea".into(),
@@ -1289,7 +1202,7 @@ mod tests {
                         capacity: 20.,
                         transport: RiverTransport::Fixed { delay: 0.5 },
                         allocation: 1.,
-                        inflow: 2.,
+                        inflow: 2.0.into(),
                         water_value: 0.003,
                         history: crate::History::steps(vec![-1., 0.], vec![6.]),
                         gate: Bounds::new(0., 1.),

@@ -821,32 +821,6 @@ Both transfers cancel in the sum. Total stored and in-transit water changes
 only through natural inflows and external exchanges, including when an
 instantaneous connection carries reversed flow.
 
-#block(breakable: false)[
-Environmental requirements can constrain reach entry
-$R_(r t)>=R_(r t)^min$, average arrival over a specified time window $J$,
-or arrival at every instant:
-
-$ integral_J f_r (s) dif s >= integral_J f_r^min (s) dif s, quad
-  f_r (s) >= f_r^min (s). $ <eq:environment>
-]
-
-The supplied policy chooses the window or pointwise arrival constraint.
-Between combined response and requirement knots, the difference
-$f_r-f_r^min$ is polynomial. Check endpoints and stationary points, taking
-both one-sided limits at jumps. At the horizon endpoints, use the inward
-limits.
-
-An aggregate flow requirement can also combine named unit discharges, river
-entries, channel flows and a given inflow contribution $I_(o t)$:
-
-$ sum_(g in cal(G)_o) q_(g t)
-  + sum_(r in cal(D)_o union cal(C)_o) R_(r t) + I_(o t) >= M_(o t). $ <eq:observation>
-
-The sets $cal(G)_o$, $cal(D)_o$ and $cal(C)_o$ select the contributions, and
-$M_(o t)$ is the required minimum. Channel flow $R_(c t)=X_(c t)$ is signed.
-The inequality constrains existing
-flows and adds no water to the balances.
-
 = Operating constraints over time
 
 A unit's initial operating state and its duration in that state are given.
@@ -870,75 +844,160 @@ for the plant. A handover between running units does not restart the plant.
 Any minimum duration unfinished at the horizon end becomes a requirement
 on the next schedule.
 
+== Limits on operation <limits>
+
+Environmental flows, production targets, ramps, maintenance, level ranges and
+the cost of released water restrict or price different quantities. They all have
+one form. A quantity $x(s)$ is observed in windows of time $W$, and a
+measure $m$ of it lies between two bounds:
+
+$ L - sigma^- <= m(x; W) <= U + sigma^+, quad
+  0 <= sigma^(plus.minus) <= overline(sigma)^(plus.minus). $ <eq:limits>
+
+Either bound may be absent. Without a price the deviations $sigma^(plus.minus)$
+are zero. The quantity is a flow, a power, the storage or level of a reservoir, a
+difference between two levels, a gate opening, a number of open gates or the state
+of a unit. The measure is the mean over the window, the rate of change, the change
+from the window before, or the range. Limits add no water to the balances and do not
+relax the physical laws or the calibrated ranges of the equipment.
+
+*Flow.* A flow may sum discharges, tunnel flows with their sign, entries to reaches,
+arrivals from reaches and a known contribution $I$:
+
+$ F(s) = sum_(g in cal(G)_ell) q_g (s) + sum_(e in cal(E)_ell) Q_e (s)
+  + sum_(r in cal(R)_ell^"in") R_r (s) + sum_(r in cal(R)_ell^"out") f_r (s) + I(s). $ <eq:observation>
+
+Its mean over $[a,b]$ is an integral divided by the length of the window:
+
+$ m = frac(1, b-a) integral_a^b F(s) dif s. $ <eq:mean>
+
+A bound on the volume $B$ that passes in the window is the same limit with
+$U = B \/ (kappa (b-a))$. Held discharges make the integral linear in the decisions.
+The arrival rate @eq:pointarrival is integrated exactly, so an edge of the window may
+cut an operating interval. The part of a window before $tau_0$ contributes the integral
+of the supplied history. A bound that changes within the window enters by its own mean.
+
+If the window is $[s-w,s]$ for every $s$, a rolling mean, then
+
+$ frac(dif m, dif s) = frac(F(s)-F(s-w), w). $
+
+Between changes of a held flow and those changes shifted by $w$ this derivative is
+constant, so the mean has its extrema at these times and we observe it there. The
+difference between $F$ and its preceding rolling mean is likewise linear between them,
+and we observe it on both sides. With dispersed arrivals $F$ varies between these
+times, and the mean can be slightly greater there.
+
+An arrival can also be limited at every moment, $f_r (s) >= L(s)$. Between knots of the
+response and of the bound, the difference $f_r-L$ is polynomial. We check endpoints
+and stationary points, and both one-sided limits at a jump. At the ends of the
+horizon we use the inward limits.
+
+*Power.* A limit on mean power applies to the interval means $P_(g t)$ and their
+averages over longer windows whose edges are grid times. A limit at every moment also
+holds while the head changes within an interval. A prescribed zero output requires the
+off state, and a positive one the on state. Maintenance bounds the state itself,
+$u_(g t) <= 0$. These limits also apply during mandatory initial running or stopped
+periods. A conflict makes the model infeasible.
+
 #block(breakable: false)[
-Availability, forced states and prescribed output restrict the same decisions:
+*Rates.* For mean discharge, release or power $x_t$, rates $r_x^- <= 0 <= r_x^+$ limit
+changes between interval midpoints:
 
-$ underline(u)_(g t) <= u_(g t) <= overline(u)_(g t), quad
-  P_(g t) = P_(g t)^"given", quad q_(g t) = q_(g t)^"given". $ <eq:schedules>
-]
-
-We impose an output schedule only where one is supplied. Plant schedules
-constrain the sums of unit outputs, and plant state obeys
-$underline(U)_(p t)<=U_(p t)<=overline(U)_(p t)$. Maintenance requires units
-to be off. Zero scheduled output requires the off state, and positive output
-requires the on state. These constraints also apply during mandatory initial
-running or stopped periods. A conflict makes the model infeasible.
-
-Optional gross-head limits use named reservoir or fixed-level references,
-before waterway losses. With the same mode sign $sigma_g$ as the power
-balance, let $h_(g t)^G=sigma_g (overline(Z)_(s t)-overline(Z)_(d t))$.
-Running and starting restrictions have different assessment times:
-
-$ u_(g t)=1 & ==> underline(h)_(g t)^G <= h_(g t)^G <= overline(h)_(g t)^G, \
-  s_(g t)^+=1 & ==> sigma_g (Z_s (V_(s t))-Z_d (V_(d t))) >= h_(g t)^"start". $
-
-A fixed boundary contributes its prescribed level in either expression.
-The startup condition uses the surface at the control edge, not the subsequent
-interval average. It does not stop a running unit when the level later falls
-below the startup threshold. References remain fixed when tunnel gates move;
-we require explicit references where a plant endpoint is a pressure junction.
-
-#block(breakable: false)[
-For interval-average discharge or release $x_t$, supplied upward and downward
-rates $r_x^+,r_x^-$ limit changes between interval midpoints:
-
-$ -integral_(m_(t-1))^(m_t) r_x^- (s) dif s
+$ integral_(m_(t-1))^(m_t) r_x^- (s) dif s
   <= x_t - x_(t-1) <= integral_(m_(t-1))^(m_t) r_x^+ (s) dif s. $ <eq:ramps>
 ]
 
 A running unit cannot enter its positive operating range from zero when
-the allowed inter-interval increase is smaller than its minimum output.
-We therefore allow a minimum-output jump at startup and shutdown in the
-power-ramp bounds. Add
+the allowed increase is smaller than its minimum output.
+We therefore allow a minimum-output jump at startup and shutdown when power is
+limited. Add
 $sum_(g in cal(G)_x) underline(P)_(g t) s_(g t)^+$ to the upward allowance
 and $sum_(g in cal(G)_x) underline(P)_(g,t-1) s_(g t)^-$ to the downward
-allowance. Here $cal(G)_x$ contains that unit or all units at the constrained
-plant. Discharge and river-release ramps have no jump allowance.
-For the first interval, use the average and midpoint of the supplied previous
-window. Omit that comparison if no previous window is supplied.
+allowance. Here $cal(G)_x$ contains that unit or all units of the limited
+plant. Discharge and release have no jump allowance.
+For the first interval, use the mean and midpoint of the previous interval, if known.
+Rates of storage and level instead limit the changes between vertices,
+$V_(i,t+1)-V_(i t)$ and $Z_(i) (V_(i,t+1))-Z_(i) (V_(i t))$, with integrals
+over $[tau_t,tau_(t+1)]$.
 
-Reservoir volume and level ramps instead constrain vertex changes
-$V_(i,t+1)-V_(i t)$ and $Z_(i) (V_(i,t+1))-Z_(i) (V_(i t))$, with rate integrals
-over $[tau_t,tau_(t+1)]$. The ramp limits apply between recorded states.
+*Changes.* The change from the window before is $m(x;W_k)-m(x;W_(k-1))$, without
+division by time. The windows may have unequal lengths.
+
+*Storage and level.* A bound at every moment narrows the range of $V_i$, since the
+level increases with the volume. A bound at one time $theta$ uses
+$V_i (theta)$ or $Z_(i) (V_i (theta))$. For the range of the level over a period, one
+unknown lower level $ell$ suffices:
+
+$ ell <= Z_i (V_(i t)) <= ell+U $
+
+at every vertex in the period, together with its historical extrema. This
+has the same feasible projection as bounding every pairwise level difference,
+with a linear rather than quadratic number of rows. Dispatch constrains the
+represented vertices; replay also checks the interior extrema of the
+polynomial storage path. A range may constrain the known part of a period that ends
+after the horizon. A mean requires the full period within the known past and the
+horizon.
+
+*Level differences.* A limit on the difference between two surfaces, before losses in
+the waterways, uses the interval means:
+
+$ L <= overline(Z)_(a t) - overline(Z)_(b t) <= U. $
+
+A fixed boundary contributes its prescribed level.
+
+*Conditions.* A limit may apply only while a unit or plant runs, $u_(g t)=1$. A limit on
+a level difference may instead apply when a unit starts, $s_(g t)^+=1$. It then uses
+the surfaces at the edge of the interval, and does not stop a running unit when the
+level later falls.
 
 #block(breakable: false)[
-A tunnel interlock limits how many gates in a group $cal(E)_ell$ may be
-open at once. With $o_(e t)=bold(1)[b_(e t)>0]$,
+*Gates.* With $o_(e t)=bold(1)[b_(e t)>0]$, the number of open gates in a group obeys
 
-$ underline(N)_(ell t) <= sum_(e in cal(E)_ell) o_(e t) <= overline(N)_(ell t). $ <eq:interlock>
+$ L_t <= sum_(e in cal(E)_ell) o_(e t) <= U_t. $ <eq:interlock>
 ]
 
 A positive position counts as open even when its flow is zero.
 
-Some handovers also require a plant shutdown after a gate closes. For each
-interlock, specify protected plants $cal(P)_ell$ and disjoint closure groups
-$cal(E)_ell^d subset.eq cal(E)_ell$, with $d$ denoting forward or backward.
-Each group has a supplied waiting time $L_ell^d>=0$ in hours. Closing its gate
-at $tau_t$ requires every protected unit to be off during the wait:
+=== Prices of deviations
+
+With a price $c^(plus.minus) > 0$ a deviation is permitted, up to an allowance
+$overline(sigma)$ if one is given. Its cost in one window is
+
+$ C_(ell W) = alpha_W
+  (c_ell^- sigma^- + c_ell^+ sigma^+), quad
+  alpha_W = cases(
+    kappa (b-a) & "mean flow",
+    b-a & "mean power",
+    1 & "storage, level or change",
+  ), $ <eq:limitcost>
+
+and $C_ell$ is the sum over its windows. Prices are thus per $"Mm"^3$, per MWh, per
+$"Mm"^3$ or metre, and per unit of change. Since they are positive, the least
+deviations $sigma^- = max(0, L-m)$ and $sigma^+ = max(0, m-U)$ are optimal, and
+assessment computes them from the reconstructed flows. A window has one mean, so
+an excess at one time in it offsets a shortfall at another. Separate windows do not.
+
+Two costs of water use are special cases. The bound $U=0$ on a release charges every
+$"Mm"^3$ that passes. The bounds $L=U=0$ on its change charge
+$c abs(R_(r t)-R_(r,t-1))$ once per change, whatever the interval length. The first
+comparison is omitted if the previous release is unknown.
+
+A deviation from a storage target widens no physical range: volumes remain
+within the domain for which the level is calibrated, as global bounds require.
+A finer replay assesses the original windows and adds no terms. A restart keeps the
+windows and prices of periods that have begun, and records the executed flow as their
+history, so that the total cost over both schedules is that of one.
+
+== Waits after closing a gate
+
+Some handovers require a plant to stop after a gate closes. For a group of tunnels
+$cal(E)_ell$, specify protected plants $cal(P)_ell$ and a waiting time $L_ell>=0$ in
+hours. Closing one of the gates at $tau_t$ requires every protected unit to be off
+during the wait:
 
 $ u_(g k) + o_(e,t-1) - o_(e t) <= 1, quad
-  tau_t <= tau_k < tau_t + L_ell^d, \
-  e in cal(E)_ell^d, quad g in union_(p in cal(P)_ell) cal(G)_p. $ <eq:switchwait>
+  tau_t <= tau_k < tau_t + L_ell, \
+  e in cal(E)_ell, quad g in union_(p in cal(P)_ell) cal(G)_p. $ <eq:switchwait>
 
 At closure, the gate-status difference is one, so the inequality forces
 $u_(g k)=0$. For every other transition it adds no restriction. It uses the
@@ -950,76 +1009,14 @@ permits generation at the next edge.
 
 A gate of the group that closed at $tau_c < tau_0$ still holds the plants when
 
-$ u_(g k)=0 quad "for" quad tau_k < tau_c + L_ell^d. $ <eq:initialswitchwait>
+$ u_(g k)=0 quad "for" quad tau_k < tau_c + L_ell. $ <eq:initialswitchwait>
 
-If $tau_c + L_ell^d > tau_0$, the protected units must have been off since
+If $tau_c + L_ell > tau_0$, the protected units must have been off since
 $tau_c$. The closure times follow from the past gate openings, which a restart
 extends together with the unit histories. Closing a gate at the restart edge starts a new
 wait in the continuation.
 
-== Flow observations and river operating states
-
-An operating observation can sum unit discharges, tunnel flows, upstream reach
-entries and downstream arrivals. Its interval-average rate is
-
-$ F_(o t) = sum_(g in cal(G)_o) q_(g t)
-  + sum_(e in cal(E)_o) Q_(e t) + sum_(r in cal(R)_o^"in") R_(r t)
-  + sum_(r in cal(R)_o^"out") frac(A_(r t), kappa Delta_t) + I_(o t). $
-
-Tunnel contributions retain their declared direction. Each listed contribution
-must describe water already present in the physical network. The observation
-adds no water balance. Bounds may constrain this rate and its horizon volume:
-
-$ underline(F)_(o t) <= F_(o t) <= overline(F)_(o t), quad
-  underline(B)_o <= B_o^0 + kappa sum_t Delta_t F_(o t) <= overline(B)_o. $
-
-Only supplied upper or volume bounds apply. A continuation adds executed
-observed volume to $B_o^0$ and retains the terminal allowance. Downstream
-observations use delayed arrivals even when no release schedule is supplied.
-
-Some restrictions apply to a day or a preceding time window rather than to
-one interval. Extend each observation as the constant $F_(o t)$ over its
-interval and retain the supplied pre-horizon history. Let
-$C_o (s)=kappa integral_(tau_1)^s F_o (v) dif v$. Its vertex values satisfy
-
-$ C_(o,t+1)=C_(o t)+kappa Delta_t F_(o t), quad C_(o 1)=0. $
-
-Linear interpolation gives $C_o$ inside an interval. Historical values are
-known constants. Bounds on a window's volume constrain $C_o (b)-C_o (a)$.
-For a rolling duration $w>0$, define
-
-$ M_o (s;w)=frac(C_o (s)-C_o (s-w), kappa w), quad
-  -d_o <= F_o (s)-M_o (s;w) <= u_o. $
-
-These limits are flow differences, not rates of change per hour. The
-deviation is affine between changes of $F_o$ and those changes shifted by
-$w$. We therefore test both sides of each such knot. A pulse leaving the
-history window can make a constraint bind between scheduling boundaries.
-This construction adds no time steps. Cumulative variables keep the
-integral equations sparse. Fixed-period ramps instead bound differences
-between $(C_o (b)-C_o (a))/(kappa (b-a))$ for consecutive declared periods.
-All averages use elapsed time, including when periods have unequal lengths.
-
-The constant record is an operating observation. For downstream arrivals it
-retains their original interval means, not their instantaneous waveform.
-Cutting such an interval apportions its recorded volume in proportion to
-time. Finer replay checks flow windows on these original intervals.
-
-For a reservoir level range $D$ over a declared window, introduce one lower
-level $ell$ and impose
-
-$ ell <= Z_i (V_(i t)) <= ell+D $
-
-at every vertex in the window, together with its historical extrema. This
-has the same feasible projection as bounding every pairwise level difference
-by $D$, with a linear rather than quadratic number of rows. Window endpoints
-inside the horizon must be vertices. The increasing level law places the
-extrema of level at the extrema of storage. Dispatch constrains the
-represented vertices; replay also checks the interior extrema of the
-polynomial storage path. A range may constrain the known
-prefix of a window extending past the horizon. A volume total or fixed-period
-mean requires its full period within the known past and scheduling horizon.
-Restart retains the executed history and the original window times.
+== River operating states
 
 A routed river may have a minimum flowing rate $R_r^"min">0$. Binary state
 $z_(r t)$ then imposes
@@ -1027,85 +1024,12 @@ $z_(r t)$ then imposes
 $ R_r^"min" z_(r t) <= R_(r t) <= C_(r t) z_(r t). $
 
 Starts $a_(r t)^+$ and stops $a_(r t)^-$ obey the transition equations above
-with $z$ in place of $u$, and no minimum-duration requirement. Costs depend on
-these transitions and on changes in upstream rate:
+with $z$ in place of $u$, and no minimum-duration requirement. They cost
 
-$ C^"river" = sum_(r,t) (c_(r t)^"change" abs(R_(r t)-R_(r,t-1))
-  + c_(r t)^"use" Delta_t R_(r t)
-  + c_(r t)^"start" a_(r t)^+ + c_(r t)^"stop" a_(r t)^-). $
+$ C^"river" = sum_(r,t) (c_(r t)^"start" a_(r t)^+ + c_(r t)^"stop" a_(r t)^-), $
 
-The rate-change term also applies without a river operating state. Change,
-start and stop costs are charged once, without a duration multiplier; the
-usage cost integrates the entry flow over the interval, $Delta_t$ in hours. The first comparison uses
-supplied previous flow; an unspecified previous flow omits that rate-change
-comparison. Transition costs require a known initial state and a positive
-minimum rate. Signed instantaneous channels have no such state. Finer replay
-assesses these costs and flow observations over the original control windows.
+once per event. These costs require a known initial state.
 
-== Explicitly penalized operating limits
-
-A separate named rule may permit bounded deviations from a reservoir
-observation or a unit or plant output target. Existing operating schedules
-remain hard unless replaced explicitly by such a rule. For an observed
-quantity $x_ell$, supplied limits $L_ell,U_ell$ use nonnegative slacks:
-
-$ x_ell + sigma_ell^- >= L_ell, quad
-  x_ell - sigma_ell^+ <= U_ell, quad
-  0 <= sigma_ell^(plus.minus) <= overline(sigma)_ell^(plus.minus). $ <eq:softlimits>
-
-Omit a side when its limit is absent. A zero allowance makes that side hard.
-Positive allowances have strictly positive penalty coefficients. A soft output
-target adds no commitment implication; generation can remain off and incur
-the permitted shortfall.
-
-Reservoir volume observations use $x_ell=V_i (theta_ell)$ and level
-observations use $x_ell=Z_(i) (V_i (theta_ell))$ at a declared absolute grid
-vertex $theta_ell$. Their slacks have units $"Mm"^3$ and metres. A terminal
-target is an observation at the original terminal time, which is retained
-when the case is continued. These rules constrain the recorded states and
-make no assertion about a continuous-time band between observations.
-
-For power and discharge, observe the average over an original window
-$[a_ell,b_ell]$ whose endpoints are grid edges:
-
-$ x_ell = 1/(b_ell-a_ell)
-  sum_(t: a_ell <= tau_t < tau_(t+1) <= b_ell) Delta_t y_t. $ <eq:softaverage>
-
-Here $y_t$ is one unit's output, the sum of the plant's member outputs, or
-the observed rate of a named flow requirement, such as a tunnel flow.
-The slacks have units MW or $"m"^3$/s. Separate windows are required when
-one part of a window must not offset another.
-
-The nonnegative cost is
-
-$ C_ell = alpha_ell
-  (c_ell^- sigma_ell^- + c_ell^+ sigma_ell^+), quad
-  alpha_ell = cases(
-    1 & "reservoir volume or level observation",
-    b_ell-a_ell & "power window",
-    kappa (b_ell-a_ell) & "discharge window",
-  ). $ <eq:softcost>
-
-Costs are therefore supplied per $"Mm"^3$, per metre, per MWh or per
-$"Mm"^3$, respectively. State observation costs are charged once at the
-observation, without a duration multiplier. Finer replay keeps these same
-observations and windows and does not create additional penalty terms.
-Restart drops completed assessments, retains future times and rejects a
-restart inside an output window because partial assessment history is not
-part of this input profile.
-
-Water balance and every constitutive relation remain hard, together with
-the static domains needed for valid equipment calibration and global bounds.
-A reservoir volume rule can tighten its domain only to the expanded limits
-$L_ell-overline(sigma)_ell^-$ and $U_ell+overline(sigma)_ell^+$, intersected
-with its hard safety domain. The nominal limits alone cannot enclose all
-admitted solutions. Independent assessment reports the actual minimal
-slacks $max(0,L_ell-x_ell)$ and $max(0,x_ell-U_ell)$ and their costs. A
-permitted positive slack is compatible with an accepted schedule; exceeding
-an allowance or violating the physics is not.
-
-All permitted deviations and their costs are explicit case data.
-Zero allowances retain hard limits; no implicit endpoint penalty is added.
 = Spinning reserve capacity
 
 Reserve capacity is optional. With no groups configured, the optimization
@@ -1143,8 +1067,9 @@ $ R_(g t)^(plus.minus) = sum_k r_(g k t)^(plus.minus), quad
 
 Both operating points retain the nominal commitment $u$. They satisfy
 @eq:onoff, @eq:power and @eq:unitdomain with their respective $q^+,P^+,h^+$
-or $q^-,P^-,h^-$. The plant totals obey the same operative power/discharge
-bounds and plant state $U$ as nominal generation. Downward capacity therefore
+or $q^-,P^-,h^-$. The unit and the plant obey the same limits on their power at every moment
+and on their discharge as nominal generation. Limits on means over longer windows, on
+sums over several plants and on other quantities concern the plan alone. Downward capacity therefore
 cannot stop a unit or cross its minimum operating output. No monotonic
 relationship between power and discharge is assumed.
 
@@ -1165,7 +1090,7 @@ $x in {P,q}$, response rates use the same supplied directional rates as
 @eq:ramps, with no startup/shutdown jump:
 
 $ x_t^+ - x_t <= integral_(m_t)^(m_t+theta_p) r_x^+ (s) dif s, quad
-  x_t - x_t^- <= integral_(m_t)^(m_t+theta_p) r_x^- (s) dif s. $ <eq:reserveresponse>
+  x_t^- - x_t >= integral_(m_t)^(m_t+theta_p) r_x^- (s) dif s. $ <eq:reserveresponse>
 
 The station-wide response is conservative for products with different
 response times and also limits units compensating another group's effect
@@ -1197,13 +1122,13 @@ Generation at price $pi_t$ per MWh earns $pi_t Delta_t P_(g t)$; pumping
 consumption incurs that amount. Let $sigma_g$ be the sign of the unit's plant
 mode. Net electrical exchange is $sum_g sigma_g P_(g t)$.
 Let $c^+,c^-$ be unit transition costs, $c^b$ nonnegative gate-movement costs,
-$c^r$ nonnegative release-shortfall costs, and $v_i,v_r$ the values assigned
+$C_ell$ the cost @eq:limitcost of deviations from limit $ell$, and $v_i,v_r$ the values assigned
 to water in reservoirs and reaches, per $"Mm"^3$. We maximize
 
 $ cal(V) = & sum_t pi_t Delta_t sum_g sigma_g P_(g t)
   - sum_(g,t) (c_(g t)^+ s_(g t)^+ + c_(g t)^- s_(g t)^-) \
   & - sum_(e,t) c_(e t)^b abs(b_(e t) - b_(e,t-1))
-  - sum_(r,t) c_(r t)^r xi_(r t) - sum_ell C_ell - C^"river" \
+  - sum_ell C_ell - C^"river" \
   & + sum_i v_i (V_(i T) - V_(i 0)) + sum_r v_r (W_(r T) - W_(r 0)) \
   & + sum_(k,t) Delta_t (pi_(k t)^+ sum_g r_(g k t)^+
       + pi_(k t)^- sum_g r_(g k t)^-
@@ -1217,8 +1142,8 @@ A late release can still have value downstream after the horizon ends.
 The terminal values $v_i,v_r$ are inputs that account for this later use.
 Reserve prices $pi_(k t)^(plus.minus)$ and positive optional shortfall costs
 $c_k^"res"$ are currency per MW-hour. Allocated MW earns capacity price
-times interval hours, without implying actual activation energy. Hard reserve
-requirements have zero shortfall and no penalty term.
+times interval hours, without implying actual activation energy. Reserve requirements without a
+shortfall cost have no shortfall.
 
 An energy value $e_i$ in currency per MWh can be converted at a supplied
 reference net head and combined efficiency:
@@ -1234,19 +1159,7 @@ These constants describe future use; they are not marginal values calculated
 by optimization. Historical transit is included in $W_(r 0)$, and subtracting
 initial inventory values preserves additive accounting across restart.
 
-A river usage cost $c_(r t)^"use"$, in currency per $("m"^3"/s")$-hour,
-charges the entry flow linearly: $c_(r t)^"use" Delta_t R_(r t)$ with
-$Delta_t$ in hours. It does not depend on rate changes, so an equal volume over
-a subdivided interval costs the same.
-
-A positive release penalty permits a deficit below the entry minimum.
-The deficit variable is measured as a volume:
-
-$ xi_(r t) >= 0, quad xi_(r t) >= kappa Delta_t (R_(r t)^min - R_(r t)). $ <eq:shortfall>
-
-A positive cost makes $xi$ equal the actual shortfall at optimum. Without
-that penalty, the entry minimum is hard and $xi=0$. Arrival minima and
-aggregate flow requirements remain hard. Subtracting the values of the
+Subtracting the values of the
 initial inventories removes a constant from the reported objective and
 leaves the optimal decisions unchanged.
 

@@ -48,8 +48,8 @@ flow, parallel reaches carry one cost step each, up to 200 m³/s in total.
 Reservoirs may rise above HRL, to the end of the source's level curve, and then
 spill. Bypasses that the source closes permanently are left out.
 
-Conditional environmental waivers, reserve products and source soft-bound
-penalties are outside this reconstruction. River capacities are hard. Tunnel mouths must remain submerged, and the dataset
+Conditional environmental waivers, reserve products and the source's penalties
+for exceeded limits are outside this reconstruction. River capacities are hard. Tunnel mouths must remain submerged, and the dataset
 supplies no calibrated river delays. Invalid initial storage fails instead of
 being clipped. Generated `metadata.json` records provenance, mappings and
 exclusions; consult it before interpreting a result as an operating schedule.

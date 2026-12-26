@@ -13,6 +13,7 @@ use super::{
     search::search,
 };
 use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
+use crate::operation::limit_equations::LimitVariables;
 use crate::optimization::{commitment, master::Master};
 use crate::{
     Bounds, Error, PreparedProblem, deadline::Deadline, optimization::nlp::linear_expression,
@@ -110,8 +111,6 @@ impl PreparedProblem<'_> {
         master.routing(self, &model)?;
         master.water_balance(self, &model, false, None)?;
         master.candidate_controls(self, &model, cuts, warm)?;
-        self.observations
-            .constrain(&model, &master.columns, master.zero);
         self.routing
             .paths
             .storage_control_points(&self.layout, deadline, |r, t, f, c| {
@@ -125,7 +124,18 @@ impl PreparedProblem<'_> {
                 constraint!(model, storage >= (bounds.min - domain.min) / scale);
                 constraint!(model, storage <= (bounds.max - domain.min) / scale);
             })?;
-        let mut value = master.inventory_value(self, &model)?;
+        let volumes = master.vertex_volumes(self);
+        let limits = LimitVariables {
+            columns: &master.columns,
+            power: &generation.operating.power,
+            storage: &volumes,
+            level: None,
+            on: &generation.operating.on,
+            plant_on: &generation.operating.plant_on,
+            zero: master.zero,
+        };
+        let mut value =
+            master.inventory_value(self, &model)? - self.limits.constrain(&model, &limits, None)?;
         for (g, unit) in self.case().system.units.iter().enumerate() {
             for (t, &j) in self.mesh.interval.iter().enumerate() {
                 let flow = self.data.operating.units[g][j].flow;
@@ -203,11 +213,8 @@ impl PreparedProblem<'_> {
         master.routing(self, &model)?;
         let storage =
             master.water_balance(self, &model, true, known.as_ref().map(|k| &k.volumes[..]))?;
-        let (zero, flows) = (master.zero, &master.columns);
-        self.observations.constrain(&model, flows, zero);
         let mut value =
-            generation.energy + generation.value + master.inventory_value(self, &model)?
-                - self.observations.cost(&model, flows, zero, None)?;
+            generation.energy + generation.value + master.inventory_value(self, &model)?;
 
         // Heads, energy and gate positions.
         let rows = hydraulics::MasterRows::new(self, &master);
@@ -219,8 +226,10 @@ impl PreparedProblem<'_> {
         let energy = network.conserve_energy(self, &model, &master, &mut gates, &heads)?;
         network.force_spill(self, &model);
         let target_levels = network.constrain_target_levels(self, &model, &storage)?;
-        let (economics, river_on) = network.constrain_economics(self, &model, &target_levels)?;
-        value = value - economics;
+        let volumes = master.vertex_volumes(self);
+        let (limit_cost, river_on) =
+            network.constrain_limits(self, &model, &volumes, &target_levels)?;
+        value = value - limit_cost;
         objective!(model, Max, (value - gates.cost) / income_unit);
 
         let cuts = Cuts {

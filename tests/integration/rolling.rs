@@ -1,6 +1,6 @@
 use openshop::{
-    Attribute, Boundary, Bounds, Efficiency, HydroSystem, Object, OperationalSeries, Plant,
-    Reservoir, ScheduleCase, SchedulingProblem, SolveOptions, StorageCurve, Unit,
+    Boundary, Bounds, Efficiency, HydroSystem, Limit, Plant, Quantity, Reservoir, ScheduleCase,
+    SchedulingProblem, SolveOptions, StorageCurve, Unit,
 };
 
 fn cascade() -> ScheduleCase {
@@ -87,7 +87,7 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
             name: "Lake".into(),
             storage: Bounds::new(1e6, 4e6),
             initial_storage: 3e6,
-            operation: Default::default(),
+            history: Default::default(),
             level: StorageCurve::Polynomial {
                 reference_volume: 0.,
                 elevation: 100.,
@@ -124,16 +124,12 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     assert!((repriced.objective - 2. * original.objective).abs() < 1e-6);
 
     let unit = original.commitment.iter().position(|row| row[0]).unwrap();
-    let object = Object::Unit(problem.case().system.units[unit].name.clone());
+    let name = problem.case().system.units[unit].name.clone();
     problem
         .update(|f| {
             f.prices[0] = 400.;
-            f.operations.push(OperationalSeries {
-                object,
-                attribute: Attribute::Maintenance,
-                times: vec![0.],
-                values: vec![1.],
-            });
+            f.limits
+                .push(Limit::new("Maintenance", Quantity::running(name)).max(0.));
         })
         .unwrap();
     // Too short for any search step on any machine.

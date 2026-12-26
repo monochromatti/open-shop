@@ -146,13 +146,13 @@ impl StartingPoint {
                 unit_on: physical_controls.commitment,
                 gate_position,
                 river_on: problem
-                    .observations
-                    .domains
+                    .limits
+                    .rivers
                     .iter()
                     .map(|d| {
                         release[d.river]
                             .iter()
-                            .map(|&q| problem.case().system.rivers[d.river].flow_on(q))
+                            .map(|&q| problem.data.operating.river_on(d.river, q))
                             .collect()
                     })
                     .collect(),
@@ -247,7 +247,7 @@ mod tests {
                 curvature: 0.,
             },
             water_value: 0.,
-            operation: Default::default(),
+            history: Default::default(),
         };
         let mut tunnel = crate::Tunnel::new("Link", "Upper", "Lower", 10., 5.);
         tunnel.continuous_opening = Some(Bounds::new(0.2, 1.));

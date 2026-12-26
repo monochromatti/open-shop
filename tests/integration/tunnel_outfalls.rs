@@ -11,7 +11,7 @@ fn lake(name: &str, head: f64, volume: f64) -> Reservoir {
             curvature: 0.,
         },
         water_value: 0.,
-        operation: Default::default(),
+        history: Default::default(),
     }
 }
 fn case(transport: RiverTransport) -> ScheduleCase {
@@ -34,7 +34,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 capacity: 10.,
                 transport,
                 allocation: 1.,
-                inflow: 0.,
+                inflow: 0.0.into(),
                 water_value: 0.,
                 gate: Bounds::new(0., 1.),
                 history: Default::default(),
@@ -120,7 +120,7 @@ fn a_directed_outfall_cannot_create_reverse_river_release() {
         Err(Error::NoSolution(_))
     ));
     assert!(!solve(&c).validation.feasible);
-    c.system.tunnels[0].opening = 0.;
+    c.system.tunnels[0].opening = 0.0.into();
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.tunnel_flow[0].iter().all(|q| q.abs() < 1e-8));
@@ -137,17 +137,23 @@ fn commitment_and_flow_observations_include_tunnel_outfalls() {
         Bounds::new(20., 40.),
         Efficiency::constant(0.9),
     ));
-    let mut rule = FlowRequirement::new("Gauge");
-    rule.tunnels.push("Outlet".into());
-    rule.river_arrivals.push("Reach".into());
-    rule.max_flow = Some(8.);
-    c.flow_requirements.push(rule);
+    c.limits.push(
+        Limit::new(
+            "Gauge",
+            Quantity::Flow {
+                through: vec!["Outlet".into()],
+                arriving: vec!["Reach".into()],
+                inflow: Series::default(),
+            },
+        )
+        .max(8.),
+    );
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.commitment[0].iter().all(|on| *on));
     assert!(s.unit_flow[0].iter().all(|q| (*q - 5.).abs() < 1e-5));
-    assert!((s.observed_flow[0][0] - 6.).abs() < 1e-5);
-    assert!((s.observed_flow[0][1] - 8.).abs() < 1e-5);
+    assert!((s.limits[0].values[0] - 6.).abs() < 1e-5);
+    assert!((s.limits[0].values[1] - 8.).abs() < 1e-5);
 }
 
 #[test]
@@ -163,25 +169,16 @@ fn restarting_preserves_delayed_arrivals_and_counted_observation_water() {
     ] {
         let mut original = case(transport);
         original.system.rivers[0].history = History::steps(vec![-1., -0.5, 0.], vec![2., 0.]);
-        original.system.reservoirs[1]
-            .operation
-            .level_windows
-            .push(LevelWindow {
-                start_time: 0.,
-                end_time: 3.,
-                max_change: 1.,
-            });
-        let mut observed = FlowRequirement::new("Downstream gauge");
-        observed.river_arrivals.push("Reach".into());
-        observed.initial_volume = 3000.;
-        observed.min_volume = Some(3000.);
-        observed.volume_windows.push(VolumeWindow {
-            start_time: 0.5,
-            end_time: 3.,
-            min_volume: Some(0.),
-            max_volume: Some(60_000.),
-        });
-        original.flow_requirements.push(observed);
+        original.limits = vec![
+            Limit::new("Level range", Quantity::level("Lower"))
+                .measure(Measure::Range)
+                .between(0., 3.)
+                .max(1.),
+            // At most 60000 m³ passes the gauge from 0.5 to 3 h.
+            Limit::new("Downstream gauge", Quantity::arrival("Reach"))
+                .between(0.5, 3.)
+                .max(60_000. / 9000.),
+        ];
         let problem = SchedulingProblem::new(&original).unwrap();
         let full = solve(&original);
         let next = problem.restart_case(&full, 1.).unwrap();
@@ -204,10 +201,11 @@ fn restarting_preserves_delayed_arrivals_and_counted_observation_water() {
             (full.river_storage[0].last().unwrap() - suffix.river_storage[0].last().unwrap()).abs()
                 < 1e-6
         );
+        assert_eq!(full.limits[1].windows, suffix.limits[1].windows);
+        let (whole, continued) = (&full.limits[1].values, &suffix.limits[1].values);
         assert!(
-            (full.observed_volume[0].last().unwrap() - suffix.observed_volume[0].last().unwrap())
-                .abs()
-                < 1e-6
+            (whole[0] - continued[0]).abs() < 1e-9,
+            "{whole:?} {continued:?}"
         );
         assert!(problem.restart_case(&full, 0.5).is_err());
         assert!(problem.restart_case(&full, 3.).is_err());

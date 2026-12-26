@@ -9,9 +9,8 @@ use super::{
 use crate::hydraulics::passage::PreparedPassage;
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
-    Bounds, Controls, Error, Object, Plant, PreparedProblem, ScheduleCase, SoftTarget, Tunnel,
-    Unit,
-    operation::data::GateLaw,
+    Bounds, Controls, Error, Plant, PreparedProblem, Tunnel, Unit,
+    operation::{data::GateLaw, limits::Place},
     optimization::{master::Master, start::DiscreteControls},
     reserves::CapacityIds,
 };
@@ -555,28 +554,20 @@ fn likeliest(cell: &[Position], x: impl Fn(VarId) -> f64) -> usize {
         .unwrap()
 }
 
-/// Every rule of the case that names units or plants, as the names it contains.
-fn naming_rules<'a>(case: &'a ScheduleCase) -> Vec<Vec<&'a str>> {
+/// Every rule that names units or plants, as the names it contains. Ranges and
+/// rates of one unit or plant are compared by their values instead.
+fn naming_rules<'a>(problem: &'a PreparedProblem<'_>) -> Vec<Vec<&'a str>> {
+    let case = problem.case();
     let names = |list: &'a [String]| list.iter().map(String::as_str).collect();
     let mut rules: Vec<Vec<&str>> = Vec::new();
     rules.extend(case.commitment.keys().map(|unit| vec![unit.as_str()]));
-    rules.extend(case.operations.iter().filter_map(|o| match &o.object {
-        Object::Unit(name) | Object::Plant(name) => Some(vec![name.as_str()]),
-        _ => None,
-    }));
+    let limits = problem.data.operating.limits.iter();
     rules.extend(
-        case.soft_constraints
-            .iter()
-            .filter_map(|c| match &c.target {
-                SoftTarget::UnitPower { unit: name, .. }
-                | SoftTarget::UnitDischarge { unit: name, .. }
-                | SoftTarget::PlantPower { plant: name, .. }
-                | SoftTarget::PlantDischarge { plant: name, .. } => Some(vec![name.as_str()]),
-                _ => None,
-            }),
+        limits
+            .filter(|l| l.place != Place::Narrowing)
+            .map(|l| l.input.names()),
     );
     rules.extend(case.reserve_groups.iter().map(|g| names(&g.units)));
-    rules.extend(case.flow_requirements.iter().map(|f| names(&f.units)));
     let exclusions = case.system.commitment_exclusions.iter();
     rules.extend(exclusions.flat_map(|x| x.groups.iter().map(|g| names(g))));
     rules
@@ -590,7 +581,7 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
     let system = &problem.case().system;
     let topology = &problem.data.topology;
     let nr = system.reservoirs.len();
-    let rules = naming_rules(problem.case());
+    let rules = naming_rules(problem);
     let treated_alike = |a: &str, b: &str| rules.iter().all(|r| r.contains(&a) == r.contains(&b));
     // The single pipe that feeds a junction with no other connection.
     let pipe = |n: usize| {
@@ -634,6 +625,7 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
         renamed == *first
             && treated_alike(&first.name, &second.name)
             && treated_alike(&first.plant, &second.plant)
+            && problem.data.operating.units[a] == problem.data.operating.units[b]
             && [a, b]
                 .iter()
                 .all(|&g| topology.unit_commitment[g].is_empty())
@@ -654,6 +646,7 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
         };
         let (left, right) = (&topology.incidence[na], &topology.incidence[nb]);
         renamed == *first
+            && problem.data.operating.plants[p] == problem.data.operating.plants[q]
             && root(a) == root(b)
             && pipe(na).is_some()
             && equal_pipes(pipe(na), pipe(nb))

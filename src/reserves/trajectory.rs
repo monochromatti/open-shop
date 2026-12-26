@@ -1,8 +1,8 @@
 //! Independent reconstruction of the station response and market costs.
 
-use super::{ReserveCapacity, ReserveData, ReserveSchedule, response_allowance};
+use super::{Output, ReserveCapacity, ReserveData, ReserveSchedule, response_allowance};
 use crate::numerics::accuracy::{EQUATION, ROUNDING};
-use crate::{Attribute, Error, Object, PreparedProblem};
+use crate::{Error, PreparedProblem, operation::limits::Part};
 use nalgebra::{DMatrix, DVector};
 use num_dual::{Dual64, DualNum};
 
@@ -179,10 +179,8 @@ impl ReserveData {
                     continue;
                 };
                 let mesh = layout.plant(p);
-                let plant = &s.plants[p];
                 let (source, target) = problem.data.topology.unit_nodes[members[0]];
                 let outlet = problem.data.topology.outlets[p].as_deref();
-                let station = Object::Plant(plant.name.clone());
                 let sign = if d == 0 { 1. } else { -1. };
                 for (t, &j) in mesh.interval.iter().enumerate() {
                     let mut units = Vec::new();
@@ -192,23 +190,19 @@ impl ReserveData {
                     let mut total_power = 0.;
                     let mut delta_power = 0.;
                     let time = mesh.grid[t] + mesh.dt[t] / 2.;
-                    let power_rates = [Attribute::PowerRampUp, Attribute::PowerRampDown];
-                    let flow_rates = [Attribute::FlowRampUp, Attribute::FlowRampDown];
                     for &g in members {
                         if !controls.commitment[g][j] {
                             continue;
                         }
                         let unit = &s.units[g];
                         let limits = &problem.data.operating.units[g][j];
-                        let object = Object::Unit(unit.name.clone());
                         let q = flow[g][t];
                         let r = power[g][j];
                         let p = schedule.unit_power[g][t] + sign * (r + limits.reserve_margin[d]);
                         let response = response_allowance(
-                            case,
-                            &object,
-                            &unit.operation.flow_ramp,
-                            flow_rates,
+                            &problem.data.operating,
+                            Part::Unit(g),
+                            Output::Flow,
                             time,
                             hours,
                             d,
@@ -224,10 +218,9 @@ impl ReserveData {
                         error = error.max((lo - hi) / unit.flow.max.max(1.));
                         bounds.push(crate::Bounds::new(lo.min(hi), hi));
                         if let Some(max) = response_allowance(
-                            case,
-                            &object,
-                            &unit.operation.power_ramp,
-                            power_rates,
+                            &problem.data.operating,
+                            Part::Unit(g),
+                            Output::Power,
                             time,
                             hours,
                             d,
@@ -262,10 +255,9 @@ impl ReserveData {
                             / power_scale,
                     );
                     if let Some(max) = response_allowance(
-                        case,
-                        &station,
-                        &plant.operation.power_ramp,
-                        power_rates,
+                        &problem.data.operating,
+                        Part::Plant(p),
+                        Output::Power,
                         time,
                         hours,
                         d,
@@ -296,10 +288,9 @@ impl ReserveData {
                     error = error
                         .max((limits.flow.min - total).max(total - limits.flow.max) / flow_scale);
                     if let Some(max) = response_allowance(
-                        case,
-                        &station,
-                        &plant.operation.flow_ramp,
-                        flow_rates,
+                        &problem.data.operating,
+                        Part::Plant(p),
+                        Output::Flow,
                         time,
                         hours,
                         d,

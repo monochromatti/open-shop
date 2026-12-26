@@ -58,13 +58,10 @@ pub struct ObjectiveComponents {
     pub unit_startup_cost: f64,
     pub unit_shutdown_cost: f64,
     pub gate_adjustment_cost: f64,
-    pub river_change_cost: f64,
-    /// Usage cost of released river water.
-    pub river_usage_cost: f64,
     pub river_startup_cost: f64,
     pub river_shutdown_cost: f64,
-    pub release_penalty_cost: f64,
-    pub soft_penalty_cost: f64,
+    /// Cost of what exceeds the limits, over all limits.
+    pub limit_cost: f64,
 }
 
 impl ObjectiveComponents {
@@ -73,12 +70,9 @@ impl ObjectiveComponents {
             - self.unit_startup_cost
             - self.unit_shutdown_cost
             - self.gate_adjustment_cost
-            - self.river_change_cost
-            - self.river_usage_cost
             - self.river_startup_cost
             - self.river_shutdown_cost
-            - self.release_penalty_cost
-            - self.soft_penalty_cost
+            - self.limit_cost
             - self.reserve_shortfall_cost
     }
 }

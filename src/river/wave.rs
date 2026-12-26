@@ -207,7 +207,7 @@ impl RiverWave {
         finite(self.form_at(time, side).constant)
     }
 
-    pub(super) fn form_at(&self, time: f64, side: TimeSide) -> LinearForm {
+    pub(crate) fn form_at(&self, time: f64, side: TimeSide) -> LinearForm {
         let i = self.grid.partition_point(|&t| match side {
             TimeSide::Left => t < time,
             TimeSide::Right => t <= time,

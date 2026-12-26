@@ -7,6 +7,23 @@ def bounds(lower, upper):
     return {"min": lower, "max": upper}
 
 
+def steps(op, factor=1.0):
+    return {"times": op["times"], "values": [value * factor for value in op["values"]]}
+
+
+def intervals(op, grid):
+    """Value of a series in each operating interval, zero before its first time."""
+    values = []
+    for start in grid[:-1]:
+        known = [v for t, v in zip(op["times"], op["values"], strict=True) if t <= start]
+        values.append(known[-1] if known else 0.0)
+    return values
+
+
+def flow(name):
+    return {"flow": {"through": [name]}}
+
+
 def schedule_case(case):
     volume = CUBIC_METRES_PER_MILLION
     grid = case["grid"]
@@ -32,11 +49,15 @@ def schedule_case(case):
     plants = [
         dict(
             name=p["name"], source=p["source"], target=p["target"],
-            power_max=p["pmax"],
             outlet=[dict(kind="sill", level=p["outlet_level"])],
             discharge_river=p.get("discharge_river"),
         )
         for p in case["plants"]
+    ]
+    limits = [
+        dict(name=f"{p['name']} power", quantity=dict(power=[p["name"]]),
+             window="always", max=p["pmax"])
+        for p in case["plants"] if p["pmax"] is not None
     ]
     units = []
     for unit in case["generators"]:
@@ -92,28 +113,29 @@ def schedule_case(case):
             inflow=r.get("inflow", 0.0), passage=passage, gate=gate,
             transport=dict(kind="fixed", delay=r["deterministic_delay"]),
             water_value=r["water_value"] / volume,
-            operation=dict(flow_cost=r.get("flow_cost", 0.0)),
         ))
+        # The source charges currency per (m³/s)·h of released water.
+        if cost := r.get("flow_cost"):
+            limits.append(dict(name=f"{r['name']} use", quantity=flow(r["name"]),
+                               max=dict(value=0.0, price=cost / 3600.0)))
 
     reservoir_names = {r["name"] for r in reservoirs}
-    river_names = {r["name"] for r in rivers}
-    operations = []
+    river_by_name = {r["name"]: r for r in rivers}
+    inflows = {}
     for op in case["operations"]:
         name, attribute = op["object"], op["attribute"]
-        values = op["values"]
-        if name in reservoir_names:
-            kind = "reservoir"
-            if attribute == "vmin":
-                attribute = "storage_min"
-                values = [value * volume for value in values]
-            elif attribute != "inflow":
-                raise ValueError(f"{name}: unsupported reservoir attribute {attribute}")
-        elif name in river_names and attribute in {"inflow", "min_release"}:
-            kind = "river"
+        if name in reservoir_names and attribute == "inflow":
+            inflows[name] = intervals(op, grid)
+        elif name in reservoir_names and attribute == "vmin":
+            limits.append(dict(name=f"{name} least storage", quantity=dict(storage=name),
+                               min=steps(op, volume)))
+        elif name in river_by_name and attribute == "inflow":
+            river_by_name[name]["inflow"] = steps(op)
+        elif name in river_by_name and attribute == "min_release":
+            limits.append(dict(name=f"{name} least release", quantity=flow(name),
+                               min=steps(op)))
         else:
             raise ValueError(f"{name}: unsupported operating attribute {attribute}")
-        operations.append(dict(object={kind: name}, attribute=attribute,
-                               times=op["times"], values=values))
 
     return dict(
         system=dict(
@@ -125,6 +147,6 @@ def schedule_case(case):
                           capacity=t["capacity"], loss_factor=t["resistance"],
                           opening=t["opening"]) for t in case["tunnels"]],
         ),
-        grid=grid, prices=case["prices"], operations=operations,
+        grid=grid, prices=case["prices"], inflows=inflows, limits=limits,
         terminal_values=terminal_values,
     )

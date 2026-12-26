@@ -15,7 +15,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
                     slope: 0.,
                     curvature: 0.,
                 },
-                operation: Default::default(),
+                history: Default::default(),
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
@@ -116,7 +116,7 @@ fn penstock_case() -> ScheduleCase {
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
                 water_value: 0.,
-                operation: Default::default(),
+                history: Default::default(),
                 level: StorageCurve::Polynomial {
                     reference_volume: 0.,
                     elevation: 100.,
@@ -203,7 +203,7 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
                 storage: Bounds::new(0., 100_000.),
                 initial_storage: 100_000.,
                 water_value: 0.,
-                operation: Default::default(),
+                history: Default::default(),
                 level: StorageCurve::Table(
                     TableCurve::new(vec![0., 80_000., 100_000.], vec![80., 92., 110.]).unwrap(),
                 ),
@@ -226,12 +226,8 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
         vec![0., 1.],
         vec![100.],
     );
-    case.operations.push(OperationalSeries {
-        object: Object::Unit("Unit".into()),
-        attribute: Attribute::Discharge,
-        times: vec![0.],
-        values: vec![10.],
-    });
+    case.limits
+        .push(Limit::new("Plan", Quantity::flow("Unit")).equal(10.));
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .reconstruct(&Controls {
@@ -267,7 +263,7 @@ fn parallel_case() -> ScheduleCase {
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
                 water_value: 0.,
-                operation: Default::default(),
+                history: Default::default(),
                 level: StorageCurve::Polynomial {
                     reference_volume: 0.,
                     elevation: 100.,
@@ -580,7 +576,7 @@ fn shallow_lake_case() -> ScheduleCase {
                 head_curvature: 0.,
             },
         );
-        unit.operation.startup_cost = 150.;
+        unit.operation.startup_cost = 150.0.into();
         unit
     };
     let mut case = ScheduleCase::new(
@@ -590,7 +586,7 @@ fn shallow_lake_case() -> ScheduleCase {
                 storage: Bounds::new(0., 3e5),
                 initial_storage: 2.4e5,
                 water_value: 0.006,
-                operation: Default::default(),
+                history: Default::default(),
                 level: StorageCurve::Polynomial {
                     reference_volume: 0.,
                     elevation: 60.,
@@ -700,7 +696,7 @@ fn equal_units_case() -> ScheduleCase {
             Bounds::new(100., 100.),
             Efficiency::constant(0.9),
         );
-        unit.operation.startup_cost = 10.;
+        unit.operation.startup_cost = 10.0.into();
         unit
     };
     ScheduleCase::new(
@@ -716,7 +712,7 @@ fn equal_units_case() -> ScheduleCase {
                     slope: 0.,
                     curvature: 0.,
                 },
-                operation: Default::default(),
+                history: Default::default(),
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
@@ -769,8 +765,10 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
     });
     reserve.reserve_groups = vec![serde_json::from_value(group).unwrap()];
     let mut flow = equal_units_case();
-    let requirement = serde_json::json!({ "name": "Cooling", "units": ["Second"], "min_flow": 4. });
-    flow.flow_requirements = vec![serde_json::from_value(requirement).unwrap()];
+    let limit = serde_json::json!({
+        "name": "Cooling", "quantity": { "flow": { "through": ["Second"] } }, "min": 4.
+    });
+    flow.limits = vec![serde_json::from_value(limit).unwrap()];
     for case in [reserve, flow] {
         let result = SchedulingProblem::new(&case)
             .unwrap()

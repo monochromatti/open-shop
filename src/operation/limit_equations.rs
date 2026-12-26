@@ -1,0 +1,1157 @@
+//! Linear equations of limits on flows, power, storage and level over windows.
+//!
+//! A mean over a window follows from water and energy that pass within it:
+//!
+//! ```text
+//!   mean(x; a, b) = ( ∫ₐ^start x_past dt + ∫_start^b x dt ) / (b − a)
+//! ```
+//!
+//! Discharges and gate openings are held, and river flow is a known polynomial
+//! in time with coefficients that are linear in the releases. The integrals
+//! are therefore exact and linear. Power is known by its mean over each
+//! operating interval.
+//!
+//! The deviations `s⁻ = max(0, min − m)` and `s⁺ = max(0, m − max)` cost their
+//! price times the hours or seconds of the window. Prices are positive, so the
+//! least `s ≥ 0` that satisfies `m + s⁻ ≥ min` and `m − s⁺ ≤ max` is optimal.
+use super::{
+    data::OperatingData,
+    history::{Previous, previous_sum},
+    limits::{Measure, Measured, Part, Place, ResolvedLimit, State, Window, possible},
+};
+use crate::numerics::accuracy::{FLOW, HEAD};
+use crate::{
+    Bounds, Error, History, RiverWave, ScheduleCase, TimeSide, model::time_layout::HydraulicLayout,
+    numerics::LinearForm, optimization::nlp::linear_expression, river::Routing,
+};
+use oximo::expr::Expr;
+use serde::{Deserialize, Serialize};
+use std::ops::{Add, Mul};
+
+/// What a plan makes of one limit. The windows follow each other in time.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LimitOutcome {
+    pub name: String,
+    /// Beginning and end of each window, hours.
+    pub windows: Vec<[f64; 2]>,
+    /// Measure of the quantity in each window.
+    pub values: Vec<f64>,
+    /// Distance outside the limit, negative below the minimum.
+    pub deviations: Vec<f64>,
+    /// Cost of the deviations, already subtracted from the objective.
+    pub cost: f64,
+}
+
+/// One side of a limit in one window. `cost` is the price of one unit of
+/// deviation over the whole window; without a price it is zero.
+#[derive(Clone, Copy)]
+struct Side {
+    bound: f64,
+    /// Bound that every value meets. It applies while the condition does not.
+    idle: f64,
+    cost: f64,
+    allowance: f64,
+}
+
+/// Linear combination of the state of the model.
+#[derive(Clone, Default)]
+struct Sum {
+    /// Over the columns of discharges, tunnel flows and releases.
+    flow: LinearForm,
+    /// Mean power (unit, interval), MW.
+    power: Vec<(usize, usize, f64)>,
+    /// Stored volume and level (reservoir, operating boundary).
+    storage: Vec<(usize, usize, f64)>,
+    level: Vec<(usize, usize, f64)>,
+}
+impl Sum {
+    fn add(&mut self, other: &Self, factor: f64) {
+        self.flow.add_scaled(&other.flow, factor);
+        for (into, from) in [
+            (&mut self.power, &other.power),
+            (&mut self.storage, &other.storage),
+            (&mut self.level, &other.level),
+        ] {
+            into.extend(from.iter().map(|&(i, t, w)| (i, t, w * factor)));
+        }
+    }
+    fn value<D: Copy + Add<Output = D> + Mul<f64, Output = D>>(
+        &self,
+        flow: D,
+        power: &[Vec<D>],
+        storage: &[Vec<D>],
+        level: &[Vec<D>],
+    ) -> D {
+        [
+            (&self.power, power),
+            (&self.storage, storage),
+            (&self.level, level),
+        ]
+        .into_iter()
+        .flat_map(|(terms, values)| terms.iter().map(move |&(i, t, w)| values[i][t] * w))
+        .fold(flow, |sum, term| sum + term)
+    }
+}
+
+struct Observation {
+    limit: usize,
+    window: [f64; 2],
+    sum: Sum,
+    /// Minimum and maximum.
+    sides: [Option<Side>; 2],
+    when: Option<(Part, usize)>,
+    scale: f64,
+    /// Values that the measure can take.
+    possible: Bounds,
+    /// False if a narrower range of the object already imposes the limit.
+    imposed: bool,
+}
+
+impl Observation {
+    /// Slope of the cost if no possible value lies within the limit. The
+    /// deviation is then `±(x − bound)`.
+    fn linear_cost(&self, k: usize) -> Option<f64> {
+        let side = self.sides[k]?;
+        let always_outside = [
+            side.bound >= self.possible.max,
+            side.bound <= self.possible.min,
+        ][k];
+        (always_outside && side.cost > 0. && side.allowance.is_infinite() && self.when.is_none())
+            .then(|| [-1., 1.][k] * side.cost)
+    }
+    /// Whether the condition of the limit holds.
+    fn applies(&self, commitment: &[Vec<bool>], plant_units: &[Vec<usize>]) -> bool {
+        self.when.is_none_or(|(part, t)| match part {
+            Part::Unit(g) => commitment[g][t],
+            Part::Plant(p) => plant_units[p].iter().any(|&g| commitment[g][t]),
+            _ => unreachable!("only units and plants run"),
+        })
+    }
+    /// Distance below the minimum and above the maximum.
+    fn distances(&self, value: f64, applies: bool) -> [f64; 2] {
+        let bound = |side: Side| if applies { side.bound } else { side.idle };
+        let [min, max] = self.sides;
+        [
+            min.map_or(0., |s| (bound(s) - value).max(0.)),
+            max.map_or(0., |s| (value - bound(s)).max(0.)),
+        ]
+    }
+    /// Both deviations together are `|x − bound|`.
+    fn absolute(&self) -> Option<Side> {
+        let (a, b) = (self.sides[0]?, self.sides[1]?);
+        (a.bound == b.bound
+            && a.cost == b.cost
+            && a.cost > 0.
+            && a.allowance.is_infinite()
+            && b.allowance.is_infinite()
+            && self.when.is_none())
+        .then_some(a)
+    }
+}
+
+/// Flow of a river at one of its ends, at every moment.
+struct Moments {
+    river: usize,
+    arriving: bool,
+    bounds: Vec<Bounds>,
+}
+
+/// Two states of a river: dry, or with at least its smallest flow.
+pub(crate) struct RiverState {
+    pub river: usize,
+    pub minimum: f64,
+    pub initial_on: bool,
+    rates: Vec<LinearForm>,
+    capacity: Vec<f64>,
+    startup_cost: Vec<f64>,
+    shutdown_cost: Vec<f64>,
+}
+
+struct Row {
+    expression: LinearForm,
+    bounds: Bounds,
+}
+
+#[derive(Default)]
+pub(crate) struct LimitEquations {
+    names: Vec<String>,
+    observations: Vec<Observation>,
+    moments: Vec<Moments>,
+    rows: Vec<Row>,
+    pub rivers: Vec<RiverState>,
+    /// Mean flow in pieces of the horizon, for limits whose past flow the
+    /// histories of their objects do not give.
+    pub recorded: Vec<Option<Vec<Piece>>>,
+}
+
+/// State of a model. In a water plan levels are not modelled.
+pub(crate) struct LimitVariables<'v, 'm> {
+    pub columns: &'v [Expr<'m>],
+    pub power: &'v [Vec<Expr<'m>>],
+    pub storage: &'v [Vec<Expr<'m>>],
+    pub level: Option<&'v [Vec<Expr<'m>>]>,
+    pub on: &'v [Vec<Expr<'m>>],
+    pub plant_on: &'v [Vec<Expr<'m>>],
+    pub zero: Expr<'m>,
+}
+
+/// State of a plan by operating interval or boundary.
+pub(crate) struct LimitValues<'v> {
+    pub columns: &'v [f64],
+    pub power: &'v [Vec<f64>],
+    pub storage: &'v [Vec<f64>],
+    pub commitment: &'v [Vec<bool>],
+}
+
+/// What the integrals over a window need.
+struct Integrals<'a> {
+    case: &'a ScheduleCase,
+    routing: &'a Routing,
+    layout: &'a HydraulicLayout,
+    topology: &'a crate::model::Topology,
+    operating: &'a OperatingData,
+}
+
+impl<'a> Integrals<'a> {
+    fn start(&self) -> f64 {
+        self.case.grid[0]
+    }
+    fn end(&self) -> f64 {
+        *self.case.grid.last().unwrap()
+    }
+    fn members(&self, part: Part) -> Vec<usize> {
+        match part {
+            Part::Unit(g) => vec![g],
+            Part::Plant(p) => self.topology.plant_units[p].clone(),
+            _ => vec![],
+        }
+    }
+
+    /// Past courses whose sum is the past of the quantity, if they are known.
+    fn past(&self, limit: &'a ResolvedLimit) -> Option<Vec<&'a History>> {
+        let s = &self.case.system;
+        if !limit.input.history.is_empty() {
+            return Some(vec![&limit.input.history]);
+        }
+        let units = |part: Part| -> Vec<&'a History> {
+            let flow = matches!(limit.measured, Measured::Flow { .. });
+            self.members(part)
+                .into_iter()
+                .map(|g| {
+                    let history = &self.case.system.units[g].operation.history;
+                    if flow { &history.flow } else { &history.power }
+                })
+                .collect()
+        };
+        let known: Vec<&History> = match &limit.measured {
+            Measured::Flow { through, arriving } if arriving.is_empty() => through
+                .iter()
+                .map(|&part| match part {
+                    Part::Tunnel(_) => None,
+                    Part::River(r) => Some(vec![&s.rivers[r].history]),
+                    _ => Some(units(part)),
+                })
+                .collect::<Option<Vec<_>>>()?
+                .concat(),
+            Measured::Power(parts) => parts.iter().flat_map(|&p| units(p)).collect(),
+            _ => return None,
+        };
+        known.iter().all(|h| !h.is_empty()).then_some(known)
+    }
+
+    /// Mean flow or power from `a` to `b`.
+    fn mean(&self, limit: &'a ResolvedLimit, a: f64, b: f64) -> Result<Sum, Error> {
+        let (case, layout, start) = (self.case, self.layout, self.start());
+        let (from, to) = (a.max(start), b.min(self.end()));
+        let mut sum = Sum::default();
+        let held = |mesh: &crate::numerics::time_grid::TimeDiscretization, first: usize| {
+            let mut volume = LinearForm::default();
+            let k = mesh.grid.partition_point(|&t| t <= from).saturating_sub(1);
+            for (k, w) in mesh.grid.windows(2).enumerate().skip(k) {
+                if w[0] >= to {
+                    break;
+                }
+                let hours = w[1].min(to) - w[0].max(from);
+                volume.add_scaled(&LinearForm::variable(first + k, 1.), hours);
+            }
+            volume
+        };
+        let own_history = !limit.input.history.is_empty();
+        if to > from {
+            match &limit.measured {
+                Measured::Flow { through, arriving } => {
+                    for &part in through {
+                        match part {
+                            Part::Tunnel(e) => sum.flow.add_scaled(
+                                &held(layout.tunnel(e), self.routing.columns.tunnels[e].start),
+                                1.,
+                            ),
+                            Part::River(r) => sum
+                                .flow
+                                .add_scaled(&self.routing.releases[r].integral(from, to), 1.),
+                            _ => {
+                                for g in self.members(part) {
+                                    let first = self.routing.columns.units[g].start;
+                                    sum.flow.add_scaled(&held(layout.unit_flow(g), first), 1.);
+                                }
+                            }
+                        }
+                    }
+                    for &r in arriving {
+                        sum.flow
+                            .add_scaled(&self.routing.paths.arrival(r).integral(from, to), 1.);
+                    }
+                }
+                Measured::Power(parts) => {
+                    for g in parts.iter().flat_map(|&p| self.members(p)) {
+                        for (t, w) in case.grid.windows(2).enumerate() {
+                            let hours = w[1].min(to) - w[0].max(from);
+                            if hours > 0. {
+                                sum.power.push((g, t, hours));
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!("only flow and power have means"),
+            }
+        }
+        if a < start {
+            let past = self
+                .past(limit)
+                .filter(|past| past.iter().all(|h| h.reaches(a)))
+                .ok_or_else(|| {
+                    Error::Input(format!(
+                        "{}: a window that begins before the start needs the earlier values",
+                        limit.input.name
+                    ))
+                })?;
+            for history in past {
+                sum.flow.constant += history.integral(a, b.min(start))?;
+            }
+        }
+        if let crate::Quantity::Flow { inflow, .. } = &limit.input.quantity {
+            let from = if own_history { a.max(start) } else { a };
+            if b > from {
+                sum.flow.constant += inflow.integral(from, b).ok_or_else(|| {
+                    Error::Input(format!(
+                        "{}: the added inflow needs a value throughout each window",
+                        limit.input.name
+                    ))
+                })?;
+            }
+        }
+        let mut mean = Sum::default();
+        mean.add(&sum, 1. / (b - a));
+        Ok(mean)
+    }
+
+    /// Operating boundaries, and the other times when the flow changes.
+    fn knots(&self, limit: &ResolvedLimit) -> Vec<f64> {
+        let mut knots = self.case.grid.clone();
+        let mut add = |times: &[f64]| {
+            let inside = times
+                .iter()
+                .filter(|t| self.start() < **t && **t < self.end());
+            knots.extend(inside);
+        };
+        if let Measured::Flow { through, arriving } = &limit.measured {
+            for part in through {
+                match *part {
+                    Part::Tunnel(e) => add(&self.layout.tunnel(e).grid),
+                    Part::River(r) => add(self.routing.paths.entering(r).knots()),
+                    _ => {
+                        for g in self.members(*part) {
+                            add(&self.layout.unit_flow(g).grid);
+                        }
+                    }
+                }
+            }
+            for &r in arriving {
+                add(self.routing.paths.arrival(r).knots());
+            }
+        }
+        crate::river::order_times(&mut knots);
+        knots
+    }
+
+    /// Mean over the operating interval before the start, where known.
+    fn previous(&self, limit: &'a ResolvedLimit) -> Result<Option<Previous>, Error> {
+        let Some(past) = self.past(limit) else {
+            return Ok(None);
+        };
+        let previous = previous_sum(past.into_iter(), self.case.previous_hours())?;
+        Ok(previous.map(|mut p| {
+            if limit.input.history.is_empty()
+                && let crate::Quantity::Flow { inflow, .. } = &limit.input.quantity
+            {
+                p.mean += inflow.before(self.start()).unwrap_or(0.);
+            }
+            p
+        }))
+    }
+
+    /// Storage or level at an operating boundary.
+    fn state(&self, limit: &ResolvedLimit, time: f64) -> Result<Sum, Error> {
+        let k = self
+            .case
+            .grid
+            .iter()
+            .position(|&t| t == time)
+            .ok_or_else(|| {
+                Error::Input(format!(
+                    "{}: the control grid must include the time {time} at which the state is observed",
+                    limit.input.name
+                ))
+            })?;
+        let mut sum = Sum::default();
+        match limit.measured {
+            Measured::Storage(r) => sum.storage.push((r, k, 1.)),
+            Measured::Level(r) => sum.level.push((r, k, 1.)),
+            _ => unreachable!("only storage and level have a state"),
+        }
+        Ok(sum)
+    }
+
+    fn is_state(limit: &ResolvedLimit) -> bool {
+        matches!(limit.measured, Measured::Storage(_) | Measured::Level(_))
+    }
+}
+
+/// A window with its measure, and the times over which rates accumulate.
+struct Assessed {
+    window: [f64; 2],
+    sum: Sum,
+    rate: Option<[f64; 2]>,
+}
+
+/// Every window of a limit that ends after the start.
+fn assessments<'a>(
+    integrals: &Integrals<'a>,
+    limit: &'a ResolvedLimit,
+) -> Result<Vec<Assessed>, Error> {
+    let grid = &integrals.case.grid;
+    let (start, end) = (integrals.start(), integrals.end());
+    let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
+    let measure = limit.input.measure;
+    let state = Integrals::is_state(limit);
+    let mut found = Vec::new();
+    let mut push = |window, sum, rate| found.push(Assessed { window, sum, rate });
+    let difference = |after: Sum, before: &Sum| {
+        let mut change = after;
+        change.add(before, -1.);
+        change
+    };
+    match limit.input.observed() {
+        Window::Intervals if state => {
+            for w in grid.windows(2) {
+                let change = difference(
+                    integrals.state(limit, w[1])?,
+                    &integrals.state(limit, w[0])?,
+                );
+                push([w[0], w[1]], change, Some([w[0], w[1]]));
+            }
+        }
+        Window::Intervals => {
+            let previous = if measure == Measure::Value {
+                None
+            } else {
+                integrals.previous(limit)?
+            };
+            let mut before = previous.map(|p| {
+                let mut sum = Sum::default();
+                sum.flow.constant = p.mean;
+                (sum, start - p.hours / 2.)
+            });
+            for w in grid.windows(2) {
+                let mean = integrals.mean(limit, w[0], w[1])?;
+                let middle = w[0] + (w[1] - w[0]) / 2.;
+                if measure == Measure::Value {
+                    push([w[0], w[1]], mean, None);
+                    continue;
+                }
+                if let Some((before, from)) = &before {
+                    let change = difference(mean.clone(), before);
+                    push([w[0], w[1]], change, Some([*from, middle]));
+                }
+                before = Some((mean, middle));
+            }
+        }
+        Window::At(time) => {
+            if start <= *time && *time <= end {
+                push([*time; 2], integrals.state(limit, *time)?, None);
+            }
+        }
+        Window::Periods(times) => {
+            for (k, w) in times.windows(2).enumerate() {
+                let (a, b) = (w[0], w[1]);
+                let first = if measure == Measure::Change && !state {
+                    if k == 0 {
+                        continue;
+                    }
+                    times[k - 1]
+                } else {
+                    a
+                };
+                if b <= start || (if state { a } else { first }) >= end {
+                    continue;
+                }
+                if measure == Measure::Change && !state && a >= end {
+                    continue;
+                }
+                if b > end {
+                    return Err(invalid("a period must finish within the horizon"));
+                }
+                if matches!(limit.measured, Measured::Power(_))
+                    && [first, a, b]
+                        .iter()
+                        .any(|t| *t > start && *t < end && !grid.contains(t))
+                {
+                    return Err(invalid(
+                        "the control grid must include the periods of power",
+                    ));
+                }
+                let sum = if state {
+                    if a < start {
+                        return Err(invalid("a change of state must begin within the horizon"));
+                    }
+                    difference(integrals.state(limit, b)?, &integrals.state(limit, a)?)
+                } else if measure == Measure::Value {
+                    integrals.mean(limit, a, b)?
+                } else {
+                    difference(
+                        integrals.mean(limit, a, b)?,
+                        &integrals.mean(limit, first, a)?,
+                    )
+                };
+                push([a, b], sum, None);
+            }
+        }
+        // The mean over the last hours is piecewise linear in time while the
+        // quantity is held. It bends where either edge of the window passes a
+        // change. A dispersed wave is observed at the ends of its pieces.
+        Window::Rolling(hours) => {
+            let past = integrals.past(limit).unwrap_or_default();
+            let changes = integrals.knots(limit);
+            let mut knots = changes.clone();
+            knots.extend(
+                past.iter()
+                    .flat_map(|h| &h.times)
+                    .chain(&changes)
+                    .map(|t| t + hours)
+                    .filter(|t| start < *t && *t < end),
+            );
+            crate::river::order_times(&mut knots);
+            for time in knots {
+                if measure == Measure::Value {
+                    if time > start {
+                        push(
+                            [time - hours, time],
+                            integrals.mean(limit, time - hours, time)?,
+                            None,
+                        );
+                    }
+                    continue;
+                }
+                let average = integrals.mean(limit, time - hours, time)?;
+                // Compare with the interval on each side of the moment.
+                let next = grid.partition_point(|t| *t <= time);
+                let mut intervals = vec![next.clamp(1, grid.len() - 1)];
+                if time > start && time < end && grid[next - 1] == time {
+                    intervals.push(next - 1);
+                }
+                for k in intervals {
+                    let mean = integrals.mean(limit, grid[k - 1], grid[k])?;
+                    push([time - hours, time], difference(mean, &average), None);
+                }
+            }
+        }
+        Window::Always => {}
+    }
+    Ok(found)
+}
+
+impl LimitEquations {
+    pub fn new(
+        case: &ScheduleCase,
+        routing: &Routing,
+        topology: &crate::model::Topology,
+        operating: &OperatingData,
+        layout: &HydraulicLayout,
+    ) -> Result<Self, Error> {
+        let integrals = Integrals {
+            case,
+            routing,
+            layout,
+            topology,
+            operating,
+        };
+        let limits = &operating.limits;
+        let mut data = Self {
+            names: limits.iter().map(|l| l.input.name.clone()).collect(),
+            ..Default::default()
+        };
+        for (i, limit) in limits.iter().enumerate() {
+            data.recorded.push(record(&integrals, limit)?);
+            match limit.place {
+                Place::Moments => data.observe_moments(&integrals, limit),
+                Place::RiverState(r) => {
+                    let intervals = case.grid.windows(2);
+                    data.rivers.push(RiverState {
+                        river: r,
+                        minimum: operating.river_minimum_on[r].unwrap(),
+                        initial_on: operating
+                            .river_on(r, operating.river_previous[r].unwrap().mean),
+                        rates: intervals
+                            .map(|w| {
+                                routing.releases[r]
+                                    .integral(w[0], w[1])
+                                    .scaled(1. / (w[1] - w[0]))
+                            })
+                            .collect(),
+                        capacity: operating.river_capacity[r].clone(),
+                        startup_cost: operating.river_startup_cost[r].clone(),
+                        shutdown_cost: operating.river_shutdown_cost[r].clone(),
+                    });
+                }
+                Place::Windows => data.observe(&integrals, i, limit, true)?,
+                Place::Narrowing
+                    if matches!(limit.measured, Measured::Flow { .. } | Measured::Power(_)) =>
+                {
+                    data.observe(&integrals, i, limit, false)?;
+                }
+                Place::Narrowing | Place::LevelRange | Place::Head | Place::OpenGates => {}
+            }
+        }
+        let finite = |f: &LinearForm| {
+            f.constant.is_finite() && f.coefficients.values().all(|c| c.is_finite())
+        };
+        for o in &data.observations {
+            let costs =
+                o.sides.iter().flatten().all(|s| {
+                    (s.cost * o.scale).is_finite() && (s.bound.is_finite() || s.cost == 0.)
+                });
+            if !finite(&o.sum.flow) || !costs {
+                return Err(Error::Input(format!(
+                    "{}: the mean or its cost exceeds finite arithmetic",
+                    data.names[o.limit]
+                )));
+            }
+        }
+        Ok(data)
+    }
+
+    fn observe<'a>(
+        &mut self,
+        integrals: &Integrals<'a>,
+        index: usize,
+        limit: &'a ResolvedLimit,
+        imposed: bool,
+    ) -> Result<(), Error> {
+        let case = integrals.case;
+        let possible = possible(case, limit);
+        let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
+        let rate = limit.input.measure == Measure::Rate;
+        let scale = match limit.measured {
+            Measured::Storage(r) => {
+                let range = case.system.reservoirs[r].storage;
+                (range.max - range.min).max(1.)
+            }
+            Measured::Level(_) => HEAD,
+            _ => FLOW,
+        };
+        for assessed in assessments(integrals, limit)? {
+            let [a, b] = assessed.window;
+            // A price applies to m³, MWh or a change.
+            let amount = match (&limit.measured, limit.input.measure) {
+                (Measured::Flow { .. }, Measure::Value) => 3600. * (b - a),
+                (Measured::Power(_), Measure::Value) => b - a,
+                _ => 1.,
+            };
+            let mean = |series: &crate::Series| {
+                if a == b {
+                    series.at(a)
+                } else {
+                    series.integral(a, b).map(|v| v / (b - a))
+                }
+            };
+            let mut sides = [None, None];
+            for (k, side) in limit.input.sides().into_iter().enumerate() {
+                // The rate of power has an allowance for starts and stops.
+                let reported = imposed || !(rate && matches!(limit.measured, Measured::Power(_)));
+                let Some(side) = side.filter(|_| reported) else {
+                    continue;
+                };
+                let bound = match assessed.rate.filter(|_| rate) {
+                    Some([from, to]) => side.value.integral(from, to),
+                    None => mean(&side.value),
+                };
+                let Some(bound) = bound else { continue };
+                let price = side.price.as_ref().and_then(&mean).unwrap_or(0.);
+                let idle = [possible.min, possible.max][k];
+                let beyond = [bound > possible.max, bound < possible.min][k];
+                if imposed
+                    && beyond
+                    && price == 0.
+                    && limit.input.measure == Measure::Value
+                    && limit.when.is_none()
+                {
+                    return Err(invalid("no possible value meets the limit"));
+                }
+                if limit.when.is_some() && !idle.is_finite() {
+                    return Err(invalid("the quantity has no greatest value while stopped"));
+                }
+                sides[k] = Some(Side {
+                    bound,
+                    idle: [idle.min(bound), idle.max(bound)][k],
+                    cost: price * amount,
+                    allowance: if price > 0. {
+                        side.allowance.unwrap_or(f64::INFINITY)
+                    } else {
+                        0.
+                    },
+                });
+            }
+            let when = match limit.when {
+                Some(State::Running(part)) => Some((
+                    part,
+                    case.grid.iter().position(|&t| t == a).expect("an interval"),
+                )),
+                _ => None,
+            };
+            self.observations.push(Observation {
+                limit: index,
+                window: assessed.window,
+                sum: assessed.sum,
+                sides,
+                when,
+                scale,
+                possible,
+                imposed,
+            });
+        }
+        Ok(())
+    }
+
+    /// A tunnel has one flow in each hydraulic step. River flow is observed at
+    /// its knots, from both sides of a jump. [`Self::residual_between`] also
+    /// finds extrema between the knots.
+    fn observe_moments(&mut self, integrals: &Integrals<'_>, limit: &ResolvedLimit) {
+        let case = integrals.case;
+        let nt = case.prices.len();
+        let bounds: Vec<_> = case.grid[..nt].iter().map(|&t| limit.bounds(t)).collect();
+        let Measured::Flow { through, arriving } = &limit.measured else {
+            unreachable!("a flow")
+        };
+        let river = match (&through[..], &arriving[..]) {
+            ([Part::Tunnel(e)], _) => {
+                let mesh = integrals.layout.tunnel(*e);
+                let first = integrals.routing.columns.tunnels[*e].start;
+                let intervals = &integrals.operating.tunnels[*e];
+                self.rows.extend((0..mesh.dt.len()).filter_map(|k| {
+                    let bounds = bounds[mesh.interval[k]];
+                    let capacity = intervals[mesh.interval[k]].capacity;
+                    // The capacity may already state the limit.
+                    (bounds.min > -capacity || bounds.max < capacity).then(|| Row {
+                        expression: LinearForm::variable(first + k, 1.),
+                        bounds,
+                    })
+                }));
+                None
+            }
+            ([Part::River(r)], _) => Some((*r, false)),
+            (_, [r]) => Some((*r, true)),
+            _ => unreachable!("one flow"),
+        };
+        if let Some((river, arriving)) = river {
+            let paths = &integrals.routing.paths;
+            let wave = if arriving {
+                paths.arrival(river)
+            } else {
+                paths.entering(river)
+            };
+            // The capacity already bounds the release from above.
+            let limited = |b: Bounds| b.min > 0. || (arriving && b.max.is_finite());
+            if bounds.iter().any(|&b| limited(b)) {
+                self.rows
+                    .extend(wave_rows(case, wave, &bounds).filter(|r| limited(r.bounds)));
+            }
+            self.moments.push(Moments {
+                river,
+                arriving,
+                bounds,
+            });
+        }
+    }
+
+    pub fn needs_level(&self, reservoir: usize) -> bool {
+        self.observations
+            .iter()
+            .filter(|o| o.imposed)
+            .any(|o| o.sum.level.iter().any(|&(r, ..)| r == reservoir))
+    }
+
+    /// Impose the limits and return the cost of deviations. `reference` holds
+    /// the columns of a starting point.
+    pub fn constrain<'m>(
+        &self,
+        model: &'m oximo::Model,
+        variables: &LimitVariables<'_, 'm>,
+        reference: Option<&[f64]>,
+    ) -> Result<Expr<'m>, crate::Error> {
+        use oximo::prelude::*;
+        let LimitVariables {
+            columns,
+            power,
+            storage,
+            level,
+            on,
+            plant_on,
+            zero,
+        } = *variables;
+        for row in &self.rows {
+            let value = linear_expression(&row.expression, columns, zero) / FLOW;
+            if row.bounds.min.is_finite() {
+                constraint!(model, value >= row.bounds.min / FLOW);
+            }
+            if row.bounds.max.is_finite() {
+                constraint!(model, value <= row.bounds.max / FLOW);
+            }
+        }
+        let imposed: Vec<&Observation> = self
+            .observations
+            .iter()
+            .filter(|o| o.imposed && (level.is_some() || o.sum.level.is_empty()))
+            .collect();
+        // One deviation for each priced side, or for both together.
+        let priced: usize = imposed
+            .iter()
+            .map(|o| {
+                if o.absolute().is_some() {
+                    return 1;
+                }
+                let buys = |k: &usize| {
+                    o.sides[*k].is_some_and(|s| s.cost > 0.) && o.linear_cost(*k).is_none()
+                };
+                (0..2).filter(buys).count()
+            })
+            .sum();
+        variable!(model, deviation[k in 0..priced] >= 0.);
+        let mut next = 0;
+        let mut cost = zero;
+        for o in imposed {
+            let flow = linear_expression(&o.sum.flow, columns, zero);
+            let value = o.sum.value(flow, power, storage, level.unwrap_or(&[])) / o.scale;
+            let known = reference
+                .filter(|_| {
+                    o.sum.power.is_empty() && o.sum.storage.is_empty() && o.sum.level.is_empty()
+                })
+                .map(|columns| o.sum.flow.value(columns));
+            let mut buy = |distance: Option<f64>, allowance: f64| -> Result<_, crate::Error> {
+                let slack = deviation[[next]];
+                next += 1;
+                if allowance.is_finite() {
+                    model.set_bounds(slack, 0., allowance / o.scale)?;
+                }
+                if let Some(distance) = distance {
+                    model.set_initial(slack, distance.clamp(0., allowance) / o.scale)?;
+                }
+                Ok(slack)
+            };
+            if let Some(side) = o.absolute() {
+                let slack = buy(known.map(|x| (x - side.bound).abs()), side.allowance)?;
+                constraint!(model, slack >= value - side.bound / o.scale);
+                constraint!(model, slack >= side.bound / o.scale - value);
+                cost = cost + slack * (o.scale * side.cost);
+                continue;
+            }
+            if let [Some(a), Some(b)] = o.sides
+                && a.bound == b.bound
+                && a.cost == 0.
+                && b.cost == 0.
+                && o.when.is_none()
+            {
+                constraint!(model, value == a.bound / o.scale);
+                continue;
+            }
+            let state = o.when.map(|(part, t)| match part {
+                Part::Unit(g) => on[g][t],
+                Part::Plant(p) => plant_on[p][t],
+                _ => unreachable!("only units and plants run"),
+            });
+            for (k, side) in o.sides.iter().enumerate() {
+                let Some(side) = side else { continue };
+                let sign = [1., -1.][k];
+                if let Some(slope) = o.linear_cost(k) {
+                    cost = cost + (value * o.scale - side.bound) * slope;
+                    continue;
+                }
+                let slack = if side.cost > 0. {
+                    let slack = buy(known.map(|x| sign * (side.bound - x)), side.allowance)?;
+                    cost = cost + slack * (o.scale * side.cost);
+                    zero + slack
+                } else {
+                    zero
+                };
+                let bound = match state {
+                    Some(on) => on * ((side.bound - side.idle) / o.scale) + side.idle / o.scale,
+                    None => zero + side.bound / o.scale,
+                };
+                constraint!(model, (value - bound) * sign + slack >= 0.);
+            }
+        }
+        Ok(cost)
+    }
+
+    /// Outcome of every limit, their total cost, and the greatest scaled
+    /// violation beyond what may be bought.
+    pub fn assess(
+        &self,
+        case: &ScheduleCase,
+        values: &LimitValues<'_>,
+        plant_units: &[Vec<usize>],
+    ) -> (Vec<LimitOutcome>, f64) {
+        let levels: Vec<Vec<f64>> = case
+            .system
+            .reservoirs
+            .iter()
+            .zip(values.storage)
+            .map(|(r, row)| row.iter().map(|&v| r.level.trial_level(v)).collect())
+            .collect();
+        let measured: Vec<f64> = self
+            .observations
+            .iter()
+            .map(|o| {
+                let flow = o.sum.flow.value(values.columns);
+                o.sum.value(flow, values.power, values.storage, &levels)
+            })
+            .collect();
+        let (outcomes, excess) = self.outcomes(&measured, values.commitment, plant_units);
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| {
+                let value = row.expression.value(values.columns);
+                outside(value, row.bounds.min, row.bounds.max) / FLOW
+            })
+            .chain(self.rivers.iter().flat_map(|river| {
+                river.rates.iter().map(|rate| {
+                    let q = rate.value(values.columns);
+                    if q.is_finite() {
+                        q.abs().min((river.minimum - q).max(0.)) / river.minimum.max(1.)
+                    } else {
+                        f64::INFINITY
+                    }
+                })
+            }));
+        (outcomes, rows.fold(excess, f64::max))
+    }
+
+    /// Outcomes for given values of the observations.
+    fn outcomes(
+        &self,
+        measured: &[f64],
+        commitment: &[Vec<bool>],
+        plant_units: &[Vec<usize>],
+    ) -> (Vec<LimitOutcome>, f64) {
+        let mut outcomes: Vec<LimitOutcome> = self
+            .names
+            .iter()
+            .map(|name| LimitOutcome {
+                name: name.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let mut excess = 0_f64;
+        for (o, &value) in self.observations.iter().zip(measured) {
+            let distances = o.distances(value, o.applies(commitment, plant_units));
+            let outcome = &mut outcomes[o.limit];
+            for (side, distance) in o.sides.iter().zip(distances) {
+                let Some(side) = side else { continue };
+                outcome.cost += side.cost * distance;
+                if o.imposed {
+                    excess = excess.max((distance - side.allowance).max(0.) / o.scale);
+                }
+            }
+            if !value.is_finite() {
+                excess = f64::INFINITY;
+            }
+            outcome.windows.push(o.window);
+            outcome.values.push(value);
+            outcome.deviations.push(distances[1] - distances[0]);
+        }
+        (outcomes, excess)
+    }
+
+    /// Cost of a plan on another partition of time, from the values that it
+    /// reports. The windows of priced limits do not depend on the partition.
+    pub fn reported_cost(
+        &self,
+        reported: &[LimitOutcome],
+        commitment: &[Vec<bool>],
+        plant_units: &[Vec<usize>],
+    ) -> Result<f64, Error> {
+        let mut next = vec![0; self.names.len()];
+        let mut cost = 0.;
+        for o in &self.observations {
+            let k = next[o.limit];
+            next[o.limit] += 1;
+            if o.sides.iter().flatten().all(|s| s.cost == 0.) {
+                continue;
+            }
+            let value = reported
+                .get(o.limit)
+                .filter(|r| r.windows.get(k) == Some(&o.window))
+                .and_then(|r| r.values.get(k))
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    Error::Input(format!(
+                        "{}: the schedule does not report this limit of the case",
+                        self.names[o.limit]
+                    ))
+                })?;
+            let on = o.applies(commitment, plant_units);
+            let distances = o.distances(*value, on);
+            cost += (o.sides.iter().zip(distances))
+                .map(|(side, distance)| side.map_or(0., |s| s.cost * distance))
+                .sum::<f64>();
+        }
+        Ok(cost)
+    }
+
+    /// Greatest violation by river flow at any moment.
+    pub fn residual_between(&self, case: &ScheduleCase, routing: &Routing, columns: &[f64]) -> f64 {
+        let mut residual = 0_f64;
+        for moments in &self.moments {
+            for (w, &bounds) in case.grid.windows(2).zip(&moments.bounds) {
+                residual = residual.max(routing.paths.flow_residual(
+                    moments.river,
+                    moments.arriving,
+                    [w[0], w[1]],
+                    bounds,
+                    FLOW,
+                    columns,
+                ));
+            }
+        }
+        residual
+    }
+
+    /// On-state flow bounds and exact linear transition equations. The same
+    /// rows accept binary states or prescribed nonlinear states.
+    pub fn constrain_states<'a>(
+        &self,
+        model: &oximo::Model,
+        columns: &[Expr<'a>],
+        on: &[Vec<Expr<'a>>],
+        starts: &[Vec<Expr<'a>>],
+        zero: Expr<'a>,
+    ) -> Expr<'a> {
+        use oximo::prelude::*;
+        let mut cost = zero;
+        for (k, river) in self.rivers.iter().enumerate() {
+            for t in 0..river.rates.len() {
+                let scale = river.capacity[t].max(river.minimum).max(1.);
+                let q = linear_expression(&river.rates[t], columns, zero) / scale;
+                let state = on[k][t];
+                let start = starts[k][t];
+                let prior = if t == 0 {
+                    zero + if river.initial_on { 1. } else { 0. }
+                } else {
+                    on[k][t - 1]
+                };
+                constraint!(model, q >= state * (river.minimum / scale));
+                constraint!(model, q <= state * (river.capacity[t] / scale));
+                constraint!(model, start >= state - prior);
+                constraint!(model, start <= state);
+                constraint!(model, start <= 1. - prior);
+                let stop = start - state + prior;
+                cost = cost + start * river.startup_cost[t] + stop * river.shutdown_cost[t];
+            }
+        }
+        cost
+    }
+}
+
+fn outside(value: f64, min: f64, max: f64) -> f64 {
+    if value.is_finite() {
+        (min - value).max(value - max).max(0.)
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Flow of the wave at its knots, from each side.
+fn wave_rows<'a>(
+    case: &'a ScheduleCase,
+    wave: &'a RiverWave,
+    bounds: &'a [Bounds],
+) -> impl Iterator<Item = Row> + 'a {
+    let (start, end) = (case.grid[0], *case.grid.last().unwrap());
+    let mut knots = case.grid.clone();
+    knots.extend(wave.knots().iter().filter(|t| start < **t && **t < end));
+    crate::river::order_times(&mut knots);
+    knots.into_iter().flat_map(move |time| {
+        [TimeSide::Left, TimeSide::Right]
+            .into_iter()
+            .filter(move |side| match side {
+                TimeSide::Left => time > start,
+                TimeSide::Right => time < end,
+            })
+            .map(move |side| {
+                let t = case.grid.partition_point(|v| match side {
+                    TimeSide::Left => *v < time,
+                    TimeSide::Right => *v <= time,
+                });
+                Row {
+                    expression: wave.form_at(time, side),
+                    bounds: bounds[t - 1],
+                }
+            })
+    })
+}
+
+/// Mean flow in consecutive pieces of the horizon, if a continued case needs
+/// it. The pieces end where the flow bends and where windows begin or end, so
+/// that their means give the same integrals over every window as the flow.
+fn record(integrals: &Integrals<'_>, limit: &ResolvedLimit) -> Result<Option<Vec<Piece>>, Error> {
+    let Measured::Flow { through, arriving } = &limit.measured else {
+        return Ok(None);
+    };
+    let derived = arriving.is_empty() && !through.iter().any(|p| matches!(p, Part::Tunnel(_)));
+    let mut times = match limit.input.observed() {
+        Window::Periods(times) => times.clone(),
+        Window::Rolling(hours) => {
+            let knots = integrals.knots(limit);
+            knots
+                .iter()
+                .map(|t| t - hours)
+                .chain(knots.clone())
+                .collect()
+        }
+        _ if limit.input.measure != Measure::Value => vec![],
+        _ => return Ok(None),
+    };
+    if derived && limit.input.history.is_empty() {
+        return Ok(None);
+    }
+    let (start, end) = (integrals.start(), integrals.end());
+    times.retain(|t| start < *t && *t < end);
+    times.extend(&integrals.case.grid);
+    crate::river::order_times(&mut times);
+    times
+        .windows(2)
+        .map(|w| {
+            Ok(Piece {
+                window: [w[0], w[1]],
+                mean: integrals.mean(limit, w[0], w[1])?.flow,
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// Mean flow over some hours.
+pub(crate) struct Piece {
+    pub window: [f64; 2],
+    pub mean: LinearForm,
+}

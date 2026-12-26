@@ -87,8 +87,7 @@ pub(crate) fn constrain(
             }
         }
     }
-    for (i, p) in case.system.plants.iter().enumerate() {
-        let members = &topology.plant_units[i];
+    for (i, members) in topology.plant_units.iter().enumerate() {
         let zero = power[members[0]][0] * 0.;
         let total_q: Vec<_> = (0..nt)
             .map(|t| members.iter().fold(zero, |sum, &g| sum + flow[g][t]))
@@ -96,19 +95,11 @@ pub(crate) fn constrain(
         let total_p: Vec<_> = (0..nt)
             .map(|t| members.iter().fold(zero, |sum, &g| sum + power[g][t]))
             .collect();
-        let scale_q = p
-            .flow_max
-            .unwrap_or_else(|| members.iter().map(|&g| case.system.units[g].flow.max).sum())
-            .max(1.);
-        let scale_p = p
-            .power_max
-            .unwrap_or_else(|| {
-                members
-                    .iter()
-                    .map(|&g| case.system.units[g].power.max)
-                    .sum()
-            })
-            .max(1.);
+        let total = |value: fn(&crate::Unit) -> f64| -> f64 {
+            members.iter().map(|&g| value(&case.system.units[g])).sum()
+        };
+        let scale_q = total(|u| u.flow.max).max(1.);
+        let scale_p = total(|u| u.power.max).max(1.);
         for row in &topology.plant_commitment[i] {
             let lhs = row
                 .coefficients
@@ -135,12 +126,8 @@ pub(crate) fn constrain(
                 m,
                 total_p[t] / scale_p >= plant_on[i][t] * (limits.power.min / scale_p)
             );
-            if let Some(hi) = Some(limits.flow.max) {
-                constraint!(m, total_q[t] / scale_q <= hi / scale_q);
-            }
-            if let Some(hi) = Some(limits.power.max) {
-                constraint!(m, total_p[t] / scale_p <= hi / scale_p);
-            }
+            constraint!(m, total_q[t] / scale_q <= limits.flow.max / scale_q);
+            constraint!(m, total_p[t] / scale_p <= limits.power.max / scale_p);
 
             let prior_q = if t == 0 {
                 operating.plant_previous[i].flow.map(|q| zero + q.mean)

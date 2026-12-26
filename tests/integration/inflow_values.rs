@@ -16,7 +16,7 @@ fn lake(initial: f64, rates: &[f64], prices: &[f64]) -> ScheduleCase {
                     slope: 0.0002,
                     curvature: 0.,
                 },
-                operation: Default::default(),
+                history: Default::default(),
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),

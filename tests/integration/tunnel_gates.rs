@@ -11,12 +11,12 @@ fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
             curvature: 0.,
         },
         water_value: value,
-        operation: Default::default(),
+        history: Default::default(),
     }
 }
 fn case() -> ScheduleCase {
     let mut e = Tunnel::new("Link", "Upper", "Lower", 10., 5.);
-    e.opening = 0.;
+    e.opening = 0.0.into();
     e.gate_positions = vec![0., 0.25, 1.];
     e.gate_adjustment_cost = 10.;
     ScheduleCase::new(
@@ -28,6 +28,10 @@ fn case() -> ScheduleCase {
         vec![0., 1., 2.],
         vec![0.; 2],
     )
+}
+/// Prescribed positions of the adjustable gate.
+fn positions(times: Vec<f64>, values: Vec<f64>) -> Limit {
+    Limit::new("Position", Quantity::opening("Link")).equal(Series::steps(times, values))
 }
 fn solve(c: &ScheduleCase) -> Schedule {
     let s = SchedulingProblem::new(c)
@@ -62,12 +66,7 @@ fn opening_schedule_is_hard_after_its_first_knot_and_free_before_it() {
     let mut c = case();
     c.grid = vec![0., 1., 2., 3.];
     c.prices = vec![0.; 3];
-    c.operations.push(OperationalSeries {
-        object: Object::Tunnel("Link".into()),
-        attribute: Attribute::Opening,
-        times: vec![1., 2.],
-        values: vec![1., 0.],
-    });
+    c.limits.push(positions(vec![1., 2.], vec![1., 0.]));
     let s = solve(&c);
     assert_eq!(s.tunnel_opening[0], vec![1., 1., 0.]);
     assert!((s.gate_adjustment_cost - 20.).abs() < 1e-8);
@@ -77,14 +76,9 @@ fn prescribed_positions_charge_initial_and_later_absolute_changes() {
     let mut c = case();
     let e = &mut c.system.tunnels[0];
     e.gate_positions.clear();
-    e.opening = 0.5;
+    e.opening = Series::steps(vec![0., 1.], vec![1., 0.25]);
+    e.opening_history = History::steps(vec![-1., 0.], vec![0.5]);
     e.gate_adjustment_cost = 10.;
-    c.operations.push(OperationalSeries {
-        object: Object::Tunnel("Link".into()),
-        attribute: Attribute::Opening,
-        times: vec![0., 1.],
-        values: vec![1., 0.25],
-    });
     let s = solve(&c);
     assert_eq!(s.tunnel_opening[0], vec![1., 0.25]);
     assert!((s.gate_adjustment_cost - 12.5).abs() < 1e-8);
@@ -107,14 +101,9 @@ fn gate_resistance_curves_remain_physical_during_position_optimization() {
 #[test]
 fn undeclared_schedules_and_invalid_initial_gate_positions_are_rejected() {
     let mut c = case();
-    c.operations.push(OperationalSeries {
-        object: Object::Tunnel("Link".into()),
-        attribute: Attribute::Opening,
-        times: vec![10.],
-        values: vec![0.5],
-    });
+    c.limits.push(positions(vec![1.], vec![0.5]));
     assert!(SchedulingProblem::new(&c).is_err());
-    c.operations.clear();
+    c.limits.clear();
     c.system.tunnels[0].opening_history = History::steps(vec![-1., 0.], vec![0.5]);
     assert!(SchedulingProblem::new(&c).is_err());
 }
@@ -126,7 +115,7 @@ fn a_small_opening_retains_pressure_accuracy_while_storage_changes() {
     c.prices = vec![0.];
     let e = &mut c.system.tunnels[0];
     e.gate_positions.clear();
-    e.opening = 1e-8;
+    e.opening = 1e-8.into();
     e.gate_adjustment_cost = 0.;
     c.system.reservoirs[0].level = StorageCurve::Polynomial {
         reference_volume: 5e5,
@@ -164,7 +153,7 @@ fn closed_gate_does_not_transmit_a_head_bound() {
 }
 
 /// Upper (100 m) and Lower (20 m) joined by a continuous gate on [0.2, 1]
-/// that may also close exactly. Its observed flow is fixed by a requirement.
+/// that may also close exactly. Its flow is prescribed.
 fn continuous(gate: Option<Element>, flow: Vec<f64>) -> ScheduleCase {
     let mut c = case();
     let e = &mut c.system.tunnels[0];
@@ -177,17 +166,8 @@ fn continuous(gate: Option<Element>, flow: Vec<f64>) -> ScheduleCase {
     }
     c.system.reservoirs[1].water_value = 0.;
     c.system.reservoirs[0].water_value = 0.01;
-    let mut gauge = FlowRequirement::new("Gauge");
-    gauge.tunnels = vec!["Link".into()];
-    c.flow_requirements = vec![gauge];
-    for attribute in [Attribute::FlowMin, Attribute::FlowMax] {
-        c.operations.push(OperationalSeries {
-            object: Object::FlowRequirement("Gauge".into()),
-            attribute,
-            times: vec![0., 1.],
-            values: flow.clone(),
-        });
-    }
+    c.limits =
+        vec![Limit::new("Flow", Quantity::flow("Link")).equal(Series::steps(vec![0., 1.], flow))];
     c
 }
 
@@ -295,14 +275,7 @@ fn continuous_gate_inputs_are_validated() {
     assert!(SchedulingProblem::new(&c).is_err());
     // A prescribed opening in the range is held, also in the continuous mode.
     let mut c = continuous(None, vec![0., 100.]);
-    c.operations.retain(|o| o.attribute != Attribute::FlowMax);
-    c.operations[0].values = vec![0., 0.];
-    c.operations.push(OperationalSeries {
-        object: Object::Tunnel("Link".into()),
-        attribute: Attribute::Opening,
-        times: vec![0.],
-        values: vec![0.25],
-    });
+    c.limits = vec![positions(vec![0.], vec![0.25])];
     let s = solve(&c);
     assert!(s.tunnel_opening[0].iter().all(|b| *b == 0.25));
     assert!(s.tunnel_flow[0].iter().all(|q| (q - 2.).abs() < 1e-6));

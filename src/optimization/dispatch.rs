@@ -17,25 +17,23 @@
 //!   ℓ[r,j]          vertex level (tables)
 //!
 //! maximize  Σ price P Δt − startup and shutdown costs + water value
-//!           − observation, transition, soft-limit and gate costs
+//!           − costs of river starts, gate movements and exceeded limits
 //! subject to
 //!   transfer         F = fraction(release)                          (law)
 //!   release          routed release ≤ river capacity
 //!   water balance    ΔV_r (V[r,t+1] − V[r,t]) / (3600 Δt) = net inflow
 //!   storage path     V_min ≤ interior transport-knot storage ≤ V_max
-//!   level change     |ℓ_{j+1} − ℓ_j| within limits
 //!   junction         Σ incident flows = 0
 //!   mean level       h̄ = mean level over the storage path           (law)
 //!   outlet           R = α (C − I), or R(h, α) through a passage     (law)
-//!   level band       floor ≤ mean level ≤ floor + Δ                 (law)
+//!   level range      floor ≤ mean level ≤ floor + Δ                 (law)
 //!   tunnel           Δh = r Q |Q|                                   (law)
 //!   machine head     h = upstream − N(downstream, Σ q) − k q²       (law)
 //!   production       P = conversion(q, h) within power limits       (law)
-//!   gross head       operating and startup limits on running units
+//!   head limits      differences between levels while units run or start
 //! ```
 //!
-//! Operating points, soft limits, reserves, interlocks and operating
-//! restrictions add the rows of their own modules.
+//! Operating points, limits, reserves, interlocks and unit commitment add the rows of their own modules.
 
 mod coordinates;
 pub(crate) use coordinates::{DispatchInitial, DispatchVariables};
@@ -46,9 +44,11 @@ use super::{
     start::{DiscreteControls, StartingPoint},
 };
 use crate::operation::equations::OperatingExpressions;
+use crate::operation::limit_equations::LimitVariables;
+use crate::operation::limits::{Part, State};
 use crate::operation::points::OperatingPoints;
 use crate::{
-    Bounds, Error, PreparedProblem, StorageCurve, Unit, UnitMode, deadline::Deadline,
+    Bounds, Error, PreparedProblem, StorageCurve, UnitMode, deadline::Deadline,
     hydraulics::passage::TunnelLaw, numerics::LinearForm, river::TransferEquation,
 };
 use oximo::{expr::Expr, prelude::*};
@@ -175,7 +175,6 @@ pub(crate) fn assemble(
 
     let mut columns = f.primary_columns()?;
     let (transfer, reference_columns) = f.transfers(&mut columns)?;
-    problem.observations.constrain(&m, &columns, zero);
     let river_transition_cost = f.river_states(&columns);
     f.release_capacity(&columns)?;
     let inflow = parameters.map(|indices| {
@@ -223,16 +222,17 @@ pub(crate) fn assemble(
             vertices.iter().map(|&k| volumes[r][k]).collect()
         })
         .collect::<Vec<_>>();
-    revenue = revenue
-        - problem.data.soft_limits.constrain(
-            &m,
-            &vertex_volumes,
-            &vertex_levels,
-            &operating_power,
-            &operating_flow,
-            &problem.observations.observed(&columns, zero),
-            zero,
-        )?;
+    let limits = LimitVariables {
+        columns: &columns,
+        power: &operating_power,
+        storage: &vertex_volumes,
+        level: Some(&vertex_levels),
+        on: &units.on,
+        plant_on: &units.plant_on,
+        zero,
+    };
+    let reference = f.start.map(|_| reference_columns.as_slice());
+    revenue = revenue - problem.limits.constrain(&m, &limits, reference)?;
     let reserve_capacity = if problem.data.reserves.groups.is_empty() {
         None
     } else {
@@ -266,13 +266,6 @@ pub(crate) fn assemble(
                 },
             )?;
     }
-    revenue = revenue
-        - problem.observations.cost(
-            &m,
-            &columns,
-            zero,
-            f.start.map(|_| reference_columns.as_slice()),
-        )?;
     revenue = revenue - river_transition_cost;
     revenue = revenue - f.gate_adjustment_cost()?;
     objective!(m, Max, revenue);
@@ -282,7 +275,6 @@ pub(crate) fn assemble(
 impl<'m> Variables<'m> {
     fn declare(problem: &PreparedProblem<'_>, m: &'m Model, commitment: &[Vec<bool>]) -> Self {
         let (layout, topology) = (&problem.layout, &problem.data.topology);
-        let operating = &problem.data.operating;
         let s = &problem.case().system;
         let (nr, nu, nc) = (
             s.reservoirs.len(),
@@ -414,8 +406,7 @@ impl<'m> Variables<'m> {
         let level_reservoirs: Vec<_> = (0..nr)
             .filter(|&r| {
                 matches!(s.reservoirs[r].level, StorageCurve::Table(_))
-                    && (problem.data.soft_limits.needs_level(r)
-                        || limits_level_change(operating, r))
+                    && problem.limits.needs_level(r)
             })
             .collect();
         variable!(m,hv[k in 0..level_reservoirs.len(),t in 0..nc+1]);
@@ -531,7 +522,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
 
     /// River operating states are fixed; return their transition cost.
     fn river_states(&self, columns: &[Expr<'m>]) -> Expr<'m> {
-        let (zero, observations) = (self.zero, &self.problem.observations);
+        let (zero, limits) = (self.zero, &self.problem.limits);
         let indicator = |on: bool| zero + if on { 1. } else { 0. };
         let river_on: Rows<'m> = self
             .controls
@@ -549,7 +540,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .enumerate()
                     .map(|(t, &on)| {
                         let prior = if t == 0 {
-                            observations.domains[k].initial_on
+                            limits.rivers[k].initial_on
                         } else {
                             row[t - 1]
                         };
@@ -558,7 +549,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .collect()
             })
             .collect();
-        observations.constrain_states(self.m, columns, &river_on, &river_starts, zero)
+        limits.constrain_states(self.m, columns, &river_on, &river_starts, zero)
     }
 
     /// Every routed release within the river capacity of its interval.
@@ -631,15 +622,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .map_or(initial, |p| (p.storage[r][t] - base) / range);
                 m.set_initial(volume, guess)?;
             }
-            for j in 0..self.nc {
-                let change = (v[r][mesh.vertices[j + 1]] - v[r][mesh.vertices[j]]) * range;
-                if let Some(up) = limits.volume_change[j].up {
-                    constraint!(m, change <= up);
-                }
-                if let Some(down) = limits.volume_change[j].down {
-                    constraint!(m, -change <= down);
-                }
-            }
             storage_paths[r].reserve(mesh.dt.len());
             for t in 0..mesh.dt.len() {
                 let mut local_net = zero + limits.inflow[mesh.interval[t]];
@@ -694,11 +676,10 @@ impl<'a, 'm> Formulation<'a, 'm> {
     fn vertex_levels(&mut self) -> Result<Rows<'m>, Error> {
         let (m, zero, problem) = (self.m, self.zero, self.problem);
         let s = &problem.case().system;
-        let operating = &problem.data.operating;
         let mut vertex_levels = vec![vec![zero; self.nc + 1]; s.reservoirs.len()];
         for (r, reservoir) in s.reservoirs.iter().enumerate() {
             self.deadline.check()?;
-            if !limits_level_change(operating, r) && !problem.data.soft_limits.needs_level(r) {
+            if !problem.limits.needs_level(r) {
                 continue;
             }
             let vertices = &problem.layout.node(r).vertices;
@@ -753,16 +734,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 };
                 levels.push(level);
             }
-            vertex_levels[r].clone_from(&levels);
-            for j in 0..self.nc {
-                let change = levels[j + 1] - levels[j];
-                if let Some(up) = operating.reservoirs[r].level_change[j].up {
-                    constraint!(m, change <= up);
-                }
-                if let Some(down) = operating.reservoirs[r].level_change[j].down {
-                    constraint!(m, -change <= down);
-                }
-            }
+            vertex_levels[r] = levels;
         }
         Ok(vertex_levels)
     }
@@ -1128,7 +1100,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         );
         let commitment = &self.controls.unit_on;
         let head_at = |node: usize, time: f64| head[node][layout.node(node).cell_at(time)];
-        let operating_head = self.operating_heads(head);
+        self.head_limits(&self.operating_heads(head))?;
         let initial_head = problem.initial_heads();
         let indicator = |on: bool| zero + if on { 1. } else { 0. };
         let mut revenue = zero;
@@ -1168,27 +1140,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .map_or((lo + hi) / 2., |p| q_guess(p) / unit_scale);
                 m.set_initial(q, guess.clamp(lo, hi))?;
                 let flow: Expr<'m> = (q * unit_scale).into();
-                if t == mesh.cells[j].start
-                    && let Some(gross) = &topology.gross_heads[g]
-                {
-                    let gross_head = (operating_head[j][gross.source]
-                        - operating_head[j][gross.target])
-                        * u.mode.power_sign();
-                    if on {
-                        if let Some(lo) = limits.gross_head_min {
-                            constraint!(m, gross_head >= lo);
-                        }
-                        if let Some(hi) = limits.gross_head_max {
-                            constraint!(m, gross_head <= hi);
-                        }
-                    }
-                    if u.operation.transitions(&commitment[g], j).0
-                        && let Some(lo) = limits.startup_gross_head_min
-                    {
-                        let law = self.startup_head(u, [gross.source, gross.target], j, lo)?;
-                        self.laws.push(law);
-                    }
-                }
                 let scale = u.power.max.max(1.);
                 let power: Expr<'m> = if on {
                     let head_var = self.x.unit_head[g][t].unwrap();
@@ -1366,24 +1317,22 @@ impl<'a, 'm> Formulation<'a, 'm> {
             .collect()
     }
 
-    /// Startup gross head `±(level(source) − level(target)) ≥ lo` at the
-    /// operating vertex where unit `u` starts. Levels in metres.
-    fn startup_head(
+    /// Difference between the levels of two nodes at the operating boundary
+    /// `j`, in metres.
+    fn initial_difference(
         &self,
-        u: &Unit,
         nodes: [usize; 2],
         j: usize,
-        lo: f64,
+        bounds: Bounds,
     ) -> Result<Equation, Error> {
         let s = &self.problem.case().system;
         let nr = s.reservoirs.len();
         let mut equation = Equation {
             linear: Default::default(),
             terms: Vec::new(),
-            bounds: Bounds::new(lo, f64::INFINITY),
+            bounds,
         };
         for (node, sign) in nodes.into_iter().zip([1., -1.]) {
-            let sign = sign * u.mode.power_sign();
             if node < nr {
                 let r = &s.reservoirs[node];
                 let range = r.storage.max - r.storage.min;
@@ -1402,6 +1351,43 @@ impl<'a, 'm> Formulation<'a, 'm> {
             }
         }
         Ok(equation)
+    }
+
+    /// Limits on differences between water levels while they apply.
+    fn head_limits(&mut self, operating_head: &[Vec<Expr<'m>>]) -> Result<(), Error> {
+        let (m, problem) = (self.m, self.problem);
+        let units = &problem.case().system.units;
+        let on = &self.controls.unit_on;
+        for limit in &problem.data.operating.heads {
+            for (j, &bounds) in limit.bounds.iter().enumerate() {
+                let applies = match limit.when {
+                    None => true,
+                    Some(State::Running(Part::Unit(g))) => on[g][j],
+                    Some(State::Running(Part::Plant(p))) => {
+                        let members = &problem.data.topology.plant_units[p];
+                        members.iter().any(|&g| on[g][j])
+                    }
+                    Some(State::Running(_)) => unreachable!("only units and plants run"),
+                    Some(State::Starting(g)) => units[g].operation.transitions(&on[g], j).0,
+                };
+                if !applies || !(bounds.min.is_finite() || bounds.max.is_finite()) {
+                    continue;
+                }
+                if matches!(limit.when, Some(State::Starting(_))) {
+                    let law = self.initial_difference([limit.from, limit.to], j, bounds)?;
+                    self.laws.push(law);
+                    continue;
+                }
+                let difference = operating_head[j][limit.from] - operating_head[j][limit.to];
+                if bounds.min.is_finite() {
+                    constraint!(m, difference >= bounds.min);
+                }
+                if bounds.max.is_finite() {
+                    constraint!(m, difference <= bounds.max);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Fixed plant on indicators: any member unit runs.
@@ -1637,11 +1623,4 @@ fn unary(function: PhysicalFunction, input: LinearForm, weight: f64) -> Term {
 fn post_increment(counter: &mut usize) -> usize {
     *counter += 1;
     *counter - 1
-}
-
-fn limits_level_change(operating: &crate::operation::data::OperatingData, r: usize) -> bool {
-    operating.reservoirs[r]
-        .level_change
-        .iter()
-        .any(|c| c.up.is_some() || c.down.is_some())
 }

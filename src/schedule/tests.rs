@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Boundary, Bounds, Efficiency, HydroSystem, Plant, Reservoir, StorageCurve, Unit};
+use crate::{Limit, LimitValue, Quantity};
 use crate::{
     PreparedProblem, deadline::Deadline, optimization::dispatch::build_dispatch, optimization::nlp,
 };
@@ -9,13 +10,17 @@ fn solve(case: &ScheduleCase, options: &SolveOptions) -> Result<Schedule, Error>
     SchedulingProblem::new(case)?.solve(options)
 }
 
+fn rate(name: &str, quantity: Quantity) -> Limit {
+    Limit::new(name, quantity).measure(crate::Measure::Rate)
+}
+
 fn reservoir_case() -> ScheduleCase {
     ScheduleCase {
         commitment: BTreeMap::from([("Unit".into(), vec![true])]),
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
-                    operation: Default::default(),
+                    history: Default::default(),
                     name: "Lake".into(),
                     storage: Bounds::new(1e6, 4e6),
                     initial_storage: 3e6,
@@ -206,12 +211,12 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
     reserve_case.reserve_groups.push(crate::ReserveGroup {
         name: "Regulation".into(),
         units: vec!["Unit".into()],
-        up_requirement: 1.,
-        down_requirement: 0.,
-        up_price: 0.,
-        down_price: 0.,
-        up_max: Some(1.),
-        down_max: Some(0.),
+        up_requirement: 1.0.into(),
+        down_requirement: 0.0.into(),
+        up_price: 0.0.into(),
+        down_price: 0.0.into(),
+        up_max: Some(1.0.into()),
+        down_max: Some(0.0.into()),
         shortfall_cost: None,
         response_hours: 0.25,
         activation_hours: 1.,
@@ -248,41 +253,19 @@ fn refined_hydraulics_preserve_original_setpoints_ramps_targets_and_energy() {
     case.commitment.insert("Unit".into(), vec![true; 2]);
     case.system.units[0].operation.history = crate::UnitHistory::running(0., 1.);
     case.system.units[0].operation.history.flow = crate::History::steps(vec![-1., 0.], vec![5.]);
-    case.system.units[0].operation.flow_ramp.up = Some(10.);
-    case.system.units[0].operation.startup_cost = 100.;
-    case.operations.push(crate::OperationalSeries {
-        object: crate::Object::Unit("Unit".into()),
-        attribute: crate::Attribute::Discharge,
-        times: vec![0., 0.5],
-        values: vec![5., 15.],
-    });
-    case.soft_constraints.push(crate::SoftConstraint {
-        name: "Final storage".into(),
-        target: crate::SoftTarget::Storage {
-            reservoir: "Lake".into(),
-            time: 2.,
-        },
-        lower: Some(crate::PenaltyLimit {
-            value: 3e6,
-            allowance: 1e5,
-            cost: 0.001,
-        }),
-        upper: None,
-    });
-    case.soft_constraints.push(crate::SoftConstraint {
-        name: "Mean power".into(),
-        target: crate::SoftTarget::UnitPower {
-            unit: "Unit".into(),
-            start_time: 0.,
-            end_time: 2.,
-        },
-        lower: Some(crate::PenaltyLimit {
-            value: 10.,
-            allowance: 10.,
-            cost: 2.,
-        }),
-        upper: None,
-    });
+    case.system.units[0].operation.startup_cost = 100.0.into();
+    let ramp = |most: f64| rate("Ramp", Quantity::flow("Unit")).max(most);
+    case.limits = vec![
+        ramp(10.),
+        Limit::new("Plan", Quantity::flow("Unit"))
+            .equal(crate::Series::steps(vec![0., 0.5], vec![5., 15.])),
+        Limit::new("Final storage", Quantity::storage("Lake"))
+            .at(2.)
+            .min(LimitValue::priced(3e6, 0.001).within(1e5)),
+        Limit::new("Mean power", Quantity::power("Unit"))
+            .between(0., 2.)
+            .min(LimitValue::priced(10., 2.).within(10.)),
+    ];
     let controls = crate::Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -313,11 +296,15 @@ fn refined_hydraulics_preserve_original_setpoints_ramps_targets_and_energy() {
     {
         assert!((a - b).abs() < 1e-9);
     }
-    for (a, b) in coarse.soft_slacks.iter().zip(&fine.soft_slacks) {
-        assert!((a.lower - b.lower).abs() < 1e-8 && (a.penalty_cost - b.penalty_cost).abs() < 1e-8);
+    for (a, b) in coarse.limits.iter().zip(&fine.limits) {
+        assert_eq!(a.windows, b.windows);
+        assert!((a.cost - b.cost).abs() < 1e-8);
+        for (a, b) in a.values.iter().zip(&b.values) {
+            assert!((a - b).abs() < 1e-8);
+        }
     }
     assert_eq!(fine.controls().unwrap().unit_flow, controls.unit_flow);
-    case.system.units[0].operation.flow_ramp.up = Some(9.);
+    case.limits[0] = ramp(9.);
     let p = PreparedProblem::new(&case).unwrap();
     let invalid = p
         .on_mesh(&fine.grid, p.routing.transport_substeps)
@@ -357,12 +344,8 @@ fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
             (w[1] - w[0]) * unit.power(10., head).unwrap()
         })
         .sum();
-    case.operations.push(crate::OperationalSeries {
-        object: crate::Object::Unit("Unit".into()),
-        attribute: crate::Attribute::Power,
-        times: vec![0.],
-        values: vec![desired],
-    });
+    case.limits
+        .push(Limit::new("Plan", Quantity::power("Unit")).equal(desired));
     let problem = PreparedProblem::new(&case).unwrap();
     let fine = problem.on_mesh(&grid, 1).unwrap();
     let start = fine
@@ -401,17 +384,19 @@ fn refined_dispatch_holds_discharge_and_charges_startup_once() {
     case.grid = vec![0., 1., 2.];
     case.prices = vec![50., 100.];
     case.commitment.insert("Unit".into(), vec![false, true]);
-    case.system.units[0].startup_gross_head_min = Some(79.9);
-    case.system.units[0].operation.startup_cost = 123.;
+    case.system.units[0].operation.startup_cost = 123.0.into();
     // Running flow is ten m³/s. Head decreases from 80 to 79.28 m,
     // so the original interval's requested power is its integrated mean.
     let expected_power = 0.00981 * 10. * 0.9 * (80. - 0.72 / 2.);
-    case.operations.push(crate::OperationalSeries {
-        object: crate::Object::Unit("Unit".into()),
-        attribute: crate::Attribute::Power,
-        times: vec![0., 1.],
-        values: vec![0., expected_power],
-    });
+    let source = case.system.plants[0].source.clone();
+    let target = case.system.plants[0].target.clone();
+    case.limits = vec![
+        Limit::new("Starting head", Quantity::head(source, target))
+            .min(79.9)
+            .when_starting("Unit"),
+        Limit::new("Plan", Quantity::power("Unit"))
+            .equal(crate::Series::steps(vec![0., 1.], vec![0., expected_power])),
+    ];
     let controls = crate::Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -578,7 +563,7 @@ fn moving_storage_knot_constraints_limit_actual_peak_generation() {
             slope: 0.03,
             curvature: 0.,
         },
-        operation: Default::default(),
+        history: Default::default(),
     });
     case.system.plants[0].target = "Lower lake".into();
     case.system
@@ -679,7 +664,7 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
         operation: Default::default(),
         transport: Default::default(),
         allocation: 1.,
-        inflow: 0.,
+        inflow: 0.0.into(),
         water_value: 0.,
         history: Default::default(),
     });
@@ -811,12 +796,9 @@ fn elapsed_time_and_discharge_ramps_are_enforced_on_unequal_intervals() {
             flow: crate::History::steps(vec![-0.5, 0.], vec![5.]),
             ..Default::default()
         },
-        flow_ramp: crate::RampRates {
-            up: Some(2.),
-            down: Some(3.),
-        },
         ..Default::default()
     };
+    case.limits = vec![rate("Ramp", Quantity::flow("Unit")).min(-3.).max(2.)];
     let result = solve(
         &case,
         &SolveOptions {
@@ -844,12 +826,9 @@ fn power_ramps_use_nonlinear_generation_and_unequal_interval_midpoints() {
             power: crate::History::steps(vec![-0.5, 0.], vec![5.]),
             ..Default::default()
         },
-        power_ramp: crate::RampRates {
-            up: Some(2.),
-            down: Some(3.),
-        },
         ..Default::default()
     };
+    case.limits = vec![rate("Ramp", Quantity::power("Unit")).min(-3.).max(2.)];
     let result = solve(
         &case,
         &SolveOptions {
@@ -880,11 +859,8 @@ fn minimum_power_is_allowed_at_startup_and_shutdown_with_zero_normal_ramp() {
     let unit = &mut case.system.units[0];
     unit.flow.min = 1.;
     unit.power.min = 0.00981 * 100. * 0.9;
-    unit.operation.power_ramp = crate::RampRates {
-        up: Some(0.),
-        down: Some(0.),
-    };
     let minimum_power = unit.power.min;
+    case.limits = vec![rate("Ramp", Quantity::power("Unit")).equal(0.)];
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     assert!((result.unit_power[0][0] - minimum_power).abs() < 1e-6);
@@ -903,18 +879,15 @@ fn historical_output_can_exceed_new_limits_but_transition_must_obey_ramps() {
             power: crate::History::steps(vec![-1., 0.], vec![15.]),
             ..Default::default()
         },
-        flow_ramp: crate::RampRates {
-            down: Some(20.),
-            ..Default::default()
-        },
-        power_ramp: crate::RampRates {
-            // The instantaneous maximum is eight MW; declining head makes
-            // the feasible interval average slightly smaller than eight.
-            down: Some(7.1),
-            ..Default::default()
-        },
         ..Default::default()
     };
+    let power = |least: f64| rate("Power ramp", Quantity::power("Unit")).min(least);
+    case.limits = vec![
+        // The instantaneous maximum is eight MW; declining head makes the
+        // feasible interval average slightly smaller than eight.
+        power(-7.1),
+        rate("Flow ramp", Quantity::flow("Unit")).min(-20.),
+    ];
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     assert!((7.9..8.).contains(&result.unit_power[0][0]));
@@ -922,7 +895,7 @@ fn historical_output_can_exceed_new_limits_but_transition_must_obey_ramps() {
         .power(result.unit_flow[0][0], 80.)
         .unwrap();
     assert!((initial_power - 8.).abs() < 1e-5);
-    case.system.units[0].operation.power_ramp.down = Some(6.);
+    case.limits[0] = power(-6.);
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(!result.validation.feasible);
 }
@@ -986,7 +959,7 @@ fn shutdown_is_charged_once_and_prescribed_dwell_violations_are_rejected() {
     let mut case = reservoir_case();
     case.commitment.get_mut("Unit").unwrap()[0] = false;
     case.system.units[0].operation.history = crate::UnitHistory::running(0., 1.);
-    case.system.units[0].operation.shutdown_cost = 137.;
+    case.system.units[0].operation.shutdown_cost = 137.0.into();
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible);
     assert!((result.objective - (-137.)).abs() < 1e-6);
@@ -1205,24 +1178,12 @@ fn cold_commitment_accepts_power_targets_at_the_changing_head() {
             .reconstruct(&controls)
             .unwrap();
         let target = witness.unit_power[0][0];
-        let object = if plant_target {
-            crate::Object::Plant("Station".into())
-        } else {
-            crate::Object::Unit("Unit".into())
-        };
-        case.operations.push(crate::OperationalSeries {
-            object: object.clone(),
-            attribute: crate::Attribute::Power,
-            times: vec![0.],
-            values: vec![target],
-        });
+        let object = if plant_target { "Station" } else { "Unit" };
+        case.limits
+            .push(Limit::new("Power", Quantity::power(object)).equal(target));
         if !power_only {
-            case.operations.push(crate::OperationalSeries {
-                object,
-                attribute: crate::Attribute::Discharge,
-                times: vec![0.],
-                values: vec![flow],
-            });
+            case.limits
+                .push(Limit::new("Flow", Quantity::flow(object)).equal(flow));
         }
         let mut problem = SchedulingProblem::new(&case).unwrap();
         assert!(problem.reconstruct(&controls).unwrap().validation.feasible);
@@ -1285,12 +1246,11 @@ fn starting_controls_are_checked_against_the_current_case() {
     // With the unit required to run, no schedule can meet this minimum storage.
     case.commitment
         .insert(case.system.units[0].name.clone(), vec![true]);
-    case.operations.push(crate::OperationalSeries {
-        object: crate::Object::Reservoir("Lake".into()),
-        attribute: crate::Attribute::StorageMin,
-        times: vec![1.],
-        values: vec![3e6],
-    });
+    case.limits.push(
+        Limit::new("Final storage", Quantity::storage("Lake"))
+            .at(1.)
+            .min(3e6),
+    );
     let shortfall = SchedulingProblem::new(&case)
         .unwrap()
         .solve_from(&controls, &options)
@@ -1335,7 +1295,7 @@ fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
             target: "Intake".into(),
             capacity: 20.,
             loss_factor: 0.1,
-            opening: 1.,
+            opening: 1.0.into(),
             discharge_river: None,
             gate_positions: vec![],
             continuous_opening: None,
@@ -1349,7 +1309,7 @@ fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
             target: "Lake".into(),
             capacity: 20.,
             loss_factor: 0.4,
-            opening: 1.,
+            opening: 1.0.into(),
             discharge_river: None,
             gate_positions: vec![],
             continuous_opening: None,
@@ -1395,14 +1355,14 @@ fn fixed_water_budget_can_require_flow_through_an_initially_level_tunnel() {
             20.,
             1.,
         ));
-        for attribute in [crate::Attribute::StorageMin, crate::Attribute::StorageMax] {
-            case.operations.push(crate::OperationalSeries {
-                object: crate::Object::Reservoir(reservoir.name.clone()),
-                attribute,
-                times: vec![1.],
-                values: vec![reservoir.initial_storage - 3600. * discharge],
-            });
-        }
+        case.limits.push(
+            Limit::new(
+                format!("{} target", reservoir.name),
+                Quantity::storage(&reservoir.name),
+            )
+            .at(1.)
+            .equal(reservoir.initial_storage - 3600. * discharge),
+        );
     }
     case.system.reservoirs.push(upper_lake);
     let schedule = SchedulingProblem::new(&case)
@@ -1420,7 +1380,7 @@ fn fixed_water_budget_can_require_flow_through_an_initially_level_tunnel() {
 fn small_reservoir_couples_two_plants_without_small_time_steps() {
     let mut case = reservoir_case();
     case.system.reservoirs.push(Reservoir {
-        operation: Default::default(),
+        history: Default::default(),
         name: "Forebay".into(),
         storage: Bounds::new(0., 1000.),
         initial_storage: 500.,
@@ -1458,7 +1418,7 @@ fn small_reservoir_couples_two_plants_without_small_time_steps() {
 fn delayed_forebay_case() -> ScheduleCase {
     let mut case = reservoir_case();
     case.system.reservoirs.push(Reservoir {
-        operation: Default::default(),
+        history: Default::default(),
         name: "Forebay".into(),
         storage: Bounds::new(0., 1000.),
         initial_storage: 500.,
@@ -1494,7 +1454,7 @@ fn delayed_forebay_case() -> ScheduleCase {
         transport: crate::RiverTransport::Fixed { delay: 0.5 },
         capacity: 30.,
         allocation: 1.,
-        inflow: 0.,
+        inflow: 0.0.into(),
         water_value: 0.,
         history: Default::default(),
     };
@@ -1794,7 +1754,7 @@ fn measured_turbine_envelope_and_nonlinear_power_ramp_limit_generation() {
     unit.head = Bounds::new(80., 120.);
     unit.operation.history = crate::UnitHistory::running(0., 1.);
     unit.operation.history.power = crate::History::steps(vec![-1., 0.], vec![5.]);
-    unit.operation.power_ramp.up = Some(3.);
+    case.limits = vec![rate("Ramp", Quantity::power("Unit")).max(3.)];
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     assert!(
@@ -1805,7 +1765,7 @@ fn measured_turbine_envelope_and_nonlinear_power_ramp_limit_generation() {
         result.iterations
     );
     assert!((result.unit_power[0][1] - 11.).abs() < 1e-5);
-    case.system.units[0].operation.power_ramp.up = None;
+    case.limits.clear();
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     // At 100 m the linearly interpolated upper discharge is 15 m³/s.
@@ -1879,7 +1839,7 @@ fn partial_tunnel_openings_and_gate_resistance_match_hand_calculated_flows() {
         target: "Sea".into(),
         capacity: 50.,
         loss_factor: 1.,
-        opening: 0.25,
+        opening: 0.25.into(),
         discharge_river: None,
         gate_positions: vec![],
         continuous_opening: None,
@@ -1928,7 +1888,7 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
         target: "Sea".into(),
         capacity: 50.,
         loss_factor: 1.,
-        opening: 1e-4,
+        opening: 1e-4.into(),
         discharge_river: None,
         gate_positions: vec![],
         continuous_opening: None,
@@ -1958,7 +1918,7 @@ fn a_closed_tunnel_disconnects_pressure_without_equating_heads() {
         target: "Sea".into(),
         capacity: 50.,
         loss_factor: 0.01,
-        opening: 0.,
+        opening: 0.0.into(),
         discharge_river: None,
         gate_positions: vec![],
         continuous_opening: None,
@@ -2145,7 +2105,7 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
         operation: Default::default(),
         transport: crate::RiverTransport::Fixed { delay: 1. },
         allocation: 1.,
-        inflow: 0.,
+        inflow: 0.0.into(),
         water_value: 0.,
         history: crate::History::steps(vec![-1., 0.], vec![0.]),
     });

@@ -308,8 +308,7 @@ impl DispatchVariables {
                 .enumerate()
                 .map(|(e, row)| river_mesh(e).hold_row(row))
                 .collect::<Result<Vec<_>, _>>()?,
-            observed_flow: Vec::new(),
-            observed_volume: Vec::new(),
+            limits: Vec::new(),
             river_release: Vec::new(),
             river_arrival_volume: Vec::new(),
             river_storage: Vec::new(),
@@ -324,10 +323,6 @@ impl DispatchVariables {
                 .enumerate()
                 .map(|(g, row)| layout.unit_flow(g).hold_row(row))
                 .collect::<Result<Vec<_>, _>>()?,
-            soft_slacks: vec![],
-            soft_penalty_cost: 0.,
-            release_shortfall_volume: vec![],
-            release_penalty_cost: 0.,
             terminal_income: Vec::new(),
             objective: 0.,
             solver_status: None,

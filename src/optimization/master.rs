@@ -78,6 +78,22 @@ pub(crate) struct Generation<'m> {
 }
 
 impl<'m> Master<'m> {
+    /// Stored volume at each operating boundary, m³.
+    pub(crate) fn vertex_volumes(&self, problem: &PreparedProblem<'_>) -> Vec<Vec<Expr<'m>>> {
+        let reservoirs = &problem.case().system.reservoirs;
+        reservoirs
+            .iter()
+            .enumerate()
+            .map(|(r, reservoir)| {
+                let width = reservoir.storage.max - reservoir.storage.min;
+                let vertices = problem.mesh.vertices.iter();
+                vertices
+                    .map(|&t| (self.storage[[r, t]] * width + reservoir.storage.min).into())
+                    .collect()
+            })
+            .collect()
+    }
+
     pub(crate) fn inventory_value(
         &self,
         problem: &PreparedProblem<'_>,
@@ -547,16 +563,6 @@ impl<'m> Master<'m> {
                 )?;
             }
             model.fix(storage[[r, 0]], (reservoir.initial_storage - base) / range)?;
-            for (j, vertices) in mesh.vertices.windows(2).enumerate() {
-                let change = storage[[r, vertices[1]]] - storage[[r, vertices[0]]];
-                let limit = operating.reservoirs[r].volume_change[j];
-                if let Some(up) = limit.up {
-                    constraint!(model, change <= up / range);
-                }
-                if let Some(down) = limit.down {
-                    constraint!(model, -change <= down / range);
-                }
-            }
         }
         for node in 0..nr + system.junctions.len() {
             for t in 0..nt {

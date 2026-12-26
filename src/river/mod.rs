@@ -123,7 +123,7 @@ pub(crate) struct Routing {
     pub releases: Vec<ReleaseSeries>,
     /// Mean downstream arrival rate, reach by hydraulic cell, m³/s.
     pub arrivals: Vec<Vec<LinearForm>>,
-    pub arrival_limits: Vec<crate::operation::flow_requirements::FlowRow>,
+
     /// River inventory at each hydraulic vertex, m³.
     pub inventory: Vec<Vec<LinearForm>>,
     /// River contributions to reservoir balances, m³/s.
@@ -135,7 +135,7 @@ pub(crate) struct Routing {
     pub(crate) paths: paths::RiverPaths,
 }
 
-fn order_times(grid: &mut Vec<f64>) {
+pub(crate) fn order_times(grid: &mut Vec<f64>) {
     grid.sort_unstable_by(f64::total_cmp);
     grid.dedup();
 }
@@ -260,8 +260,6 @@ impl Routing {
                 || r.capacity <= 0.
                 || !r.allocation.is_finite()
                 || !(0. ..=1.).contains(&r.allocation)
-                || !r.inflow.is_finite()
-                || r.inflow < 0.
                 || !r.water_value.is_finite()
             {
                 return Err(Error::Input(format!(
@@ -534,7 +532,7 @@ mod tests {
             transport: crate::RiverTransport::Fixed { delay },
             capacity: 100.,
             allocation: 1.,
-            inflow: 0.,
+            inflow: 0.0.into(),
             water_value: 0.,
             history: Default::default(),
         }
@@ -543,7 +541,7 @@ mod tests {
         ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
-                    operation: Default::default(),
+                    history: Default::default(),
                     name: "Lake".into(),
                     storage: Bounds::new(0., 1e6),
                     initial_storage: 5e5,
@@ -598,7 +596,7 @@ mod tests {
             name: name.into(),
             storage: Bounds::new(0., 2400.),
             initial_storage: storage,
-            operation: Default::default(),
+            history: Default::default(),
             water_value: 0.,
             level: StorageCurve::Polynomial {
                 reference_volume: 0.,
@@ -932,7 +930,7 @@ mod tests {
     #[test]
     fn dispersed_arrivals_preserve_volume_on_unequal_local_cells() {
         let mut river = reach("Supply", "Spring", "Lake", 0.);
-        river.inflow = 10.;
+        river.inflow = 10.0.into();
         river.transport = crate::RiverTransport::Distributed {
             curves: vec![crate::DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
         };

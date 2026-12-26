@@ -107,9 +107,7 @@ reference head and combined efficiency. `volume_water_value(price, factor,
 downstream_value)?` converts a reference energy value to currency per m³.
 Use zero downstream value when the conversion already covers the full path.
 
-`problem.penalty_settings()` reports active and inactive targets, hard bounds,
-the effective river release minima and penalty coefficients for each operating
-interval, and the time factor for converting their deviations into a cost.
+`schedule.limits` lists the cost of each [limit](#limits) that was exceeded.
 
 ### Coupled terminal water values
 
@@ -331,12 +329,13 @@ reconstruction and replay. Serde saves inputs, executed history, controls and
 time partitions, not a live solver session. Use durable application storage.
 
 Advance at an interior operating boundary. The elapsed prefix becomes storage,
-release, unit and gate history. Times remain absolute; previously counted
-observation water is retained. Interval-average arrival windows and priced target
-windows must not straddle the boundary.
+release, unit and gate history. Times remain absolute. A limit over a period that
+has begun keeps its value and price, and the executed part counts through the
+histories. Periods that have ended are dropped. A change of storage or level over a
+period cannot continue after a restart within it.
 
 `case.with_grid(refined_grid)` adds decision times without moving existing
-boundaries or arrival windows. Map existing controls using
+boundaries or the windows of arrival limits. Map existing controls using
 `controls.on_grid(&old_grid, &new_grid)`. Hydraulic replay does not change
 decision times.
 
@@ -433,8 +432,9 @@ discharge and negative hydraulic work.
 ## Plants and pumping
 
 A `Plant::new(name, source, target)` groups units with common hydraulic
-endpoints. Flow/power bounds, ramps and minimum operating times apply to the
-aggregate; the plant is on if any member is on.
+endpoints. A [limit](#limits) that names a plant applies to the sum over its units.
+The plant is on if any member is on, and `operation` sets its minimum operating
+times.
 
 The machines of a plant discharge into its target. If the water first passes
 something on its way there, give the plant an `outlet`: a [passage](#passages)
@@ -498,16 +498,15 @@ unit has exactly zero power.
 
 ## Unit and plant operation
 
-`UnitOperation` defaults to a unit that has just been stopped, with no minimum operating
-times or ramps and zero transition costs. Set `minimum_up_time`
-and `minimum_down_time` in hours. An obligation may extend
-beyond the horizon; it is not necessary to finish every run before the end.
+`UnitOperation` defaults to a unit that has just been stopped, with no minimum
+operating times or transition costs. Set `minimum_up_time` and `minimum_down_time`
+in hours. An obligation may extend beyond the horizon; it is not necessary to finish
+every run before the end. `startup_cost` and `shutdown_cost` charge each start and
+stop once.
 
-`flow_ramp.up/down` and `power_ramp.up/down` constrain changes in interval
-means per hour, using the interval-midpoint spacing. Power ramps allow an
-additional change of minimum power at startup or shutdown. Discharge ramps
-have no such allowance. Plant restrictions apply to the aggregate. Transition
-costs charge each start/stop once.
+`Unit::minimum_efficiency` restricts the machine's actual hydraulic efficiency;
+it does not replace low curve values with a floor. The same restriction applies
+to generating, variable-speed pumping and fixed-speed characteristics.
 
 ## Before the start
 
@@ -528,15 +527,15 @@ river flow. In Rust, use `History::steps(times, values)` for constant values and
 | Field | Quantity | Used for |
 | --- | --- | --- |
 | `unit.operation.history.on` | 1 running, 0 stopped | minimum times, start costs |
-| `unit.operation.history.flow`, `.power` | m³/s, MW | the first ramp |
-| `river.history` | release, m³/s | water on its way, the first ramp |
-| `reservoir.operation.history` | storage, m³ | level windows |
+| `unit.operation.history.flow`, `.power` | m³/s, MW | the first change, earlier periods |
+| `river.history` | release, m³/s | water on its way, the first change, earlier periods |
+| `reservoir.history` | storage, m³ | range of the level |
 | `tunnel.opening_history` | gate opening | closure waits, adjustment cost |
-| `flow_requirement.history` | observed flow, m³/s | windows that began earlier |
+| `limit.history` | flow of the limit, m³/s | tunnels and arrivals in earlier periods |
 
 The past of a plant is the sum over its units; it ran while any unit ran.
 Without a history of `on`, a unit ran while it passed water. The past may
-violate new operating limits.
+violate new limits.
 
 Limits on changes compare the first interval with the mean over the interval
 before the start. That interval is as long as the first one, unless
@@ -544,29 +543,187 @@ before the start. That interval is as long as the first one, unless
 known part counts. If nothing is known, the first change is free. A restart sets
 the length and extends the histories.
 
-## Time-dependent operating inputs
+## Limits
 
-`ScheduleCase::operations` holds `OperationalSeries` records. An explicit
-`Object::Unit`, `Object::Plant`, `Object::Reservoir`, `Object::Tunnel` or
-`Object::River` reference identifies its target. `Attribute` names the physical
-quantity. Times are absolute hours, values are held until the next knot, and
-static data apply before the first knot. The control grid must include every
-operating change inside the horizon. Series may retain data outside the horizon.
+`ScheduleCase::limits` holds every restriction on operation, and every price of
+exceeding one. All have the same form: a quantity, observed in windows of time,
+lies between a minimum and a maximum.
 
-Bounds can tighten the static domain; they cannot extend a physical curve's
-domain. Unit/plant
-inputs include production and discharge bounds/schedules, maintenance, forced
-on/off states, costs and directional ramps. Reservoir inputs include inflows,
-storage bounds and volume/level ramps. Tunnel openings and capacities, and river
-inflows/capacities, can also vary in time. Continuous reservoir storage satisfies
-both sides of a bound change at a scheduling vertex. Level ramps use actual
-vertex levels, not interval mean levels.
+```rust
+use openshop::{Limit, LimitValue, Measure, Quantity, Series, Window};
 
-A rate limit is integrated over the distance between observation midpoints.
-If part of that interval is unrestricted, the comparison stays unrestricted.
-The first comparison needs a supplied historical interval average. Plant flow
-and power can inherit unit observations when their intervals match; explicit
-aggregate observations use the plant's declared interval.
+fn limits() -> Vec<Limit> {
+    vec![
+        // The river receives at least 4 m³/s, and 6 m³/s from hour 12.
+        Limit::new("Environmental flow", Quantity::flow("Bypass"))
+            .min(Series::steps(vec![0., 12.], vec![4., 6.])),
+        // The station changes by at most 20 MW per hour.
+        Limit::new("Ramp", Quantity::power("Station"))
+            .measure(Measure::Rate)
+            .min(-20.)
+            .max(20.),
+        // Mean power over a day. Each missing MWh costs 80.
+        Limit::new("Delivery", Quantity::power("Station"))
+            .between(0., 24.)
+            .min(LimitValue::priced(50., 80.)),
+        // Up to 20 000 m³ may be missing at hour 24, at 0.02 per m³.
+        Limit::new("Final storage", Quantity::storage("Lake"))
+            .at(24.)
+            .min(LimitValue::priced(3e6, 0.02).within(2e4)),
+        // The lake never varies by more than 0.5 m in a day.
+        Limit::new("Level range", Quantity::level("Lake"))
+            .measure(Measure::Range)
+            .window(Window::Periods(vec![0., 24., 48.]))
+            .max(0.5),
+        // The unit is out for maintenance until hour 6.
+        Limit::new("Maintenance", Quantity::running("Unit 1"))
+            .max(Series::steps(vec![0., 6.], vec![0., 1.])),
+    ]
+}
+```
+
+The same in JSON:
+
+```json
+"limits": [
+  {"name": "Environmental flow", "quantity": {"flow": {"through": ["Bypass"]}},
+   "min": {"times": [0, 12], "values": [4, 6]}},
+  {"name": "Ramp", "quantity": {"power": ["Station"]}, "measure": "rate",
+   "min": -20, "max": 20},
+  {"name": "Delivery", "quantity": {"power": ["Station"]}, "window": {"periods": [0, 24]},
+   "min": {"value": 50, "price": 80}},
+  {"name": "Final storage", "quantity": {"storage": "Lake"}, "window": {"at": 24},
+   "min": {"value": 3e6, "price": 0.02, "allowance": 2e4}}
+]
+```
+
+### Quantities
+
+| Quantity | Unit | Meaning |
+| --- | --- | --- |
+| `flow`, `flows` | m³/s | Sum of flows through units, plants, tunnels and into rivers. A tunnel's flow has a sign |
+| `arrival` | m³/s | Flow out of the lower end of a river |
+| `power` | MW | Sum over units and plants. Pumps count as positive |
+| `storage`, `level` | m³, m | Of a reservoir |
+| `head(from, to)` | m | Level of one reservoir or boundary above another |
+| `opening` | 0 to 1 | Gate of a tunnel or river |
+| `OpenGates` | number | Tunnels with an open gate, also when no water flows |
+| `running` | 0 or 1 | State of a unit or plant |
+
+`Quantity::Flow { through, arriving, inflow }` sums flows of both kinds and adds a
+known `inflow`, for example at a gauge below several outlets. A limit names each
+object once. If a unit and a plant share a name, neither can be named in a limit.
+
+### Windows and measures
+
+| Window | Observed |
+| --- | --- |
+| `Always` | At every moment. For flow, only that of one object |
+| `Intervals` | Mean, or change, in each operating interval |
+| `Periods(times)` | Between consecutive times; also `between(start, end)` |
+| `Rolling(hours)` | In every window of this length |
+| `At(time)` | At one time |
+
+Without a window, storage, levels and openings are limited at every moment, and
+other quantities in each operating interval. For power the difference matters:
+the head falls while a unit runs, so its power exceeds the mean at first.
+
+| Measure | Taken in each window |
+| --- | --- |
+| `Value` | The value, or its mean |
+| `Rate` | Change per hour. `min` is negative and limits a fall |
+| `Change` | The mean less that of the window before. With `Rolling`, the mean in the interval that follows less the mean over the window. For storage and level, the end less the beginning |
+| `Range` | Greatest less least level |
+
+A volume is a mean flow over a period: at most 86 400 m³ in a day is a mean of
+1 m³/s. Rates of flow and power are taken between the middles of two intervals.
+Power may in addition change by the minimum power at a start or stop. Discharge
+has no such allowance.
+
+A period may begin before the start if the past is known. Units, plants and rivers
+have [histories](#before-the-start). For tunnels and arrivals, state the past flow
+in the `history` of the limit; if it is given, it replaces all others. A period
+whose past is unknown is an error. Periods of flow need not follow the operating
+grid, but must end within the horizon. The range of a level may be limited over a
+period that ends later; the part inside the horizon then counts.
+
+A rolling mean is checked whenever one of its edges passes a change of the flow,
+where a mean of held flows has its extrema. If travel times disperse the arrivals,
+the mean can be slightly greater between these times.
+
+### Changes over time and conditions
+
+A `Series` is a constant, or values that hold from their times on. It has no value
+before the first time, so a limit begins there. If a limit changes within a window,
+its mean over the window counts. The operating grid must contain every change
+within the horizon. The same type states changing inputs elsewhere, such as
+`river.inflow`, `tunnel.opening`, `startup_cost` and reserve requirements. Those
+need a value from the start.
+
+`while_running(name)` applies a limit only while a unit or plant runs. A minimum
+without it forces the unit to run. `when_starting(unit)` applies to a head
+difference at the moments when the unit starts:
+
+```rust
+use openshop::{Limit, Quantity};
+
+fn heads() -> [Limit; 2] {
+    let head = || Quantity::head("Lake", "Fjord");
+    [
+        Limit::new("Running head", head()).min(118.).while_running("Unit 1"),
+        Limit::new("Starting head", head()).min(120.).when_starting("Unit 1"),
+    ]
+}
+```
+
+These are differences between water levels, before losses in tunnels and machines.
+A pump lifts water, so its head runs from the upper level to the lower one.
+
+A river with a limit `min(4.).while_running("Bypass")` on its own flow is either dry
+or carries at least 4 m³/s. Its `operation.startup_cost` and `shutdown_cost` then
+charge changes between these states, and its history must give the state before the
+start. Natural inflow and water from upstream remain; a dry state cannot erase them.
+
+### Prices
+
+A limit without a price must be met. With one, a deviation costs its price:
+
+| Quantity | Price per |
+| --- | --- |
+| Flow | m³ that passes outside the limit |
+| Power | MWh |
+| Storage, level | m³, m |
+| Change | unit of the quantity, once per change |
+
+Without an `allowance`, any deviation can be bought. The physical ranges of
+reservoirs, machines and rivers always hold. Two common costs need no other form:
+
+```rust
+use openshop::{Limit, LimitValue, Measure, Quantity};
+
+fn costs() -> [Limit; 2] {
+    [
+        // Every m³ released costs 0.002.
+        Limit::new("Use", Quantity::flow("Bypass")).max(LimitValue::priced(0., 0.002)),
+        // Every change of the release by 1 m³/s costs 7.
+        Limit::new("Change", Quantity::flow("Bypass"))
+            .measure(Measure::Change)
+            .equal(LimitValue::priced(0., 7.)),
+    ]
+}
+```
+
+Prices apply to values and changes in intervals, in periods or at a time.
+
+### Results
+
+`schedule.limits` gives an outcome for each limit in input order: its `windows`, the
+`values` in them, the `deviations` (negative below a minimum) and the `cost`, which
+the objective already includes. A limit without bounds only reports its values.
+Limits at every moment, on a head, a range, an opening or a state report no windows.
+Deviations are computed from the reconstructed flows, not copied from the solver.
+
+A limit that cannot be imposed, such as a price on a state, is an input error.
 
 ## Tunnel gates
 
@@ -578,17 +735,16 @@ states other gate losses, and tunnels that can run partly full or dry.
 
 `loss_factor` may be zero for an ideal connector. When open with zero total
 resistance it equates the end heads, and conservation at a pressure junction
-sets its signed flow, still bounded by `capacity` and observable through flow
-requirements. Ideal links must connect through pressure junctions: each
+sets its signed flow, still bounded by `capacity`. Ideal links must connect through pressure junctions: each
 connected group of ideal links must be a tree with at most one reservoir or
 boundary. A loop or a path between two fixed heads has an undetermined flow
 split and is rejected; contract such nodes, or give a link resistance.
 
-Prescribe `opening` or supply discrete `gate_positions` for selectable gates.
-Static and initial openings must be listed positions when choices are supplied.
-An `Opening` series prescribes positions after its first knot. Without discrete
-choices, prescribed positions may be continuous. `opening_history` supplies
-the position before the start, by default `opening`, and `gate_adjustment_cost` prices absolute changes.
+A gate follows `opening`, which may change over time, unless `gate_positions` lists
+the positions to choose from. Then `opening` and the position before the start must be
+listed, and a [limit](#limits) on `Quantity::opening` can prescribe or restrict the
+choice. `opening_history` supplies the position before the start, by default the
+first `opening`, and `gate_adjustment_cost` prices absolute changes.
 
 `continuous_opening: Some(Bounds::new(min, max))`, with `0 < min < max ≤ 1`,
 makes the open position a continuous decision on `[min, max]` per control
@@ -596,9 +752,9 @@ interval, held over hydraulic steps (SHOP's `continuous_gate`). The position
 is the same normalized opening that enters `loss_factor / opening` or moves the
 gate of a passage. Set `gate_positions: vec![0.]` to also permit exact closure:
 a closed gate has zero flow and no pressure equation; it is never represented
-by a small positive opening. An `Opening` series may prescribe `0` (when
+by a small positive opening. A limit on the opening may prescribe `0` (when
 listed) or a position in the range. Reconstruction and replay use the chosen
-position's resistance; interlocks count any positive position as open.
+position's resistance. `Quantity::OpenGates` counts any positive position as open.
 Capacity bounds discharge magnitude. Without a passage, both tunnel ends are
 always submerged.
 
@@ -648,7 +804,7 @@ height above the floor and may have an `open_top`. `rectangle`, `circle` and
 `channel` build common ones.
 
 A passage has at most one gate, driven by the tunnel's `opening`, listed positions,
-continuous range or `Opening` series. Without a gate it is open (1) or shut (0).
+or continuous range. Without a gate it is open (1) or shut (0).
 For measured gate losses `ΔH = R(b, h) Q|Q|`, supply `G = 1/R`; a zero loss cannot
 be represented. `G` may not fall as the level or the opening rises. Between data
 points `√G` is linear, as the wetted area is.
@@ -703,24 +859,16 @@ the declared direction; reverse flow cannot become a negative river release.
 The source loses water once, and the receiving reservoir gains it through the
 reach's arrival response. River inventory accounts for the intervening water.
 A closed outfall tunnel still disconnects pressure. Ordinary tunnels remain
-bidirectional. Flow observations can refer to the tunnel or its downstream
-river arrivals explicitly.
+bidirectional. A limit can name the tunnel or the arrivals from its river.
 
-## Gate interlocks and closure waits
+## Waits after closing a gate
 
-`TunnelInterlock::new(name, tunnels)` bounds how many listed gates have positive
-positions. `min_open` and `max_open` apply even when flow is zero. Time-dependent
-`MinOpen` and `MaxOpen` series use `Object::TunnelInterlock(name)` and must contain
-integer counts.
-
-A `ClosureWait` names a subgroup of tunnels, protected plants and a wait in
-hours. Closing any member requires every unit in the
-protected plants to remain stopped throughout that wait. A later reopening does
-not cancel it. Changes between two positive positions do not count as closures.
-A closure in a gate's `opening_history` can still hold the plants at the start.
-Their units must then have been stopped since that closure.
-Several groups express different closure obligations without direction-specific
-special fields. These are operating restrictions, independent of flow direction.
+A `ClosureWait` in `system.closure_waits` names tunnels, protected plants and a wait
+in hours. Closing any of the tunnels requires every unit in the protected plants to
+remain stopped throughout that wait. A later reopening does not cancel it. Changes
+between two positive positions do not count as closures. A closure in a gate's
+`opening_history` can still hold the plants at the start. Their units must then have
+been stopped since that closure.
 
 ## Reservoir outlets
 
@@ -729,7 +877,7 @@ water level. Water falls freely from the last element into the reach, so that
 element needs a floor. A river without a passage has a commanded release: the
 opening times the capacity left by natural inflow.
 
-`River::gate` and the series `GateMin` and `GateMax` bound the opening, which is
+`River::gate` and limits on `Quantity::opening` bound the opening, which is
 held over each control interval. A passage without a gate element, such as a
 spillway, is always open. Natural inflow enters after the reservoir withdrawal and
 is included in downstream routing and capacity checks.
@@ -821,7 +969,7 @@ without adding a pressure state or changing a control interval.
 `arrival_volume` and `remaining_volume` evaluate transport in m³.
 `problem.river_release_history(&schedule, "Reach")` returns represented
 releases including history; its `arrival_rate(time, side)` and
-`minimum_arrival(start, end)` evaluate arrival windows and one-sided limits.
+`minimum_arrival(start, end)` give the arriving flow at a moment and its minimum.
 
 For a separate calculation without averaging at river junctions, construct
 held releases with `RiverWave::from_releases`. Route the result through each
@@ -838,180 +986,6 @@ flow needs constant past releases, because its blend was already evaluated on
 held cells. This preserves water in transit across a restart without
 re-averaging upstream waves.
 
-## River operation
-
-`river.operation.flow_ramp` limits changes in upstream interval-average release
-in (m³/s)/hour. The allowance is integrated between interval midpoints, including
-unequal intervals and time-dependent `FlowRampUp`/`FlowRampDown` rates. The first
-ramp starts from the mean release in `river.history`. These restrictions act
-on the total upstream release, including natural inflow and arriving water at
-river junctions. They also apply to signed level-difference channels.
-
-`flow_change_cost`, or `Attribute::FlowChangeCost`, charges the absolute change
-in successive interval-average releases. It is currency per m³/s of change,
-charged once per change. It is not multiplied by interval duration.
-
-`flow_cost`, or `Attribute::FlowCost`, is a linear usage cost on released water
-in currency per (m³/s)·hour, as SHOP's `flow_cost_const`: an interval charges
-`cost · release · hours`, that is `cost / 3600` per m³. It applies to the reach
-entry flow, including natural inflow, and is not charged again at arrival.
-Signed channels cannot carry it. `ObjectiveComponents::river_usage_cost` reports
-it separately from change costs and release penalties.
-
-Set `minimum_on_flow: Some(q)` when a directed reach must carry either zero
-flow or at least `q` m³/s. The model uses the binary rows
-`q_min y ≤ Q ≤ capacity y` on total interval-average release. A known previous
-release must also be zero or in the on
-range. Natural inflow and routed upstream arrivals remain in conservation;
-an off state cannot erase that water. Signed level-difference channels do not
-use this directed-flow disjunction.
-
-`startup_cost` and `shutdown_cost`, including their operational series, charge
-flow-state transitions. They require a positive `minimum_on_flow`, which makes
-the two states distinct. SCIP proposes river states together with unit states
-and tunnel positions, and search can change any of them. Continuous refinement
-holds those states fixed. Independent validation checks the gap between zero
-and the on minimum before accepting a schedule.
-
-`river.operation.minimum_arrival` sets a downstream minimum in m³/s.
-`Attribute::MinArrival` supplies changes at control boundaries, including an
-explicit zero that disables the minimum. Historical releases contribute to
-arrivals in the same way as scheduled releases.
-
-`ArrivalPolicy::IntervalAverage` constrains the mean arrival over each control
-interval. Supply `arrival_window_grid` to use other observation windows; their
-edges must span the horizon but need not coincide with control boundaries.
-Each window integrates the actual represented arrival wave. It does not
-interpolate or redistribute control-interval arrival totals. A changing minimum
-is averaged over the same observation window.
-
-`ArrivalPolicy::Pointwise` enforces the instantaneous minimum throughout the
-horizon. The wave is checked at its knots and stationary points between
-knots, including both sides of a jump. The start uses its right limit and
-the end its left limit. A changing minimum uses the matching side of its
-own control boundary. Release capacities also inspect the inlet wave before
-any local projection.
-
-
-`Object::River(name)` also accepts `MinRelease`, a minimum upstream release in
-m³/s averaged over a control interval. Natural inflow counts toward the minimum;
-a reservoir supplies only the remaining withdrawal. At a river junction, the
-bound applies to its interval-average outgoing release, including delayed water.
-A positive `ReleasePenalty` prices the deficit in currency per m³. Zero or
-omitted price makes `MinRelease` a hard minimum. A priced deficit is measured
-on the original operating interval, independently of the hydraulic grid.
-`Schedule.release_shortfall_volume` gives the missing volume and
-`Schedule.release_penalty_cost` gives the total charge already deducted
-from the objective.
-
-## Hydraulic operating limits
-
-`Unit::minimum_efficiency` restricts the machine's actual hydraulic efficiency;
-it does not replace low curve values with a floor. The same restriction applies
-to generating, variable-speed pumping and fixed-speed characteristics.
-
-`gross_head_min` and `gross_head_max` constrain the surface-level difference
-before machine and tunnel losses. `startup_gross_head_min` applies at an
-off-to-on transition and uses the surface levels at that control edge. Running
-limits use the represented interval mean levels. Pumping reverses the sign so
-that its gross head is a positive lift. These limits also accept time-dependent
-`GrossHeadMin`, `GrossHeadMax` and `StartupGrossHeadMin` series on units.
-
-Plant endpoints supply the default gross-head references. If an endpoint is a
-pressure junction, supply `Plant::gross_head_source` and/or `gross_head_target`
-explicitly: gross-head references must be reservoir surfaces or fixed boundaries.
-They may differ from machine head endpoints. Startup table levels are evaluated
-at the actual starting storage, without smoothing or interpolating in time.
-
-## Flow observations and water allowances
-
-`FlowRequirement::new(name)` defines a sum of unit discharges, river releases,
-river arrivals and signed tunnel flows. Add it to `ScheduleCase::flow_requirements`.
-An observation introduces no water or hydraulic node. Local `inflow` augments
-the observed rate only. River arrivals retain their control-interval average
-meaning when a window cuts an interval.
-
-`min_flow`/`max_flow` bound rates in m³/s. `min_volume`/`max_volume` bound the
-horizon's integrated water in m³, including `initial_volume` carried from an
-earlier schedule. `VolumeWindow` bounds water over its own absolute-hour window
-and counts historical water exactly once. `RollingRamp` bounds the difference
-from the preceding `hours`-long average, including both sides of a jump.
-`PeriodRamp` compares time-weighted averages of consecutive, possibly unequal
-periods. Ramp limits are differences in m³/s, rather than rates per hour.
-
-Windows that began before the start need a `history` of the observed flow that
-covers them. Windows are never shortened to fit available history. Active volume windows and period
-ramps must finish within the horizon. `Object::FlowRequirement(name)` accepts
-time-dependent `FlowMin`, `FlowMax` and `Inflow` inputs.
-
-Preparation integrates interval overlaps into sparse linear equations. The same
-rows constrain the commitment search and nonlinear dispatch. Results expose
-`observed_flow` and `observed_volume` in requirement order; the latter includes
-the previously counted water at its initial vertex.
-
-## Reservoir level ranges
-
-`ReservoirOperation::level_windows` contains `LevelWindow` records with absolute
-start/end hours and a maximum level range in metres. Window endpoints inside
-the horizon must be control vertices. A window ending after the horizon
-constrains the known prefix; a window starting earlier requires past
-storage in `ReservoirOperation::history`, which ends at the initial storage.
-
-One unknown lower level bounds all surfaces in a window. The equations include
-river-arrival vertices between control times, rather than checking control
-endpoints alone. Physical reconstruction also checks the interior extrema of
-the quadratic storage path for dispersed arrivals. Monotonicity of the
-level–storage curve ensures these are the extrema of level as well.
-Validation includes the historical extrema in the level range.
-A zero range therefore enforces a constant surface without changing the curve.
-
-## Priced operating targets
-
-`ScheduleCase.soft_constraints` declares targets whose deviations have a price
-and an explicit maximum. Reservoir storage or level is assessed at one control
-vertex. Unit or plant power and discharge, and the observed flow of a named
-`FlowRequirement` (`SoftTarget::ObservedFlow`, for example a tunnel minimum
-flow with SHOP's `min_flow_penalty_cost`), are averaged over a specified window
-whose endpoints must lie on the control grid. Observed-flow deviations are
-priced per m³ like discharge. The requirement's own `min_flow` defaults to 0
-and stays hard; set a negative `min_flow` for a tunnel that may reverse.
-Unequal interval durations retain
-their weights. A window crossing the scheduling horizon is rejected; an
-assessment entirely outside the horizon is inactive.
-
-For a lower target `L`, the equations are `value + slack >= L` and
-`0 <= slack <= allowance`. An upper target uses `value - slack <= U`.
-These inequalities apply only to the named target. Reservoir safety bounds,
-machine operating ranges, conservation and pressure equations remain hard.
-A zero allowance gives a hard target. A positive allowance requires an explicit
-positive cost.
-
-```rust
-use openshop::{PenaltyLimit, SoftConstraint, SoftTarget};
-
-case.soft_constraints.push(SoftConstraint {
-    name: "Terminal storage".into(),
-    target: SoftTarget::Storage { reservoir: "Lake".into(), time: 24.0 },
-    lower: Some(PenaltyLimit {
-        value: 3_000_000.0, // m³
-        allowance: 20_000.0, // m³
-        cost: 0.02, // currency/m³
-    }),
-    upper: None,
-});
-```
-
-Storage costs are currency/m³, level costs currency/m, and power costs
-currency/MWh. Discharge costs are currency/m³ of missing or excess water;
-the average rate deviation is multiplied by the window duration in seconds.
-Power targets use the positive generation or pumping magnitude, matching
-`unit_power` and `plant_power`.
-
-Returned `soft_slacks` contain the minimal physical shortfalls and excesses,
-computed again from the returned schedule rather than copied from optimization
-variables. `soft_penalty_cost` is their total cost and is subtracted from
-`objective`. A permitted deviation is feasible; exceeding its allowance is not.
-
 ## Spinning reserve capacity
 
 Add a `ReserveGroup` to `case.reserve_groups` with named generating units,
@@ -1025,14 +999,13 @@ attached to a case as follows.
 
 ```rust
 let mut spinning = openshop::ReserveGroup::new("Spinning", vec!["Unit".into()], 0.25);
-spinning.up_requirement = 3.0;
-spinning.up_price = 25.0;
+spinning.up_requirement = 3.0.into();
+spinning.up_price = 25.0.into();
 case.reserve_groups.push(spinning);
 ```
 
-The group can change requirements, prices and maxima through time series on
-`Object::ReserveGroup`. A unit's `reserve.available` flag and the
-`ReserveAvailable` series control eligibility over time. A positive activation
+Requirements, prices and maxima can change over time. A unit is eligible while its
+`reserve.available` is 1, and not while it is 0. A positive activation
 duration requires per-unit `reserve.up_energy` and `reserve.down_energy` budgets
 in MWh. Allocations across groups share those budgets and the same power and
 discharge headroom. The fastest group response at a plant determines the
@@ -1040,8 +1013,10 @@ available change in power and discharge over its response window.
 
 A station's upward and downward operating points use the scheduled hydraulic
 node heads, their own total discharge for shared tailwater, and the original
-unit conversion laws. The unit stays on at both points and obeys its
-operating limits. This capacity model holds scheduled node heads fixed during
+unit conversion laws. The unit stays on at both points. Three kinds of limits on one
+unit or plant also hold for activation: on its power at every moment, on its discharge
+in each interval, and on its rates of change. Other limits concern the plan alone.
+This capacity model holds scheduled node heads fixed during
 the response. It leaves activation routing and reservoir trajectories outside
 the reserve calculation.
 

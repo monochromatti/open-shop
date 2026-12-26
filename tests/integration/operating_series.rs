@@ -7,7 +7,7 @@ fn case() -> ScheduleCase {
                 name: "Lake".into(),
                 storage: Bounds::new(1e6, 4e6),
                 initial_storage: 3e6,
-                operation: Default::default(),
+                history: Default::default(),
                 water_value: 0.001,
                 level: StorageCurve::Polynomial {
                     reference_volume: 0.,
@@ -35,19 +35,6 @@ fn case() -> ScheduleCase {
         vec![100., 100.],
     )
 }
-fn series(
-    object: Object,
-    attribute: Attribute,
-    times: Vec<f64>,
-    values: Vec<f64>,
-) -> OperationalSeries {
-    OperationalSeries {
-        object,
-        attribute,
-        times,
-        values,
-    }
-}
 fn solve(c: &ScheduleCase) -> Schedule {
     let result = SchedulingProblem::new(c)
         .unwrap()
@@ -64,19 +51,11 @@ fn requested_production_and_maintenance_control_commitment() {
     let mut c = case();
     c.grid = vec![0., 1., 2., 3.];
     c.prices = vec![100.; 3];
-    c.operations = vec![
-        series(
-            Object::Unit("Unit".into()),
-            Attribute::Power,
-            vec![0., 1., 2.],
-            vec![6., 0., 8.],
-        ),
-        series(
-            Object::Unit("Unit".into()),
-            Attribute::Maintenance,
-            vec![1., 2.],
-            vec![1., 0.],
-        ),
+    c.limits = vec![
+        Limit::new("Plan", Quantity::power("Unit"))
+            .equal(Series::steps(vec![0., 1., 2.], vec![6., 0., 8.])),
+        Limit::new("Maintenance", Quantity::running("Unit"))
+            .max(Series::steps(vec![1., 2.], vec![0., 1.])),
     ];
     let result = solve(&c);
     assert_eq!(result.commitment[0], vec![true, false, true]);
@@ -88,12 +67,11 @@ fn requested_production_and_maintenance_control_commitment() {
 fn changing_power_limits_are_enforced_in_nonlinear_dispatch() {
     let mut c = case();
     c.commitment.insert("Unit".into(), vec![true; 2]);
-    c.operations = vec![series(
-        Object::Unit("Unit".into()),
-        Attribute::PowerMax,
-        vec![0., 1.],
-        vec![8., 10.],
-    )];
+    c.limits = vec![
+        Limit::new("Limit", Quantity::power("Unit"))
+            .always()
+            .max(Series::steps(vec![0., 1.], vec![8., 10.])),
+    ];
     let result = solve(&c);
     for (t, maximum) in [8., 10.].into_iter().enumerate() {
         let head = c.system.reservoirs[0]
@@ -114,12 +92,11 @@ fn ramp_rates_are_integrated_between_observation_midpoints() {
     c.commitment.insert("Unit".into(), vec![true; 2]);
     c.system.units[0].operation.history = UnitHistory::running(0., 1.);
     c.system.units[0].operation.history.flow = History::steps(vec![-1., 0.], vec![5.]);
-    c.operations = vec![series(
-        Object::Unit("Unit".into()),
-        Attribute::FlowRampUp,
-        vec![-0.5, 0., 1.],
-        vec![2., 4., 6.],
-    )];
+    c.limits = vec![
+        Limit::new("Limit", Quantity::flow("Unit"))
+            .measure(Measure::Rate)
+            .max(Series::steps(vec![-0.5, 0., 1.], vec![2., 4., 6.])),
+    ];
     let result = solve(&c);
     assert!((result.unit_flow[0][0] - 8.).abs() < 1e-5);
     assert!((result.unit_flow[0][1] - 13.).abs() < 1e-5);
@@ -128,27 +105,23 @@ fn ramp_rates_are_integrated_between_observation_midpoints() {
 fn omitted_historical_output_does_not_invent_a_previous_average() {
     let mut c = case();
     c.commitment.insert("Unit".into(), vec![true; 2]);
-    c.system.units[0].operation.flow_ramp.up = Some(0.);
+    c.limits = vec![
+        Limit::new("Ramp", Quantity::flow("Unit"))
+            .measure(Measure::Rate)
+            .window(Window::Intervals)
+            .max(0.),
+    ];
     let result = solve(&c);
     assert!((result.unit_flow[0][0] - 20.).abs() < 1e-5);
 }
 #[test]
 fn changing_storage_bounds_and_inflow_change_the_schedule() {
     let mut c = case();
-    c.operations = vec![
-        series(
-            Object::Reservoir("Lake".into()),
-            Attribute::StorageMin,
-            vec![1.],
-            vec![2.99e6],
-        ),
-        series(
-            Object::Reservoir("Lake".into()),
-            Attribute::Inflow,
-            vec![0., 1.],
-            vec![0., 20.],
-        ),
+    c.limits = vec![
+        Limit::new("Least storage", Quantity::storage("Lake"))
+            .min(Series::steps(vec![1.], vec![2.99e6])),
     ];
+    c.inflows.insert("Lake".into(), vec![0., 20.]);
     let result = solve(&c);
     assert_eq!(result.commitment[0], vec![false, true]);
     assert!((result.unit_flow[0][1] - 20.).abs() < 1e-5);
@@ -161,7 +134,11 @@ fn tabulated_vertex_levels_enforce_level_ramps() {
     c.system.reservoirs[0].level = StorageCurve::Table(
         TableCurve::new(vec![1e6, 2.8e6, 3.2e6, 4e6], vec![40., 96., 104., 120.]).unwrap(),
     );
-    c.system.reservoirs[0].operation.level_ramp.down = Some(0.5);
+    c.limits = vec![
+        Limit::new("Drawdown", Quantity::level("Lake"))
+            .measure(Measure::Rate)
+            .min(-0.5),
+    ];
     let result = solve(&c);
     for &q in &result.unit_flow[0] {
         assert!((q - 0.5 / (3600. * 20e-6)).abs() < 1e-4);
@@ -183,7 +160,7 @@ fn scheduled_gate_closure_disconnects_heads() {
         target: "Sea".into(),
         capacity: 50.,
         loss_factor: 1.,
-        opening: 1.,
+        opening: 1.0.into(),
         discharge_river: None,
         gate_positions: vec![],
         continuous_opening: None,
@@ -191,12 +168,7 @@ fn scheduled_gate_closure_disconnects_heads() {
         gate_adjustment_cost: 0.,
         passage: None,
     });
-    c.operations = vec![series(
-        Object::Tunnel("Gate".into()),
-        Attribute::Opening,
-        vec![0., 1.],
-        vec![0.25, 0.],
-    )];
+    c.system.tunnels[0].opening = Series::steps(vec![0., 1.], vec![0.25, 0.]);
     let result = solve(&c);
     assert!((result.tunnel_flow[0][0] - 5.).abs() < 1e-6);
     assert_eq!(result.tunnel_flow[0][1], 0.);
@@ -217,23 +189,15 @@ fn river_inflows_follow_their_original_release_intervals() {
         capacity: 10.,
         transport: RiverTransport::Fixed { delay: 0.5 },
         allocation: 1.,
-        inflow: 0.,
+        inflow: 0.0.into(),
         water_value: 0.,
         history: Default::default(),
     });
-    c.operations = vec![
-        series(
-            Object::River("River".into()),
-            Attribute::Inflow,
-            vec![0., 1.],
-            vec![3., 7.],
-        ),
-        series(
-            Object::River("River".into()),
-            Attribute::Capacity,
-            vec![0., 1.],
-            vec![5., 10.],
-        ),
+    c.system.rivers[0].inflow = Series::steps(vec![0., 1.], vec![3., 7.]);
+    c.limits = vec![
+        Limit::new("Capacity", Quantity::flow("River"))
+            .always()
+            .max(Series::steps(vec![0., 1.], vec![5., 10.])),
     ];
     let result = solve(&c);
     assert_eq!(result.river_release[0], vec![3., 7.]);
@@ -243,26 +207,15 @@ fn river_inflows_follow_their_original_release_intervals() {
 #[test]
 fn inconsistent_states_and_unrepresented_operating_changes_are_rejected() {
     let mut c = case();
-    c.operations = vec![series(
-        Object::Unit("Unit".into()),
-        Attribute::PowerMax,
-        vec![0.5],
-        vec![8.],
-    )];
+    c.limits = vec![
+        Limit::new("Limit", Quantity::power("Unit"))
+            .always()
+            .max(Series::steps(vec![0.5], vec![8.])),
+    ];
     assert!(SchedulingProblem::new(&c).is_err());
-    c.operations = vec![
-        series(
-            Object::Unit("Unit".into()),
-            Attribute::Maintenance,
-            vec![0.],
-            vec![1.],
-        ),
-        series(
-            Object::Unit("Unit".into()),
-            Attribute::Power,
-            vec![0.],
-            vec![8.],
-        ),
+    c.limits = vec![
+        Limit::new("Maintenance", Quantity::running("Unit")).max(0.),
+        Limit::new("Plan", Quantity::power("Unit")).equal(8.),
     ];
     assert!(SchedulingProblem::new(&c).is_err());
 }
@@ -276,12 +229,14 @@ fn the_past_flow_and_power_of_a_plant_are_the_sums_over_its_units() {
     unit.operation.history.flow = History::steps(vec![-0.5, 0.], vec![5.]);
     unit.operation.history.power = History::steps(vec![-2., 0.], vec![5.]);
     c.previous_interval_hours = Some(2.);
-    let plant = &mut c.system.plants[0];
-    plant.operation.power_ramp.up = Some(2.);
-    plant.operation.flow_ramp.up = Some(2.);
+    for quantity in [Quantity::power("Station"), Quantity::flow("Station")] {
+        let name = format!("{quantity:?}");
+        c.limits
+            .push(Limit::new(name, quantity).measure(Measure::Rate).max(2.));
+    }
     let result = solve(&c);
     assert!((result.unit_flow[0][0] - 6.5).abs() < 1e-5);
-    c.system.plants[0].operation.flow_ramp.up = None;
+    c.limits.pop();
     let result = solve(&c);
     assert!((result.unit_power[0][0] - 8.).abs() < 1e-5);
 }
@@ -292,27 +247,20 @@ fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
     let unit = &mut c.system.units[0];
     unit.operation.history = UnitHistory::running(0., 1.);
     unit.operation.history.power = History::steps(vec![-1., 0.], vec![5.]);
-    unit.operation.power_ramp.down = Some(0.);
-    c.operations = vec![series(
-        Object::Unit("Unit".into()),
-        Attribute::PowerMin,
-        vec![0.],
-        vec![10.],
-    )];
+    c.limits = vec![
+        Limit::new("Limit", Quantity::power("Unit"))
+            .always()
+            .while_running("Unit")
+            .min(Series::steps(vec![0.], vec![10.])),
+    ];
+    c.limits.push(
+        Limit::new("Ramp", Quantity::power("Unit"))
+            .measure(Measure::Rate)
+            .min(0.),
+    );
     let result = SchedulingProblem::new(&c)
         .unwrap()
         .solve(&SolveOptions::default())
         .unwrap();
     assert!(!result.validation.feasible);
-}
-#[test]
-fn future_operating_bounds_cannot_extend_a_static_physical_domain() {
-    let mut c = case();
-    c.operations = vec![series(
-        Object::Unit("Unit".into()),
-        Attribute::PowerMax,
-        vec![100.],
-        vec![100.],
-    )];
-    assert!(SchedulingProblem::new(&c).is_err());
 }

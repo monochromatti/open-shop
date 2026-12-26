@@ -793,7 +793,7 @@ mod tests {
                     curvature: 0.,
                 },
                 water_value: 0.,
-                operation: Default::default(),
+                history: Default::default(),
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
@@ -814,7 +814,7 @@ mod tests {
                     ],
                 },
                 allocation: 1.,
-                inflow: 0.,
+                inflow: 0.0.into(),
                 water_value: 0.,
                 history: Default::default(),
             }],
@@ -858,7 +858,7 @@ mod tests {
                     curvature: 0.,
                 },
                 water_value: 0.,
-                operation: Default::default(),
+                history: Default::default(),
             }],
             ..Default::default()
         };

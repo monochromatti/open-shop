@@ -9,7 +9,7 @@ use crate::{
 use oximo::prelude::*;
 
 impl<'m> Network<'_, 'm> {
-    /// Levels that appear in a priced target have an affine enclosure in
+    /// Levels that appear in a limit have an affine enclosure in
     /// the first pass and are tied to the measured curve in the second.
     pub fn constrain_target_levels(
         &self,
@@ -19,7 +19,7 @@ impl<'m> Network<'_, 'm> {
     ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
         let reservoirs = &problem.case().system.reservoirs;
         let vertices = &problem.mesh.vertices;
-        let active = (0..reservoirs.len()).filter(|&r| problem.data.soft_limits.needs_level(r));
+        let active = (0..reservoirs.len()).filter(|&r| problem.limits.needs_level(r));
         let count = active.clone().count();
         variable!(model, target_level[k in 0..count, j in 0..vertices.len()]);
         let mut levels = vec![Vec::new(); reservoirs.len()];

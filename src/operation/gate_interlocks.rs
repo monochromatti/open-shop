@@ -1,41 +1,19 @@
-//! Open-gate counts and plant shutdown obligations after a gate closes.
-use crate::{Error, ScheduleCase, UnitHistory};
+//! Numbers of open gates, and stops of plants after a gate closes.
+use super::limits::{Measured, ResolvedLimit, intersect};
+use crate::{Bounds, Error, ScheduleCase, UnitHistory};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
     ops::Range,
 };
 
+/// After any of the tunnels closes, the plants stand still for some hours.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClosureWait {
     pub tunnels: Vec<String>,
     pub plants: Vec<String>,
     pub hours: f64,
-}
-/// Count positive gate positions, regardless of whether a tunnel carries water.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TunnelInterlock {
-    pub name: String,
-    pub tunnels: Vec<String>,
-    #[serde(default)]
-    pub min_open: usize,
-    #[serde(default)]
-    pub max_open: Option<usize>,
-    #[serde(default)]
-    pub closures: Vec<ClosureWait>,
-}
-impl TunnelInterlock {
-    pub fn new(name: impl Into<String>, tunnels: Vec<String>) -> Self {
-        Self {
-            name: name.into(),
-            tunnels,
-            min_open: 0,
-            max_open: None,
-            closures: vec![],
-        }
-    }
 }
 struct OpenCount {
     tunnels: Vec<usize>,
@@ -56,68 +34,52 @@ pub(crate) struct GateInterlocks {
     initial_open: Vec<bool>,
 }
 impl GateInterlocks {
-    pub fn new(case: &ScheduleCase, topology: &crate::model::Topology) -> Result<Self, Error> {
+    pub fn new(
+        case: &ScheduleCase,
+        topology: &crate::model::Topology,
+        limits: &[ResolvedLimit],
+    ) -> Result<Self, Error> {
         let s = &case.system;
         let nt = case.prices.len();
         let start = case.grid[0];
         let mut data = Self::default();
-        let mut names = HashSet::new();
         let mut closing = BTreeSet::new();
         data.initial_open = s
             .tunnels
             .iter()
             .map(|e| e.previous_opening() > 0.)
             .collect();
-        for rule in &s.tunnel_interlocks {
-            let invalid = |message: &str| Error::Input(format!("{}: {message}", rule.name));
-            if rule.name.is_empty() || !names.insert(&rule.name) {
-                return Err(invalid("interlock needs a unique nonempty name"));
+        for limit in limits {
+            if let Measured::OpenGates(tunnels) = &limit.measured {
+                let count = Bounds::new(0., tunnels.len() as f64);
+                let bounds = case.grid[..nt]
+                    .iter()
+                    .map(|&time| {
+                        let bounds = intersect(count, limit.bounds(time));
+                        let (least, most) = (bounds.min.ceil(), bounds.max.floor());
+                        if least > most {
+                            return Err(Error::Input(format!(
+                                "{}: no number of open gates meets the limit",
+                                limit.input.name
+                            )));
+                        }
+                        Ok((least as usize, most as usize))
+                    })
+                    .collect::<Result<_, _>>()?;
+                data.counts.push(OpenCount {
+                    tunnels: tunnels.clone(),
+                    bounds,
+                });
             }
-            let mut seen = HashSet::new();
-            let tunnels = rule
-                .tunnels
-                .iter()
-                .map(|name| {
-                    if !seen.insert(name) {
-                        return Err(invalid("repeated interlock tunnel"));
-                    }
-                    s.tunnels
-                        .iter()
-                        .position(|e| &e.name == name)
-                        .ok_or_else(|| invalid("unknown interlock tunnel"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let object = crate::Object::TunnelInterlock(rule.name.clone());
-            let lo_series = case
-                .operations
-                .iter()
-                .find(|op| op.object == object && op.attribute == crate::Attribute::MinOpen);
-            let hi_series = case
-                .operations
-                .iter()
-                .find(|op| op.object == object && op.attribute == crate::Attribute::MaxOpen);
-            let maximum = rule.max_open.unwrap_or(tunnels.len());
-            if rule.min_open > maximum || maximum > tunnels.len() {
-                return Err(invalid("open-gate count bounds exclude every count"));
-            }
-            let mut bounds = Vec::new();
-            for &time in &case.grid[..nt] {
-                let lo = lo_series
-                    .and_then(|op| op.at(time, None, false))
-                    .unwrap_or(rule.min_open as f64);
-                let hi = hi_series
-                    .and_then(|op| op.at(time, None, false))
-                    .unwrap_or(maximum as f64);
-                if lo > hi || hi > tunnels.len() as f64 {
-                    return Err(invalid("inconsistent scheduled open-gate counts"));
-                }
-                bounds.push((lo as usize, hi as usize));
-            }
-            data.counts.push(OpenCount {
-                tunnels: tunnels.clone(),
-                bounds,
-            });
-            for wait in &rule.closures {
+        }
+        for wait in &s.closure_waits {
+            let invalid = |message: &str| {
+                Error::Input(format!(
+                    "wait after closing {}: {message}",
+                    wait.tunnels.join(", ")
+                ))
+            };
+            {
                 if !wait.hours.is_finite()
                     || wait.hours < 0.
                     || !(*case.grid.last().unwrap() + wait.hours).is_finite()
@@ -137,11 +99,6 @@ impl GateInterlocks {
                             .iter()
                             .position(|e| &e.name == name)
                             .ok_or_else(|| invalid("unknown closure tunnel"))?;
-                        if !tunnels.contains(&e) {
-                            return Err(invalid(
-                                "closure tunnel is not a member of this interlock",
-                            ));
-                        }
                         Ok(e)
                     })
                     .collect::<Result<Vec<_>, _>>()?;

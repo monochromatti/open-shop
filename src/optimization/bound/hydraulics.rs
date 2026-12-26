@@ -18,13 +18,17 @@
 use crate::hydraulics::passage::{OutletStage, PreparedPassage};
 use crate::numerics::accuracy::LINEAR;
 use crate::{
-    Attribute, Bounds, Efficiency, ElectricalEfficiency, Error, Object, PreparedProblem,
-    ReferenceLevel, StorageCurve, UnitMode,
+    Bounds, Efficiency, ElectricalEfficiency, Error, PreparedProblem, ReferenceLevel, StorageCurve,
+    UnitMode,
+    operation::{
+        limit_equations::LimitVariables,
+        limits::{Part, State},
+    },
     optimization::bound::StorageDomains,
     optimization::bound::curves::{self as curves, positive},
     optimization::master::{Generation, Master},
     optimization::nlp::linear_expression,
-    reserves::{ReserveVariables, response_allowance},
+    reserves::{Output, ReserveVariables, response_allowance},
 };
 use oximo::prelude::*;
 
@@ -381,7 +385,7 @@ impl<'m> Network<'_, 'm> {
         let mut next_level = 0;
         let mut point = 0;
         let mut active_point = s.units.len();
-        for (plant_id, plant) in s.plants.iter().enumerate() {
+        for plant_id in 0..s.plants.len() {
             let members = &problem.data.topology.plant_units[plant_id];
             if members.is_empty() {
                 continue;
@@ -448,7 +452,6 @@ impl<'m> Network<'_, 'm> {
                         }
                     };
                     let time = mesh.grid[t] + mesh.dt[t] / 2.;
-                    let rates = [Attribute::FlowRampUp, Attribute::FlowRampDown];
                     let mut change = self.zero;
                     for (i, &g) in members.iter().enumerate() {
                         let unit = &s.units[g];
@@ -466,10 +469,9 @@ impl<'m> Network<'_, 'm> {
                             let delta = (q - nominal[i][t]) * sign;
                             constraint!(model, delta / qscale >= 0.);
                             if let Some(max) = response_allowance(
-                                problem.case(),
-                                &Object::Unit(unit.name.clone()),
-                                &unit.operation.flow_ramp,
-                                rates,
+                                &problem.data.operating,
+                                Part::Unit(g),
+                                Output::Flow,
                                 time,
                                 hours,
                                 d,
@@ -597,10 +599,9 @@ impl<'m> Network<'_, 'm> {
                         );
                         constraint!(model, total / scale <= limits.flow.max / scale);
                         if let Some(max) = response_allowance(
-                            problem.case(),
-                            &Object::Plant(plant.name.clone()),
-                            &plant.operation.flow_ramp,
-                            rates,
+                            &problem.data.operating,
+                            Part::Plant(plant_id),
+                            Output::Flow,
                             time,
                             hours,
                             d,
@@ -799,18 +800,6 @@ impl<'m> Network<'_, 'm> {
                 equation(model, (value - level) / self.head_unit);
             }
         }
-        for (r, row) in levels.iter().enumerate() {
-            for (j, pair) in row.windows(2).enumerate() {
-                let limit = problem.data.operating.reservoirs[r].level_change[j];
-                let change = (pair[1] - pair[0]) / self.head_unit;
-                if let Some(up) = limit.up {
-                    constraint!(model, change <= up / self.head_unit);
-                }
-                if let Some(down) = limit.down {
-                    constraint!(model, -change <= down / self.head_unit);
-                }
-            }
-        }
         variable!(model, level_band[k in 0..problem.level_windows.bands.len()]);
         for (k, band) in problem.level_windows.bands.iter().enumerate() {
             let r = band.reservoir;
@@ -839,40 +828,36 @@ impl<'m> Network<'_, 'm> {
                 self.zero + s.boundaries[node - s.reservoirs.len() - s.junctions.len()].head
             }
         };
-        for (g, reference) in problem.data.topology.gross_heads.iter().enumerate() {
-            let Some(reference) = reference else { continue };
-            let sign = s.units[g].mode.power_sign() / self.head_unit;
-            let source = &operating_head[reference.source];
-            let target = &operating_head[reference.target];
-            for (j, (&source_head, &target_head)) in source.iter().zip(target).enumerate() {
-                let off = 1. - self.unit_on[g][j];
-                let row = &problem.data.operating.units[g][j];
-                let gross = (source_head - target_head) * sign;
-                if let Some(min) = row.gross_head_min {
+        // While its condition does not hold, a limit relaxes to the least or
+        // greatest difference that the storage ranges permit.
+        for limit in &problem.data.operating.heads {
+            for (j, bounds) in limit.bounds.iter().enumerate() {
+                let state = limit.when.map(|state| match state {
+                    State::Running(Part::Unit(g)) => self.unit_on[g][j],
+                    State::Running(Part::Plant(p)) => self.plant_on[p][j],
+                    State::Starting(g) => self.starts[g][j],
+                    State::Running(_) => unreachable!("only units and plants run"),
+                });
+                let difference = if matches!(limit.when, Some(State::Starting(_))) {
+                    level_at(limit.from, j) - level_at(limit.to, j)
+                } else {
+                    operating_head[limit.from][j] - operating_head[limit.to][j]
+                } / self.head_unit;
+                let idle = state.map_or(self.zero, |on| 1. - on);
+                if bounds.min.is_finite() {
+                    let relaxed = (bounds.min - limit.possible.min).max(0.);
                     constraint!(
                         model,
-                        gross
-                            >= min / self.head_unit
-                                - off * ((min - reference.range.min).max(0.) / self.head_unit)
+                        difference
+                            >= bounds.min / self.head_unit - idle * (relaxed / self.head_unit)
                     );
                 }
-                if let Some(max) = row.gross_head_max {
+                if bounds.max.is_finite() {
+                    let relaxed = (limit.possible.max - bounds.max).max(0.);
                     constraint!(
                         model,
-                        gross
-                            <= max / self.head_unit
-                                + off * ((reference.range.max - max).max(0.) / self.head_unit)
-                    );
-                }
-                if let Some(min) = row.startup_gross_head_min {
-                    let value =
-                        (level_at(reference.source, j) - level_at(reference.target, j)) * sign;
-                    let inactive = 1. - self.starts[g][j];
-                    constraint!(
-                        model,
-                        value
-                            >= min / self.head_unit
-                                - inactive * ((min - reference.range.min).max(0.) / self.head_unit)
+                        difference
+                            <= bounds.max / self.head_unit + idle * (relaxed / self.head_unit)
                     );
                 }
             }
@@ -881,16 +866,17 @@ impl<'m> Network<'_, 'm> {
         Ok(())
     }
 
-    pub fn constrain_economics(
+    /// Impose the limits on flows, power, storage and level. Returns their
+    /// cost with that of river starts, and the river states.
+    pub fn constrain_limits(
         &self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
+        volumes: &[Vec<Expr<'m>>],
         target_levels: &[Vec<Expr<'m>>],
     ) -> Result<(Expr<'m>, Vec<Vec<Expr<'m>>>), Error> {
         let nc = problem.case().prices.len();
-        let mesh = &problem.mesh;
-        let s = &problem.case().system;
-        let nr = problem.observations.domains.len();
+        let nr = problem.limits.rivers.len();
         variable!(model, river_on[k in 0..nr,j in 0..nc], Bin);
         variable!(model, 0. <= river_start[k in 0..nr,j in 0..nc] <= 1.);
         let on: Vec<Vec<Expr<'m>>> = (0..nr)
@@ -901,30 +887,19 @@ impl<'m> Network<'_, 'm> {
             .collect();
         let river_cost =
             problem
-                .observations
+                .limits
                 .constrain_states(model, self.columns, &on, &starts, self.zero);
-        let volumes = s
-            .reservoirs
-            .iter()
-            .enumerate()
-            .map(|(r, reservoir)| {
-                let width = reservoir.storage.max - reservoir.storage.min;
-                mesh.vertices
-                    .iter()
-                    .map(|&i| self.storage[r][i] * width + reservoir.storage.min)
-                    .collect()
-            })
-            .collect::<Vec<Vec<_>>>();
-        let target_cost = problem.data.soft_limits.constrain(
-            model,
-            &volumes,
-            target_levels,
-            &mesh.means(self.power, self.zero)?,
-            &mesh.means(self.flow, self.zero)?,
-            &problem.observations.observed(self.columns, self.zero),
-            self.zero,
-        )?;
-        Ok((river_cost + target_cost, on))
+        let limits = LimitVariables {
+            columns: self.columns,
+            power: &problem.mesh.means(self.power, self.zero)?,
+            storage: volumes,
+            level: Some(target_levels),
+            on: self.unit_on,
+            plant_on: self.plant_on,
+            zero: self.zero,
+        };
+        let cost = problem.limits.constrain(model, &limits, None)?;
+        Ok((river_cost + cost, on))
     }
 
     fn constrain_transfer(

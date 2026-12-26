@@ -2,75 +2,41 @@
 
 pub(crate) mod data;
 pub(crate) mod equations;
-pub(crate) mod flow_requirements;
 pub(crate) mod gate_interlocks;
 pub(crate) mod history;
 pub(crate) mod level_windows;
+pub(crate) mod limit_equations;
+pub(crate) mod limits;
 pub(crate) mod points;
-pub(crate) mod soft_constraints;
+pub(crate) mod series;
 
 use crate::Error;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RampRates {
-    /// Rate increase per hour; None leaves that direction unrestricted.
-    pub up: Option<f64>,
-    pub down: Option<f64>,
-}
-
-impl RampRates {
-    fn rates(&self) -> impl Iterator<Item = f64> {
-        self.up.into_iter().chain(self.down)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UnitOperation {
     /// What is known about the unit before the start.
     pub history: crate::UnitHistory,
     pub minimum_up_time: f64,
     pub minimum_down_time: f64,
-    pub startup_cost: f64,
-    pub shutdown_cost: f64,
-    /// Restrictions on changes between interval-average discharges, (m³/s)/hour.
-    pub flow_ramp: RampRates,
-    /// MW/hour, with minimum-power startup/shutdown allowances.
-    pub power_ramp: RampRates,
-}
-impl Default for UnitOperation {
-    fn default() -> Self {
-        Self {
-            history: crate::UnitHistory::default(),
-            minimum_up_time: 0.,
-            minimum_down_time: 0.,
-            startup_cost: 0.,
-            shutdown_cost: 0.,
-            flow_ramp: RampRates::default(),
-            power_ramp: RampRates::default(),
-        }
-    }
+    /// Cost of each start and stop.
+    pub startup_cost: crate::Series,
+    pub shutdown_cost: crate::Series,
 }
 
-/// Restrictions on a plant. It runs while any of its units runs, and its past
-/// flow and power are the sums over its units.
+/// Least times in one state for a plant. It runs while any of its units runs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlantOperation {
     pub minimum_up_time: f64,
     pub minimum_down_time: f64,
-    pub flow_ramp: RampRates,
-    pub power_ramp: RampRates,
 }
 impl PlantOperation {
     pub(crate) fn validate(&self, name: &str) -> Result<(), Error> {
         if ![self.minimum_up_time, self.minimum_down_time]
-            .into_iter()
-            .chain(self.flow_ramp.rates())
-            .chain(self.power_ramp.rates())
-            .all(|v| v.is_finite() && v >= 0.)
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.)
         {
             return Err(Error::Input(format!(
                 "{name}: invalid plant operating restrictions"
@@ -149,16 +115,9 @@ pub(crate) fn commitment_inequalities(
 impl UnitOperation {
     pub(crate) fn validate(&self, name: &str, start: f64) -> Result<(), Error> {
         self.history.validate(name, start)?;
-        if ![
-            self.minimum_up_time,
-            self.minimum_down_time,
-            self.startup_cost,
-            self.shutdown_cost,
-        ]
-        .into_iter()
-        .chain(self.flow_ramp.rates())
-        .chain(self.power_ramp.rates())
-        .all(|v| v.is_finite() && v >= 0.)
+        if ![self.minimum_up_time, self.minimum_down_time]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.)
         {
             return Err(Error::Input(format!(
                 "{name}: invalid unit operating restrictions"

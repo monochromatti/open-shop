@@ -11,7 +11,7 @@ fn reservoir(name: &str, head: f64, volume: f64, slope: f64) -> Reservoir {
             curvature: 0.,
         },
         water_value: 0.,
-        operation: Default::default(),
+        history: Default::default(),
     }
 }
 fn river(source: &str, target: &str, element: Option<Element>) -> River {
@@ -25,7 +25,7 @@ fn river(source: &str, target: &str, element: Option<Element>) -> River {
         capacity: 100.,
         transport: RiverTransport::Fixed { delay: 0. },
         allocation: 1.,
-        inflow: 0.,
+        inflow: 0.0.into(),
         water_value: 0.,
         history: Default::default(),
     }
@@ -61,14 +61,13 @@ fn solve(c: &ScheduleCase) -> Schedule {
     s
 }
 fn gate(c: &mut ScheduleCase, values: Vec<f64>) {
-    for attribute in [Attribute::GateMin, Attribute::GateMax] {
-        c.operations.push(OperationalSeries {
-            object: Object::River("Reach".into()),
-            attribute,
-            times: vec![0., 0.5],
-            values: values.clone(),
-        });
-    }
+    c.limits.push(
+        Limit::new("Gate", Quantity::opening("Reach")).equal(Series::steps(vec![0., 0.5], values)),
+    );
+}
+/// Every released cubic metre costs `price`.
+fn charge(river: &str, price: f64) -> Limit {
+    Limit::new(format!("{river} use"), Quantity::flow(river)).max(LimitValue::priced(0., price))
 }
 /// `Q = 2 √(H − 90)`: a short pipe with a constant loss factor.
 fn pipe(floor: f64) -> Element {
@@ -119,7 +118,7 @@ fn outlets_follow_levels_and_gate_schedules_without_losing_natural_inflow() {
             vec![reservoir("Lake", 105., 1e6, 1e-5)],
             river("Lake", "Sea", element),
         );
-        c.system.rivers[0].inflow = 3.;
+        c.system.rivers[0].inflow = 3.0.into();
         if gated {
             gate(&mut c, vec![0., 0.6]);
         }
@@ -157,12 +156,8 @@ fn a_sluice_gate_opens_as_far_as_the_required_release_needs() {
         river("Lake", "Sea", Some(sluice)),
     );
     c.system.reservoirs[0].water_value = 0.001;
-    c.operations.push(OperationalSeries {
-        object: Object::River("Reach".into()),
-        attribute: Attribute::MinRelease,
-        times: vec![0.],
-        values: vec![8.],
-    });
+    c.limits
+        .push(Limit::new("Least release", Quantity::flow("Reach")).min(8.));
     let options = SolveOptions {
         time_limit: 5.,
         ..Default::default()
@@ -217,9 +212,7 @@ fn a_cheap_outlet_opens_before_the_lake_spills() {
     let mut spillway = river("Lake", "Sea", Some(Element::rating(rating)));
     spillway.name = "Spillway".into();
     spillway.gate = Bounds::new(1., 1.);
-    spillway.operation.flow_cost = 1000.;
-    let mut bypass = river("Lake", "Sea", None);
-    bypass.operation.flow_cost = 10.;
+    let bypass = river("Lake", "Sea", None);
     let hours = 6;
     for volume in [1.8e6, 1.95e6] {
         // Level 100 m at 1.8 hm³, crest at 1.9 hm³, limit at 2 hm³.
@@ -227,6 +220,10 @@ fn a_cheap_outlet_opens_before_the_lake_spills() {
         lake.initial_storage = volume;
         let mut c = case(vec![lake], bypass.clone());
         c.system.rivers.push(spillway.clone());
+        c.limits = vec![
+            charge("Spillway", 1000. / 3600.),
+            charge("Reach", 10. / 3600.),
+        ];
         c.grid = (0..=hours).map(f64::from).collect();
         c.prices = vec![0.; hours as usize];
         c.inflows.insert("Lake".into(), vec![30.; hours as usize]);
@@ -260,9 +257,9 @@ fn the_bound_charges_for_spill_forced_by_the_level() {
     let rating = TableCurve::new(vec![80., 101., 102.], vec![0., 0., 60.]).unwrap();
     let mut spillway = river("Lake", "Sea", Some(Element::rating(rating)));
     spillway.gate = Bounds::new(1., 1.);
-    spillway.operation.flow_cost = 1000.;
     // Level 101.5 m at 1.95 hm³, crest at 1.9 hm³.
     let mut c = case(vec![reservoir("Lake", 101.5, 1.95e6, 1e-5)], spillway);
+    c.limits = vec![charge("Reach", 1000. / 3600.)];
     c.grid = vec![0., 1., 2.];
     let options = SolveOptions {
         time_limit: 5.,
@@ -346,13 +343,11 @@ fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
         river("Lake", "Sea", None),
     );
     c.system.reservoirs[0].water_value = 0.001;
-    c.system.rivers[0].inflow = 1.;
-    c.operations.push(OperationalSeries {
-        object: Object::River("Reach".into()),
-        attribute: Attribute::MinRelease,
-        times: vec![0., 0.5],
-        values: vec![2., 5.],
-    });
+    c.system.rivers[0].inflow = 1.0.into();
+    c.limits.push(
+        Limit::new("Least release", Quantity::flow("Reach"))
+            .min(Series::steps(vec![0., 0.5], vec![2., 5.])),
+    );
     let s = solve(&c);
     assert!((s.river_release[0][0] - 2.).abs() < 1e-5);
     assert!((s.river_release[0][1] - 5.).abs() < 1e-5);
@@ -383,28 +378,18 @@ fn priced_release_deficits_trade_missing_volume_against_stored_water() {
         river("Lake", "Sea", None),
     );
     c.system.reservoirs[0].water_value = 0.001;
-    c.system.rivers[0].inflow = 1.;
-    let object = Object::River("Reach".into());
-    c.operations.extend([
-        OperationalSeries {
-            object: object.clone(),
-            attribute: Attribute::MinRelease,
-            times: vec![0.],
-            values: vec![3.],
-        },
-        OperationalSeries {
-            object,
-            attribute: Attribute::ReleasePenalty,
-            times: vec![0., 0.5],
-            values: vec![0.0001, 0.002],
-        },
-    ]);
+    c.system.rivers[0].inflow = 1.0.into();
+    let least = |first: f64| {
+        let price = Series::steps(vec![0., 0.5], vec![first, 0.002]);
+        Limit::new("Least release", Quantity::flow("Reach")).min(LimitValue::priced(3., price))
+    };
+    c.limits.push(least(0.0001));
     let schedule = solve(&c);
     assert!((schedule.river_release[0][0] - 1.).abs() < 1e-5);
     assert!((schedule.river_release[0][1] - 3.).abs() < 1e-5);
-    assert!((schedule.release_shortfall_volume[0][0] - 3600.).abs() < 0.04);
-    assert!(schedule.release_shortfall_volume[0][1] < 0.04);
-    assert!((schedule.release_penalty_cost - 0.36).abs() < 1e-4);
+    assert!((schedule.limits[0].deviations[0] + 2.).abs() < 2e-5);
+    assert!(schedule.limits[0].deviations[1].abs() < 1e-5);
+    assert!((schedule.limits[0].cost - 0.36).abs() < 1e-4);
     let expected = -0.36 - 0.001 * 2. * (c.grid[2] - c.grid[1]) * 3600.;
     assert!((schedule.objective - expected).abs() < 1e-4);
     let (fine, error) = SchedulingProblem::new(&c)
@@ -412,8 +397,8 @@ fn priced_release_deficits_trade_missing_volume_against_stored_water() {
         .validate_replay(&schedule, &TimeAccuracy::default())
         .unwrap();
     assert!(fine.validation.feasible && error.converged());
-    assert!((fine.release_penalty_cost - schedule.release_penalty_cost).abs() < 1e-8);
-    c.operations[1].values[0] = -0.01;
+    assert!((fine.limits[0].cost - schedule.limits[0].cost).abs() < 1e-8);
+    c.limits[0] = least(-0.01);
     assert!(SchedulingProblem::new(&c).is_err());
 }
 
@@ -433,17 +418,15 @@ fn a_river_junction_release_minimum_is_an_interval_average() {
     lower.name = "Lower".into();
     lower.capacity = 10.;
     c.system.rivers.push(lower);
-    c.operations.push(OperationalSeries {
-        object: Object::River("Lower".into()),
-        attribute: Attribute::MinRelease,
-        times: vec![0., 1.],
-        values: vec![2., 0.],
-    });
+    c.limits.push(
+        Limit::new("Least release", Quantity::flow("Lower"))
+            .min(Series::steps(vec![0., 1.], vec![2., 0.])),
+    );
     let s = solve(&c);
     assert!((s.river_withdrawal[0][0] - 4.).abs() < 1e-5);
     assert!(s.river_withdrawal[0][1].abs() < 1e-5);
     assert!((s.river_release[1][0] - 2.).abs() < 1e-5);
-    c.operations[0].values[0] = 11.;
+    c.limits[0].min = Some(11.0.into());
     assert!(SchedulingProblem::new(&c).is_err());
 }
 
@@ -557,12 +540,8 @@ fn the_optimized_opening_follows_the_intermediate_rating() {
             river("Lake", "Sea", Some(rising_gate(middle))),
         );
         c.system.reservoirs[0].water_value = 0.001;
-        c.operations.push(OperationalSeries {
-            object: Object::River("Reach".into()),
-            attribute: Attribute::MinRelease,
-            times: vec![0.],
-            values: vec![15.],
-        });
+        c.limits
+            .push(Limit::new("Least release", Quantity::flow("Reach")).min(15.));
         let s = solve(&c);
         let (fine, error) = SchedulingProblem::new(&c)
             .unwrap()

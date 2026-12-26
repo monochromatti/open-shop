@@ -39,19 +39,9 @@ pub struct Schedule {
     /// Node by native pressure cell, mean head in metres.
     pub head: Vec<Vec<f64>>,
     pub commitment: Vec<Vec<bool>>,
-    /// Named flow requirement by control interval, m³/s.
-    pub observed_flow: Vec<Vec<f64>>,
-    /// Previously counted water plus integrated observations, m³, at vertices.
-    pub observed_volume: Vec<Vec<f64>>,
-    /// Minimal deviations from the declared operating targets, in physical units.
-    pub soft_slacks: Vec<crate::SoftSlack>,
-    /// Total target-deviation cost, already subtracted from the objective.
-    pub soft_penalty_cost: f64,
-    /// Missing release volume, m³, by river and original operating interval.
-    /// Only priced minimum releases are included here.
-    pub release_shortfall_volume: Vec<Vec<f64>>,
-    /// Shortfall cost subtracted from the objective.
-    pub release_penalty_cost: f64,
+    /// Outcome of each limit of the case, in input order. Limits that hold at
+    /// every moment, and those on states, report no windows.
+    pub limits: Vec<crate::LimitOutcome>,
     #[serde(default)]
     pub reserves: Option<crate::ReserveSchedule>,
     /// Absolute terminal income and active cuts, by input group.

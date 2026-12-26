@@ -35,7 +35,7 @@ upward (or downward) activation must be deliverable at once.
   The activated operating points must also respect discharge limits at the
   scheduled heads.
 - **Response.** The fastest response time among a plant's groups and the
-  unit and plant power ramps limit the total change that the reserved bands
+  rate limits on unit and plant power limit the total change that the reserved bands
   may demand.
 - **Energy.** A positive `activation_hours` requires per-unit energy
   budgets, which allocations across groups share.

@@ -2,7 +2,7 @@
 //! executable because linking the native solvers for each file is slow.
 
 mod flow_costs;
-mod flow_requirements;
+mod flow_limits;
 mod gate_interlocks;
 mod head_limits;
 mod hydraulics;
@@ -13,6 +13,8 @@ mod objective_bound;
 mod operating_series;
 mod parity_fixtures;
 mod passages;
+
+mod priced_limits;
 mod reserve_products;
 mod reserves;
 mod river_operation;
@@ -20,7 +22,6 @@ mod river_outlets;
 mod river_transport;
 mod river_wave;
 mod rolling;
-mod soft_constraints;
 mod solve_report;
 mod tailrace;
 mod terminal_values;

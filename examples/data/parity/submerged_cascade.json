@@ -53,10 +53,8 @@
   15.852
  ],
  "commitment": {},
- "operations": [],
- "soft_constraints": [],
+ "limits": [],
  "reserve_groups": [],
- "flow_requirements": [],
  "transport_substeps": 1,
  "system": {
   "reservoirs": [

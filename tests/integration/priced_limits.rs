@@ -11,7 +11,7 @@ fn case() -> ScheduleCase {
                     storage: Bounds::new(1e6, 4e6),
                     initial_storage: 3e6,
                     water_value: 0.,
-                    operation: Default::default(),
+                    history: Default::default(),
                     level: StorageCurve::Polynomial {
                         reference_volume: 0.,
                         elevation: 40.,
@@ -39,17 +39,10 @@ fn case() -> ScheduleCase {
         )
     }
 }
-fn lower(target: SoftTarget, value: f64, allowance: f64, cost: f64) -> SoftConstraint {
-    SoftConstraint {
-        name: "Target".into(),
-        target,
-        lower: Some(PenaltyLimit {
-            value,
-            allowance,
-            cost,
-        }),
-        upper: None,
-    }
+fn stored(minimum: LimitValue) -> Limit {
+    Limit::new("Target", Quantity::storage("Lake"))
+        .at(2.)
+        .min(minimum)
 }
 fn controls() -> Controls {
     Controls {
@@ -74,30 +67,23 @@ fn solve(case: &ScheduleCase) -> Schedule {
 #[test]
 fn storage_penalty_trades_revenue_against_water_without_relaxing_safety_bounds() {
     let mut c = case();
-    c.soft_constraints.push(lower(
-        SoftTarget::Storage {
-            reservoir: "Lake".into(),
-            time: 2.,
-        },
-        3e6,
-        2e5,
-        0.1,
-    ));
+    c.limits
+        .push(stored(LimitValue::priced(3e6, 0.1).within(2e5)));
     let expensive = solve(&c);
     assert!(expensive.validation.feasible, "{:?}", expensive.validation);
     for &q in &expensive.unit_flow[0] {
         assert!((q - 5.).abs() < 1e-4);
     }
-    assert!((expensive.soft_slacks[0].lower - 36000.).abs() < 1.);
-    assert!((expensive.soft_penalty_cost - 3600.).abs() < 0.1);
-    c.soft_constraints[0].lower.as_mut().unwrap().cost = 0.001;
+    assert!((expensive.limits[0].deviations[0] + 36000.).abs() < 1.);
+    assert!((expensive.limits[0].cost - 3600.).abs() < 0.1);
+    c.limits[0] = stored(LimitValue::priced(3e6, 0.001).within(2e5));
     let cheap = solve(&c);
     assert!(cheap.validation.feasible, "{:?}", cheap.validation);
     for &q in &cheap.unit_flow[0] {
         assert!((q - 20.).abs() < 1e-4);
     }
-    assert!((cheap.soft_slacks[0].lower - 144000.).abs() < 1.);
-    assert!((cheap.soft_penalty_cost - 144.).abs() < 0.01);
+    assert!((cheap.limits[0].deviations[0] + 144000.).abs() < 1.);
+    assert!((cheap.limits[0].cost - 144.).abs() < 0.01);
     assert!(cheap.objective > expensive.objective);
     assert!(cheap.storage[0].iter().all(|v| (1e6..=4e6).contains(v)));
 }
@@ -106,62 +92,42 @@ fn storage_penalty_trades_revenue_against_water_without_relaxing_safety_bounds()
 fn penalty_costs_affect_integer_proposals_and_nonlinear_revenue_consistently() {
     let mut c = case();
     c.commitment.clear();
-    c.soft_constraints.push(lower(
-        SoftTarget::Storage {
-            reservoir: "Lake".into(),
-            time: 2.,
-        },
-        3e6,
-        2e5,
-        0.1,
-    ));
+    c.limits
+        .push(stored(LimitValue::priced(3e6, 0.1).within(2e5)));
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.commitment[0].iter().all(|on| !on));
     assert!(s.objective.abs() < 1e-5);
-    assert!(s.soft_penalty_cost.abs() < 1e-5);
+    assert!(s.limits[0].cost.abs() < 1e-5);
 }
 
 #[test]
 fn discharge_and_power_penalties_use_duration_weighted_assessment_windows() {
     let mut c = case();
-    c.soft_constraints.push(lower(
-        SoftTarget::UnitDischarge {
-            unit: "Unit".into(),
-            start_time: 0.,
-            end_time: 2.,
-        },
-        14.,
-        2.,
-        0.01,
-    ));
-    c.soft_constraints.push(SoftConstraint {
-        name: "Plant power".into(),
-        target: SoftTarget::PlantPower {
-            plant: "Station".into(),
-            start_time: 0.,
-            end_time: 2.,
-        },
-        lower: Some(PenaltyLimit {
-            value: 10.,
-            allowance: 10.,
-            cost: 2.,
-        }),
-        upper: None,
-    });
+    c.limits.push(
+        Limit::new("Discharge", Quantity::flow("Unit"))
+            .between(0., 2.)
+            .min(LimitValue::priced(14., 0.01).within(2.)),
+    );
+    c.limits.push(
+        Limit::new("Plant power", Quantity::power("Station"))
+            .between(0., 2.)
+            .min(LimitValue::priced(10., 2.).within(10.)),
+    );
     let s = SchedulingProblem::new(&c)
         .unwrap()
         .reconstruct(&controls())
         .unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
-    assert!((s.soft_slacks[0].lower - 1.5).abs() < 1e-9);
-    assert!((s.soft_slacks[0].penalty_cost - 108.).abs() < 1e-8);
+    assert_eq!(s.limits[0].windows, vec![[0., 2.]]);
+    assert!((s.limits[0].values[0] - 12.5).abs() < 1e-9);
+    assert!((s.limits[0].deviations[0] + 1.5).abs() < 1e-9);
+    assert!((s.limits[0].cost - 108.).abs() < 1e-8);
     let mean_power = (0.5 * s.unit_power[0][0] + 1.5 * s.unit_power[0][1]) / 2.;
     let power_penalty = (10. - mean_power).max(0.) * 2. * 2.;
-    assert!((s.soft_slacks[1].penalty_cost - power_penalty).abs() < 1e-8);
-    assert!((s.soft_penalty_cost - 108. - power_penalty).abs() < 1e-8);
+    assert!((s.limits[1].cost - power_penalty).abs() < 1e-8);
     let gross = 100. * (0.5 * s.unit_power[0][0] + 1.5 * s.unit_power[0][1]);
-    assert!((s.objective - (gross - s.soft_penalty_cost)).abs() < 1e-8);
+    assert!((s.objective - (gross - 108. - power_penalty)).abs() < 1e-8);
 }
 
 #[test]
@@ -170,21 +136,19 @@ fn measured_level_targets_use_actual_storage_curve_and_bounded_deviations() {
     c.system.reservoirs[0].level = StorageCurve::Table(
         TableCurve::new(vec![1e6, 2e6, 3e6, 4e6], vec![60., 80., 100., 120.]).unwrap(),
     );
-    c.soft_constraints.push(lower(
-        SoftTarget::Level {
-            reservoir: "Lake".into(),
-            time: 2.,
-        },
-        100.,
-        5.,
-        10000.,
-    ));
+    let level = |minimum: LimitValue| {
+        Limit::new("Level", Quantity::level("Lake"))
+            .at(2.)
+            .min(minimum)
+    };
+    c.limits
+        .push(level(LimitValue::priced(100., 1e4).within(5.)));
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_flow[0][0] - 5.).abs() < 1e-4 && (s.unit_flow[0][1] - 5.).abs() < 1e-4);
-    assert!((s.soft_slacks[0].lower - 0.72).abs() < 1e-5);
-    assert!((s.soft_penalty_cost - 7200.).abs() < 0.1);
-    c.soft_constraints[0].lower.as_mut().unwrap().allowance = 0.5;
+    assert!((s.limits[0].deviations[0] + 0.72).abs() < 1e-5);
+    assert!((s.limits[0].cost - 7200.).abs() < 0.1);
+    c.limits[0] = level(LimitValue::priced(100., 1e4).within(0.5));
     let failed = SchedulingProblem::new(&c)
         .unwrap()
         .reconstruct(&s.controls().unwrap())
@@ -194,40 +158,29 @@ fn measured_level_targets_use_actual_storage_curve_and_bounded_deviations() {
 }
 
 #[test]
-fn upper_targets_and_inactive_assessments_report_only_minimal_physical_slacks() {
+fn upper_targets_cost_the_least_deviation_and_passed_times_are_ignored() {
     let mut c = case();
-    c.soft_constraints.push(SoftConstraint {
-        name: "Upper storage target".into(),
-        target: SoftTarget::Storage {
-            reservoir: "Lake".into(),
-            time: 0.,
-        },
-        lower: None,
-        upper: Some(PenaltyLimit {
-            value: 2.9e6,
-            allowance: 1e5,
-            cost: 0.01,
-        }),
-    });
-    c.soft_constraints.push(lower(
-        SoftTarget::Storage {
-            reservoir: "Lake".into(),
-            time: -1.,
-        },
-        4e6,
-        0.,
-        0.,
-    ));
+    let upper = |allowance: f64| {
+        Limit::new("Upper storage target", Quantity::storage("Lake"))
+            .at(0.)
+            .max(LimitValue::priced(2.9e6, 0.01).within(allowance))
+    };
+    c.limits.push(upper(1e5));
+    c.limits.push(
+        Limit::new("Passed", Quantity::storage("Lake"))
+            .at(-1.)
+            .min(4e6),
+    );
     let s = SchedulingProblem::new(&c)
         .unwrap()
         .reconstruct(&controls())
         .unwrap();
     assert!(s.validation.feasible);
-    assert!((s.soft_slacks[0].upper - 1e5).abs() < 1e-8);
-    assert!((s.soft_penalty_cost - 1000.).abs() < 1e-8);
-    assert_eq!(s.soft_slacks[1].lower, 0.);
-    assert_eq!(s.soft_slacks[1].penalty_cost, 0.);
-    c.soft_constraints[0].upper.as_mut().unwrap().allowance = 0.;
+    assert!((s.limits[0].deviations[0] - 1e5).abs() < 1e-8);
+    assert!((s.limits[0].cost - 1000.).abs() < 1e-8);
+    assert!(s.limits[1].windows.is_empty());
+    assert_eq!(s.limits[1].cost, 0.);
+    c.limits[0] = upper(0.);
     assert!(
         !SchedulingProblem::new(&c)
             .unwrap()
@@ -239,53 +192,45 @@ fn upper_targets_and_inactive_assessments_report_only_minimal_physical_slacks() 
 }
 
 #[test]
-fn invalid_targets_and_unpriced_deviations_are_rejected_before_optimization() {
-    let base = lower(
-        SoftTarget::Storage {
-            reservoir: "Lake".into(),
-            time: 2.,
-        },
-        3e6,
-        2e5,
-        0.1,
-    );
-    for change in 0..7 {
+fn invalid_limits_are_rejected_before_optimization() {
+    let priced = |price: f64| LimitValue::priced(3e6, price);
+    let storage = |name: &str, time: f64, minimum: LimitValue| {
+        Limit::new("Target", Quantity::storage(name))
+            .at(time)
+            .min(minimum)
+    };
+    let mut unpriced = LimitValue::from(3e6);
+    unpriced.allowance = Some(1.);
+    for limit in [
+        storage("Lake", 2., priced(0.)),
+        storage("Lake", 2., priced(f64::INFINITY)),
+        storage("Lake", 2., priced(0.1).within(-1.)),
+        storage("Lake", 2., unpriced),
+        storage("missing", 2., priced(0.1)),
+        // The time is not on the control grid.
+        storage("Lake", 1., priced(0.1)),
+        storage("Lake", 2., priced(0.1)).max(1.),
+        // The earlier power is unknown.
+        Limit::new("Power", Quantity::power("Unit"))
+            .between(-1., 0.5)
+            .min(1.),
+        // One interval cannot vary at a price at every moment.
+        Limit::new("Moment", Quantity::storage("Lake")).min(priced(0.1)),
+        Limit::new("Gate", Quantity::opening("Station")).min(0.5),
+        Limit::new("Rate", Quantity::storage("Lake"))
+            .measure(Measure::Rate)
+            .min(1.),
+    ] {
         let mut c = case();
-        let mut rule = base.clone();
-        match change {
-            0 => rule.lower.as_mut().unwrap().cost = 0.,
-            1 => rule.lower.as_mut().unwrap().allowance = -1.,
-            2 => {
-                rule.target = SoftTarget::Storage {
-                    reservoir: "missing".into(),
-                    time: 2.,
-                }
-            }
-            3 => {
-                rule.target = SoftTarget::Storage {
-                    reservoir: "Lake".into(),
-                    time: 1.,
-                }
-            }
-            4 => {
-                rule.target = SoftTarget::UnitPower {
-                    unit: "Unit".into(),
-                    start_time: -1.,
-                    end_time: 0.5,
-                }
-            }
-            5 => {
-                rule.upper = Some(PenaltyLimit {
-                    value: 1.,
-                    allowance: 0.,
-                    cost: 0.,
-                })
-            }
-            _ => rule.lower.as_mut().unwrap().cost = f64::INFINITY,
-        }
-        c.soft_constraints.push(rule);
-        assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+        c.limits.push(limit.clone());
+        assert!(
+            matches!(SchedulingProblem::new(&c), Err(Error::Input(_))),
+            "{limit:?}"
+        );
     }
+    let mut c = case();
+    c.limits = vec![storage("Lake", 2., 1e6.into()); 2];
+    assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
 }
 
 #[test]
@@ -295,16 +240,11 @@ fn aggregate_discharge_targets_sum_all_units_before_time_averaging() {
     second.name = "Second".into();
     c.system.units.push(second);
     c.commitment.insert("Second".into(), vec![true; 2]);
-    c.soft_constraints.push(lower(
-        SoftTarget::PlantDischarge {
-            plant: "Station".into(),
-            start_time: 0.,
-            end_time: 2.,
-        },
-        24.,
-        2.,
-        0.01,
-    ));
+    c.limits.push(
+        Limit::new("Discharge", Quantity::flow("Station"))
+            .between(0., 2.)
+            .min(LimitValue::priced(24., 0.01).within(2.)),
+    );
     let mut input = controls();
     input.commitment.push(vec![true; 2]);
     input.unit_flow.push(vec![10.; 2]);
@@ -313,32 +253,20 @@ fn aggregate_discharge_targets_sum_all_units_before_time_averaging() {
         .reconstruct(&input)
         .unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
-    assert!((s.soft_slacks[0].lower - 1.5).abs() < 1e-9);
-    assert!((s.soft_penalty_cost - 108.).abs() < 1e-8);
+    assert!((s.limits[0].deviations[0] + 1.5).abs() < 1e-9);
+    assert!((s.limits[0].cost - 108.).abs() < 1e-8);
 }
 
 #[test]
-fn zero_allowance_is_a_hard_target_and_large_allowance_cannot_relax_reservoir_safety() {
+fn an_unpriced_target_is_met_and_no_price_buys_storage_outside_the_reservoir() {
     let mut c = case();
-    c.soft_constraints.push(lower(
-        SoftTarget::Storage {
-            reservoir: "Lake".into(),
-            time: 2.,
-        },
-        2.94e6,
-        0.,
-        0.,
-    ));
+    c.limits.push(stored(2.94e6.into()));
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.storage[0][2] - 2.94e6).abs() < 0.1);
-    assert!(s.soft_slacks[0].lower < 0.1 && s.soft_penalty_cost == 0.);
+    assert!(s.limits[0].deviations[0] > -0.1 && s.limits[0].cost == 0.);
     c.system.reservoirs[0].storage.min = 2.98e6;
-    c.soft_constraints[0].lower = Some(PenaltyLimit {
-        value: 3e6,
-        allowance: 2e5,
-        cost: 0.001,
-    });
+    c.limits[0] = stored(LimitValue::priced(3e6, 0.001));
     let failed = SchedulingProblem::new(&c)
         .unwrap()
         .reconstruct(&s.controls().unwrap())
@@ -351,33 +279,21 @@ fn zero_allowance_is_a_hard_target_and_large_allowance_cannot_relax_reservoir_sa
 fn prepared_penalties_and_objective_match_the_physical_costs() {
     let mut c = case();
     c.system.reservoirs[0].water_value = 0.01;
-    c.system.units[0].operation.startup_cost = 17.;
-    c.soft_constraints.push(lower(
-        SoftTarget::UnitDischarge {
-            unit: "Unit".into(),
-            start_time: 0.,
-            end_time: 0.5,
-        },
-        8.,
-        3.,
-        0.2,
-    ));
+    c.system.units[0].operation.startup_cost = 17.0.into();
+    c.limits.push(
+        Limit::new("Discharge", Quantity::flow("Unit"))
+            .between(0., 0.5)
+            .min(LimitValue::priced(8., 0.2)),
+    );
     let problem = SchedulingProblem::new(&c).unwrap();
-    let settings = problem.penalty_settings();
-    let target = &settings.targets[0];
-    assert!(target.active);
-    assert_eq!(target.lower_origin, PenaltyOrigin::ExplicitPenalty);
-    assert_eq!(target.upper_origin, PenaltyOrigin::Absent);
-    assert_eq!(target.cost_factor, 1800.);
-
     let mut schedule = problem.reconstruct(&controls()).unwrap();
     assert!(schedule.validation.feasible);
     let original = schedule.objective;
     schedule.objective = -1.;
-    schedule.soft_penalty_cost = 0.;
+    schedule.limits[0].cost = 0.;
     let parts = problem.objective_components(&schedule).unwrap();
     assert_eq!(parts.unit_startup_cost, 17.);
-    assert!((parts.soft_penalty_cost - (8. - 5.) * 1800. * 0.2).abs() < 1e-8);
+    assert!((parts.limit_cost - (8. - 5.) * 1800. * 0.2).abs() < 1e-8);
     let inventory_change = -(5. * 1800. + 15. * 5400.);
     assert!((parts.reservoir_value - 0.01 * inventory_change).abs() < 1e-8);
     assert!((parts.total() - original).abs() < 1e-8);
@@ -402,32 +318,14 @@ fn objective_bound_accounts_for_unavoidable_storage_and_level_costs() {
     case.system.reservoirs[0].level = StorageCurve::Table(
         TableCurve::new(vec![1e6, 2.9e6, 3e6, 4e6], vec![60., 90., 100., 120.]).unwrap(),
     );
-    case.operations.push(OperationalSeries {
-        object: Object::Unit("Unit".into()),
-        attribute: Attribute::Discharge,
-        times: vec![0., 0.5],
-        values: vec![5., 15.],
-    });
-    case.soft_constraints.push(lower(
-        SoftTarget::Storage {
-            reservoir: "Lake".into(),
-            time: 2.,
-        },
-        3e6,
-        2e5,
-        0.001,
-    ));
-    let mut level = lower(
-        SoftTarget::Level {
-            reservoir: "Lake".into(),
-            time: 2.,
-        },
-        100.,
-        20.,
-        3.,
-    );
-    level.name = "Terminal level".into();
-    case.soft_constraints.push(level);
+    case.limits = vec![
+        Limit::new("Plan", Quantity::flow("Unit"))
+            .equal(Series::steps(vec![0., 0.5], vec![5., 15.])),
+        stored(LimitValue::priced(3e6, 0.001).within(2e5)),
+        Limit::new("Final level", Quantity::level("Lake"))
+            .at(2.)
+            .min(LimitValue::priced(100., 3.).within(20.)),
+    ];
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.reconstruct(&controls()).unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);

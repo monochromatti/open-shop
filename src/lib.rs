@@ -33,21 +33,17 @@ pub use model::{
     River, ScheduleCase, StorageCurve, Tunnel, Unit, UnitMode,
 };
 pub use numerics::curve::TableCurve;
-pub use operation::data::{Attribute, Object, OperationalSeries, ReservoirOperation};
-pub use operation::flow_requirements::{FlowRequirement, PeriodRamp, RollingRamp, VolumeWindow};
-pub use operation::gate_interlocks::{ClosureWait, TunnelInterlock};
+pub use operation::gate_interlocks::ClosureWait;
 pub use operation::history::{History, UnitHistory};
-pub use operation::level_windows::LevelWindow;
-pub use operation::soft_constraints::{
-    PenaltyLimit, PenaltyOrigin, PenaltySettings, ReleasePenalty, ReservePenalty, SoftConstraint,
-    SoftSlack, SoftTarget, TargetPenalty,
-};
-pub use operation::{PlantOperation, RampRates, UnitOperation};
+pub use operation::limit_equations::LimitOutcome;
+pub use operation::limits::{Limit, LimitValue, Measure, Quantity, When, Window};
+pub use operation::series::Series;
+pub use operation::{PlantOperation, UnitOperation};
 pub use optimization::bound::{BoundScope, BoundedSchedule, ObjectiveBound};
 pub use optimization::nlp::SolverStatus;
 pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};
 pub use river::history::{MinimumArrival, RiverReleaseHistory};
-pub use river::operation::{ArrivalPolicy, RiverOperation};
+pub use river::operation::RiverOperation;
 pub use river::transport::{DelayCurve, RiverTransport, TimeSide};
 pub use river::wave::RiverWave;
 pub use schedule::refinement::{TimeAccuracy, TimeIntegrationError};

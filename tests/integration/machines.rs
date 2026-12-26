@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 fn pumped_case() -> ScheduleCase {
     let reservoirs = vec![
         Reservoir {
-            operation: Default::default(),
+            history: Default::default(),
             name: "Upper".into(),
             storage: Bounds::new(1e6, 20e6),
             initial_storage: 5e6,
@@ -17,7 +17,7 @@ fn pumped_case() -> ScheduleCase {
             water_value: 0.018,
         },
         Reservoir {
-            operation: Default::default(),
+            history: Default::default(),
             name: "Lower".into(),
             storage: Bounds::new(1e6, 20e6),
             initial_storage: 15e6,
@@ -38,7 +38,7 @@ fn pumped_case() -> ScheduleCase {
         Bounds::new(200., 300.),
         Efficiency::constant(0.91),
     );
-    turbine.operation.startup_cost = 10.;
+    turbine.operation.startup_cost = 10.0.into();
     let mut pump = Unit::new(
         "Pump",
         "Pumping",
@@ -49,7 +49,7 @@ fn pumped_case() -> ScheduleCase {
     );
     pump.mode = UnitMode::Pump;
     pump.electrical_efficiency = 0.96.into();
-    pump.operation.startup_cost = 10.;
+    pump.operation.startup_cost = 10.0.into();
     ScheduleCase {
         commitment: BTreeMap::from([
             ("Turbine".into(), vec![false, false, true, true]),
@@ -209,8 +209,13 @@ fn plant_caps_apply_to_parallel_units_and_share_the_outlet_level() {
     case.grid = vec![0., 1.];
     case.prices = vec![100.];
     case.commitment.clear();
-    case.system.plants[0].flow_max = Some(25.);
-    case.system.plants[0].power_max = Some(55.);
+    let station = case.system.plants[0].name.clone();
+    case.limits = vec![
+        Limit::new("Station flow", Quantity::flow(&station)).max(25.),
+        Limit::new("Station power", Quantity::power(&station))
+            .always()
+            .max(55.),
+    ];
     case.system.plants[0].outlet = Some(Passage::new(vec![Element::measured_loss(
         TableCurve::new(vec![0., 40.], vec![0., 4.]).unwrap(),
     )]));
@@ -240,6 +245,15 @@ fn plant_caps_apply_to_parallel_units_and_share_the_outlet_level() {
     assert!(result.plant_power[0][0] < initial_power);
     assert!(result.plant_flow[0][0] <= 25. + 1e-6);
     assert!((result.unit_head[0][0] - result.unit_head[1][0]).abs() < 1e-8);
+    // A limit on the mean permits more power at the start of the interval.
+    case.limits[1].window = None;
+    let mean = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve(&SolveOptions::default())
+        .unwrap();
+    assert!(mean.validation.feasible, "{:?}", mean.validation);
+    assert!((mean.plant_power[0][0] - 55.).abs() < 1e-4);
+    assert!(mean.objective > result.objective);
 }
 #[test]
 fn invalid_modes_and_conflicting_prescribed_commitments_are_rejected() {
@@ -263,7 +277,7 @@ fn minimum_power_case(table: TableCurve) -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
-                operation: Default::default(),
+                history: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,

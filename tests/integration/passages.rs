@@ -35,7 +35,7 @@ fn lake(name: &str, elevation: f64, slope: f64) -> Reservoir {
             curvature: 0.,
         },
         water_value: 0.,
-        operation: Default::default(),
+        history: Default::default(),
     }
 }
 fn case(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> ScheduleCase {
@@ -49,14 +49,10 @@ fn case(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> ScheduleC
         vec![0.; hours],
     )
 }
-/// Permit any gate position, and reconstruct the given ones.
+/// Let the gate follow the given positions.
 fn replay(c: &mut ScheduleCase, openings: &[f64]) -> Schedule {
-    c.operations = vec![OperationalSeries {
-        object: Object::Tunnel("Link".into()),
-        attribute: Attribute::Opening,
-        times: c.grid[..openings.len()].to_vec(),
-        values: openings.to_vec(),
-    }];
+    let times = c.grid[..openings.len()].to_vec();
+    c.system.tunnels[0].opening = Series::steps(times, openings.to_vec());
     let others = c.system.tunnels.len() - 1;
     let controls = Controls {
         head_guess: None,
@@ -435,7 +431,7 @@ fn input_is_checked_and_survives_a_json_round_trip() {
     let through = |e: Vec<Element>| accepted(&|t| t.passage = Some(Passage::new(e.clone())));
     let gate = || Element::gate(FLOOR, section());
     let channel = || Section::channel(5.).unwrap();
-    assert!(accepted(&|t| t.opening = 0.3));
+    assert!(accepted(&|t| t.opening = 0.3.into()));
     assert!(!accepted(&|t| t.loss_factor = 1e-3));
     assert!(!through(vec![
         Element::gate_with_loss(vec![0., 1.], vec![1., 2.]).unwrap()
@@ -455,7 +451,7 @@ fn input_is_checked_and_survives_a_json_round_trip() {
     for (opening, valid) in [(0., true), (0.5, false), (1., true)] {
         let set = accepted(&|t| {
             t.passage = Some(plain.clone());
-            t.opening = opening;
+            t.opening = opening.into();
         });
         assert_eq!(set, valid);
     }
@@ -659,7 +655,7 @@ fn dispatch_passes_through_dry_filling_and_reversing_passages() {
     let dry = c(98., 95., 1e-7, [0., 5.]);
     let mut shut = dry.clone();
     shut.system.tunnels[0].continuous_opening = None;
-    shut.system.tunnels[0].opening = 0.;
+    shut.system.tunnels[0].opening = 0.0.into();
     let shut = refine(&shut, 0., 15.).objective;
     for income in incomes(&dry, [false; 2]) {
         close(income, shut, 1e-8);
@@ -876,7 +872,7 @@ fn inflow_values_follow_the_water_through_a_passage() {
     let fixed = |level: f64, opening: f64| {
         let mut c = valued_station(gated(), level, level - 2.);
         c.system.tunnels[0].continuous_opening = None;
-        c.system.tunnels[0].opening = opening;
+        c.system.tunnels[0].opening = opening.into();
         c
     };
     check_inflow_values(&fixed(103., 0.3));
@@ -913,7 +909,7 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
         capacity: 20.,
         transport: RiverTransport::Fixed { delay: 0.5 },
         allocation: 1.,
-        inflow: 0.,
+        inflow: 0.0.into(),
         water_value: 0.,
         gate: Bounds::new(0., 1.),
         history: Default::default(),

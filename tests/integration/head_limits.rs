@@ -25,7 +25,7 @@ fn case() -> ScheduleCase {
                         curvature: 0.,
                     },
                     water_value: 0.,
-                    operation: Default::default(),
+                    history: Default::default(),
                 }],
                 boundaries: vec![Boundary {
                     name: "Sea".into(),
@@ -40,6 +40,9 @@ fn case() -> ScheduleCase {
         )
     }
 }
+fn gross_head() -> Limit {
+    Limit::new("Gross head", Quantity::head("Lake", "Sea"))
+}
 fn solve(c: &ScheduleCase) -> Schedule {
     SchedulingProblem::new(c)
         .unwrap()
@@ -52,7 +55,7 @@ fn solve(c: &ScheduleCase) -> Schedule {
 #[test]
 fn running_gross_head_uses_surface_levels_before_machine_losses() {
     let mut c = case();
-    c.system.units[0].gross_head_min = Some(118.);
+    c.limits.push(gross_head().min(118.).while_running("Unit"));
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_flow[0][0] - 100. / 9.).abs() < 1e-4);
@@ -68,29 +71,33 @@ fn startup_head_uses_the_actual_starting_surface_instead_of_the_interval_mean() 
                 TableCurve::new(vec![0., 5e5, 1e6], vec![90., 140., 190.]).unwrap(),
             );
         }
-        c.system.units[0].startup_gross_head_min = Some(120.);
+        c.limits.push(gross_head().min(120.).when_starting("Unit"));
         let s = solve(&c);
         assert!(s.validation.feasible, "{:?}", s.validation);
         assert!(s.unit_flow[0][0] > 19.99);
         assert!(s.head[0][0] - s.head[1][0] < 120.);
-        c.system.units[0].startup_gross_head_min = Some(120.1);
+        c.limits[0].min = Some(120.1.into());
         assert!(!solve(&c).validation.feasible);
     }
 }
 #[test]
-fn explicit_gross_head_references_can_differ_from_machine_endpoints() {
+fn a_head_limit_may_refer_to_other_levels_than_those_of_the_machine() {
     let mut c = case();
     c.system.boundaries.push(Boundary {
         name: "UpperGauge".into(),
         head: 150.,
     });
-    c.system.plants[0].gross_head_source = Some("UpperGauge".into());
-    c.system.units[0].gross_head_min = Some(129.);
-    c.system.units[0].gross_head_max = Some(131.);
+    let limit = |from: &str| {
+        Limit::new("Gauge", Quantity::head(from, "Sea"))
+            .min(129.)
+            .max(131.)
+            .while_running("Unit")
+    };
+    c.limits.push(limit("UpperGauge"));
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.unit_flow[0][0] > 19.99);
-    c.system.plants[0].gross_head_source = Some("Unknown".into());
+    c.limits[0] = limit("Unknown");
     assert!(SchedulingProblem::new(&c).is_err());
 }
 #[test]
@@ -131,12 +138,11 @@ fn changing_gross_head_limits_control_commitment() {
     c.commitment.clear();
     c.grid = vec![0., 1., 2.];
     c.prices = vec![100.; 2];
-    c.operations.push(OperationalSeries {
-        object: Object::Unit("Unit".into()),
-        attribute: Attribute::GrossHeadMin,
-        times: vec![0., 1.],
-        values: vec![121., 100.],
-    });
+    c.limits.push(
+        gross_head()
+            .min(Series::steps(vec![0., 1.], vec![121., 100.]))
+            .while_running("Unit"),
+    );
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert_eq!(s.commitment[0], vec![false, true]);
@@ -205,12 +211,8 @@ fn efficiency_bounds_exclude_nonphysical_extrapolated_points_without_rejecting_t
         )
         .unwrap(),
     );
-    c.operations.push(OperationalSeries {
-        object: Object::Unit("Unit".into()),
-        attribute: Attribute::Discharge,
-        times: vec![0.],
-        values: vec![5.],
-    });
+    let plan = |flow: f64| Limit::new("Plan", Quantity::flow("Unit")).equal(flow);
+    c.limits.push(plan(5.));
     // The prescribed operating point is outside the physical efficiency
     // range. Test the restriction without a time-limited infeasible NLP.
     let problem = SchedulingProblem::new(&c).unwrap();
@@ -225,7 +227,7 @@ fn efficiency_bounds_exclude_nonphysical_extrapolated_points_without_rejecting_t
         })
         .unwrap();
     assert!(!invalid.validation.feasible);
-    c.operations[0].values[0] = 10.;
+    c.limits[0] = plan(10.);
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_power[0][0] - 15.696).abs() < 1e-4);

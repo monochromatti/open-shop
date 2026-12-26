@@ -1,9 +1,9 @@
 //! Reserve allocation rows and the nonlinear station response equations.
 
-use super::{ReserveCapacity, response_allowance};
+use super::{Output, ReserveCapacity, response_allowance};
 use crate::PreparedProblem;
 use crate::numerics::accuracy::EQUATION;
-use crate::{Attribute, Error, Object};
+use crate::{Error, operation::limits::Part};
 use oximo::{expr::VarId, prelude::*};
 
 pub(crate) type CapacityIds = [Vec<Vec<Vec<VarId>>>; 2];
@@ -152,9 +152,6 @@ pub(crate) fn constrain_power<'a>(
         let Some(hours) = problem.data.reserves.response_hours[p] else {
             continue;
         };
-        let plant = &case.system.plants[p];
-        let object = Object::Plant(plant.name.clone());
-        let rates = [Attribute::PowerRampUp, Attribute::PowerRampDown];
         let mesh = problem.layout.plant(p);
         for (t, &j) in mesh.interval.iter().enumerate() {
             let time = mesh.grid[t] + mesh.dt[t] / 2.;
@@ -184,10 +181,9 @@ pub(crate) fn constrain_power<'a>(
                     constraint!(model, activated / scale >= on[g][j] * (minimum / scale));
                     constraint!(model, activated / scale <= on[g][j] * (maximum / scale));
                     if let Some(max) = response_allowance(
-                        case,
-                        &Object::Unit(unit.name.clone()),
-                        &unit.operation.power_ramp,
-                        rates,
+                        &problem.data.operating,
+                        Part::Unit(g),
+                        Output::Power,
                         time,
                         hours,
                         d,
@@ -208,10 +204,9 @@ pub(crate) fn constrain_power<'a>(
                 );
                 constraint!(model, total / scale <= limits.power.max / scale);
                 if let Some(max) = response_allowance(
-                    case,
-                    &object,
-                    &plant.operation.power_ramp,
-                    rates,
+                    &problem.data.operating,
+                    Part::Plant(p),
+                    Output::Power,
                     time,
                     hours,
                     d,
@@ -289,12 +284,9 @@ pub(crate) fn constrain_hydraulics<'a>(
         .iter()
         .map(|&g| Arc::new(s.units[g].clone()))
         .collect();
-    let rates = [Attribute::FlowRampUp, Attribute::FlowRampDown];
     let mut offset = 0;
     for &(p, hours) in &plants {
         let mesh = layout.plant(p);
-        let plant = &s.plants[p];
-        let station = Object::Plant(plant.name.clone());
         let members = &problem.data.topology.plant_units[p];
         let (source, target) = problem.data.topology.unit_nodes[members[0]];
         for (t, &j) in mesh.interval.iter().enumerate() {
@@ -367,10 +359,9 @@ pub(crate) fn constrain_hydraulics<'a>(
                         constraint!(model, q * h >= 0.);
                     }
                     if let Some(max) = response_allowance(
-                        case,
-                        &Object::Unit(unit.name.clone()),
-                        &unit.operation.flow_ramp,
-                        rates,
+                        &problem.data.operating,
+                        Part::Unit(g),
+                        Output::Flow,
                         time,
                         hours,
                         d,
@@ -400,10 +391,9 @@ pub(crate) fn constrain_hydraulics<'a>(
                 );
                 constraint!(model, total / scale <= limits.flow.max / scale);
                 if let Some(max) = response_allowance(
-                    case,
-                    &station,
-                    &plant.operation.flow_ramp,
-                    rates,
+                    &problem.data.operating,
+                    Part::Plant(p),
+                    Output::Flow,
                     time,
                     hours,
                     d,

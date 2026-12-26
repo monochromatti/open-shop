@@ -1,7 +1,8 @@
 //! Continue a scheduling horizon from independently reconstructed history.
 
 use crate::numerics::accuracy::PHYSICAL;
-use crate::{Error, History, PreparedProblem, Schedule, ScheduleCase, SoftTarget};
+use crate::operation::limits::{Limit, Measure, Quantity, Window};
+use crate::{Error, History, PreparedProblem, Schedule, ScheduleCase};
 
 impl PreparedProblem<'_> {
     /// Continue from an interior operating boundary, using the supplied controls
@@ -9,8 +10,9 @@ impl PreparedProblem<'_> {
     /// prefix becomes storage, release, flow, unit and gate history.
     /// Times remain absolute.
     ///
-    /// The source controls must reconstruct a feasible schedule. An arrival
-    /// averaging window or priced target cannot straddle the restart boundary.
+    /// The source controls must reconstruct a feasible schedule. A period that
+    /// began before the restart keeps its limits and prices, and the executed
+    /// part counts through the histories. Periods that have ended are dropped.
     /// The new objective measures changes in water value from the restart state.
     pub fn restart_case(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
         let next = self.remaining_case(schedule, time)?;
@@ -70,11 +72,7 @@ impl PreparedProblem<'_> {
         let columns = problem.routing.physical_columns(&physical);
         let storage_paths = if problem.routing.has_dispersion
             || next.system.reservoirs.iter().any(|r| {
-                !r.operation.history.is_empty()
-                    || r.operation
-                        .level_windows
-                        .iter()
-                        .any(|w| w.start_time < time && w.end_time > time)
+                !r.history.is_empty() || next.limits.iter().any(|l| crosses(l, &r.name, time))
             }) {
             Some(
                 problem
@@ -110,10 +108,12 @@ impl PreparedProblem<'_> {
                 )));
             }
             reservoir.initial_storage = bounded;
-            let windows = &mut reservoir.operation.level_windows;
-            windows.retain(|w| w.end_time > time);
-            let history = &mut reservoir.operation.history;
-            if windows.iter().any(|w| w.start_time < time) || !history.is_empty() {
+            let crossed = next
+                .limits
+                .iter()
+                .any(|l| crosses(l, &reservoir.name, time));
+            let history = &mut reservoir.history;
+            if crossed || !history.is_empty() {
                 let known = history.last().unwrap_or(physical.storage[r][0]);
                 let (mut times, mut storage) = (vec![original.grid[0]], vec![known]);
                 for &(end, volume) in &storage_paths.as_ref().unwrap()[r].vertices {
@@ -169,7 +169,7 @@ impl PreparedProblem<'_> {
         for (e, tunnel) in next.system.tunnels.iter_mut().enumerate() {
             if tunnel.opening_history.is_empty() {
                 let before = original.grid[0] - original.previous_hours();
-                let opening = tunnel.opening;
+                let opening = tunnel.opening.values()[0];
                 tunnel
                     .opening_history
                     .hold(before, original.grid[0], opening);
@@ -179,84 +179,41 @@ impl PreparedProblem<'_> {
             }
         }
         for (r, river) in next.system.rivers.iter_mut().enumerate() {
-            let op = &mut river.operation;
-            if matches!(op.arrival_policy, crate::ArrivalPolicy::Pointwise) {
-                op.arrival_window_grid.clear();
-            } else if !op.arrival_window_grid.is_empty() {
-                let edge = op
-                    .arrival_window_grid
-                    .iter()
-                    .position(|&x| x == time)
-                    .ok_or_else(|| {
-                        Error::Input(format!(
-                            "restart crosses an arrival window for {}",
-                            river.name
-                        ))
-                    })?;
-                op.arrival_window_grid.drain(..edge);
-            }
             problem
                 .routing
                 .record_release_history(r, time, &columns, river)?;
         }
 
-        for (i, rule) in next.flow_requirements.iter_mut().enumerate() {
-            if rule.min_volume.is_some() || rule.max_volume.is_some() {
-                rule.initial_volume = physical.observed_volume[i][edge];
-            }
-            rule.volume_windows.retain(|w| w.end_time > time);
-            if !rule.history.is_empty()
-                || !rule.volume_windows.is_empty()
-                || !rule.rolling_ramps.is_empty()
-                || !rule.period_ramps.is_empty()
-            {
-                for (w, &flow) in executed().zip(&physical.observed_flow[i]) {
-                    rule.history.hold(w[0], w[1], flow);
+        for (limit, recorded) in next.limits.iter_mut().zip(&problem.limits.recorded) {
+            for piece in recorded.iter().flatten() {
+                let [from, to] = piece.window;
+                if to <= time {
+                    limit.history.hold(from, to, piece.mean.value(&columns));
                 }
             }
         }
-        for rule in &next.soft_constraints {
-            let (a, b) = assessment_window(&rule.target);
-            if a < time && time < b {
-                return Err(Error::Input(format!(
-                    "restart crosses priced target window {}",
-                    rule.name
-                )));
+        next.limits.retain_mut(|limit| match &mut limit.window {
+            Some(Window::At(assessed)) => *assessed > time,
+            Some(Window::Periods(times)) => {
+                // A change compares a period with the one before it.
+                let earlier = usize::from(
+                    limit.measure == Measure::Change
+                        && matches!(limit.quantity, Quantity::Flow { .. } | Quantity::Power(_)),
+                );
+                let ended = times[1..].iter().take_while(|t| **t <= time).count();
+                times.drain(..ended.saturating_sub(earlier).min(times.len() - 1));
+                times.last().is_some_and(|end| *end > time)
             }
-        }
-        next.soft_constraints
-            .retain(|rule| assessment_window(&rule.target).1 > time);
+            _ => true,
+        });
         Ok(next)
     }
 }
 
-fn assessment_window(target: &SoftTarget) -> (f64, f64) {
-    match target {
-        SoftTarget::Storage { time, .. } | SoftTarget::Level { time, .. } => (*time, *time),
-        SoftTarget::UnitPower {
-            start_time,
-            end_time,
-            ..
-        }
-        | SoftTarget::PlantPower {
-            start_time,
-            end_time,
-            ..
-        }
-        | SoftTarget::UnitDischarge {
-            start_time,
-            end_time,
-            ..
-        }
-        | SoftTarget::PlantDischarge {
-            start_time,
-            end_time,
-            ..
-        }
-        | SoftTarget::ObservedFlow {
-            start_time,
-            end_time,
-            ..
-        } => (*start_time, *end_time),
-    }
+/// Whether the limit observes the range of this level across `time`.
+fn crosses(limit: &Limit, reservoir: &str, time: f64) -> bool {
+    limit.measure == Measure::Range
+        && matches!(&limit.quantity, Quantity::Level(name) if name == reservoir)
+        && matches!(&limit.window, Some(Window::Periods(times))
+            if times.windows(2).any(|w| w[0] < time && time < w[1]))
 }

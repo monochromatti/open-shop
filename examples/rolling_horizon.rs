@@ -1,8 +1,6 @@
 //! Compare cold and warm replanning after executing a feasible schedule prefix.
 
-use openshop::{
-    Attribute, Object, OperationalSeries, Schedule, ScheduleCase, SchedulingProblem, SolveOptions,
-};
+use openshop::{Limit, Quantity, Schedule, ScheduleCase, SchedulingProblem, SolveOptions};
 use serde_json::json;
 use std::{fs::File, time::Instant};
 
@@ -44,18 +42,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && !case.commitment.contains_key(&unit.name)
                 })
                 .ok_or("expected a generating unit without prescribed commitment")?;
-            let object = Object::Unit(case.system.units[g].name.clone());
-            problem.update(|forecast| {
-                forecast.operations.retain(|series| {
-                    series.object != object || series.attribute != Attribute::Maintenance
-                });
-                forecast.operations.push(OperationalSeries {
-                    object,
-                    attribute: Attribute::Maintenance,
-                    times: vec![time],
-                    values: vec![1.],
-                });
-            })?;
+            let outage = Limit::new("Outage", Quantity::running(&case.system.units[g].name));
+            problem.update(|forecast| forecast.limits.push(outage.max(0.)))?;
         }
         "restriction" => {
             let reservoir = &problem.case().system.reservoirs[0];
@@ -65,18 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .position(|&t| t == time)
                 .ok_or("missing restart vertex")?;
             let ceiling = schedule.storage[0][index].max(*schedule.storage[0].last().unwrap());
-            let object = Object::Reservoir(reservoir.name.clone());
-            problem.update(|forecast| {
-                forecast.operations.retain(|series| {
-                    series.object != object || series.attribute != Attribute::StorageMax
-                });
-                forecast.operations.push(OperationalSeries {
-                    object,
-                    attribute: Attribute::StorageMax,
-                    times: vec![time],
-                    values: vec![ceiling],
-                });
-            })?;
+            let limit = Limit::new("Ceiling", Quantity::storage(&reservoir.name)).max(ceiling);
+            problem.update(|forecast| forecast.limits.push(limit))?;
         }
         _ => return Err("expected forecast, outage or restriction".into()),
     }

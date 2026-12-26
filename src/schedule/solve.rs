@@ -297,7 +297,7 @@ impl PreparedProblem<'_> {
     /// by commitment or forced intervals, single-position gates, and no river
     /// operating states.
     fn prescribed_controls(&self) -> Option<DiscreteControls> {
-        if !self.observations.domains.is_empty() {
+        if !self.limits.rivers.is_empty() {
             return None;
         }
         let case = self.case();

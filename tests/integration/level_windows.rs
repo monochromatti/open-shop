@@ -16,7 +16,7 @@ fn case() -> ScheduleCase {
                         curvature: 0.,
                     },
                     water_value: 0.,
-                    operation: Default::default(),
+                    history: Default::default(),
                 }],
                 boundaries: vec![Boundary {
                     name: "Sea".into(),
@@ -38,6 +38,12 @@ fn case() -> ScheduleCase {
         )
     }
 }
+fn range(start: f64, end: f64, most: f64) -> Limit {
+    Limit::new("Level range", Quantity::level("Lake"))
+        .measure(Measure::Range)
+        .between(start, end)
+        .max(most)
+}
 fn solve(c: &ScheduleCase) -> Schedule {
     SchedulingProblem::new(c)
         .unwrap()
@@ -56,14 +62,7 @@ fn level_ranges_constrain_polynomial_and_tabulated_surfaces() {
                 TableCurve::new(vec![0., 5e5, 1e6], vec![50., 100., 150.]).unwrap(),
             );
         }
-        c.system.reservoirs[0]
-            .operation
-            .level_windows
-            .push(LevelWindow {
-                start_time: 0.,
-                end_time: 3.,
-                max_change: 3.,
-            });
+        c.limits.push(range(0., 3., 3.));
         let s = solve(&c);
         assert!(s.validation.feasible, "{:?}", s.validation);
         assert!((s.storage[0][2] - 470000.).abs() < 0.1);
@@ -74,14 +73,7 @@ fn level_ranges_constrain_polynomial_and_tabulated_surfaces() {
 fn a_zero_level_range_keeps_inflow_and_discharge_balanced() {
     let mut c = case();
     c.inflows.insert("Lake".into(), vec![4., 0.]);
-    c.system.reservoirs[0]
-        .operation
-        .level_windows
-        .push(LevelWindow {
-            start_time: 0.,
-            end_time: 1.,
-            max_change: 0.,
-        });
+    c.limits.push(range(0., 1., 0.));
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_flow[0][0] - 4.).abs() < 1e-5);
@@ -90,30 +82,18 @@ fn a_zero_level_range_keeps_inflow_and_discharge_balanced() {
 #[test]
 fn level_window_history_interpolates_storage_at_the_window_start() {
     let mut c = case();
-    let op = &mut c.system.reservoirs[0].operation;
-    op.history = History::line(vec![-1., 0.], &[520000., 500000.]);
-    op.level_windows.push(LevelWindow {
-        start_time: -0.5,
-        end_time: 1.,
-        max_change: 2.,
-    });
+    c.system.reservoirs[0].history = History::line(vec![-1., 0.], &[520000., 500000.]);
+    c.limits.push(range(-0.5, 1., 2.));
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_flow[0][0] - 25. / 9.).abs() < 1e-4);
-    c.system.reservoirs[0].operation.level_windows[0].max_change = 0.5;
+    c.limits[0] = range(-0.5, 1., 0.5);
     assert!(SchedulingProblem::new(&c).is_err());
 }
 #[test]
 fn a_level_window_extending_past_the_horizon_constrains_its_known_prefix() {
     let mut c = case();
-    c.system.reservoirs[0]
-        .operation
-        .level_windows
-        .push(LevelWindow {
-            start_time: 0.,
-            end_time: 10.,
-            max_change: 2.,
-        });
+    c.limits.push(range(0., 10., 2.));
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.storage[0][2] - 480000.).abs() < 0.1);
@@ -133,18 +113,10 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
         slope: 0.01,
         curvature: 0.,
     };
-    r.operation.level_windows.push(LevelWindow {
-        start_time: 0.,
-        end_time: 1.,
-        max_change: 7.,
-    });
+    c.limits.push(range(0., 1., 7.));
     c.system.units[0].flow = Bounds::new(0.1, 1.);
-    c.operations.push(OperationalSeries {
-        object: Object::Unit("Unit".into()),
-        attribute: Attribute::Discharge,
-        times: vec![0.],
-        values: vec![0.3],
-    });
+    c.limits
+        .push(Limit::new("Plan", Quantity::flow("Unit")).equal(0.3));
     c.system.rivers.push(River {
         passage: None,
         operation: Default::default(),
@@ -154,7 +126,7 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
         capacity: 2.,
         transport: RiverTransport::Fixed { delay: 0.5 },
         allocation: 1.,
-        inflow: 0.1,
+        inflow: 0.1.into(),
         water_value: 0.,
         gate: Bounds::new(0., 1.),
         history: openshop::History::steps(vec![-0.5, -0.25, 0.], vec![1., 0.]),
@@ -162,21 +134,14 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.storage[0][0] - s.storage[0][1]).abs() < 1e-4);
-    c.system.reservoirs[0].operation.level_windows[0].max_change = 6.;
+    c.limits[0] = range(0., 1., 6.);
     assert!(!solve(&c).validation.feasible);
 }
 #[test]
 fn level_windows_require_complete_history_and_represented_endpoints() {
     let mut c = case();
-    c.system.reservoirs[0]
-        .operation
-        .level_windows
-        .push(LevelWindow {
-            start_time: -1.,
-            end_time: 1.,
-            max_change: 3.,
-        });
+    c.limits.push(range(-1., 1., 3.));
     assert!(SchedulingProblem::new(&c).is_err());
-    c.system.reservoirs[0].operation.level_windows[0].start_time = 0.25;
+    c.limits[0] = range(0.25, 1., 3.);
     assert!(SchedulingProblem::new(&c).is_err());
 }

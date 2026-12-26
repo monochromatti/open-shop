@@ -217,8 +217,10 @@ pub struct Reservoir {
     pub name: String,
     pub storage: Bounds,
     pub initial_storage: f64,
-    #[serde(default)]
-    pub operation: crate::ReservoirOperation,
+    /// Stored water before the start, m³, which ends at the initial storage.
+    /// Limits on the range of the level in earlier hours need it.
+    #[serde(default, skip_serializing_if = "History::is_empty")]
+    pub history: History,
     pub level: StorageCurve,
     /// Terminal marginal value, in currency/m³.
     #[serde(default)]
@@ -253,8 +255,9 @@ pub struct Tunnel {
     #[serde(default)]
     pub discharge_river: Option<String>,
     /// Gate position in `[0, 1]`. Without a passage the loss factor is
-    /// `loss_factor / opening`.
-    pub opening: f64,
+    /// `loss_factor / opening`. A tunnel without adjustable positions can
+    /// follow a given course.
+    pub opening: crate::Series,
     #[serde(default)]
     pub gate_positions: Vec<f64>,
     /// Continuously adjustable open range `[min, max]` with `min > 0`, chosen
@@ -262,7 +265,8 @@ pub struct Tunnel {
     /// may then list only `0`, which permits exact closure.
     #[serde(default)]
     pub continuous_opening: Option<Bounds>,
-    /// Gate opening before the start. If empty, the gate stood at `opening`.
+    /// Gate opening before the start. If empty, the gate stood at the first
+    /// value of `opening`.
     #[serde(default, skip_serializing_if = "History::is_empty")]
     pub opening_history: History,
     #[serde(default)]
@@ -276,7 +280,9 @@ pub struct Tunnel {
 impl Tunnel {
     /// Opening just before the start.
     pub(crate) fn previous_opening(&self) -> f64 {
-        self.opening_history.last().unwrap_or(self.opening)
+        self.opening_history
+            .last()
+            .unwrap_or_else(|| self.opening.values()[0])
     }
 
     pub fn new(
@@ -292,7 +298,7 @@ impl Tunnel {
             target: target.into(),
             capacity,
             loss_factor,
-            opening: 1.,
+            opening: 1.0.into(),
             gate_positions: vec![],
             continuous_opening: None,
             opening_history: History::default(),
@@ -420,7 +426,7 @@ impl UnitMode {
     }
 }
 
-/// Common intake, outlet and operating restrictions for units at one station.
+/// Common intake and outlet of the units at one station.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plant {
@@ -429,24 +435,11 @@ pub struct Plant {
     pub target: String,
     #[serde(default)]
     pub discharge_river: Option<String>,
-    #[serde(default)]
-    pub flow_min: f64,
-    #[serde(default)]
-    pub flow_max: Option<f64>,
-    #[serde(default)]
-    pub power_min: f64,
-    #[serde(default)]
-    pub power_max: Option<f64>,
     /// What the water of all units passes together on its way from the turbines
     /// or pumps to the target, such as a tailrace or a sill. Without it the
     /// machines meet the level of the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outlet: Option<crate::Passage>,
-    /// Reservoir/boundary references before hydraulic losses; defaults to plant endpoints.
-    #[serde(default)]
-    pub gross_head_source: Option<String>,
-    #[serde(default)]
-    pub gross_head_target: Option<String>,
     #[serde(default)]
     pub operation: crate::PlantOperation,
 }
@@ -461,13 +454,7 @@ impl Plant {
             source: source.into(),
             target: target.into(),
             discharge_river: None,
-            flow_min: 0.,
-            flow_max: None,
-            power_min: 0.,
-            power_max: None,
             outlet: None,
-            gross_head_source: None,
-            gross_head_target: None,
             operation: Default::default(),
         }
     }
@@ -493,12 +480,6 @@ pub struct Unit {
     pub efficiency: Efficiency,
     #[serde(default)]
     pub minimum_efficiency: f64,
-    #[serde(default)]
-    pub gross_head_min: Option<f64>,
-    #[serde(default)]
-    pub gross_head_max: Option<f64>,
-    #[serde(default)]
-    pub startup_gross_head_min: Option<f64>,
     #[serde(default)]
     pub pump_characteristic: Option<crate::PumpCharacteristic>,
     /// Efficiency of the generator or motor.
@@ -529,9 +510,6 @@ impl Unit {
             head,
             efficiency,
             minimum_efficiency: 0.,
-            gross_head_min: None,
-            gross_head_max: None,
-            startup_gross_head_min: None,
             pump_characteristic: None,
             electrical_efficiency: Default::default(),
             loss_factor: 0.,
@@ -605,7 +583,7 @@ pub struct HydroSystem {
     #[serde(default)]
     pub tunnels: Vec<Tunnel>,
     #[serde(default)]
-    pub tunnel_interlocks: Vec<crate::TunnelInterlock>,
+    pub closure_waits: Vec<crate::ClosureWait>,
     #[serde(default)]
     pub rivers: Vec<River>,
 }
@@ -636,9 +614,9 @@ pub struct River {
     pub transport: crate::RiverTransport,
     #[serde(default = "one")]
     pub allocation: f64,
-    /// Natural inflow entering the top of this reach, after allocation.
+    /// Natural inflow entering the top of this reach, after allocation, m³/s.
     #[serde(default)]
-    pub inflow: f64,
+    pub inflow: crate::Series,
     /// Terminal inventory value, currency/m³.
     #[serde(default)]
     pub water_value: f64,
@@ -664,17 +642,14 @@ pub struct ScheduleCase {
     pub terminal_values: Vec<crate::TerminalValueGroup>,
     #[serde(default)]
     pub reserve_groups: Vec<crate::ReserveGroup>,
+    /// Restrictions on operation, and prices of what exceeds them.
     #[serde(default)]
-    pub soft_constraints: Vec<crate::SoftConstraint>,
-    #[serde(default)]
-    pub flow_requirements: Vec<crate::FlowRequirement>,
+    pub limits: Vec<crate::Limit>,
     /// Initial subdivisions per operating interval where a flow-dependent
     /// reach needs held release rates. The solver refines this projection
     /// independently of the hydraulic grid.
     #[serde(default = "default_transport_substeps")]
     pub transport_substeps: usize,
-    #[serde(default)]
-    pub operations: Vec<crate::OperationalSeries>,
     pub system: HydroSystem,
     /// Control-interval boundaries, hours. Durations may differ.
     pub grid: Vec<f64>,
@@ -710,16 +685,14 @@ impl ScheduleCase {
             terminal_values: vec![],
             inflows: BTreeMap::new(),
             commitment: BTreeMap::new(),
-            operations: vec![],
             transport_substeps: 1,
-            flow_requirements: vec![],
-            soft_constraints: vec![],
+            limits: vec![],
             reserve_groups: vec![],
         }
     }
     /// Add operating boundaries within the same horizon. Prices, inflows and
     /// prescribed unit states retain their values on each original interval.
-    /// Absolute operating times and existing river averaging windows are kept.
+    /// Absolute operating times and the averaging windows of arrivals are kept.
     /// The refined grid permits free controls to change at its new boundaries.
     pub fn with_grid(&self, grid: Vec<f64>) -> Result<Self, Error> {
         let mesh = crate::numerics::time_grid::TimeDiscretization::new(&self.grid, &grid)?;
@@ -731,14 +704,17 @@ impl ScheduleCase {
         for on in case.commitment.values_mut() {
             *on = mesh.hold_row(on)?;
         }
-        for river in &mut case.system.rivers {
-            let operation = &mut river.operation;
-            if matches!(
-                operation.arrival_policy,
-                crate::ArrivalPolicy::IntervalAverage
-            ) && operation.arrival_window_grid.is_empty()
+        // Mean arrivals keep the windows that they were assessed in.
+        for limit in &mut case.limits {
+            let arrives = matches!(
+                &limit.quantity,
+                crate::Quantity::Flow { arriving, .. } if !arriving.is_empty()
+            );
+            if arrives
+                && limit.measure == crate::Measure::Value
+                && *limit.observed() == crate::Window::Intervals
             {
-                operation.arrival_window_grid.clone_from(&self.grid);
+                limit.window = Some(crate::Window::Periods(self.grid.clone()));
             }
         }
         case.previous_interval_hours = Some(self.previous_hours());

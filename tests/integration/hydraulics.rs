@@ -9,7 +9,7 @@ fn pressure_loop() -> ScheduleCase {
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
                 water_value: 0.,
-                operation: Default::default(),
+                history: Default::default(),
                 level: StorageCurve::Polynomial {
                     reference_volume: 0.,
                     elevation: 100.,
@@ -1101,9 +1101,7 @@ fn ideal_intake() -> ScheduleCase {
         slope: 0.,
         curvature: 0.,
     };
-    let mut meter = FlowRequirement::new("Meter");
-    meter.tunnels = vec!["Link".into()];
-    c.flow_requirements = vec![meter];
+    c.limits = vec![Limit::new("Meter", Quantity::flow("Link"))];
     c
 }
 
@@ -1118,7 +1116,7 @@ fn an_ideal_link_keeps_distinct_nodes_equal_heads_and_its_flow_cap() {
         assert!((s.head[1][t] - 100.).abs() < 1e-7, "{:?}", s.head);
         assert!((s.tunnel_flow[0][t] - 15.).abs() < 1e-6);
         assert!((s.unit_flow[0][t] - 15.).abs() < 1e-6);
-        assert!((s.observed_flow[0][t] - 15.).abs() < 1e-6);
+        assert!((s.limits[0].values[t] - 15.).abs() < 1e-6);
         assert!((s.unit_power[0][t] - 0.00981 * 15. * 100. * 0.9).abs() < 1e-6);
     }
     let (fine, error) = problem
@@ -1176,7 +1174,7 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
         capacity: 20.,
         transport: RiverTransport::Fixed { delay: 0. },
         allocation: 1.,
-        inflow: 0.,
+        inflow: 0.0.into(),
         water_value: 0.,
         history: Default::default(),
     });
