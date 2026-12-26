@@ -27,7 +27,10 @@
 //!   narrowest opening  σ r(R_max) ≤  M (1 − w)      the greatest loss
 //! ```
 //!
-//! where `M` exceeds the residual of a position that carries no water. The
+//! where `M` exceeds the residual of a position that carries no water. A mean
+//! flow can keep within the capacity `C` when the flow at an end of the step does
+//! not. A gate with a choice needs `|D| ≤ R_max C²` at both ends, where `D` follows
+//! from the volumes there. The
 //! changes of the heads are
 //!
 //! ```text
@@ -142,6 +145,8 @@ pub(super) struct LocalLaws<'p> {
     heads: &'p [Vec<Bounds>],
     /// Mean volume by reservoir and hydraulic step.
     volume: Vec<Vec<LinearTerms<'static>>>,
+    /// Volume by reservoir and end of a hydraulic step.
+    vertex: Vec<Vec<LinearTerms<'static>>>,
     passages: Vec<Passage>,
     machines: Vec<Machine>,
     /// Limits of storage within the steps.
@@ -237,6 +242,13 @@ impl<'p> LocalLaws<'p> {
         let volume = (0..problem.case().system.reservoirs.len())
             .map(|r| (0..problem.mesh.dt.len()).map(mean(r)).collect())
             .collect::<Option<_>>()?;
+        let ends = |(r, lake): (usize, &crate::Reservoir)| {
+            let Bounds { min, max } = lake.storage;
+            let volume = |share: &Expr<'_>| terms(*share * (max - min) + min);
+            network.storage[r].iter().map(volume).collect()
+        };
+        let lakes = problem.case().system.reservoirs.iter().enumerate();
+        let vertex = lakes.map(ends).collect::<Option<_>>()?;
         let passage = |tunnel: usize, t: usize, branch: &Branch<'_>| {
             let interval = problem.mesh.interval[t];
             let first = problem.mesh.cells[interval].start == t;
@@ -308,6 +320,7 @@ impl<'p> LocalLaws<'p> {
             problem,
             heads,
             volume,
+            vertex,
             passages,
             columns: model.resolved_variables().len(),
         })
@@ -335,6 +348,9 @@ impl<'p> LocalLaws<'p> {
                 }
                 rows.push(row);
             }
+            if let Some(w) = passage.chosen {
+                rows.extend(self.capacity_at_ends(passage, w, &head));
+            }
             if let Some(range) = passage.adjustable {
                 throttled.push(Throttled {
                     tunnel: passage.tunnel,
@@ -342,7 +358,7 @@ impl<'p> LocalLaws<'p> {
                     chosen: passage.chosen,
                     range,
                     flow: passage.flow.clone(),
-                    drive: self.drive(passage, widest, &head),
+                    drive: self.drive(passage, widest, &head, &self.volume, passage.t),
                 });
             }
         }
@@ -392,7 +408,8 @@ impl<'p> LocalLaws<'p> {
             let mut largest = 0.;
             for (n, sign) in [(a, 1.), (b, -1.)] {
                 let (h, reachable) = (head[n][t], self.heads[t][n]);
-                self.add_head_change(&mut change, -sign * by_head, n, t, h);
+                let volume = self.volume.get(n).map(|v| &v[t]);
+                self.add_head_change(&mut change, -sign * by_head, n, t, h, volume);
                 largest += by_head * (reachable.max - h).abs().max((h - reachable.min).abs());
             }
             change.add_change(1., &machine.power, 0.);
@@ -406,7 +423,7 @@ impl<'p> LocalLaws<'p> {
 
     /// `r(R) = 0` as a row, with `σ` and `M`.
     fn residual(&self, passage: &Passage, resistance: f64, head: &[Vec<f64>]) -> (Row, f64, f64) {
-        let drive = self.drive(passage, resistance, head);
+        let drive = self.drive(passage, resistance, head, &self.volume, passage.t);
         let flow = flow_at(resistance, drive.reference);
         let slope = mean_slope(resistance, flow, passage.reach);
         let mut row = drive.change;
@@ -415,9 +432,48 @@ impl<'p> LocalLaws<'p> {
         (row, drive.reference.signum(), most)
     }
 
-    /// The driving head near the heads `h°`. An inlet weir makes it depend on
-    /// the resistance.
-    fn drive(&self, passage: &Passage, resistance: f64, head: &[Vec<f64>]) -> Drive {
+    /// The capacity `C` at both ends of a step,
+    ///
+    /// ```text
+    ///   σ (D − D°) ≤ R_max C² − |D°| + M (1 − w)
+    /// ```
+    ///
+    /// for tunnels between lakes and boundaries. Junctions have no head there.
+    fn capacity_at_ends(&self, passage: &Passage, w: VarId, head: &[Vec<f64>]) -> Vec<Row> {
+        let (e, t) = (passage.tunnel, passage.t);
+        let system = &self.problem.case().system;
+        let (a, b) = self.problem.data.topology.tunnel_nodes[e];
+        let lakes = system.reservoirs.len();
+        let junctions = lakes..lakes + system.junctions.len();
+        if junctions.contains(&a) || junctions.contains(&b) {
+            return Vec::new();
+        }
+        let interval = self.problem.mesh.interval[t];
+        let capacity = self.problem.data.operating.tunnels[e][interval].capacity;
+        let most = passage.resistance.max * capacity * capacity;
+        let limit = |end: usize| {
+            let drive = self.drive(passage, passage.resistance.max, head, &self.vertex, end);
+            let sign = drive.reference.signum();
+            let mut row = drive.change.at_most(sign);
+            let room = most - drive.reference.abs();
+            let free = drive.largest - room.min(0.);
+            row.terms.push((w.index(), free));
+            row.upper += room + free;
+            row
+        };
+        vec![limit(t), limit(t + 1)]
+    }
+
+    /// The driving head near the heads `h°`, with each lake `n` at `volume[n][at]`.
+    /// An inlet weir makes it depend on the resistance.
+    fn drive(
+        &self,
+        passage: &Passage,
+        resistance: f64,
+        head: &[Vec<f64>],
+        volume: &[Vec<LinearTerms<'static>>],
+        at: usize,
+    ) -> Drive {
         let (e, t) = (passage.tunnel, passage.t);
         let tunnel = &self.problem.case().system.tunnels[e];
         let (a, b) = self.problem.data.topology.tunnel_nodes[e];
@@ -432,7 +488,8 @@ impl<'p> LocalLaws<'p> {
         };
         for (n, slope) in [(a, slopes[0]), (b, slopes[1])] {
             let (h, range) = (head[n][t], self.heads[t][n]);
-            self.add_head_change(&mut drive.change, slope, n, t, h);
+            let volume = volume.get(n).map(|v| &v[at]);
+            self.add_head_change(&mut drive.change, slope, n, t, h, volume);
             drive.largest += slope.abs() * (range.max - h).abs().max((h - range.min).abs());
         }
         drive
@@ -453,13 +510,22 @@ impl<'p> LocalLaws<'p> {
             .collect()
     }
 
-    /// Add `factor (h − h°)` for node `n` in step `t`.
-    fn add_head_change(&self, row: &mut Row, factor: f64, n: usize, t: usize, h: f64) {
+    /// Add `factor (h − h°)` for node `n` in step `t`, a lake at `volume`.
+    fn add_head_change(
+        &self,
+        row: &mut Row,
+        factor: f64,
+        n: usize,
+        t: usize,
+        h: f64,
+        volume: Option<&LinearTerms<'static>>,
+    ) {
         let system = &self.problem.case().system;
         let (lakes, junctions) = (system.reservoirs.len(), system.junctions.len());
-        if let Some(lake) = system.reservoirs.get(n) {
-            let (volume, slope) = tangent(&lake.level, h, lake.storage);
-            row.add_change(factor * slope, &self.volume[n][t], volume);
+        if let Some(volume) = volume {
+            let lake = &system.reservoirs[n];
+            let (reference, slope) = tangent(&lake.level, h, lake.storage);
+            row.add_change(factor * slope, volume, reference);
         } else if n < lakes + junctions {
             let column = self.columns + t * junctions + (n - lakes);
             row.terms.push((column, factor));

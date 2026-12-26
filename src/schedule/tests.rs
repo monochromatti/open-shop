@@ -2302,18 +2302,71 @@ fn expired_bounded_search_does_not_restart_the_clock_for_a_saved_plan() {
     );
 }
 
+/// A polynomial lake for a JSON case.
+fn lake_json(
+    name: &str,
+    [elevation, slope]: [f64; 2],
+    max: f64,
+    initial: f64,
+    water_value: f64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": name, "initial_storage": initial, "water_value": water_value,
+        "storage": {"min": 0., "max": max},
+        "level": {"kind": "polynomial", "reference_volume": 0.,
+            "elevation": elevation, "slope": slope, "curvature": 0.},
+    })
+}
+
+/// A pond joins a lake through a gated tunnel, and the lake and another one
+/// supply two units. The gate must stay closed in the first interval.
+fn assert_the_gate_stays_closed(
+    lakes: [serde_json::Value; 3],
+    friction: [f64; 2],
+    mut link: serde_json::Value,
+    units: [serde_json::Value; 2],
+    prices: [f64; 3],
+    inflow: [f64; 3],
+) {
+    link["name"] = "Link".into();
+    link["source"] = "Pond".into();
+    link["target"] = "Lake".into();
+    link["opening"] = 1.0.into();
+    link["gate_positions"] = serde_json::json!([0., 1.]);
+    let supply = |source: &str, loss_factor: f64| {
+        serde_json::json!({"name": source, "source": source, "target": "Intake",
+            "capacity": 60., "loss_factor": loss_factor, "opening": 1.})
+    };
+    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+        "grid": [0., 1., 2., 3.],
+        "prices": prices,
+        "inflows": {"Lake": inflow},
+        "system": {
+            "reservoirs": lakes,
+            "junctions": [{"name": "Intake", "head": {"min": 0., "max": 300.}}],
+            "boundaries": [{"name": "Sea", "head": 0.}],
+            "tunnels": [supply("Lake", friction[0]), supply("Side", friction[1]), link],
+            "plants": [{"name": "Plant", "source": "Intake", "target": "Sea"}],
+            "units": units,
+        },
+    }))
+    .unwrap();
+    let options = SolveOptions {
+        time_limit: 2.,
+        ..Default::default()
+    };
+    let result = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve_with_gap(&options, 1.5)
+        .unwrap();
+    assert!(result.schedule.validation.feasible);
+    assert!(result.schedule.tunnel_flow[2][0].abs() < 1e-6);
+}
+
 #[test]
 fn a_gate_stays_closed_while_its_tunnel_would_exceed_its_capacity() {
     // Opening the gate would let the pond at 87 m drive 38 m³/s to the mouth at
     // 62.9 m, through a tunnel that may carry 22.4 m³/s.
-    let lake = |name, elevation, slope, max, initial, water_value| {
-        serde_json::json!({
-            "name": name, "initial_storage": initial, "water_value": water_value,
-            "storage": {"min": 0., "max": max},
-            "level": {"kind": "polynomial", "reference_volume": 0.,
-                "elevation": elevation, "slope": slope, "curvature": 0.},
-        })
-    };
     let unit = |name, flow, best_flow, flow_curvature, power, startup_cost, on| {
         serde_json::json!({
             "name": name, "plant": "Plant", "loss_factor": 0.,
@@ -2325,46 +2378,54 @@ fn a_gate_stays_closed_while_its_tunnel_would_exceed_its_capacity() {
             "operation": {"startup_cost": startup_cost, "initial_on": on},
         })
     };
-    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
-        "grid": [0., 1., 2., 3.],
-        "prices": [50., 50., 50.],
-        "inflows": {"Lake": [11.2, 13.6, 9.15]},
-        "system": {
-            "reservoirs": [
-                lake("Lake", 60., 1.86e-4, 2.16e5, 3.86e4, 0.00947),
-                lake("Side", 68.5, 5.74e-5, 1.54e5, 1.09e5, 0.00511),
-                lake("Pond", 59., 1.4e-4, 2.79e5, 2e5, 0.00981),
-            ],
-            "junctions": [{"name": "Intake", "head": {"min": 0., "max": 300.}}],
-            "boundaries": [{"name": "Sea", "head": 4.83}],
-            "tunnels": [
-                {"name": "T1", "source": "Lake", "target": "Intake",
-                    "capacity": 60., "loss_factor": 0.00847, "opening": 1.},
-                {"name": "T2", "source": "Side", "target": "Intake",
-                    "capacity": 60., "loss_factor": 0.0146, "opening": 1.},
-                {"name": "T3", "source": "Pond", "target": "Lake",
-                    "capacity": 22.4, "loss_factor": 0.0134, "opening": 1.,
-                    "gate_positions": [0., 1.],
-                    "target_mouth": {"elevation": 62.9, "weir_coefficient": 18.2}},
-            ],
-            "plants": [{"name": "Plant", "source": "Intake", "target": "Sea"}],
-            "units": [
-                unit("U0", 13.7, 13.1, 2.18e-4, 27., 183., false),
-                unit("U1", 9.14, 7.03, 3.26e-3, 28.6, 153., true),
-            ],
-        },
-    }))
-    .unwrap();
-    let options = SolveOptions {
-        time_limit: 2.,
-        ..Default::default()
+    assert_the_gate_stays_closed(
+        [
+            lake_json("Lake", [60., 1.86e-4], 2.16e5, 3.86e4, 0.00947),
+            lake_json("Side", [68.5, 5.74e-5], 1.54e5, 1.09e5, 0.00511),
+            lake_json("Pond", [59., 1.4e-4], 2.79e5, 2e5, 0.00981),
+        ],
+        [0.00847, 0.0146],
+        serde_json::json!({"capacity": 22.4, "loss_factor": 0.0134,
+            "target_mouth": {"elevation": 62.9, "weir_coefficient": 18.2}}),
+        [
+            unit("U0", 13.7, 13.1, 2.18e-4, 27., 183., false),
+            unit("U1", 9.14, 7.03, 3.26e-3, 28.6, 153., true),
+        ],
+        [50.; 3],
+        [11.2, 13.6, 9.15],
+    );
+}
+
+#[test]
+fn a_gate_stays_closed_if_only_the_mean_flow_keeps_within_the_capacity() {
+    // The pond starts 18 m above the lake, which drives 32 m³/s through a tunnel
+    // that may carry 28.9 m³/s. It would fall fast enough for an hourly mean
+    // within that limit.
+    let unit = |name: &str| {
+        serde_json::json!({
+            "name": name, "plant": "Plant", "loss_factor": 0.00149,
+            "flow": {"min": 3.37, "max": 8.87},
+            "power": {"min": 0., "max": 21.5},
+            "head": {"min": 5., "max": 300.},
+            "efficiency": {"kind": "quadratic", "peak": 0.92, "best_flow": 8.85,
+                "flow_curvature": 1.33e-3, "best_head": 0., "head_curvature": 0.},
+            "operation": {"startup_cost": 41.5, "initial_on": true},
+        })
     };
-    let result = SchedulingProblem::new(&case)
-        .unwrap()
-        .solve_with_gap(&options, 1.)
-        .unwrap();
-    assert!(result.schedule.validation.feasible);
-    assert!(result.schedule.tunnel_flow[2][0].abs() < 1e-6);
+    assert_the_gate_stays_closed(
+        [
+            lake_json("Lake", [60., 7.16e-5], 2.71e5, 1.04e5, 0.00778),
+            lake_json("Side", [60.4, 7.01e-5], 1.34e5, 6.98e4, 0.00853),
+            lake_json("Pond", [65.7, 1.79e-4], 1.98e5, 1.12e5, 0.00136),
+        ],
+        [0.0157, 0.00328],
+        serde_json::json!({"capacity": 28.9, "loss_factor": 0.0174,
+            "source_mouth": {"elevation": 69.1, "weir_coefficient": 18.6},
+            "target_mouth": {"elevation": 59.1, "weir_coefficient": 4.47}}),
+        [unit("U0"), unit("U1")],
+        [6.15, 33.8, 20.7],
+        [8.64, 6.67, 1.25],
+    );
 }
 
 #[test]
