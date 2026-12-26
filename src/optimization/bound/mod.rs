@@ -38,6 +38,7 @@ mod hydraulics;
 mod linearized;
 mod master;
 mod model;
+mod mouths;
 mod program;
 mod ranges;
 mod relaxation;
