@@ -36,7 +36,6 @@
         }
       }
     ],
-    "junctions": [{"name": "Intake", "head": {"min": 350.0, "max": 550.0}}],
     "boundaries": [{"name": "Tailwater", "head": 350.0}, {"name": "Sea", "head": 20.0}],
     "tunnels": [
       {

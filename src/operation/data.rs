@@ -10,7 +10,11 @@ use super::{
         intersect, possible, resolve,
     },
 };
-use crate::{Bounds, Error, ScheduleCase, model::Topology, operation::points::OperatingRanges};
+use crate::{
+    Bounds, Error, ScheduleCase,
+    model::{Topology, junctions::head_ranges},
+    operation::points::OperatingRanges,
+};
 use std::{borrow::Cow, sync::Arc};
 
 /// Flow and power of a unit or plant in one operating interval, as the limits
@@ -97,23 +101,6 @@ impl TunnelPosition {
     }
 }
 
-/// The highest head that either of two nodes may have.
-fn highest_head(case: &ScheduleCase, (a, b): (usize, usize)) -> f64 {
-    let system = &case.system;
-    let lakes = system.reservoirs.iter();
-    let highest: Vec<f64> = lakes
-        .map(|r| r.level.trial_level(r.storage.max))
-        .chain(system.junctions.iter().map(|j| j.head.max))
-        .chain(
-            system
-                .boundaries
-                .iter()
-                .map(|b| case.over_horizon(&b.head).max),
-        )
-        .collect();
-    highest[a].max(highest[b])
-}
-
 /// The loss law of an adjustable gate, to find its opening.
 #[derive(Clone)]
 pub(crate) struct GateLaw {
@@ -197,6 +184,8 @@ pub(crate) struct OperatingData {
     pub prices: Vec<f64>,
     /// Water level of each boundary in each interval, m.
     pub boundaries: Vec<Vec<f64>>,
+    /// Head that each junction may have at every moment of each interval, m.
+    pub junctions: Vec<Vec<Bounds>>,
     pub heads: Vec<HeadLimit>,
     pub units: Vec<Vec<OutputInterval>>,
     pub machine_domains: Vec<crate::hydraulics::head_limits::MachineDomain>,
@@ -715,6 +704,22 @@ impl OperatingData {
             });
         }
 
+        // Heads by interval, then by node.
+        let head = (grid[..nt].iter())
+            .map(|&time| {
+                head_ranges(case, topology, |node| {
+                    let level = |m: &Measured| matches!(m, Measured::Level(n) if *n == node);
+                    Narrowing::new(&limits, Measure::Value, level).range(time)
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let junctions = (0..topology.junctions.len())
+            .map(|j| {
+                head.iter()
+                    .map(|h| h[system.reservoirs.len() + j])
+                    .collect()
+            })
+            .collect();
         let heads = limits
             .iter()
             .filter_map(|l| match l.measured {
@@ -744,6 +749,7 @@ impl OperatingData {
             let opening = |m: &Measured| matches!(m, Measured::Opening(tunnel) if *tunnel == e);
             let gate = Narrowing::new(&limits, Measure::Value, opening);
             let invalid = |message: &str| Error::Input(format!("{}: {message}", tunnel.name));
+            let (source, target) = topology.tunnel_nodes[e];
             if tunnel.gate.is_none() && !gate.is_empty() {
                 return Err(invalid("a limit on the opening needs a gate"));
             }
@@ -752,7 +758,7 @@ impl OperatingData {
                 None => vec![Bounds::new(1., 1.)],
             };
             let mut intervals = Vec::new();
-            for &time in &grid[..nt] {
+            for (&time, head) in grid.iter().zip(&head) {
                 let flow = flow_at_all_times(Part::Tunnel(e), time);
                 let mut admitted = gate.range(time);
                 if let Some(opening) = gate.prescribed(time)? {
@@ -790,7 +796,12 @@ impl OperatingData {
                 if let Some(law) = &topology.passages[e] {
                     // A passage has no resistance of its own. State the least
                     // over all levels; near its sill it has no greatest.
-                    let highest = highest_head(case, topology.tunnel_nodes[e]);
+                    let highest = head[source].max.max(head[target].max);
+                    if let Some(rated) = tunnel.passage.rated_levels().filter(|_| law.falls())
+                        && !(rated.contains(head[source].min) && rated.contains(highest))
+                    {
+                        return Err(invalid("every rating must cover the levels of the source"));
+                    }
                     for position in &mut positions {
                         position.open = law.conducts(position.opening);
                         if position.open {
@@ -845,6 +856,7 @@ impl OperatingData {
             limits,
             prices,
             boundaries,
+            junctions,
             heads,
             units,
             plants,

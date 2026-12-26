@@ -312,7 +312,7 @@ impl<'m> Variables<'m> {
             .map(|e| layout.tunnel(e).dt.len())
             .collect();
         variable!(m,qt_flat[k in 0..nqt.iter().sum::<usize>()]);
-        let nhj: Vec<_> = (0..s.junctions.len())
+        let nhj: Vec<_> = (0..problem.data.topology.junctions.len())
             .map(|j| layout.node(nr + j).dt.len())
             .collect();
         variable!(m,hj_flat[k in 0..nhj.iter().sum::<usize>()]);
@@ -737,18 +737,15 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let s = &problem.case().system;
         let topology = &problem.data.topology;
         let nr = s.reservoirs.len();
-        for (j, junction) in s.junctions.iter().enumerate() {
+        for (j, ranges) in problem.data.operating.junctions.iter().enumerate() {
             let node = nr + j;
             let mesh = problem.layout.node(node);
             for t in 0..mesh.dt.len() {
-                let head = self.x.junction_head[j][t];
-                m.set_bounds(head, junction.head.min, junction.head.max)?;
-                let guess = self
-                    .start
-                    .map_or((junction.head.min + junction.head.max) / 2., |p| {
-                        p.head[node][t]
-                    });
-                m.set_initial(head, guess.clamp(junction.head.min, junction.head.max))?;
+                let (head, range) = (self.x.junction_head[j][t], ranges[mesh.interval[t]]);
+                m.set_bounds(head, range.min, range.max)?;
+                let middle = (range.min + range.max) / 2.;
+                let guess = self.start.map_or(middle, |p| p.head[node][t]);
+                m.set_initial(head, guess.clamp(range.min, range.max))?;
                 let mut net = zero;
                 for &(g, sign) in &topology.incidence[node] {
                     net = net + self.unit_flow_at(g, mesh.grid[t]) * (sign * scale.unit[g]);
@@ -854,7 +851,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 .iter()
                 .map(|row| row.iter().map(|&h| Expr::from(h)).collect()),
         );
-        let first_boundary = s.reservoirs.len() + s.junctions.len();
+        let first_boundary = s.reservoirs.len() + problem.data.topology.junctions.len();
         head.extend(
             (self.problem.data.operating.boundaries.iter().enumerate()).map(|(i, heads)| {
                 let cells = &layout.node(first_boundary + i).interval;
@@ -1254,7 +1251,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     weight: sign,
                 });
             } else {
-                let heads = &self.problem.data.operating.boundaries[node - nr - s.junctions.len()];
+                let heads = &self.problem.data.operating.boundaries
+                    [node - nr - self.problem.data.topology.junctions.len()];
                 equation.linear.constant += sign * heads[j];
             }
         }

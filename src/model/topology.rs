@@ -6,6 +6,8 @@ use crate::hydraulics::passage::PreparedPassage;
 use std::collections::HashMap;
 
 pub(crate) struct Topology {
+    /// Names of the points between tunnels and plants.
+    pub junctions: Vec<String>,
     pub unit_nodes: Vec<(usize, usize)>,
     pub unit_plants: Vec<usize>,
     pub plant_units: Vec<Vec<usize>>,
@@ -57,16 +59,17 @@ impl ScheduleCase {
         if s.reservoirs.is_empty() {
             return Err(Error::Input("at least one reservoir required".into()));
         }
+        let junctions = s.junctions();
         let mut nodes = HashMap::new();
         for name in s
             .reservoirs
             .iter()
-            .map(|r| &r.name)
-            .chain(s.junctions.iter().map(|j| &j.name))
-            .chain(s.boundaries.iter().map(|b| &b.name))
+            .map(|r| r.name.as_str())
+            .chain(junctions.iter().copied())
+            .chain(s.boundaries.iter().map(|b| b.name.as_str()))
         {
             let i = nodes.len();
-            if name.is_empty() || nodes.insert(name.as_str(), i).is_some() {
+            if name.is_empty() || nodes.insert(name, i).is_some() {
                 return Err(Error::Input(
                     "node names must be nonempty and unique".into(),
                 ));
@@ -86,8 +89,12 @@ impl ScheduleCase {
                 )));
             }
         }
-        for j in &s.junctions {
-            j.head.validate(&j.name)?;
+        for name in &junctions {
+            if s.ends().filter(|end| end == name).count() < 2 {
+                return Err(Error::Input(format!(
+                    "{name}: neither a reservoir, a boundary nor a junction, because only one tunnel or plant ends here"
+                )));
+            }
         }
         let mut plant_names = HashMap::new();
         let mut plant_nodes = Vec::new();
@@ -110,7 +117,7 @@ impl ScheduleCase {
         }
         let mut unit_plants = Vec::new();
         let mut plant_units = vec![Vec::new(); s.plants.len()];
-        let mut incidence = vec![Vec::new(); s.reservoirs.len() + s.junctions.len()];
+        let mut incidence = vec![Vec::new(); s.reservoirs.len() + junctions.len()];
         let mut unit_nodes = Vec::new();
         let mut unit_names = HashMap::new();
         let mut unit_outfalls = Vec::new();
@@ -342,9 +349,9 @@ impl ScheduleCase {
         // whose trees contain at most one fixed-head node (reservoir or boundary).
         // A loop or a path between fixed heads would leave the flow split
         // undetermined, so it is rejected rather than given artificial friction.
-        let junctions = s.reservoirs.len()..s.reservoirs.len() + s.junctions.len();
+        let fixed = |n| n < s.reservoirs.len() || n >= tunnel_incidence.len();
         let mut root: Vec<usize> = (0..nodes.len()).collect();
-        let mut fixed: Vec<bool> = (0..nodes.len()).map(|n| !junctions.contains(&n)).collect();
+        let mut fixed: Vec<bool> = (0..nodes.len()).map(fixed).collect();
         fn find(root: &mut [usize], mut n: usize) -> usize {
             while root[n] != n {
                 root[n] = root[root[n]];
@@ -375,6 +382,7 @@ impl ScheduleCase {
             fixed[ra] |= fixed[rb];
         }
         Ok(Topology {
+            junctions: junctions.into_iter().map(String::from).collect(),
             unit_nodes,
             unit_plants,
             plant_units,
@@ -414,20 +422,7 @@ impl super::HydroSystem {
         if tunnel.discharge_river.is_some() {
             return Err("a tunnel that ends in a river discharges there");
         }
-        passage.validate_outfall()?;
-        let source = self.reservoirs.iter().find(|r| r.name == tunnel.source);
-        let levels = source.map(|r| {
-            let level = |v| r.level.trial_level(v);
-            Bounds::new(level(r.storage.min), level(r.storage.max))
-        });
-        let junction = self.junctions.iter().find(|j| j.name == tunnel.source);
-        let levels = levels.or(junction.map(|j| j.head));
-        if let (Some(range), Some(levels)) = (passage.rated_levels(), levels)
-            && !(range.contains(levels.min) && range.contains(levels.max))
-        {
-            return Err("every rating must cover the levels of the source");
-        }
-        Ok(())
+        passage.validate_outfall()
     }
 }
 

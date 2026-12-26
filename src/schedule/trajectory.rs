@@ -474,7 +474,7 @@ fn validate(
         }
     }
     let nr = case.system.reservoirs.len();
-    for (j, junction) in case.system.junctions.iter().enumerate() {
+    for (j, ranges) in operating.junctions.iter().enumerate() {
         let node = nr + j;
         let mesh = layout.node(node);
         for t in 0..mesh.dt.len() {
@@ -489,11 +489,8 @@ fn validate(
                     .map(|&(e, sign)| sign * schedule.tunnel_flow[e][t])
                     .sum::<f64>();
             result.balance(net);
-            result.limit(
-                junction
-                    .head
-                    .excess(schedule.head[node][t], junction.head.max.abs().max(1.)),
-            );
+            let range = ranges[mesh.interval[t]];
+            result.limit(range.excess(schedule.head[node][t], range.max.abs().max(1.)));
         }
     }
     for (e, tunnel) in case.system.tunnels.iter().enumerate() {
@@ -827,7 +824,7 @@ impl PreparedProblem<'_> {
                 .copy_from_slice(&columns[self.routing.columns.outlets[k].clone()]);
         }
         let nr = s.reservoirs.len();
-        let junctions = trajectory.head[nr..nr + s.junctions.len()].to_vec();
+        let junctions = trajectory.head[nr..nr + self.data.topology.junctions.len()].to_vec();
         deadline.check()?;
         let mut physical = evaluate(
             self,

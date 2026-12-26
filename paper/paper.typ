@@ -176,7 +176,21 @@ $ F_(j t) = 0 quad (j in cal(J)), quad
   quad (t = 0, dots, T). $ <eq:junction>
 
 Initial volumes and volume limits are given data. Junction balances determine
-how flows meet and divide. Boundary nodes have prescribed heads and may
+how flows meet and divide. The network also bounds the head at a junction.
+Water loses energy through a tunnel or turbine, and a pump adds at most its
+greatest head $h^+$. Every path upstream along
+the flow ends at a reservoir or boundary, and so does every path downstream. For
+flow from $a$ to $b$,
+
+$ H_b <= H_a quad "or" quad H_b <= H_a + h^+ $ <eq:junctionrange>
+
+without and with a pump. We start from the levels of reservoirs and
+boundaries, and take at each junction the greatest upper and the least lower
+bound over its connections, since the direction of flow is not known. Water that
+falls into a river leaves above the last floor of its passage. Without flow, open
+tunnels equate the heads. A closed or dry connection leaves the head undetermined,
+and we choose it within the range. A tunnel of capacity $C$ without a gate also
+gives $abs(H_a-H_b) <= R C^2$. Boundary nodes have prescribed heads and may
 exchange water with the exterior. Let $Z_(i)(V)$ be reservoir surface elevation
 and $Psi_(i)$ an antiderivative of $Z_(i)$. The interval head is the time average
 of elevation along the storage path. For volume varying linearly in time

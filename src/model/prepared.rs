@@ -46,7 +46,7 @@ impl<'a> PreparedProblem<'a> {
         s.reservoirs
             .iter()
             .map(|r| r.level.trial_level(r.initial_storage))
-            .chain(s.junctions.iter().map(|j| (j.head.min + j.head.max) / 2.))
+            .chain((self.data.operating.junctions.iter()).map(|j| (j[0].min + j[0].max) / 2.))
             .chain(self.data.operating.boundary_heads(0))
             .collect()
     }

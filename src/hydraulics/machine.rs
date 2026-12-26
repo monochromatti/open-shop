@@ -356,10 +356,10 @@ impl crate::PreparedProblem<'_> {
                 curve.trial_level(storage.min),
                 curve.trial_level(storage.max),
             )
-        } else if node < s.reservoirs.len() + s.junctions.len() {
-            s.junctions[node - s.reservoirs.len()].head
+        } else if node < s.reservoirs.len() + self.data.topology.junctions.len() {
+            self.data.operating.junctions[node - s.reservoirs.len()][interval]
         } else {
-            let boundary = node - s.reservoirs.len() - s.junctions.len();
+            let boundary = node - s.reservoirs.len() - self.data.topology.junctions.len();
             let head = self.data.operating.boundaries[boundary][interval];
             Bounds::new(head, head)
         }

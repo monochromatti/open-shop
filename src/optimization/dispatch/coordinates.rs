@@ -197,7 +197,7 @@ impl DispatchVariables {
             .map(|row| row.iter().map(|i| x[i.index()]).collect())
             .collect();
         let nr = case.system.reservoirs.len();
-        let nj = case.system.junctions.len();
+        let nj = problem.data.topology.junctions.len();
         let head_guess = if nj == 0 {
             None
         } else {

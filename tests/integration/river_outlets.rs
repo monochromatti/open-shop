@@ -652,10 +652,6 @@ fn a_spillway_gate_can_have_listed_positions_and_a_cost() {
 fn water_can_fall_into_a_river_from_a_pressure_junction() {
     let (fall, river) = outlet("Shaft", "Sea", crest(90.));
     let mut c = outlet_case(vec![reservoir("Lake", 105., 1e6, 1e-5)], (fall, river));
-    c.system.junctions.push(Junction {
-        name: "Shaft".into(),
-        head: Bounds::new(80., 120.),
-    });
     c.system.tunnels.push(Tunnel::new(
         "Supply",
         "Lake",

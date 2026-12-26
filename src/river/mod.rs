@@ -243,6 +243,7 @@ impl Routing {
         let mut outlet_index = vec![None; s.rivers.len()];
         let mut upstream = vec![Vec::new(); s.rivers.len()];
         let mut outgoing: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let junctions = s.junctions();
         for (i, r) in s.rivers.iter().enumerate() {
             if r.name.is_empty()
                 || names.insert(r.name.as_str(), i).is_some()
@@ -251,9 +252,9 @@ impl Routing {
                 || r.source == r.target
                 || s.reservoirs.iter().any(|n| n.name == r.name)
                 || s.boundaries.iter().any(|n| n.name == r.name)
-                || s.junctions
+                || [&r.source, &r.target]
                     .iter()
-                    .any(|n| n.name == r.source || n.name == r.target || n.name == r.name)
+                    .any(|n| junctions.contains(&n.as_str()))
                 || s.boundaries.iter().any(|n| n.name == r.source)
                 || !r.capacity.is_finite()
                 || r.capacity <= 0.

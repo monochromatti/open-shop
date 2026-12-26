@@ -45,7 +45,7 @@ pub(crate) fn income_unit(problem: &PreparedProblem<'_>) -> f64 {
 /// in metres: the most head that gravity can supply.
 pub(crate) fn head_unit(problem: &PreparedProblem<'_>) -> f64 {
     let system = &problem.case().system;
-    let first = system.reservoirs.len() + system.junctions.len();
+    let first = system.reservoirs.len() + problem.data.topology.junctions.len();
     let lakes = (0..system.reservoirs.len()).map(|n| problem.node_head_bounds(n, 0));
     let boundaries = (first..first + system.boundaries.len())
         .flat_map(|n| (0..problem.case().intervals()).map(move |j| problem.node_head_bounds(n, j)));

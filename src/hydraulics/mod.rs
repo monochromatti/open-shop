@@ -56,7 +56,7 @@ pub(crate) fn hydraulic_heads(
         })
         .chain(junction_head)
         .chain(operating.boundaries.iter().enumerate().map(|(i, heads)| {
-            let node = case.system.reservoirs.len() + case.system.junctions.len() + i;
+            let node = case.system.reservoirs.len() + case.system.junctions().len() + i;
             let cells = layout.node(node).interval.iter();
             cells.map(|&j| heads[j]).collect()
         }))
@@ -112,7 +112,7 @@ impl<'a> StepDomain<'a> {
         let s = &p.case().system;
         let nr = s.reservoirs.len();
         let reservoirs: Vec<_> = (0..nr).filter(|&r| layout.component(r) == group).collect();
-        let junctions: Vec<_> = (0..s.junctions.len())
+        let junctions: Vec<_> = (0..p.data.topology.junctions.len())
             .filter(|&j| layout.component(nr + j) == group)
             .collect();
         let mesh = reservoirs
@@ -336,7 +336,7 @@ impl HydraulicStep<'_, '_> {
         let p = self.p;
         let domain = self.domain;
         let (s, topology, routing) = (&p.case().system, &p.data.topology, domain.routing);
-        let (nr, nj) = (s.reservoirs.len(), s.junctions.len());
+        let (nr, nj) = (s.reservoirs.len(), p.data.topology.junctions.len());
         let nv = self.storage_count();
         let tunnel = nv + domain.junctions.len();
         let outlet = tunnel + domain.tunnels.len();
@@ -580,7 +580,8 @@ fn pressure_references(
     let s = &p.case().system;
     let j = mesh.interval[interval];
     let nr = s.reservoirs.len();
-    let nj = s.junctions.len();
+    let nj = p.data.topology.junctions.len();
+    let ranges = &p.data.operating.junctions;
     let mut component: Vec<_> = (0..head.len()).collect();
     for (e, &(a, b)) in p.data.topology.tunnel_nodes.iter().enumerate() {
         if controls.tunnel_opening[e][j] == 0. {
@@ -625,11 +626,11 @@ fn pressure_references(
         };
         let lo = nodes
             .iter()
-            .map(|&j| s.junctions[j - nr].head.min - head[j])
+            .map(|&n| ranges[n - nr][j].min - head[n])
             .fold(f64::NEG_INFINITY, f64::max);
         let hi = nodes
             .iter()
-            .map(|&j| s.junctions[j - nr].head.max - head[j])
+            .map(|&n| ranges[n - nr][j].max - head[n])
             .fold(f64::INFINITY, f64::min);
         if lo > hi {
             continue;
@@ -664,7 +665,7 @@ impl<'a> PressureSystems<'a> {
     pub(crate) fn new(p: &'a PreparedProblem<'a>) -> Self {
         let s = &p.case().system;
         let nr = s.reservoirs.len();
-        let junction = nr..nr + s.junctions.len();
+        let junction = nr..nr + p.data.topology.junctions.len();
         let domains = (0..=p.layout.components.count)
             .map(|group| {
                 let mut domain = StepDomain::local(p, &p.layout, &p.routing, group);
@@ -700,7 +701,7 @@ impl<'a> PressureSystems<'a> {
         let p = self.p;
         let s = &p.case().system;
         let nr = s.reservoirs.len();
-        let nj = s.junctions.len();
+        let nj = p.data.topology.junctions.len();
         let j = p.mesh.interval[interval];
         let mut state = HydraulicState {
             storage: storage.to_vec(),
@@ -795,11 +796,12 @@ fn hydraulic_step_in_domain(
         .map(|(r, v)| v.level.trial_level(previous[r]))
         .chain(p.data.operating.boundary_heads(j))
         .collect();
+    let junctions = &p.data.operating.junctions;
     let mean = known_head.iter().sum::<f64>() / known_head.len().max(1) as f64;
     let head: Vec<_> = known_head[..s.reservoirs.len()]
         .iter()
         .copied()
-        .chain(s.junctions.iter().enumerate().map(|(j, junction)| {
+        .chain(junctions.iter().enumerate().map(|(i, ranges)| {
             // Bounds initialize the numerical guess; Newton still solves
             // the original equations and can reveal a bound violation.
             controls
@@ -807,14 +809,14 @@ fn hydraulic_step_in_domain(
                 .as_ref()
                 .map(|guess| {
                     guess.mean_head(
-                        s.reservoirs.len() + j,
+                        s.reservoirs.len() + i,
                         domain.mesh.grid[interval],
                         domain.mesh.grid[interval + 1],
                     )
                 })
-                .or_else(|| reference.map(|v| v.head[s.reservoirs.len() + j]))
+                .or_else(|| reference.map(|v| v.head[s.reservoirs.len() + i]))
                 .unwrap_or(mean)
-                .clamp(junction.head.min, junction.head.max)
+                .clamp(ranges[j].min, ranges[j].max)
         }))
         .chain(p.data.operating.boundary_heads(j))
         .collect();
@@ -832,11 +834,11 @@ fn hydraulic_step_in_domain(
         scales.push(scale);
         x.push((previous[r] - v.storage.min) / scale);
     }
-    for &j in &domain.junctions {
-        let range = s.junctions[j].head.max - s.junctions[j].head.min;
+    for &i in &domain.junctions {
+        let range = junctions[i][j].max - junctions[i][j].min;
         let scale = if range > 0. { range } else { 1. };
         scales.push(scale);
-        x.push(head[s.reservoirs.len() + j] / scale);
+        x.push(head[s.reservoirs.len() + i] / scale);
     }
     for node in domain
         .reservoirs
@@ -1105,7 +1107,7 @@ impl PreparedProblem<'_> {
         controls.validate(self)?;
         let s = &self.case().system;
         let nr = s.reservoirs.len();
-        let nj = s.junctions.len();
+        let nj = self.data.topology.junctions.len();
         let mut states = HydraulicTrajectory {
             storage: s
                 .reservoirs

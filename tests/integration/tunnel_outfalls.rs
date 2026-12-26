@@ -90,10 +90,6 @@ fn tunnel_outfall_keeps_pressure_reference_and_routes_water_only_once() {
 #[test]
 fn a_pressure_junction_balances_a_tunnel_outfall() {
     let mut c = case(RiverTransport::Fixed { delay: 0.5 });
-    c.system.junctions.push(Junction {
-        name: "Hub".into(),
-        head: Bounds::new(20., 100.),
-    });
     c.system.tunnels[0].source = "Hub".into();
     c.system.tunnels[0].passage = Element::loss(3.).into();
     c.system.tunnels.insert(

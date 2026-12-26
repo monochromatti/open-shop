@@ -1320,12 +1320,7 @@ fn commitment_can_turn_off_during_negative_prices() {
 
 #[test]
 fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
-    use crate::Junction;
     let mut case = reservoir_case();
-    case.system.junctions.push(Junction {
-        name: "Intake".into(),
-        head: Bounds::new(25., 120.),
-    });
     case.system.plants[0].source = "Intake".into();
     case.system.units[0].head = Bounds::new(1., 120.);
     case.system.tunnels = vec![
@@ -1346,10 +1341,6 @@ fn fixed_water_budget_can_require_flow_through_an_initially_level_tunnel() {
     let mut case = reservoir_case();
     free_units(&mut case);
     case.system.plants[0].source = "Intake".into();
-    case.system.junctions.push(crate::Junction {
-        name: "Intake".into(),
-        head: Bounds::new(25., 175.),
-    });
     let mut upper_lake = case.system.reservoirs[0].clone();
     upper_lake.name = "Upper lake".into();
     for (reservoir, head, discharge) in [

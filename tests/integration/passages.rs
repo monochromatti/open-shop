@@ -367,10 +367,6 @@ fn a_pressure_junction_divides_water_from_a_partly_full_passage() {
     // factors 0.02 and 0.08.
     let mut c = case(gated(), lake("A", 104., 0.), lake("B", 90., 0.), 1);
     c.system.reservoirs.push(lake("C", 90., 0.));
-    c.system.junctions.push(Junction {
-        name: "Hub".into(),
-        head: Bounds::new(80., 120.),
-    });
     c.system.tunnels[0].target = "Hub".into();
     c.system.tunnels.extend([
         Tunnel::new("To B", "Hub", "B", 60., Element::loss(0.02)),
@@ -477,10 +473,6 @@ fn a_partly_open_passage_supplies_a_pressure_junction() {
     // Lake B holds the hub near its own level, above and below the sill.
     let mut c = case(gated(), lake("A", 104., 1e-6), lake("B", 101., 1e-6), 1);
     c.system.tunnels[0].target = "Hub".into();
-    c.system.junctions.push(Junction {
-        name: "Hub".into(),
-        head: Bounds::new(60., 140.),
-    });
     c.system.tunnels[0].gate = Some(Gate::between(0.05, 1.));
     for (level, loss) in [(99., 1e-3), (101., 1e-3), (103., 0.05), (103., 1e-4)] {
         c.system.reservoirs[1] = lake("B", level, 1e-6);
@@ -549,7 +541,7 @@ fn refine(c: &ScheduleCase, opening: f64, flow: f64) -> Schedule {
     assert!(s.time_error.as_ref().unwrap().converged());
     // The flows obey the law, computed apart from the schedule.
     let passage = &c.system.tunnels[0].passage;
-    if c.system.junctions.is_empty() {
+    if c.system.junctions().is_empty() {
         for (t, q) in s.tunnel_flow[0].iter().enumerate() {
             let (a, b, opening) = (s.head[0][t], s.head[1][t], s.tunnel_opening[0][t]);
             let law = passage.discharge(opening, a, b).unwrap();
@@ -686,10 +678,6 @@ fn dispatch_supplies_a_station_at_a_junction() {
     let mut c = station(gated(), lake("A", 104., 1e-6), lake("B", 101., 5e-7), hours);
     c.system.reservoirs[0].water_value = 0.0095;
     c.system.reservoirs[1].water_value = 0.0085;
-    c.system.junctions.push(Junction {
-        name: "Hub".into(),
-        head: Bounds::new(60., 140.),
-    });
     c.system.tunnels[0].target = "Hub".into();
     c.system
         .tunnels
@@ -813,10 +801,6 @@ fn a_station_behind_a_partly_full_passage_is_searched_and_bounded() {
         valued(lake("B", 103., 5e-7), 0.0085),
         6,
     );
-    c.system.junctions = vec![Junction {
-        name: "Hub".into(),
-        head: Bounds::new(95., 110.),
-    }];
     c.system.tunnels[0].target = "Hub".into();
     c.system
         .tunnels
