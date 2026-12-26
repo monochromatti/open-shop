@@ -671,17 +671,17 @@ def river_flow_steps(obj, capacity):
     ]
 
 
-def mouth_weir_coefficient(tunnel):
-    """Inlet weir coefficient C (m^1.5/s) of a tunnel mouth, Q = C h^1.5.
+def mouth_width(tunnel):
+    """Width (m) of a tunnel mouth, over which water enters as over a crest.
 
-    The source gives no mouth width. The width is taken as the diameter D of a
-    circular tunnel with the source's length L and loss factor R under Manning
-    friction, R = 10.29 n^2 L / D^(16/3), and C = 1.7 D for a broad crest.
+    The source gives no width. It is taken as the diameter D of a circular
+    tunnel with the source's length L and loss factor R under Manning friction,
+    R = 10.29 n^2 L / D^(16/3).
     """
     diameter = (
         10.29 * ROCK_ROUGHNESS**2 * tunnel["length"] / tunnel["loss_factor"]
     ) ** (3 / 16)
-    return round(1.7 * diameter, 2)
+    return round(diameter, 2)
 
 
 def compile_case(data, params, levels, prices, inflows, hours, source):
@@ -731,7 +731,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
     terminal_price = sum(terminal) / len(terminal)
     # Lakes that start above their tunnel mouths are kept above them.
     # A lake that starts below a mouth cannot keep it submerged: it gets the
-    # full storage range, and the tunnel end an explicit mouth law instead.
+    # full storage range, and the tunnel end an explicit element instead.
     minimum_wet_head = collections.defaultdict(float)
     dry_starts = {}
     for name, obj in model["tunnel"].items():
@@ -751,10 +751,9 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                 if linear(curve["y"], curve["x"], levels[lake]) < linear(
                     curve["y"], curve["x"], height
                 ):
-                    dry_starts[name, end] = {
-                        "elevation": height,
-                        "weir_coefficient": mouth_weir_coefficient(obj),
-                    }
+                    dry_starts[name, end] = {"elevation": height}
+                    if side == "from":
+                        dry_starts[name, end]["width"] = mouth_width(obj)
                 else:
                     minimum_wet_head[lake] = max(minimum_wet_head[lake], height)
     restrictions = []
@@ -844,7 +843,6 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                 "target": b,
                 "resistance": loss,
                 "capacity": cap,
-                "opening": 1.0,
                 **(mouths or {}),
             }
         )
@@ -881,6 +879,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
             floor = max(model["tunnel"][x["from"]]["end_height"] for x in inputs)
             ceiling = max(node_head_bounds[n][1] for n in feeding)
             upstream = junction("__" + name + "_tunnel_merge", floor, ceiling)
+            case["junctions"][-1]["floor"] = floor
             intake_bound_provenance.append(
                 {
                     "node": upstream,
@@ -983,7 +982,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                 "source": node,
                 "target": downstream,
                 "pmax": sum(model["generator"][u]["p_max"] for u in members),
-                "outlet_head_floor": plant["outlet_line"],
+                "outlet_level": plant["outlet_line"],
             }
             if len(outputs) == 1 and outputs[0]["to_type"] == "river":
                 plant_case["discharge_river"] = outputs[0]["to"]
@@ -1258,13 +1257,13 @@ def main():
             "Turbine efficiency curves are reconstructed from the upstream documented heuristic at nominal head; they are not measured plant efficiency data. Efficiency does not depend on head: the upstream curves at other heads are a fixed 5% penalty at the lowest reservoir head, however narrow the head range.",
             "Nominal turbine knots are preserved with piecewise-linear interpolation in discharge; SHOP spline semantics are not claimed.",
             "All source main losses and shared penstocks are compiled into exact quadratic tunnel/junction blocks; per-penstock plant groups preserve the sum of original unit power limits.",
-            "Source outlet_line is represented by the exact outlet_head_floor field of OpenSHOP.",
+            "Source outlet_line is represented exactly by a sill at the outlet of the plant.",
             "Startup and shutdown costs are preserved; initial commitment is an explicit all-off reconstruction policy with no dwell restrictions because source history is absent.",
             "No physical travel-time attribute is supplied; zero delay is used, not an invented calibrated delay.",
             "The source's r_Vest_Vassdraget reach is retained: Lio discharge, four bypass/spill arrivals and dated local inflow merge before reaching Bandak. Zero delay preserves the earlier eliminated-reach physics.",
             "Environmental constraints, reserves and source soft-bound penalty semantics are excluded from this generation/hydraulic profile.",
             "Source river maximum flows are hard. Reservoirs may rise above HRL to the end of the source's extended level curve and spill over the crest at the source's spill cost.",
-            "Storage lower bounds are tightened where needed to keep documented inter-reservoir tunnel mouths submerged. A lake that starts below a mouth keeps its full storage range, and that tunnel end follows a wet/dry mouth law with an estimated inlet width (dry_tunnel_mouths).",
+            "Storage lower bounds are tightened where needed to keep documented inter-reservoir tunnel mouths submerged. A lake that starts below a mouth keeps its full storage range, and that tunnel end is explicit (dry_tunnel_mouths): a crest of estimated width where the lake supplies the tunnel, a sill where the tunnel supplies the lake.",
             "No artificial minimum efficiency is imposed; all supplied physical low-efficiency points are retained.",
             "Historical water levels use documented <=31-day interpolation plus Hyljelihyl/Vatjern constants and the Totak-derived Vaamarvatn extension.",
             "The dataset's final output_data is gitignored; topology is independently reconstructed from literal public notebook configuration without licensed SHOP.",
@@ -1278,7 +1277,7 @@ def main():
                 "vol_head": "preserved source knots plus documented extra flood point; historic-max extension not needed for selected start",
             },
             "plant": {
-                "outlet_line": "exact outlet_head_floor",
+                "outlet_line": "exact sill at the plant outlet",
                 "main_loss": "exact additional shared quadratic tunnel",
                 "penstock_loss": "exact additional shared-penstock tunnel and grouped physical units",
             },
@@ -1293,7 +1292,7 @@ def main():
                 "turb_eff_curves": "reconstructed nominal-head knots, linear in discharge and independent of head; curves at other heads omitted",
             },
             "tunnel": {
-                "length": "only for the estimated width of explicit mouths",
+                "length": "only for the estimated width of explicit inlets",
                 "start_height": "storage bound, or explicit mouth where the lake starts below it",
                 "end_height": "storage bound, or explicit mouth where the lake starts below it",
                 "loss_factor": "exact q|q| loss equation",
@@ -1401,7 +1400,6 @@ def main():
                     k: len(output["system"][k])
                     for k in (
                         "reservoirs",
-                        "junctions",
                         "boundaries",
                         "tunnels",
                         "plants",

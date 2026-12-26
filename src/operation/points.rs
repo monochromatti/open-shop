@@ -1,6 +1,7 @@
 //! Equipment limits at hydraulic vertices, with controls held over each
 //! operating interval. Instantaneous pressure equations do not advance storage.
 
+use crate::hydraulics::passage::TunnelLaw;
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{
     Bounds, Error, PreparedProblem, Schedule,
@@ -116,7 +117,11 @@ fn precompute_level_cuts(case: &crate::ScheduleCase) -> Arc<[Vec<f64>]> {
                 if plant.target != reservoir.name {
                     continue;
                 }
-                let Some(floor) = plant.outlet_head_floor else {
+                let floor = plant
+                    .outlet
+                    .as_ref()
+                    .and_then(crate::Passage::highest_floor);
+                let Some(floor) = floor else {
                     continue;
                 };
                 let (mut lo, mut hi) = (reservoir.storage.min, reservoir.storage.max);
@@ -547,7 +552,7 @@ impl OperatingPoints {
         let (full, columns) = Self::on_trajectory(p, schedule, deadline)?;
         let controls = schedule.controls()?;
         let pressure = crate::hydraulics::PressureSystems::new(p);
-        let (intervals, topology) = (p.case().prices.len(), &p.data.topology);
+        let (intervals, topology) = (p.case().intervals(), &p.data.topology);
         let units = &p.case().system.units;
         let empty = Bounds::new(f64::INFINITY, f64::NEG_INFINITY);
         let unbounded = Bounds::new(f64::NEG_INFINITY, f64::INFINITY);
@@ -562,7 +567,7 @@ impl OperatingPoints {
                 .collect(),
             interval_storage: vec![vec![empty; intervals]; lakes.len()],
             tunnel_flow: vec![vec![empty; intervals]; topology.tunnel_nodes.len()],
-            junction_head: vec![vec![empty; intervals]; p.case().system.junctions.len()],
+            junction_head: vec![vec![empty; intervals]; topology.junctions.len()],
             unit_power: vec![vec![empty; intervals]; units.len()],
             unit_flow: vec![vec![unbounded; intervals]; units.len()],
             plant_power: vec![vec![empty; intervals]; topology.plant_units.len()],
@@ -809,33 +814,23 @@ impl OperatingPoints {
         storage: &[Vec<Expr<'_>>],
         river_columns: &[Expr<'_>],
         flow: &[Vec<Expr<'_>>],
-        tailwater: &[Vec<Expr<'_>>],
         controls: &crate::optimization::start::DiscreteControls,
         gate: &[Vec<Option<Expr<'_>>>],
         start: Option<&crate::optimization::dispatch::DispatchInitial>,
         laws: &mut Vec<Equation>,
     ) -> Result<(), Error> {
         let s = &p.case().system;
-        let (nr, nj, nu) = (s.reservoirs.len(), s.junctions.len(), s.units.len());
+        let (nr, nj, nu) = (
+            s.reservoirs.len(),
+            p.data.topology.junctions.len(),
+            s.units.len(),
+        );
         let machines: Vec<_> = s.units.iter().cloned().map(Arc::new).collect();
         let levels: Vec<_> = s
             .reservoirs
             .iter()
             .map(|r| Arc::new(r.level.clone()))
             .collect();
-        let tailwater_curves = &p.data.topology.tailwater;
-        let plant_has_pump: Vec<bool> = p
-            .data
-            .topology
-            .plant_units
-            .iter()
-            .map(|members| {
-                members
-                    .iter()
-                    .any(|&g| s.units[g].pump_characteristic.is_some())
-            })
-            .collect();
-
         let mzero = storage[0][0] * 0.;
         let pumps: Vec<_> = s
             .units
@@ -958,7 +953,7 @@ impl OperatingPoints {
             .iter()
             .enumerate()
             .map(|(j, members)| {
-                (0..p.case().prices.len())
+                (0..p.case().intervals())
                     .map(|t| {
                         let limits = &p.data.operating.plants[j][t];
                         let on = members.iter().any(|&g| controls.unit_on[g][t]);
@@ -987,10 +982,6 @@ impl OperatingPoints {
                 && aggregate_power[p.data.topology.unit_plants[g]][p.mesh.interval[point.interval]]
         });
         variable!(m,up_flat[k in 0..nup]);
-        let (tw, ntw) = layout_rows(s.plants.len(), &|point, j| {
-            plant_active(point, j) && tailwater_curves[j].is_some() && plant_has_pump[j]
-        });
-        variable!(m,tw_flat[k in 0..ntw]);
         let initial_controls = start
             .map(|v| -> Result<crate::Controls, Error> {
                 let mut initial = v.controls.clone();
@@ -1167,29 +1158,27 @@ impl OperatingPoints {
                 }
                 head[r] = Expr::from(hp_flat[[idx]]);
             }
-            for (j, limits) in p.data.operating.junctions.iter().enumerate() {
+            for (j, ranges) in p.data.operating.junctions.iter().enumerate() {
                 if !node_active(point, nr + j) {
                     continue;
                 }
-                let limits = limits[operating_t];
-                m.set_bounds(hp_flat[[hp[k][nr + j].unwrap()]], limits.min, limits.max)?;
-                m.set_initial(
-                    hp_flat[[hp[k][nr + j].unwrap()]],
-                    initial
-                        .as_ref()
-                        .map_or_else(
-                            || {
-                                start.map_or((limits.min + limits.max) / 2., |v| {
-                                    v.head[nr + j][point.rate_cell(p.layout.node(nr + j))]
-                                })
-                            },
-                            |v| v.head[nr + j],
-                        )
-                        .clamp(limits.min, limits.max),
-                )?;
-                head[nr + j] = hp_flat[[hp[k][nr + j].unwrap()]].into();
+                let variable = hp_flat[[hp[k][nr + j].unwrap()]];
+                let range = ranges[operating_t];
+                m.set_bounds(variable, range.min, range.max)?;
+                let started = || {
+                    start.map_or((range.min + range.max) / 2., |v| {
+                        v.head[nr + j][point.rate_cell(p.layout.node(nr + j))]
+                    })
+                };
+                let guess = initial.as_ref().map_or_else(started, |v| v.head[nr + j]);
+                m.set_initial(variable, guess.clamp(range.min, range.max))?;
+                head[nr + j] = variable.into();
             }
-            head.extend(s.boundaries.iter().map(|b| mzero + b.head));
+            let boundaries = p
+                .data
+                .operating
+                .boundary_heads(p.mesh.interval[point.interval]);
+            head.extend(boundaries.map(|h| mzero + h));
             let mut unit_flow = vec![mzero; nu];
             for (g, u) in s.units.iter().enumerate() {
                 let Some(j) = pump_index[g] else {
@@ -1235,16 +1224,11 @@ impl OperatingPoints {
                 let interval = &p.data.operating.tunnels[e][operating_t];
                 let law = &interval.positions[controls.gate_position[e][operating_t]];
                 if !lifted_tunnel(e) {
-                    // A mouth can free the end heads from the friction drop.
-                    let mouths =
-                        s.tunnels[e].source_mouth.is_some() || s.tunnels[e].target_mouth.is_some();
-                    if law.opening > 0. && !mouths {
+                    // A dry passage does not link the heads at its ends.
+                    let free = p.data.topology.passages[e].is_some();
+                    if law.open && !free {
                         let drop = law.resistance_max * interval.capacity.powi(2);
-                        let lower = if p.data.topology.tunnel_outfalls[e].is_some() {
-                            0.
-                        } else {
-                            -drop
-                        };
+                        let lower = if interval.one_way { 0. } else { -drop };
                         let difference = head[a] - head[b];
                         if lower.is_finite() {
                             constraint!(m, difference >= lower);
@@ -1256,70 +1240,23 @@ impl OperatingPoints {
                     continue;
                 }
                 let scale = s.tunnels[e].capacity.max(1.);
-                let cap = if law.opening == 0. {
-                    0.
-                } else {
-                    interval.capacity / scale
-                };
-                m.set_bounds(
-                    tq_flat[[tq[k][e].unwrap()]],
-                    if p.data.topology.tunnel_outfalls[e].is_some() {
-                        0.
-                    } else {
-                        -cap
-                    },
-                    cap,
-                )?;
-                m.set_initial(
-                    tq_flat[[tq[k][e].unwrap()]],
-                    initial
-                        .as_ref()
-                        .map_or_else(
-                            || {
-                                start.map_or(0., |v| {
-                                    v.tunnel_flow[e][point.rate_cell(p.layout.tunnel(e))]
-                                })
-                            },
-                            |v| v.tunnel_flow[e],
-                        )
-                        .clamp(
-                            if p.data.topology.tunnel_outfalls[e].is_some() {
-                                0.
-                            } else {
-                                -cap * scale
-                            },
-                            cap * scale,
-                        )
-                        / scale,
-                )?;
-                let flow = LinearForm::variable(
-                    tq_flat[[tq[k][e].unwrap()]].var_id().unwrap().index(),
-                    scale,
-                );
-                if let Some(opening) = gate[e][operating_t] {
-                    laws.push(Equation::gate_pressure(
-                        nlp::linear_form(m, head[a] - head[b])?,
-                        flow,
-                        nlp::linear_form(m, opening)?,
-                        Arc::new(s.tunnels[e].clone()),
-                    ));
-                } else if law.opening > 0.
-                    && (s.tunnels[e].source_mouth.is_some() || s.tunnels[e].target_mouth.is_some())
-                {
-                    laws.push(Equation::mouth_pressure(
-                        nlp::linear_form(m, head[a])?,
-                        nlp::linear_form(m, head[b])?,
-                        flow,
-                        Arc::new(s.tunnels[e].clone()),
-                        law.resistance,
-                    ));
-                } else if law.opening > 0. {
-                    laws.push(Equation::tunnel_pressure(
-                        nlp::linear_form(m, head[a] - head[b])?,
-                        flow,
-                        law.resistance,
-                    ));
-                }
+                let limits = interval.flow(law);
+                let flow = tq_flat[[tq[k][e].unwrap()]];
+                m.set_bounds(flow, limits.min / scale, limits.max / scale)?;
+                let guess = initial.as_ref().map(|v| v.tunnel_flow[e]).or_else(|| {
+                    start.map(|v| v.tunnel_flow[e][point.rate_cell(p.layout.tunnel(e))])
+                });
+                let guess = guess.unwrap_or(0.).clamp(limits.min, limits.max);
+                m.set_initial(flow, guess / scale)?;
+                let opening = gate[e][operating_t].map(|b| nlp::linear_form(m, b));
+                laws.extend(Equation::tunnel(
+                    p,
+                    e,
+                    law,
+                    [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?],
+                    LinearForm::variable(flow.var_id().unwrap().index(), scale),
+                    opening.transpose()?,
+                ));
             }
             for node in nr..nr + nj {
                 if !node_active(point, node) {
@@ -1339,49 +1276,6 @@ impl OperatingPoints {
                 constraint!(m, net / scale == 0.);
             }
             let mut power = vec![mzero; nu];
-            let mut point_tw = vec![mzero; s.plants.len()];
-            for j in 0..s.plants.len() {
-                if !plant_active(point, j) {
-                    continue;
-                }
-                if let Some(idx) = tw[k][j] {
-                    let curve = tailwater_curves[j].as_ref().unwrap();
-                    let members = &p.data.topology.plant_units[j];
-                    let receiving = p.data.topology.unit_nodes[members[0]].1;
-                    let q = members.iter().fold(mzero, |a, &g| a + unit_flow[g]);
-                    laws.push(Equation {
-                        linear: LinearForm::variable(tw_flat[[idx]].var_id().unwrap().index(), -1.),
-                        terms: vec![Term {
-                            function: PhysicalFunction::LevelFlow(curve.clone()),
-                            inputs: [
-                                nlp::linear_form(m, q)?,
-                                nlp::linear_form(m, head[receiving])?,
-                                Default::default(),
-                            ],
-                            weight: 1.,
-                        }],
-                        bounds: Bounds::new(0., 0.),
-                    });
-                    let q0 = p.data.topology.plant_units[j]
-                        .iter()
-                        .map(|&g| {
-                            start.map_or((s.units[g].flow.min + s.units[g].flow.max) / 2., |v| {
-                                v.flow[g][point.rate_cell(p.layout.unit_flow(g))]
-                            })
-                        })
-                        .sum();
-                    let z0 = initial
-                        .as_ref()
-                        .map_or(curve.reference_levels()[0], |v| v.head[receiving]);
-                    let largest = members.iter().map(|&g| s.units[g].flow.max).sum();
-                    let range = curve.range(0., largest);
-                    m.set_bounds(tw_flat[[idx]], range.min, range.max)?;
-                    m.set_initial(tw_flat[[idx]], curve.extended_value(q0, z0))?;
-                    point_tw[j] = tw_flat[[idx]].into();
-                } else if tailwater_curves[j].is_some() {
-                    point_tw[j] = tailwater[j][point.rate_cell(p.layout.plant(j))];
-                }
-            }
             for (g, u) in s.units.iter().enumerate() {
                 if !unit_active(point, g) || !controls.unit_on[g][operating_t] {
                     continue;
@@ -1389,7 +1283,6 @@ impl OperatingPoints {
                 let limits = &p.data.operating.units[g][operating_t];
                 let scale = u.power.max.max(1.);
                 let plant = p.data.topology.unit_plants[g];
-                let spec = &s.plants[plant];
                 let (a, b) = p.data.topology.unit_nodes[g];
                 let q = unit_flow[g];
                 let uh_var = uh_flat[[uh[k][g].unwrap()]];
@@ -1420,13 +1313,15 @@ impl OperatingPoints {
                     constraint!(m, q * uh_var / u.flow.max.max(1.) >= 0.);
                 }
                 let q = nlp::linear_form(m, q)?;
+                let members = &p.data.topology.plant_units[plant];
+                let plant_flow = members.iter().fold(mzero, |a, &g| a + unit_flow[g]);
                 let h = LinearForm::variable(uh_var.var_id().unwrap().index(), 1.);
                 laws.push(Equation::machine_head(
                     u,
-                    spec.outlet_head_floor,
+                    p.data.topology.outlets[plant].as_ref(),
                     h.clone(),
-                    nlp::linear_form(m, head[a] - point_tw[plant])?,
-                    nlp::linear_form(m, head[b])?,
+                    [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?],
+                    nlp::linear_form(m, plant_flow)?,
                     &q,
                 ));
                 let machine = machines[g].clone();
@@ -1576,20 +1471,13 @@ impl OperatingPoints {
         let controls = schedule.controls()?;
         let mut residuals = vec![0_f64; self.points.len()];
         let pressure = crate::hydraulics::PressureSystems::new(p);
-        let violation = |x: f64, lo: f64, hi: f64, scale: f64| {
-            if x.is_finite() {
-                ((lo - x).max(x - hi)).max(0.) / scale
-            } else {
-                f64::INFINITY
-            }
-        };
         // With held discharge, consecutive observed head spans form a
         // connected interval. The extrema of power, efficiency and admissible
         // flow on their union are exactly the extrema on the full head range.
         // For fixed-speed pumps, the characteristic determines flow from head.
         let mut head_ranges =
             vec![
-                vec![(f64::INFINITY, f64::NEG_INFINITY, 0, 0); p.case().prices.len()];
+                vec![(f64::INFINITY, f64::NEG_INFINITY, 0, 0); p.case().intervals()];
                 s.units.len()
             ];
         for (i, point) in self.points.iter().enumerate() {
@@ -1600,10 +1488,8 @@ impl OperatingPoints {
             for (r, reservoir) in s.reservoirs.iter().enumerate() {
                 if point.groups[p.layout.component(r)] && point.on_curved_storage(p, r) {
                     let limits = p.data.operating.reservoirs[r].interval_storage[operating_t];
-                    excess = excess.max(violation(
+                    excess = excess.max(limits.excess(
                         point.volume(r, &schedule.storage[r], columns),
-                        limits.min,
-                        limits.max,
                         (reservoir.storage.max - reservoir.storage.min).max(1.),
                     ));
                 }
@@ -1615,21 +1501,15 @@ impl OperatingPoints {
                 let on = controls.commitment[g][operating_t];
                 let limits = &p.data.operating.units[g][operating_t];
                 let q = state.unit_flow[g];
-                excess = excess
-                    .max(violation(
-                        q,
-                        if on { limits.flow.min } else { 0. },
-                        if on { limits.flow.max } else { 0. },
-                        u.flow.max.max(1.),
-                    ))
-                    .max(violation(
-                        power[g],
-                        if on { limits.power.min } else { 0. },
-                        if on { limits.power.max } else { 0. },
-                        u.power.max.max(1.),
-                    ));
+                let h = if on {
+                    crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow)
+                } else {
+                    0.
+                };
+                excess = excess.max(crate::hydraulics::machine::machine_excess(
+                    u, limits, on, q, power[g], h,
+                ));
                 if on {
-                    let h = crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow);
                     let range = &mut head_ranges[g][operating_t];
                     if h < range.0 {
                         range.0 = h;
@@ -1639,25 +1519,7 @@ impl OperatingPoints {
                         range.1 = h;
                         range.3 = i;
                     }
-                    excess = excess
-                        .max((-q * h).max(0.) / (u.flow.max.max(1.) * HEAD))
-                        .max(violation(h, u.head.min, u.head.max, HEAD))
-                        .max(violation(
-                            crate::hydraulics::machine::hydraulic_efficiency(u, q, h),
-                            u.minimum_efficiency,
-                            1.,
-                            1.,
-                        ));
-                    if u.pump_characteristic.is_none()
-                        && let crate::Efficiency::Table(table) = &u.efficiency
-                    {
-                        excess = excess.max(violation(
-                            q,
-                            table.envelope_data(h, false).value,
-                            table.envelope_data(h, true).value,
-                            u.flow.max.max(1.),
-                        ));
-                    }
+                    excess = excess.max(u.head.excess(h, HEAD));
                 }
             }
             for (j, members) in p.data.topology.plant_units.iter().enumerate() {
@@ -1679,51 +1541,37 @@ impl OperatingPoints {
                     .sum::<f64>()
                     .max(1.);
                 excess = excess
-                    .max(violation(
-                        q,
-                        if on { limits.flow.min } else { 0. },
-                        limits.flow.max,
-                        qs,
-                    ))
-                    .max(violation(
-                        power_sum,
-                        if on { limits.power.min } else { 0. },
-                        limits.power.max,
-                        ps,
-                    ));
+                    .max(
+                        crate::Bounds::new(if on { limits.flow.min } else { 0. }, limits.flow.max)
+                            .excess(q, qs),
+                    )
+                    .max(
+                        crate::Bounds::new(
+                            if on { limits.power.min } else { 0. },
+                            limits.power.max,
+                        )
+                        .excess(power_sum, ps),
+                    );
             }
             for (e, &q) in state.tunnel_flow.iter().enumerate() {
                 let (a, b) = p.data.topology.tunnel_nodes[e];
                 if !point.groups[p.layout.component(a).min(p.layout.component(b))] {
                     continue;
                 }
-                let cap = if controls.tunnel_opening[e][operating_t] == 0. {
-                    0.
-                } else {
-                    p.data.operating.tunnels[e][operating_t].capacity
+                let interval = &p.data.operating.tunnels[e][operating_t];
+                let opening = controls.tunnel_opening[e][operating_t];
+                let limits = match TunnelLaw::new(p, e, opening) {
+                    Some(_) => interval.flows(),
+                    None => crate::Bounds::new(0., 0.),
                 };
-                excess = excess.max(violation(
-                    q,
-                    if p.data.topology.tunnel_outfalls[e].is_some() {
-                        0.
-                    } else {
-                        -cap
-                    },
-                    cap,
-                    s.tunnels[e].capacity.max(1.),
-                ));
+                excess = excess.max(limits.excess(q, s.tunnels[e].capacity.max(1.)));
             }
-            for (j, limits) in p.data.operating.junctions.iter().enumerate() {
-                let limits = limits[operating_t];
+            for (j, ranges) in p.data.operating.junctions.iter().enumerate() {
                 if !point.groups[p.layout.component(s.reservoirs.len() + j)] {
                     continue;
                 }
-                excess = excess.max(violation(
-                    state.head[s.reservoirs.len() + j],
-                    limits.min,
-                    limits.max,
-                    HEAD,
-                ));
+                excess = excess
+                    .max(ranges[operating_t].excess(state.head[s.reservoirs.len() + j], HEAD));
             }
             residuals[i] = excess;
         }
@@ -1753,12 +1601,7 @@ impl OperatingPoints {
                         .as_ref()
                         .map_or(q, |c| c.trial_discharge(h));
                     let power = u.trial_power(q, h);
-                    excess = excess.max(violation(
-                        power,
-                        limits.power.min,
-                        limits.power.max,
-                        u.power.max.max(1.),
-                    ));
+                    excess = excess.max(limits.power.excess(power, u.power.max.max(1.)));
                 }
                 // The interval envelope is determined by these two head
                 // extrema. Add both so its full head span is constrained.

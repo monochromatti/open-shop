@@ -1,6 +1,10 @@
 //! Spinning reserve capacity at scheduled hydraulic node heads.
 
-use crate::{Attribute, Error, Object, RampRates, ScheduleCase, UnitMode, model::Topology};
+use crate::operation::{
+    data::OperatingData,
+    limits::{Measure, Narrowing, Part},
+};
+use crate::{Error, ScheduleCase, Series, UnitMode, model::Topology};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -10,17 +14,17 @@ pub struct ReserveGroup {
     pub name: String,
     pub units: Vec<String>,
     #[serde(default)]
-    pub up_requirement: f64,
+    pub up_requirement: Series,
     #[serde(default)]
-    pub down_requirement: f64,
+    pub down_requirement: Series,
     #[serde(default)]
-    pub up_price: f64,
+    pub up_price: Series,
     #[serde(default)]
-    pub down_price: f64,
+    pub down_price: Series,
     #[serde(default)]
-    pub up_max: Option<f64>,
+    pub up_max: Option<Series>,
     #[serde(default)]
-    pub down_max: Option<f64>,
+    pub down_max: Option<Series>,
     /// Currency/(MW·hour). Omit to make both requirements hard.
     #[serde(default)]
     pub shortfall_cost: Option<f64>,
@@ -40,10 +44,10 @@ impl ReserveGroup {
             name: name.into(),
             units,
             response_hours,
-            up_requirement: 0.,
-            down_requirement: 0.,
-            up_price: 0.,
-            down_price: 0.,
+            up_requirement: Series::default(),
+            down_requirement: Series::default(),
+            up_price: Series::default(),
+            down_price: Series::default(),
             up_max: None,
             down_max: None,
             shortfall_cost: None,
@@ -53,10 +57,11 @@ impl ReserveGroup {
 }
 
 /// Per-unit spinning reserve availability and qualified energy in MWh.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReserveQualification {
-    pub available: bool,
+    /// 1 while the unit can deliver reserves and 0 otherwise.
+    pub available: Series,
     pub up_energy: Option<f64>,
     pub down_energy: Option<f64>,
 }
@@ -64,7 +69,7 @@ pub struct ReserveQualification {
 impl Default for ReserveQualification {
     fn default() -> Self {
         Self {
-            available: true,
+            available: 1.0.into(),
             up_energy: None,
             down_energy: None,
         }
@@ -138,16 +143,14 @@ impl ReserveData {
             .reservoirs
             .iter()
             .map(|x| x.name.as_str())
-            .chain(s.junctions.iter().map(|x| x.name.as_str()))
+            .chain(s.junctions())
             .chain(s.boundaries.iter().map(|x| x.name.as_str()))
             .chain(s.tunnels.iter().map(|x| x.name.as_str()))
-            .chain(s.tunnel_interlocks.iter().map(|x| x.name.as_str()))
             .chain(s.commitment_exclusions.iter().map(|x| x.name.as_str()))
             .chain(s.plants.iter().map(|x| x.name.as_str()))
             .chain(s.units.iter().map(|x| x.name.as_str()))
             .chain(s.rivers.iter().map(|x| x.name.as_str()))
-            .chain(case.flow_requirements.iter().map(|x| x.name.as_str()))
-            .chain(case.soft_constraints.iter().map(|x| x.name.as_str()))
+            .chain(case.limits.iter().map(|x| x.name.as_str()))
             .collect();
         let mut groups = Vec::new();
         let mut response_hours = vec![None::<f64>; s.plants.len()];
@@ -164,17 +167,8 @@ impl ReserveData {
                 || group
                     .shortfall_cost
                     .is_some_and(|p| !p.is_finite() || p <= 0.)
-                || [
-                    group.up_requirement,
-                    group.down_requirement,
-                    group.activation_hours,
-                ]
-                .into_iter()
-                .chain(group.up_max)
-                .chain(group.down_max)
-                .any(|v| !v.is_finite() || v < 0.)
-                || !group.up_price.is_finite()
-                || !group.down_price.is_finite()
+                || !group.activation_hours.is_finite()
+                || group.activation_hours < 0.
             {
                 return Err(Error::Input(format!(
                     "{}: invalid reserve market, response or activation data",
@@ -211,37 +205,32 @@ impl ReserveData {
                 );
             }
             let ceiling: f64 = units.iter().map(|&g| s.units[g].power.max).sum();
-            let object = Object::ReserveGroup(group.name.clone());
-            let market = case.grid[..case.prices.len()]
-                .iter()
-                .map(|&t| {
-                    let at = |attribute, default| {
-                        case.operations
-                            .iter()
-                            .find(|s| s.object == object && s.attribute == attribute)
-                            .and_then(|s| s.at(t, Some(default), false))
-                            .unwrap_or(default)
-                    };
-                    [
-                        Market {
-                            requirement: at(Attribute::ReserveUpRequirement, group.up_requirement),
-                            price: at(Attribute::ReserveUpPrice, group.up_price),
-                            maximum: at(Attribute::ReserveUpMax, group.up_max.unwrap_or(ceiling)),
-                        },
-                        Market {
-                            requirement: at(
-                                Attribute::ReserveDownRequirement,
-                                group.down_requirement,
-                            ),
-                            price: at(Attribute::ReserveDownPrice, group.down_price),
-                            maximum: at(
-                                Attribute::ReserveDownMax,
-                                group.down_max.unwrap_or(ceiling),
-                            ),
-                        },
-                    ]
-                })
-                .collect::<Vec<_>>();
+            let nonnegative = |v: f64| v >= 0.;
+            let market = |requirement: &Series, price: &Series, maximum: Option<&Series>| {
+                let course =
+                    |series: &Series| series.intervals(&group.name, &case.grid, nonnegative);
+                let requirement = course(requirement)?;
+                let price = price.intervals(&group.name, &case.grid, |_| true)?;
+                let maximum = course(maximum.unwrap_or(&ceiling.into()))?;
+                Ok::<_, Error>(requirement.into_iter().zip(price).zip(maximum).map(
+                    |((requirement, price), maximum)| Market {
+                        requirement,
+                        price,
+                        maximum,
+                    },
+                ))
+            };
+            let up = market(
+                &group.up_requirement,
+                &group.up_price,
+                group.up_max.as_ref(),
+            )?;
+            let down = market(
+                &group.down_requirement,
+                &group.down_price,
+                group.down_max.as_ref(),
+            )?;
+            let market: Vec<_> = up.zip(down).map(|(up, down)| [up, down]).collect();
             if market.iter().zip(case.grid.windows(2)).any(|(pair, w)| {
                 pair.iter().any(|m| {
                     let dt = w[1] - w[0];
@@ -261,23 +250,13 @@ impl ReserveData {
             .units
             .iter()
             .map(|unit| {
-                let object = Object::Unit(unit.name.clone());
-                let series = case
-                    .operations
-                    .iter()
-                    .find(|s| s.object == object && s.attribute == Attribute::ReserveAvailable);
-                case.grid[..case.prices.len()]
-                    .iter()
-                    .map(|&t| {
-                        let default = f64::from(unit.reserve.available);
-                        series
-                            .and_then(|s| s.at(t, Some(default), false))
-                            .unwrap_or(default)
-                            != 0.
-                    })
-                    .collect()
+                let states = unit
+                    .reserve
+                    .available
+                    .intervals(&unit.name, &case.grid, |v| v == 0. || v == 1.)?;
+                Ok(states.into_iter().map(|v| v > 0.).collect())
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         Ok(Self {
             groups,
             available,
@@ -286,21 +265,28 @@ impl ReserveData {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Output {
+    Flow,
+    Power,
+}
+
+/// Change of the output that rate limits permit within the response time,
+/// upward or downward.
 pub(crate) fn response_allowance(
-    case: &ScheduleCase,
-    object: &Object,
-    rates: &RampRates,
-    attributes: [Attribute; 2],
+    operating: &OperatingData,
+    part: Part,
+    output: Output,
     time: f64,
     hours: f64,
     direction: usize,
 ) -> Option<f64> {
-    let rate = [rates.up, rates.down][direction];
-    let end = time + hours;
-    case.operations
-        .iter()
-        .find(|s| s.object == *object && s.attribute == attributes[direction])
-        .map_or_else(|| rate.map(|r| r * hours), |s| s.integral(time, end, rate))
+    let rates = match output {
+        Output::Flow => Narrowing::flow(&operating.limits, part, Measure::Rate),
+        Output::Power => Narrowing::power(&operating.limits, part, Measure::Rate),
+    };
+    let change = rates.change(time, time + hours);
+    [change.up, change.down][direction]
 }
 
 mod model;

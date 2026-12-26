@@ -7,6 +7,20 @@ def bounds(lower, upper):
     return {"min": lower, "max": upper}
 
 
+def steps(op, factor=1.0):
+    return {"times": op["times"], "values": [value * factor for value in op["values"]]}
+
+
+def flow(name):
+    return {"flow": {"through": [name]}}
+
+
+def crest(elevation, width):
+    """The end of a tunnel in the lake that supplies it, at least this high."""
+    return dict(kind="opening", floor=elevation,
+                section=dict(width=dict(x=[0.0, 1.0], y=[width, width]), open_top=True))
+
+
 def schedule_case(case):
     volume = CUBIC_METRES_PER_MILLION
     grid = case["grid"]
@@ -32,10 +46,15 @@ def schedule_case(case):
     plants = [
         dict(
             name=p["name"], source=p["source"], target=p["target"],
-            power_max=p["pmax"], outlet_head_floor=p["outlet_head_floor"],
+            outlet=[dict(kind="sill", level=p["outlet_level"])],
             discharge_river=p.get("discharge_river"),
         )
         for p in case["plants"]
+    ]
+    limits = [
+        dict(name=f"{p['name']} power", quantity=dict(power=[p["name"]]),
+             window="always", max=p["pmax"])
+        for p in case["plants"] if p["pmax"] is not None
     ]
     units = []
     for unit in case["generators"]:
@@ -44,6 +63,9 @@ def schedule_case(case):
             dict(x=table["discharge"], y=[row[j] for row in table["efficiency"]])
             for j in range(len(table["heads"]))
         ]
+        # The unit was in its first state for `initial_age` hours.
+        start, age = grid[0], unit["initial_age"]
+        on = dict(times=[start - age, start], values=[unit["initial_on"]])
         units.append(dict(
             name=unit["name"], plant=unit["plant"],
             flow=bounds(unit["qmin"], unit["qmax"]),
@@ -55,9 +77,9 @@ def schedule_case(case):
                 options=dict(interpolation="linear", head_extrapolation=table["head_extrapolation"]),
             ),
             minimum_efficiency=unit["min_efficiency"],
-            generator_efficiency_curve=unit["generator_efficiency_curve"],
-            operation=dict(
-                initial_on=bool(unit["initial_on"]), initial_duration=unit["initial_age"],
+            electrical_efficiency=unit["generator_efficiency_curve"],
+            history=dict(on=on),
+            switching=dict(
                 minimum_up_time=unit["minup"], minimum_down_time=unit["mindown"],
                 startup_cost=unit["startup"], shutdown_cost=unit["shutdown"],
             ),
@@ -69,58 +91,71 @@ def schedule_case(case):
         r["name"]: f"__river_merge__{r['name']}"
         for r in case["rivers"] if r["law"] == "junction"
     }
+    tunnels = [
+        dict(name=t["name"], source=t["source"], target=t["target"],
+             capacity=t["capacity"],
+             passage=[
+                 *([crest(**t["source_mouth"])] if "source_mouth" in t else []),
+                 *([dict(kind="loss", factor=t["resistance"])] if t["resistance"] else []),
+                 # Above the lake there, water falls freely from the tunnel.
+                 *([dict(kind="sill", level=t["target_mouth"]["elevation"])]
+                   if "target_mouth" in t else []),
+             ])
+        for t in case["tunnels"]
+    ]
     rivers = []
     for r in case["rivers"]:
-        law = r["law"]
+        name, law = r["name"], r["law"]
+        source = merge_nodes.get(name, r["source"])
         if law == "weir":
-            discharge_law = dict(kind="level", curve=r["discharge_curve"])
-            gate = bounds(1.0, 1.0)
-        elif law in {"controlled", "junction"}:
-            discharge_law = dict(kind="controlled")
-            gate = bounds(0.0, 1.0)
-        else:
-            raise ValueError(f"{r['name']}: unsupported discharge law {law}")
+            # Water falls over the crest into a river that starts below it.
+            tunnels.append(dict(
+                name=f"{name} crest", source=source, target=name,
+                capacity=r["capacity"],
+                passage=[dict(kind="rating", openings=[1.0], discharge=[r["discharge_curve"]])],
+            ))
+            source = f"Below {name} crest"
+        elif law not in {"controlled", "junction"}:
+            raise ValueError(f"{name}: unsupported discharge law {law}")
         rivers.append(dict(
-            name=r["name"], source=merge_nodes.get(r["name"], r["source"]),
+            name=name, source=source,
             target=merge_nodes.get(r["target"], r["target"]), capacity=r["capacity"],
-            inflow=r.get("inflow", 0.0), law=discharge_law, gate=gate,
+            inflow=r.get("inflow", 0.0),
             transport=dict(kind="fixed", delay=r["deterministic_delay"]),
             water_value=r["water_value"] / volume,
-            operation=dict(flow_cost=r.get("flow_cost", 0.0)),
         ))
+        # The source charges currency per (m³/s)·h of released water.
+        if cost := r.get("flow_cost"):
+            limits.append(dict(name=f"{r['name']} use", quantity=flow(r["name"]),
+                               max=dict(value=0.0, price=cost / 3600.0)))
 
-    reservoir_names = {r["name"] for r in reservoirs}
-    river_names = {r["name"] for r in rivers}
-    operations = []
+    reservoir_by_name = {r["name"]: r for r in reservoirs}
+    river_by_name = {r["name"]: r for r in rivers}
     for op in case["operations"]:
         name, attribute = op["object"], op["attribute"]
-        values = op["values"]
-        if name in reservoir_names:
-            kind = "reservoir"
-            if attribute == "vmin":
-                attribute = "storage_min"
-                values = [value * volume for value in values]
-            elif attribute != "inflow":
-                raise ValueError(f"{name}: unsupported reservoir attribute {attribute}")
-        elif name in river_names and attribute in {"inflow", "min_release"}:
-            kind = "river"
+        if name in reservoir_by_name and attribute == "inflow":
+            reservoir_by_name[name]["inflow"] = steps(op)
+        elif name in reservoir_by_name and attribute == "vmin":
+            limits.append(dict(name=f"{name} least storage", quantity=dict(storage=name),
+                               min=steps(op, volume)))
+        elif name in river_by_name and attribute == "inflow":
+            river_by_name[name]["inflow"] = steps(op)
+        elif name in river_by_name and attribute == "min_release":
+            limits.append(dict(name=f"{name} least release", quantity=flow(name),
+                               min=steps(op)))
         else:
             raise ValueError(f"{name}: unsupported operating attribute {attribute}")
-        operations.append(dict(object={kind: name}, attribute=attribute,
-                               times=op["times"], values=values))
 
+    # The ranges of the other heads follow from the levels around each junction.
+    limits.extend(
+        dict(name=f"{j['name']} submerged", quantity=dict(level=j["name"]), min=j["floor"])
+        for j in case["junctions"] if "floor" in j)
     return dict(
         system=dict(
             reservoirs=reservoirs, plants=plants, units=units, rivers=rivers,
             boundaries=case["boundaries"],
-            junctions=[dict(name=j["name"], head=bounds(j["hmin"], j["hmax"]))
-                       for j in case["junctions"]],
-            tunnels=[dict(name=t["name"], source=t["source"], target=t["target"],
-                          capacity=t["capacity"], loss_factor=t["resistance"],
-                          opening=t["opening"],
-                          **{end: t[end] for end in ("source_mouth", "target_mouth") if end in t})
-                     for t in case["tunnels"]],
+            tunnels=tunnels,
         ),
-        grid=grid, prices=case["prices"], operations=operations,
+        grid=grid, prices=dict(times=grid[:-1], values=case["prices"]), limits=limits,
         terminal_values=terminal_values,
     )

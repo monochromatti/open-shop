@@ -58,18 +58,17 @@ impl PreparedProblem<'_> {
         } else {
             Purpose::Optimum
         };
-        let physical = match self.reconstruct_before(controls, deadline) {
-            Ok(s) => s,
+        let (refined, physical) = match self.reconstruct_before(controls, deadline) {
+            Ok(s) => (None, s),
             Err(Error::HydraulicStep { .. }) => {
-                self.reconstruct_refining(
+                let grids = self.layout.schedule_time(&self.data.topology);
+                let (finer, s) = self.reconstruct_refining(
                     controls,
-                    self.layout
-                        .schedule_time(&self.data.topology)
-                        .component_grids(),
+                    grids.component_grids(),
                     self.routing.transport_substeps,
                     deadline,
-                )?
-                .1
+                )?;
+                (Some(finer), s)
             }
             // Commands of a relaxation need not have a physical state.
             Err(error)
@@ -83,7 +82,7 @@ impl PreparedProblem<'_> {
         // If replay exposes a limit violation, let dispatch change the flows.
         // Repeatedly subdividing its time steps cannot repair an excursion.
         let mut physical = if physical.validation.feasible {
-            self.integrate_controls(
+            refined.as_ref().unwrap_or(self).integrate_controls(
                 physical,
                 controls,
                 &options.time_accuracy,

@@ -22,7 +22,7 @@ use std::{
 pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
 
 /// Tunnel and unit laws near the trajectory that follows from controls.
-pub(super) type Laws<'a> = dyn Fn(&Controls) -> Option<Linearization<'a>> + Sync + 'a;
+pub(super) type Laws<'a> = dyn Fn(&Controls) -> Option<Linearization> + Sync + 'a;
 
 /// A continuous master and its solution.
 pub(super) type Start = Box<(Program, Vec<f64>)>;

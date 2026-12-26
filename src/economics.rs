@@ -55,30 +55,21 @@ pub struct ObjectiveComponents {
     pub transit_value: f64,
     pub reserve_revenue: f64,
     pub reserve_shortfall_cost: f64,
-    pub unit_startup_cost: f64,
-    pub unit_shutdown_cost: f64,
+    /// Costs of starting and of stopping units, plants and rivers.
+    pub startup_cost: f64,
+    pub shutdown_cost: f64,
     pub gate_adjustment_cost: f64,
-    pub river_change_cost: f64,
-    /// Usage cost of released river water.
-    pub river_usage_cost: f64,
-    pub river_startup_cost: f64,
-    pub river_shutdown_cost: f64,
-    pub release_penalty_cost: f64,
-    pub soft_penalty_cost: f64,
+    /// Cost of what exceeds the limits, over all limits.
+    pub limit_cost: f64,
 }
 
 impl ObjectiveComponents {
     pub fn total(&self) -> f64 {
         self.energy_revenue + self.reservoir_value + self.transit_value + self.reserve_revenue
-            - self.unit_startup_cost
-            - self.unit_shutdown_cost
+            - self.startup_cost
+            - self.shutdown_cost
             - self.gate_adjustment_cost
-            - self.river_change_cost
-            - self.river_usage_cost
-            - self.river_startup_cost
-            - self.river_shutdown_cost
-            - self.release_penalty_cost
-            - self.soft_penalty_cost
+            - self.limit_cost
             - self.reserve_shortfall_cost
     }
 }
@@ -124,15 +115,18 @@ pub(crate) fn water_value_change(
     value
 }
 
+/// `Σ c |b_t − b_{t−1}|` over the gates that cost something to move. The first
+/// movement is free if the opening before the start is unknown.
 pub(crate) fn gate_adjustment_cost(tunnels: &[crate::Tunnel], openings: &[Vec<f64>]) -> f64 {
     tunnels
         .iter()
         .zip(openings)
-        .map(|(e, row)| {
-            let mut previous = e.initial_opening.unwrap_or(e.opening);
+        .filter_map(|(tunnel, row)| Some((tunnel.gate.as_ref()?, row)))
+        .map(|(gate, row)| {
+            let mut previous = gate.history.last().unwrap_or(row[0]);
             row.iter()
                 .map(|&a| {
-                    let cost = (a - previous).abs() * e.gate_adjustment_cost;
+                    let cost = (a - previous).abs() * gate.adjustment_cost;
                     previous = a;
                     cost
                 })

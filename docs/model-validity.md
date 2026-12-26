@@ -9,10 +9,18 @@ a case; they do not follow from passing the numerical validation.
 - Reservoir level curves must be nondecreasing. Their integral mean preserves
   storage work in real arithmetic, but does not guarantee time accuracy or
   uniqueness of the implicit step.
-- Tunnel connections are assumed submerged; their signed resistance laws
-  dissipate energy. Represent dry entrances with a supported outlet law.
-  The model has no water hammer, momentum state or inlet geometry.
-- A passive reference-level-dependent channel can have multiple implicit
+- Tunnel connections are assumed submerged unless they are described by a
+  passage; their signed resistance laws dissipate energy. The model has no water
+  hammer or momentum state.
+- A passage assumes slowly varying flow in uniform reaches with horizontal
+  floors. It has no waves, hydraulic jumps, trapped air, travel time or stored
+  water, and equates water level with energy level between elements. With the
+  default contraction 2/3 an opening matches free weir theory. It passes 6–9%
+  more than a sluice gate with contraction 0.61, and 3–14% more than
+  Villemonte's formula for a drowned weir. Below 1 cm of depth an element keeps
+  its conductance at 1 cm. An outlet into a river assumes that water falls
+  freely; the river below does not hinder it.
+- A channel whose measured loss depends on a water level can have multiple implicit
   roots. Even affine passive equalization can overshoot with a long step.
   Adaptive replay reduces these risks; it is not a general convergence proof.
 - An unanchored pressure component may admit a common head shift.

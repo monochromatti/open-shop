@@ -48,15 +48,19 @@ flow, parallel reaches carry one cost step each, up to 200 m³/s in total.
 Reservoirs may rise above HRL, to the end of the source's level curve, and then
 spill. Bypasses that the source closes permanently are left out.
 
-Conditional environmental waivers, reserve products and source soft-bound
-penalties are outside this reconstruction. River capacities are hard, and the
+Conditional environmental waivers, reserve products and the source's penalties
+for exceeded limits are outside this reconstruction. River capacities are hard, and the
 dataset supplies no calibrated river delays. Invalid initial storage fails
 instead of being clipped.
 
 Lakes that start above their tunnel mouths are kept above them. In winter and
 spring Førsvatn and Våmarvatn often start below: then the lake keeps its full
-storage range and that end of the tunnel follows the wet and dry mouth law. Its
-inlet width is an estimate from the tunnel's length and friction. The gap
+storage range and no water passes that end of the tunnel below the height of the
+mouth. Water that enters the tunnel there passes a crest, whose
+width is an estimate from the tunnel's length and friction. Water that leaves
+it falls freely, without the depth that this takes: Totak then supplies
+Våmarvatn as long as it stands above the mouth. With a crest of the estimated
+width at this end too, income in the January week's first two days is 22% lower. The gap
 between schedule and bound is larger for winter starts; see the
 [solver benchmarks](../../docs/solver-experiments.md#current-inputs).
 

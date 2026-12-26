@@ -3,11 +3,13 @@
 //!
 //! ```text
 //!   friction    loss ≥ 3 R q|q| Q − 2 R |q|³                 tangent at Q = q
+//!   passage     Q ≤ α H_s + β H_r + γ                        passages.rs
 //!   unit        P ≤ α x + a q + c · on                       surface.rs
 //!   plant       Σ P ≤ α Σ x + Σ a_g q_g + Σ c_g on_g + c₀    units share a head
 //!   storage     E ≤ chord of Ψ over the volumes of one part of the tree
 //! ```
 
+use super::passages::PassageStep;
 use super::surface::{Plane, PowerSurface, Reach};
 use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL};
 use crate::{
@@ -102,6 +104,7 @@ pub(super) struct EnergyRows {
     /// Units of one plant, which share its head.
     pub stations: Vec<Vec<usize>>,
     pub tunnels: Vec<TunnelStep>,
+    pub passages: Vec<PassageStep>,
     pub stores: Vec<Store>,
     pub hours: Vec<f64>,
     /// Highest price, currency per MWh.
@@ -123,7 +126,8 @@ impl EnergyRows {
         let mut rows = Vec::new();
         let steps = self.hours.len();
         let units = self.units.iter().flatten().count() + self.stations.len();
-        let part = budget / (self.tunnels.len() + units * steps).max(1) as f64;
+        let part =
+            budget / (self.tunnels.len() + self.passages.len() + units * steps).max(1) as f64;
         let excess = |t: usize| {
             (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * GRAVITY)
         };
@@ -138,6 +142,12 @@ impl EnergyRows {
             if loss < law - excess(step.t) / GRAVITY {
                 rows.push(self.loss_tangent(step, q));
             }
+        }
+        // One m³/s is worth the energy of a head of ordinary size.
+        let head = self.energy_scale / self.flow_scale;
+        for step in &self.passages {
+            let tolerance = excess(step.t) / GRAVITY / head;
+            rows.extend(step.violated(&x, self.flow_scale, tolerance));
         }
         for unit in self.units.iter().flatten() {
             for (t, step) in unit.steps.iter().enumerate() {
@@ -188,6 +198,19 @@ impl EnergyRows {
             rows
         };
         std::thread::scope(|scope| {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let share = self.passages.len().div_ceil(threads).max(1);
+            let passages: Vec<_> = self
+                .passages
+                .chunks(share)
+                .map(|steps| {
+                    let planes = |step: &PassageStep| step.initial(self.flow_scale);
+                    scope.spawn(move || steps.iter().flat_map(planes).collect::<Vec<_>>())
+                })
+                .collect();
+            for planes in passages {
+                rows.extend(planes.join().expect("passage planes"));
+            }
             let units: Vec<_> = self
                 .units
                 .iter()

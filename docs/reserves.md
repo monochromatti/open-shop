@@ -28,14 +28,14 @@ upward (or downward) activation must be deliverable at once.
   `down_requirement` are the obligations in MW; `response_hours` is the full
   activation time. FCR-N uses one group with equal up and down requirements.
 - **Eligibility** is the group's unit list, together with each unit's
-  `reserve.available` and the `ReserveAvailable` series. A unit outside the
+  `reserve.available`, which may change over time. A unit outside the
   list has no allocation variable for that product.
 - **Shared headroom.** Allocations of all groups add up per unit:
   `Σ up ≤ P_max − P` and `Σ down ≤ P − P_min`, at the unit's operating limits.
   The activated operating points must also respect discharge limits at the
   scheduled heads.
 - **Response.** The fastest response time among a plant's groups and the
-  unit and plant power ramps limit the total change that the reserved bands
+  rate limits on unit and plant power limit the total change that the reserved bands
   may demand.
 - **Energy.** A positive `activation_hours` requires per-unit energy
   budgets, which allocations across groups share.
@@ -45,10 +45,10 @@ upward (or downward) activation must be deliverable at once.
 ## Hydraulics
 
 Each station's up and down operating points use the scheduled node heads,
-their own total discharge through the common tailrace (`tailwater_curve` or
-`tailrace_loss`), and the unit conversion laws. Holding node heads fixed
-during the response is an approximation: activation routing, reservoir level
-changes and pressure transients during the activation are not modeled.
+their own total discharge through the plant's `outlet`, and the unit conversion
+laws. Holding node heads fixed during the response is an approximation:
+activation routing, reservoir level changes and pressure transients during the
+activation are not modeled.
 
 ## What the groups do not encode
 

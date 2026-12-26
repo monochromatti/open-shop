@@ -1,6 +1,7 @@
 //! Project physical trajectories to solver coordinates and decode solver iterates.
 
 use crate::numerics::accuracy::PHYSICAL;
+use crate::numerics::time_grid::map_rows;
 use crate::optimization::start::{DiscreteControls, StartingPoint};
 use crate::{Error, PreparedProblem, Schedule, Validation, deadline::Deadline};
 use oximo::expr::VarId;
@@ -10,7 +11,6 @@ pub(crate) struct DispatchVariables {
     pub flow: Vec<Vec<VarId>>,
     pub tunnel_flow: Vec<Vec<VarId>>,
     pub river_withdrawal: Vec<Vec<VarId>>,
-    pub river_opening: Vec<Vec<VarId>>,
     /// Continuous tunnel gate positions by control interval.
     pub tunnel_opening: Vec<Vec<Option<VarId>>>,
     pub junction_head: Vec<Vec<VarId>>,
@@ -28,7 +28,6 @@ pub(crate) struct DispatchInitial {
     pub flow: Vec<Vec<f64>>,
     pub tunnel_flow: Vec<Vec<f64>>,
     pub river_withdrawal: Vec<Vec<f64>>,
-    pub river_opening: Vec<Vec<f64>>,
     pub head: Vec<Vec<f64>>,
     pub reserve_capacity: Option<crate::ReserveCapacity>,
 }
@@ -45,7 +44,6 @@ impl DispatchInitial {
             flow: projected.flow,
             tunnel_flow: projected.tunnel_flow,
             river_withdrawal: projected.river_withdrawal,
-            river_opening: projected.river_opening,
             head: projected.head,
             reserve_capacity: projected.reserve_capacity,
         })
@@ -98,7 +96,6 @@ impl DispatchVariables {
                 0.,
                 scale,
             );
-            set(&self.river_opening[k], &schedule.river_opening[e], 0., 1.);
         }
         for (ids, row) in self
             .junction_head
@@ -140,7 +137,6 @@ impl DispatchVariables {
         deadline.check()?;
         let (case, routing) = (problem.case(), &problem.routing);
         let layout = &problem.layout;
-        let river_mesh = |r| layout.outlet(r).unwrap_or_else(|| layout.river_base());
         // A control can always be chosen within its limits. What the solver may
         // still exceed is a limit on what follows from the controls.
         let unit_flow: Vec<Vec<f64>> = self
@@ -185,17 +181,15 @@ impl DispatchVariables {
                     .collect()
             })
             .collect();
-        let mut river_opening = vec![vec![0.; case.prices.len()]; case.system.rivers.len()];
+        let rivers = case.system.rivers.len();
+        let mut river_withdrawal = vec![vec![0.; case.intervals()]; rivers];
         for (k, &river) in routing.outlets.iter().enumerate() {
-            river_opening[river] = river_mesh(river)
-                .cells
-                .iter()
-                .enumerate()
-                .map(|(t, cells)| {
-                    let limits = problem.data.operating.river_gate[river][t];
-                    x[self.river_opening[k][cells.start].index()].clamp(limits.min, limits.max)
-                })
-                .collect();
+            for (j, cells) in layout.outlet(river).unwrap().cells.iter().enumerate() {
+                let q = self.river_withdrawal[k][cells.start];
+                let greatest = problem.data.operating.greatest_withdrawal(river, j);
+                river_withdrawal[river][j] =
+                    (self.river_flow_scale[river] * x[q.index()]).clamp(0., greatest);
+            }
         }
         let junction_head: Vec<Vec<f64>> = self
             .junction_head
@@ -203,7 +197,7 @@ impl DispatchVariables {
             .map(|row| row.iter().map(|i| x[i.index()]).collect())
             .collect();
         let nr = case.system.reservoirs.len();
-        let nj = case.system.junctions.len();
+        let nj = problem.data.topology.junctions.len();
         let head_guess = if nj == 0 {
             None
         } else {
@@ -221,12 +215,8 @@ impl DispatchVariables {
             head_guess,
             reserve_capacity,
             commitment: controls.unit_on.clone(),
-            unit_flow: unit_flow
-                .iter()
-                .enumerate()
-                .map(|(g, row)| layout.unit_flow(g).mean_row(row, 0.))
-                .collect::<Result<Vec<_>, _>>()?,
-            river_opening,
+            unit_flow: map_rows(&unit_flow, |g, row| layout.unit_flow(g).mean_row(row, 0.))?,
+            river_withdrawal,
             tunnel_opening,
         })
     }
@@ -291,25 +281,15 @@ impl DispatchVariables {
             storage,
             unit_flow,
             tunnel_flow,
-            tunnel_opening: physical_controls
-                .tunnel_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| layout.tunnel(e).hold_row(row))
-                .collect::<Result<Vec<_>, _>>()?,
+            tunnel_opening: map_rows(&physical_controls.tunnel_opening, |e, row| {
+                layout.tunnel(e).hold_row(row)
+            })?,
             gate_adjustment_cost: 0.,
             reserves: None,
             river_withdrawal: (0..case.system.rivers.len())
                 .map(|e| vec![0.; river_mesh(e).dt.len()])
                 .collect(),
-            river_opening: physical_controls
-                .river_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| river_mesh(e).hold_row(row))
-                .collect::<Result<Vec<_>, _>>()?,
-            observed_flow: Vec::new(),
-            observed_volume: Vec::new(),
+            limits: Vec::new(),
             river_release: Vec::new(),
             river_arrival_volume: Vec::new(),
             river_storage: Vec::new(),
@@ -318,16 +298,9 @@ impl DispatchVariables {
             plant_flow: Vec::new(),
             plant_power: Vec::new(),
             head: Vec::new(),
-            commitment: controls
-                .unit_on
-                .iter()
-                .enumerate()
-                .map(|(g, row)| layout.unit_flow(g).hold_row(row))
-                .collect::<Result<Vec<_>, _>>()?,
-            soft_slacks: vec![],
-            soft_penalty_cost: 0.,
-            release_shortfall_volume: vec![],
-            release_penalty_cost: 0.,
+            commitment: map_rows(&controls.unit_on, |g, row| {
+                layout.unit_flow(g).hold_row(row)
+            })?,
             terminal_income: Vec::new(),
             objective: 0.,
             solver_status: None,

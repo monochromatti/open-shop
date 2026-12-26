@@ -1,22 +1,15 @@
-//! Reservoir surface ranges over absolute-hour windows, including prior storage.
+//! Limits on the range of a water level over a period, including prior storage.
+//!
+//! The extrema of the level occur at vertices and interior knots of the
+//! represented storage. With an unknown floor `f` for each period,
+//!
+//! ```text
+//!   f ≤ z(t) ≤ f + max_change
+//! ```
+use super::limits::{Measured, Place, ResolvedLimit, Window};
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{Bounds, Error, ScheduleCase, numerics::LinearForm, river::Routing};
-use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LevelWindow {
-    pub start_time: f64,
-    pub end_time: f64,
-    pub max_change: f64,
-}
-/// Observed storage vertices, m³, connected by linear interpolation in time.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StorageHistory {
-    pub times: Vec<f64>,
-    pub storage: Vec<f64>,
-}
 pub(crate) struct StoragePoint {
     pub interval: usize,
     pub fraction: f64,
@@ -37,6 +30,7 @@ pub(crate) struct LevelEquations {
 impl LevelEquations {
     pub fn new(
         case: &ScheduleCase,
+        limits: &[ResolvedLimit],
         routing: &Routing,
         layout: &crate::model::time_layout::HydraulicLayout,
     ) -> Result<Self, Error> {
@@ -45,128 +39,100 @@ impl LevelEquations {
         for (i, r) in case.system.reservoirs.iter().enumerate() {
             let mesh = layout.node(i);
             let invalid = |message: &str| Error::Input(format!("{}: {message}", r.name));
-            if let Some(h) = &r.operation.history {
-                if h.times.is_empty()
-                    || h.times.len() != h.storage.len()
-                    || h.times.last() != Some(&start)
-                    || h.storage.last() != Some(&r.initial_storage)
-                    || !h.times.iter().all(|v| v.is_finite())
-                    || !h
-                        .times
-                        .windows(2)
-                        .all(|w| w[1] > w[0] && (w[1] - w[0]).is_finite())
-                    || !h.storage.iter().all(|v| v.is_finite() && *v >= 0.)
-                {
-                    return Err(invalid(
-                        "storage history must be finite, ordered and end at the initial storage and time",
-                    ));
-                }
-                let lo = h.storage.iter().copied().fold(r.storage.min, f64::min);
-                let hi = h.storage.iter().copied().fold(r.storage.max, f64::max);
+            let history = &r.history;
+            history.validate(&r.name, start)?;
+            if history.last().is_some_and(|v| v != r.initial_storage) {
+                return Err(invalid("past storage must end at the initial storage"));
+            }
+            if !history.is_empty() {
+                let past = history.range(history.times[0], start)?;
+                let lo = past.min.min(r.storage.min);
+                let hi = past.max.max(r.storage.max);
                 r.level.validate(Bounds::new(lo, hi), &r.name)?;
             }
-            for w in &r.operation.level_windows {
-                if !w.start_time.is_finite()
-                    || !w.end_time.is_finite()
-                    || w.end_time <= w.start_time
-                    || !(w.end_time - w.start_time).is_finite()
-                    || !w.max_change.is_finite()
-                    || w.max_change < 0.
-                {
-                    return Err(invalid(
-                        "level window requires ordered finite times and nonnegative maximum range",
-                    ));
-                }
-                if w.start_time >= end || w.end_time <= start {
-                    continue;
-                }
-                for time in [w.start_time, w.end_time] {
-                    if start <= time && time <= end && !case.grid.contains(&time) {
-                        return Err(invalid(
-                            "control grid must include level-window endpoints inside the horizon",
-                        ));
+            let own = limits.iter().filter(|l| {
+                l.place == Place::LevelRange && matches!(l.measured, Measured::Level(k) if k == i)
+            });
+            for (limit, times) in own.filter_map(|l| match l.input.observed() {
+                Window::Periods(times) => Some((l, times)),
+                _ => None,
+            }) {
+                for w in times.windows(2) {
+                    let invalid =
+                        |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
+                    let max_change = limit.bounds(w[0]).max;
+                    if w[0] >= end || w[1] <= start || max_change == f64::INFINITY {
+                        continue;
                     }
-                }
-                let mut known_levels = Vec::new();
-                if w.start_time < start {
-                    let h = r
-                        .operation
-                        .history
-                        .as_ref()
-                        .filter(|h| h.times[0] <= w.start_time)
-                        .ok_or_else(|| {
-                            invalid("level window requires complete earlier storage history")
-                        })?;
-                    let a = w.start_time;
-                    let b = w.end_time.min(start);
-                    let mut times = vec![a];
-                    times.extend(h.times.iter().copied().filter(|t| a < *t && *t < b));
-                    times.push(b);
-                    for time in times {
-                        let k = h
-                            .times
-                            .partition_point(|t| *t <= time)
-                            .saturating_sub(1)
-                            .min(h.times.len() - 2);
-                        let fraction = (time - h.times[k]) / (h.times[k + 1] - h.times[k]);
-                        known_levels.push(
-                            r.level.level(
-                                h.storage[k] * (1. - fraction) + h.storage[k + 1] * fraction,
-                            )?,
-                        );
-                    }
-                }
-                if w.start_time <= start {
-                    known_levels.push(r.level.level(r.initial_storage)?);
-                }
-                let lower = r.level.level(r.storage.min)?;
-                let upper = r.level.level(r.storage.max)?;
-                let mut floor = Bounds::new(lower - w.max_change, upper);
-                for &level in &known_levels {
-                    floor.min = floor.min.max(level - w.max_change);
-                    floor.max = floor.max.min(level);
-                }
-                floor.validate(&r.name).map_err(|_| {
-                    invalid("known history violates the level range or its numeric domain")
-                })?;
-                if lower == upper {
-                    continue;
-                }
-                let mut points = Vec::new();
-                let mut previous = None;
-                for (t, path) in routing.storage_shape[i].iter().enumerate() {
-                    for (fraction, correction) in path {
-                        let time = if *fraction == 0. {
-                            mesh.grid[t]
-                        } else if *fraction == 1. {
-                            mesh.grid[t + 1]
-                        } else {
-                            mesh.grid[t] + fraction * (mesh.grid[t + 1] - mesh.grid[t])
-                        };
-                        if time < start.max(w.start_time)
-                            || time > end.min(w.end_time)
-                            || time == start
-                            || previous == Some(time)
-                        {
-                            continue;
+                    for time in [w[0], w[1]] {
+                        if start <= time && time <= end && !case.grid.contains(&time) {
+                            return Err(invalid(
+                                "control grid must include the ends of each period inside the horizon",
+                            ));
                         }
-                        points.push(StoragePoint {
-                            interval: t,
-                            fraction: *fraction,
-                            correction: correction.clone(),
-                        });
-                        previous = Some(time);
                     }
+                    let mut known_levels = Vec::new();
+                    if w[0] < start {
+                        if !history.reaches(w[0]) {
+                            return Err(invalid(
+                                "a period that begins earlier needs the storage from then on",
+                            ));
+                        }
+                        let past = history.range(w[0], w[1].min(start))?;
+                        known_levels.extend([r.level.level(past.min)?, r.level.level(past.max)?]);
+                    }
+                    if w[0] <= start {
+                        known_levels.push(r.level.level(r.initial_storage)?);
+                    }
+                    let lower = r.level.level(r.storage.min)?;
+                    let upper = r.level.level(r.storage.max)?;
+                    let mut floor = Bounds::new(lower - max_change, upper);
+                    for &level in &known_levels {
+                        floor.min = floor.min.max(level - max_change);
+                        floor.max = floor.max.min(level);
+                    }
+                    floor.validate(&r.name).map_err(|_| {
+                        invalid("known history violates the level range or its numeric domain")
+                    })?;
+                    if lower == upper {
+                        continue;
+                    }
+                    let mut points = Vec::new();
+                    let mut previous = None;
+                    for (t, path) in routing.storage_shape[i].iter().enumerate() {
+                        for (fraction, correction) in path {
+                            let time = if *fraction == 0. {
+                                mesh.grid[t]
+                            } else if *fraction == 1. {
+                                mesh.grid[t + 1]
+                            } else {
+                                mesh.grid[t] + fraction * (mesh.grid[t + 1] - mesh.grid[t])
+                            };
+                            if time < start.max(w[0])
+                                || time > end.min(w[1])
+                                || time == start
+                                || previous == Some(time)
+                            {
+                                continue;
+                            }
+                            points.push(StoragePoint {
+                                interval: t,
+                                fraction: *fraction,
+                                correction: correction.clone(),
+                            });
+                            previous = Some(time);
+                        }
+                    }
+                    bands.push(LevelBand {
+                        reservoir: i,
+                        max_change,
+                        cells: mesh.grid.partition_point(|&t| t < start.max(w[0]))
+                            ..mesh.grid.partition_point(|&t| t < end.min(w[1])),
+                        floor,
+                        points,
+                        known_levels,
+                    });
                 }
-                bands.push(LevelBand {
-                    reservoir: i,
-                    max_change: w.max_change,
-                    cells: mesh.grid.partition_point(|&t| t < start.max(w.start_time))
-                        ..mesh.grid.partition_point(|&t| t < end.min(w.end_time)),
-                    floor,
-                    points,
-                    known_levels,
-                });
             }
         }
         Ok(Self { bands })
@@ -261,15 +227,16 @@ impl StoragePoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HydroSystem, Reservoir, StorageCurve};
+    use crate::{HydroSystem, Limit, Measure, Quantity, Reservoir, StorageCurve};
     #[test]
     fn level_windows_check_intermediate_storage_after_hydraulic_refinement() {
-        let mut reservoir = Reservoir {
+        let reservoir = Reservoir {
+            inflow: Default::default(),
             name: "Pool".into(),
             storage: Bounds::new(0., 1e6),
             initial_storage: 5e5,
             water_value: 0.,
-            operation: Default::default(),
+            history: Default::default(),
             level: StorageCurve::Polynomial {
                 reference_volume: 0.,
                 elevation: 0.,
@@ -277,18 +244,19 @@ mod tests {
                 curvature: 0.,
             },
         };
-        reservoir.operation.level_windows.push(LevelWindow {
-            start_time: 0.,
-            end_time: 1.,
-            max_change: 5.,
-        });
-        let c = ScheduleCase::new(
+        let mut c = ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![reservoir],
                 ..Default::default()
             },
             vec![0., 1.],
             vec![0.],
+        );
+        c.limits.push(
+            Limit::new("range", Quantity::level("Pool"))
+                .measure(Measure::Range)
+                .between(0., 1.)
+                .max(5.),
         );
         let topology = c.topology().unwrap();
         let operating = crate::operation::data::OperatingData::new(&c, &topology).unwrap();
@@ -297,7 +265,7 @@ mod tests {
         let routing = Routing::new(&c, &topology, &operating, &mesh, c.transport_substeps).unwrap();
         let layout =
             crate::model::time_layout::HydraulicLayout::common(&c, &topology, &mesh).unwrap();
-        let equations = LevelEquations::new(&c, &routing, &layout).unwrap();
+        let equations = LevelEquations::new(&c, &operating.limits, &routing, &layout).unwrap();
         assert!(equations.residual(&c, &[vec![5e5, 6e5, 5e5]], &[]) > 0.);
         assert_eq!(equations.residual(&c, &[vec![5e5, 5e5, 5e5]], &[]), 0.);
     }

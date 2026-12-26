@@ -51,7 +51,6 @@ pub(super) fn build(
     ];
     let mut arrivals = vec![vec![]; n];
     let mut inventory = vec![vec![]; n];
-    let mut arrival_limits = vec![];
     let mut transfers = vec![];
     let mut has_projection = false;
     let mut delay = vec![0_f64; n];
@@ -129,10 +128,10 @@ pub(super) fn build(
             has_projection = true;
         }
         // Each reach's recorded emissions take precedence before the horizon.
-        let history = RiverWave::history(reach)?;
-        let emitted = match &history {
-            Some(history) => RiverWave::sum(&[(1., history), (1., &current)])?,
-            None => current,
+        let emitted = if reach.history.is_empty() {
+            current
+        } else {
+            RiverWave::sum(&[(1., &reach.history.wave()?), (1., &current)])?
         };
         let (emitted, arrival, transit) = route(
             emitted,
@@ -162,9 +161,6 @@ pub(super) fn build(
                 .collect(),
             grid,
         };
-        arrival_limits.extend(super::operation::arrival_limits(
-            case, operating, i, &arrival,
-        ));
         waves[i] = Some(emitted);
         routed[i] = Some(arrival);
     }
@@ -249,7 +245,6 @@ pub(super) fn build(
         outlets,
         releases,
         arrivals,
-        arrival_limits,
         inventory,
         reservoir_net,
         storage_shape,
@@ -543,55 +538,73 @@ impl RiverPaths {
         Ok(paths)
     }
 
+    /// River flow where the water arrives at the lower end.
+    pub(crate) fn arrival(&self, river: usize) -> &RiverWave {
+        &self.arrival[river]
+    }
+    /// River flow where the water enters the reach.
+    pub(crate) fn entering(&self, river: usize) -> &RiverWave {
+        self.inlet[river].as_ref().unwrap_or(&self.release[river])
+    }
+
+    /// Greatest violation of the bounds between two times, at the knots and
+    /// extrema of the flow at one end of a river.
+    pub(crate) fn flow_residual(
+        &self,
+        river: usize,
+        arriving: bool,
+        [start, end]: [f64; 2],
+        bounds: crate::Bounds,
+        scale: f64,
+        columns: &[f64],
+    ) -> f64 {
+        let wave = if arriving {
+            self.arrival(river)
+        } else {
+            self.entering(river)
+        };
+        let mut residual = 0_f64;
+        let mut left = start;
+        for right in interior_knots(wave, start, end)
+            .iter()
+            .copied()
+            .chain([end])
+        {
+            let coeff: Vec<_> = wave
+                .coefficients_on(left, right)
+                .iter()
+                .map(|q| q.value(columns))
+                .collect();
+            if coeff.iter().any(|x| !x.is_finite()) {
+                return f64::INFINITY;
+            }
+            if !coeff.iter().all(|&q| bounds.contains(q)) {
+                for (_, q) in extrema(&coeff) {
+                    residual = residual.max((bounds.min - q).max(q - bounds.max) / scale);
+                }
+            }
+            left = right;
+        }
+        residual
+    }
+
     pub(crate) fn operating_residual(
         &self,
         case: &ScheduleCase,
         operating: &OperatingData,
         columns: &[f64],
     ) -> f64 {
-        let mut residual: f64 = 0.;
-        let mut check = |wave: &RiverWave, a, b, lower, upper, scale| {
-            let mut left = a;
-            for right in interior_knots(wave, a, b).iter().copied().chain([b]) {
-                let coeff: Vec<_> = wave
-                    .coefficients_on(left, right)
-                    .iter()
-                    .map(|q| q.value(columns))
-                    .collect();
-                if coeff.iter().any(|x| !x.is_finite()) {
-                    residual = f64::INFINITY;
-                    return;
-                }
-                if coeff.iter().any(|&q| q < lower || q > upper) {
-                    for (_, q) in extrema(&coeff) {
-                        residual = residual.max((lower - q).max(q - upper) / scale);
-                    }
-                }
-                left = right;
-            }
-        };
+        let mut residual = 0_f64;
         for (r, river) in case.system.rivers.iter().enumerate() {
-            let scale = river.capacity.max(1.);
             for (t, w) in case.grid.windows(2).enumerate() {
-                let cap = operating.river_capacity[r][t];
-                let lower = if river.law.is_delta() { -cap } else { 0. };
-                check(
-                    self.inlet[r].as_ref().unwrap_or(&self.release[r]),
-                    w[0],
-                    w[1],
-                    lower,
-                    cap,
-                    scale,
-                );
-                let minimum = operating.river_min_arrival[r][t];
-                if minimum > 0.
-                    && matches!(
-                        river.operation.arrival_policy,
-                        crate::ArrivalPolicy::Pointwise
-                    )
-                {
-                    check(&self.arrival[r], w[0], w[1], minimum, f64::INFINITY, scale);
-                }
+                residual = residual.max(self.flow_residual(
+                    r,
+                    false,
+                    [w[0], w[1]],
+                    crate::Bounds::new(0., operating.river_capacity[r][t]),
+                    river.capacity.max(1.),
+                    columns,
+                ));
             }
         }
         residual
@@ -653,7 +666,7 @@ fn roots(coefficients: &[f64]) -> Vec<f64> {
     result
 }
 
-pub(super) fn extrema(coefficients: &[f64]) -> impl Iterator<Item = (f64, f64)> + '_ {
+pub(crate) fn extrema(coefficients: &[f64]) -> impl Iterator<Item = (f64, f64)> + '_ {
     std::iter::once(0.)
         .chain(roots(&derivative(coefficients)))
         .chain([1.])

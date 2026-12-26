@@ -14,6 +14,10 @@
 //! A step of length δ in `y` then moves every quantity by at most the share δ
 //! of what it can do, which is what a trust radius should mean. A variable
 //! without bounds, or with equal ones, keeps the unit of the model.
+//!
+//! In a passage with a film of water all slopes almost vanish. In units of
+//! them, the solver would ask for more than the 1e-9 m to which a simulation
+//! resolves the pressure law. The unit of that row is therefore at least 1 m.
 
 use super::sqp::{Kink, SqpProblem};
 use crate::{Error, numerics::accuracy::LINEAR};
@@ -96,6 +100,9 @@ impl<'a, P: SqpProblem> Dimensionless<'a, P> {
         let mut largest = vec![0_f64; m];
         for (&(i, j), a) in jacobian.iter().zip(&values) {
             largest[i] = largest[i].max((a * units[j]).abs());
+        }
+        for i in problem.metre_rows() {
+            largest[i] = largest[i].max(1.);
         }
         let steepest = gradient
             .iter()

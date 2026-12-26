@@ -1,6 +1,7 @@
 //! Measured piecewise-linear curves and their exact integral means.
 
 use crate::Error;
+use num_dual::DualNum;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -27,6 +28,55 @@ pub(crate) struct Derivatives2 {
     pub value: f64,
     pub gradient: [f64; 2],
     pub hessian: [[f64; 2]; 2],
+}
+/// Curves at increasing levels: `f(x, h)` is linear in `h` between the levels
+/// and holds the nearest curve outside them.
+#[derive(Clone, Debug)]
+pub(crate) struct CurveFamily {
+    levels: Vec<f64>,
+    curves: Vec<TableCurve>,
+}
+impl CurveFamily {
+    pub fn new(levels: Vec<f64>, curves: Vec<TableCurve>) -> Self {
+        Self { levels, curves }
+    }
+    pub fn levels(&self) -> &[f64] {
+        &self.levels
+    }
+    pub fn curves(&self) -> &[TableCurve] {
+        &self.curves
+    }
+    /// The curves on both sides of a level, and the share of the second.
+    fn neighbours<D: DualNum<Primitive = f64> + Copy>(&self, level: D) -> (usize, usize, D) {
+        let (h, last) = (&self.levels, self.levels.len() - 1);
+        if last == 0 || level.re() < h[0] {
+            return (0, 0, D::from(0.));
+        }
+        if level.re() > h[last] {
+            return (last, last, D::from(0.));
+        }
+        let above = h.partition_point(|&v| v <= level.re());
+        let j = above.saturating_sub(1).min(last - 1);
+        (j, j + 1, (level - h[j]) / (h[j + 1] - h[j]))
+    }
+    /// The value, also beyond the ends of the curves.
+    pub fn extended_value<D: DualNum<Primitive = f64> + Copy>(&self, x: D, level: D) -> D {
+        let (j, k, share) = self.neighbours(level);
+        let left = crate::hydraulics::machine::table_value(&self.curves[j], x);
+        if j == k {
+            return left;
+        }
+        left + share * (crate::hydraulics::machine::table_value(&self.curves[k], x) - left)
+    }
+    /// `TableCurve::nearby_kinks` of the curve at `level`.
+    pub fn nearby_kinks(&self, x: f64, level: f64, radius: f64) -> Vec<(f64, f64)> {
+        let (j, k, share) = self.neighbours(level);
+        let left = self.curves[j].nearby_kinks(x, radius);
+        let left = left.map(|(at, drop)| (at, (1. - share) * drop));
+        let right = self.curves[k].nearby_kinks(x, radius);
+        let right = right.map(|(at, drop)| (at, share * drop));
+        left.chain(right.filter(|_| k != j)).collect()
+    }
 }
 impl TableCurve {
     pub fn new(x: Vec<f64>, y: Vec<f64>) -> Result<Self, Error> {

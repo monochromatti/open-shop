@@ -134,7 +134,7 @@ lower and upper bounds.
     [$P_(g t)$], [Positive production or consumption magnitude], [MW],
     [$r_(g k t)^(plus.minus), sigma_(k t)^(plus.minus)$], [Spinning allocation, group shortfall], [MW],
     [$u_(g t), U_(p t)$], [Unit and plant operating states], [${0, 1}$],
-    [$b_(e t), a_(r t)$], [Tunnel position, reservoir outlet opening], [$[0, 1]$],
+    [$b_(e t)$], [Tunnel gate position], [$[0, 1]$],
     table.hline(stroke: 0.7pt),
   ),
   kind: table,
@@ -156,8 +156,8 @@ $ F_(n t) = sum_e B_(n e)^E Q_(e t)
   + sum_r D_(n r) frac(A_(r t), kappa Delta_t)
   - sum_r S_(n r) d_(r t). $ <eq:incidence>
 
-$D_(n r)=1$ if reach $r$ delivers into node $n$, and $S_(n r)=1$ if an outlet
-at $n$ withdraws water into that reach. The other entries are zero.
+$D_(n r)=1$ if reach $r$ delivers into node $n$, and $S_(n r)=1$ if reach $r$
+draws a commanded flow from $n$. The other entries are zero.
 Dividing $A_(r t)$ by $kappa Delta_t$ converts arrival volume to flow rate.
 For a tunnel or plant outfall, $F$ includes the withdrawal from the source
 node. The outfall enters the river balance below. Its outlet head can depend
@@ -176,7 +176,21 @@ $ F_(j t) = 0 quad (j in cal(J)), quad
   quad (t = 0, dots, T). $ <eq:junction>
 
 Initial volumes and volume limits are given data. Junction balances determine
-how flows meet and divide. Boundary nodes have prescribed heads and may
+how flows meet and divide. The network also bounds the head at a junction.
+Water loses energy through a tunnel or turbine, and a pump adds at most its
+greatest head $h^+$. Every path upstream along
+the flow ends at a reservoir or boundary, and so does every path downstream. For
+flow from $a$ to $b$,
+
+$ H_b <= H_a quad "or" quad H_b <= H_a + h^+ $ <eq:junctionrange>
+
+without and with a pump. We start from the levels of reservoirs and
+boundaries, and take at each junction the greatest upper and the least lower
+bound over its connections, since the direction of flow is not known. Water that
+falls into a river leaves above the last floor of its passage. Without flow, open
+tunnels equate the heads. A closed or dry connection leaves the head undetermined,
+and we choose it within the range. A tunnel of capacity $C$ without a gate also
+gives $abs(H_a-H_b) <= R C^2$. Boundary nodes have prescribed heads and may
 exchange water with the exterior. Let $Z_(i)(V)$ be reservoir surface elevation
 and $Psi_(i)$ an antiderivative of $Z_(i)$. The interval head is the time average
 of elevation along the storage path. For volume varying linearly in time
@@ -188,7 +202,7 @@ $ overline(Z)_(i) (a,b)=cases(
   H_(i t)=overline(Z)_(i) (V_(i t),V_(i,t+1)). $ <eq:heads>
 
 $ underline(H)_j <= H_(j t) <= overline(H)_j, quad
-  H_(b t) = H_b^"given". $ <eq:boundaryheads>
+  H_(b t) = H_(b t)^"given". $ <eq:boundaryheads>
 
 $Z_(i)$ converts volume to surface elevation. It is an increasing supplied
 table, or $Z_(i) (V)=z_i+s_i V+c_i V^2$ with given coefficients.
@@ -259,16 +273,11 @@ ends. We assume quasi-steady flow and neglect water hammer.
 == Tunnels and gates
 
 For an oriented tunnel $e=(v,w)$, positive $Q_e$ flows from $v$ to $w$.
-With opening $b>0$, the head difference equals friction loss:
+If the tunnel always runs full, the head difference at opening $b>0$ equals friction loss:
 
-$ H_(v t) - H_(w t) = K_e (b_(e t)) Q_(e t) abs(Q_(e t)), \
-  K_e (b) = cases(
-    R_e / b & "without a gate-loss curve",
-    R_e + G_e (b) & "with a supplied gate-loss curve".
-  ) $ <eq:tunnel>
+$ H_(v t) - H_(w t) = K_e (b_(e t)) Q_(e t) abs(Q_(e t)), quad K_e (b) = R_e / b. $ <eq:tunnel>
 
-The tunnel resistance $R_e>=0$ and additional gate resistance $G_e>=0$ have
-units $"s"^2/"m"^5$. With $K_e=0$ an open link is ideal: @eq:tunnel equates
+The tunnel resistance $R_e>=0$ has units $"s"^2/"m"^5$. Without a gate $b=1$. With $K_e=0$ an open link is ideal: @eq:tunnel equates
 the end heads and junction conservation determines $Q_e$. Ideal links are
 admitted only as trees through pressure junctions with at most one fixed-head
 node, where that flow is unique; loops of ideal links are rejected. For $K_e>0$, positive $Q$ requires $H_v>H_w$, and negative $Q$
@@ -276,36 +285,77 @@ requires $H_v<H_w$. In either direction, friction dissipates energy with a
 loss proportional to $Q^2$. Flows through branches and loops follow from
 these head equations and the junction balances.
 
-A continuous gate chooses $b_(e t) in [underline(b)_e, overline(b)_e]$ with
-$underline(b)_e>0$ when open, or $b_(e t)=0$ exactly if closure is listed. The
-open position enters @eq:tunnel directly, so dispatch solves
+A gate takes one of several openings, or any opening in one of several ranges
+$[underline(b)_e, overline(b)_e]$ with $underline(b)_e>0$. A shut gate, $b_(e t)=0$,
+is a position of its own. The open position enters @eq:tunnel directly, so dispatch solves
 $H_v-H_w=K_e (b) Q abs(Q)$ with $b$ as a variable. The commitment search
 chooses the discharge with a loss of at least $min_b K_e (b) abs(Q)^3$.
 The opening follows from the head difference and discharge, as in
 @sec:recovery. The coupled bounding model keeps $b$ and
-$r=K_e (b)$ with the exact link $r b=R_e$ or $r=R_e+G_e (b)$.
+$r=K_e (b)$ with the exact link $r b=R_e$.
 
-Tunnel mouths at elevations $z_v, z_w$ make the ends act at
-$E=max(H, z)$, and a supplying mouth with weir coefficient $c^"weir"$ admits at most
-$W=c^"weir" [H-z]_+^(3/2)$. An open tunnel with mouths then satisfies
+In general the law follows from the _passage_ through the tunnel. It consists
+of passive elements in series: reaches of tunnel or channel, gates, crests and
+orifices. Element $k$ has a conductance $G_k (h) >= 0$ in $"m"^5\/"s"^2$ at water
+level $h$, zero below its floor $z_k$. Between levels $H_a$ and $H_b$ on its two
+sides it passes
 
-$ K_e Q abs(Q) = "clamp"(E_v - E_w, -K_e W_w^2, K_e W_v^2). $ <eq:mouths>
+$ Q abs(Q) = integral_(H_b)^(H_a) G_k (h) dif h = Phi_k^"cd" (H_a) - Phi_k^"cd" (H_b). $ <eq:conductance>
 
-The right side is continuous in both heads, zero for a dry supplying mouth,
-and equal to @eq:tunnel when both ends are submerged and the weirs do not bind.
-The global model writes the maxima and the clamp with exact positive parts.
+Slowly varying flow along a uniform reach of length $L$ loses head at the rate
+$Q abs(Q) \/ K^2$, where $K = M A (A \/ P)^(2\/3)$ for wetted area $A(h)$, wetted
+perimeter $P(h)$ and Strickler coefficient $M$. Integration gives
+$G = K^2 \/ L$. We limit $K$ by its value in the full section. An opening
+contracts the water to a share $mu$ of its wetted area, and the velocity head is
+lost downstream, so $G = 2 g (mu A)^2$. For a crest of width $W$ this gives
+$Q = mu W sqrt(2 g \/ 3) thin d^(3\/2)$ at depth $d$. Critical flow has
+$Q = (2\/3)^(3\/2) sqrt(g) thin W d^(3\/2)$, hence $mu = 2\/3$. The wetted area
+stops growing when the water reaches the upper edge of a gate, and the weir
+becomes an orifice. An element that is always
+submerged has constant $G = 1\/K_e$. A passage of such
+elements obeys @eq:tunnel with the sum of their resistances if it has no gate,
+and so does a single gate with $K_e (b)$. We then use that law directly.
 
-Equation @eq:mouths fixes only the square of the flow. With a dry mouth it reads
-$K_e Q abs(Q) = 0$, and a head error $epsilon$ would let $sqrt(epsilon \/ K_e)$
-pass. Dispatch, simulation and replay therefore solve
+The elements carry one flow. For $Q >= 0$ and elements $1, dots, n$ from source
+to target, the level needed on the supplying side of each follows from the
+level $H_n = H_w$ at the target:
 
-$ "clamp"(E_v - E_w - K_e Q abs(Q),
-  -kappa_e (W_w + Q), kappa_e (W_v - Q)) = 0,
-  quad kappa_e = K_e max(overline(Q)_e, 1), $
+$ H_(k-1) = (Phi_k^"cd")^(-1) (Phi_k^"cd" (H_k) + Q^2), quad k = n, dots, 1. $ <eq:passage>
 
-with the capacity $overline(Q)_e$ in $"m"^3\/"s"$. It has the same solutions,
-and where a mouth limits the flow its residual is proportional to the error in
-flow.
+The passage carries $Q$ when $H_0 = H_v$. Each step increases with $Q^2$, so the
+end levels determine at most one $Q > 0$. At rest, $H_0$ is the larger of $H_w$ and
+the highest floor $z = max_k z_k$. Water therefore starts to flow when the supply
+rises above both. Reversed flow exchanges the ends. Since
+$Phi_k^"cd" (H_a) - Phi_k^"cd" (H_b) <= (H_a - H_b) max_h G_k$, each element loses at
+least the head that it would lose at its greatest conductance.
+
+Reconstruction and dispatch solve
+
+$ T(H_v) = T(H_0 (H_w, Q, b)) quad "for" Q >= 0, quad
+  T(H_v^' (H_v, Q, b)) = T(H_w) quad "otherwise", $ <eq:passage-residual>
+
+where $H_v^'$ is the level needed at the target and $b$ the position of the gate.
+The function
+$T(H) = G^(-1) integral_z^(max(H,z)) (sum_k 1\/G_k (h))^(-1) dif h$, with the gate wide
+open and $G$ the conductance of the full passage, is in metres. It is flat below
+the sill, so the residual is continuous at $Q = 0$. If neither end is above the
+sill, reconstruction solves the equivalent $Q = 0$, for which Newton's method
+needs one step. Each $sqrt(G_k)$, which is
+proportional to a conveyance or a wetted area, is tabulated and interpolated
+linearly. $Phi_k^"cd"$ is then piecewise cubic with an explicit inverse. Below
+1 cm of depth we hold $G_k$ constant to bound the slope of that inverse.
+
+Some elements are only known by measurement. A rating $D(h)$ states the free
+discharge at level $h$. With no water on the other side @eq:conductance reads
+$D^2 = Phi^"cd"$, which gives the element's law also when it is submerged. A
+measured loss $ell(Q, h)$ replaces its step in @eq:passage by $H_(k-1) = H_k + ell$,
+with $h$ the level on the side to which the data refer. If that is the supplying
+side, the step solves $x = H_k + ell(Q, x)$. We require
+$abs(ell(Q, h_(i+1)) - ell(Q, h_i)) < h_(i+1) - h_i$ between measured levels, so
+there is one solution and the level needed rises with $H_k$.
+Passages enter reconstruction, replay, dispatch (@sec:passage-steps), the
+commitment search and the global bounds (@sec:passage-bounds). Local values of
+inflow do not include them.
 
 A closed gate permits a head difference while stopping flow:
 
@@ -318,20 +368,8 @@ $Q_(e t)>=0$. A tunnel position may be prescribed or chosen from a finite
 set $cal(S)_e subset [0,1]$. Prescribed positions may take any value in
 $[0,1]$, but the optimizer searches only the listed positions.
 
-#block(breakable: false)[
-An instantaneous channel between reservoirs follows a supplied discharge law:
-
-$ X_(c t) = Phi_c (H_(v t) - H_(w t), H_("ref",t)), quad
-  abs(X_(c t)) <= C_(c t). $ <eq:channel>
-]
-
-$Phi_c$ is a family of curves indexed by a specified upstream or downstream
-reservoir level. Each curve gives discharge as a function of level difference,
-is nondecreasing and passes through $(0,0)$. Positive and negative responses
-need not be symmetric. We interpolate linearly along each curve and between
-reference levels. We extend the end segments beyond the tabulated level differences. Outside
-the reference-level range, we use the nearest curve. Water passes through
-the channel within the interval, without a separate transit inventory.
+A short channel between reservoirs is a passage with a measured loss. Water
+passes through it within the interval, without a separate transit inventory.
 
 == Energy conversion
 
@@ -341,17 +379,16 @@ share the same effective head. Each plant has one operating mode, with
 $sigma_p=1$ for generation and $sigma_p=-1$ for pumping:
 
 $ h_(p t) = sigma_p (H_("source"(p),t)
-  - max{H_("target"(p),t), h_p^"floor"}
-  - T_p (q_(p t), H_("target"(p),t))). $ <eq:nethead>
+  - N_p (H_("target"(p),t), q_(p t))). $ <eq:nethead>
 
-The target head is the outlet reference in @fig:network. If an outlet-level
-floor is specified, the maximum in @eq:nethead enforces it. Otherwise we use
-the target head alone. Total plant discharge raises the tailwater by
-$T_p (q_(p t), z)>=0$, nondecreasing in discharge. The loss may also depend on
-the raw receiving level $z=H_("target"(p),t)$: tabulated curves
-$T_p (dot, z_i)$ at levels $z_1<dots.c<z_m$ are interpolated linearly in $z$
-and the nearest curve holds outside $[z_1, z_m]$. A single curve is the
-flow-only case. We model shared penstocks as tunnels, whose friction
+The target head is the outlet reference in @fig:network. $N_p (H, q)$ is the level
+behind the machines. Without further data it equals $H$. Otherwise the plant's
+water passes elements in series on its way to the target, and $N_p$ is the level
+$H_0$ of @eq:passage for the flow $q$ into the level $H$. The machines set this
+flow, so the outlet has no gate and may be free of loss: a _sill_ at $z$ only
+replaces $H$ by $max{H, z}$. A tailrace may be a reach or an opening, or a
+measured loss that depends on discharge and possibly on a water level. $N_p$
+increases with both arguments. We model shared penstocks as tunnels, whose friction
 loss depends on the combined discharge of the units they supply. For pumping,
 @eq:nethead is destination head minus intake head plus the path loss.
 
@@ -462,7 +499,7 @@ It is a separate piecewise-linear function of _electrical output_ $P$, so
 $P \/ e_g (P)$ to be strictly increasing over the on-state output range
 $[underline(P)_g, overline(P)_g]$; the off state $P=0$ needs no lookup.
 The scalar power equation then has at most one admissible solution.
-If no electrical-efficiency curve is given, $e_g=1$.
+Without such a curve, $e_g$ is a constant, by default one.
 
 Plant state $U_(p t)$ is one whenever at least one unit runs:
 
@@ -497,52 +534,43 @@ in transit.
 == Entry laws, river junctions and splits
 
 A river _reach_ is a link with a defined entry and downstream destination.
-For a reach fed by a reservoir outlet, total entry is
-$R_(r t)=n_(r t)+d_(r t)$: natural reach inflow $n$ plus reservoir withdrawal
-$d$. With outlet opening $a_(r t)$, one chosen law determines withdrawal:
+For a reach that starts at a reservoir, total entry is
+$R_(r t)=n_(r t)+d_(r t)$: natural reach inflow $n$ plus a commanded withdrawal
+$d$, a decision with $0<=d_(r t)<=C_(r t)-n_(r t)$ that is held over each operating
+interval. Water can also reach a river through a tunnel that ends in it, such as a
+spillway. The level at the source alone then sets the flow:
 
-$ d_(r t) = cases(
-    (C_(r t) - n_(r t)) a_(r t) & "controlled outlet",
-    c_r a_(r t) sqrt(ell_(r t)) & "orifice",
-    c_r ell_(r t)^(3/2) & "uncontrolled weir",
-    a_(r t) D_r (H_("source"(r),t)) & "supplied discharge curve",
-    D_r (H_("source"(r),t), Z_r (a_(r t))) & "gate-indexed ratings".
-  ) $ <eq:outlets>
+$ Q_(e t) = D_e (H_("source"(e),t), b_(e t)). $ <eq:outlets>
 
-$ell$ is the head above the outlet crest, $H_"source"-z_r^"crest"$.
-It must be nonnegative unless dry operation is allowed, in which case we use
-$[H_"source"-z_r^"crest"]_+$, with $[x]_+=max(x,0)$.
-Gate-indexed ratings tabulate $D_r (dot, z_i)$ at gate heights
-$z_1<dots.c<z_m$ (m), each piecewise linear in level with its own knots.
-Between rated heights, $D_r (H, z)=(1-w)D_r (H, z_i)+w D_r (H, z_(i+1))$ with
-$w=(z-z_i)/(z_(i+1)-z_i)$, and the strictly increasing piecewise-linear
-$Z_r$ maps the setting $a in [0,1]$ into $[z_1, z_m]$. The composite is thus
-piecewise linear in $a$ between the knots of $Z_r$ and the settings
-$Z_r^(-1)(z_i)$; each such breakpoint carries an exact level rating, and the
-equations interpolate these columns in $a$. The closed setting keeps its own
-rating, which need not vanish.
-The coefficient $c_r$ or curve $D_r$ is supplied. An uncontrolled weir has
-$a=1$, also when its law is given as a table. Other openings satisfy their
-bounds in $[0,1]$. Ordinary reaches obey $n_(r t)<=R_(r t)<=C_(r t)$.
+Water falls freely from the last element, whose floor is $z_n$. The discharge
+$D_e (H, b)$ is therefore the flow $Q$ that solves $H = H_0 (z_n, Q, b)$ with
+@eq:passage. It is zero up to the sill and rises with the level and the opening. A
+crest of width $W$, and a rectangular orifice of area $A$ and height $e$ once its
+upper edge is under water, give
+
+$ D = mu W sqrt(2 g \/ 3) thin (H - z)^(3\/2), quad
+  D = mu A sqrt(2 g (H - z - 2 e \/ 3)). $
+
+Measured ratings $D_e (dot, b_i)$ at openings $b_1<dots.c<b_m$ are piecewise linear
+in level, each with its own knots, and we interpolate linearly between neighbouring
+openings. The rating at $b=0$ need not vanish: water can flow over a closed gate.
+A passage without a gate has $b=1$. Ordinary reaches obey $n_(r t)<=R_(r t)<=C_(r t)$.
 The reservoir loses $d=R-n$. Natural reach inflow enters the river directly
 and must not be subtracted from reservoir storage.
 
-#block(breakable: false)[
-The square-root derivative is singular at a dry outlet. Local dispatch instead
-uses $w>=0$ with $w^2=[ell]_+$. This piecewise polynomial equality gives
-exactly $w=sqrt([ell]_+)$, so withdrawal is $c a w$ or $c w^3$.
-The global model uses a binary positive-part graph followed by $w^2=[ell]_+$.
-Both formulations retain the crest boundary without smoothing the physical law.
-]
-The analytic outlet laws are one-level responses; they do not calculate
-downstream backwater or gate geometry. A supplied one-level curve is valid only
+At the sill $D$ can have an unbounded slope. The local dispatch evaluates $D$ and its
+derivatives directly, and fixes the flow to zero where even the highest
+permitted level is dry. The global model uses planes above and below $D$
+(@sec:passage-bounds).
+
+A free outfall does not account for backwater. A measured rating is valid only
 where the omitted conditions are fixed or accounted for in its calibration;
-it cannot describe independently varying downstream counterpressure. Directed
+where the level below varies independently, the tunnel must end at that level. Directed
 river connections must be physically applicable over the operating range.
 Transport conservation does not enforce downhill flow or a gravitational
 energy balance along a routed reach. A plant or tunnel's hydraulic outlet
 reference must also represent its actual outfall head. Tunnel connections
-assume submerged entrances and exits.
+assume submerged entrances and exits unless they are described by a passage.
 
 #block(breakable: false)[
 At a zero-storage river node, incoming water is distributed among outgoing
@@ -806,32 +834,6 @@ Both transfers cancel in the sum. Total stored and in-transit water changes
 only through natural inflows and external exchanges, including when an
 instantaneous connection carries reversed flow.
 
-#block(breakable: false)[
-Environmental requirements can constrain reach entry
-$R_(r t)>=R_(r t)^min$, average arrival over a specified time window $J$,
-or arrival at every instant:
-
-$ integral_J f_r (s) dif s >= integral_J f_r^min (s) dif s, quad
-  f_r (s) >= f_r^min (s). $ <eq:environment>
-]
-
-The supplied policy chooses the window or pointwise arrival constraint.
-Between combined response and requirement knots, the difference
-$f_r-f_r^min$ is polynomial. Check endpoints and stationary points, taking
-both one-sided limits at jumps. At the horizon endpoints, use the inward
-limits.
-
-An aggregate flow requirement can also combine named unit discharges, river
-entries, channel flows and a given inflow contribution $I_(o t)$:
-
-$ sum_(g in cal(G)_o) q_(g t)
-  + sum_(r in cal(D)_o union cal(C)_o) R_(r t) + I_(o t) >= M_(o t). $ <eq:observation>
-
-The sets $cal(G)_o$, $cal(D)_o$ and $cal(C)_o$ select the contributions, and
-$M_(o t)$ is the required minimum. Channel flow $R_(c t)=X_(c t)$ is signed.
-The inequality constrains existing
-flows and adds no water to the balances.
-
 = Operating constraints over time
 
 A unit's initial operating state and its duration in that state are given.
@@ -855,75 +857,160 @@ for the plant. A handover between running units does not restart the plant.
 Any minimum duration unfinished at the horizon end becomes a requirement
 on the next schedule.
 
+== Limits on operation <limits>
+
+Environmental flows, production targets, ramps, maintenance, level ranges and
+the cost of released water restrict or price different quantities. They all have
+one form. A quantity $x(s)$ is observed in windows of time $W$, and a
+measure $m$ of it lies between two bounds:
+
+$ L - sigma^- <= m(x; W) <= U + sigma^+, quad
+  0 <= sigma^(plus.minus) <= overline(sigma)^(plus.minus). $ <eq:limits>
+
+Either bound may be absent. Without a price the deviations $sigma^(plus.minus)$
+are zero. The quantity is a flow, a power, the storage or level of a reservoir, a
+difference between two levels, a gate opening, a number of open gates or the state
+of a unit. The measure is the mean over the window, the rate of change, the change
+from the window before, or the range. Limits add no water to the balances and do not
+relax the physical laws or the calibrated ranges of the equipment.
+
+*Flow.* A flow may sum discharges, tunnel flows with their sign, entries to reaches,
+arrivals from reaches and a known contribution $I$:
+
+$ F(s) = sum_(g in cal(G)_ell) q_g (s) + sum_(e in cal(E)_ell) Q_e (s)
+  + sum_(r in cal(R)_ell^"in") R_r (s) + sum_(r in cal(R)_ell^"out") f_r (s) + I(s). $ <eq:observation>
+
+Its mean over $[a,b]$ is an integral divided by the length of the window:
+
+$ m = frac(1, b-a) integral_a^b F(s) dif s. $ <eq:mean>
+
+A bound on the volume $B$ that passes in the window is the same limit with
+$U = B \/ (kappa (b-a))$. Held discharges make the integral linear in the decisions.
+The arrival rate @eq:pointarrival is integrated exactly, so an edge of the window may
+cut an operating interval. The part of a window before $tau_0$ contributes the integral
+of the supplied history. A bound that changes within the window enters by its own mean.
+
+If the window is $[s-w,s]$ for every $s$, a rolling mean, then
+
+$ frac(dif m, dif s) = frac(F(s)-F(s-w), w). $
+
+Between changes of a held flow and those changes shifted by $w$ this derivative is
+constant, so the mean has its extrema at these times and we observe it there. The
+difference between $F$ and its preceding rolling mean is likewise linear between them,
+and we observe it on both sides. With dispersed arrivals $F$ varies between these
+times, and the mean can be slightly greater there.
+
+An arrival can also be limited at every moment, $f_r (s) >= L(s)$. Between knots of the
+response and of the bound, the difference $f_r-L$ is polynomial. We check endpoints
+and stationary points, and both one-sided limits at a jump. At the ends of the
+horizon we use the inward limits.
+
+*Power.* A limit on mean power applies to the interval means $P_(g t)$ and their
+averages over longer windows whose edges are grid times. A limit at every moment also
+holds while the head changes within an interval. A prescribed zero output requires the
+off state, and a positive one the on state. Maintenance bounds the state itself,
+$u_(g t) <= 0$. These limits also apply during mandatory initial running or stopped
+periods. A conflict makes the model infeasible.
+
 #block(breakable: false)[
-Availability, forced states and prescribed output restrict the same decisions:
+*Rates.* For mean discharge, release or power $x_t$, rates $r_x^- <= 0 <= r_x^+$ limit
+changes between interval midpoints:
 
-$ underline(u)_(g t) <= u_(g t) <= overline(u)_(g t), quad
-  P_(g t) = P_(g t)^"given", quad q_(g t) = q_(g t)^"given". $ <eq:schedules>
-]
-
-We impose an output schedule only where one is supplied. Plant schedules
-constrain the sums of unit outputs, and plant state obeys
-$underline(U)_(p t)<=U_(p t)<=overline(U)_(p t)$. Maintenance requires units
-to be off. Zero scheduled output requires the off state, and positive output
-requires the on state. These constraints also apply during mandatory initial
-running or stopped periods. A conflict makes the model infeasible.
-
-Optional gross-head limits use named reservoir or fixed-level references,
-before waterway losses. With the same mode sign $sigma_g$ as the power
-balance, let $h_(g t)^G=sigma_g (overline(Z)_(s t)-overline(Z)_(d t))$.
-Running and starting restrictions have different assessment times:
-
-$ u_(g t)=1 & ==> underline(h)_(g t)^G <= h_(g t)^G <= overline(h)_(g t)^G, \
-  s_(g t)^+=1 & ==> sigma_g (Z_s (V_(s t))-Z_d (V_(d t))) >= h_(g t)^"start". $
-
-A fixed boundary contributes its prescribed level in either expression.
-The startup condition uses the surface at the control edge, not the subsequent
-interval average. It does not stop a running unit when the level later falls
-below the startup threshold. References remain fixed when tunnel gates move;
-we require explicit references where a plant endpoint is a pressure junction.
-
-#block(breakable: false)[
-For interval-average discharge or release $x_t$, supplied upward and downward
-rates $r_x^+,r_x^-$ limit changes between interval midpoints:
-
-$ -integral_(m_(t-1))^(m_t) r_x^- (s) dif s
+$ integral_(m_(t-1))^(m_t) r_x^- (s) dif s
   <= x_t - x_(t-1) <= integral_(m_(t-1))^(m_t) r_x^+ (s) dif s. $ <eq:ramps>
 ]
 
 A running unit cannot enter its positive operating range from zero when
-the allowed inter-interval increase is smaller than its minimum output.
-We therefore allow a minimum-output jump at startup and shutdown in the
-power-ramp bounds. Add
+the allowed increase is smaller than its minimum output.
+We therefore allow a minimum-output jump at startup and shutdown when power is
+limited. Add
 $sum_(g in cal(G)_x) underline(P)_(g t) s_(g t)^+$ to the upward allowance
 and $sum_(g in cal(G)_x) underline(P)_(g,t-1) s_(g t)^-$ to the downward
-allowance. Here $cal(G)_x$ contains that unit or all units at the constrained
-plant. Discharge and river-release ramps have no jump allowance.
-For the first interval, use the average and midpoint of the supplied previous
-window. Omit that comparison if no previous window is supplied.
+allowance. Here $cal(G)_x$ contains that unit or all units of the limited
+plant. Discharge and release have no jump allowance.
+For the first interval, use the mean and midpoint of the previous interval, if known.
+Rates of storage and level instead limit the changes between vertices,
+$V_(i,t+1)-V_(i t)$ and $Z_(i) (V_(i,t+1))-Z_(i) (V_(i t))$, with integrals
+over $[tau_t,tau_(t+1)]$.
 
-Reservoir volume and level ramps instead constrain vertex changes
-$V_(i,t+1)-V_(i t)$ and $Z_(i) (V_(i,t+1))-Z_(i) (V_(i t))$, with rate integrals
-over $[tau_t,tau_(t+1)]$. The ramp limits apply between recorded states.
+*Changes.* The change from the window before is $m(x;W_k)-m(x;W_(k-1))$, without
+division by time. The windows may have unequal lengths.
+
+*Storage and level.* A bound at every moment narrows the range of $V_i$, since the
+level increases with the volume. A bound at one time $theta$ uses
+$V_i (theta)$ or $Z_(i) (V_i (theta))$. For the range of the level over a period, one
+unknown lower level $ell$ suffices:
+
+$ ell <= Z_i (V_(i t)) <= ell+U $
+
+at every vertex in the period, together with its historical extrema. This
+has the same feasible projection as bounding every pairwise level difference,
+with a linear rather than quadratic number of rows. Dispatch constrains the
+represented vertices; replay also checks the interior extrema of the
+polynomial storage path. A range may constrain the known part of a period that ends
+after the horizon. A mean requires the full period within the known past and the
+horizon.
+
+*Level differences.* A limit on the difference between two surfaces, before losses in
+the waterways, uses the interval means:
+
+$ L <= overline(Z)_(a t) - overline(Z)_(b t) <= U. $
+
+A fixed boundary contributes its prescribed level.
+
+*Conditions.* A limit may apply only while a unit or plant runs, $u_(g t)=1$. A limit on
+a level difference may instead apply when a unit starts, $s_(g t)^+=1$. It then uses
+the surfaces at the edge of the interval, and does not stop a running unit when the
+level later falls.
 
 #block(breakable: false)[
-A tunnel interlock limits how many gates in a group $cal(E)_ell$ may be
-open at once. With $o_(e t)=bold(1)[b_(e t)>0]$,
+*Gates.* With $o_(e t)=bold(1)[b_(e t)>0]$, the number of open gates in a group obeys
 
-$ underline(N)_(ell t) <= sum_(e in cal(E)_ell) o_(e t) <= overline(N)_(ell t). $ <eq:interlock>
+$ L_t <= sum_(e in cal(E)_ell) o_(e t) <= U_t. $ <eq:interlock>
 ]
 
 A positive position counts as open even when its flow is zero.
 
-Some handovers also require a plant shutdown after a gate closes. For each
-interlock, specify protected plants $cal(P)_ell$ and disjoint closure groups
-$cal(E)_ell^d subset.eq cal(E)_ell$, with $d$ denoting forward or backward.
-Each group has a supplied waiting time $L_ell^d>=0$ in hours. Closing its gate
-at $tau_t$ requires every protected unit to be off during the wait:
+=== Prices of deviations
+
+With a price $c^(plus.minus) > 0$ a deviation is permitted, up to an allowance
+$overline(sigma)$ if one is given. Its cost in one window is
+
+$ C_(ell W) = alpha_W
+  (c_ell^- sigma^- + c_ell^+ sigma^+), quad
+  alpha_W = cases(
+    kappa (b-a) & "mean flow",
+    b-a & "mean power",
+    1 & "storage, level or change",
+  ), $ <eq:limitcost>
+
+and $C_ell$ is the sum over its windows. Prices are thus per $"Mm"^3$, per MWh, per
+$"Mm"^3$ or metre, and per unit of change. Since they are positive, the least
+deviations $sigma^- = max(0, L-m)$ and $sigma^+ = max(0, m-U)$ are optimal, and
+assessment computes them from the reconstructed flows. A window has one mean, so
+an excess at one time in it offsets a shortfall at another. Separate windows do not.
+
+Two costs of water use are special cases. The bound $U=0$ on a release charges every
+$"Mm"^3$ that passes. The bounds $L=U=0$ on its change charge
+$c abs(R_(r t)-R_(r,t-1))$ once per change, whatever the interval length. The first
+comparison is omitted if the previous release is unknown.
+
+A deviation from a storage target widens no physical range: volumes remain
+within the domain for which the level is calibrated, as global bounds require.
+A finer replay assesses the original windows and adds no terms. A restart keeps the
+windows and prices of periods that have begun, and records the executed flow as their
+history, so that the total cost over both schedules is that of one.
+
+== Waits after closing a gate
+
+Some handovers require a plant to stop after a gate closes. For a group of tunnels
+$cal(E)_ell$, specify protected plants $cal(P)_ell$ and a waiting time $L_ell>=0$ in
+hours. Closing one of the gates at $tau_t$ requires every protected unit to be off
+during the wait:
 
 $ u_(g k) + o_(e,t-1) - o_(e t) <= 1, quad
-  tau_t <= tau_k < tau_t + L_ell^d, \
-  e in cal(E)_ell^d, quad g in union_(p in cal(P)_ell) cal(G)_p. $ <eq:switchwait>
+  tau_t <= tau_k < tau_t + L_ell, \
+  e in cal(E)_ell, quad g in union_(p in cal(P)_ell) cal(G)_p. $ <eq:switchwait>
 
 At closure, the gate-status difference is one, so the inequality forces
 $u_(g k)=0$. For every other transition it adds no restriction. It uses the
@@ -933,167 +1020,30 @@ between positive positions is not a closure, and reopening does not cancel a
 wait. Controls change only at grid edges; a wait expiring inside an interval
 permits generation at the next edge.
 
-A pre-horizon closure can leave a residual wait $w_(ell d)^0$:
+A gate of the group that closed at $tau_c < tau_0$ still holds the plants when
 
-$ 0 <= w_(ell d)^0 <= L_ell^d, quad
-  u_(g k)=0 quad "when" quad tau_k-tau_0 < w_(ell d)^0. $ <eq:initialswitchwait>
+$ u_(g k)=0 quad "for" quad tau_k < tau_c + L_ell. $ <eq:initialswitchwait>
 
-For a positive residual, the protected units must initially be off with off-age
-at least $L_ell^d-w_(ell d)^0$. This makes their histories consistent with the
-implied closure time. Zero declares no pending wait. On restart we retain
-the latest unexpired closure deadline in each group, together with the gate
-positions and unit histories. Closing a gate at the restart edge starts a new
+If $tau_c + L_ell > tau_0$, the protected units must have been off since
+$tau_c$. The closure times follow from the past gate openings, which a restart
+extends together with the unit histories. Closing a gate at the restart edge starts a new
 wait in the continuation.
 
-== Flow observations and river operating states
+== River operating states
 
-An operating observation can sum unit discharges, tunnel flows, upstream reach
-entries and downstream arrivals. Its interval-average rate is
-
-$ F_(o t) = sum_(g in cal(G)_o) q_(g t)
-  + sum_(e in cal(E)_o) Q_(e t) + sum_(r in cal(R)_o^"in") R_(r t)
-  + sum_(r in cal(R)_o^"out") frac(A_(r t), kappa Delta_t) + I_(o t). $
-
-Tunnel contributions retain their declared direction. Each listed contribution
-must describe water already present in the physical network. The observation
-adds no water balance. Bounds may constrain this rate and its horizon volume:
-
-$ underline(F)_(o t) <= F_(o t) <= overline(F)_(o t), quad
-  underline(B)_o <= B_o^0 + kappa sum_t Delta_t F_(o t) <= overline(B)_o. $
-
-Only supplied upper or volume bounds apply. A continuation adds executed
-observed volume to $B_o^0$ and retains the terminal allowance. Downstream
-observations use delayed arrivals even when no release schedule is supplied.
-
-Some restrictions apply to a day or a preceding time window rather than to
-one interval. Extend each observation as the constant $F_(o t)$ over its
-interval and retain the supplied pre-horizon history. Let
-$C_o (s)=kappa integral_(tau_1)^s F_o (v) dif v$. Its vertex values satisfy
-
-$ C_(o,t+1)=C_(o t)+kappa Delta_t F_(o t), quad C_(o 1)=0. $
-
-Linear interpolation gives $C_o$ inside an interval. Historical values are
-known constants. Bounds on a window's volume constrain $C_o (b)-C_o (a)$.
-For a rolling duration $w>0$, define
-
-$ M_o (s;w)=frac(C_o (s)-C_o (s-w), kappa w), quad
-  -d_o <= F_o (s)-M_o (s;w) <= u_o. $
-
-These limits are flow differences, not rates of change per hour. The
-deviation is affine between changes of $F_o$ and those changes shifted by
-$w$. We therefore test both sides of each such knot. A pulse leaving the
-history window can make a constraint bind between scheduling boundaries.
-This construction adds no time steps. Cumulative variables keep the
-integral equations sparse. Fixed-period ramps instead bound differences
-between $(C_o (b)-C_o (a))/(kappa (b-a))$ for consecutive declared periods.
-All averages use elapsed time, including when periods have unequal lengths.
-
-The constant record is an operating observation. For downstream arrivals it
-retains their original interval means, not their instantaneous waveform.
-Cutting such an interval apportions its recorded volume in proportion to
-time. Finer replay checks flow windows on these original intervals.
-
-For a reservoir level range $D$ over a declared window, introduce one lower
-level $ell$ and impose
-
-$ ell <= Z_i (V_(i t)) <= ell+D $
-
-at every vertex in the window, together with its historical extrema. This
-has the same feasible projection as bounding every pairwise level difference
-by $D$, with a linear rather than quadratic number of rows. Window endpoints
-inside the horizon must be vertices. The increasing level law places the
-extrema of level at the extrema of storage. Dispatch constrains the
-represented vertices; replay also checks the interior extrema of the
-polynomial storage path. A range may constrain the known
-prefix of a window extending past the horizon. A volume total or fixed-period
-mean requires its full period within the known past and scheduling horizon.
-Restart retains the executed history and the original window times.
-
-A routed river may have a minimum flowing rate $R_r^"min">0$. Binary state
+A routed river may have a smallest flow $R_r^"min">0$ while it runs. Binary state
 $z_(r t)$ then imposes
 
 $ R_r^"min" z_(r t) <= R_(r t) <= C_(r t) z_(r t). $
 
-Starts $a_(r t)^+$ and stops $a_(r t)^-$ obey the transition equations above
-with $z$ in place of $u$, and no minimum-duration requirement. Costs depend on
-these transitions and on changes in upstream rate:
+Starts $a_(r t)^+$ and stops $a_(r t)^-$ obey the transition equations and the
+minimum times above with $z$ in place of $u$. A river whose past release is unknown
+was dry. The plant state $U_(p t)$ of @eq:plantstate obeys the same equations. Together these changes cost
 
-$ C^"river" = sum_(r,t) (c_(r t)^"change" abs(R_(r t)-R_(r,t-1))
-  + c_(r t)^"use" Delta_t R_(r t)
-  + c_(r t)^"start" a_(r t)^+ + c_(r t)^"stop" a_(r t)^-). $
+$ C^"switch" = sum_(o,t) (c_(o t)^+ a_(o t)^+ + c_(o t)^- a_(o t)^-) $
 
-The rate-change term also applies without a river operating state. Change,
-start and stop costs are charged once, without a duration multiplier; the
-usage cost integrates the entry flow over the interval, $Delta_t$ in hours. The first comparison uses
-supplied previous flow; an unspecified previous flow omits that rate-change
-comparison. Transition costs require a known initial state and a positive
-minimum rate. Signed instantaneous channels have no such state. Finer replay
-assesses these costs and flow observations over the original control windows.
+over plants and rivers $o$, once per event.
 
-== Explicitly penalized operating limits
-
-A separate named rule may permit bounded deviations from a reservoir
-observation or a unit or plant output target. Existing operating schedules
-remain hard unless replaced explicitly by such a rule. For an observed
-quantity $x_ell$, supplied limits $L_ell,U_ell$ use nonnegative slacks:
-
-$ x_ell + sigma_ell^- >= L_ell, quad
-  x_ell - sigma_ell^+ <= U_ell, quad
-  0 <= sigma_ell^(plus.minus) <= overline(sigma)_ell^(plus.minus). $ <eq:softlimits>
-
-Omit a side when its limit is absent. A zero allowance makes that side hard.
-Positive allowances have strictly positive penalty coefficients. A soft output
-target adds no commitment implication; generation can remain off and incur
-the permitted shortfall.
-
-Reservoir volume observations use $x_ell=V_i (theta_ell)$ and level
-observations use $x_ell=Z_(i) (V_i (theta_ell))$ at a declared absolute grid
-vertex $theta_ell$. Their slacks have units $"Mm"^3$ and metres. A terminal
-target is an observation at the original terminal time, which is retained
-when the case is continued. These rules constrain the recorded states and
-make no assertion about a continuous-time band between observations.
-
-For power and discharge, observe the average over an original window
-$[a_ell,b_ell]$ whose endpoints are grid edges:
-
-$ x_ell = 1/(b_ell-a_ell)
-  sum_(t: a_ell <= tau_t < tau_(t+1) <= b_ell) Delta_t y_t. $ <eq:softaverage>
-
-Here $y_t$ is one unit's output, the sum of the plant's member outputs, or
-the observed rate of a named flow requirement, such as a tunnel flow.
-The slacks have units MW or $"m"^3$/s. Separate windows are required when
-one part of a window must not offset another.
-
-The nonnegative cost is
-
-$ C_ell = alpha_ell
-  (c_ell^- sigma_ell^- + c_ell^+ sigma_ell^+), quad
-  alpha_ell = cases(
-    1 & "reservoir volume or level observation",
-    b_ell-a_ell & "power window",
-    kappa (b_ell-a_ell) & "discharge window",
-  ). $ <eq:softcost>
-
-Costs are therefore supplied per $"Mm"^3$, per metre, per MWh or per
-$"Mm"^3$, respectively. State observation costs are charged once at the
-observation, without a duration multiplier. Finer replay keeps these same
-observations and windows and does not create additional penalty terms.
-Restart drops completed assessments, retains future times and rejects a
-restart inside an output window because partial assessment history is not
-part of this input profile.
-
-Water balance and every constitutive relation remain hard, together with
-the static domains needed for valid equipment calibration and global bounds.
-A reservoir volume rule can tighten its domain only to the expanded limits
-$L_ell-overline(sigma)_ell^-$ and $U_ell+overline(sigma)_ell^+$, intersected
-with its hard safety domain. The nominal limits alone cannot enclose all
-admitted solutions. Independent assessment reports the actual minimal
-slacks $max(0,L_ell-x_ell)$ and $max(0,x_ell-U_ell)$ and their costs. A
-permitted positive slack is compatible with an accepted schedule; exceeding
-an allowance or violating the physics is not.
-
-All permitted deviations and their costs are explicit case data.
-Zero allowances retain hard limits; no implicit endpoint penalty is added.
 = Spinning reserve capacity
 
 Reserve capacity is optional. With no groups configured, the optimization
@@ -1131,21 +1081,21 @@ $ R_(g t)^(plus.minus) = sum_k r_(g k t)^(plus.minus), quad
 
 Both operating points retain the nominal commitment $u$. They satisfy
 @eq:onoff, @eq:power and @eq:unitdomain with their respective $q^+,P^+,h^+$
-or $q^-,P^-,h^-$. The plant totals obey the same operative power/discharge
-bounds and plant state $U$ as nominal generation. Downward capacity therefore
+or $q^-,P^-,h^-$. The unit and the plant obey the same limits on their power at every moment
+and on their discharge as nominal generation. Limits on means over longer windows, on
+sums over several plants and on other quantities concern the plan alone. Downward capacity therefore
 cannot stop a unit or cross its minimum operating output. No monotonic
 relationship between power and discharge is assumed.
 
 The two points hold the scheduled hydraulic node heads fixed, while shared
-station tailwater is re-evaluated:
+outlet level is re-evaluated:
 
 $ h_(p t)^(plus.minus) = H_("source"(p),t)
-  - max{H_("target"(p),t), h_p^"floor"}
-  - T_p (sum_(g in cal(G)_p) q_(g t)^(plus.minus), H_("target"(p),t)). $ <eq:reservehead>
+  - N_p (H_("target"(p),t), sum_(g in cal(G)_p) q_(g t)^(plus.minus)). $ <eq:reservehead>
 
 Every operating unit in the station participates in these power equations.
 A unit with no allocation may change its operating discharge to hold nominal power
-when another unit changes shared tailwater. Summing allocations in
+when another unit changes the shared outlet level. Summing allocations in
 @eq:reservepoints prevents selling the same headroom in multiple groups.
 
 Let $theta_p$ be the minimum $theta_k$ among groups with at least one eligible
@@ -1154,10 +1104,11 @@ $x in {P,q}$, response rates use the same supplied directional rates as
 @eq:ramps, with no startup/shutdown jump:
 
 $ x_t^+ - x_t <= integral_(m_t)^(m_t+theta_p) r_x^+ (s) dif s, quad
-  x_t - x_t^- <= integral_(m_t)^(m_t+theta_p) r_x^- (s) dif s. $ <eq:reserveresponse>
+  x_t^- - x_t >= integral_(m_t)^(m_t+theta_p) r_x^- (s) dif s. $ <eq:reserveresponse>
 
 The station-wide response is conservative for products with different
-response times and also limits units compensating another group's tailwater.
+response times and also limits units compensating another group's effect
+on the outlet level.
 Finer replay retains these physical response limits at its operating points.
 
 Optional sustained activation duration $delta_k^"act">=0$ is distinct from
@@ -1184,14 +1135,14 @@ reserve market purchases are outside its scope.
 Generation at price $pi_t$ per MWh earns $pi_t Delta_t P_(g t)$; pumping
 consumption incurs that amount. Let $sigma_g$ be the sign of the unit's plant
 mode. Net electrical exchange is $sum_g sigma_g P_(g t)$.
-Let $c^+,c^-$ be unit transition costs, $c^b$ nonnegative gate-movement costs,
-$c^r$ nonnegative release-shortfall costs, and $v_i,v_r$ the values assigned
+Let $c^+,c^-$ be unit transition costs, $C^"switch"$ those of plants and rivers, $c^b$ nonnegative gate-movement costs,
+$C_ell$ the cost @eq:limitcost of deviations from limit $ell$, and $v_i,v_r$ the values assigned
 to water in reservoirs and reaches, per $"Mm"^3$. We maximize
 
 $ cal(V) = & sum_t pi_t Delta_t sum_g sigma_g P_(g t)
   - sum_(g,t) (c_(g t)^+ s_(g t)^+ + c_(g t)^- s_(g t)^-) \
   & - sum_(e,t) c_(e t)^b abs(b_(e t) - b_(e,t-1))
-  - sum_(r,t) c_(r t)^r xi_(r t) - sum_ell C_ell - C^"river" \
+  - sum_ell C_ell - C^"switch" \
   & + sum_i v_i (V_(i T) - V_(i 0)) + sum_r v_r (W_(r T) - W_(r 0)) \
   & + sum_(k,t) Delta_t (pi_(k t)^+ sum_g r_(g k t)^+
       + pi_(k t)^- sum_g r_(g k t)^-
@@ -1199,14 +1150,14 @@ $ cal(V) = & sum_t pi_t Delta_t sum_g sigma_g P_(g t)
 ]
 
 Starts, stops and gate movements are charged once per event, without a duration
-multiplier. The first gate comparison uses its supplied initial position.
+multiplier. The first movement of a gate is free if its past opening is unknown.
 The reservoir-storage and reach-inventory terms value changes in stored water.
 A late release can still have value downstream after the horizon ends.
 The terminal values $v_i,v_r$ are inputs that account for this later use.
 Reserve prices $pi_(k t)^(plus.minus)$ and positive optional shortfall costs
 $c_k^"res"$ are currency per MW-hour. Allocated MW earns capacity price
-times interval hours, without implying actual activation energy. Hard reserve
-requirements have zero shortfall and no penalty term.
+times interval hours, without implying actual activation energy. Reserve requirements without a
+shortfall cost have no shortfall.
 
 An energy value $e_i$ in currency per MWh can be converted at a supplied
 reference net head and combined efficiency:
@@ -1222,19 +1173,7 @@ These constants describe future use; they are not marginal values calculated
 by optimization. Historical transit is included in $W_(r 0)$, and subtracting
 initial inventory values preserves additive accounting across restart.
 
-A river usage cost $c_(r t)^"use"$, in currency per $("m"^3"/s")$-hour,
-charges the entry flow linearly: $c_(r t)^"use" Delta_t R_(r t)$ with
-$Delta_t$ in hours. It does not depend on rate changes, so an equal volume over
-a subdivided interval costs the same.
-
-A positive release penalty permits a deficit below the entry minimum.
-The deficit variable is measured as a volume:
-
-$ xi_(r t) >= 0, quad xi_(r t) >= kappa Delta_t (R_(r t)^min - R_(r t)). $ <eq:shortfall>
-
-A positive cost makes $xi$ equal the actual shortfall at optimum. Without
-that penalty, the entry minimum is hard and $xi=0$. Arrival minima and
-aggregate flow requirements remain hard. Subtracting the values of the
+Subtracting the values of the
 initial inventories removes a constant from the reported objective and
 leaves the optimal decisions unchanged.
 
@@ -1296,7 +1235,7 @@ equality gradients, including the rows fixing $u$, and let $G$ collect
 outward gradients of binding inequalities and variable bounds.
 
 A power limit can bind between hydraulic vertices. For example, a
-falling downstream level may expose the outlet floor. If the upstream
+falling downstream level may expose the sill of the outlet. If the upstream
 level is also falling, net head can reach its maximum at that instant.
 An inflow perturbation moves the maximum in time. Following the
 event-time sensitivity argument of @hiskens-pai, let $C(tau) = K$
@@ -1440,8 +1379,12 @@ of the continuous solution and write the law $R Q abs(Q) = D(h_a, h_b)$ near
 the simulated heads $h^circle.small$. These discharges balance the water of
 every reservoir, although a unit may run below its least flow. Rounded to a
 plan they would not: a small forebay below a delayed river would fill far
-beyond its capacity, and no plan obeys laws written near such heads. The
-driving head $D$ is $h_a - h_b$ in a tunnel without mouths. Let
+beyond its capacity, and no plan obeys laws written near such heads. The same
+happens if the continuous solution counts on more water than a tunnel can carry
+and the simulation empties the lake below. If the first rounded plan contradicts
+the laws, we therefore solve the program with these laws, whose flows are
+possible, and write them again near that simulation. The
+driving head $D$ is $h_a - h_b$ in a submerged tunnel. Let
 $D^circle.small$ be its simulated value and $Q^circle.small$ the flow that it
 drives through resistance $R$. The residual for the changes is
 
@@ -1451,7 +1394,8 @@ $ r(R) = D - D^circle.small - S (Q - Q^circle.small),
 
 with $D$ linear in the heads. The level of a reservoir changes with its volume
 along the tangent of the level curve, and the head of a junction is a free
-column. The mean slope $S$ over flows within $rho$, a tenth of the largest
+column. For a passage $R$ is $1\/G$ of the full section and $D = R Q abs(Q)$ with
+the discharge $Q(h_a, h_b)$ of the law at the given opening. The mean slope $S$ over flows within $rho$, a tenth of the largest
 flow, equals the tangent away from rest. At rest the tangent is zero and would
 not limit the flow. A tunnel without a gate decision has $r(R) = 0$. In
 general, let $w = 1$ where a gate position is chosen, $sigma$ be the sign of
@@ -1469,7 +1413,8 @@ $ abs(D) <= R_max C^2 + M (1 - w) $
 at the volumes at both ends of the step.
 
 The plan thus chooses the flow through an adjustable gate, and the opening $b$
-follows from $R(b) = D \/ (Q abs(Q))$.
+follows from $R(b) = D \/ (Q abs(Q))$. In a passage it is the opening whose law
+passes $Q$ between the two heads.
 
 The program also overstates the power of a unit, most of all at partial load.
 At the simulated heads the power is a curve $P(q)$ in the discharge alone. We
@@ -1684,7 +1629,7 @@ For interval means and operating observations, the dispatch evaluator
 uses the same sparse chain rule for tunnel and machine heads. The signed
 tunnel loss $r q abs(q)$ has first derivative $2r abs(q)$ and second
 derivative $2r "sign"(q)$ away from zero. We use zero curvature at zero
-flow. For the larger of tail level and an outlet floor we use the
+flow. For the larger of the receiving level and a sill we use the
 symmetric slope $1/2$ at contact and zero curvature. These are numerical
 choices at nonsmooth points. Machine loss $k q^2$ has curvature $2k$.
 
@@ -1717,10 +1662,46 @@ planned flows $Q_t$ under the heads of the hydraulic steps for which it is
 held,
 $ R(b) sum_t Q_t^2 = sum_t "sign"(Q_t) (Delta H)_t. $
 In the quadratic program the pressure equation reads $Delta H slash R(b) = Q
-abs(Q)$. Without a gate-loss curve its left side is linear in $b$. The
+abs(Q)$. With $R(b) = R_e \/ b$ its left side is linear in $b$. The
 equivalent $Delta H = R(b) Q abs(Q)$, linearized at $b$, would give a
 negative resistance for a position beyond $2 b$, and with it flow towards the
 higher head.
+
+=== Passages <sec:passage-steps>
+
+The same applies to a gate in a passage, with @eq:passage-residual instead of
+@eq:tunnel. Each side of @eq:passage-residual is a law with three inputs: a level,
+$Q$ and $b$. Three points differ from a tunnel that always flows full.
+
+_A gate above the water._ While the edge does not touch the water, $b$ has no
+influence, and on contact its slope is still zero. A search that starts there
+would never lower the gate. In the linearized equation we therefore let the flow
+at given levels change at least in proportion to $b$. For $Q > 0$ and the needed
+level $D = T(H_0)$ this means
+
+$ (partial D) / (partial b) <- min((partial D) / (partial b),
+  -Q / b (partial D) / (partial Q)). $
+
+The equation itself remains exact, because the position follows from the planned
+flows before each replay. The optimum is also the same. Let $lambda$ be the
+multiplier of the equation and $s != 0$ the slope in $b$. Where a gate is free to
+move and its position costs nothing, stationarity requires $lambda s = 0$, and
+hence $lambda = 0$ for every such $s$. If one position is held over several
+hydraulic steps, or its changes cost money, the condition holds only
+approximately.
+
+_A dry passage._ All slopes of @eq:passage-residual vanish at $Q = 0$ between
+levels below the sill, and the linearized equation would leave $Q$ free. We
+take the loss as linear below a thousandth of the flow that loses 1 m in the full
+passage. The local inflow prices of @sec:inflow use this rule as well, but the
+exact influence of the gate. The solver scales this equation by at least 1 m. In units of the
+vanishing slopes it would ask for more than the $10^(-9)$ m to which
+reconstruction solves it.
+
+_Curvature._ The needed level bends without bound as the water approaches a floor.
+We leave passages out of the model Hessian $H$. It stays positive semidefinite but
+can underestimate the curvature there; the comparison of predicted and realized
+income then shortens the step.
 
 === Income and limits
 
@@ -1773,9 +1754,9 @@ When two affine rows have the same coefficients, they bound the same quantity.
 We intersect their allowed intervals before solving. This removes redundant
 rows without changing the feasible set~@fourer_gay_presolve.
 
-The release law at a reservoir outlet has the form
+The release law of a river below a gated opening has the form
 $R=I+alpha F(Z)$. Here $I>=0$ is natural river inflow, $alpha>=0$ is
-the gate fraction and $F(Z)>=0$ is full-opening discharge on the permitted
+the opening and $F(Z)>=0$ the discharge per opening on the permitted
 head range. It already implies $R>=I$. Local dispatch therefore omits
 this additional lower bound. To see why duplication matters, consider a dry
 spillway with $I=0$: its law requires $R=0$, while an explicit $R>=0$ supplies a second
@@ -1784,7 +1765,7 @@ make multipliers nonunique and impair interior-point iterations; related
 strict-feasibility difficulties occur even in linear programming~@im_wolkowicz.
 Zero arrival minima are omitted too, since nonnegative released water and
 transfer weights already imply them. Positive environmental requirements,
-capacity limits and signed channel bounds remain in the model. These are
+and capacity limits remain in the model. These are
 algebraic reductions of the same physical problem.
 
 Limits on the same quantity can also come from different parts of the model,
@@ -1794,22 +1775,18 @@ grow without limit while their difference stays the same. We therefore
 intersect the limits of rows with proportional coefficients before dispatch.
 Equal limits then become one equation with one finite multiplier.
 
-An outlet can also be dry throughout an operating interval. Suppose
+An opening can also be dry throughout an operating interval. Suppose
 the maximum permitted level $Z_max$ is the spill crest and the rating
 curve is nonnegative and nondecreasing. Then $F(Z_max)=0$ implies
 $F(Z)=0$ for every feasible level, including the mean over each hydraulic
-step. We fix the withdrawal $R-I$ to zero before differentiation.
+step. We fix the discharge $R-I$ to zero before differentiation.
 Using the rising segment at the crest would predict negative spill
 for a falling level. This would create water in the linearized balance
 and distort its marginal value.
 
-For a head-independent controlled outlet, $R=I+F alpha$, where $F=C-I>0$
-is the remaining capacity after natural inflow.
-A prescribed river state gives a release interval $ell_R<=R<=u_R$.
-We impose the equivalent gate bounds $(ell_R-I)/F<=alpha<=(u_R-I)/F$
-directly. At zero natural inflow, an off state fixes $alpha=0$; the outlet law
-then supplies $R=0$. This removes redundant bound slacks that can otherwise
-produce unnecessarily large multipliers during interior-point iterations~@haeser_multipliers.
+A commanded withdrawal has one variable for each operating interval, not one for
+each hydraulic step. With natural inflow $I$ and capacity $C$ its range is
+$0<=d<=C-I$.
 
 == Storage constraints between decisions
 
@@ -2073,8 +2050,8 @@ when their full-range bounds or monotonicity establish the implication.
 
 This head-range condition is necessary, but does not bound a trajectory that
 turns beyond both observed heads. Plant totals can also peak between observations.
-Replay includes predicted crossings of reservoir level-table knots and reservoir
-outlet-head floors, where power can peak between ordinary samples. Calculate
+Replay includes predicted crossings of reservoir level-table knots and levels at
+plant sills, where power can peak between ordinary samples. Calculate
 crossing times from the storage interpolants and evaluate pressure
 at those volumes. These are additional algebraic observations, not short time
 steps. In replay, the union of consecutive net-head spans over an operating
@@ -2157,7 +2134,7 @@ Between arrival knots, a held-discharge storage path is polynomial; an
 extremum can lie inside a hydraulic step. If the path violates a limit,
 observe the extremum in the next solve. Locate extrema again after
 discharges change. Pressure observations at extrema, storage-table
-crossings and outlet-head floors are algebraic evaluations, not new
+crossings and sills are algebraic evaluations, not new
 control decisions. This is adaptive treatment of a path constraint,
 related to semi-infinite optimal control~@potschka.
 
@@ -2183,8 +2160,9 @@ on the finer steps. Activated reserve depends on head in the same way. Where a
 unit's power after activation misses its target by $delta$ on the finer steps,
 the new solve must reach the reserve and $delta$ more. The change in $delta$
 between the two solves is of second
-order, so one repair usually suffices. The moved limits only guide
-the solve. The schedule and its replay are both judged by the physical limits. We refine the steps only when the integration error requires it or
+order, so one repair usually suffices. The moved limits only guide the solve.
+The schedule and its replay are both judged by the physical limits. We refine
+the steps only when the integration error requires it or
 moving the limits no longer halves the excess. If the steps are resolved and no
 limit moves, neither can remove the excess, and the dispatch ends.
 
@@ -2454,8 +2432,11 @@ $ abs(Q) <= C o, quad o(H_v-H_w)=K(b)Q abs(Q) $
 
 combine @eq:tunnel and @eq:closed. A shut gate gives $Q=0$ and leaves the
 head difference free. For a directed outfall the discharge is nonnegative.
-A drying outlet uses $(H-z^"crest")_+$ for its effective depth in
-@eq:outlets. Flow-dependent river transfers use the interpolated fraction
+An outfall that consists of one rating enters exactly. For other free outfalls we
+tabulate $D(H,b_min)$ from below and $D(H,b_max)$ from above, at every gate position. As $D$ increases, it
+lies in $[D(x),D(x')]$ between neighbouring points $x<x'$ of a fine sample. The
+largest distance $e$ of such an interval from the table's chord bounds the error,
+and we shift the two tables by $-e$ and $e$. Flow-dependent river transfers use the interpolated fraction
 times the release, as in @eq:arrival.
 
 == Upper bounds for global optimization
@@ -2490,12 +2471,26 @@ tunnel and the smallest of an outflowing one, and $Q^"max" (H)$ the opposite.
 Heads with $Q^"min" (H) > q^"max"$ or $Q^"max" (H) < q^"min"$ cannot occur. We
 bisect for the two limits and keep the excluded side of each. A gate that can
 close has infinite largest resistance, so it needs no exception, and each flow
-stays within its capacity. We skip junctions with an outfall or a tunnel mouth.
+stays within its capacity. We skip junctions with an outfall or a passage.
 Each pass includes this step.
 Apply the resulting ranges to the turbine head and power bounds.
 
 Water balance and equipment capacities bound the volumes that each reservoir
-can reach. For a storage segment with volumes in this domain, bound the residual
+can reach. A tunnel at the reservoir limits them further. Its net inflow
+$q(macron(h))$ falls as the mean level $macron(h)$ of the reservoir rises. Let
+$n$ be the other net inflow over a step of length $T$ and let the first volume lie
+in a cell $[a, b]$. Choose any trial volume $U$. Either the final volume $V_1$ is
+at least $U$, or the mean level is at most its value $macron(h)(b, U)$ for the
+volumes $b$ and $U$. Hence
+
+$ V_1 >= min {U, a + T (min n + min q(macron(h)(b, U)))}. $ <eq:volume-step>
+
+We take the least right side over 16 cells and improve $U$ three times in each.
+The greatest volume follows with the signs exchanged. The argument needs no
+limit on $T$. A reservoir that can only drain through a tunnel thus cannot fall
+faster than the tunnel drains it at its own falling level.
+
+For a storage segment with volumes in this domain, bound the residual
 $Z(v)-L(v)$ of an affine approximation $L$. The same residual bounds hold for
 the mean level minus the mean of $L$. The mean of $L$ depends affinely on the
 endpoint volumes and the arrival corrections. For a tunnel, bounding $K Q abs(Q)-alpha Q$ at endpoints and
@@ -2618,40 +2613,6 @@ Friction is convex in the discharge, so tangents at a trial flow $x$ give
 
 $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
 
-A tunnel with exposed mouths does not join the two accounts, because water
-that falls from a dry mouth loses energy that the friction law omits. Its flow
-is still limited by @eq:mouths. Let the gate give any resistance between $R^-$
-and $R^+$, where $R^+ = infinity$ if it can close. For flow from $v$ to $w$,
-let $hat(E)_v >= E_v$ be the chord of $max(H_v, z_v)$ over the reachable heads,
-and $hat(E)^min_v$ its least value. The driving head is at most
-$D = hat(E)_v - H_w$. If $D < 0$, water runs back from $w$, whose head is at
-least $hat(E)^min_v - D$. The flow is therefore at most
-
-$ F(D) = cases(
-  sqrt(D \/ R^-) & "if" D >= 0,
-  -min(sqrt(-D \/ R^+), W_w (hat(E)^min_v - D)) quad & "if" D < 0.
-) $
-
-Tangents to the square root at trial drops $d > 0$ are above $F$ for $D >= -d$:
-
-$ Q <= (D + d) / (2 sqrt(R^- d)). $
-
-The steepest line above $F$ on the whole range of $D$ is found by bisection, and
-the tangents continue from it. The driving head is also at most
-$D = hat(E)_v - z_w$. The mouth at $w$ can then be dry, so $F(D) = 0$ for
-$D < 0$. The chord of $W_v$ over the reachable heads bounds $Q$ at a supplying
-mouth. The same rows with the ends exchanged bound the reverse flow.
-
-These rows hold for every gate position at once, so a gate that can close forces
-no flow. For a listed position $k$ with choice $w_k$, discharge $q_k$ and its own
-range of resistances, a line $L$ above $F$ also gives
-
-$ q_k <= L(D) - (1 - w_k) min(0, L(D^min)), $
-
-where $D^min$ is the least possible $D$. The last term makes the row hold for
-$q_k = 0$ when the position is not chosen. A position whose forced flow exceeds
-the capacity of the tunnel can then not be chosen.
-
 === Power limits at the ends of a step
 
 The variable for power is a mean over the step, but its limit holds at every
@@ -2662,8 +2623,9 @@ $ a_t q <= P^max u. $
 
 === Spill forced by the level
 
-A spillway with rating $F$ and crest $z_c$ releases $R=F(macron(Z))$ at the
-mean level $macron(Z)$ of a step, so water stored above the crest must spill.
+A free outfall releases at least $R=F(macron(Z))$ at the mean level $macron(Z)$ of a
+step, with $F(Z)=D(Z,a_min)$ its discharge at the narrowest permitted opening. Water
+stored above the crest of a spillway, which has no gate, must thus spill.
 Without this rule the plan would store water there at no cost. Let $L$ be a
 line below $F(Z(V))$ on the reachable volumes, $V_0$ its root and
 $macron(V)$ the mean volume of the step. Write
@@ -2709,6 +2671,65 @@ $ell_k >= 3 R_k x abs(x) q_k - 2 R_k abs(x)^3 w_k$. For levels known from
 storage, lines enclose $h_v-h_w=R_k q_k abs(q_k)$ over the discharges of
 the position and leave the difference free where $w_k=0$. A position whose
 level difference alone would exceed the tunnel capacity cannot be chosen.
+
+=== Passages in the bound
+<sec:passage-bounds>
+
+A passage has no resistance to enter the rows above, and near its sill no
+largest loss. Two properties of @eq:conductance replace it. First, no level in
+the passage exceeds the higher end level $overline(H)$, so for every element
+
+$ Q^2 = integral G_k dif h <= Delta h_k max_(h <= overline(H)) G_k,
+  quad ell >= R abs(Q)^3, quad R = sum_k 1 / (max_(h <= overline(H)) G_k), $
+
+with the gate at its widest opening. This is the friction law of the energy
+balance with a constant $R$. For a full passage it is exact.
+
+Second, the flow $Q(H_s, H_r)$ from a supplying to a receiving level rises with
+$H_s$ and falls with $H_r$, and $abs(Q)$ grows with the opening. Over the
+reachable levels we therefore seek planes
+
+$ Q <= alpha H_s + beta H_r + gamma, quad alpha >= 0 >= beta, $
+
+for the widest opening where $Q > 0$ and the narrowest where $Q < 0$. Exchanging
+the ends bounds $-Q$ and thus gives the planes below $Q$. The slopes come from a
+linear program over a sample of the law that minimizes the plane at the solution
+to be cut. For the constant we use the level $N(H_r, Q)$ that a flow needs, which is
+explicit and increases with both arguments. On a cell
+$[h_0, h_1] times [q_0, q_1]$ of receiving levels and flows
+
+$ Q - alpha H_s - beta H_r <= q_1 - alpha N(h_0, q_0) - beta h_1. $
+
+We halve the cell with the largest right side until it is within 0.2% of the
+flow range of a value that the law attains, and take that right side as $gamma$. It is
+valid wherever the division stops, so the slopes need not be exact. A level that
+cannot change gets the slope zero: any slope would fit it, and a steep one would
+magnify rounding errors. Where
+$Q < 0$ the supplying level and the needed receiving level take these roles.
+Where both levels can lie at or below the sill, the plane must also exceed
+$Q = 0$ there.
+
+With listed positions, let $m$ be the least value of the plane over the
+reachable levels. Then $q_k <= alpha H_s + beta H_r + gamma - (1 - w_k) m$ holds
+for the chosen position and for one without flow. The planes use linear bounds of the
+levels in the volumes and, at a pressure junction, the ends of its head range. A
+free outfall has the constant target level $z_n$. Its planes follow when a solution
+violates them if the outfall is dry in the middle of the reachable levels.
+
+For the outlet of a plant, $N_p (H, q)$ in @eq:nethead rises with $H$ and $q$. The
+least level behind the machines is thus the receiving level or, below a sill, the
+sill. From above we use a line in $H$ for the greatest discharge. It is the chord of
+$N_p$ where the losses do not depend on the level, since $N_p$ is then convex.
+Otherwise the chord is raised by the largest value of
+$N_p (H_(i+1)) - "chord"(H_i)$ over a fine sample $H_i$ of the levels. This suffices
+because $N_p <= N_p (H_(i+1))$ between two samples.
+The nonlinear network model states each element as it is, except that $Phi^"cd"$ of a
+partly full element lies between two tables.
+
+The planes are only as close as the range of levels, because the flow through a
+partly full passage is convex in the supplying level. @eq:volume-step
+keeps this range narrow. In the spatial search the opening stays free within
+its range, so the bound may choose it anew in every hydraulic step.
 
 === Pricing the continuous master before branching
 
@@ -2779,13 +2800,10 @@ from the physical laws. An adjustable tunnel gate with discharge $Q$ and
 loss $ell$ must supply the resistance $ell\/abs(Q)^3$, and we take the
 opening whose $K_e (b)$ is nearest.
 
-For a controlled river with capacity $C_j$, natural inflow $I_j$ and
-gate opening $a_j$ held over operating interval $j$, the reservoir
-withdrawal is $w_t = (C_j-I_j) a_j$ for every hydraulic step $t$ in that
-interval. Equate these withdrawals. With $C_j>I_j$, recover the command
-as $a_j=w_t/(C_j-I_j)$. At equality the withdrawal vanishes for every
-permitted command. For a gate with a nonlinear law we find the opening
-that releases the chosen discharge at the relaxation's reservoir level.
+A commanded withdrawal is held over each operating interval, so the relaxation
+equates its values at the hydraulic steps of the interval. For a gate with a nonlinear
+law we find the opening that releases the chosen discharge at the relaxation's
+reservoir level.
 These openings are starting values. Dispatch optimizes the opening held in
 each interval.
 

@@ -9,20 +9,17 @@ fn case() -> ScheduleCase {
         Bounds::new(1., 110.),
         Efficiency::constant(0.9),
     );
-    unit.operation.power_ramp = RampRates {
-        up: Some(15.),
-        down: Some(8.),
-    };
     unit.reserve.up_energy = Some(3.5);
     unit.reserve.down_energy = Some(2.);
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
                 water_value: 0.,
-                operation: Default::default(),
+                history: Default::default(),
                 level: StorageCurve::Polynomial {
                     reference_volume: 0.,
                     elevation: 100.,
@@ -32,7 +29,7 @@ fn case() -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![Plant::new("Station", "Lake", "Sea")],
             units: vec![unit],
@@ -41,15 +38,21 @@ fn case() -> ScheduleCase {
         vec![0., 1.],
         vec![10.],
     );
+    case.limits.push(
+        Limit::new("Power ramp", Quantity::power("Unit"))
+            .measure(Measure::Rate)
+            .min(-8.)
+            .max(15.),
+    );
     case.reserve_groups.push(ReserveGroup {
         name: "Spinning".into(),
         units: vec!["Unit".into()],
-        up_requirement: 3.,
-        down_requirement: 1.,
-        up_price: 100.,
-        down_price: 50.,
-        up_max: Some(5.),
-        down_max: Some(5.),
+        up_requirement: 3.0.into(),
+        down_requirement: 1.0.into(),
+        up_price: 100.0.into(),
+        down_price: 50.0.into(),
+        up_max: Some(5.0.into()),
+        down_max: Some(5.0.into()),
         shortfall_cost: None,
         response_hours: 0.25,
         activation_hours: 1.,
@@ -93,12 +96,7 @@ fn cold_solve_co_optimizes_energy_and_spinning_capacity() {
 fn unavailable_unit_includes_shortfall_cost_without_spinning_capacity() {
     let mut case = case();
     case.reserve_groups[0].shortfall_cost = Some(7.);
-    case.operations.push(OperationalSeries {
-        object: Object::Unit("Unit".into()),
-        attribute: Attribute::ReserveAvailable,
-        times: vec![0.],
-        values: vec![0.],
-    });
+    case.system.units[0].reserve.available = 0.0.into();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .solve(&SolveOptions {
@@ -118,10 +116,11 @@ fn reserve_reconstruction_uses_station_tailwater_even_for_a_nonprovider() {
     let mut other = case.system.units[0].clone();
     other.name = "Other".into();
     case.system.units.push(other);
-    case.system.plants[0].tailwater_curve =
-        Some(TableCurve::new(vec![0., 40.], vec![0., 8.]).unwrap());
-    case.reserve_groups[0].up_requirement = 0.;
-    case.reserve_groups[0].down_requirement = 0.;
+    case.system.plants[0].outlet = Some(Passage::new(vec![Element::measured_loss(
+        TableCurve::new(vec![0., 40.], vec![0., 8.]).unwrap(),
+    )]));
+    case.reserve_groups[0].up_requirement = 0.0.into();
+    case.reserve_groups[0].down_requirement = 0.0.into();
     let controls = Controls {
         reserve_capacity: Some(ReserveCapacity {
             up: vec![vec![vec![1.]]],
@@ -130,7 +129,7 @@ fn reserve_reconstruction_uses_station_tailwater_even_for_a_nonprovider() {
         head_guess: None,
         commitment: vec![vec![true], vec![true]],
         unit_flow: vec![vec![5.], vec![5.]],
-        river_opening: vec![],
+        river_withdrawal: vec![],
         tunnel_opening: vec![],
     };
     let problem = SchedulingProblem::new(&case).unwrap();
@@ -148,20 +147,14 @@ fn reserve_reconstruction_uses_station_tailwater_even_for_a_nonprovider() {
 fn overlapping_reserves_share_response_energy_and_restart_preserves_qualification() {
     let mut case = case();
     case.grid = vec![0., 1., 2.];
-    case.prices = vec![10.; 2];
+    case.prices = Series::on_grid(&case.grid, vec![10.; 2]);
     let mut other = case.reserve_groups[0].clone();
     other.name = "Fast".into();
-    other.up_requirement = 0.;
-    other.down_requirement = 0.;
+    other.up_requirement = Series::steps(vec![0., 1.], vec![0., 1.]);
+    other.down_requirement = 0.0.into();
     other.response_hours = 0.24;
-    case.reserve_groups[0].up_requirement = 1.5;
+    case.reserve_groups[0].up_requirement = 1.5.into();
     case.reserve_groups.push(other);
-    case.operations.push(OperationalSeries {
-        object: Object::ReserveGroup("Fast".into()),
-        attribute: Attribute::ReserveUpRequirement,
-        times: vec![1.],
-        values: vec![1.],
-    });
     let p = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
         reserve_capacity: Some(ReserveCapacity {
@@ -171,20 +164,16 @@ fn overlapping_reserves_share_response_energy_and_restart_preserves_qualificatio
         head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![10.; 2]],
-        river_opening: vec![],
+        river_withdrawal: vec![],
         tunnel_opening: vec![],
     };
     let full = p.reconstruct(&controls).unwrap();
     assert!(full.validation.feasible);
-    let settings = p.penalty_settings();
-    let fast = settings
-        .reserves
-        .iter()
-        .find(|r| r.group == "Fast" && r.start_time == 1.)
-        .unwrap();
-    assert_eq!(fast.up_requirement, 1.);
-    assert_eq!(fast.up_requirement_origin, PenaltyOrigin::OperatingSeries);
-    assert_eq!(fast.max_up_shortfall, 0.);
+    let mut short = controls.clone();
+    short.reserve_capacity.as_mut().unwrap().up[1][0] = vec![0., 0.9];
+    assert!(!p.reconstruct(&short).unwrap().validation.feasible);
+    short.reserve_capacity.as_mut().unwrap().up[1][0] = vec![0., 1.];
+    assert!(p.reconstruct(&short).unwrap().validation.feasible);
 
     let mut overcommitted = controls.clone();
     overcommitted.reserve_capacity.as_mut().unwrap().up[1][0][1] = 2.1;
@@ -212,12 +201,16 @@ fn overlapping_reserves_share_response_energy_and_restart_preserves_qualificatio
 #[test]
 fn spatial_bound_limits_reserve_by_activated_discharge() {
     let mut case = case();
-    case.prices[0] = 0.;
-    case.system.units[0].operation.flow_ramp.up = Some(4.);
+    case.prices = 0.0.into();
+    case.limits.push(
+        Limit::new("Flow ramp", Quantity::flow("Unit"))
+            .measure(Measure::Rate)
+            .max(4.),
+    );
     let reserve = &mut case.reserve_groups[0];
-    reserve.up_requirement = 0.;
-    reserve.down_requirement = 0.;
-    reserve.down_price = 0.;
+    reserve.up_requirement = 0.0.into();
+    reserve.down_requirement = 0.0.into();
+    reserve.down_price = 0.0.into();
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .reconstruct(&Controls {
@@ -225,7 +218,7 @@ fn spatial_bound_limits_reserve_by_activated_discharge() {
             head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![5.]],
-            river_opening: vec![],
+            river_withdrawal: vec![],
             tunnel_opening: vec![],
         })
         .unwrap();

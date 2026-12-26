@@ -9,7 +9,7 @@ use crate::{
 use oximo::prelude::*;
 
 impl<'m> Network<'_, 'm> {
-    /// Levels that appear in a priced target have an affine enclosure in
+    /// Levels that appear in a limit have an affine enclosure in
     /// the first pass and are tied to the measured curve in the second.
     pub fn constrain_target_levels(
         &self,
@@ -19,7 +19,7 @@ impl<'m> Network<'_, 'm> {
     ) -> Result<Vec<Vec<Expr<'m>>>, Error> {
         let reservoirs = &problem.case().system.reservoirs;
         let vertices = &problem.mesh.vertices;
-        let active = (0..reservoirs.len()).filter(|&r| problem.data.soft_limits.needs_level(r));
+        let active = (0..reservoirs.len()).filter(|&r| problem.limits.needs_level(r));
         let count = active.clone().count();
         variable!(model, target_level[k in 0..count, j in 0..vertices.len()]);
         let mut levels = vec![Vec::new(); reservoirs.len()];
@@ -58,7 +58,9 @@ impl<'m> Network<'_, 'm> {
     ) -> Result<Vec<Vec<Bounds>>, Error> {
         let system = &problem.case().system;
         let topology = &problem.data.topology;
-        let count = system.reservoirs.len() + system.junctions.len() + system.boundaries.len();
+        let count = system.reservoirs.len()
+            + problem.data.topology.junctions.len()
+            + system.boundaries.len();
         problem
             .mesh
             .interval
@@ -84,12 +86,28 @@ impl<'m> Network<'_, 'm> {
                     let mut changed = false;
                     for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
                         let tunnel = &problem.data.operating.tunnels[e][j];
-                        // A mouth can free an end head from the friction drop.
                         let spec = &problem.case().system.tunnels[e];
-                        if tunnel.positions.iter().any(|p| p.opening == 0.)
-                            || spec.source_mouth.is_some()
-                            || spec.target_mouth.is_some()
-                        {
+                        // A shut gate and a free fall leave the ends unlinked.
+                        if topology.falls(e) || tunnel.positions.iter().any(|p| !p.open) {
+                            continue;
+                        }
+                        // A dry passage lets the lower level fall freely.
+                        if let Some(passage) = &topology.passages[e] {
+                            let narrowest = tunnel.positions.iter().map(|p| p.range.min);
+                            let law = passage.law(narrowest.fold(1., f64::min));
+                            for (from, to, sign) in [(a, b, -1.), (b, a, 1.)] {
+                                let limit = law.needed(heads[from].max, sign * tunnel.capacity);
+                                if limit < heads[to].max {
+                                    heads[to].max = limit;
+                                    if heads[to].min > limit {
+                                        return Err(Error::Infeasible(format!(
+                                            "no reachable head across tunnel {} in interval {j}",
+                                            spec.name
+                                        )));
+                                    }
+                                    changed = true;
+                                }
+                            }
                             continue;
                         }
                         let resistance = tunnel
@@ -116,7 +134,7 @@ impl<'m> Network<'_, 'm> {
                                 // Disjoint propagated intervals rule out this
                                 // relaxation even when each input is valid.
                                 if h.min > h.max {
-                                    return Err(Error::NoSolution(format!(
+                                    return Err(Error::Infeasible(format!(
                                         "no reachable head across tunnel {} in interval {j}",
                                         spec.name
                                     )));
@@ -129,9 +147,9 @@ impl<'m> Network<'_, 'm> {
                     for n in system.reservoirs.len()..count - system.boundaries.len() {
                         let range = junction_heads(problem, n, j, &heads);
                         if range.min > range.max {
-                            return Err(Error::NoSolution(format!(
+                            return Err(Error::Infeasible(format!(
                                 "no head balances junction {} in interval {j}",
-                                system.junctions[n - system.reservoirs.len()].name
+                                topology.junctions[n - system.reservoirs.len()]
                             )));
                         }
                         if range.min > heads[n].min || range.max < heads[n].max {
@@ -186,27 +204,30 @@ impl<'m> Network<'_, 'm> {
         (datum + (mean - center) * (slope * range), residual)
     }
 
-    pub fn constrain_envelopes(
+    pub fn constrain_envelopes<'b>(
         &self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
-        domains: &[Vec<Bounds>],
-    ) -> Result<PressureVariables<'m>, Error> {
+        domains: &'b [Vec<Bounds>],
+    ) -> Result<PressureVariables<'b, 'm>, Error> {
         let case = problem.case();
         let s = &case.system;
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
         let nr = s.reservoirs.len();
-        variable!(model, head_scaled[n in 0..nr+s.junctions.len(),t in 0..nt]);
-        let head: Vec<Vec<Expr<'_>>> = (0..nr + s.junctions.len())
+        variable!(model, head_scaled[n in 0..nr+problem.data.topology.junctions.len(),t in 0..nt]);
+        let head: Vec<Vec<Expr<'_>>> = (0..nr + problem.data.topology.junctions.len())
             .map(|n| {
                 (0..nt)
                     .map(|t| (head_scaled[[n, t]] * self.head_unit).into())
                     .collect()
             })
-            .chain(s.boundaries.iter().map(|b| vec![self.zero + b.head; nt]))
+            .chain(problem.data.operating.boundaries.iter().map(|heads| {
+                let cells = mesh.interval.iter();
+                cells.map(|&j| self.zero + heads[j]).collect()
+            }))
             .collect();
-        for n in 0..nr + s.junctions.len() {
+        for n in 0..nr + problem.data.topology.junctions.len() {
             for (t, row) in domains.iter().enumerate() {
                 let b = row[n];
                 model.set_bounds(
@@ -227,9 +248,9 @@ impl<'m> Network<'_, 'm> {
 
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
             let (a, b) = problem.data.topology.tunnel_nodes[e];
-            let spec = &problem.case().system.tunnels[e];
-            // The drop envelopes below assume submerged ends.
-            if spec.source_mouth.is_some() || spec.target_mouth.is_some() {
+            // The drop envelopes below assume submerged ends. The planes
+            // around a passage are already in the model.
+            if problem.data.topology.passages[e].is_some() {
                 continue;
             }
             for (t, &j) in mesh.interval.iter().enumerate() {
@@ -237,29 +258,11 @@ impl<'m> Network<'_, 'm> {
                 let source = domains[t][a];
                 let target = domains[t][b];
                 let drop = Bounds::new(source.min - target.max, source.max - target.min);
-                let capacity = Bounds::new(
-                    if problem.data.topology.tunnel_outfalls[e].is_some() {
-                        0.
-                    } else {
-                        -interval.capacity
-                    },
-                    interval.capacity,
-                );
+                let capacity = interval.flows();
                 let flows: Vec<_> = interval
                     .positions
                     .iter()
-                    .map(|gate| {
-                        if gate.opening > 0. {
-                            gate.discharge_bounds(
-                                &problem.case().system.tunnels[e],
-                                source,
-                                target,
-                                capacity,
-                            )
-                        } else {
-                            Bounds::new(0., 0.)
-                        }
-                    })
+                    .map(|gate| problem.tunnel_flow_range(e, gate, source, target, capacity))
                     .collect();
                 // Support lines bound all allowed gate positions. At a closed
                 // gate any head drop in the physical box is allowed.
@@ -297,6 +300,7 @@ impl<'m> Network<'_, 'm> {
         let running_unit = self.constrain_power_envelopes(problem, model, &head, domains)?;
         Ok(PressureVariables {
             node: head,
+            range: domains,
             running_unit,
         })
     }
@@ -315,7 +319,6 @@ impl<'m> Network<'_, 'm> {
         for (g, unit) in s.units.iter().enumerate() {
             let (source, target) = problem.data.topology.unit_nodes[g];
             let plant_id = problem.data.topology.unit_plants[g];
-            let plant = &s.plants[plant_id];
             let pscale = unit.power.max.max(1.);
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let a = domains[t][source];
@@ -337,30 +340,30 @@ impl<'m> Network<'_, 'm> {
                     continue;
                 }
 
-                let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
-                // For generation use the higher of the receiving head and
-                // outlet floor. For pumping the direction is reversed.
-                let true_outlet = Bounds::new(b.min.max(floor), b.max.max(floor));
-                let outlet = if floor >= b.max {
-                    self.zero + floor
-                } else if floor <= b.min || unit.mode == crate::UnitMode::Generate {
+                // The level behind the machines lies between `E_low`, for no
+                // flow, and a line `E_high` for the greatest flow. Generation
+                // gains the most head from the lower one, pumping the least.
+                let topology = &problem.data.topology;
+                let limit: f64 = topology.plant_units[plant_id]
+                    .iter()
+                    .map(|&g| problem.data.operating.units[g][j].flow.max)
+                    .sum();
+                let least = topology.outlet_levels(plant_id, Bounds::new(0., 0.), b);
+                let low_outlet = if least.min >= least.max {
+                    self.zero + least.min
+                } else {
+                    head[target][t]
+                };
+                let [base, slope] = topology.outlets[plant_id]
+                    .as_ref()
+                    .map_or([b.min, 1.], |outlet| outlet.line_above_outlet(limit, b));
+                let high_outlet = if topology.outlets[plant_id].is_none() {
                     head[target][t]
                 } else {
-                    self.zero
-                        + floor
-                        + (head[target][t] - b.min) * ((b.max - floor) / (b.max - b.min))
+                    self.zero + base + (head[target][t] - b.min) * slope
                 };
-                let (tail_lo, tail_hi) =
-                    problem.data.topology.tailwater[plant_id]
-                        .as_ref()
-                        .map_or((0., 0.), |curve| {
-                            let limit: f64 = problem.data.topology.plant_units[plant_id]
-                                .iter()
-                                .map(|&g| problem.data.operating.units[g][j].flow.max)
-                                .sum();
-                            let range = curve.range(0., limit);
-                            (range.min, range.max)
-                        });
+                let highest = base.max(base + slope * (b.max - b.min));
+                let generates = unit.mode == crate::UnitMode::Generate;
                 let sign = unit.mode.power_sign();
                 // A valid upper bound on head for this on-state. A tangent
                 // to the square supplies a lower bound on generation loss.
@@ -372,29 +375,16 @@ impl<'m> Network<'_, 'm> {
                         - on * (limits.flow.min * limits.flow.max))
                         * unit.loss_factor
                 };
-                let tail = if unit.mode == crate::UnitMode::Generate {
-                    tail_lo
+                let outlet = if generates { low_outlet } else { high_outlet };
+                let gross = (head[source][t] - outlet - loss) * (sign / self.head_unit);
+                let inactive = if generates {
+                    a.min - highest
                 } else {
-                    tail_hi
-                };
-                let gross = (head[source][t] - outlet - tail - loss) * (sign / self.head_unit);
-                let inactive = if unit.mode == crate::UnitMode::Generate {
-                    a.min - true_outlet.max - tail
-                } else {
-                    true_outlet.min + tail - a.max
+                    least.min - a.max
                 };
                 constraint!(model, h <= gross + (1. - on) * (-inactive / self.head_unit));
                 // The complementary head inequality is needed by lower
                 // power bounds, in particular when pumping consumes energy.
-                let low_outlet = if floor >= b.max {
-                    self.zero + floor
-                } else if floor <= b.min || unit.mode == crate::UnitMode::Pump {
-                    head[target][t]
-                } else {
-                    self.zero
-                        + floor
-                        + (head[target][t] - b.min) * ((b.max - floor) / (b.max - b.min))
-                };
                 let lower_loss = if unit.mode == crate::UnitMode::Pump {
                     (q * (2. * midpoint) - on * (midpoint * midpoint)) * unit.loss_factor
                 } else {
@@ -402,17 +392,12 @@ impl<'m> Network<'_, 'm> {
                         - on * (limits.flow.min * limits.flow.max))
                         * unit.loss_factor
                 };
-                let tail = if unit.mode == crate::UnitMode::Pump {
-                    tail_lo
+                let outlet = if generates { high_outlet } else { low_outlet };
+                let gross = (head[source][t] - outlet - lower_loss) * (sign / self.head_unit);
+                let inactive = if generates {
+                    a.max - least.min
                 } else {
-                    tail_hi
-                };
-                let gross =
-                    (head[source][t] - low_outlet - tail - lower_loss) * (sign / self.head_unit);
-                let inactive = if unit.mode == crate::UnitMode::Generate {
-                    a.max - true_outlet.min - tail
-                } else {
-                    true_outlet.max + tail - a.min
+                    highest - a.min
                 };
                 constraint!(model, h >= gross - (1. - on) * (inactive / self.head_unit));
 
@@ -438,12 +423,7 @@ impl<'m> Network<'_, 'm> {
                 if unit.mode == crate::UnitMode::Generate
                     && let crate::Efficiency::Table(table) = &unit.efficiency
                 {
-                    let electrical_max = unit
-                        .generator_efficiency_curve
-                        .as_ref()
-                        .map_or(1., |curve| {
-                            curve.values().iter().copied().fold(0., f64::max)
-                        });
+                    let electrical_max = unit.electrical_efficiency.range(unit.power).max;
                     for (a, b, c) in crate::optimization::bound::curves::power_planes(
                         table,
                         limits.flow,
@@ -541,11 +521,7 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
     }
     let mut supplies = Vec::new();
     for &(e, _) in &topology.tunnel_incidence[n] {
-        let spec = &problem.case().system.tunnels[e];
-        if topology.tunnel_outfalls[e].is_some()
-            || spec.source_mouth.is_some()
-            || spec.target_mouth.is_some()
-        {
+        if topology.tunnel_outfalls[e].is_some() || topology.passages[e].is_some() {
             return heads[n];
         }
         let (a, b) = topology.tunnel_nodes[e];
@@ -607,11 +583,124 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
 }
 
 /// Reservoir volumes reachable from the initial state and permitted endpoints.
-/// The calculation allows flows to vary independently within their boxes.
+/// Flows vary independently within their boxes, except that a tunnel obeys its
+/// law at the level of the lake it drains or fills. Over a step of length `Δt`
+///
+/// ```text
+///   V₁ = V₀ + Δt (n + q(h̄)),      h̄ = mean level between V₀ and V₁,
+/// ```
+///
+/// with net tunnel inflow `q`, which falls as the lake rises, and all other net
+/// inflow `n`. For `V₀` in a cell `[a, b]` and any trial volume `U`, either
+/// `V₁ ≥ U` or `V₁` is less and the mean level at most that of `b` and `U`:
+///
+/// ```text
+///   V₁ ≥ min { U, a + Δt (min n + min q(h̄(b, U))) }.
+/// ```
+///
+/// The greatest volume follows in the same way with the signs exchanged.
 /// `known` holds narrower ranges found otherwise.
 pub(crate) struct StorageDomains {
     pub vertex: Vec<Vec<Bounds>>,
     pub cell: Vec<Vec<Bounds>>,
+}
+
+/// Cells of the initial volume and trial volumes in each.
+const VOLUME_CELLS: usize = 16;
+const VOLUME_TRIALS: usize = 3;
+
+/// The tunnels at one lake over one step.
+struct TunnelInflow<'a> {
+    problem: &'a PreparedProblem<'a>,
+    flow: &'a [Bounds],
+    r: usize,
+    t: usize,
+    /// Head of every node over the step.
+    heads: &'a [Bounds],
+}
+
+impl TunnelInflow<'_> {
+    /// Net inflow if the lake's mean level is `level`, or at any level.
+    fn at(&self, level: Option<f64>) -> Bounds {
+        let problem = self.problem;
+        let topology = &problem.data.topology;
+        let (nt, nu) = (problem.mesh.dt.len(), problem.case().system.units.len());
+        let j = problem.mesh.interval[self.t];
+        let mut net = Bounds::new(0., 0.);
+        for &(e, sign) in &topology.tunnel_incidence[self.r] {
+            let mut range = self.flow[(nu + e) * nt + self.t];
+            if let Some(level) = level {
+                let (a, b) = topology.tunnel_nodes[e];
+                let end = |n: usize| {
+                    if n == self.r {
+                        Bounds::new(level, level)
+                    } else {
+                        self.heads[n]
+                    }
+                };
+                range = problem.tunnel_flows(e, j, end(a), end(b), range);
+            }
+            net = net.add_scaled(sign, range);
+        }
+        net
+    }
+
+    /// Mean level of the lake between two volumes, highest or lowest over the
+    /// water that travels in rivers.
+    fn mean_level(&self, before: f64, after: f64, highest: bool) -> f64 {
+        let routing = &self.problem.routing;
+        let path = &routing.storage_shape[self.r][self.t];
+        let level = &self.problem.case().system.reservoirs[self.r].level;
+        let volume = |k: usize| {
+            let (fraction, correction) = &path[k];
+            let correction = correction.bounds(self.flow);
+            let correction = if highest {
+                correction.max
+            } else {
+                correction.min
+            };
+            (1. - fraction) * before + fraction * after + correction
+        };
+        let terms = routing.head_rules[self.r][self.t].terms(path);
+        terms
+            .map(|(left, right, weight)| {
+                weight * level.trial_mean_level(volume(left), volume(right))
+            })
+            .sum()
+    }
+
+    /// Limit on the volume after the step from volumes in `start`, with the
+    /// other net inflow in `rest`: the least, or else the greatest.
+    fn limit(&self, start: Bounds, rest: Bounds, least: bool) -> f64 {
+        // Volumes and inflows times `side`, so that the least is sought.
+        let side = if least { 1. } else { -1. };
+        let low = |b: Bounds| if least { b.min } else { -b.max };
+        let high = |b: Bounds| if least { b.max } else { -b.min };
+        let seconds = 3600. * self.problem.mesh.dt[self.t];
+        let any = self.at(None);
+        let width = (high(start) - low(start)) / VOLUME_CELLS as f64;
+        let mut limit = f64::INFINITY;
+        for k in 0..VOLUME_CELLS {
+            let from = low(start) + k as f64 * width;
+            let base = from + seconds * low(rest);
+            let mut found = base + seconds * low(any);
+            if found >= limit {
+                break;
+            }
+            let mut trial = base + seconds * high(any);
+            for _ in 0..VOLUME_TRIALS {
+                let level = self.mean_level(side * (from + width), side * trial, least);
+                let after = base + seconds * low(self.at(Some(level)));
+                found = found.max(after.min(trial));
+                if after >= trial {
+                    break;
+                }
+                trial = after + 0.1 * (trial - after);
+            }
+            limit = limit.min(found);
+        }
+        side * limit
+    }
 }
 
 impl StorageDomains {
@@ -623,82 +712,130 @@ impl StorageDomains {
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
         let system = &problem.case().system;
+        let topology = &problem.data.topology;
         let routing = &problem.routing;
-        let mut vertex = Vec::with_capacity(system.reservoirs.len());
-        let mut cell = Vec::with_capacity(system.reservoirs.len());
+        let nr = system.reservoirs.len();
+        let pads: Vec<f64> = system
+            .reservoirs
+            .iter()
+            .map(|reservoir| {
+                let storage = reservoir.storage;
+                (storage.max - storage.min) * EQUATION
+                    + 32. * f64::EPSILON * storage.min.abs().max(storage.max.abs())
+            })
+            .collect();
+        let mut vertex: Vec<Vec<Bounds>> = Vec::with_capacity(nr);
+        // Net inflow other than through tunnels.
+        let mut rest: Vec<Vec<Bounds>> = Vec::with_capacity(nr);
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
             let limits = &problem.data.operating.reservoirs[r];
-            let initial = reservoir.initial_storage;
             let mut volume: Vec<_> = (0..=nt)
                 .map(|t| match mesh.vertices.binary_search(&t) {
                     Ok(j) => limits.storage[j],
                     Err(_) => limits.interval_storage[mesh.interval[t]],
                 })
                 .collect();
-            volume[0] = Bounds::new(initial, initial);
-            let pad = (reservoir.storage.max - reservoir.storage.min) * EQUATION
-                + 32. * f64::EPSILON * reservoir.storage.min.abs().max(reservoir.storage.max.abs());
+            volume[0] = Bounds::new(reservoir.initial_storage, reservoir.initial_storage);
             for (range, known) in volume.iter_mut().zip(known.iter().flat_map(|k| &k[r])) {
-                range.min = range.min.max(known.min - pad);
-                range.max = range.max.min(known.max + pad);
+                range.min = range.min.max(known.min - pads[r]);
+                range.max = range.max.min(known.max + pads[r]);
             }
-            let delta: Vec<_> = (0..nt)
-                .map(|t| {
-                    let inflow = limits.inflow[mesh.interval[t]];
-                    let mut net = routing.reservoir_net[r][t]
-                        .bounds(flow)
-                        .add_scaled(1., Bounds::new(inflow, inflow));
-                    for &(g, sign) in &problem.data.topology.incidence[r] {
-                        let value = flow[g * nt + t];
-                        net = net.add_scaled(sign, value);
-                    }
-                    for &(e, sign) in &problem.data.topology.tunnel_incidence[r] {
-                        let value = flow[(system.units.len() + e) * nt + t];
-                        net = net.add_scaled(sign, value);
-                    }
-                    let seconds = mesh.dt[t] * 3600.;
-                    Bounds::new(-pad, pad).add_scaled(seconds, net)
+            vertex.push(volume);
+            let net = |t: usize| {
+                let inflow = limits.inflow[mesh.interval[t]];
+                let net = routing.reservoir_net[r][t]
+                    .bounds(flow)
+                    .add_scaled(1., Bounds::new(inflow, inflow));
+                topology.incidence[r].iter().fold(net, |net, &(g, sign)| {
+                    net.add_scaled(sign, flow[g * nt + t])
                 })
+            };
+            rest.push((0..nt).map(net).collect());
+        }
+        let nodes = nr + problem.data.topology.junctions.len() + system.boundaries.len();
+        // Change of volume over a step, whatever the levels.
+        let change: Vec<Vec<Bounds>> = (0..nr)
+            .map(|r| {
+                let pad = Bounds::new(-pads[r], pads[r]);
+                (0..nt)
+                    .map(|t| {
+                        let net = rest[r][t].add_scaled(
+                            1.,
+                            TunnelInflow {
+                                problem,
+                                flow,
+                                r,
+                                t,
+                                heads: &[],
+                            }
+                            .at(None),
+                        );
+                        pad.add_scaled(mesh.dt[t] * 3600., net)
+                    })
+                    .collect()
+            })
+            .collect();
+        // Volumes that a lake can have during a step.
+        let during = |r: usize, t: usize, volume: &[Bounds]| {
+            let (a, b) = (volume[t], volume[t + 1]);
+            let bounds = routing.storage_shape[r][t].iter().fold(
+                Bounds::new(f64::INFINITY, f64::NEG_INFINITY),
+                |range, (fraction, correction)| {
+                    let sample = correction
+                        .bounds(flow)
+                        .add_scaled(1. - fraction, a)
+                        .add_scaled(*fraction, b);
+                    Bounds::new(range.min.min(sample.min), range.max.max(sample.max))
+                },
+            );
+            let allowed = problem.data.operating.reservoirs[r].interval_storage[mesh.interval[t]];
+            Bounds::new(bounds.min.max(allowed.min), bounds.max.min(allowed.max))
+        };
+        for t in 0..nt {
+            for (volume, change) in vertex.iter_mut().zip(&change) {
+                let (from, by) = (volume[t], change[t]);
+                let next = &mut volume[t + 1];
+                next.min = next.min.max((from.min + by.min).next_down());
+                next.max = next.max.min((from.max + by.max).next_up());
+            }
+            let mut heads: Vec<Bounds> = (0..nodes)
+                .map(|n| problem.node_head_bounds(n, mesh.interval[t]))
                 .collect();
-            for t in 0..nt {
-                volume[t + 1].min = volume[t + 1]
-                    .min
-                    .max((volume[t].min + delta[t].min).next_down());
-                volume[t + 1].max = volume[t + 1]
-                    .max
-                    .min((volume[t].max + delta[t].max).next_up());
+            for (r, lake) in system.reservoirs.iter().enumerate() {
+                let volumes = during(r, t, &vertex[r]);
+                heads[r] = Bounds::new(
+                    lake.level.trial_level(volumes.min),
+                    lake.level.trial_level(volumes.max),
+                );
             }
+            for r in (0..nr).filter(|&r| !topology.tunnel_incidence[r].is_empty()) {
+                let tunnels = TunnelInflow {
+                    problem,
+                    flow,
+                    r,
+                    t,
+                    heads: &heads,
+                };
+                let start = vertex[r][t];
+                let least = tunnels.limit(start, rest[r][t], true) - pads[r];
+                let greatest = tunnels.limit(start, rest[r][t], false) + pads[r];
+                let next = &mut vertex[r][t + 1];
+                next.min = next.min.max(least);
+                next.max = next.max.min(greatest);
+            }
+        }
+        let mut cell = Vec::with_capacity(nr);
+        for (r, reservoir) in system.reservoirs.iter().enumerate() {
+            let volume = &mut vertex[r];
             for t in (1..nt).rev() {
-                volume[t].min = volume[t]
-                    .min
-                    .max((volume[t + 1].min - delta[t].max).next_down());
-                volume[t].max = volume[t]
-                    .max
-                    .min((volume[t + 1].max - delta[t].min).next_up());
+                let (next, by) = (volume[t + 1], change[r][t]);
+                volume[t].min = volume[t].min.max((next.min - by.max).next_down());
+                volume[t].max = volume[t].max.min((next.max - by.min).next_up());
             }
-            for range in &volume {
+            for range in volume.iter() {
                 range.validate(&reservoir.name)?;
             }
-            let path = (0..nt)
-                .map(|t| {
-                    let a = volume[t];
-                    let b = volume[t + 1];
-                    let bounds = routing.storage_shape[r][t].iter().fold(
-                        Bounds::new(f64::INFINITY, f64::NEG_INFINITY),
-                        |range, (fraction, correction)| {
-                            let sample = correction
-                                .bounds(flow)
-                                .add_scaled(1. - fraction, a)
-                                .add_scaled(*fraction, b);
-                            Bounds::new(range.min.min(sample.min), range.max.max(sample.max))
-                        },
-                    );
-                    let allowed = limits.interval_storage[mesh.interval[t]];
-                    Bounds::new(bounds.min.max(allowed.min), bounds.max.min(allowed.max))
-                })
-                .collect();
-            vertex.push(volume);
-            cell.push(path);
+            cell.push((0..nt).map(|t| during(r, t, volume)).collect());
         }
         Ok(Self { vertex, cell })
     }

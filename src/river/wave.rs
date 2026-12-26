@@ -1,7 +1,6 @@
 //! Unaveraged transport through flow-independent travel times.
 
 use super::order_times;
-use crate::numerics::accuracy::PHYSICAL;
 use crate::{Error, RiverTransport, TimeSide, numerics::LinearForm};
 
 /// A piecewise-polynomial river flow in m³/s, zero outside its time support.
@@ -208,7 +207,7 @@ impl RiverWave {
         finite(self.form_at(time, side).constant)
     }
 
-    pub(super) fn form_at(&self, time: f64, side: TimeSide) -> LinearForm {
+    pub(crate) fn form_at(&self, time: f64, side: TimeSide) -> LinearForm {
         let i = self.grid.partition_point(|&t| match side {
             TimeSide::Left => t < time,
             TimeSide::Right => t <= time,
@@ -289,45 +288,28 @@ impl RiverWave {
         result
     }
 
-    pub(super) fn history(reach: &crate::River) -> Result<Option<Self>, Error> {
-        if reach.history_grid.is_empty() && reach.history_bernstein.is_empty() {
-            return Ok(None);
+    /// One polynomial with known coefficients per interval. Constant rows
+    /// keep the wave constant; otherwise all rows are raised to one degree.
+    pub(crate) fn from_rows(grid: &[f64], rows: &[Vec<f64>]) -> Result<Self, Error> {
+        let constant = |&constant: &f64| LinearForm {
+            constant,
+            ..Default::default()
+        };
+        if rows.iter().all(|row| row.len() == 1) {
+            return Self::from_affine_releases(grid, rows.iter().flatten().map(constant));
         }
-        if reach.history_bernstein.is_empty() {
-            return Self::from_releases(&reach.history_grid, &reach.history_release).map(Some);
-        }
-        let rows = &reach.history_bernstein;
-        let order = rows[0].len();
-        let tolerance = PHYSICAL * reach.capacity.max(1.);
-        if order == 0
-            || rows.len() != reach.history_release.len()
-            || matches!(&reach.transport, RiverTransport::Distributed { curves } if curves.len()>1)
-            || rows.iter().zip(&reach.history_release).any(|(row, &q)| {
-                row.len() != order
-                    || row.iter().any(|v| !v.is_finite())
-                    || (row.iter().sum::<f64>() / order as f64 - q).abs() > tolerance
-                    || super::paths::extrema(row).any(|(_, rate)| rate < -tolerance)
+        let order = rows.iter().map(Vec::len).max().unwrap_or(1);
+        let coefficients = rows
+            .iter()
+            .map(|row| {
+                let mut row: Vec<_> = row.iter().map(constant).collect();
+                while row.len() < order {
+                    row = raise_degree(&row);
+                }
+                row
             })
-        {
-            return Err(Error::Input(format!(
-                "{}: invalid polynomial release history",
-                reach.name
-            )));
-        }
-        Self::from_segments(
-            reach.history_grid.clone(),
-            rows.iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|&constant| LinearForm {
-                            constant,
-                            ..Default::default()
-                        })
-                        .collect()
-                })
-                .collect(),
-        )
-        .map(Some)
+            .collect();
+        Self::from_segments(grid.to_vec(), coefficients)
     }
 
     pub(super) fn values(&self, columns: &[f64]) -> Result<Self, Error> {
@@ -395,7 +377,7 @@ impl RiverWave {
         }
     }
 
-    pub(super) fn coefficients_on(&self, a: f64, b: f64) -> Vec<LinearForm> {
+    pub(crate) fn coefficients_on(&self, a: f64, b: f64) -> Vec<LinearForm> {
         self.on_interval(&self.grid, a, b)
     }
 

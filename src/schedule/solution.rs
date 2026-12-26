@@ -1,5 +1,6 @@
 //! Physical controls, returned trajectories, and time-axis conversions.
 
+use crate::numerics::time_grid::map_rows;
 use crate::{Error, PreparedProblem, ScheduleCase, numerics::time_grid::TimeDiscretization};
 use serde::{Deserialize, Serialize};
 
@@ -29,8 +30,6 @@ pub struct Schedule {
     pub gate_adjustment_cost: f64,
     /// River by hydraulic cell. Withdrawal excludes local river inflow/outfalls.
     pub river_withdrawal: Vec<Vec<f64>>,
-    /// Reservoir outlet gate fraction, river by hydraulic cell; zero for signed channels and river junctions.
-    pub river_opening: Vec<Vec<f64>>,
     pub river_release: Vec<Vec<f64>>,
     /// Downstream arrival volume, m³, by reach and receiving time cell.
     pub river_arrival_volume: Vec<Vec<f64>>,
@@ -39,19 +38,9 @@ pub struct Schedule {
     /// Node by native pressure cell, mean head in metres.
     pub head: Vec<Vec<f64>>,
     pub commitment: Vec<Vec<bool>>,
-    /// Named flow requirement by control interval, m³/s.
-    pub observed_flow: Vec<Vec<f64>>,
-    /// Previously counted water plus integrated observations, m³, at vertices.
-    pub observed_volume: Vec<Vec<f64>>,
-    /// Minimal deviations from the declared operating targets, in physical units.
-    pub soft_slacks: Vec<crate::SoftSlack>,
-    /// Total target-deviation cost, already subtracted from the objective.
-    pub soft_penalty_cost: f64,
-    /// Missing release volume, m³, by river and original operating interval.
-    /// Only priced minimum releases are included here.
-    pub release_shortfall_volume: Vec<Vec<f64>>,
-    /// Shortfall cost subtracted from the objective.
-    pub release_penalty_cost: f64,
+    /// Outcome of each limit of the case, in input order. Limits that hold at
+    /// every moment, and those on states, report no windows.
+    pub limits: Vec<crate::LimitOutcome>,
     #[serde(default)]
     pub reserves: Option<crate::ReserveSchedule>,
     /// Absolute terminal income and active cuts, by input group.
@@ -81,19 +70,14 @@ impl Schedule {
                 "unit power axes do not match the case".into(),
             ));
         }
-        let power = self
-            .unit_power
-            .iter()
-            .enumerate()
-            .map(|(g, row)| {
-                crate::numerics::time_grid::TimeDiscretization::new(
-                    &case.grid,
-                    self.time.unit_power(g),
-                )?
-                .mean_row(row, 0.)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((0..case.prices.len())
+        let power = map_rows(&self.unit_power, |g, row| {
+            crate::numerics::time_grid::TimeDiscretization::new(
+                &case.grid,
+                self.time.unit_power(g),
+            )?
+            .mean_row(row, 0.)
+        })?;
+        Ok((0..case.intervals())
             .map(|t| {
                 case.system
                     .units
@@ -116,6 +100,21 @@ pub struct Validation {
     /// Maximum bound violation divided by the quantity's scale.
     pub operating_limits: f64,
 }
+impl Validation {
+    /// Record how far a quantity lies outside its limits, relative to its scale.
+    pub(crate) fn limit(&mut self, excess: f64) {
+        self.operating_limits = self.operating_limits.max(excess);
+    }
+    /// Record an error of a water balance, m³/s.
+    pub(crate) fn balance(&mut self, error: f64) {
+        let error = if error.is_finite() {
+            error.abs()
+        } else {
+            f64::INFINITY
+        };
+        self.water_balance = self.water_balance.max(error);
+    }
+}
 
 /// Initial interval-mean node heads, metres, on an explicit time grid.
 /// Reservoir and boundary heads are calculated from their physical data.
@@ -129,7 +128,8 @@ impl HeadGuess {
     pub(crate) fn validate(&self, p: &PreparedProblem<'_>) -> Result<(), Error> {
         crate::numerics::time_grid::check_grid(&self.grid)?;
         let system = &p.case().system;
-        let nodes = system.reservoirs.len() + system.junctions.len() + system.boundaries.len();
+        let nodes =
+            system.reservoirs.len() + p.data.topology.junctions.len() + system.boundaries.len();
         if self.grid.first() != p.case().grid.first()
             || self.grid.last() != p.case().grid.last()
             || self.head.len() != nodes
@@ -174,7 +174,12 @@ pub struct Controls {
     pub reserve_capacity: Option<crate::ReserveCapacity>,
     pub commitment: Vec<Vec<bool>>,
     pub unit_flow: Vec<Vec<f64>>,
-    pub river_opening: Vec<Vec<f64>>,
+    /// Withdrawal from the source reservoir, m³/s. It is a command for a river
+    /// without a passage. Otherwise the entry has no effect: the level and the
+    /// opening determine what flows through a passage, and a river that starts
+    /// at a river junction withdraws nothing.
+    pub river_withdrawal: Vec<Vec<f64>>,
+    /// Opening of the gate of each tunnel, 1 without a gate.
     pub tunnel_opening: Vec<Vec<f64>>,
 }
 
@@ -204,12 +209,7 @@ impl Schedule {
             Ok(controls)
         }
         if self.commitment.len() != self.unit_flow.len()
-            || self
-                .river_opening
-                .iter()
-                .chain(&self.tunnel_opening)
-                .flatten()
-                .any(|v| !v.is_finite())
+            || (self.tunnel_opening.iter().flatten()).any(|v| !v.is_finite())
         {
             return Err(Error::Input("invalid schedule control arrays".into()));
         }
@@ -217,37 +217,24 @@ impl Schedule {
             reserve_capacity: self.reserves.as_ref().map(|r| r.capacity.clone()),
             head_guess: Some(HeadGuess {
                 grid: self.grid.clone(),
-                head: self
-                    .head
-                    .iter()
-                    .enumerate()
-                    .map(|(n, row)| mesh(self.time.node(n))?.project_rates(row, &report))
-                    .collect::<Result<Vec<_>, _>>()?,
+                head: map_rows(&self.head, |n, row| {
+                    mesh(self.time.node(n))?.project_rates(row, &report)
+                })?,
             }),
-            commitment: self
-                .commitment
-                .iter()
-                .enumerate()
-                .map(|(g, row)| held(&mesh(self.time.unit_flow(g))?, row))
-                .collect::<Result<Vec<_>, _>>()?,
-            unit_flow: self
-                .unit_flow
-                .iter()
-                .enumerate()
-                .map(|(g, row)| mesh(self.time.unit_flow(g))?.mean_row(row, 0.))
-                .collect::<Result<Vec<_>, _>>()?,
-            river_opening: self
-                .river_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| held(&mesh(self.time.river_withdrawal(e))?, row))
-                .collect::<Result<Vec<_>, _>>()?,
-            tunnel_opening: self
-                .tunnel_opening
-                .iter()
-                .enumerate()
-                .map(|(e, row)| held(&mesh(self.time.tunnel(e))?, row))
-                .collect::<Result<Vec<_>, _>>()?,
+            commitment: map_rows(&self.commitment, |g, row| {
+                held(&mesh(self.time.unit_flow(g))?, row)
+            })?,
+            unit_flow: map_rows(&self.unit_flow, |g, row| {
+                mesh(self.time.unit_flow(g))?.mean_row(row, 0.)
+            })?,
+            river_withdrawal: map_rows(&self.river_withdrawal, |e, row| {
+                // Only a passage lets the withdrawal vary within an interval.
+                let mesh = mesh(self.time.river_withdrawal(e))?;
+                held(&mesh, row).or_else(|_| mesh.mean_row(row, 0.))
+            })?,
+            tunnel_opening: map_rows(&self.tunnel_opening, |e, row| {
+                held(&mesh(self.time.tunnel(e))?, row)
+            })?,
         })
     }
 }
@@ -261,7 +248,7 @@ impl Controls {
             reserve_capacity: self.reserve_capacity.clone(),
             commitment: mesh.hold(&self.commitment)?,
             unit_flow: mesh.hold(&self.unit_flow)?,
-            river_opening: mesh.hold(&self.river_opening)?,
+            river_withdrawal: mesh.hold(&self.river_withdrawal)?,
             tunnel_opening: mesh.hold(&self.tunnel_opening)?,
         };
         if let Some(capacity) = &mut controls.reserve_capacity {
@@ -274,12 +261,12 @@ impl Controls {
 
     pub(crate) fn validate(&self, p: &PreparedProblem<'_>) -> Result<(), Error> {
         let s = &p.case().system;
-        let nt = p.case().prices.len();
+        let nt = p.case().intervals();
         if self.commitment.len() != s.units.len()
             || self.commitment.iter().any(|r| r.len() != nt)
             || [
                 (&self.unit_flow, s.units.len()),
-                (&self.river_opening, s.rivers.len()),
+                (&self.river_withdrawal, s.rivers.len()),
                 (&self.tunnel_opening, s.tunnels.len()),
             ]
             .iter()
@@ -306,13 +293,8 @@ impl Controls {
                 }
             }
         }
-        if self
-            .river_opening
-            .iter()
-            .flatten()
-            .any(|a| !(0. ..=1.).contains(a))
-        {
-            return Err(Error::Input("river gate openings must be in [0,1]".into()));
+        if self.river_withdrawal.iter().flatten().any(|&q| q < 0.) {
+            return Err(Error::Input("withdrawals must be nonnegative".into()));
         }
         for (e, row) in self.tunnel_opening.iter().enumerate() {
             for (t, a) in row.iter().enumerate() {

@@ -5,7 +5,7 @@ use openshop::*;
 const GROUPS: [&str; 4] = ["FCR-N", "FCR-D up", "aFRR", "mFRR up"];
 
 fn unit(name: &str) -> Unit {
-    // Without ramp limits the response windows do not restrict the bands.
+    // Without rate limits the response windows do not restrict the bands.
     Unit::new(
         name,
         "Station",
@@ -22,10 +22,10 @@ fn group(name: &str, units: &[&str], up: f64, down: f64, response_hours: f64) ->
         units.iter().map(|&u| u.into()).collect(),
         response_hours,
     );
-    g.up_requirement = up;
-    g.down_requirement = down;
-    g.up_price = 5.;
-    g.down_price = 5.;
+    g.up_requirement = up.into();
+    g.down_requirement = down.into();
+    g.up_price = 5.0.into();
+    g.down_price = 5.0.into();
     g
 }
 
@@ -33,15 +33,18 @@ fn group(name: &str, units: &[&str], up: f64, down: f64, response_hours: f64) ->
 /// for frequency containment (FCR). FCR-N is symmetric: 2 MW up and 2 MW down.
 fn case() -> ScheduleCase {
     let mut plant = Plant::new("Station", "Lake", "Sea");
-    plant.tailwater_curve = Some(TableCurve::new(vec![0., 40.], vec![0., 4.]).unwrap());
+    plant.outlet = Some(Passage::new(vec![Element::measured_loss(
+        TableCurve::new(vec![0., 40.], vec![0., 4.]).unwrap(),
+    )]));
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
                 water_value: 0.0021,
-                operation: Default::default(),
+                history: Default::default(),
                 level: StorageCurve::Polynomial {
                     reference_volume: 0.,
                     elevation: 100.,
@@ -51,7 +54,7 @@ fn case() -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![plant],
             units: vec![unit("A"), unit("B")],
@@ -98,7 +101,12 @@ fn simultaneous_products_share_headroom_once_and_activate_within_unit_limits() {
     for (k, g) in case.reserve_groups.iter().enumerate() {
         let up: f64 = reserve.capacity.up[k].iter().map(|m| m[0]).sum();
         let down: f64 = reserve.capacity.down[k].iter().map(|m| m[0]).sum();
-        assert!(up >= g.up_requirement - 1e-6 && down >= g.down_requirement - 1e-6);
+        let required = |series: &Series| match series {
+            Series::Constant(value) => *value,
+            Series::Steps { values, .. } => values[0],
+        };
+        assert!(up >= required(&g.up_requirement) - 1e-6);
+        assert!(down >= required(&g.down_requirement) - 1e-6);
     }
     // Headroom is assigned once across all simultaneous products.
     for (u, [up, down]) in per_unit(&case, &reserve.capacity).into_iter().enumerate() {
@@ -153,7 +161,7 @@ fn prescribed(up: [[f64; 2]; 4], down: [[f64; 2]; 4]) -> Controls {
         head_guess: None,
         commitment: vec![vec![true], vec![true]],
         unit_flow: vec![vec![8.], vec![8.]],
-        river_opening: vec![],
+        river_withdrawal: vec![],
         tunnel_opening: vec![],
     }
 }
@@ -206,12 +214,8 @@ fn allocations_valid_only_without_shared_headroom_symmetry_or_qualification_are_
 
     // A unit that loses qualification cannot keep its FCR award.
     let mut unqualified = case;
-    unqualified.operations.push(OperationalSeries {
-        object: Object::Unit("A".into()),
-        attribute: Attribute::ReserveAvailable,
-        times: vec![0.],
-        values: vec![0.],
-    });
+    let unit = unqualified.system.units.iter_mut().find(|u| u.name == "A");
+    unit.unwrap().reserve.available = 0.0.into();
     let s = SchedulingProblem::new(&unqualified)
         .unwrap()
         .reconstruct(&prescribed(up, down));

@@ -22,31 +22,28 @@ mod schedule;
 use model::prepared::PreparedProblem;
 
 pub use economics::{ObjectiveComponents, energy_conversion_factor, volume_water_value};
-pub use hydraulics::machine::PumpCharacteristic;
+pub use hydraulics::gate::{Gate, Opening};
+pub use hydraulics::machine::{ElectricalEfficiency, PumpCharacteristic};
+pub use hydraulics::passage::{Element, Friction, Passage, ReferenceLevel, Section};
 pub use hydraulics::turbine::{
     DischargeInterpolation, Extrapolation, TurbineOptions, TurbineTable,
 };
 pub use model::time_layout::ScheduleTime;
 pub use model::{
-    Boundary, Bounds, CommitmentExclusion, Efficiency, HydroSystem, Junction, Plant, Reservoir,
-    River, ScheduleCase, StorageCurve, TailraceLoss, Tunnel, TunnelMouth, Unit, UnitMode,
+    Boundary, Bounds, CommitmentExclusion, Efficiency, HydroSystem, Plant, Reservoir, River,
+    ScheduleCase, StorageCurve, Tunnel, Unit, UnitMode,
 };
 pub use numerics::curve::TableCurve;
-pub use operation::data::{Attribute, Object, OperationalSeries, ReservoirOperation};
-pub use operation::flow_requirements::{FlowRequirement, PeriodRamp, RollingRamp, VolumeWindow};
-pub use operation::gate_interlocks::{ClosureWait, TunnelInterlock};
-pub use operation::level_windows::{LevelWindow, StorageHistory};
-pub use operation::soft_constraints::{
-    PenaltyLimit, PenaltyOrigin, PenaltySettings, ReleasePenalty, ReservePenalty, SoftConstraint,
-    SoftSlack, SoftTarget, TargetPenalty,
-};
-pub use operation::{PlantOperation, RampRates, UnitOperation};
+pub use operation::Switching;
+pub use operation::gate_interlocks::ClosureWait;
+pub use operation::history::{History, UnitHistory};
+pub use operation::limit_equations::LimitOutcome;
+pub use operation::limits::{Limit, LimitValue, Measure, Quantity, When, Window};
+pub use operation::series::Series;
 pub use optimization::bound::{BoundScope, BoundedSchedule, ObjectiveBound};
 pub use optimization::nlp::SolverStatus;
 pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};
 pub use river::history::{MinimumArrival, RiverReleaseHistory};
-pub use river::laws::{GateRating, LevelFlowCurve, ReferenceLevel, RiverLaw};
-pub use river::operation::{ArrivalPolicy, RiverOperation};
 pub use river::transport::{DelayCurve, RiverTransport, TimeSide};
 pub use river::wave::RiverWave;
 pub use schedule::refinement::{TimeAccuracy, TimeIntegrationError};
@@ -76,7 +73,13 @@ pub enum Error {
     /// or a local Newton iteration did not converge.
     #[error("numerical failure: {0}")]
     Numerical(String),
-    /// A search ended without a candidate that passed verification.
+    /// No schedule can keep every limit of the case, on its operating grid and
+    /// time steps. The relaxation allows more than the case does, and still has
+    /// no solution.
+    #[error("no schedule can satisfy the case: {0}")]
+    Infeasible(String),
+    /// A search ended without a candidate that passed verification. One may
+    /// still exist.
     #[error("no solution: {0}")]
     NoSolution(String),
     /// A verified schedule was found, but its bound is not tight enough.
@@ -111,7 +114,11 @@ impl Error {
     pub(crate) fn failed_attempt(&self) -> bool {
         matches!(
             self,
-            Self::Solver(_) | Self::Numerical(_) | Self::NoSolution(_) | Self::TimeLimit
+            Self::Solver(_)
+                | Self::Numerical(_)
+                | Self::Infeasible(_)
+                | Self::NoSolution(_)
+                | Self::TimeLimit
         )
     }
 

@@ -1,48 +1,54 @@
 //! Validate the physical data and resolve named endpoints into incidence arrays.
 
-use super::{Bounds, ScheduleCase, UnitMode};
+use super::{Bounds, ScheduleCase};
 use crate::Error;
+use crate::hydraulics::passage::PreparedPassage;
 use std::collections::HashMap;
 
-pub(crate) struct HeadReference {
-    pub source: usize,
-    pub target: usize,
-    pub range: Bounds,
-}
 pub(crate) struct Topology {
-    pub gross_heads: Vec<Option<HeadReference>>,
+    /// Names of the points between tunnels and plants.
+    pub junctions: Vec<String>,
     pub unit_nodes: Vec<(usize, usize)>,
     pub unit_plants: Vec<usize>,
     pub plant_units: Vec<Vec<usize>>,
-    pub plant_operation: Vec<crate::UnitOperation>,
-    pub plant_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
     pub exclusions: Vec<Vec<Vec<usize>>>,
     pub incidence: Vec<Vec<(usize, f64)>>,
+    /// Source and target. A tunnel that ends in a river meets no level there:
+    /// its target is then the source, and its law ignores it.
     pub tunnel_nodes: Vec<(usize, usize)>,
     pub tunnel_outfalls: Vec<Option<usize>>,
+    /// The loss factor `R` of tunnels whose law is `R / b · Q|Q|`, else zero.
+    pub loss_factors: Vec<f64>,
+    /// The law of every other tunnel.
+    pub passages: Vec<Option<std::sync::Arc<PreparedPassage>>>,
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
     pub unit_outfalls: Vec<Option<usize>>,
-    pub unit_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
-    /// Common tailrace loss of each plant, m, as a function of total discharge
-    /// and receiving level. A flow-only curve is the one-level case.
-    pub tailwater: Vec<Option<std::sync::Arc<crate::LevelFlowCurve>>>,
+    /// What the water passes from the machines of each plant to its target.
+    pub outlets: Vec<Option<std::sync::Arc<PreparedPassage>>>,
+    /// The reservoir from which a river starts. None after a river junction.
+    pub river_sources: Vec<Option<usize>>,
 }
 
 impl ScheduleCase {
     pub(crate) fn topology(&self) -> Result<Topology, Error> {
         let s = &self.system;
-        let periods = self.prices.len();
-        if periods == 0
-            || self.grid.len() != periods + 1
+        if self.grid.len() < 2
             || !self.grid.iter().all(|v| v.is_finite())
             || !self
                 .grid
                 .windows(2)
                 .all(|w| w[1] > w[0] && (3600. * (w[1] - w[0])).is_finite())
-            || !self.prices.iter().all(|v| v.is_finite())
         {
             return Err(Error::Input(
-                "finite increasing grid and one price per interval required".into(),
+                "a finite increasing grid of at least one interval is required".into(),
+            ));
+        }
+        if self
+            .previous_interval_hours
+            .is_some_and(|h| !h.is_finite() || h <= 0.)
+        {
+            return Err(Error::Input(
+                "the operating interval before the start needs a positive finite length".into(),
             ));
         }
         if self.transport_substeps == 0 {
@@ -53,16 +59,17 @@ impl ScheduleCase {
         if s.reservoirs.is_empty() {
             return Err(Error::Input("at least one reservoir required".into()));
         }
+        let junctions = s.junctions();
         let mut nodes = HashMap::new();
         for name in s
             .reservoirs
             .iter()
-            .map(|r| &r.name)
-            .chain(s.junctions.iter().map(|j| &j.name))
-            .chain(s.boundaries.iter().map(|b| &b.name))
+            .map(|r| r.name.as_str())
+            .chain(junctions.iter().copied())
+            .chain(s.boundaries.iter().map(|b| b.name.as_str()))
         {
             let i = nodes.len();
-            if name.is_empty() || nodes.insert(name.as_str(), i).is_some() {
+            if name.is_empty() || nodes.insert(name, i).is_some() {
                 return Err(Error::Input(
                     "node names must be nonempty and unique".into(),
                 ));
@@ -82,35 +89,13 @@ impl ScheduleCase {
                 )));
             }
         }
-        if s.boundaries.iter().any(|b| !b.head.is_finite()) {
-            return Err(Error::Input("finite boundary heads required".into()));
-        }
-        for j in &s.junctions {
-            j.head.validate(&j.name)?;
-        }
-        let gross_node = |name: &str| -> Result<usize, Error> {
-            nodes
-                .get(name)
-                .copied()
-                .filter(|&i| i < s.reservoirs.len() || i >= s.reservoirs.len() + s.junctions.len())
-                .ok_or_else(|| {
-                    Error::Input(format!(
-                        "gross head reference {name} must name a reservoir or boundary"
-                    ))
-                })
-        };
-        let head_range = |i: usize| {
-            if i < s.reservoirs.len() {
-                let r = &s.reservoirs[i];
-                Bounds::new(
-                    r.level.trial_level(r.storage.min),
-                    r.level.trial_level(r.storage.max),
-                )
-            } else {
-                let h = s.boundaries[i - s.reservoirs.len() - s.junctions.len()].head;
-                Bounds::new(h, h)
+        for name in &junctions {
+            if s.ends().filter(|end| end == name).count() < 2 {
+                return Err(Error::Input(format!(
+                    "{name}: neither a reservoir, a boundary nor a junction, because only one tunnel or plant ends here"
+                )));
             }
-        };
+        }
         let mut plant_names = HashMap::new();
         let mut plant_nodes = Vec::new();
         for (i, p) in s.plants.iter().enumerate() {
@@ -125,28 +110,14 @@ impl ScheduleCase {
             let target = *nodes
                 .get(p.target.as_str())
                 .ok_or_else(|| Error::Input(format!("{}: unknown outlet", p.name)))?;
-            if source == target
-                || !p.flow_min.is_finite()
-                || p.flow_min < 0.
-                || !p.power_min.is_finite()
-                || p.power_min < 0.
-                || p.flow_max.is_some_and(|x| !x.is_finite() || x < p.flow_min)
-                || p.power_max
-                    .is_some_and(|x| !x.is_finite() || x < p.power_min)
-                || p.outlet_head_floor.is_some_and(|x| !x.is_finite())
-            {
-                return Err(Error::Input(format!("{}: invalid plant limits", p.name)));
-            }
-            if p.gross_head_source.is_some() || p.gross_head_target.is_some() {
-                gross_node(p.gross_head_source.as_deref().unwrap_or(&p.source))?;
-                gross_node(p.gross_head_target.as_deref().unwrap_or(&p.target))?;
+            if source == target {
+                return Err(Error::Input(format!("{}: intake equals outlet", p.name)));
             }
             plant_nodes.push((source, target));
         }
-        let mut gross_heads = Vec::new();
         let mut unit_plants = Vec::new();
         let mut plant_units = vec![Vec::new(); s.plants.len()];
-        let mut incidence = vec![Vec::new(); s.reservoirs.len() + s.junctions.len()];
+        let mut incidence = vec![Vec::new(); s.reservoirs.len() + junctions.len()];
         let mut unit_nodes = Vec::new();
         let mut unit_names = HashMap::new();
         let mut unit_outfalls = Vec::new();
@@ -159,16 +130,10 @@ impl ScheduleCase {
             for (name, bounds) in [("flow", u.flow), ("power", u.power), ("head", u.head)] {
                 bounds.validate(&format!("{} {name}", u.name))?;
             }
-            u.operation.validate(&u.name)?;
-            if !u.minimum_efficiency.is_finite()
-                || !(0. ..=1.).contains(&u.minimum_efficiency)
-                || [u.gross_head_min, u.gross_head_max, u.startup_gross_head_min]
-                    .into_iter()
-                    .flatten()
-                    .any(|v| !v.is_finite() || v < 0.)
-            {
+            u.history.validate(&u.name, self.grid[0])?;
+            if !u.minimum_efficiency.is_finite() || !(0. ..=1.).contains(&u.minimum_efficiency) {
                 return Err(Error::Input(format!(
-                    "{}: invalid efficiency or gross head limit",
+                    "{}: invalid least efficiency",
                     u.name
                 )));
             }
@@ -192,36 +157,6 @@ impl ScheduleCase {
             let plant = *plant_names
                 .get(u.plant.as_str())
                 .ok_or_else(|| Error::Input(format!("{}: unknown plant {}", u.name, u.plant)))?;
-            let enabled = u.gross_head_min.is_some()
-                || u.gross_head_max.is_some()
-                || u.startup_gross_head_min.is_some()
-                || self.operations.iter().any(|o| {
-                    o.object == crate::Object::Unit(u.name.clone())
-                        && matches!(
-                            o.attribute,
-                            crate::Attribute::GrossHeadMin
-                                | crate::Attribute::GrossHeadMax
-                                | crate::Attribute::StartupGrossHeadMin
-                        )
-                });
-            gross_heads.push(if enabled {
-                let p = &s.plants[plant];
-                let a = gross_node(p.gross_head_source.as_deref().unwrap_or(&p.source))?;
-                let b = gross_node(p.gross_head_target.as_deref().unwrap_or(&p.target))?;
-                let (lo, hi) = (head_range(a), head_range(b));
-                let range = if u.mode == UnitMode::Generate {
-                    Bounds::new(lo.min - hi.max, lo.max - hi.min)
-                } else {
-                    Bounds::new(hi.min - lo.max, hi.max - lo.min)
-                };
-                Some(HeadReference {
-                    source: a,
-                    target: b,
-                    range,
-                })
-            } else {
-                None
-            });
             unit_plants.push(plant);
             plant_units[plant].push(i);
             let (source, target) = plant_nodes[plant];
@@ -254,9 +189,7 @@ impl ScheduleCase {
             unit_nodes.push((source, target));
             unit_outfalls.push(outfall);
         }
-        let mut plant_operation = Vec::new();
-        let mut plant_commitment = Vec::new();
-        let mut tailwater = Vec::new();
+        let mut outlets = Vec::new();
         for (i, p) in s.plants.iter().enumerate() {
             if plant_units[i].is_empty() {
                 return Err(Error::Input(format!("{}: plant has no units", p.name)));
@@ -268,35 +201,20 @@ impl ScheduleCase {
                     p.name
                 )));
             }
-            let family = match (&p.tailwater_curve, &p.tailrace_loss) {
-                (Some(_), Some(_)) => {
-                    return Err(Error::Input(format!(
-                        "{}: give either a tailwater curve or a level-dependent tailrace loss",
-                        p.name
-                    )));
-                }
-                (Some(c), None) => Some(crate::LevelFlowCurve::family(vec![0.], vec![c.clone()])),
-                (None, Some(loss)) => Some(loss.family()),
-                (None, None) => None,
-            };
-            if let Some(family) = &family {
+            if let Some(passage) = &p.outlet {
+                passage
+                    .validate_outlet()
+                    .map_err(|e| Error::Input(format!("{}: {e}", p.name)))?;
                 let maximum: f64 = members.iter().map(|g| g.flow.max).sum();
-                if family.curves().iter().any(|c| {
-                    c.coordinates()[0] != 0.
-                        || *c.coordinates().last().unwrap() < maximum
-                        || c.values().iter().any(|x| *x < 0.)
-                        || c.values().windows(2).any(|w| w[1] < w[0])
-                }) {
+                if passage.measured_flows().max < maximum {
                     return Err(Error::Input(format!(
-                        "{}: tailwater must be nonnegative, nondecreasing and cover aggregate flow",
+                        "{}: measured losses must cover the flow of all units",
                         p.name
                     )));
                 }
             }
-            tailwater.push(family.map(std::sync::Arc::new));
-            let operation = p.operation.resolve(&members, &p.name)?;
-            plant_commitment.push(operation.commitment_inequalities(&self.grid));
-            plant_operation.push(operation);
+            let prepare = |passage| std::sync::Arc::new(PreparedPassage::new(passage));
+            outlets.push(p.outlet.as_ref().map(prepare));
         }
         let mut exclusions = Vec::new();
         let mut exclusion_names = std::collections::HashSet::new();
@@ -330,7 +248,7 @@ impl ScheduleCase {
             }
             if groups
                 .iter()
-                .filter(|group| group.iter().any(|&g| s.units[g].operation.initial_on))
+                .filter(|group| group.iter().any(|&g| s.units[g].history.was_on()))
                 .count()
                 > 1
             {
@@ -339,43 +257,7 @@ impl ScheduleCase {
                     rule.name
                 )));
             }
-            for t in 0..periods {
-                if groups
-                    .iter()
-                    .filter(|group| {
-                        group.iter().any(|&g| {
-                            self.commitment
-                                .get(&s.units[g].name)
-                                .is_some_and(|on| on[t])
-                        })
-                    })
-                    .count()
-                    > 1
-                {
-                    return Err(Error::Input(format!(
-                        "{}: prescribed units violate mode exclusion",
-                        rule.name
-                    )));
-                }
-            }
             exclusions.push(groups);
-        }
-        for (name, values) in &self.inflows {
-            if !s.reservoirs.iter().any(|r| &r.name == name)
-                || values.len() != periods
-                || !values.iter().all(|v| v.is_finite() && *v >= 0.)
-            {
-                return Err(Error::Input(format!(
-                    "{name}: reservoir inflow must contain one finite nonnegative rate per interval"
-                )));
-            }
-        }
-        for (name, values) in &self.commitment {
-            if !unit_names.contains_key(name.as_str()) || values.len() != periods {
-                return Err(Error::Input(format!(
-                    "{name}: commitment must contain one state per interval"
-                )));
-            }
         }
         let mut tunnel_nodes = Vec::new();
         let mut tunnel_outfalls = Vec::new();
@@ -386,85 +268,56 @@ impl ScheduleCase {
                 || tunnel_names.insert(tunnel.name.as_str(), i).is_some()
                 || !tunnel.capacity.is_finite()
                 || tunnel.capacity < 0.
-                || !tunnel.loss_factor.is_finite()
-                || tunnel.loss_factor < 0.
-                || !tunnel.opening.is_finite()
-                || !(0. ..=1.).contains(&tunnel.opening)
             {
                 return Err(Error::Input(format!(
-                    "{}: invalid tunnel capacity, resistance or opening",
+                    "{}: invalid tunnel name or capacity",
                     tunnel.name
                 )));
             }
-            if !tunnel
-                .gate_positions
-                .iter()
-                .all(|v| v.is_finite() && (0. ..=1.).contains(v))
-                || !tunnel.gate_positions.windows(2).all(|w| w[1] > w[0])
-                || !tunnel.initial_opening.unwrap_or(tunnel.opening).is_finite()
-                || !(0. ..=1.).contains(&tunnel.initial_opening.unwrap_or(tunnel.opening))
-                || !tunnel.gate_adjustment_cost.is_finite()
-                || tunnel.gate_adjustment_cost < 0.
-                || (!tunnel.gate_positions.is_empty()
-                    && tunnel.continuous_opening.is_none()
-                    && (!tunnel.gate_positions.contains(&tunnel.opening)
-                        || !tunnel
-                            .gate_positions
-                            .contains(&tunnel.initial_opening.unwrap_or(tunnel.opening))))
-            {
-                return Err(Error::Input(format!(
-                    "{}: gate positions must be ordered in [0,1], contain initial/static positions, and have a finite nonnegative adjustment cost",
-                    tunnel.name
-                )));
-            }
-            let mouths = [tunnel.source_mouth, tunnel.target_mouth];
-            if mouths.iter().flatten().any(|m| {
-                !m.elevation.is_finite()
-                    || !m.weir_coefficient.is_finite()
-                    || m.weir_coefficient <= 0.
-            }) || (mouths.iter().any(Option::is_some)
-                && (tunnel.loss_factor == 0. || tunnel.continuous_opening.is_some()))
-            {
-                return Err(Error::Input(format!(
-                    "{}: tunnel mouths need a finite elevation, a positive weir coefficient, positive friction and a fixed or listed gate",
-                    tunnel.name
-                )));
-            }
-            if let Some(range) = tunnel.continuous_opening {
-                let admits = |b: f64| {
-                    (b == 0. && tunnel.gate_positions == [0.]) || (range.min <= b && b <= range.max)
-                };
-                if !(range.min.is_finite() && range.max.is_finite())
-                    || range.min <= 0.
-                    || range.max > 1.
-                    || range.min >= range.max
-                    || !(tunnel.gate_positions.is_empty() || tunnel.gate_positions == [0.])
-                    || !admits(tunnel.opening)
-                    || !admits(tunnel.initial_opening.unwrap_or(tunnel.opening))
+            let river = |name: &str| s.rivers.iter().position(|r| r.name == name);
+            // Water falls into a target that is no node but a river.
+            let node = nodes.get(tunnel.target.as_str()).copied();
+            let fall = river(&tunnel.target).filter(|_| node.is_none());
+            if let Some(gate) = &tunnel.gate {
+                gate.validate(&tunnel.name, self.grid[0])?;
+                // Shut is a state without a pressure law, not the end of a range.
+                if fall.is_none()
+                    && gate
+                        .openings
+                        .iter()
+                        .map(|o| o.range())
+                        .any(|r| r.min == 0. && r.max > 0.)
                 {
                     return Err(Error::Input(format!(
-                        "{}: a continuous gate needs 0 < min < max <= 1, at most the closed position 0 listed, and static/initial openings it admits",
+                        "{}: list the shut gate, 0, apart from a range that starts above 0",
                         tunnel.name
                     )));
                 }
             }
-            if let Some(curve) = &tunnel.gate_loss_factor_curve
-                && (curve.coordinates()[0] > 0.
-                    || *curve.coordinates().last().unwrap() < 1.
-                    || curve.values().iter().any(|v| *v < 0.))
-            {
-                return Err(Error::Input(format!(
-                    "{}: gate resistance table must cover [0,1] and be nonnegative",
-                    tunnel.name
-                )));
+            let passage = &tunnel.passage;
+            if !passage.elements.is_empty() {
+                passage
+                    .validate()
+                    .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
+                let measured = passage.measured_flows();
+                let least = if fall.is_some() { 0. } else { -tunnel.capacity };
+                if measured.min > least || measured.max < tunnel.capacity {
+                    return Err(Error::Input(format!(
+                        "{}: measured losses must cover the capacity in every direction of flow",
+                        tunnel.name
+                    )));
+                }
             }
             let source = *nodes
                 .get(tunnel.source.as_str())
                 .ok_or_else(|| Error::Input(format!("{}: unknown source", tunnel.name)))?;
-            let target = *nodes
-                .get(tunnel.target.as_str())
+            let target = node
+                .or(fall.map(|_| source))
                 .ok_or_else(|| Error::Input(format!("{}: unknown target", tunnel.name)))?;
-            if source == target {
+            if fall.is_some() {
+                s.validate_fall(tunnel)
+                    .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
+            } else if source == target {
                 return Err(Error::Input(format!(
                     "{}: identical tunnel endpoints",
                     tunnel.name
@@ -474,14 +327,12 @@ impl ScheduleCase {
                 .discharge_river
                 .as_ref()
                 .map(|name| {
-                    s.rivers
-                        .iter()
-                        .position(|r| &r.name == name)
-                        .ok_or_else(|| {
-                            Error::Input(format!("{}: unknown discharge river {name}", tunnel.name))
-                        })
+                    river(name).ok_or_else(|| {
+                        Error::Input(format!("{}: unknown discharge river {name}", tunnel.name))
+                    })
                 })
-                .transpose()?;
+                .transpose()?
+                .or(fall);
             tunnel_outfalls.push(outfall);
             for (node, sign) in [(source, -1.), (target, 1.)] {
                 if sign > 0. && outfall.is_some() {
@@ -498,9 +349,9 @@ impl ScheduleCase {
         // whose trees contain at most one fixed-head node (reservoir or boundary).
         // A loop or a path between fixed heads would leave the flow split
         // undetermined, so it is rejected rather than given artificial friction.
-        let junctions = s.reservoirs.len()..s.reservoirs.len() + s.junctions.len();
+        let fixed = |n| n < s.reservoirs.len() || n >= tunnel_incidence.len();
         let mut root: Vec<usize> = (0..nodes.len()).collect();
-        let mut fixed: Vec<bool> = (0..nodes.len()).map(|n| !junctions.contains(&n)).collect();
+        let mut fixed: Vec<bool> = (0..nodes.len()).map(fixed).collect();
         fn find(root: &mut [usize], mut n: usize) -> usize {
             while root[n] != n {
                 root[n] = root[root[n]];
@@ -509,12 +360,7 @@ impl ScheduleCase {
             n
         }
         for (tunnel, &(a, b)) in s.tunnels.iter().zip(&tunnel_nodes) {
-            let ideal = tunnel.loss_factor == 0.
-                && tunnel
-                    .gate_loss_factor_curve
-                    .as_ref()
-                    .is_none_or(|c| c.values().contains(&0.));
-            if !ideal {
+            if !tunnel.passage.elements.is_empty() {
                 continue;
             }
             // An outfall leaves the target balance, so conservation would not
@@ -535,56 +381,74 @@ impl ScheduleCase {
             root[rb] = ra;
             fixed[ra] |= fixed[rb];
         }
-        let unit_commitment: Vec<_> = s
-            .units
-            .iter()
-            .map(|u| u.operation.commitment_inequalities(&self.grid))
-            .collect();
-        for (i, u) in s.units.iter().enumerate() {
-            if let Some(on) = self.commitment.get(&u.name)
-                && unit_commitment[i].iter().any(|row| row.residual(on) > 0.)
-            {
-                return Err(Error::Input(format!(
-                    "{}: prescribed commitment violates minimum operating times",
-                    u.name
-                )));
-            }
-        }
-        for (p, members) in plant_units.iter().enumerate() {
-            if members
-                .iter()
-                .all(|&g| self.commitment.contains_key(&s.units[g].name))
-            {
-                let on: Vec<_> = (0..periods)
-                    .map(|t| {
-                        members
-                            .iter()
-                            .any(|&g| self.commitment[&s.units[g].name][t])
-                    })
-                    .collect();
-                if plant_commitment[p].iter().any(|row| row.residual(&on) > 0.) {
-                    return Err(Error::Input(format!(
-                        "{}: prescribed commitment violates plant operating times",
-                        s.plants[p].name
-                    )));
-                }
-            }
-        }
         Ok(Topology {
-            gross_heads,
+            junctions: junctions.into_iter().map(String::from).collect(),
             unit_nodes,
             unit_plants,
             plant_units,
-            plant_operation,
-            plant_commitment,
             exclusions,
             incidence,
+            passages: (s.tunnels.iter().zip(&tunnel_nodes))
+                .map(|(tunnel, (a, b))| {
+                    let prepare = match tunnel.passage.loss_factor() {
+                        Some(_) => return None,
+                        None if a == b => PreparedPassage::outfall,
+                        None => PreparedPassage::new,
+                    };
+                    Some(std::sync::Arc::new(prepare(&tunnel.passage)))
+                })
+                .collect(),
+            loss_factors: (s.tunnels.iter())
+                .map(|tunnel| tunnel.passage.loss_factor().unwrap_or(0.))
+                .collect(),
             tunnel_nodes,
             tunnel_outfalls,
+            river_sources: s
+                .rivers
+                .iter()
+                .map(|river| s.reservoirs.iter().position(|r| r.name == river.source))
+                .collect(),
             tunnel_incidence,
             unit_outfalls,
-            unit_commitment,
-            tailwater,
+            outlets,
         })
+    }
+}
+
+impl super::HydroSystem {
+    /// Check a tunnel from which water falls freely into a river.
+    fn validate_fall(&self, tunnel: &super::Tunnel) -> Result<(), &'static str> {
+        let passage = &tunnel.passage;
+        if tunnel.discharge_river.is_some() {
+            return Err("a tunnel that ends in a river discharges there");
+        }
+        passage.validate_outfall()
+    }
+}
+
+impl Topology {
+    /// Whether water falls freely from the end of tunnel `e` into a river.
+    pub fn falls(&self, e: usize) -> bool {
+        self.passages[e].as_ref().is_some_and(|p| p.falls())
+    }
+    /// Water level behind the machines of a plant, for its total discharge and
+    /// the level of its target.
+    pub fn outlet_level<D: crate::hydraulics::passage::Number>(
+        &self,
+        plant: usize,
+        flow: D,
+        receiving: D,
+    ) -> D {
+        match &self.outlets[plant] {
+            Some(passage) => passage.outlet_level(flow, receiving),
+            None => receiving,
+        }
+    }
+    /// Range of `outlet_level`.
+    pub fn outlet_levels(&self, plant: usize, flow: Bounds, receiving: Bounds) -> Bounds {
+        match &self.outlets[plant] {
+            Some(passage) => passage.outlet_levels(flow, receiving),
+            None => receiving,
+        }
     }
 }

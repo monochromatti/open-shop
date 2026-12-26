@@ -1,8 +1,6 @@
 //! Compare cold and warm replanning after executing a feasible schedule prefix.
 
-use openshop::{
-    Attribute, Object, OperationalSeries, Schedule, ScheduleCase, SchedulingProblem, SolveOptions,
-};
+use openshop::{Limit, Quantity, Schedule, ScheduleCase, SchedulingProblem, Series, SolveOptions};
 use serde_json::json;
 use std::{fs::File, time::Instant};
 
@@ -18,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("expected solve allowance in seconds")?
         .parse()?;
     let scenario = args.next().unwrap_or_else(|| "forecast".into());
-    let edge = case.prices.len() / 2;
+    let edge = (case.grid.len() - 1) / 2;
     let time = case.grid[edge];
     let options = SolveOptions {
         time_limit: seconds,
@@ -29,33 +27,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     problem.advance(time)?;
     match scenario.as_str() {
         "forecast" => problem.update(|forecast| {
-            for (j, price) in forecast.prices.iter_mut().enumerate() {
-                *price *= if j % 2 == 0 { 0.85 } else { 1.2 };
-            }
+            let hours = &forecast.grid[..forecast.grid.len() - 1];
+            let scaled = hours.iter().enumerate().map(|(j, &t)| {
+                let factor = if j % 2 == 0 { 0.85 } else { 1.2 };
+                factor * forecast.prices.at(t).expect("prices cover the horizon")
+            });
+            forecast.prices = Series::on_grid(&forecast.grid, scaled.collect());
         })?,
         "outage" => {
-            let case = problem.case();
-            let g = case
-                .system
-                .units
-                .iter()
-                .position(|unit| {
-                    unit.mode == openshop::UnitMode::Generate
-                        && !case.commitment.contains_key(&unit.name)
-                })
-                .ok_or("expected a generating unit without prescribed commitment")?;
-            let object = Object::Unit(case.system.units[g].name.clone());
-            problem.update(|forecast| {
-                forecast.operations.retain(|series| {
-                    series.object != object || series.attribute != Attribute::Maintenance
-                });
-                forecast.operations.push(OperationalSeries {
-                    object,
-                    attribute: Attribute::Maintenance,
-                    times: vec![time],
-                    values: vec![1.],
-                });
-            })?;
+            let mut units = problem.case().system.units.iter();
+            let unit = units
+                .find(|unit| unit.mode == openshop::UnitMode::Generate)
+                .ok_or("expected a generating unit")?;
+            let outage = Limit::new("Outage", Quantity::running(&unit.name));
+            problem.update(|forecast| forecast.limits.push(outage.max(0.)))?;
         }
         "restriction" => {
             let reservoir = &problem.case().system.reservoirs[0];
@@ -65,18 +50,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .position(|&t| t == time)
                 .ok_or("missing restart vertex")?;
             let ceiling = schedule.storage[0][index].max(*schedule.storage[0].last().unwrap());
-            let object = Object::Reservoir(reservoir.name.clone());
-            problem.update(|forecast| {
-                forecast.operations.retain(|series| {
-                    series.object != object || series.attribute != Attribute::StorageMax
-                });
-                forecast.operations.push(OperationalSeries {
-                    object,
-                    attribute: Attribute::StorageMax,
-                    times: vec![time],
-                    values: vec![ceiling],
-                });
-            })?;
+            let limit = Limit::new("Ceiling", Quantity::storage(&reservoir.name)).max(ceiling);
+            problem.update(|forecast| forecast.limits.push(limit))?;
         }
         _ => return Err("expected forecast, outage or restriction".into()),
     }

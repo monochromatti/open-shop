@@ -21,7 +21,7 @@ pub(crate) struct PressureComponents {
 impl PressureComponents {
     pub fn new(case: &crate::ScheduleCase, topology: &crate::model::Topology) -> Self {
         let system = &case.system;
-        let n = system.reservoirs.len() + system.junctions.len();
+        let n = system.reservoirs.len() + topology.junctions.len();
         let mut parent: Vec<_> = (0..n).collect();
         fn root(parent: &mut [usize], mut a: usize) -> usize {
             while parent[a] != a {
@@ -44,14 +44,6 @@ impl PressureComponents {
             if unit.pump_characteristic.is_some() {
                 let (a, b) = topology.unit_nodes[g];
                 join(a, b);
-            }
-        }
-        for river in &system.rivers {
-            if river.law.is_delta() {
-                let reservoir = |name: &str| system.reservoirs.iter().position(|r| r.name == name);
-                if let (Some(a), Some(b)) = (reservoir(&river.source), reservoir(&river.target)) {
-                    join(a, b);
-                }
             }
         }
         // River feedback between pressure components can put different time
@@ -257,7 +249,6 @@ impl ScheduleTime {
             (&s.tunnel_flow, &self.tunnels, false),
             (&s.tunnel_opening, &self.tunnels, false),
             (&s.river_withdrawal, &self.river_withdrawal, false),
-            (&s.river_opening, &self.river_withdrawal, false),
             (&s.river_release, &self.river_arrival, false),
             (&s.river_arrival_volume, &self.river_arrival, false),
             (&s.river_storage, &self.river_arrival, true),
@@ -533,7 +524,9 @@ impl HydraulicLayout {
                 .position(|r| r.name == name)
                 .map(|r| node_grid[r])
         };
-        let outlet_grid: Vec<_> = s.rivers.iter().map(|r| reservoir_grid(&r.source)).collect();
+        let outlet_grid: Vec<_> = (topology.river_sources.iter())
+            .map(|r| r.map(|r| node_grid[r]))
+            .collect();
         // Emitting partitions propagate only through river junctions. A
         // reservoir terminates that propagation and starts a new release.
         // Terminal river observations follow their own emission resolution,
