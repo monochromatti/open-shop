@@ -621,9 +621,15 @@ be zero or absent. In JSON, `passage` is a list of elements:
 ]
 ```
 
-**Passages work in `reconstruct` and `validate_replay` with prescribed controls.
-Optimization does not support them yet:** every optimization call returns an
-input error. Water stored in the passage is not modeled; include it in the
+**Passages work in `reconstruct`, `validate_replay` and `refine`.** From a starting
+plan, `refine` improves flows and the positions of a continuous gate, also where
+the passage runs dry, fills or reverses. Fixed and listed positions stay as
+planned. It can need many iterations while the levels of two lakes meet, so set
+`time_limit` for long horizons. Calls that search discrete decisions, bound the
+income or value inflow (`solve`, `solve_from`, `solve_with_gap`,
+`improve_with_bound`, `objective_bound`, `inflow_values`) return an input error.
+
+Water stored in the passage is not modeled; include it in the
 reservoir curves if it matters. See [model validity](model-validity.md) for the
 accuracy of the law.
 

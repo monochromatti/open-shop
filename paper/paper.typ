@@ -328,15 +328,23 @@ rises above both. Reversed flow exchanges the ends. Since
 $Phi_k^"cd" (H_a) - Phi_k^"cd" (H_b) <= (H_a - H_b) max_h G_k$, each element loses at
 least the head that it would lose at its greatest conductance.
 
-Reconstruction solves $T(H_v) = T(H_0)$ for $Q >= 0$ and $T(H_v^') = T(H_w)$
-otherwise, where $H_v^'$ is the level needed at the target. The function
-$T(H) = integral_z^(max(H,z)) (sum_k 1\/G_k (h))^(-1) dif h$ is flat below the
-sill, so the residual is continuous at $Q = 0$. Each $sqrt(G_k)$, which is
+Reconstruction and dispatch solve
+
+$ T(H_v) = T(H_0 (H_w, Q, b)) quad "for" Q >= 0, quad
+  T(H_v^' (H_v, Q, b)) = T(H_w) quad "otherwise", $ <eq:passage-residual>
+
+where $H_v^'$ is the level needed at the target and $b$ the position of the gate.
+The function
+$T(H) = G^(-1) integral_z^(max(H,z)) (sum_k 1\/G_k (h))^(-1) dif h$, with the gate wide
+open and $G$ the conductance of the full passage, is in metres. It is flat below
+the sill, so the residual is continuous at $Q = 0$. If neither end is above the
+sill, reconstruction solves the equivalent $Q = 0$, for which Newton's method
+needs one step. Each $sqrt(G_k)$, which is
 proportional to a conveyance or a wetted area, is tabulated and interpolated
 linearly. $Phi_k^"cd"$ is then piecewise cubic with an explicit inverse. Below
 1 cm of depth we hold $G_k$ constant to bound the slope of that inverse.
-Passages enter reconstruction and replay with prescribed gate positions. The
-optimization models below do not include them.
+Passages enter reconstruction, replay and dispatch (@sec:passage-steps). The
+commitment search and the global bounds below do not include them.
 
 A closed gate permits a head difference while stopping flow:
 
@@ -1690,6 +1698,41 @@ abs(Q)$. Without a gate-loss curve its left side is linear in $b$. The
 equivalent $Delta H = R(b) Q abs(Q)$, linearized at $b$, would give a
 negative resistance for a position beyond $2 b$, and with it flow towards the
 higher head.
+
+=== Passages <sec:passage-steps>
+
+The same applies to a gate in a passage, with @eq:passage-residual instead of
+@eq:tunnel. Each side of @eq:passage-residual is a law with three inputs: a level,
+$Q$ and $b$. Three points differ from a tunnel that always flows full.
+
+_A gate above the water._ While the edge does not touch the water, $b$ has no
+influence, and on contact its slope is still zero. A search that starts there
+would never lower the gate. In the linearized equation we therefore let the flow
+at given levels change at least in proportion to $b$. For $Q > 0$ and the needed
+level $D = T(H_0)$ this means
+
+$ (partial D) / (partial b) <- min((partial D) / (partial b),
+  -Q / b (partial D) / (partial Q)). $
+
+The equation itself remains exact, because the position follows from the planned
+flows before each replay. The optimum is also the same. Let $lambda$ be the
+multiplier of the equation and $s != 0$ the slope in $b$. Where a gate is free to
+move and its position costs nothing, stationarity requires $lambda s = 0$, and
+hence $lambda = 0$ for every such $s$. If one position is held over several
+hydraulic steps, or its changes cost money, the condition holds only
+approximately.
+
+_A dry passage._ All slopes of @eq:passage-residual vanish at $Q = 0$ between
+levels below the sill, and the linearized equation would leave $Q$ free. We
+take the loss as linear below a thousandth of the flow that loses 1 m in the full
+passage. The solver scales this equation by at least 1 m. In units of the
+vanishing slopes it would ask for more than the $10^(-9)$ m to which
+reconstruction solves it.
+
+_Curvature._ The needed level bends without bound as the water approaches a floor.
+We leave passages out of the model Hessian $H$. It stays positive semidefinite but
+can underestimate the curvature there; the comparison of predicted and realized
+income then shortens the step.
 
 === Income and limits
 

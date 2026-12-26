@@ -484,18 +484,240 @@ fn input_is_checked_and_survives_a_json_round_trip() {
 }
 
 #[test]
-fn optimization_refuses_a_passage() {
+fn a_partly_open_passage_supplies_a_pressure_junction() {
+    // Lake B holds the hub near its own level, above and below the sill.
+    let mut c = case(gated(), lake("A", 104., 1e-6), lake("B", 101., 1e-6), 1);
+    c.system.tunnels[0].target = "Hub".into();
+    c.system.junctions.push(Junction {
+        name: "Hub".into(),
+        head: Bounds::new(60., 140.),
+    });
+    for (level, loss) in [(99., 1e-3), (101., 1e-3), (103., 0.05), (103., 1e-4)] {
+        c.system.reservoirs[1] = lake("B", level, 1e-6);
+        c.system.tunnels.truncate(1);
+        c.system
+            .tunnels
+            .push(Tunnel::new("To B", "Hub", "B", 60., loss));
+        for opening in [0.05, 0.3, 1.] {
+            let s = replay(&mut c, &[opening]);
+            let q = s.tunnel_flow[0][0];
+            let hub = s.head[1][0] + loss * q * q;
+            close(
+                gated().discharge(opening, s.head[0][0], hub).unwrap(),
+                q,
+                1e-6,
+            );
+        }
+    }
+}
+
+/// One plan per gate position, and discharge `flow` of a unit that always runs.
+fn plan(c: &ScheduleCase, openings: &[f64], flow: f64) -> Controls {
+    let n = c.prices.len();
+    let units = c.system.units.len();
+    let others = c.system.tunnels.len() - 1;
+    Controls {
+        head_guess: None,
+        reserve_capacity: None,
+        commitment: vec![vec![true; n]; units],
+        unit_flow: vec![vec![flow; n]; units],
+        river_opening: vec![],
+        tunnel_opening: [vec![openings.to_vec()], vec![vec![1.; n]; others]].concat(),
+    }
+}
+/// The case with a continuous gate and a station from lake B to the sea.
+fn station(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> ScheduleCase {
+    let mut c = case(passage, a, b, hours);
+    c.system.tunnels[0].continuous_opening = Some(Bounds::new(0.05, 1.));
+    c.system.boundaries.push(Boundary {
+        name: "Sea".into(),
+        head: 20.,
+    });
+    c.system.plants.push(Plant::new("Station", "B", "Sea"));
+    c.system.units.push(Unit::new(
+        "Unit",
+        "Station",
+        Bounds::new(3., 60.),
+        Bounds::new(0.5, 80.),
+        Bounds::new(40., 110.),
+        Efficiency::constant(0.9),
+    ));
+    let hour = |t: usize| std::f64::consts::TAU * t as f64 / 24.;
+    c.prices = (0..hours).map(|t| 50. + 20. * hour(t).sin()).collect();
+    c
+}
+fn refine(c: &ScheduleCase, opening: f64, flow: f64) -> Schedule {
+    let controls = plan(c, &vec![opening; c.prices.len()], flow);
+    let s = SchedulingProblem::new(c)
+        .unwrap()
+        .refine(&controls, &SolveOptions::default())
+        .unwrap();
+    assert!(s.validation.feasible, "{:?}", s.validation);
+    assert!(s.time_error.as_ref().unwrap().converged());
+    // The flows obey the law, computed apart from the schedule.
+    let passage = c.system.tunnels[0].passage.as_ref();
+    if let (Some(passage), true) = (passage, c.system.junctions.is_empty()) {
+        for (t, q) in s.tunnel_flow[0].iter().enumerate() {
+            let (a, b, opening) = (s.head[0][t], s.head[1][t], s.tunnel_opening[0][t]);
+            let law = passage.discharge(opening, a, b).unwrap();
+            assert!((q - law).abs() < 1e-3 * law.abs() + 1e-3, "{q} {law}");
+        }
+    }
+    s
+}
+
+#[test]
+fn dispatch_lowers_a_gate_that_hangs_clear_of_the_water() {
+    // Water is worth more in A. The flow is 3 m deep under an edge at 5 m,
+    // where a small movement of the gate changes nothing.
+    let valued = |mut lake: Reservoir, value| {
+        lake.water_value = value;
+        lake
+    };
+    let (a, b) = (lake("A", 103., 1e-5), lake("B", 96., 1e-6));
+    let mut c = case(gated(), valued(a.clone(), 0.02), valued(b.clone(), 0.01), 6);
+    c.system.tunnels[0].continuous_opening = Some(Bounds::new(0.05, 1.));
+    let s = refine(&c, 1., 0.);
+    assert!(s.tunnel_opening[0].iter().all(|b| *b < 0.0501));
+
+    // Water is worth more in B, but A may give only part of it: the gate has
+    // to throttle, and every start finds the full allowance.
+    let mut c = case(gated(), a, valued(b, 0.01), 6);
+    c.system.tunnels[0].continuous_opening = Some(Bounds::new(0.05, 1.));
+    let allowance = 1.1e5;
+    c.system.reservoirs[0].storage.min = 5e6 - allowance;
+    for start in [1., 0.6, 0.05] {
+        close(refine(&c, start, 0.).objective, 0.01 * allowance, 1e-6);
+    }
+}
+
+#[test]
+fn dispatch_finds_the_best_of_all_gate_positions() {
+    // Two hours at a fixed station discharge. A may give only part of its
+    // water, and early water raises the head of lake B for longer.
+    let mut c = station(gated(), lake("A", 104., 4e-6), lake("B", 98., 4e-5), 2);
+    c.system.units[0].flow = Bounds::new(20., 20.);
+    c.system.reservoirs[0].storage.min = 5e6 - 8e4;
+    c.system.reservoirs[1].water_value = 1e-4;
+    let problem = SchedulingProblem::new(&c).unwrap();
+    let mut best = f64::NEG_INFINITY;
+    let position = |i: usize| 0.05 + 0.95 * (i as f64 / 60.).powi(2);
+    for i in 0..=60 {
+        for j in 0..=60 {
+            let controls = plan(&c, &[position(i), position(j)], 20.);
+            let s = problem.reconstruct(&controls).unwrap();
+            if s.validation.feasible {
+                best = best.max(s.objective);
+            }
+        }
+    }
+    for start in [1., 0.1] {
+        let s = refine(&c, start, 20.);
+        // On the same hourly steps the scan cannot beat the dispatch.
+        let controls = s.controls().unwrap();
+        let hourly = problem.reconstruct(&controls).unwrap().objective;
+        assert!(hourly >= best - 1e-6 * best, "{hourly} {best}");
+        assert!(hourly <= best + 1e-3 * best, "{hourly} {best}");
+    }
+}
+
+#[test]
+fn a_full_passage_earns_what_its_resistance_earns() {
+    let hours = 48;
+    let value = |c: &mut ScheduleCase| {
+        c.system.reservoirs[0].water_value = 0.0086;
+        c.system.reservoirs[1].water_value = 0.0085;
+        c.inflows.insert("A".into(), vec![12.; hours]);
+    };
+    let mut c = station(gated(), lake("A", 125., 1e-6), lake("B", 118., 5e-7), hours);
+    value(&mut c);
+    let mut law = c.clone();
+    let friction = 2000. / (STRICKLER * 25. * (25f64 / 20.).powf(2. / 3.)).powi(2);
+    let gate = |b: f64| 1. / (2. * GRAVITY * (2. / 3. * b * 25.).powi(2));
+    let openings: Vec<f64> = (0..=200).map(|i| (f64::from(i) / 200.).powi(2)).collect();
+    let losses = openings.iter().map(|b| gate(b.max(0.02))).collect();
+    let tunnel = &mut law.system.tunnels[0];
+    tunnel.passage = None;
+    tunnel.loss_factor = friction;
+    tunnel.gate_loss_factor_curve = Some(TableCurve::new(openings, losses).unwrap());
+    let expected = refine(&law, 1., 40.).objective;
+    for start in [1., 0.3] {
+        close(refine(&c, start, 40.).objective, expected, 1e-5);
+    }
+}
+
+#[test]
+fn dispatch_passes_through_dry_filling_and_reversing_passages() {
+    let hours = 24;
+    let c = |a: f64, b: f64, slope: f64, inflow: [f64; 2]| {
+        let mut c = station(gated(), lake("A", a, slope), lake("B", b, 5e-7), hours);
+        c.system.reservoirs[0].water_value = 0.0095;
+        c.system.reservoirs[1].water_value = 0.0085;
+        for (name, q) in ["A", "B"].into_iter().zip(inflow) {
+            let half = [vec![q; hours / 2], vec![0.; hours / 2]];
+            c.inflows.insert(name.into(), half.concat());
+        }
+        c
+    };
+    let incomes = |c: &ScheduleCase, flows: [bool; 2]| {
+        [1., 0.3].map(|start| {
+            let s = refine(c, start, 15.);
+            let q = &s.tunnel_flow[0];
+            let directions = [q.iter().any(|q| *q > 1.), q.iter().any(|q| *q < -1.)];
+            assert_eq!(directions, flows);
+            s.objective
+        })
+    };
+    // Below the sill for good: the passage earns what a shut one earns.
+    let dry = c(98., 95., 1e-7, [0., 5.]);
+    let mut shut = dry.clone();
+    shut.system.tunnels[0].continuous_opening = None;
+    shut.system.tunnels[0].opening = 0.;
+    let shut = refine(&shut, 0., 15.).objective;
+    for income in incomes(&dry, [false; 2]) {
+        close(income, shut, 1e-8);
+    }
+    // Lake A starts below the sill, rises above it and drains to it again.
+    let mut fills = c(99.5, 95., 1e-5, [12., 0.]);
+    fills.system.reservoirs[0].water_value = 0.;
+    let [open, throttled] = incomes(&fills, [true, false]);
+    close(open, throttled, 1e-6);
+    // Lake B fills lake A until their levels meet.
+    let [open, throttled] = incomes(&c(99., 103., 1e-6, [0., 30.]), [false, true]);
+    close(open, throttled, 1e-3);
+}
+
+#[test]
+fn dispatch_supplies_a_station_at_a_junction() {
+    let hours = 24;
+    let mut c = station(gated(), lake("A", 104., 1e-6), lake("B", 101., 5e-7), hours);
+    c.system.reservoirs[0].water_value = 0.0095;
+    c.system.reservoirs[1].water_value = 0.0085;
+    c.system.junctions.push(Junction {
+        name: "Hub".into(),
+        head: Bounds::new(60., 140.),
+    });
+    c.system.tunnels[0].target = "Hub".into();
+    c.system
+        .tunnels
+        .push(Tunnel::new("From B", "B", "Hub", 80., 1e-3));
+    c.system.plants[0].source = "Hub".into();
+    let incomes = [1., 0.3].map(|start| refine(&c, start, 15.).objective);
+    close(incomes[0], incomes[1], 1e-5);
+}
+
+#[test]
+fn searches_and_bounds_refuse_a_passage() {
     let mut c = case(gated(), lake("A", 104., 0.), lake("B", 101., 0.), 1);
     let s = replay(&mut c, &[1.]);
     let options = SolveOptions::default();
     let controls = s.controls().unwrap();
     let mut problem = SchedulingProblem::new(&c).unwrap();
     let refused = |e: Option<Error>| {
-        assert!(matches!(e, Some(Error::Input(m)) if m.contains("Link: optimization")));
+        assert!(matches!(e, Some(Error::Input(m)) if m.contains("Link: only refine")));
     };
     refused(problem.solve(&options).err());
     refused(problem.solve_from(&controls, &options).err());
-    refused(problem.refine(&controls, &options).err());
     refused(problem.solve_with_gap(&options, 0.1).err());
     refused(problem.objective_bound(&s, BoundScope::Case, 1.).err());
     refused(

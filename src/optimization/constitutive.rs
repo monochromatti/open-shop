@@ -19,8 +19,10 @@
 //! `Bₖ = λ wₖ ∇²f(zₖ)`. Replacing every `Bₖ` by its positive semidefinite
 //! part `Bₖ⁺` gives a convex model with the same sparsity. Since
 //! `Bₖ⁺ − Bₖ ⪰ 0`, it never underestimates the Lagrangian curvature, and it
-//! equals the exact Hessian wherever all blocks are convex.
+//! equals the exact Hessian wherever all blocks are convex. Passages, whose
+//! curvature is unbounded, are left out of the model.
 
+use crate::hydraulics::passage::PreparedPassage;
 use crate::{
     Bounds, Error, TableCurve, TurbineTable, Unit, numerics::LinearForm,
     numerics::curve::Derivatives2,
@@ -54,6 +56,11 @@ pub(crate) enum PhysicalFunction {
     GateDrive(Arc<crate::Tunnel>),
     /// Pressure residual `D(H_a, H_b) − R q|q|` of a tunnel with mouths.
     MouthLaw(Arc<crate::Tunnel>, f64),
+    /// Level that the source of a passage supplies, of its head, the flow and
+    /// the gate opening. Compared with `PassageDemand`, both in metres.
+    PassageSupply(Arc<PreparedPassage>),
+    /// Level that the target of a passage needs, of the same inputs.
+    PassageDemand(Arc<PreparedPassage>),
     /// Machine loss `q²`.
     MachineLoss,
     /// Outlet level `max(h, floor)`.
@@ -115,6 +122,8 @@ impl PhysicalFunction {
                 let magnitude = if q.re() < 0. { -q } else { q };
                 crate::hydraulics::physics::mouth_drive(t, *r, x[0], x[1]) - q * magnitude * *r
             }
+            Self::PassageSupply(p) => p.law(x[2]).supplied(x[0], x[1]),
+            Self::PassageDemand(p) => p.law(x[2]).received(x[0], x[1]),
             _ => unreachable!("this physical function uses analytic derivatives"),
         }
     }
@@ -125,11 +134,23 @@ impl PhysicalFunction {
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
             | Self::OutletTable(_)
+            | Self::PassageSupply(_)
+            | Self::PassageDemand(_)
             | Self::MouthLaw(_, _) => {
                 let (_, g) = gradient(|x| self.ad_value(&x), &SVector::from(x));
                 std::array::from_fn(|i| g[i])
             }
             _ => self.data(x).gradient,
+        }
+    }
+    /// The gradient with which the solver takes its steps. It differs for the
+    /// level that a passage needs, see `PreparedPassage::step_slopes`.
+    fn step_gradient(&self, x: [f64; 3]) -> [f64; 3] {
+        let gradient = self.gradient(x);
+        match self {
+            Self::PassageDemand(p) if x[1] >= 0. => p.step_slopes(gradient, x),
+            Self::PassageSupply(p) if x[1] < 0. => p.step_slopes(gradient, x),
+            _ => gradient,
         }
     }
     /// Coefficient of min(dq, 0) missing from the right Jacobian.
@@ -193,6 +214,9 @@ impl PhysicalFunction {
             .collect()
     }
 
+    fn is_passage(&self) -> bool {
+        matches!(self, Self::PassageSupply(_) | Self::PassageDemand(_))
+    }
     fn is_linear(&self) -> bool {
         matches!(self,Self::StorageMean(c) if matches!(&**c,crate::StorageCurve::Polynomial{curvature,..} if *curvature==0.))
     }
@@ -203,6 +227,8 @@ impl PhysicalFunction {
             Self::MouthLaw(t, r) => {
                 crate::hydraulics::physics::mouth_drive(t, *r, x[0], x[1]) - r * x[2] * x[2].abs()
             }
+            Self::PassageSupply(p) => p.law(x[2]).supplied(x[0], x[1]),
+            Self::PassageDemand(p) => p.law(x[2]).received(x[0], x[1]),
             Self::MachineLoss => x[0] * x[0],
             Self::OutletFloor(floor) => x[0].max(*floor),
             Self::Transfer(c) => c.data(x[0]).value,
@@ -226,6 +252,8 @@ impl PhysicalFunction {
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
             | Self::OutletTable(_)
+            | Self::PassageSupply(_)
+            | Self::PassageDemand(_)
             | Self::MouthLaw(_, _) => {
                 let (_, g, h) = hessian(|x| self.ad_value(&x), &SVector::from(x));
                 Derivatives {
@@ -354,6 +382,33 @@ impl Equation {
                 inputs: [source, target, flow],
                 weight: 1.,
             }],
+            bounds: Bounds::new(0., 0.),
+        }
+    }
+
+    /// `S(H_a, Q, b) = D(H_b, Q, b)` for a passage, see `hydraulics::passage`.
+    /// The opening `b` is constant at a fixed or listed position.
+    pub fn passage_pressure(
+        source: LinearForm,
+        target: LinearForm,
+        flow: LinearForm,
+        opening: LinearForm,
+        passage: Arc<PreparedPassage>,
+    ) -> Self {
+        Self {
+            linear: LinearForm::default(),
+            terms: vec![
+                Term {
+                    function: PhysicalFunction::PassageSupply(passage.clone()),
+                    inputs: [source, flow.clone(), opening.clone()],
+                    weight: 1.,
+                },
+                Term {
+                    function: PhysicalFunction::PassageDemand(passage),
+                    inputs: [target, flow, opening],
+                    weight: -1.,
+                },
+            ],
             bounds: Bounds::new(0., 0.),
         }
     }
@@ -778,8 +833,11 @@ impl Nlp {
     /// ```text
     /// R(b) Σ Qₜ² = Σ sign(Qₜ) (H_a − H_b)ₜ.
     /// ```
+    ///
+    /// The gate of a passage follows from `PreparedPassage::opening_for`.
     fn position_gates(&self, x: &mut [f64], lower: &[f64], upper: &[f64]) {
         let mut gates = BTreeMap::<usize, (&crate::Tunnel, f64, f64)>::new();
+        let mut passages = BTreeMap::<usize, (&PreparedPassage, Vec<[f64; 3]>)>::new();
         for equation in &self.equations {
             if let [drive, loss] = equation.terms.as_slice()
                 && let PhysicalFunction::GateDrive(tunnel) = &drive.function
@@ -790,6 +848,18 @@ impl Nlp {
                 *drop += q.signum() * difference;
                 *square += q * q;
             }
+            if let [supply, demand] = equation.terms.as_slice()
+                && let PhysicalFunction::PassageSupply(passage) = &supply.function
+                && let [(position, _)] = supply.inputs[2].coefficients[..]
+            {
+                let [source, flow, _] = &supply.inputs;
+                let step = [source, &demand.inputs[0], flow].map(|v| v.value(x));
+                let (_, steps) = passages.entry(position).or_insert((passage, vec![]));
+                steps.push(step);
+            }
+        }
+        for (j, (passage, steps)) in passages {
+            x[j] = passage.opening_for(Bounds::new(lower[j], upper[j]), x[j], &steps);
         }
         for (j, (tunnel, drop, square)) in gates {
             if drop > 0. && square > 0. {
@@ -1050,7 +1120,10 @@ impl crate::optimization::nlp::sqp::SqpProblem for Nlp {
             }
         }
         for (e, &multiplier) in self.equations.iter().zip(constitutive) {
-            for t in e.terms.iter().filter(|t| !t.hessian.is_empty()) {
+            // Just above a floor the level that a passage needs bends without
+            // bound. That curvature would only shorten the steps.
+            let bent = |t: &&PreparedTerm| !t.hessian.is_empty() && !t.function.is_passage();
+            for t in e.terms.iter().filter(bent) {
                 let sign = multiplier * t.weight;
                 if sign == 0. {
                     continue;
@@ -1093,6 +1166,15 @@ impl crate::optimization::nlp::sqp::SqpProblem for Nlp {
             };
         }
         rows.iter().all(|&i| g[i].is_finite())
+    }
+
+    fn metre_rows(&self) -> Vec<usize> {
+        let first = self.base.problem().m;
+        let passage = |e: &PreparedEquation| e.terms.iter().any(|t| t.function.is_passage());
+        let rows = self.equations.iter().enumerate();
+        rows.filter(|(_, e)| passage(e))
+            .map(|(k, _)| first + k)
+            .collect()
     }
 
     fn position_gates(&self, x: &mut [f64], lower: &[f64], upper: &[f64]) {
@@ -1220,7 +1302,8 @@ impl TNLP for Nlp {
                         out[i] += a;
                     }
                     for t in &e.terms {
-                        let g = t.function.gradient(t.inputs.each_ref().map(|v| v.value(x)));
+                        let z = t.inputs.each_ref().map(|v| v.value(x));
+                        let g = t.function.step_gradient(z);
                         for (input, &derivative) in t.jacobian.iter().zip(&g) {
                             for &(i, a) in input {
                                 out[i] += a * derivative;
@@ -1510,6 +1593,89 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn passage() -> Arc<PreparedPassage> {
+        use crate::{Element, Passage, Section};
+        let section = Section::circle(5.).unwrap();
+        Arc::new(PreparedPassage::new(&Passage::new(vec![
+            Element::reach(100., section.clone(), 800., 35.),
+            Element::gate(100.5, section.clone()),
+            Element::reach(99., section, 1200., 35.),
+        ])))
+    }
+
+    #[test]
+    fn passage_levels_match_differences_and_agree_where_the_flow_reverses() {
+        let p = passage();
+        for f in [
+            PhysicalFunction::PassageSupply(p.clone()),
+            PhysicalFunction::PassageDemand(p),
+        ] {
+            // Partly full with a clear and an immersed gate, full, and dry.
+            for level in [98., 101.7, 103.2, 108.] {
+                for q in [-20., -2., 2., 20.] {
+                    for b in [0.13, 0.37, 0.93] {
+                        let x = [level, q, b];
+                        let gradient = f.gradient(x);
+                        for (j, derivative) in gradient.into_iter().enumerate() {
+                            let h = 1e-6;
+                            let (mut l, mut r) = (x, x);
+                            l[j] -= h;
+                            r[j] += h;
+                            let fd = (f.value(r) - f.value(l)) / (2. * h);
+                            assert!(
+                                (fd - derivative).abs() < 1e-3 * fd.abs().max(1e-3),
+                                "{x:?} {j}: {fd} {derivative}"
+                            );
+                        }
+                    }
+                }
+                let across = f.value([level, 1e-9, 0.4]) - f.value([level, -1e-9, 0.4]);
+                assert!(across.abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn steps_see_a_clear_gate_and_a_dry_passage() {
+        let need = PhysicalFunction::PassageDemand(passage());
+        // The edge at 5 m is far above the water: no exact influence, but
+        // steps take the flow to be proportional to the opening.
+        let clear = [101., 1., 1.];
+        assert_eq!(need.gradient(clear)[2], 0.);
+        let [head, flow, opening] = need.step_gradient(clear);
+        assert_eq!([head, flow], need.gradient(clear)[..2]);
+        assert!(flow > 0. && (opening + flow).abs() < 1e-12);
+        // At rest the exact equation leaves the flow open; steps do not.
+        let dry = [95., 0., 0.4];
+        assert_eq!(need.gradient(dry), [0.; 3]);
+        assert!(need.step_gradient(dry)[1] > 0.);
+        // A gate with more than a proportional influence keeps its slope, and
+        // so does the level supplied, which does not depend on the flow.
+        let supply = PhysicalFunction::PassageSupply(passage());
+        assert_eq!(supply.step_gradient(clear), supply.gradient(clear));
+    }
+
+    #[test]
+    fn a_passage_gate_takes_the_opening_that_passes_the_planned_flows() {
+        let p = passage();
+        let range = Bounds::new(0.05, 1.);
+        for sign in [1., -1.] {
+            let ends = |a: f64, b: f64| if sign > 0. { [a, b] } else { [b, a] };
+            let step = |b: f64, high: f64, low: f64| {
+                let [s, t] = ends(high, low);
+                [s, t, p.law(b).discharge(s, t)]
+            };
+            let steps = [step(0.3, 104., 101.), step(0.3, 103.5, 101.2)];
+            assert!((p.opening_for(range, 1., &steps) - 0.3).abs() < 1e-6);
+            // Out of reach, or unaffected by the gate, which then stays.
+            let [s, t, q] = steps[0];
+            assert_eq!(p.opening_for(range, 0.2, &[[s, t, 9. * q]]), 1.);
+            assert_eq!(p.opening_for(range, 0.2, &[[s, t, 1e-3 * q]]), 0.05);
+            assert_eq!(p.opening_for(range, 0.7, &[step(1., 101., 95.)]), 0.7);
+            assert_eq!(p.opening_for(range, 0.7, &[[95., 96., 0.]]), 0.7);
         }
     }
 

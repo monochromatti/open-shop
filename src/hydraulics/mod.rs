@@ -11,7 +11,7 @@ pub(crate) mod passage;
 pub(crate) mod physics;
 pub(crate) mod turbine;
 
-use crate::numerics::accuracy::{EQUATION, LINEAR};
+use crate::numerics::accuracy::{EQUATION, HEAD, LINEAR};
 use crate::{
     Controls, Error, PreparedProblem, Schedule, deadline::Deadline,
     model::time_layout::HydraulicLayout, numerics::time_grid::TimeDiscretization, river::Routing,
@@ -945,7 +945,7 @@ fn hydraulic_step_in_domain(
         });
         x.push(q / scale);
         scales.push(scale);
-        rows.push(laws[k].as_ref().map_or(scale, TunnelLaw::scale));
+        rows.push(if laws[k].is_some() { HEAD } else { scale });
         if topology.tunnel_outfalls[e].is_some() {
             nonnegative.push(nr + nj + k);
         }

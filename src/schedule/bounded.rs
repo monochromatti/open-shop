@@ -68,7 +68,7 @@ impl PreparedProblem<'_> {
         scope: BoundScope,
         time_limit: f64,
     ) -> Result<ObjectiveBound, Error> {
-        self.require_optimizable_tunnels()?;
+        self.require_searchable_tunnels()?;
         let allowance = Duration::try_from_secs_f64(time_limit)
             .ok()
             .filter(|time| !time.is_zero())
@@ -97,7 +97,7 @@ impl PreparedProblem<'_> {
         scope: BoundScope,
         options: &SolveOptions,
     ) -> Result<BoundedSchedule, Error> {
-        self.require_optimizable_tunnels()?;
+        self.require_searchable_tunnels()?;
         options.validate()?;
         let started = Instant::now();
         let deadline = Deadline::after(started, options.time_limit);
@@ -251,7 +251,7 @@ impl PreparedProblem<'_> {
         started: Instant,
         timings: &mut BoundedTimings,
     ) -> Result<BoundedOutcome, Error> {
-        self.require_optimizable_tunnels()?;
+        self.require_searchable_tunnels()?;
         let deadline = Deadline::after(started, options.time_limit);
         let accuracy = &options.time_accuracy;
         // A bound holds only for the time steps it was computed on. A plan can

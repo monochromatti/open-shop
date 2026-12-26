@@ -52,7 +52,8 @@ use crate::operation::equations::OperatingExpressions;
 use crate::operation::points::OperatingPoints;
 use crate::{
     Bounds, Error, PreparedProblem, ReferenceLevel, RiverLaw, StorageCurve, Unit, UnitMode,
-    deadline::Deadline, numerics::LinearForm, river::TransferEquation,
+    deadline::Deadline, hydraulics::passage::TunnelLaw, numerics::LinearForm,
+    river::TransferEquation,
 };
 use oximo::{expr::Expr, prelude::*};
 use std::sync::Arc;
@@ -1168,14 +1169,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let j = mesh.interval[t];
                 let interval = &problem.data.operating.tunnels[e][j];
                 let law = &interval.positions[self.controls.gate_position[e][j]];
-                let dh = crate::hydraulics::physics::mouth_drive(
-                    &problem.case().system.tunnels[e],
-                    law.resistance,
-                    initial_head[source],
-                    initial_head[target],
-                );
-                let guess = if law.resistance > 0. {
-                    dh.signum() * (dh.abs() / law.resistance).sqrt()
+                let guess = if law.opening > 0. {
+                    TunnelLaw::new(problem, e, law.opening)
+                        .discharge(initial_head[source], initial_head[target])
                 } else {
                     0.
                 };
@@ -1194,7 +1190,24 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .start
                     .map_or(guess / scale, |p| p.tunnel_flow[e][t] / scale);
                 m.set_initial(tunnel_flow, guess.clamp(lower, capacity))?;
-                if let Some(b) = self.x.gate[e][j] {
+                if law.opening > 0.
+                    && let Some(passage) = &topology.passages[e]
+                {
+                    let opening = self.x.gate[e][j].map_or_else(
+                        || LinearForm {
+                            constant: law.opening,
+                            ..Default::default()
+                        },
+                        |b| LinearForm::variable(var_index(b), 1.),
+                    );
+                    self.laws.push(Equation::passage_pressure(
+                        nlp::linear_form(m, head_at(source, mesh.grid[t]))?,
+                        nlp::linear_form(m, head_at(target, mesh.grid[t]))?,
+                        LinearForm::variable(var_index(tunnel_flow), scale),
+                        opening,
+                        passage.clone(),
+                    ));
+                } else if let Some(b) = self.x.gate[e][j] {
                     let difference = head_at(source, mesh.grid[t]) - head_at(target, mesh.grid[t]);
                     self.laws.push(Equation::gate_pressure(
                         nlp::linear_form(m, difference)?,

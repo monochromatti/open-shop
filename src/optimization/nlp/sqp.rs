@@ -94,6 +94,11 @@ pub(crate) trait SqpProblem: TNLP {
     /// `x` under its heads, within the bounds `lower` and `upper`.
     fn position_gates(&self, _x: &mut [f64], _lower: &[f64], _upper: &[f64]) {}
 
+    /// Rows in metres of head whose slopes can all vanish.
+    fn metre_rows(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
     fn nearby_discharge_kinks(
         &self,
         _x: &[f64],

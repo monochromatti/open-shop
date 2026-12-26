@@ -32,14 +32,23 @@
 //! highest floor, the sill: flow starts when the supply rises above both.
 //!
 //! The residual compares supplied and needed levels through one increasing
-//! function `T`, the integral of the series conductance `1 / Σ 1/G` above the
-//! sill. It is flat below the sill, which makes the residual continuous where
-//! the flow reverses, and has slope one, in metres, when the passage is full.
+//! function `T`, the integral of the series conductance `1 / Σ 1/G` with the
+//! gate wide open. Levels below the sill count as the sill, which makes the
+//! residual continuous where the flow reverses. `T` has slope one, in metres,
+//! when the passage is full. For `Q ≥ 0`, with `N` the level needed,
+//!
+//! ```text
+//!   F = S − D,    S = T(H_source),    D = T(N(H_target, Q, b)),
+//! ```
+//!
+//! and with the ends exchanged otherwise. Each part depends on one end level,
+//! the flow `Q` and the gate opening `b`.
 
+use crate::numerics::accuracy::PHYSICAL;
 use crate::{Bounds, Error, PreparedProblem, TableCurve, Tunnel};
-use num_dual::{Dual64, DualNum};
+use num_dual::{Dual64, DualNum, first_derivative};
 use serde::{Deserialize, Serialize};
-use std::{f64::consts::PI, sync::Arc};
+use std::f64::consts::PI;
 
 const GRAVITY: f64 = 9.81;
 /// Contraction of critical flow over a crest: the depth there is 2/3 of the
@@ -48,6 +57,13 @@ const CRITICAL_CONTRACTION: f64 = 2. / 3.;
 /// Below this depth, m, a wet element keeps the conductance it has here. The
 /// inverse of `Φ` would otherwise be infinitely steep at the floor.
 const FILM: f64 = 0.01;
+/// Flow below which a loss is taken as linear where the law itself is flat, as
+/// a share of the flow that loses 1 m in the full passage.
+const LEAST_FLOW: f64 = 1e-3;
+
+/// A real number, or one that carries derivatives.
+pub(crate) trait Number: DualNum<Primitive = f64> + Copy {}
+impl<D: DualNum<Primitive = f64> + Copy> Number for D {}
 
 /// Cross-section, as width (m) against height above its floor (m).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -98,43 +114,57 @@ impl Section {
         }
         Ok(())
     }
-    /// Wetted area (m²) and perimeter (m) at `depth`, without the roof.
-    fn wetted(&self, depth: f64) -> (f64, f64) {
+    /// Wetted area in m² at `depth`.
+    fn area<K: Number>(&self, depth: K) -> K {
         let (height, width) = (self.width.coordinates(), self.width.values());
-        let (mut area, mut perimeter) = (0., width[0]);
+        let mut area = K::from(0.);
         for (h, w) in height.windows(2).zip(width.windows(2)) {
-            let rise = depth.min(h[1]) - h[0];
-            if rise <= 0. {
+            let top = if depth.re() <= h[1] {
+                depth
+            } else {
+                K::from(h[1])
+            };
+            let rise = top - h[0];
+            if rise.re() <= 0. {
                 break;
             }
-            let widening = rise * (w[1] - w[0]) / (h[1] - h[0]);
-            area += rise * (w[0] + widening / 2.);
-            perimeter += 2. * rise.hypot(widening / 2.);
+            area += rise * (rise * ((w[1] - w[0]) / (h[1] - h[0]) / 2.) + w[0]);
         }
-        let above = (depth - self.height()).max(0.);
+        if self.open_top && depth.re() > self.height() {
+            area += (depth - self.height()) * width[width.len() - 1];
+        }
+        area
+    }
+    /// Wetted perimeter in m at `depth`, without the roof.
+    fn perimeter(&self, depth: f64) -> f64 {
+        let (height, width) = (self.width.coordinates(), self.width.values());
+        let mut perimeter = width[0];
+        for (h, w) in height.windows(2).zip(width.windows(2)) {
+            let rise = (depth.min(h[1]) - h[0]).max(0.);
+            perimeter += 2. * rise.hypot(rise * (w[1] - w[0]) / (h[1] - h[0]) / 2.);
+        }
         if self.open_top {
-            area += above * width[width.len() - 1];
-            perimeter += 2. * above;
+            perimeter += 2. * (depth - self.height()).max(0.);
         }
-        (area, perimeter)
+        perimeter
     }
     /// `A (A/P)^(2/3)`, limited by its value with a full roofed section. A
     /// free surface just below a roof would carry slightly more.
     fn shape(&self, depth: f64) -> f64 {
-        let conveyance = |(a, p): (f64, f64)| {
-            if a > 0. {
-                a * (a / p).powf(2. / 3.)
+        let conveyance = |depth: f64, roof: f64| {
+            let area = self.area(depth);
+            if area > 0. {
+                area * (area / (self.perimeter(depth) + roof)).powf(2. / 3.)
             } else {
                 0.
             }
         };
-        let free = conveyance(self.wetted(depth));
+        let free = conveyance(depth, 0.);
         if self.open_top {
             return free;
         }
-        let (area, perimeter) = self.wetted(self.height());
         let widths = self.width.values();
-        free.min(conveyance((area, perimeter + widths[widths.len() - 1])))
+        free.min(conveyance(self.height(), widths[widths.len() - 1]))
     }
     /// Depths up to the table height between which the wetted area is linear,
     /// or nearly so where the width varies.
@@ -310,9 +340,13 @@ impl Element {
     }
 
     /// The potential at one opening, or none if no water can pass.
-    fn potential(&self, opening: f64) -> Option<Potential> {
+    fn potential<K: Number>(&self, opening: K) -> Option<Potential<K>> {
+        let point = |(level, root): (f64, f64)| (K::from(level), K::from(root));
         match self {
-            Self::Loss { factor } => Potential::new(None, vec![(0., factor.recip().sqrt())], 0.),
+            Self::Loss { factor } => {
+                let points = vec![point((0., factor.recip().sqrt()))];
+                Potential::new(None, points, 0.)
+            }
             Self::Reach {
                 floor,
                 section,
@@ -340,6 +374,7 @@ impl Element {
                 } else {
                     0.
                 };
+                let points = points.into_iter().map(point).collect();
                 Potential::new(Some(*floor), points, end)
             }
             Self::Opening {
@@ -350,18 +385,19 @@ impl Element {
             } => {
                 let scale = (2. * GRAVITY).sqrt() * contraction;
                 let edge = if section.open_top {
-                    f64::INFINITY
+                    None
                 } else if *movable {
-                    opening * section.height()
+                    Some(opening * section.height())
                 } else {
-                    section.height()
+                    Some(K::from(section.height()))
                 };
                 let points = section
                     .area_depths()
                     .into_iter()
-                    .filter(|&d| d < edge)
-                    .chain(edge.is_finite().then_some(edge))
-                    .map(|d| (floor + d, scale * section.wetted(d).0))
+                    .filter(|&d| edge.is_none_or(|edge| d < edge.re()))
+                    .map(K::from)
+                    .chain(edge)
+                    .map(|d| (d + *floor, section.area(d) * scale))
                     .collect();
                 let widths = section.width.values();
                 let end = if section.open_top {
@@ -376,11 +412,11 @@ impl Element {
                 conductance,
             } => {
                 let above = openings
-                    .partition_point(|&b| b <= opening)
+                    .partition_point(|&b| b <= opening.re())
                     .clamp(1, openings.len().max(2) - 1);
                 let (low, high) = (above - 1, above.min(openings.len() - 1));
                 let share = if low == high {
-                    0.
+                    K::from(0.)
                 } else {
                     (opening - openings[low]) / (openings[high] - openings[low])
                 };
@@ -402,9 +438,13 @@ impl Element {
                 levels.dedup();
                 let points: Vec<_> = levels
                     .into_iter()
-                    .map(|h| (h, (1. - share) * root(a, h) + share * root(b, h)))
+                    .map(|h| {
+                        let (narrow, wide) = (root(a, h), root(b, h));
+                        (K::from(h), share * (wide - narrow) + narrow)
+                    })
                     .collect();
-                let floor = points.iter().take_while(|p| p.1 == 0.).last().map(|p| p.0);
+                let dry = points.iter().take_while(|p| p.1.re() == 0.);
+                let floor = dry.last().map(|p| p.0.re());
                 Potential::new(floor, points, 0.)
             }
         }
@@ -433,9 +473,8 @@ impl Passage {
         if opening == 0. {
             return Ok(0.);
         }
-        Ok(PreparedPassage::new(self)
-            .law(opening)
-            .discharge(source, target))
+        let prepared = PreparedPassage::new(self);
+        Ok(prepared.law(opening).discharge(source, target))
     }
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         self.elements.iter().try_for_each(Element::validate)?;
@@ -478,45 +517,51 @@ impl Passage {
     }
 }
 
-/// `Φ(H) = ∫ G dh`, with `√G` linear between knots, so that `Φ` is cubic.
-#[derive(Debug)]
-struct Potential {
+/// `Φ(H) = ∫ G dh`, with `√G` linear between knots, so that `Φ` is cubic. The
+/// numbers `K` carry derivatives with respect to the opening of a gate.
+#[derive(Clone, Debug)]
+struct Potential<K = f64> {
     /// Level, `√G`, its slope above the level, and `Φ`.
-    knots: Vec<[f64; 4]>,
+    knots: Vec<[K; 4]>,
     /// Elevation below which no water passes, if any.
     floor: Option<f64>,
 }
-impl Potential {
+impl<K: Number> Potential<K> {
     /// From `(level, √G)` at increasing levels and the slope of `√G` beyond the
     /// last. None if the conductance is zero throughout.
-    fn new(floor: Option<f64>, points: Vec<(f64, f64)>, end: f64) -> Option<Self> {
-        if points.last()?.1 <= 0. {
+    fn new(floor: Option<f64>, points: Vec<(K, K)>, end: f64) -> Option<Self> {
+        if points.last()?.1.re() <= 0. {
             return None;
         }
         let points = match floor {
             None => points,
             Some(floor) => {
-                // The film ends 1 cm above the floor, or at the first knot
+                // The film ends 1 cm above the floor, or at the last knot
                 // where all points lie closer than that.
-                let film = (floor + FILM).min(points.last()?.0);
-                let above = points.partition_point(|p| p.0 <= film);
+                let last = points.last()?.0;
+                let film = if last.re() < floor + FILM {
+                    last
+                } else {
+                    K::from(floor + FILM)
+                };
+                let above = points.partition_point(|p| p.0.re() <= film.re());
                 let value = match (above.checked_sub(1).map(|i| points[i]), points.get(above)) {
                     (Some(a), Some(b)) => a.1 + (film - a.0) * (b.1 - a.1) / (b.0 - a.0),
                     (Some(a), None) => a.1,
                     (None, Some(b)) => b.1 * (film - floor) / (b.0 - floor),
                     (None, None) => return None,
                 };
-                [(floor, value), (film, value)]
+                [(K::from(floor), value), (film, value)]
                     .into_iter()
                     .chain(points[above..].iter().copied())
                     .collect()
             }
         };
         let mut knots = Vec::with_capacity(points.len());
-        let mut potential = 0.;
+        let mut potential = K::from(0.);
         for (i, &(h, k)) in points.iter().enumerate() {
             let Some(&(next, value)) = points.get(i + 1) else {
-                knots.push([h, k, end, potential]);
+                knots.push([h, k, K::from(end), potential]);
                 break;
             };
             knots.push([h, k, (value - k) / (next - h), potential]);
@@ -525,144 +570,254 @@ impl Potential {
         Some(Self { knots, floor })
     }
     fn root_conductance(&self, level: f64) -> f64 {
-        let i = self.knots.partition_point(|k| k[0] <= level);
-        match i.checked_sub(1).map(|i| self.knots[i]) {
+        let i = self.knots.partition_point(|k| k[0].re() <= level);
+        match i.checked_sub(1).map(|i| self.knots[i].map(|v| v.re())) {
             Some([h, k, slope, _]) => k + slope * (level - h),
-            None => self.knots[0][1],
+            None => self.knots[0][1].re(),
         }
     }
-    fn value<D: DualNum<Primitive = f64> + Copy>(&self, level: D) -> D {
-        let i = self.knots.partition_point(|k| k[0] <= level.re());
+    fn value<D: Number + From<K>>(&self, level: D) -> D {
+        let i = self.knots.partition_point(|k| k[0].re() <= level.re());
         let Some(i) = i.checked_sub(1) else {
-            let [h, k, _, _] = self.knots[0];
+            let [h, k, _, _] = self.knots[0].map(D::from);
             return match self.floor {
                 Some(_) => D::from(0.),
                 None => (level - h) * (k * k),
             };
         };
-        let [h, k0, slope, potential] = self.knots[i];
+        let [h, k0, slope, potential] = self.knots[i].map(D::from);
         let rise = level - h;
         let k = rise * slope + k0;
         rise * (k * k + k * k0 + k0 * k0) / 3. + potential
     }
     /// `Φ⁻¹`, at or above the floor.
-    fn level<D: DualNum<Primitive = f64> + Copy>(&self, potential: D) -> D {
+    fn level<D: Number + From<K>>(&self, potential: D) -> D {
         let i = self
             .knots
-            .partition_point(|k| k[3] <= potential.re())
+            .partition_point(|k| k[3].re() <= potential.re())
             .saturating_sub(1);
-        let [h, k0, slope, start] = self.knots[i];
+        let [h, k0, slope, start] = self.knots[i].map(D::from);
         let excess = potential - start;
-        if excess.re() < 0. || slope == 0. {
+        if excess.re() < 0. {
             return excess / (k0 * k0) + h;
         }
         // k³ = k₀³ + 3 m ΔΦ, with m the slope of k.
-        let k = (excess * (3. * slope) + k0 * k0 * k0).cbrt();
+        let k = (excess * slope * 3. + k0 * k0 * k0).cbrt();
         excess * 3. / (k * k + k * k0 + k0 * k0) + h
     }
 }
 
-/// A validated passage with its fixed elements tabulated.
-#[derive(Clone, Debug)]
-pub(crate) struct PreparedPassage {
-    elements: Vec<PreparedElement>,
-}
-#[derive(Clone, Debug)]
-enum PreparedElement {
-    Fixed(Arc<Potential>),
-    Gate(Element),
-}
-impl PreparedPassage {
-    pub fn new(passage: &Passage) -> Self {
-        let elements = passage
-            .elements
-            .iter()
-            .map(|e| match e.potential(1.) {
-                Some(potential) if !e.movable() => PreparedElement::Fixed(Arc::new(potential)),
-                _ => PreparedElement::Gate(e.clone()),
-            })
-            .collect();
-        Self { elements }
-    }
-    /// The law at a positive opening that the passage admits.
-    pub fn law(&self, opening: f64) -> PassageLaw {
-        let elements = self
-            .elements
-            .iter()
-            .map(|e| match e {
-                PreparedElement::Fixed(potential) => potential.clone(),
-                PreparedElement::Gate(gate) => {
-                    let potential = gate.potential(opening);
-                    Arc::new(potential.expect("validated openings admit water"))
-                }
-            })
-            .collect();
-        PassageLaw::new(elements)
-    }
-}
-
-/// A passage at one gate opening.
+/// A validated passage with everything tabulated that the gate leaves fixed.
 #[derive(Debug)]
-pub(crate) struct PassageLaw {
-    elements: Vec<Arc<Potential>>,
+pub(crate) struct PreparedPassage {
+    /// From source to target; none at the gate.
+    elements: Vec<Option<Potential>>,
+    gate: Option<Element>,
+    /// Highest floor of the fixed elements, or `−∞`.
+    sill: f64,
     /// The function `T` that compares levels, and its slope when full.
     comparison: Potential,
     full: f64,
 }
-impl PassageLaw {
-    fn new(elements: Vec<Arc<Potential>>) -> Self {
-        let sill = elements
-            .iter()
-            .filter_map(|e| e.floor)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let knots = |i: fn(&Potential) -> f64| elements.iter().map(move |e| i(e));
-        let top = knots(|e| e.knots[e.knots.len() - 1][0]).fold(f64::NEG_INFINITY, f64::max);
-        let base = if sill.is_finite() {
-            sill
-        } else {
-            knots(|e| e.knots[0][0]).fold(f64::INFINITY, f64::min)
+impl PreparedPassage {
+    pub fn new(passage: &Passage) -> Self {
+        let fixed = |e: &Element| (!e.movable()).then(|| e.potential(1.)).flatten();
+        let elements: Vec<_> = passage.elements.iter().map(fixed).collect();
+        let gate = passage.elements.iter().find(|e| e.movable()).cloned();
+        let highest = |a: f64, e: &Potential| a.max(e.floor.unwrap_or(f64::NEG_INFINITY));
+        let sill = elements.iter().flatten().fold(f64::NEG_INFINITY, highest);
+        // The gate at its positions, from narrow to wide.
+        let positions: Vec<Potential> = match &gate {
+            None => vec![],
+            Some(Element::Measured { openings, .. }) => openings
+                .iter()
+                .filter_map(|&b| gate.as_ref()?.potential(b))
+                .collect(),
+            Some(gate) => gate.potential(1.).into_iter().collect(),
         };
+        let lowest = positions
+            .iter()
+            .map(|e| highest(f64::NEG_INFINITY, e))
+            .reduce(f64::min);
+        let base = lowest.map_or(sill, |floor| floor.max(sill));
+        let open: Vec<_> = elements.iter().flatten().chain(positions.last()).collect();
+        let top = open.iter().map(|e| e.knots[e.knots.len() - 1][0]);
+        let top = top.fold(f64::NEG_INFINITY, f64::max);
+        let floor = base.is_finite().then_some(base);
+        let base = floor.unwrap_or_else(|| {
+            let first = open.iter().map(|e| e.knots[0][0]);
+            first.fold(f64::INFINITY, f64::min)
+        });
         // Any increasing function compares levels correctly. A few points
         // suffice to follow the conductance from the sill to the highest roof.
         let count = if top > base { 12 } else { 0 };
         let points: Vec<_> = (0..=count)
             .map(|i| {
                 let h = base + (top - base) * (f64::from(i) / 12.).powi(2);
-                let loss: f64 = elements
-                    .iter()
-                    .map(|e| e.root_conductance(h).powi(-2))
-                    .sum();
+                let loss: f64 = open.iter().map(|e| e.root_conductance(h).powi(-2)).sum();
                 (h, loss.sqrt().recip())
             })
             .collect();
         let full = points[points.len() - 1].1.powi(2);
-        let floor = sill.is_finite().then_some(sill);
         let comparison = Potential::new(floor, points, 0.).expect("every element conducts");
         Self {
             elements,
+            gate,
+            sill,
             comparison,
             full,
         }
     }
-    fn residual<D: DualNum<Primitive = f64> + Copy>(&self, source: D, target: D, flow: D) -> D {
-        let square = flow * flow;
-        let raise = |level: D, e: &Arc<Potential>| e.level(e.value(level) + square);
-        let compare = |level: D| self.comparison.value(level);
-        let difference = if flow.re() >= 0. {
-            compare(source) - compare(self.elements.iter().rev().fold(target, raise))
-        } else {
-            compare(self.elements.iter().fold(source, raise)) - compare(target)
-        };
-        difference / self.full
+    /// The law at a positive opening that the passage admits.
+    pub fn law<K: Number>(&self, opening: K) -> PassageLaw<'_, K> {
+        let gate = self.gate.as_ref().map(|gate| {
+            let potential = gate.potential(opening);
+            potential.expect("validated openings admit water")
+        });
+        let floor = gate.as_ref().and_then(|g| g.floor);
+        PassageLaw {
+            passage: self,
+            sill: floor.map_or(self.sill, |floor| floor.max(self.sill)),
+            gate,
+        }
     }
-    fn discharge(&self, source: f64, target: f64) -> f64 {
+}
+
+impl PreparedPassage {
+    /// `d(Q²/G_full)/dQ` at the least flow, m per m³/s.
+    fn least_slope(&self) -> f64 {
+        2. * LEAST_FLOW / self.full.sqrt()
+    }
+    /// Slopes with which an optimization takes its steps, from the exact
+    /// `gradient` of a level needed, `T(N(H, Q, b))`, at `[H, Q, b]`. The
+    /// equation stays exact.
+    ///
+    /// - An edge above the water has no influence and, on contact, zero slope,
+    ///   so a search that starts there would never lower the gate. Let the flow
+    ///   at given levels change at least in proportion to the opening.
+    ///   `opening_for` then finds the opening that passes the planned flow. The
+    ///   optimum stays the same: with a slope `s ≠ 0`, the multiplier `λ` of a
+    ///   gate that is free to move obeys `λ s = 0`, thus `λ = 0` for every `s`.
+    ///   This is approximate where one opening holds for several steps or its
+    ///   changes cost money.
+    /// - In a dry passage `Q = 0`, but all slopes of the equation vanish and
+    ///   leave `Q` open. Let the loss be linear in a small flow.
+    pub fn step_slopes(&self, gradient: [f64; 3], [_, q, b]: [f64; 3]) -> [f64; 3] {
+        let sign = if q < 0. { -1. } else { 1. };
+        let loss = (sign * gradient[1]).max(self.least_slope());
+        [
+            gradient[0],
+            sign * loss,
+            gradient[2].min(-loss * q.abs() / b),
+        ]
+    }
+    /// The opening in `range` that passes the flows `[H_source, H_target, Q]`
+    /// of several steps `t`: a gate holds one position for all of them, so
+    ///
+    /// ```text
+    ///   Σ sign(Qₜ) F(H_source, H_target, Q, b)ₜ = 0,
+    /// ```
+    ///
+    /// which increases with `b`. The nearer end if there is none, or `present`
+    /// where the gate has no influence.
+    pub fn opening_for(&self, range: Bounds, present: f64, steps: &[[f64; 3]]) -> f64 {
+        let excess = |b: f64| -> f64 {
+            let law = self.law(b);
+            let part = |&[a, b, q]: &[f64; 3]| q.signum() * law.residual(a, b, q);
+            steps.iter().filter(|s| s[2] != 0.).map(part).sum()
+        };
+        let (narrow, wide) = (excess(range.min), excess(range.max));
+        // Metres of loss that the flows cause, to judge the excess by.
+        let loss: f64 = {
+            let law = self.law(range.max);
+            let part =
+                |&[a, b, q]: &[f64; 3]| (law.residual(a, b, 0. * q) - law.residual(a, b, q)).abs();
+            steps.iter().map(part).sum()
+        };
+        let passes = |excess: f64| excess.abs() <= PHYSICAL * loss;
+        if narrow == wide || passes(excess(present)) {
+            return present;
+        }
+        if wide <= 0. || passes(wide) {
+            return range.max;
+        }
+        if narrow >= 0. {
+            return range.min;
+        }
+        let (mut low, mut high) = (range.min, range.max);
+        while high - low > 1e-12 {
+            let middle = (low + high) / 2.;
+            if excess(middle) > 0. {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        high
+    }
+}
+
+/// A passage at one gate opening.
+#[derive(Debug)]
+pub(crate) struct PassageLaw<'a, K = f64> {
+    passage: &'a PreparedPassage,
+    gate: Option<Potential<K>>,
+    /// Highest floor, or `−∞`.
+    sill: f64,
+}
+impl<K: Number> PassageLaw<'_, K> {
+    /// `T(H) / G_full`, in metres.
+    fn compared<D: Number + From<K>>(&self, level: D) -> D {
+        let level = if level.re() < self.sill {
+            D::from(self.sill)
+        } else {
+            level
+        };
+        self.passage.comparison.value(level) / self.passage.full
+    }
+    /// The level that element `i` needs on its supplying side.
+    fn raised<D: Number + From<K>>(&self, level: D, square: D, i: usize) -> D {
+        match (&self.passage.elements[i], &self.gate) {
+            (Some(fixed), _) => fixed.level(fixed.value(level) + square),
+            (None, Some(gate)) => gate.level(gate.value(level) + square),
+            (None, None) => level,
+        }
+    }
+    /// The part `S` of the residual at the source level.
+    pub fn supplied<D: Number + From<K>>(&self, source: D, flow: D) -> D {
+        if flow.re() >= 0. {
+            return self.compared(source);
+        }
+        let order = 0..self.passage.elements.len();
+        self.compared(order.fold(source, |level, i| self.raised(level, flow * flow, i)))
+    }
+    /// The part `D` of the residual at the target level.
+    pub fn received<D: Number + From<K>>(&self, target: D, flow: D) -> D {
+        if flow.re() < 0. {
+            return self.compared(target);
+        }
+        let order = (0..self.passage.elements.len()).rev();
+        self.compared(order.fold(target, |level, i| self.raised(level, flow * flow, i)))
+    }
+    fn residual<D: Number + From<K>>(&self, source: D, target: D, flow: D) -> D {
+        // Between levels at or below the sill the law reads `Q² = 0`. State the
+        // same as `Q = 0`: Newton's method then finds it in one step, and does
+        // not leave a trickle that is within the accuracy of `Q²`.
+        if source.re() <= self.sill && target.re() <= self.sill {
+            return -flow * self.passage.least_slope();
+        }
+        self.supplied(source, flow) - self.received(target, flow)
+    }
+}
+impl PassageLaw<'_> {
+    pub fn discharge(&self, source: f64, target: f64) -> f64 {
         let drive = self.residual(source, target, 0.);
         if drive == 0. {
             return 0.;
         }
         let sign = drive.signum();
         let excess = |q: f64| sign * self.residual(source, target, sign * q);
-        let (mut low, mut high) = (0., (drive.abs() * self.full).sqrt());
+        let (mut low, mut high) = (0., (drive.abs() * self.passage.full).sqrt());
         while excess(high) > 0. {
             low = high;
             high *= 2.;
@@ -670,19 +825,16 @@ impl PassageLaw {
         // Newton steps that leave the bracket are replaced by bisection.
         let mut q = high;
         for _ in 0..200 {
-            let f = self.residual(
-                Dual64::from_re(source),
-                Dual64::from_re(target),
-                Dual64::from_re(sign * q).derivative(),
+            let (excess, slope) = first_derivative(
+                |q: Dual64| self.residual(source.into(), target.into(), q * sign) * sign,
+                q,
             );
-            let excess = sign * f.re;
             if excess > 0. {
                 low = q;
             } else {
                 high = q;
             }
-            // d(sign F)/d|Q| = dF/dQ, as sign² = 1.
-            let next = q - excess / f.eps;
+            let next = q - excess / slope;
             let next = if low < next && next < high {
                 next
             } else {
@@ -701,7 +853,7 @@ impl PassageLaw {
 pub(crate) enum TunnelLaw<'a> {
     /// `D(H_a, H_b) = R Q|Q|`, with `D` from `physics::mouth_drive`.
     Resistance(&'a Tunnel, f64),
-    Passage(PassageLaw),
+    Passage(PassageLaw<'a>),
 }
 impl<'a> TunnelLaw<'a> {
     /// The law of tunnel `e` at a positive opening.
@@ -737,34 +889,28 @@ impl<'a> TunnelLaw<'a> {
             Self::Passage(law) => law.discharge(source, target),
         }
     }
-    /// Scale of the residual that reconstruction solves to a fixed relative
-    /// accuracy. Shallow flow has a small loss compared with a full passage
-    /// and needs a finer scale.
-    pub fn scale(&self) -> f64 {
-        use crate::numerics::accuracy::HEAD;
-        match self {
-            Self::Resistance(..) => HEAD,
-            Self::Passage(_) => 1e-3 * HEAD,
-        }
-    }
     /// Whether a common shift of both heads changes the flow.
     pub fn depends_on_elevation(&self) -> bool {
         match self {
             Self::Resistance(..) => false,
-            Self::Passage(law) => law.elements.iter().any(|e| e.knots.len() > 1),
+            Self::Passage(law) => {
+                let fixed = law.passage.elements.iter().flatten();
+                fixed.chain(&law.gate).any(|e| e.knots.len() > 1)
+            }
         }
     }
 }
 
 impl PreparedProblem<'_> {
-    /// The optimization models state one resistance per gate position. Refuse a
-    /// tunnel whose law they would misrepresent.
-    pub(crate) fn require_optimizable_tunnels(&self) -> Result<(), Error> {
+    /// The models that search discrete decisions, bound the income or value
+    /// inflow state one resistance per gate position. Refuse a tunnel whose
+    /// law they would misrepresent.
+    pub(crate) fn require_searchable_tunnels(&self) -> Result<(), Error> {
         let tunnels = &self.case().system.tunnels;
         match tunnels.iter().find(|t| t.passage.is_some()) {
             None => Ok(()),
             Some(t) => Err(Error::Input(format!(
-                "{}: optimization does not support a passage yet; use reconstruct and validate_replay with prescribed controls",
+                "{}: only refine, reconstruct and validate_replay support a passage; the search over plans, objective bounds and inflow values do not yet",
                 t.name
             ))),
         }

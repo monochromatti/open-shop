@@ -117,7 +117,7 @@ impl PreparedProblem<'_> {
         initial: Option<&Controls>,
         initial_mesh: Option<(&ScheduleTime, usize)>,
     ) -> Result<SolveReport, Error> {
-        self.require_optimizable_tunnels()?;
+        self.require_searchable_tunnels()?;
         options.validate()?;
         let mut trace = Trace::new(Instant::now());
         let schedule = self.search_schedule(options, initial, initial_mesh, &mut trace)?;

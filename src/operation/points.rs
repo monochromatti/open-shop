@@ -1150,10 +1150,12 @@ impl OperatingPoints {
                 let interval = &p.data.operating.tunnels[e][operating_t];
                 let law = &interval.positions[controls.gate_position[e][operating_t]];
                 if !lifted_tunnel(e) {
-                    // A mouth can free the end heads from the friction drop.
-                    let mouths =
-                        s.tunnels[e].source_mouth.is_some() || s.tunnels[e].target_mouth.is_some();
-                    if law.opening > 0. && !mouths {
+                    // A mouth or a passage can free the end heads from the
+                    // friction drop.
+                    let free = s.tunnels[e].source_mouth.is_some()
+                        || s.tunnels[e].target_mouth.is_some()
+                        || s.tunnels[e].passage.is_some();
+                    if law.opening > 0. && !free {
                         let drop = law.resistance_max * interval.capacity.powi(2);
                         let lower = if p.data.topology.tunnel_outfalls[e].is_some() {
                             0.
@@ -1211,7 +1213,18 @@ impl OperatingPoints {
                     tq_flat[[tq[k][e].unwrap()]].var_id().unwrap().index(),
                     scale,
                 );
-                if let Some(opening) = gate[e][operating_t] {
+                if law.opening > 0.
+                    && let Some(passage) = &p.data.topology.passages[e]
+                {
+                    let opening = gate[e][operating_t].unwrap_or(mzero + law.opening);
+                    laws.push(Equation::passage_pressure(
+                        nlp::linear_form(m, head[a])?,
+                        nlp::linear_form(m, head[b])?,
+                        flow,
+                        nlp::linear_form(m, opening)?,
+                        passage.clone(),
+                    ));
+                } else if let Some(opening) = gate[e][operating_t] {
                     laws.push(Equation::gate_pressure(
                         nlp::linear_form(m, head[a] - head[b])?,
                         flow,

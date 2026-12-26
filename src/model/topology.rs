@@ -20,7 +20,7 @@ pub(crate) struct Topology {
     pub incidence: Vec<Vec<(usize, f64)>>,
     pub tunnel_nodes: Vec<(usize, usize)>,
     pub tunnel_outfalls: Vec<Option<usize>>,
-    pub passages: Vec<Option<crate::hydraulics::passage::PreparedPassage>>,
+    pub passages: Vec<Option<std::sync::Arc<crate::hydraulics::passage::PreparedPassage>>>,
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
     pub unit_outfalls: Vec<Option<usize>>,
     pub unit_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
@@ -602,7 +602,8 @@ impl ScheduleCase {
                 .iter()
                 .map(|t| {
                     let passage = t.passage.as_ref()?;
-                    Some(crate::hydraulics::passage::PreparedPassage::new(passage))
+                    let prepared = crate::hydraulics::passage::PreparedPassage::new(passage);
+                    Some(std::sync::Arc::new(prepared))
                 })
                 .collect(),
             tunnel_incidence,
