@@ -97,7 +97,7 @@ impl<'m> Network<'_, 'm> {
                                 if limit < heads[to].max {
                                     heads[to].max = limit;
                                     if heads[to].min > limit {
-                                        return Err(Error::NoSolution(format!(
+                                        return Err(Error::Infeasible(format!(
                                             "no reachable head across tunnel {} in interval {j}",
                                             spec.name
                                         )));
@@ -131,7 +131,7 @@ impl<'m> Network<'_, 'm> {
                                 // Disjoint propagated intervals rule out this
                                 // relaxation even when each input is valid.
                                 if h.min > h.max {
-                                    return Err(Error::NoSolution(format!(
+                                    return Err(Error::Infeasible(format!(
                                         "no reachable head across tunnel {} in interval {j}",
                                         spec.name
                                     )));
@@ -144,7 +144,7 @@ impl<'m> Network<'_, 'm> {
                     for n in system.reservoirs.len()..count - system.boundaries.len() {
                         let range = junction_heads(problem, n, j, &heads);
                         if range.min > range.max {
-                            return Err(Error::NoSolution(format!(
+                            return Err(Error::Infeasible(format!(
                                 "no head balances junction {} in interval {j}",
                                 system.junctions[n - system.reservoirs.len()].name
                             )));

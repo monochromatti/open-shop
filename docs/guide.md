@@ -49,8 +49,11 @@ global optimality or a rigorous continuous-time error bound. `SolveOptions`
 controls time allowance, iteration limit, nonlinear tolerance and time accuracy.
 A solve that runs out of time before it has a result returns `Error::TimeLimit`. `solve_with_gap`
 returns `Error::GapNotReached` with the verified value and upper bound when
-the bound is too loose. `Error::NoSolution` means a search ended without a
-verified candidate, and `Error::Numerical` a singular or nonfinite evaluation.
+the bound is too loose. `Error::Infeasible` means that no schedule can keep every
+limit at the times where the operating grid allows changes. A small pond without a
+spillway is a common cause: if a release arrives or stops in the middle of an
+interval, the pond must hold the difference until the interval ends. `Error::NoSolution`
+means a search ended without a verified candidate, and `Error::Numerical` a singular or nonfinite evaluation.
 `solver_status` reports how the nonlinear dispatch stopped (`optimal`,
 `acceptable`, `stalled`, `iteration_limit`, `local_infeasibility`, `time_limit` or
 `evaluation_error`). An `acceptable` stop means that no small change raises

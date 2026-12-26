@@ -169,9 +169,9 @@ impl PreparedProblem<'_> {
             Search::Improve(plan, crate::BoundScope::Case)
         });
         let (relaxation, found) = self.search_plans_adaptively(search, options, trace, deadline);
-        match relaxation {
-            Err(e) if !e.failed_attempt() => return Err(e),
-            _ => {}
+        let failure = relaxation.err();
+        if failure.as_ref().is_some_and(|e| !e.failed_attempt()) {
+            return Err(failure.unwrap());
         }
         if let Some(plan) = found
             && best.as_ref().is_none_or(|b| plan.objective > b.objective)
@@ -190,9 +190,10 @@ impl PreparedProblem<'_> {
             trace.record(SearchStep::Dispatch(result.as_ref().ok().map(Trial::of)));
             return result;
         }
-        let result = best
-            .or(reference)
-            .ok_or_else(|| Error::NoSolution("no nonlinear dispatch point found".into()))?;
+        let result = best.or(reference).ok_or_else(|| match failure {
+            Some(error @ Error::Infeasible(_)) => error,
+            _ => Error::NoSolution("no plan passed the hydraulic equations and limits".into()),
+        })?;
         // The search values plans only as accurately as it needs to compare them.
         self.refine_final(result, options, trace, deadline)
     }

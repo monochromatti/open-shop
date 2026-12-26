@@ -73,7 +73,13 @@ pub enum Error {
     /// or a local Newton iteration did not converge.
     #[error("numerical failure: {0}")]
     Numerical(String),
-    /// A search ended without a candidate that passed verification.
+    /// No schedule can keep every limit of the case, on its operating grid and
+    /// time steps. The relaxation allows more than the case does, and still has
+    /// no solution.
+    #[error("no schedule can satisfy the case: {0}")]
+    Infeasible(String),
+    /// A search ended without a candidate that passed verification. One may
+    /// still exist.
     #[error("no solution: {0}")]
     NoSolution(String),
     /// A verified schedule was found, but its bound is not tight enough.
@@ -108,7 +114,11 @@ impl Error {
     pub(crate) fn failed_attempt(&self) -> bool {
         matches!(
             self,
-            Self::Solver(_) | Self::Numerical(_) | Self::NoSolution(_) | Self::TimeLimit
+            Self::Solver(_)
+                | Self::Numerical(_)
+                | Self::Infeasible(_)
+                | Self::NoSolution(_)
+                | Self::TimeLimit
         )
     }
 

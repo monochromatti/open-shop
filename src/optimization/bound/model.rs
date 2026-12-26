@@ -460,7 +460,9 @@ impl Cuts<'_> {
         } else if deadline.check().is_err() {
             Err(Error::TimeLimit)
         } else {
-            Err(Error::NoSolution("no plan satisfies the relaxation".into()))
+            Err(Error::Infeasible(
+                "limits, water balances and operating ranges contradict each other".into(),
+            ))
         }
     }
 }

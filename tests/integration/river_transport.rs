@@ -996,3 +996,29 @@ fn dispersed_turbine_outfall_respects_a_shared_downstream_capacity() {
         }
     }
 }
+
+/// With unit A out of service, its last release arrives at the lower lake in
+/// two reaches: 9 m³/s until hour 1 and 6 m³/s until hour 1.75. The second stops
+/// within the hour, while the station below runs at one flow. From 1.5 to 1.75 h
+/// and from 1.75 to 2 h the net inflows differ by 4 m³/s, or 3600 m³, so the lake
+/// must hold at least half of that. Allowing a change at 1.75 h removes the need.
+#[test]
+fn a_pond_too_small_for_an_arrival_that_stops_makes_the_case_infeasible() {
+    let mut case: ScheduleCase =
+        serde_json::from_str(include_str!("../../examples/data/cascade.json")).unwrap();
+    case.limits
+        .push(Limit::new("Outage", Quantity::running("A")).max(0.));
+    let solve = |case: &ScheduleCase, room: f64| {
+        let mut case = case.clone();
+        let pond = &mut case.system.reservoirs[2];
+        pond.storage = Bounds::new(0., room);
+        pond.initial_storage = room / 2.;
+        SchedulingProblem::new(&case)
+            .unwrap()
+            .solve(&SolveOptions::default())
+    };
+    assert!(matches!(solve(&case, 1780.), Err(Error::Infeasible(_))));
+    assert!(solve(&case, 1820.).unwrap().validation.feasible);
+    case.grid = vec![0., 0.5, 1., 1.5, 1.75, 2., 3.];
+    assert!(solve(&case, 1000.).unwrap().validation.feasible);
+}

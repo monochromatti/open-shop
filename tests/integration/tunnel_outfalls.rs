@@ -118,7 +118,7 @@ fn a_directed_outfall_cannot_create_reverse_river_release() {
     let problem = SchedulingProblem::new(&c).unwrap();
     assert!(matches!(
         problem.bounded_report(&SolveOptions::default(), 0.05),
-        Err(Error::NoSolution(_))
+        Err(Error::Infeasible(_))
     ));
     assert!(!solve(&c).validation.feasible);
     c.system.tunnels[0].opening = 0.0.into();
