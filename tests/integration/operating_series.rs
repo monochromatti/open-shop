@@ -264,3 +264,51 @@ fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
         .unwrap();
     assert!(!result.validation.feasible);
 }
+/// The level falls while the unit runs, so one discharge cannot give the same
+/// power throughout the interval.
+#[test]
+fn power_held_at_every_moment_is_not_replaced_by_its_mean() {
+    let mut c = case();
+    let power = || Limit::new("Power", Quantity::power("Unit")).equal(10.);
+    c.limits = vec![power()];
+    assert!((solve(&c).unit_power[0][0] - 10.).abs() < 1e-6);
+    c.limits = vec![power().always()];
+    let options = SolveOptions {
+        time_limit: 3.,
+        ..Default::default()
+    };
+    let held = SchedulingProblem::new(&c).unwrap().solve(&options);
+    assert!(!held.is_ok_and(|s| s.validation.feasible));
+}
+#[test]
+fn a_value_prescribed_while_running_does_not_start_the_unit() {
+    for quantity in [Quantity::power("Unit"), Quantity::flow("Unit")] {
+        let mut c = case();
+        c.limits = vec![
+            Limit::new("Output", quantity)
+                .equal(10.)
+                .while_running("Unit"),
+            Limit::new("Maintenance", Quantity::running("Unit"))
+                .max(Series::steps(vec![0., 1.], vec![0., 1.])),
+        ];
+        let result = solve(&c);
+        assert_eq!(result.commitment[0], [false, true]);
+        let value = match c.limits[0].quantity {
+            Quantity::Power(_) => &result.unit_power,
+            _ => &result.unit_flow,
+        };
+        assert_eq!(value[0][0], 0.);
+        assert!((value[0].last().unwrap() - 10.).abs() < 1e-6);
+    }
+}
+#[test]
+fn a_sum_counts_a_plant_or_its_units() {
+    for quantity in [
+        Quantity::Power(vec!["Station".into(), "Unit".into()]),
+        Quantity::flows(["Unit", "Station"]),
+    ] {
+        let mut c = case();
+        c.limits = vec![Limit::new("Sum", quantity)];
+        assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+    }
+}

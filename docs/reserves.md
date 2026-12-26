@@ -28,7 +28,7 @@ upward (or downward) activation must be deliverable at once.
   `down_requirement` are the obligations in MW; `response_hours` is the full
   activation time. FCR-N uses one group with equal up and down requirements.
 - **Eligibility** is the group's unit list, together with each unit's
-  `reserve.available` and the `ReserveAvailable` series. A unit outside the
+  `reserve.available`, which may change over time. A unit outside the
   list has no allocation variable for that product.
 - **Shared headroom.** Allocations of all groups add up per unit:
   `Σ up ≤ P_max − P` and `Σ down ≤ P − P_min`, at the unit's operating limits.

@@ -612,7 +612,7 @@ The same in JSON:
 
 `Quantity::Flow { through, arriving, inflow }` sums flows of both kinds and adds a
 known `inflow`, for example at a gauge below several outlets. A limit names each
-object once. If a unit and a plant share a name, neither can be named in a limit.
+object once, and either a plant or its units. If a unit and a plant share a name, neither can be named in a limit.
 
 ### Windows and measures
 
@@ -626,7 +626,9 @@ object once. If a unit and a plant share a name, neither can be named in a limit
 
 Without a window, storage, levels and openings are limited at every moment, and
 other quantities in each operating interval. For power the difference matters:
-the head falls while a unit runs, so its power exceeds the mean at first.
+the head falls while a unit runs, so its power exceeds the mean at first. For the
+same reason, prescribe power by its mean: no constant discharge keeps it equal to one
+value at every moment while the head changes.
 
 | Measure | Taken in each window |
 | --- | --- |

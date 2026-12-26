@@ -401,6 +401,10 @@ pub(crate) struct ResolvedLimit {
 }
 
 impl ResolvedLimit {
+    /// The limit fixes the value, whether or not a machine runs.
+    fn prescribes(&self) -> bool {
+        self.input.prescribes() && self.when.is_none()
+    }
     /// Value of each side from `time` on, where the limit applies.
     pub fn bounds(&self, time: f64) -> Bounds {
         let [min, max] = self.input.sides().map(|s| s.and_then(|s| s.value.at(time)));
@@ -460,11 +464,12 @@ impl<'a> Narrowing<'a> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    /// Common range from `time` on. Prescribed means are left out.
+    /// Common range at every moment from `time` on. A prescribed mean leaves
+    /// the moments free.
     pub fn range(&self, time: f64) -> Bounds {
         self.0
             .iter()
-            .filter(|l| !l.input.prescribes())
+            .filter(|l| !l.prescribes() || *l.input.observed() != Window::Intervals)
             .fold(FREE, |range, l| intersect(range, l.bounds(time)))
     }
     pub fn range_before(&self, time: f64) -> Bounds {
@@ -483,7 +488,7 @@ impl<'a> Narrowing<'a> {
         let mut values = self
             .0
             .iter()
-            .filter(|l| l.input.prescribes())
+            .filter(|l| l.prescribes())
             .filter_map(|l| l.input.min.as_ref().unwrap().value.at(time));
         let first = values.next();
         if values.any(|v| Some(v) != first) {
@@ -555,6 +560,25 @@ fn part(case: &ScheduleCase, name: &str) -> Result<Part, String> {
     }
 }
 
+/// Units, plants, tunnels or rivers to sum, each only once. A plant already
+/// includes its units.
+fn summed(case: &ScheduleCase, names: &[String]) -> Result<Vec<Part>, String> {
+    let parts = distinct(names, |name| part(case, name))?;
+    for (name, part) in names.iter().zip(&parts) {
+        if let Part::Unit(g) = part {
+            let plant = &case.system.units[*g].plant;
+            let includes =
+                |p: &Part| matches!(p, Part::Plant(p) if case.system.plants[*p].name == *plant);
+            if parts.iter().any(includes) {
+                return Err(format!(
+                    "{name} is counted twice, because {plant} includes it"
+                ));
+            }
+        }
+    }
+    Ok(parts)
+}
+
 fn distinct<T: std::hash::Hash + Eq + Copy>(
     names: &[String],
     find: impl Fn(&String) -> Result<T, String>,
@@ -596,7 +620,7 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
                 return Err("added inflow must not be negative".into());
             }
             Measured::Flow {
-                through: distinct(through, |name| part(case, name))?,
+                through: summed(case, through)?,
                 arriving: distinct(arriving, |name| {
                     position(s.rivers.iter().map(|x| &x.name), name)
                         .ok_or_else(|| format!("no river is named {name}"))
@@ -604,7 +628,7 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
             }
         }
         Quantity::Power(names) => {
-            let parts = distinct(names, |name| part(case, name))?;
+            let parts = summed(case, names)?;
             if parts.is_empty()
                 || !parts
                     .iter()
@@ -779,7 +803,7 @@ fn place(
         let direct = match (limit.measure, window) {
             (Rate, Intervals) => when.is_none(),
             (Value, Always) => true,
-            (Value, Intervals) => held || limit.prescribes(),
+            (Value, Intervals) => held || (limit.prescribes() && when.is_none()),
             _ => false,
         };
         if direct {
