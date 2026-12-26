@@ -40,7 +40,6 @@ impl ScheduleCase {
                 "a finite increasing grid of at least one interval is required".into(),
             ));
         }
-        let periods = self.intervals();
         if self
             .previous_interval_hours
             .is_some_and(|h| !h.is_finite() || h <= 0.)
@@ -259,33 +258,7 @@ impl ScheduleCase {
                     rule.name
                 )));
             }
-            for t in 0..periods {
-                if groups
-                    .iter()
-                    .filter(|group| {
-                        group.iter().any(|&g| {
-                            self.commitment
-                                .get(&s.units[g].name)
-                                .is_some_and(|on| on[t])
-                        })
-                    })
-                    .count()
-                    > 1
-                {
-                    return Err(Error::Input(format!(
-                        "{}: prescribed units violate mode exclusion",
-                        rule.name
-                    )));
-                }
-            }
             exclusions.push(groups);
-        }
-        for (name, values) in &self.commitment {
-            if !unit_names.contains_key(name.as_str()) || values.len() != periods {
-                return Err(Error::Input(format!(
-                    "{name}: commitment must contain one state per interval"
-                )));
-            }
         }
         let mut tunnel_nodes = Vec::new();
         let mut tunnel_outfalls = Vec::new();
@@ -449,36 +422,6 @@ impl ScheduleCase {
                 )
             })
             .collect();
-        for (i, u) in s.units.iter().enumerate() {
-            if let Some(on) = self.commitment.get(&u.name)
-                && unit_commitment[i].iter().any(|row| row.residual(on) > 0.)
-            {
-                return Err(Error::Input(format!(
-                    "{}: prescribed commitment violates minimum operating times",
-                    u.name
-                )));
-            }
-        }
-        for (p, members) in plant_units.iter().enumerate() {
-            if members
-                .iter()
-                .all(|&g| self.commitment.contains_key(&s.units[g].name))
-            {
-                let on: Vec<_> = (0..periods)
-                    .map(|t| {
-                        members
-                            .iter()
-                            .any(|&g| self.commitment[&s.units[g].name][t])
-                    })
-                    .collect();
-                if plant_commitment[p].iter().any(|row| row.residual(&on) > 0.) {
-                    return Err(Error::Input(format!(
-                        "{}: prescribed commitment violates plant operating times",
-                        s.plants[p].name
-                    )));
-                }
-            }
-        }
         Ok(Topology {
             unit_nodes,
             unit_plants,

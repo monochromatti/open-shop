@@ -104,7 +104,7 @@ fn undeclared_schedules_and_invalid_initial_gate_positions_are_rejected() {
     let mut c = case();
     c.limits.push(positions(vec![1.], vec![0.5]));
     assert!(SchedulingProblem::new(&c).is_err());
-    c.limits.clear();
+    crate::set_limits(&mut c, vec![]);
     c.system.tunnels[0].opening_history = History::steps(vec![-1., 0.], vec![0.5]);
     assert!(SchedulingProblem::new(&c).is_err());
 }

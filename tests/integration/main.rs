@@ -45,3 +45,30 @@ fn add_inflow(case: &mut openshop::ScheduleCase, name: &str, interval: usize, ex
     rates[interval] += extra;
     set_inflow(case, name, rates);
 }
+
+/// Keep a unit running, or stopped, throughout.
+fn held(unit: &str, on: bool) -> openshop::Limit {
+    let limit = openshop::Limit::new(format!("{unit} state"), openshop::Quantity::running(unit));
+    limit.equal(f64::from(on))
+}
+
+/// Prescribe the state of a unit in each interval.
+fn prescribe(case: &mut openshop::ScheduleCase, unit: &str, on: Vec<bool>) {
+    let states = on.into_iter().map(f64::from).collect();
+    let mut limit = held(unit, true);
+    limit = limit.equal(openshop::Series::on_grid(&case.grid, states));
+    case.limits.retain(|l| l.name != limit.name);
+    case.limits.push(limit);
+}
+
+/// Leave the states of all units to the search.
+fn free_units(case: &mut openshop::ScheduleCase) {
+    case.limits.retain(|l| !l.name.ends_with(" state"));
+}
+
+/// Replace all limits but the prescribed states of units, which come last.
+fn set_limits(case: &mut openshop::ScheduleCase, limits: Vec<openshop::Limit>) {
+    let states = std::mem::replace(&mut case.limits, limits);
+    let states = states.into_iter().filter(|l| l.name.ends_with(" state"));
+    case.limits.extend(states);
+}

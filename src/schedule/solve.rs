@@ -294,30 +294,15 @@ impl PreparedProblem<'_> {
     }
 
     /// Discrete controls when the input fixes every one of them: unit states
-    /// by commitment or forced intervals, single-position gates, and no river
+    /// by limits, single-position gates, and no river
     /// operating states.
     fn prescribed_controls(&self) -> Option<DiscreteControls> {
         if !self.limits.rivers.is_empty() {
             return None;
         }
-        let case = self.case();
-        let unit_on = case
-            .system
-            .units
-            .iter()
-            .zip(&self.data.operating.units)
-            .map(|(unit, intervals)| {
-                intervals
-                    .iter()
-                    .enumerate()
-                    .map(|(t, interval)| {
-                        case.commitment
-                            .get(&unit.name)
-                            .map(|on| on[t])
-                            .or(interval.forced)
-                    })
-                    .collect()
-            })
+        let units = self.data.operating.units.iter();
+        let unit_on = units
+            .map(|intervals| intervals.iter().map(|interval| interval.forced).collect())
             .collect::<Option<_>>()?;
         let gate_position = self
             .data

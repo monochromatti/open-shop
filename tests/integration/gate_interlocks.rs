@@ -196,7 +196,7 @@ fn impossible_counts_and_unknown_tunnels_are_rejected() {
 #[test]
 fn prescribed_units_cannot_bypass_a_gate_closure_wait() {
     let mut c = case();
-    c.commitment.insert("Unit".into(), vec![true; 4]);
+    crate::prescribe(&mut c, "Unit", vec![true; 4]);
     positions(&mut c, 0, vec![0.5], vec![0.]);
     wait(&mut c, 1.);
     let s = SchedulingProblem::new(&c)
@@ -232,8 +232,7 @@ fn successive_restarts_accumulate_running_time_and_past_closures() {
     c.system.units[0].operation.minimum_up_time = 1.;
     positions(&mut c, 0, vec![0.5, 1.], vec![0., 1.]);
     wait(&mut c, 0.5);
-    c.commitment
-        .insert("Unit".into(), vec![false, false, true, true]);
+    crate::prescribe(&mut c, "Unit", vec![false, false, true, true]);
     let schedule = solve(&c);
     let problem = SchedulingProblem::new(&c).unwrap();
     let next = problem.restart_case(&schedule, 0.5).unwrap();
@@ -248,7 +247,7 @@ fn successive_restarts_accumulate_running_time_and_past_closures() {
     );
     // The unit has run for half an hour of the hour it must run.
     let mut stopped = next.clone();
-    stopped.commitment.insert("Unit".into(), vec![false]);
+    crate::prescribe(&mut stopped, "Unit", vec![false]);
     assert!(SchedulingProblem::new(&stopped).is_err());
     assert!(SchedulingProblem::new(&next).is_ok());
 }

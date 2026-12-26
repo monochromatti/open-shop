@@ -383,7 +383,7 @@ fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     case.system.tunnels[0].loss_factor = 0.;
     case.system.tunnels[2].capacity = 12.;
     case.system.plants[1].outlet = Some(Passage::new(vec![Element::Sill { level: 5. }]));
-    case.commitment.insert("One".into(), vec![false]);
+    crate::prescribe(&mut case, "One", vec![false]);
     // The lossless supply can deliver 12. At that reference flow the
     // minimum-loss split is (4, 8). The left plant is off, so only the
     // tangent for the right branch contributes, exactly at its optimum.
@@ -630,7 +630,7 @@ fn no_commitment_exceeds_the_reported_bound() {
         let mut fixed = case.clone();
         for (g, unit) in case.system.units.iter().enumerate() {
             let on = (0..intervals).map(|j| plan >> (g * intervals + j) & 1 == 1);
-            fixed.commitment.insert(unit.name.clone(), on.collect());
+            crate::prescribe(&mut fixed, &unit.name, on.collect());
         }
         if let Ok(schedule) = SchedulingProblem::new(&fixed).unwrap().solve(&options) {
             assert!(schedule.validation.feasible);
@@ -774,7 +774,7 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
     let limit = serde_json::json!({
         "name": "Cooling", "quantity": { "flow": { "through": ["Second"] } }, "min": 4.
     });
-    flow.limits = vec![serde_json::from_value(limit).unwrap()];
+    crate::set_limits(&mut flow, vec![serde_json::from_value(limit).unwrap()]);
     for case in [reserve, flow] {
         let result = SchedulingProblem::new(&case)
             .unwrap()

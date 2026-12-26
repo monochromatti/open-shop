@@ -1,8 +1,7 @@
 use openshop::*;
-use std::collections::BTreeMap;
 fn case() -> ScheduleCase {
     ScheduleCase {
-        commitment: BTreeMap::from([("Unit".into(), vec![true; 2])]),
+        limits: vec![crate::held("Unit", true)],
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
@@ -58,12 +57,15 @@ fn rate_and_total_volume_limits_preserve_previously_counted_water() {
     let mut c = case();
     // 5000 m³ in the hour before the start, and at most 86000 m³ in all.
     let past = History::steps(vec![-1., 0.], vec![5000. / 3600.]);
-    c.limits = vec![
-        gauge().max(8.),
-        Limit::new("Volume", Quantity::flow("Unit"))
-            .between(-1., 3.)
-            .max(86000. / (4. * 3600.)),
-    ];
+    crate::set_limits(
+        &mut c,
+        vec![
+            gauge().max(8.),
+            Limit::new("Volume", Quantity::flow("Unit"))
+                .between(-1., 3.)
+                .max(86000. / (4. * 3600.)),
+        ],
+    );
     c.limits[1].history = past;
     let s = solve(&c);
     assert!((s.unit_flow[0][0] - 8.).abs() < 1e-5);
@@ -131,7 +133,7 @@ fn observations_retain_signed_tunnel_flow() {
     let mut c = case();
     c.system.units.clear();
     c.system.plants.clear();
-    c.commitment.clear();
+    crate::free_units(&mut c);
     c.system.tunnels.push(Tunnel {
         name: "Link".into(),
         source: "Sea".into(),
@@ -171,7 +173,7 @@ fn observed_inflow_and_limits_can_change_in_time() {
     let s = solve(&c);
     assert!((s.unit_flow[0][0] - 7.).abs() < 1e-5);
     assert!((s.unit_flow[0][1] - 7.).abs() < 1e-5);
-    let values = &s.limits[0].values;
+    let values = &s.limits[1].values;
     assert!((values[0] - 10.).abs() < 1e-5 && (values[1] - 12.).abs() < 1e-5);
 }
 #[test]
@@ -197,7 +199,7 @@ fn a_rolling_mean_limits_every_window_of_its_length() {
     let mut c = case();
     c.grid = vec![0., 1., 2., 3., 4.];
     c.prices = Series::on_grid(&c.grid, vec![100., 90., 10., 80.]);
-    c.commitment.insert("Unit".into(), vec![true; 4]);
+    crate::prescribe(&mut c, "Unit", vec![true; 4]);
     c.system.units[0].operation.history = UnitHistory::running(0., 2.);
     c.system.units[0].operation.history.flow = History::steps(vec![-2., 0.], vec![6.]);
     c.limits.push(gauge().window(Window::Rolling(2.)).max(8.));
@@ -214,7 +216,7 @@ fn a_limit_on_one_object_can_depend_on_the_operation_of_another() {
     // At least 6 m³/s passes the gate while the unit runs, and none otherwise
     // because the water has a value.
     let mut c = case();
-    c.commitment.clear();
+    crate::free_units(&mut c);
     c.prices = Series::on_grid(&c.grid, vec![100., -100.]);
     c.system.reservoirs[0].water_value = 0.001;
     let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., 1.);
@@ -240,7 +242,7 @@ fn a_limit_on_one_object_can_depend_on_the_operation_of_another() {
 /// The unit and a bypass gate under limits of every form.
 fn limited_case() -> ScheduleCase {
     let mut c = case();
-    c.commitment.clear();
+    crate::free_units(&mut c);
     c.prices = Series::on_grid(&c.grid, vec![100., 60.]);
     c.system.reservoirs[0].level = StorageCurve::Polynomial {
         reference_volume: 0.,
@@ -256,7 +258,7 @@ fn limited_case() -> ScheduleCase {
     gate.continuous_opening = Some(Bounds::new(0.05, 1.));
     gate.gate_positions = vec![0.];
     c.system.tunnels.push(gate);
-    c.limits = serde_json::from_value(serde_json::json!([
+    crate::set_limits(&mut c, serde_json::from_value(serde_json::json!([
         { "name": "Bypass", "quantity": { "flow": { "through": ["Bypass"] } },
           "min": 2., "when": { "running": "Station" } },
         { "name": "Ramp", "quantity": { "flow": { "through": ["Unit"] } },
@@ -276,7 +278,7 @@ fn limited_case() -> ScheduleCase {
           "min": 97., "when": { "starting": "Unit" } },
         { "name": "Observed", "quantity": { "power": ["Unit"] } }
     ]))
-    .unwrap();
+    .unwrap());
     c
 }
 

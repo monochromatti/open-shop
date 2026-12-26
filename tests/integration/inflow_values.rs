@@ -49,7 +49,7 @@ fn lake(initial: f64, rates: &[f64], prices: &[f64]) -> ScheduleCase {
     ]}]}]))
     .unwrap();
     crate::set_inflow(&mut case, "Lake", rates.to_vec());
-    case.commitment.insert("G".into(), vec![true; rates.len()]);
+    crate::prescribe(&mut case, "G", vec![true; rates.len()]);
     case
 }
 
@@ -64,7 +64,6 @@ fn income(case: &ScheduleCase) -> f64 {
         })
         .unwrap();
     assert!(s.validation.feasible);
-    assert_eq!(s.commitment[0], case.commitment["G"]);
     s.objective
 }
 
@@ -135,7 +134,7 @@ fn earlier_inflow_increases_head_at_the_terminal_cut_intersection() {
 
 fn delayed_lake(initial: f64) -> ScheduleCase {
     let mut case = lake(initial, &[2.], &[0.]);
-    case.commitment.insert("G".into(), vec![false]);
+    crate::prescribe(&mut case, "G", vec![false]);
     case.terminal_values.clear();
     let mut lower = case.system.reservoirs[0].clone();
     lower.name = "Lower".into();
@@ -190,13 +189,10 @@ fn tabulated_cascade_prices_match_independent_one_cubic_metre_additions() {
     let schedule = problem.solve(&options).unwrap();
     let values = problem.inflow_values(&schedule, &options).unwrap();
     let prices = values.prices().unwrap();
-    case.commitment = case
-        .system
-        .units
-        .iter()
-        .zip(&schedule.commitment)
-        .map(|(unit, on)| (unit.name.clone(), on.clone()))
-        .collect();
+    for (g, on) in schedule.commitment.iter().enumerate() {
+        let unit = case.system.units[g].name.clone();
+        crate::prescribe(&mut case, &unit, on.clone());
+    }
     for (lake, row) in case.system.reservoirs.iter().zip(prices) {
         for (j, price) in row.iter().enumerate() {
             let mut shifted = case.clone();
@@ -489,7 +485,7 @@ fn pricing_checks_balance_at_the_replayed_storage() {
     let mut case = lake(100_000., &[2e-8], &[0.]);
     case.terminal_values.clear();
     case.system.reservoirs[0].water_value = 0.05;
-    case.commitment.insert("G".into(), vec![false]);
+    crate::prescribe(&mut case, "G", vec![false]);
     case.system.rivers[0].gate = Bounds::new(0., 0.);
     let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {

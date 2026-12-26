@@ -58,9 +58,6 @@ impl PreparedProblem<'_> {
         let mut next = original.clone();
         next.previous_interval_hours = Some(mesh.duration[previous]);
         next.grid.drain(..edge);
-        for row in next.commitment.values_mut() {
-            row.drain(..edge);
-        }
         next.transport_substeps = physical.transport_substeps;
 
         // Exact history needs the routed release series, rather than hydraulic

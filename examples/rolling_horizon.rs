@@ -35,17 +35,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             forecast.prices = Series::on_grid(&forecast.grid, scaled.collect());
         })?,
         "outage" => {
-            let case = problem.case();
-            let g = case
-                .system
-                .units
-                .iter()
-                .position(|unit| {
-                    unit.mode == openshop::UnitMode::Generate
-                        && !case.commitment.contains_key(&unit.name)
-                })
-                .ok_or("expected a generating unit without prescribed commitment")?;
-            let outage = Limit::new("Outage", Quantity::running(&case.system.units[g].name));
+            let mut units = problem.case().system.units.iter();
+            let unit = units
+                .find(|unit| unit.mode == openshop::UnitMode::Generate)
+                .ok_or("expected a generating unit")?;
+            let outage = Limit::new("Outage", Quantity::running(&unit.name));
             problem.update(|forecast| forecast.limits.push(outage.max(0.)))?;
         }
         "restriction" => {

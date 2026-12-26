@@ -5,7 +5,6 @@ pub(crate) mod time_layout;
 
 use crate::{Error, History};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 mod topology;
 pub(crate) use topology::Topology;
@@ -664,9 +663,6 @@ pub struct ScheduleCase {
     pub previous_interval_hours: Option<f64>,
     /// Price of electricity, currency/MWh.
     pub prices: crate::Series,
-    /// Prescribed on/off states. Unspecified units are optimized.
-    #[serde(default)]
-    pub commitment: BTreeMap<String, Vec<bool>>,
 }
 
 fn default_transport_substeps() -> usize {
@@ -676,9 +672,8 @@ fn default_transport_substeps() -> usize {
 impl ScheduleCase {
     /// Construct case data from a watercourse, control grid and one electricity
     /// price for each interval. Set `prices` to another [`Series`](crate::Series)
-    /// if they change at other times. Add prescribed commitments and operating
-    /// restrictions through the public fields. `SchedulingProblem::new` validates
-    /// the complete case.
+    /// if they change at other times. Add restrictions on operation to `limits`.
+    /// `SchedulingProblem::new` validates the complete case.
     pub fn new(system: HydroSystem, grid: Vec<f64>, prices: Vec<f64>) -> Self {
         Self {
             system,
@@ -686,22 +681,17 @@ impl ScheduleCase {
             grid,
             previous_interval_hours: None,
             terminal_values: vec![],
-            commitment: BTreeMap::new(),
             transport_substeps: 1,
             limits: vec![],
             reserve_groups: vec![],
         }
     }
-    /// Add operating boundaries within the same horizon. Prescribed unit
-    /// states retain their values on each original interval. Values over time
+    /// Add operating boundaries within the same horizon. Values over time
     /// and the averaging windows of arrivals are kept.
     /// The refined grid permits free controls to change at its new boundaries.
     pub fn with_grid(&self, grid: Vec<f64>) -> Result<Self, Error> {
-        let mesh = crate::numerics::time_grid::TimeDiscretization::new(&self.grid, &grid)?;
+        crate::numerics::time_grid::TimeDiscretization::new(&self.grid, &grid)?;
         let mut case = self.clone();
-        for on in case.commitment.values_mut() {
-            *on = mesh.hold_row(on)?;
-        }
         // Mean arrivals keep the windows that they were assessed in.
         for limit in &mut case.limits {
             let arrives = matches!(

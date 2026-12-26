@@ -344,7 +344,7 @@ fn high_variation_cost_makes_steady_release_preferable_to_depleting_it() {
             .all(|q| (q - 8.).abs() < 1e-5)
     );
     assert!((result.objective + 5.76).abs() < 1e-5);
-    c.limits.clear();
+    crate::set_limits(&mut c, vec![]);
     let without = SchedulingProblem::new(&c)
         .unwrap()
         .solve(&SolveOptions {

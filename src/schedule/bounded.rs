@@ -348,9 +348,10 @@ impl PreparedProblem<'_> {
         let grid = &self.case().grid;
         let span = problem.routing.paths.longest_delay;
         let mut required = Vec::new();
-        for row in self.case().commitment.values() {
-            for (j, state) in row.windows(2).enumerate() {
-                if state[0] == state[1] {
+        for row in &self.data.operating.units {
+            for (j, pair) in row.windows(2).enumerate() {
+                let states = pair[0].forced.zip(pair[1].forced);
+                if states.is_none_or(|(before, after)| before == after) {
                     continue;
                 }
                 let t = grid[j + 1];

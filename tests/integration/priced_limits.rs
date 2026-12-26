@@ -1,9 +1,8 @@
 use openshop::*;
-use std::collections::BTreeMap;
 
 fn case() -> ScheduleCase {
     ScheduleCase {
-        commitment: BTreeMap::from([("Unit".into(), vec![true; 2])]),
+        limits: vec![crate::held("Unit", true)],
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
@@ -75,16 +74,16 @@ fn storage_penalty_trades_revenue_against_water_without_relaxing_safety_bounds()
     for &q in &expensive.unit_flow[0] {
         assert!((q - 5.).abs() < 1e-4);
     }
-    assert!((expensive.limits[0].deviations[0] + 36000.).abs() < 1.);
-    assert!((expensive.limits[0].cost - 3600.).abs() < 0.1);
-    c.limits[0] = stored(LimitValue::priced(3e6, 0.001).within(2e5));
+    assert!((expensive.limits[1].deviations[0] + 36000.).abs() < 1.);
+    assert!((expensive.limits[1].cost - 3600.).abs() < 0.1);
+    c.limits[1] = stored(LimitValue::priced(3e6, 0.001).within(2e5));
     let cheap = solve(&c);
     assert!(cheap.validation.feasible, "{:?}", cheap.validation);
     for &q in &cheap.unit_flow[0] {
         assert!((q - 20.).abs() < 1e-4);
     }
-    assert!((cheap.limits[0].deviations[0] + 144000.).abs() < 1.);
-    assert!((cheap.limits[0].cost - 144.).abs() < 0.01);
+    assert!((cheap.limits[1].deviations[0] + 144000.).abs() < 1.);
+    assert!((cheap.limits[1].cost - 144.).abs() < 0.01);
     assert!(cheap.objective > expensive.objective);
     assert!(cheap.storage[0].iter().all(|v| (1e6..=4e6).contains(v)));
 }
@@ -92,7 +91,7 @@ fn storage_penalty_trades_revenue_against_water_without_relaxing_safety_bounds()
 #[test]
 fn penalty_costs_affect_integer_proposals_and_nonlinear_revenue_consistently() {
     let mut c = case();
-    c.commitment.clear();
+    crate::free_units(&mut c);
     c.limits
         .push(stored(LimitValue::priced(3e6, 0.1).within(2e5)));
     let s = solve(&c);
@@ -120,13 +119,13 @@ fn discharge_and_power_penalties_use_duration_weighted_assessment_windows() {
         .reconstruct(&controls())
         .unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
-    assert_eq!(s.limits[0].windows, vec![[0., 2.]]);
-    assert!((s.limits[0].values[0] - 12.5).abs() < 1e-9);
-    assert!((s.limits[0].deviations[0] + 1.5).abs() < 1e-9);
-    assert!((s.limits[0].cost - 108.).abs() < 1e-8);
+    assert_eq!(s.limits[1].windows, vec![[0., 2.]]);
+    assert!((s.limits[1].values[0] - 12.5).abs() < 1e-9);
+    assert!((s.limits[1].deviations[0] + 1.5).abs() < 1e-9);
+    assert!((s.limits[1].cost - 108.).abs() < 1e-8);
     let mean_power = (0.5 * s.unit_power[0][0] + 1.5 * s.unit_power[0][1]) / 2.;
     let power_penalty = (10. - mean_power).max(0.) * 2. * 2.;
-    assert!((s.limits[1].cost - power_penalty).abs() < 1e-8);
+    assert!((s.limits[2].cost - power_penalty).abs() < 1e-8);
     let gross = 100. * (0.5 * s.unit_power[0][0] + 1.5 * s.unit_power[0][1]);
     assert!((s.objective - (gross - 108. - power_penalty)).abs() < 1e-8);
 }
@@ -147,9 +146,9 @@ fn measured_level_targets_use_actual_storage_curve_and_bounded_deviations() {
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_flow[0][0] - 5.).abs() < 1e-4 && (s.unit_flow[0][1] - 5.).abs() < 1e-4);
-    assert!((s.limits[0].deviations[0] + 0.72).abs() < 1e-5);
-    assert!((s.limits[0].cost - 7200.).abs() < 0.1);
-    c.limits[0] = level(LimitValue::priced(100., 1e4).within(0.5));
+    assert!((s.limits[1].deviations[0] + 0.72).abs() < 1e-5);
+    assert!((s.limits[1].cost - 7200.).abs() < 0.1);
+    c.limits[1] = level(LimitValue::priced(100., 1e4).within(0.5));
     let failed = SchedulingProblem::new(&c)
         .unwrap()
         .reconstruct(&s.controls().unwrap())
@@ -177,11 +176,11 @@ fn upper_targets_cost_the_least_deviation_and_passed_times_are_ignored() {
         .reconstruct(&controls())
         .unwrap();
     assert!(s.validation.feasible);
-    assert!((s.limits[0].deviations[0] - 1e5).abs() < 1e-8);
-    assert!((s.limits[0].cost - 1000.).abs() < 1e-8);
-    assert!(s.limits[1].windows.is_empty());
-    assert_eq!(s.limits[1].cost, 0.);
-    c.limits[0] = upper(0.);
+    assert!((s.limits[1].deviations[0] - 1e5).abs() < 1e-8);
+    assert!((s.limits[1].cost - 1000.).abs() < 1e-8);
+    assert!(s.limits[2].windows.is_empty());
+    assert_eq!(s.limits[2].cost, 0.);
+    c.limits[1] = upper(0.);
     assert!(
         !SchedulingProblem::new(&c)
             .unwrap()
@@ -230,7 +229,7 @@ fn invalid_limits_are_rejected_before_optimization() {
         );
     }
     let mut c = case();
-    c.limits = vec![storage("Lake", 2., 1e6.into()); 2];
+    crate::set_limits(&mut c, vec![storage("Lake", 2., 1e6.into()); 2]);
     assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
 }
 
@@ -240,7 +239,7 @@ fn aggregate_discharge_targets_sum_all_units_before_time_averaging() {
     let mut second = c.system.units[0].clone();
     second.name = "Second".into();
     c.system.units.push(second);
-    c.commitment.insert("Second".into(), vec![true; 2]);
+    crate::prescribe(&mut c, "Second", vec![true; 2]);
     c.limits.push(
         Limit::new("Discharge", Quantity::flow("Station"))
             .between(0., 2.)
@@ -254,8 +253,8 @@ fn aggregate_discharge_targets_sum_all_units_before_time_averaging() {
         .reconstruct(&input)
         .unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
-    assert!((s.limits[0].deviations[0] + 1.5).abs() < 1e-9);
-    assert!((s.limits[0].cost - 108.).abs() < 1e-8);
+    assert!((s.limits[2].deviations[0] + 1.5).abs() < 1e-9);
+    assert!((s.limits[2].cost - 108.).abs() < 1e-8);
 }
 
 #[test]
@@ -265,9 +264,9 @@ fn an_unpriced_target_is_met_and_no_price_buys_storage_outside_the_reservoir() {
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.storage[0][2] - 2.94e6).abs() < 0.1);
-    assert!(s.limits[0].deviations[0] > -0.1 && s.limits[0].cost == 0.);
+    assert!(s.limits[1].deviations[0] > -0.1 && s.limits[1].cost == 0.);
     c.system.reservoirs[0].storage.min = 2.98e6;
-    c.limits[0] = stored(LimitValue::priced(3e6, 0.001));
+    c.limits[1] = stored(LimitValue::priced(3e6, 0.001));
     let failed = SchedulingProblem::new(&c)
         .unwrap()
         .reconstruct(&s.controls().unwrap())
@@ -291,7 +290,7 @@ fn prepared_penalties_and_objective_match_the_physical_costs() {
     assert!(schedule.validation.feasible);
     let original = schedule.objective;
     schedule.objective = -1.;
-    schedule.limits[0].cost = 0.;
+    schedule.limits[1].cost = 0.;
     let parts = problem.objective_components(&schedule).unwrap();
     assert_eq!(parts.unit_startup_cost, 17.);
     assert!((parts.limit_cost - (8. - 5.) * 1800. * 0.2).abs() < 1e-8);
@@ -319,14 +318,17 @@ fn objective_bound_accounts_for_unavoidable_storage_and_level_costs() {
     case.system.reservoirs[0].level = StorageCurve::Table(
         TableCurve::new(vec![1e6, 2.9e6, 3e6, 4e6], vec![60., 90., 100., 120.]).unwrap(),
     );
-    case.limits = vec![
-        Limit::new("Plan", Quantity::flow("Unit"))
-            .equal(Series::steps(vec![0., 0.5], vec![5., 15.])),
-        stored(LimitValue::priced(3e6, 0.001).within(2e5)),
-        Limit::new("Final level", Quantity::level("Lake"))
-            .at(2.)
-            .min(LimitValue::priced(100., 3.).within(20.)),
-    ];
+    crate::set_limits(
+        &mut case,
+        vec![
+            Limit::new("Plan", Quantity::flow("Unit"))
+                .equal(Series::steps(vec![0., 0.5], vec![5., 15.])),
+            stored(LimitValue::priced(3e6, 0.001).within(2e5)),
+            Limit::new("Final level", Quantity::level("Lake"))
+                .at(2.)
+                .min(LimitValue::priced(100., 3.).within(20.)),
+        ],
+    );
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.reconstruct(&controls()).unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);

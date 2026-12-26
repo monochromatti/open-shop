@@ -1,6 +1,5 @@
 //! Passages: tunnels, gates, weirs and orifices under one conductance law.
 use openshop::*;
-use std::collections::BTreeMap;
 
 const GRAVITY: f64 = 9.81;
 const FLOOR: f64 = 100.;
@@ -775,7 +774,8 @@ fn the_search_finds_the_best_of_all_gate_plans() {
         c.system.tunnels[0].gate_positions = vec![0., 0.4, 1.];
         c.system.tunnels[0].gate_adjustment_cost = 3.;
         c.system.units[0].flow = Bounds::new(20., 20.001);
-        c.commitment = BTreeMap::from([("Unit".into(), vec![true; 4])]);
+        crate::free_units(&mut c);
+        crate::prescribe(&mut c, "Unit", vec![true; 4]);
         let (s, bound) = solve(&c);
         let problem = SchedulingProblem::new(&c).unwrap();
         let mut best = f64::NEG_INFINITY;
@@ -858,7 +858,7 @@ fn valued_station(passage: Passage, a: f64, b: f64) -> ScheduleCase {
         .map(|(name, level, value)| valued(lake(name, level, 1e-5), value));
     let [a, b] = lakes;
     let mut c = station(passage, a, b, 3);
-    c.commitment.insert("Unit".into(), vec![true; 3]);
+    crate::prescribe(&mut c, "Unit", vec![true; 3]);
     crate::set_inflow(&mut c, "A", vec![12.; 3]);
     crate::set_inflow(&mut c, "B", vec![2.; 3]);
     c.system.units[0].efficiency = Efficiency::Quadratic {

@@ -1,8 +1,7 @@
 use openshop::*;
-use std::collections::BTreeMap;
 fn case() -> ScheduleCase {
     ScheduleCase {
-        commitment: BTreeMap::from([("Unit".into(), vec![true; 2])]),
+        limits: vec![crate::held("Unit", true)],
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
@@ -88,7 +87,7 @@ fn level_window_history_interpolates_storage_at_the_window_start() {
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_flow[0][0] - 25. / 9.).abs() < 1e-4);
-    c.limits[0] = range(-0.5, 1., 0.5);
+    c.limits[1] = range(-0.5, 1., 0.5);
     assert!(SchedulingProblem::new(&c).is_err());
 }
 #[test]
@@ -104,7 +103,7 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
     let mut c = case();
     c.grid = vec![0., 1.];
     c.prices = Series::on_grid(&c.grid, vec![10.]);
-    c.commitment.insert("Unit".into(), vec![true]);
+    crate::prescribe(&mut c, "Unit", vec![true]);
     let r = &mut c.system.reservoirs[0];
     r.storage = Bounds::new(0., 2000.);
     r.initial_storage = 500.;
@@ -135,7 +134,7 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.storage[0][0] - s.storage[0][1]).abs() < 1e-4);
-    c.limits[0] = range(0., 1., 6.);
+    c.limits[1] = range(0., 1., 6.);
     assert!(!solve(&c).validation.feasible);
 }
 #[test]
@@ -143,6 +142,6 @@ fn level_windows_require_complete_history_and_represented_endpoints() {
     let mut c = case();
     c.limits.push(range(-1., 1., 3.));
     assert!(SchedulingProblem::new(&c).is_err());
-    c.limits[0] = range(0.25, 1., 3.);
+    c.limits[1] = range(0.25, 1., 3.);
     assert!(SchedulingProblem::new(&c).is_err());
 }

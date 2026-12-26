@@ -1,5 +1,4 @@
 use openshop::*;
-use std::collections::BTreeMap;
 
 fn pressure_loop() -> ScheduleCase {
     ScheduleCase::new(
@@ -244,7 +243,7 @@ fn average_power_below_a_limit_does_not_hide_an_initial_power_peak() {
 fn optimization_respects_instantaneous_power_as_well_as_interval_average_power() {
     let mut case = pressure_loop();
     case.system.units[0].power.max = 13.1;
-    case.commitment.insert("Unit".into(), vec![true; 2]);
+    crate::prescribe(&mut case, "Unit", vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let solution = problem
         .solve(&SolveOptions {
@@ -275,7 +274,7 @@ fn electrical_efficiency_does_not_hide_an_instantaneous_power_limit() {
     unit.electrical_efficiency = TableCurve::new(vec![0., 12.], vec![0.85, 0.96])
         .unwrap()
         .into();
-    case.commitment.insert("Unit".into(), vec![true; 2]);
+    crate::prescribe(&mut case, "Unit", vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let result = problem
         .solve(&SolveOptions {
@@ -325,7 +324,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
         )
         .unwrap(),
     );
-    case.commitment.insert("Unit".into(), vec![true]);
+    crate::prescribe(&mut case, "Unit", vec![true]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
         reserve_capacity: None,
@@ -367,7 +366,7 @@ fn fixed_power_limits_allow_a_constant_head_operating_schedule() {
         curvature: 0.,
     };
     case.system.units[0].power = Bounds::new(10., 10.);
-    case.commitment.insert("Unit".into(), vec![true; 2]);
+    crate::prescribe(&mut case, "Unit", vec![true; 2]);
     let solution = SchedulingProblem::new(&case)
         .unwrap()
         .solve(&SolveOptions {
@@ -422,8 +421,8 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
     ));
     case.grid = vec![0., 1.];
     case.prices = Series::on_grid(&case.grid, vec![100.]);
-    case.commitment.insert("Unit".into(), vec![true]);
-    case.commitment.insert("Downstream unit".into(), vec![true]);
+    crate::prescribe(&mut case, "Unit", vec![true]);
+    crate::prescribe(&mut case, "Downstream unit", vec![true]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
         reserve_capacity: None,
@@ -527,8 +526,8 @@ fn outlet_floor_case() -> (ScheduleCase, Controls) {
     ));
     case.grid = vec![0., 1.];
     case.prices = Series::on_grid(&case.grid, vec![100.]);
-    case.commitment.insert("Unit".into(), vec![true]);
-    case.commitment.insert("Downstream unit".into(), vec![true]);
+    crate::prescribe(&mut case, "Unit", vec![true]);
+    crate::prescribe(&mut case, "Downstream unit", vec![true]);
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -647,7 +646,7 @@ fn crossing_an_outlet_sill_cannot_hide_an_interior_power_peak() {
 #[test]
 fn reconstruction_checks_prescribed_commitment_in_addition_to_water_and_pressure() {
     let mut case = pressure_loop();
-    case.commitment.insert("Unit".into(), vec![true; 2]);
+    crate::prescribe(&mut case, "Unit", vec![true; 2]);
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -682,7 +681,7 @@ fn a_committed_idle_unit_can_have_negative_head_without_transferring_water_uphil
     u.flow = Bounds::new(0., 20.);
     u.power = Bounds::new(0., 20.);
     u.head = Bounds::new(-20., 20.);
-    case.commitment.insert("Unit".into(), vec![true; 2]);
+    crate::prescribe(&mut case, "Unit", vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let solution = problem
         .solve(&SolveOptions {
@@ -721,7 +720,7 @@ fn zero_efficiency_cannot_hide_uphill_transfer_through_a_generating_unit() {
         best_head: 100.,
         head_curvature: 0.,
     };
-    case.commitment.insert("Unit".into(), vec![true; 2]);
+    crate::prescribe(&mut case, "Unit", vec![true; 2]);
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,
@@ -873,7 +872,9 @@ fn serial_turbines() -> ScheduleCase {
             )
         })
         .collect();
-    c.commitment = BTreeMap::from([("Upper".into(), vec![true]), ("Lower".into(), vec![true])]);
+    crate::free_units(&mut c);
+    crate::prescribe(&mut c, "Upper", vec![true]);
+    crate::prescribe(&mut c, "Lower", vec![true]);
     c
 }
 
@@ -1063,10 +1064,9 @@ fn head_starting_profiles_use_time_window_means_on_different_partitions() {
     let mut c = serial_turbines();
     c.grid = vec![0., 0.5, 1.];
     c.prices = Series::on_grid(&c.grid, vec![100.; 2]);
-    c.commitment = BTreeMap::from([
-        ("Upper".into(), vec![true; 2]),
-        ("Lower".into(), vec![true; 2]),
-    ]);
+    crate::free_units(&mut c);
+    crate::prescribe(&mut c, "Upper", vec![true; 2]);
+    crate::prescribe(&mut c, "Lower", vec![true; 2]);
     let mut input = Controls {
         reserve_capacity: None,
         head_guess: Some(HeadGuess {
@@ -1100,7 +1100,7 @@ fn ideal_intake() -> ScheduleCase {
         slope: 0.,
         curvature: 0.,
     };
-    c.limits = vec![Limit::new("Meter", Quantity::flow("Link"))];
+    crate::set_limits(&mut c, vec![Limit::new("Meter", Quantity::flow("Link"))]);
     c
 }
 
@@ -1133,7 +1133,7 @@ fn an_ideal_link_keeps_distinct_nodes_equal_heads_and_its_flow_cap() {
 #[test]
 fn a_shut_ideal_link_carries_no_flow_and_does_not_tie_heads() {
     let mut c = ideal_intake();
-    c.commitment.insert("Unit".into(), vec![false; 2]);
+    crate::prescribe(&mut c, "Unit", vec![false; 2]);
     let controls = Controls {
         reserve_capacity: None,
         head_guess: None,

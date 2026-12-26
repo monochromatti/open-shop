@@ -560,7 +560,6 @@ fn naming_rules<'a>(problem: &'a PreparedProblem<'_>) -> Vec<Vec<&'a str>> {
     let case = problem.case();
     let names = |list: &'a [String]| list.iter().map(String::as_str).collect();
     let mut rules: Vec<Vec<&str>> = Vec::new();
-    rules.extend(case.commitment.keys().map(|unit| vec![unit.as_str()]));
     let limits = problem.data.operating.limits.iter();
     rules.extend(
         limits

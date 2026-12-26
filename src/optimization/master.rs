@@ -203,9 +203,7 @@ impl<'m> Master<'m> {
                 let started = start[[g, j]];
                 let stopped = commitment::transition(model, state, previous, started);
                 let limits = &operating.units[g][j];
-                let fixed = fixed_unit_commitment
-                    .map(|u| u[g][j])
-                    .or_else(|| case.commitment.get(&unit.name).map(|u| u[j]));
+                let fixed = fixed_unit_commitment.map(|u| u[g][j]).or(limits.forced);
                 if let Some(fixed) = fixed {
                     model.fix(state, f64::from(fixed))?;
                 }

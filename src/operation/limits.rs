@@ -541,7 +541,8 @@ fn position<'a>(mut names: impl Iterator<Item = &'a String>, name: &str) -> Opti
     names.position(|n| n == name)
 }
 
-/// The only unit, plant, tunnel or river with this name.
+/// The only unit, plant, tunnel or river with this name. A plant and its only
+/// unit may share a name, because their flow, power and state are the same.
 fn part(case: &ScheduleCase, name: &str) -> Result<Part, String> {
     let s = &case.system;
     let found: Vec<Part> = [
@@ -555,6 +556,12 @@ fn part(case: &ScheduleCase, name: &str) -> Result<Part, String> {
     .collect();
     match found[..] {
         [part] => Ok(part),
+        [Part::Unit(g), Part::Plant(p)]
+            if (s.units.iter().enumerate())
+                .all(|(i, unit)| (unit.plant == s.plants[p].name) == (i == g)) =>
+        {
+            Ok(Part::Unit(g))
+        }
         [] => Err(format!("no unit, plant, tunnel or river is named {name}")),
         _ => Err(format!("{name} names more than one object")),
     }

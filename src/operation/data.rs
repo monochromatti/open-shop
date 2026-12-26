@@ -202,6 +202,68 @@ fn move_inward(limits: &mut Bounds, physical: Bounds, coarse: Bounds, fine: Boun
     }
 }
 
+/// Reject prescribed on and off states that contradict each other, so that the
+/// error names the unit or plant. The search decides the states left free.
+fn check_prescribed_states(
+    case: &ScheduleCase,
+    topology: &Topology,
+    units: &[Vec<MachineInterval>],
+    plants: &[Vec<PlantInterval>],
+) -> Result<(), Error> {
+    let system = &case.system;
+    let nt = case.intervals();
+    let conflict = |name: &str, rule: &str| {
+        Err(Error::Input(format!(
+            "{name}: prescribed states violate {rule}"
+        )))
+    };
+    // A group runs while any member runs, and stands still if all do.
+    let state = |group: &[usize], t: usize| {
+        let mut states = group.iter().map(|&g| units[g][t].forced);
+        if states.clone().any(|on| on == Some(true)) {
+            Some(true)
+        } else {
+            states.all(|on| on == Some(false)).then_some(false)
+        }
+    };
+    let row = |group: &[usize]| -> Option<Vec<bool>> { (0..nt).map(|t| state(group, t)).collect() };
+    let broken = |on: Option<Vec<bool>>, rules: &[super::CommitmentInequality]| {
+        on.is_some_and(|on| rules.iter().any(|rule| rule.residual(&on) > 0.))
+    };
+    for (g, unit) in system.units.iter().enumerate() {
+        if broken(row(&[g]), &topology.unit_commitment[g]) {
+            return conflict(&unit.name, "minimum operating times");
+        }
+    }
+    for (p, plant) in system.plants.iter().enumerate() {
+        let members = &topology.plant_units[p];
+        if broken(row(members), &topology.plant_commitment[p]) {
+            return conflict(&plant.name, "minimum operating times");
+        }
+        let opposite = |t: usize| {
+            let states = state(members, t).zip(plants[p][t].forced);
+            states.is_some_and(|(units, plant)| units != plant)
+        };
+        if (0..nt).any(opposite) {
+            return conflict(&plant.name, "the limits of the plant");
+        }
+    }
+    for (rule, groups) in system
+        .commitment_exclusions
+        .iter()
+        .zip(&topology.exclusions)
+    {
+        let running = |t: usize| {
+            let states = groups.iter().map(|group| state(group, t));
+            states.filter(|on| *on == Some(true)).count()
+        };
+        if (0..nt).any(|t| running(t) > 1) {
+            return conflict(&rule.name, "mode exclusion");
+        }
+    }
+    Ok(())
+}
+
 impl OperatingData {
     /// Limits for a new solve on coarser time steps, after the plan of the last
     /// one exceeded the `physical` limits on `fine` steps. Discharge and gate
@@ -404,16 +466,7 @@ impl OperatingData {
             let shutdown_cost = cost(&u.operation.shutdown_cost)?;
             let mut intervals: Vec<MachineInterval> = Vec::new();
             for t in 0..nt {
-                let mut output = own.at(grid[t], u.flow, u.power)?;
-                if let Some(fixed) = case.commitment.get(&u.name) {
-                    if output.forced.is_some_and(|on| on != fixed[t]) {
-                        return Err(Error::Input(format!(
-                            "{}: prescribed state conflicts with its limits",
-                            u.name
-                        )));
-                    }
-                    output.forced = Some(fixed[t]);
-                }
+                let output = own.at(grid[t], u.flow, u.power)?;
                 let stopping_power_min = if t == 0 {
                     own.power.range_before(grid[0]).min.max(u.power.min)
                 } else {
@@ -452,18 +505,6 @@ impl OperatingData {
             let mut intervals = Vec::new();
             for t in 0..nt {
                 let output = own.at(grid[t], flow, power)?;
-                let states: Option<Vec<bool>> = members
-                    .iter()
-                    .map(|&g| Some(case.commitment.get(&system.units[g].name)?[t]))
-                    .collect();
-                if let (Some(states), Some(on)) = (states, output.forced)
-                    && states.contains(&true) != on
-                {
-                    return Err(Error::Input(format!(
-                        "{}: prescribed states conflict with the limits of the plant",
-                        p.name
-                    )));
-                }
                 let [flow_change, power_change] = own.changes(grid, t, previous);
                 intervals.push(PlantInterval {
                     flow: output.flow,
@@ -477,6 +518,8 @@ impl OperatingData {
             }
             plants.push(intervals);
         }
+
+        check_prescribed_states(case, topology, &units, &plants)?;
 
         let mut reservoirs = Vec::new();
         for (r, reservoir) in system.reservoirs.iter().enumerate() {

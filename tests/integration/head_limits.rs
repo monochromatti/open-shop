@@ -1,5 +1,4 @@
 use openshop::*;
-use std::collections::BTreeMap;
 fn case() -> ScheduleCase {
     let mut unit = Unit::new(
         "Unit",
@@ -11,7 +10,7 @@ fn case() -> ScheduleCase {
     );
     unit.loss_factor = 0.01;
     ScheduleCase {
-        commitment: BTreeMap::from([("Unit".into(), vec![true])]),
+        limits: vec![crate::held("Unit", true)],
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![Reservoir {
@@ -77,7 +76,7 @@ fn startup_head_uses_the_actual_starting_surface_instead_of_the_interval_mean() 
         assert!(s.validation.feasible, "{:?}", s.validation);
         assert!(s.unit_flow[0][0] > 19.99);
         assert!(s.head[0][0] - s.head[1][0] < 120.);
-        c.limits[0].min = Some(120.1.into());
+        c.limits[1].min = Some(120.1.into());
         assert!(!solve(&c).validation.feasible);
     }
 }
@@ -98,7 +97,7 @@ fn a_head_limit_may_refer_to_other_levels_than_those_of_the_machine() {
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.unit_flow[0][0] > 19.99);
-    c.limits[0] = limit("Unknown");
+    c.limits[1] = limit("Unknown");
     assert!(SchedulingProblem::new(&c).is_err());
 }
 #[test]
@@ -136,7 +135,7 @@ fn minimum_efficiency_restricts_dispatch_instead_of_clipping_the_curve() {
 #[test]
 fn changing_gross_head_limits_control_commitment() {
     let mut c = case();
-    c.commitment.clear();
+    crate::free_units(&mut c);
     c.grid = vec![0., 1., 2.];
     c.prices = Series::on_grid(&c.grid, vec![100.; 2]);
     c.limits.push(
@@ -228,7 +227,7 @@ fn efficiency_bounds_exclude_nonphysical_extrapolated_points_without_rejecting_t
         })
         .unwrap();
     assert!(!invalid.validation.feasible);
-    c.limits[0] = plan(10.);
+    c.limits[1] = plan(10.);
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_power[0][0] - 15.696).abs() < 1e-4);

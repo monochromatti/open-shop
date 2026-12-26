@@ -647,7 +647,8 @@ The same in JSON:
 
 `Quantity::Flow { through, arriving, inflow }` sums flows of both kinds and adds a
 known `inflow`, for example at a gauge below several outlets. A limit names each
-object once, and either a plant or its units. If a unit and a plant share a name, neither can be named in a limit.
+object once, and either a plant or its units. Only one unit, plant, tunnel or river may
+have the name, except that a plant may share it with its only unit.
 
 ### Windows and measures
 
@@ -692,6 +693,18 @@ the mean can be slightly greater between these times.
 
 A limit whose bound is a [`Series`](#values-over-time) begins at its first time. If
 the bound changes within a window, its mean over the window counts.
+
+A known plan is a limit too. This one keeps a unit running until hour 6 and stopped
+from then on. `solve` optimizes the flows and all states that remain free:
+
+```rust
+use openshop::{Limit, Quantity, Series};
+
+fn plan() -> Limit {
+    Limit::new("Plan", Quantity::running("Unit 1"))
+        .equal(Series::steps(vec![0., 6.], vec![1., 0.]))
+}
+```
 
 `while_running(name)` applies a limit only while a unit or plant runs. A minimum
 without it forces the unit to run. `when_starting(unit)` applies to a head

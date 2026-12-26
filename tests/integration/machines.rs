@@ -1,5 +1,4 @@
 use openshop::*;
-use std::collections::BTreeMap;
 
 fn pumped_case() -> ScheduleCase {
     let reservoirs = vec![
@@ -53,10 +52,10 @@ fn pumped_case() -> ScheduleCase {
     pump.electrical_efficiency = 0.96.into();
     pump.operation.startup_cost = 10.0.into();
     ScheduleCase {
-        commitment: BTreeMap::from([
-            ("Turbine".into(), vec![false, false, true, true]),
-            ("Pump".into(), vec![true, true, false, false]),
-        ]),
+        limits: vec![
+            crate::held("Turbine", true).equal(Series::steps(vec![0., 2.], vec![0., 1.])),
+            crate::held("Pump", true).equal(Series::steps(vec![0., 2.], vec![1., 0.])),
+        ],
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs,
@@ -123,7 +122,7 @@ fn pumped_cycle_conserves_water_and_pays_for_electrical_input() {
 #[test]
 fn commitment_search_can_choose_pumping_then_generation() {
     let mut case = pumped_case();
-    case.commitment.clear();
+    crate::free_units(&mut case);
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve(&SolveOptions {
@@ -174,7 +173,8 @@ fn fixed_speed_pump_flow_follows_storage_and_shared_tailwater() {
     );
     case.grid = vec![0., 0.5, 1.25, 2.];
     case.prices = Series::on_grid(&case.grid, vec![-50., 20., -50.]);
-    case.commitment = BTreeMap::from([("Pump".into(), vec![true, false, true])]);
+    crate::free_units(&mut case);
+    crate::prescribe(&mut case, "Pump", vec![true, false, true]);
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve(&SolveOptions::default())
@@ -210,14 +210,17 @@ fn plant_caps_apply_to_parallel_units_and_share_the_outlet_level() {
     case.system.commitment_exclusions.clear();
     case.grid = vec![0., 1.];
     case.prices = Series::on_grid(&case.grid, vec![100.]);
-    case.commitment.clear();
+    crate::free_units(&mut case);
     let station = case.system.plants[0].name.clone();
-    case.limits = vec![
-        Limit::new("Station flow", Quantity::flow(&station)).max(25.),
-        Limit::new("Station power", Quantity::power(&station))
-            .always()
-            .max(55.),
-    ];
+    crate::set_limits(
+        &mut case,
+        vec![
+            Limit::new("Station flow", Quantity::flow(&station)).max(25.),
+            Limit::new("Station power", Quantity::power(&station))
+                .always()
+                .max(55.),
+        ],
+    );
     case.system.plants[0].outlet = Some(Passage::new(vec![Element::measured_loss(
         TableCurve::new(vec![0., 40.], vec![0., 4.]).unwrap(),
     )]));
@@ -260,7 +263,7 @@ fn plant_caps_apply_to_parallel_units_and_share_the_outlet_level() {
 #[test]
 fn invalid_modes_and_conflicting_prescribed_commitments_are_rejected() {
     let mut case = pumped_case();
-    case.commitment.insert("Turbine".into(), vec![true; 4]);
+    crate::prescribe(&mut case, "Turbine", vec![true; 4]);
     assert!(SchedulingProblem::new(&case).is_err());
 }
 
@@ -390,7 +393,8 @@ fn motor_curve_case(motor: TableCurve) -> ScheduleCase {
     );
     case.grid = vec![0., 0.5, 1.25, 2.];
     case.prices = Series::on_grid(&case.grid, vec![-50., 20., -50.]);
-    case.commitment = BTreeMap::from([("Pump".into(), vec![true, false, true])]);
+    crate::free_units(&mut case);
+    crate::prescribe(&mut case, "Pump", vec![true, false, true]);
     case
 }
 
@@ -476,7 +480,7 @@ fn pump_motor_tables_are_validated_and_work_with_generation_exclusion() {
 
     // Reversible pumped storage with a motor table on the pump.
     let mut case = pumped_case();
-    case.commitment.clear();
+    crate::free_units(&mut case);
     case.system.units[1].electrical_efficiency = TableCurve::new(vec![50., 65.], vec![0.95, 0.97])
         .unwrap()
         .into();
