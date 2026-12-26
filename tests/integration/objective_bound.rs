@@ -581,7 +581,6 @@ fn shallow_lake_case() -> ScheduleCase {
             },
         );
         unit.operation.startup_cost = 150.;
-        unit.operation.initial_on = false;
         unit
     };
     let mut case = ScheduleCase::new(
@@ -702,7 +701,6 @@ fn equal_units_case() -> ScheduleCase {
             Efficiency::constant(0.9),
         );
         unit.operation.startup_cost = 10.;
-        unit.operation.initial_on = false;
         unit
     };
     ScheduleCase::new(
@@ -813,7 +811,7 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
                 "kind": "quadratic", "peak": 0.9, "best_flow": 7.,
                 "flow_curvature": 0.0019, "best_head": 0., "head_curvature": 0.
             },
-            "operation": { "startup_cost": 73., "initial_on": true }
+            "operation": { "startup_cost": 73., "history": { "on": { "times": [-1., 0.], "values": [1.] } } }
         })
     };
     let case: ScheduleCase = serde_json::from_value(serde_json::json!({
@@ -860,7 +858,7 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
                 "kind": "quadratic", "peak": 0.92, "best_flow": 10.,
                 "flow_curvature": 0.00053, "best_head": 0., "head_curvature": 0.
             },
-            "operation": { "startup_cost": 90., "initial_on": false }
+            "operation": { "startup_cost": 90. }
         })
     };
     let case: ScheduleCase = serde_json::from_value(serde_json::json!({

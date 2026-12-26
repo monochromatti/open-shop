@@ -1,15 +1,8 @@
 use openshop::*;
-use std::collections::BTreeMap;
 
 fn case() -> ScheduleCase {
-    ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: vec![],
-        system: HydroSystem {
+    ScheduleCase::new(
+        HydroSystem {
             reservoirs: vec![Reservoir {
                 name: "Lake".into(),
                 storage: Bounds::new(1e6, 4e6),
@@ -38,11 +31,9 @@ fn case() -> ScheduleCase {
             )],
             ..Default::default()
         },
-        grid: vec![0., 1., 2.],
-        prices: vec![100., 100.],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
-    }
+        vec![0., 1., 2.],
+        vec![100., 100.],
+    )
 }
 fn series(
     object: Object,
@@ -121,8 +112,8 @@ fn changing_power_limits_are_enforced_in_nonlinear_dispatch() {
 fn ramp_rates_are_integrated_between_observation_midpoints() {
     let mut c = case();
     c.commitment.insert("Unit".into(), vec![true; 2]);
-    c.system.units[0].operation.initial_on = true;
-    c.system.units[0].operation.initial_flow = Some(5.);
+    c.system.units[0].operation.history = UnitHistory::running(0., 1.);
+    c.system.units[0].operation.history.flow = History::steps(vec![-1., 0.], vec![5.]);
     c.operations = vec![series(
         Object::Unit("Unit".into()),
         Attribute::FlowRampUp,
@@ -196,7 +187,7 @@ fn scheduled_gate_closure_disconnects_heads() {
         discharge_river: None,
         gate_positions: vec![],
         continuous_opening: None,
-        initial_opening: None,
+        opening_history: Default::default(),
         gate_adjustment_cost: 0.,
         passage: None,
     });
@@ -228,9 +219,7 @@ fn river_inflows_follow_their_original_release_intervals() {
         allocation: 1.,
         inflow: 0.,
         water_value: 0.,
-        history_grid: vec![],
-        history_release: vec![],
-        history_bernstein: vec![],
+        history: Default::default(),
     });
     c.operations = vec![
         series(
@@ -279,17 +268,15 @@ fn inconsistent_states_and_unrepresented_operating_changes_are_rejected() {
 }
 
 #[test]
-fn plant_power_and_flow_can_use_different_historical_intervals() {
+fn the_past_flow_and_power_of_a_plant_are_the_sums_over_its_units() {
     let mut c = case();
     c.commitment.insert("Unit".into(), vec![true; 2]);
     let unit = &mut c.system.units[0];
-    unit.operation.initial_on = true;
-    unit.operation.initial_flow = Some(5.);
-    unit.operation.initial_power = Some(5.);
-    unit.operation.initial_interval_hours = 0.5;
+    unit.operation.history = UnitHistory::running(0., 1.);
+    unit.operation.history.flow = History::steps(vec![-0.5, 0.], vec![5.]);
+    unit.operation.history.power = History::steps(vec![-2., 0.], vec![5.]);
+    c.previous_interval_hours = Some(2.);
     let plant = &mut c.system.plants[0];
-    plant.operation.initial_power = Some(5.);
-    plant.operation.initial_interval_hours = 2.;
     plant.operation.power_ramp.up = Some(2.);
     plant.operation.flow_ramp.up = Some(2.);
     let result = solve(&c);
@@ -303,8 +290,8 @@ fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
     let mut c = case();
     c.commitment.insert("Unit".into(), vec![false; 2]);
     let unit = &mut c.system.units[0];
-    unit.operation.initial_on = true;
-    unit.operation.initial_power = Some(5.);
+    unit.operation.history = UnitHistory::running(0., 1.);
+    unit.operation.history.power = History::steps(vec![-1., 0.], vec![5.]);
     unit.operation.power_ramp.down = Some(0.);
     c.operations = vec![series(
         Object::Unit("Unit".into()),

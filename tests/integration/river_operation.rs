@@ -1,10 +1,8 @@
 use openshop::*;
-use std::collections::BTreeMap;
 
 fn case(transport: RiverTransport) -> ScheduleCase {
-    ScheduleCase {
-        terminal_values: vec![],
-        system: HydroSystem {
+    ScheduleCase::new(
+        HydroSystem {
             reservoirs: vec![Reservoir {
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
@@ -32,9 +30,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 allocation: 1.,
                 inflow: 0.,
                 water_value: 0.,
-                history_grid: vec![-2., 0.],
-                history_release: vec![0.],
-                history_bernstein: vec![],
+                history: openshop::History::steps(vec![-2., 0.], vec![0.]),
                 gate: Bounds::new(0., 1.),
                 operation: RiverOperation {
                     minimum_arrival: 3.,
@@ -43,16 +39,9 @@ fn case(transport: RiverTransport) -> ScheduleCase {
             }],
             ..Default::default()
         },
-        grid: vec![0., 1., 2.],
-        prices: vec![0.; 2],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
-        operations: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-    }
+        vec![0., 1., 2.],
+        vec![0.; 2],
+    )
 }
 
 fn controls(opening: Vec<f64>) -> Controls {
@@ -106,7 +95,7 @@ fn instantaneous_arrivals_preserve_fixed_delay_jumps_and_distributed_waves() {
 #[test]
 fn pointwise_arrival_can_restart_inside_an_unused_average_window() {
     let mut c = case(RiverTransport::Fixed { delay: 0.5 });
-    c.system.rivers[0].history_release[0] = 4.;
+    c.system.rivers[0].history.values[0] = vec![4.];
     c.system.rivers[0].operation.arrival_window_grid = vec![0., 2.];
     let u = controls(vec![0.2, 0.2]);
     let averaged = SchedulingProblem::new(&c).unwrap();
@@ -210,7 +199,7 @@ fn optimized_pointwise_minima_include_history_and_flow_dependent_delay_blends() 
         },
     ] {
         let mut c = case(transport);
-        c.system.rivers[0].history_release = vec![3.];
+        c.system.rivers[0].history.values = vec![vec![3.]];
         c.system.rivers[0].operation.arrival_policy = ArrivalPolicy::Pointwise;
         let mut p = SchedulingProblem::new(&c).unwrap();
         let result = p
@@ -264,15 +253,18 @@ fn invalid_arrival_inputs_are_rejected_before_optimization() {
 
 #[test]
 fn release_ramps_use_unequal_interval_midpoints_and_the_declared_history_window() {
-    for explicit in [true, false] {
+    for full_hour in [true, false] {
         let mut c = case(RiverTransport::default());
         c.grid = vec![0., 1., 3.];
         let r = &mut c.system.rivers[0];
-        r.history_grid = vec![-0.5, 0.];
-        r.history_release = vec![10.];
+        // Half an hour is known, or the previous interval lasted that long.
+        r.history = if full_hour {
+            c.previous_interval_hours = Some(0.5);
+            History::steps(vec![-1., -0.5, 0.], vec![0., 10.])
+        } else {
+            History::steps(vec![-0.5, 0.], vec![10.])
+        };
         r.operation = RiverOperation {
-            initial_release: explicit.then_some(10.),
-            initial_interval_hours: 0.5,
             flow_ramp: RampRates {
                 up: Some(2.),
                 down: Some(4.),
@@ -296,11 +288,8 @@ fn release_ramps_use_unequal_interval_midpoints_and_the_declared_history_window(
 fn changing_river_ramp_rates_are_integrated_between_observation_midpoints() {
     let mut c = case(RiverTransport::default());
     c.grid = vec![0., 1., 3.];
-    c.system.rivers[0].operation = RiverOperation {
-        initial_release: Some(10.),
-        initial_interval_hours: 0.5,
-        ..Default::default()
-    };
+    c.system.rivers[0].operation = Default::default();
+    c.system.rivers[0].history = History::steps(vec![-0.5, 0.], vec![10.]);
     c.operations.push(OperationalSeries {
         object: Object::River("Reach".into()),
         attribute: Attribute::FlowRampDown,
@@ -320,10 +309,11 @@ fn river_change_cost_is_total_variation_without_duration_weights() {
         let mut c = case(RiverTransport::default());
         c.grid = vec![0., 0.5, 2.];
         let r = &mut c.system.rivers[0];
-        r.history_grid.clear();
-        r.history_release.clear();
+        r.history = match history {
+            true => History::steps(vec![-1., 0.], vec![5.]),
+            false => History::default(),
+        };
         r.operation = RiverOperation {
-            initial_release: history.then_some(5.),
             flow_change_cost: 2.,
             ..Default::default()
         };
@@ -348,8 +338,8 @@ fn river_change_cost_is_total_variation_without_duration_weights() {
 fn high_variation_cost_makes_steady_release_preferable_to_depleting_it() {
     let mut c = case(RiverTransport::default());
     c.system.reservoirs[0].water_value = 0.0001;
+    c.system.rivers[0].history = History::steps(vec![-1., 0.], vec![8.]);
     c.system.rivers[0].operation = RiverOperation {
-        initial_release: Some(8.),
         flow_change_cost: 10.,
         ..Default::default()
     };
@@ -382,13 +372,22 @@ fn high_variation_cost_makes_steady_release_preferable_to_depleting_it() {
 #[test]
 fn invalid_release_history_and_ramp_data_return_input_errors() {
     let mut c = case(RiverTransport::default());
-    c.system.rivers[0].history_grid.clear();
+    for history in [
+        History {
+            times: vec![],
+            values: vec![vec![0.]],
+        },
+        History::steps(vec![-1., -0.5], vec![1.]),
+        History::steps(vec![-1., 0.], vec![-1.]),
+        History::line(vec![-1., 0.], &[2., -1.]),
+    ] {
+        c.system.rivers[0].history = history;
+        assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+    }
+    let mut c = case(RiverTransport::default());
+    c.previous_interval_hours = Some(0.);
     assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
     for op in [
-        RiverOperation {
-            initial_interval_hours: 0.,
-            ..Default::default()
-        },
         RiverOperation {
             flow_ramp: RampRates {
                 down: Some(-1.),
@@ -398,10 +397,6 @@ fn invalid_release_history_and_ramp_data_return_input_errors() {
         },
         RiverOperation {
             flow_change_cost: -1.,
-            ..Default::default()
-        },
-        RiverOperation {
-            initial_release: Some(-1.),
             ..Default::default()
         },
     ] {
@@ -514,8 +509,8 @@ fn natural_inflow_cannot_be_erased_by_an_off_river_state() {
 fn river_startup_cost_can_make_remaining_open_optimal() {
     let mut c = case(RiverTransport::default());
     c.system.reservoirs[0].water_value = 0.0001;
+    c.system.rivers[0].history = History::steps(vec![-1., 0.], vec![4.]);
     c.system.rivers[0].operation = RiverOperation {
-        initial_release: Some(4.),
         minimum_on_flow: Some(4.),
         startup_cost: 10.,
         ..Default::default()
@@ -550,11 +545,6 @@ fn river_flow_commitment_requires_a_separated_domain_and_known_initial_state() {
             ..Default::default()
         },
         RiverOperation {
-            minimum_on_flow: Some(4.),
-            initial_release: Some(2.),
-            ..Default::default()
-        },
-        RiverOperation {
             startup_cost: 1.,
             ..Default::default()
         },
@@ -565,8 +555,9 @@ fn river_flow_commitment_requires_a_separated_domain_and_known_initial_state() {
     }
     let mut c = case(RiverTransport::default());
     c.system.rivers[0].operation.minimum_on_flow = Some(4.);
-    c.system.rivers[0].history_grid.clear();
-    c.system.rivers[0].history_release.clear();
+    c.system.rivers[0].history = History::steps(vec![-1., 0.], vec![2.]);
+    assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+    c.system.rivers[0].history = History::default();
     assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
 }
 
@@ -608,7 +599,7 @@ fn release_penalty_settings_follow_series_boundaries_and_replay_cost() {
 #[test]
 fn release_history_reconstructs_arrival_jumps_inside_a_control_interval() {
     let mut c = case(RiverTransport::Fixed { delay: 0.25 });
-    c.system.rivers[0].history_release[0] = 4.;
+    c.system.rivers[0].history.values[0] = vec![4.];
     c.system.rivers[0].operation.minimum_arrival = 0.;
     let p = SchedulingProblem::new(&c).unwrap();
     let schedule = p.reconstruct(&controls(vec![0.25, 0.5])).unwrap();
@@ -647,7 +638,7 @@ fn refining_decisions_preserves_existing_arrival_windows() {
     let mut c = case(RiverTransport::Fixed { delay: 0.5 });
     c.prices = vec![100., 25.];
     c.inflows.insert("Lake".into(), vec![1., 3.]);
-    c.system.rivers[0].history_release[0] = 4.;
+    c.system.rivers[0].history.values[0] = vec![4.];
     let exact = SchedulingProblem::new(&c)
         .unwrap()
         .reconstruct(&controls(vec![0.2, 0.2]))

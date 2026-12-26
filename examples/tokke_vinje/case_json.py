@@ -45,6 +45,9 @@ def schedule_case(case):
             dict(x=table["discharge"], y=[row[j] for row in table["efficiency"]])
             for j in range(len(table["heads"]))
         ]
+        # The unit was in its first state for `initial_age` hours.
+        start, age = grid[0], unit["initial_age"]
+        on = dict(times=[start - age, start], values=[unit["initial_on"]])
         units.append(dict(
             name=unit["name"], plant=unit["plant"],
             flow=bounds(unit["qmin"], unit["qmax"]),
@@ -58,7 +61,7 @@ def schedule_case(case):
             minimum_efficiency=unit["min_efficiency"],
             generator_efficiency_curve=unit["generator_efficiency_curve"],
             operation=dict(
-                initial_on=bool(unit["initial_on"]), initial_duration=unit["initial_age"],
+                history=dict(on=on),
                 minimum_up_time=unit["minup"], minimum_down_time=unit["mindown"],
                 startup_cost=unit["startup"], shutdown_cost=unit["shutdown"],
             ),

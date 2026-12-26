@@ -1,25 +1,7 @@
 //! Continue a scheduling horizon from independently reconstructed history.
 
 use crate::numerics::accuracy::PHYSICAL;
-use crate::{Error, PreparedProblem, Schedule, ScheduleCase, SoftTarget, StorageHistory};
-
-/// Execute the prefix of an on/off schedule and return its state and elapsed time.
-fn state_at(
-    grid: &[f64],
-    mut on: bool,
-    age: f64,
-    states: impl Iterator<Item = bool>,
-    time: f64,
-) -> (bool, f64) {
-    let mut since = grid[0] - age;
-    for (&edge, state) in grid.iter().zip(states) {
-        if state != on {
-            since = edge;
-            on = state;
-        }
-    }
-    (on, time - since)
-}
+use crate::{Error, History, PreparedProblem, Schedule, ScheduleCase, SoftTarget};
 
 impl PreparedProblem<'_> {
     /// Continue from an interior operating boundary, using the supplied controls
@@ -70,8 +52,9 @@ impl PreparedProblem<'_> {
         }
         let mesh = &problem.mesh;
         let previous = edge - 1;
-        let duration = mesh.duration[previous];
+        let executed = || original.grid[..=edge].windows(2);
         let mut next = original.clone();
+        next.previous_interval_hours = Some(mesh.duration[previous]);
         next.grid.drain(..edge);
         next.prices.drain(..edge);
         for row in next.inflows.values_mut() {
@@ -87,7 +70,7 @@ impl PreparedProblem<'_> {
         let columns = problem.routing.physical_columns(&physical);
         let storage_paths = if problem.routing.has_dispersion
             || next.system.reservoirs.iter().any(|r| {
-                r.operation.history.is_some()
+                !r.operation.history.is_empty()
                     || r.operation
                         .level_windows
                         .iter()
@@ -129,29 +112,27 @@ impl PreparedProblem<'_> {
             reservoir.initial_storage = bounded;
             let windows = &mut reservoir.operation.level_windows;
             windows.retain(|w| w.end_time > time);
-            if windows.iter().any(|w| w.start_time < time) || reservoir.operation.history.is_some()
-            {
-                let history = reservoir
-                    .operation
-                    .history
-                    .get_or_insert_with(|| StorageHistory {
-                        times: vec![mesh.grid[0]],
-                        storage: vec![physical.storage[r][0]],
-                    });
+            let history = &mut reservoir.operation.history;
+            if windows.iter().any(|w| w.start_time < time) || !history.is_empty() {
+                let known = history.last().unwrap_or(physical.storage[r][0]);
+                let (mut times, mut storage) = (vec![original.grid[0]], vec![known]);
                 for &(end, volume) in &storage_paths.as_ref().unwrap()[r].vertices {
                     if end > time {
                         break;
                     }
-                    if end <= *history.times.last().unwrap() {
-                        continue;
+                    if end > *times.last().unwrap() {
+                        times.push(end);
+                        storage.push(if end == time {
+                            reservoir.initial_storage
+                        } else {
+                            volume
+                        });
                     }
-                    history.times.push(end);
-                    history.storage.push(if end == time {
-                        reservoir.initial_storage
-                    } else {
-                        volume
-                    });
                 }
+                let path = History::line(times, &storage);
+                let first = usize::from(!history.is_empty());
+                history.times.extend_from_slice(&path.times[first..]);
+                history.values.extend(path.values);
             }
         }
 
@@ -173,79 +154,30 @@ impl PreparedProblem<'_> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         for (g, unit) in next.system.units.iter_mut().enumerate() {
-            let op = &mut unit.operation;
-            (op.initial_on, op.initial_duration) = state_at(
-                &original.grid,
-                op.initial_on,
-                op.initial_duration,
-                controls.commitment[g][..edge].iter().copied(),
-                time,
-            );
-            op.initial_flow = Some(unit_flow[g][previous]);
-            op.initial_power = Some(unit_power[g][previous]);
-            op.initial_interval_hours = duration;
-        }
-        for (p, plant) in next.system.plants.iter_mut().enumerate() {
-            let members = &self.data.topology.plant_units[p];
-            let prior = plant.operation.resolve(
-                &members
-                    .iter()
-                    .map(|&g| &original.system.units[g])
-                    .collect::<Vec<_>>(),
-                &plant.name,
-            )?;
-            let states = (0..edge).map(|t| members.iter().any(|&g| controls.commitment[g][t]));
-            let (_, age) = state_at(
-                &original.grid,
-                prior.initial_on,
-                prior.initial_duration,
-                states,
-                time,
-            );
-            plant.operation.initial_duration = Some(age);
-            plant.operation.initial_flow =
-                Some(members.iter().map(|&g| unit_flow[g][previous]).sum());
-            plant.operation.initial_power =
-                Some(members.iter().map(|&g| unit_power[g][previous]).sum());
-            plant.operation.initial_interval_hours = duration;
-        }
-
-        for (e, tunnel) in next.system.tunnels.iter_mut().enumerate() {
-            tunnel.initial_opening = Some(controls.tunnel_opening[e][previous]);
-        }
-        for rule in &mut next.system.tunnel_interlocks {
-            for wait in &mut rule.closures {
-                let mut until = original.grid[0] + wait.initial_remaining;
-                for name in &wait.tunnels {
-                    let e = original
-                        .system
-                        .tunnels
-                        .iter()
-                        .position(|t| &t.name == name)
-                        .unwrap();
-                    let tunnel = &original.system.tunnels[e];
-                    let mut open = tunnel.initial_opening.unwrap_or(tunnel.opening) > 0.;
-                    for (&edge, &opening) in original
-                        .grid
-                        .iter()
-                        .zip(&controls.tunnel_opening[e][..previous + 1])
-                    {
-                        if open && opening == 0. {
-                            until = until.max(edge + wait.hours);
-                        }
-                        open = opening > 0.;
-                    }
-                }
-                wait.initial_remaining = (until - time).clamp(0., wait.hours);
+            let history = &mut unit.operation.history;
+            if history.on.is_empty() {
+                history.on = history.states().steps_of_state();
+            }
+            for (t, w) in executed().enumerate() {
+                let on = f64::from(controls.commitment[g][t]);
+                history.on.hold(w[0], w[1], on);
+                history.flow.hold(w[0], w[1], unit_flow[g][t]);
+                history.power.hold(w[0], w[1], unit_power[g][t]);
             }
         }
 
-        let releases = physical
-            .river_release
-            .iter()
-            .enumerate()
-            .map(|(e, row)| problem.layout.river_arrival(e).mean_row(row, 0.))
-            .collect::<Result<Vec<_>, _>>()?;
+        for (e, tunnel) in next.system.tunnels.iter_mut().enumerate() {
+            if tunnel.opening_history.is_empty() {
+                let before = original.grid[0] - original.previous_hours();
+                let opening = tunnel.opening;
+                tunnel
+                    .opening_history
+                    .hold(before, original.grid[0], opening);
+            }
+            for (w, &opening) in executed().zip(&controls.tunnel_opening[e]) {
+                tunnel.opening_history.hold(w[0], w[1], opening);
+            }
+        }
         for (r, river) in next.system.rivers.iter_mut().enumerate() {
             let op = &mut river.operation;
             if matches!(op.arrival_policy, crate::ArrivalPolicy::Pointwise) {
@@ -263,8 +195,6 @@ impl PreparedProblem<'_> {
                     })?;
                 op.arrival_window_grid.drain(..edge);
             }
-            op.initial_release = Some(releases[r][previous]);
-            op.initial_interval_hours = duration;
             problem
                 .routing
                 .record_release_history(r, time, &columns, river)?;
@@ -275,16 +205,14 @@ impl PreparedProblem<'_> {
                 rule.initial_volume = physical.observed_volume[i][edge];
             }
             rule.volume_windows.retain(|w| w.end_time > time);
-            if !rule.history_grid.is_empty()
+            if !rule.history.is_empty()
                 || !rule.volume_windows.is_empty()
                 || !rule.rolling_ramps.is_empty()
                 || !rule.period_ramps.is_empty()
             {
-                let first = usize::from(!rule.history_grid.is_empty());
-                rule.history_grid
-                    .extend_from_slice(&original.grid[first..=edge]);
-                rule.history_flow
-                    .extend_from_slice(&physical.observed_flow[i][..edge]);
+                for (w, &flow) in executed().zip(&physical.observed_flow[i]) {
+                    rule.history.hold(w[0], w[1], flow);
+                }
             }
         }
         for rule in &next.soft_constraints {

@@ -52,7 +52,7 @@ pub(crate) fn constrain(
                 constraint!(m, flow[g][t] / scale_q == q / scale_q);
             }
             let prior_q = if t == 0 {
-                u.operation.previous_flow().map(|q| zero + q)
+                operating.unit_previous[g].flow.map(|q| zero + q.mean)
             } else {
                 Some(flow[g][t - 1])
             };
@@ -66,7 +66,7 @@ pub(crate) fn constrain(
                 }
             }
             let prior_p = if t == 0 {
-                u.operation.previous_power().map(|p| zero + p)
+                operating.unit_previous[g].power.map(|p| zero + p.mean)
             } else {
                 Some(power[g][t - 1])
             };
@@ -143,7 +143,7 @@ pub(crate) fn constrain(
             }
 
             let prior_q = if t == 0 {
-                operating.plant_initial_flow[i].map(|q| zero + q)
+                operating.plant_previous[i].flow.map(|q| zero + q.mean)
             } else {
                 Some(total_q[t - 1])
             };
@@ -157,7 +157,7 @@ pub(crate) fn constrain(
                 }
             }
             let prior_p = if t == 0 {
-                operating.plant_initial_power[i].map(|v| zero + v)
+                operating.plant_previous[i].power.map(|v| zero + v.mean)
             } else {
                 Some(total_p[t - 1])
             };
@@ -166,7 +166,7 @@ pub(crate) fn constrain(
             // nonnegative allowance for starting or stopping units.
             if let Some(prior) = prior_p {
                 let previous_max = if t == 0 {
-                    operating.plant_initial_power[i].unwrap()
+                    operating.plant_previous[i].power.unwrap().mean
                 } else {
                     operating.plants[i][t - 1].power.max
                 };

@@ -39,23 +39,15 @@ fn lake(name: &str, elevation: f64, slope: f64) -> Reservoir {
     }
 }
 fn case(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> ScheduleCase {
-    ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: vec![],
-        system: HydroSystem {
+    ScheduleCase::new(
+        HydroSystem {
             reservoirs: vec![a, b],
             tunnels: vec![Tunnel::with_passage("Link", "A", "B", 60., passage)],
             ..Default::default()
         },
-        grid: (0..=hours).map(|t| t as f64).collect(),
-        prices: vec![0.; hours],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
-    }
+        (0..=hours).map(|t| t as f64).collect(),
+        vec![0.; hours],
+    )
 }
 /// Permit any gate position, and reconstruct the given ones.
 fn replay(c: &mut ScheduleCase, openings: &[f64]) -> Schedule {
@@ -924,9 +916,7 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
         inflow: 0.,
         water_value: 0.,
         gate: Bounds::new(0., 1.),
-        history_grid: vec![],
-        history_release: vec![],
-        history_bernstein: vec![],
+        history: Default::default(),
     });
     let s = replay(&mut c, &[1.; 3]);
     s.tunnel_flow[0].iter().for_each(|&q| close(q, 2., 1e-5));

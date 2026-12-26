@@ -32,10 +32,6 @@ pub struct RiverOperation {
     pub arrival_window_grid: Vec<f64>,
     /// Changes in upstream interval-average discharge, (m³/s)/hour.
     pub flow_ramp: crate::RampRates,
-    /// Previous upstream interval-average release, m³/s. If omitted, use the
-    /// last historical release and its duration; absent history skips this ramp.
-    pub initial_release: Option<f64>,
-    pub initial_interval_hours: f64,
     /// Currency per m³/s of absolute change, charged once per control change.
     pub flow_change_cost: f64,
     /// Usage cost of the released water, currency per (m³/s)·hour (SHOP
@@ -55,8 +51,6 @@ impl Default for RiverOperation {
             arrival_policy: Default::default(),
             arrival_window_grid: vec![],
             flow_ramp: Default::default(),
-            initial_release: None,
-            initial_interval_hours: 1.,
             flow_change_cost: 0.,
             flow_cost: 0.,
             minimum_on_flow: None,
@@ -74,26 +68,12 @@ impl crate::River {
             .minimum_on_flow
             .is_some_and(|q| flow >= q / 2.)
     }
-    pub(crate) fn previous_release(&self) -> Option<(f64, f64)> {
-        self.operation
-            .initial_release
-            .map(|q| (q, self.operation.initial_interval_hours))
-            .or_else(|| {
-                self.history_release
-                    .last()
-                    .zip(self.history_grid.windows(2).last())
-                    .map(|(&q, w)| (q, w[1] - w[0]))
-            })
-    }
 }
 
 impl RiverOperation {
     pub(crate) fn validate(&self, grid: &[f64]) -> Result<(), Error> {
         if !self.minimum_arrival.is_finite()
             || self.minimum_arrival < 0.
-            || !self.initial_interval_hours.is_finite()
-            || self.initial_interval_hours <= 0.
-            || self.initial_release.is_some_and(|q| !q.is_finite())
             || !self.flow_change_cost.is_finite()
             || self.flow_change_cost < 0.
             || !self.flow_cost.is_finite()

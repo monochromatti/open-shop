@@ -386,7 +386,7 @@ fn objective_components(
         }
     }
     for (r, river) in case.system.rivers.iter().enumerate() {
-        let mut prior = river.previous_release().map(|(q, _)| q);
+        let mut prior = operating.river_previous[r].map(|p| p.mean);
         for (t, &release) in values.river_release[r].iter().enumerate() {
             result.river_usage_cost +=
                 operating.river_flow_cost[r][t] * release * (case.grid[t + 1] - case.grid[t]);
@@ -677,7 +677,7 @@ fn validate(
         for t in 0..case.prices.len() {
             let limits = &operating.units[i][t];
             let previous_q = if t == 0 {
-                u.operation.previous_flow()
+                operating.unit_previous[i].flow.map(|p| p.mean)
             } else {
                 Some(values.unit_flow[i][t - 1])
             };
@@ -690,7 +690,7 @@ fn validate(
                 ));
             }
             let previous_p = if t == 0 {
-                u.operation.previous_power()
+                operating.unit_previous[i].power.map(|p| p.mean)
             } else {
                 Some(values.unit_power[i][t - 1])
             };
@@ -861,7 +861,7 @@ fn validate(
                 p_scale,
             ));
             let prior_q = if t == 0 {
-                operating.plant_initial_flow[i]
+                operating.plant_previous[i].flow.map(|p| p.mean)
             } else {
                 Some(values.plant_flow[i][t - 1])
             };
@@ -875,7 +875,7 @@ fn validate(
                 ));
             }
             let prior_p = if t == 0 {
-                operating.plant_initial_power[i]
+                operating.plant_previous[i].power.map(|p| p.mean)
             } else {
                 Some(values.plant_power[i][t - 1])
             };
@@ -1167,9 +1167,8 @@ mod tests {
                 curvature: 1e-12,
             },
         };
-        let case = ScheduleCase {
-            terminal_values: vec![],
-            system: HydroSystem {
+        let case = ScheduleCase::new(
+            HydroSystem {
                 reservoirs: vec![reservoir("Upper", 100.), reservoir("Lower", 20.)],
                 plants: vec![Plant::new("Station", "Upper", "Lower")],
                 units: vec![Unit::new(
@@ -1182,16 +1181,9 @@ mod tests {
                 )],
                 ..Default::default()
             },
-            grid: vec![0., 1., 2.],
-            prices: vec![20., 100.],
-            inflows: Default::default(),
-            commitment: Default::default(),
-            operations: vec![],
-            soft_constraints: vec![],
-            reserve_groups: vec![],
-            flow_requirements: vec![],
-            transport_substeps: 1,
-        };
+            vec![0., 1., 2.],
+            vec![20., 100.],
+        );
         let problem = PreparedProblem::new(&case).unwrap();
         let controls = Controls {
             head_guess: None,
@@ -1259,61 +1251,54 @@ mod tests {
     #[test]
     fn conserved_flux_value_matches_terminal_storage_and_historical_river_inventory() {
         let case = ScheduleCase {
-            terminal_values: vec![],
-            system: HydroSystem {
-                reservoirs: vec![Reservoir {
-                    name: "Lake".into(),
-                    storage: Bounds::new(0., 1e6),
-                    initial_storage: 5e5,
-                    level: StorageCurve::Polynomial {
-                        reference_volume: 0.,
-                        elevation: 100.,
-                        slope: 0.,
-                        curvature: 0.,
-                    },
-                    water_value: 0.002,
-                    operation: Default::default(),
-                }],
-                boundaries: vec![Boundary {
-                    name: "Sea".into(),
-                    head: 20.,
-                }],
-                plants: vec![Plant::new("Station", "Lake", "Sea")],
-                units: vec![Unit::new(
-                    "Unit",
-                    "Station",
-                    Bounds::new(0., 30.),
-                    Bounds::new(0., 100.),
-                    Bounds::new(0., 200.),
-                    Efficiency::constant(0.9),
-                )],
-                rivers: vec![River {
-                    passage: None,
-                    operation: Default::default(),
-                    name: "Reach".into(),
-                    source: "Lake".into(),
-                    target: "Sea".into(),
-                    capacity: 20.,
-                    transport: RiverTransport::Fixed { delay: 0.5 },
-                    allocation: 1.,
-                    inflow: 2.,
-                    water_value: 0.003,
-                    history_grid: vec![-1., 0.],
-                    history_release: vec![6.],
-                    history_bernstein: vec![],
-                    gate: Bounds::new(0., 1.),
-                }],
-                ..Default::default()
-            },
-            grid: vec![0., 1., 1.5],
-            prices: vec![100.; 2],
             inflows: BTreeMap::from([("Lake".into(), vec![3.; 2])]),
-            commitment: Default::default(),
-            operations: vec![],
-            soft_constraints: vec![],
-            reserve_groups: vec![],
-            flow_requirements: vec![],
-            transport_substeps: 1,
+            ..ScheduleCase::new(
+                HydroSystem {
+                    reservoirs: vec![Reservoir {
+                        name: "Lake".into(),
+                        storage: Bounds::new(0., 1e6),
+                        initial_storage: 5e5,
+                        level: StorageCurve::Polynomial {
+                            reference_volume: 0.,
+                            elevation: 100.,
+                            slope: 0.,
+                            curvature: 0.,
+                        },
+                        water_value: 0.002,
+                        operation: Default::default(),
+                    }],
+                    boundaries: vec![Boundary {
+                        name: "Sea".into(),
+                        head: 20.,
+                    }],
+                    plants: vec![Plant::new("Station", "Lake", "Sea")],
+                    units: vec![Unit::new(
+                        "Unit",
+                        "Station",
+                        Bounds::new(0., 30.),
+                        Bounds::new(0., 100.),
+                        Bounds::new(0., 200.),
+                        Efficiency::constant(0.9),
+                    )],
+                    rivers: vec![River {
+                        passage: None,
+                        operation: Default::default(),
+                        name: "Reach".into(),
+                        source: "Lake".into(),
+                        target: "Sea".into(),
+                        capacity: 20.,
+                        transport: RiverTransport::Fixed { delay: 0.5 },
+                        allocation: 1.,
+                        inflow: 2.,
+                        water_value: 0.003,
+                        history: crate::History::steps(vec![-1., 0.], vec![6.]),
+                        gate: Bounds::new(0., 1.),
+                    }],
+                    ..Default::default()
+                },
+                vec![0., 1., 1.5],
+                vec![100.; 2],
+            )
         };
         let problem = PreparedProblem::new(&case).unwrap();
         let physical = problem

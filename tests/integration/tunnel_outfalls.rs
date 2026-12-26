@@ -1,5 +1,4 @@
 use openshop::*;
-use std::collections::BTreeMap;
 fn lake(name: &str, head: f64, volume: f64) -> Reservoir {
     Reservoir {
         name: name.into(),
@@ -18,14 +17,8 @@ fn lake(name: &str, head: f64, volume: f64) -> Reservoir {
 fn case(transport: RiverTransport) -> ScheduleCase {
     let mut tunnel = Tunnel::new("Outlet", "Upper", "Tail", 10., 5.);
     tunnel.discharge_river = Some("Reach".into());
-    ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: vec![],
-        system: HydroSystem {
+    ScheduleCase::new(
+        HydroSystem {
             reservoirs: vec![lake("Upper", 100., 5e5), lake("Lower", 50., 1e5)],
             boundaries: vec![Boundary {
                 name: "Tail".into(),
@@ -44,17 +37,13 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 inflow: 0.,
                 water_value: 0.,
                 gate: Bounds::new(0., 1.),
-                history_grid: vec![],
-                history_release: vec![],
-                history_bernstein: vec![],
+                history: Default::default(),
             }],
             ..Default::default()
         },
-        grid: vec![0., 1., 3.],
-        prices: vec![100.; 2],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
-    }
+        vec![0., 1., 3.],
+        vec![100.; 2],
+    )
 }
 fn solve(c: &ScheduleCase) -> Schedule {
     SchedulingProblem::new(c)
@@ -173,8 +162,7 @@ fn restarting_preserves_delayed_arrivals_and_counted_observation_water() {
         },
     ] {
         let mut original = case(transport);
-        original.system.rivers[0].history_grid = vec![-1., -0.5];
-        original.system.rivers[0].history_release = vec![2.];
+        original.system.rivers[0].history = History::steps(vec![-1., -0.5, 0.], vec![2., 0.]);
         original.system.reservoirs[1]
             .operation
             .level_windows

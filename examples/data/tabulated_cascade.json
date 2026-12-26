@@ -87,7 +87,7 @@
           "options": {"interpolation": "pchip"}
         },
         "loss_factor": 0.002,
-        "operation": {"startup_cost": 100.0, "initial_on": true, "power_ramp": {"up": 50, "down": 50}},
+        "operation": {"startup_cost": 100.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}, "power_ramp": {"up": 50, "down": 50}},
         "plant": "A"
       },
       {
@@ -109,7 +109,7 @@
           "flow": [{"min": 5.0, "max": 14.25}, {"min": 5.0, "max": 14.625}, {"min": 5.0, "max": 15.0}],
           "options": {"interpolation": "pchip"}
         },
-        "operation": {"startup_cost": 60.0, "initial_on": true, "power_ramp": {"up": 50, "down": 50}},
+        "operation": {"startup_cost": 60.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}, "power_ramp": {"up": 50, "down": 50}},
         "plant": "B"
       },
       {
@@ -134,7 +134,7 @@
           "flow": [{"min": 5.0, "max": 42.75}, {"min": 5.0, "max": 43.875}, {"min": 5.0, "max": 45.0}],
           "options": {"interpolation": "pchip"}
         },
-        "operation": {"startup_cost": 80.0, "initial_on": true, "power_ramp": {"up": 50, "down": 50}},
+        "operation": {"startup_cost": 80.0, "history": {"on": {"times": [-1.0, 0.0], "values": [1]}}, "power_ramp": {"up": 50, "down": 50}},
         "plant": "Lower"
       }
     ],
@@ -145,8 +145,7 @@
         "target": "Merge",
         "capacity": 35.0,
         "transport": {"kind":"fixed", "delay":0.25},
-        "history_grid": [-4.0, 0.0],
-        "history_release": [10.0]
+        "history": {"times": [-4.0, 0.0], "values": [10.0]}
       },
       {
         "name": "River B",
@@ -154,8 +153,7 @@
         "target": "Merge",
         "capacity": 20.0,
         "transport": {"kind":"fixed", "delay":0.75},
-        "history_grid": [-4.0, 0.0],
-        "history_release": [5.0]
+        "history": {"times": [-4.0, 0.0], "values": [5.0]}
       },
       {
         "name": "Combined",
@@ -163,8 +161,7 @@
         "target": "Fork",
         "capacity": 50.0,
         "transport": {"kind":"fixed", "delay":0.25},
-        "history_grid": [-4.0, 0.0],
-        "history_release": [15.0]
+        "history": {"times": [-4.0, 0.0], "values": [15.0]}
       },
       {
         "name": "Left",
@@ -173,8 +170,7 @@
         "capacity": 30.0,
         "transport": {"kind":"fixed", "delay":0.5},
         "allocation": 0.6,
-        "history_grid": [-4.0, 0.0],
-        "history_release": [9.0],
+        "history": {"times": [-4.0, 0.0], "values": [9.0]},
         "water_value": 0.002
       },
       {
@@ -184,8 +180,7 @@
         "capacity": 20.0,
         "transport": {"kind":"fixed", "delay":1.25},
         "allocation": 0.4,
-        "history_grid": [-4.0, 0.0],
-        "history_release": [6.0],
+        "history": {"times": [-4.0, 0.0], "values": [6.0]},
         "water_value": 0.002
       }
     ],

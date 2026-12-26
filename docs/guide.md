@@ -434,8 +434,7 @@ discharge and negative hydraulic work.
 
 A `Plant::new(name, source, target)` groups units with common hydraulic
 endpoints. Flow/power bounds, ramps and minimum operating times apply to the
-aggregate; the plant is on if any member is on. Supply aggregate history when
-members' historical intervals differ.
+aggregate; the plant is on if any member is on.
 
 The machines of a plant discharge into its target. If the water first passes
 something on its way there, give the plant an `outlet`: a [passage](#passages)
@@ -494,19 +493,51 @@ then satisfies `P η_motor(P) = 0.00981 Q H / η_pump`.
 
 ## Unit and plant operation
 
-`UnitOperation` defaults to initially stopped, with no minimum operating
-times or ramps and zero transition costs. Set `minimum_up_time`,
-`minimum_down_time` and `initial_duration` in hours. An obligation may extend
+`UnitOperation` defaults to a unit that has just been stopped, with no minimum operating
+times or ramps and zero transition costs. Set `minimum_up_time`
+and `minimum_down_time` in hours. An obligation may extend
 beyond the horizon; it is not necessary to finish every run before the end.
 
 `flow_ramp.up/down` and `power_ramp.up/down` constrain changes in interval
 means per hour, using the interval-midpoint spacing. Power ramps allow an
 additional change of minimum power at startup or shutdown. Discharge ramps
-have no such allowance. `initial_flow`, `initial_power` and
-`initial_interval_hours` specify the history; without an observation the first
-comparison has no historical reference. Stopped-unit observations must be
-zero. Historical values may exceed new operating limits. Plant restrictions
-apply to the aggregate. Transition costs charge each start/stop once.
+have no such allowance. Plant restrictions apply to the aggregate. Transition
+costs charge each start/stop once.
+
+## Before the start
+
+A `History` gives the course of a quantity before the start of the horizon, on
+consecutive intervals in the absolute hours of the operating grid. It ends at
+the start. An empty history knows nothing.
+
+```json
+"history": {"times": [-6, -1, 0], "values": [8, [8, 6]]}
+```
+
+Here a flow was 8 m³/s for five hours and then fell to 6 m³/s along a straight
+line. In general, the numbers for an interval are the coefficients of a
+polynomial in the Bernstein basis, which is how a restart records dispersed
+river flow. In Rust, use `History::steps(times, values)` for constant values and
+`History::line(times, &values)` for values joined by straight lines.
+
+| Field | Quantity | Used for |
+| --- | --- | --- |
+| `unit.operation.history.on` | 1 running, 0 stopped | minimum times, start costs |
+| `unit.operation.history.flow`, `.power` | m³/s, MW | the first ramp |
+| `river.history` | release, m³/s | water on its way, the first ramp |
+| `reservoir.operation.history` | storage, m³ | level windows |
+| `tunnel.opening_history` | gate opening | closure waits, adjustment cost |
+| `flow_requirement.history` | observed flow, m³/s | windows that began earlier |
+
+The past of a plant is the sum over its units; it ran while any unit ran.
+Without a history of `on`, a unit ran while it passed water. The past may
+violate new operating limits.
+
+Limits on changes compare the first interval with the mean over the interval
+before the start. That interval is as long as the first one, unless
+`ScheduleCase::previous_interval_hours` states its length. If less is known, the
+known part counts. If nothing is known, the first change is free. A restart sets
+the length and extends the histories.
 
 ## Time-dependent operating inputs
 
@@ -551,8 +582,8 @@ split and is rejected; contract such nodes, or give a link resistance.
 Prescribe `opening` or supply discrete `gate_positions` for selectable gates.
 Static and initial openings must be listed positions when choices are supplied.
 An `Opening` series prescribes positions after its first knot. Without discrete
-choices, prescribed positions may be continuous. `initial_opening` supplies
-the preceding position and `gate_adjustment_cost` prices absolute changes.
+choices, prescribed positions may be continuous. `opening_history` supplies
+the position before the start, by default `opening`, and `gate_adjustment_cost` prices absolute changes.
 
 `continuous_opening: Some(Bounds::new(min, max))`, with `0 < min < max ≤ 1`,
 makes the open position a continuous decision on `[min, max]` per control
@@ -677,11 +708,12 @@ positions. `min_open` and `max_open` apply even when flow is zero. Time-dependen
 `MinOpen` and `MaxOpen` series use `Object::TunnelInterlock(name)` and must contain
 integer counts.
 
-A `ClosureWait` names a subgroup of tunnels, protected plants, a wait in hours,
-and any `initial_remaining` wait. Closing any member requires every unit in the
+A `ClosureWait` names a subgroup of tunnels, protected plants and a wait in
+hours. Closing any member requires every unit in the
 protected plants to remain stopped throughout that wait. A later reopening does
 not cancel it. Changes between two positive positions do not count as closures.
-Initial unit history must already cover the elapsed part of a pending wait.
+A closure in a gate's `opening_history` can still hold the plants at the start.
+Their units must then have been stopped since that closure.
 Several groups express different closure obligations without direction-specific
 special fields. These are operating restrictions, independent of flow direction.
 
@@ -795,22 +827,18 @@ arrivals after it. This API supports fixed delays and distributed travel
 with one flow-independent curve; it rejects flow-dependent curves. It
 computes transport only: it does not check plant or river operating limits.
 
-For known history, `history_grid` and `history_release` supply the times and
-held rates. Restart may also store `history_bernstein`: one row of polynomial
-rate coefficients (m³/s) per historical interval, with all rows of the same
-length. In that record `history_release` contains the interval means; routing
-uses the full recorded polynomial. A flow-dependent reach keeps held release
-history, because its blend was already evaluated on held cells. This preserves
-water in transit across a restart without re-averaging upstream waves.
+`river.history` holds past releases. A restart records dispersed releases as
+polynomials, and routing uses them as they are. A reach whose delay depends on
+flow needs constant past releases, because its blend was already evaluated on
+held cells. This preserves water in transit across a restart without
+re-averaging upstream waves.
 
 ## River operation
 
 `river.operation.flow_ramp` limits changes in upstream interval-average release
 in (m³/s)/hour. The allowance is integrated between interval midpoints, including
-unequal intervals and time-dependent `FlowRampUp`/`FlowRampDown` rates. Supply
-`initial_release` and `initial_interval_hours` for a preceding observation. If
-omitted, the last historical release and its duration supply that reference;
-without either, the first ramp has no prior observation. These restrictions act
+unequal intervals and time-dependent `FlowRampUp`/`FlowRampDown` rates. The first
+ramp starts from the mean release in `river.history`. These restrictions act
 on the total upstream release, including natural inflow and arriving water at
 river junctions. They also apply to signed level-difference channels.
 
@@ -828,7 +856,7 @@ it separately from change costs and release penalties.
 Set `minimum_on_flow: Some(q)` when a directed reach must carry either zero
 flow or at least `q` m³/s. The model uses the binary rows
 `q_min y ≤ Q ≤ capacity y` on total interval-average release. A known previous
-release, from `initial_release` or history, must also be zero or in the on
+release must also be zero or in the on
 range. Natural inflow and routed upstream arrivals remain in conservation;
 an off state cannot erase that water. Signed level-difference channels do not
 use this directed-flow disjunction.
@@ -906,9 +934,8 @@ from the preceding `hours`-long average, including both sides of a jump.
 `PeriodRamp` compares time-weighted averages of consecutive, possibly unequal
 periods. Ramp limits are differences in m³/s, rather than rates per hour.
 
-Windows crossing the horizon start require complete `history_grid`/`history_flow`
-data. History records interval rates and must end at the horizon start. Windows
-are never shortened to fit available history. Active volume windows and period
+Windows that began before the start need a `history` of the observed flow that
+covers them. Windows are never shortened to fit available history. Active volume windows and period
 ramps must finish within the horizon. `Object::FlowRequirement(name)` accepts
 time-dependent `FlowMin`, `FlowMax` and `Inflow` inputs.
 
@@ -922,10 +949,8 @@ the previously counted water at its initial vertex.
 `ReservoirOperation::level_windows` contains `LevelWindow` records with absolute
 start/end hours and a maximum level range in metres. Window endpoints inside
 the horizon must be control vertices. A window ending after the horizon
-constrains the known prefix; a window starting earlier requires complete
-`StorageHistory` in `ReservoirOperation::history`. Historical storage is linearly
-interpolated in time before applying the level–storage curve. Its final record
-must equal the supplied initial storage.
+constrains the known prefix; a window starting earlier requires past
+storage in `ReservoirOperation::history`, which ends at the initial storage.
 
 One unknown lower level bounds all surfaces in a window. The equations include
 river-arrival vertices between control times, rather than checking control

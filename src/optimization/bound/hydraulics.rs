@@ -278,7 +278,7 @@ impl<'m> Network<'_, 'm> {
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
             let (a, b) = problem.data.topology.tunnel_nodes[e];
             let tunnel = &case.system.tunnels[e];
-            let mut previous = self.zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
+            let mut previous = self.zero + tunnel.previous_opening();
             // A continuous open range has position b and resistance r with
             // the exact link L / b = r.
             let gate_law = |gate: &crate::operation::data::TunnelPosition| -> Result<(Expr<'m>, Expr<'m>), Error> {

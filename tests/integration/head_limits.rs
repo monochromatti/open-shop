@@ -11,38 +11,33 @@ fn case() -> ScheduleCase {
     );
     unit.loss_factor = 0.01;
     ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: vec![],
-        system: HydroSystem {
-            reservoirs: vec![Reservoir {
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 90.,
-                    slope: 1e-4,
-                    curvature: 0.,
-                },
-                water_value: 0.,
-                operation: Default::default(),
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 20.,
-            }],
-            plants: vec![Plant::new("Station", "Lake", "Sea")],
-            units: vec![unit],
-            ..Default::default()
-        },
-        grid: vec![0., 1.],
-        prices: vec![100.],
-        inflows: BTreeMap::new(),
         commitment: BTreeMap::from([("Unit".into(), vec![true])]),
+        ..ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![Reservoir {
+                    name: "Lake".into(),
+                    storage: Bounds::new(0., 1e6),
+                    initial_storage: 5e5,
+                    level: StorageCurve::Polynomial {
+                        reference_volume: 0.,
+                        elevation: 90.,
+                        slope: 1e-4,
+                        curvature: 0.,
+                    },
+                    water_value: 0.,
+                    operation: Default::default(),
+                }],
+                boundaries: vec![Boundary {
+                    name: "Sea".into(),
+                    head: 20.,
+                }],
+                plants: vec![Plant::new("Station", "Lake", "Sea")],
+                units: vec![unit],
+                ..Default::default()
+            },
+            vec![0., 1.],
+            vec![100.],
+        )
     }
 }
 fn solve(c: &ScheduleCase) -> Schedule {

@@ -180,7 +180,7 @@ impl<'m> Master<'m> {
             for j in 0..nc {
                 let state = on[[g, j]];
                 let previous = if j == 0 {
-                    zero + f64::from(unit.operation.initial_on)
+                    zero + f64::from(unit.operation.history.was_on())
                 } else {
                     on[[g, j - 1]].into()
                 };

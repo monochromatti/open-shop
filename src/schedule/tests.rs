@@ -11,45 +11,40 @@ fn solve(case: &ScheduleCase, options: &SolveOptions) -> Result<Schedule, Error>
 
 fn reservoir_case() -> ScheduleCase {
     ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: Default::default(),
-        system: HydroSystem {
-            reservoirs: vec![Reservoir {
-                operation: Default::default(),
-                name: "Lake".into(),
-                storage: Bounds::new(1e6, 4e6),
-                initial_storage: 3e6,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 40.,
-                    slope: 20e-6,
-                    curvature: 0.,
-                },
-                water_value: 0.001,
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 20.,
-            }],
-            plants: vec![Plant::new("Station", "Lake", "Sea")],
-            units: vec![Unit::new(
-                "Unit",
-                "Station",
-                Bounds::new(5., 20.),
-                Bounds::new(1., 25.),
-                Bounds::new(35., 105.),
-                Efficiency::constant(0.9),
-            )],
-            ..Default::default()
-        },
-        grid: vec![0., 1.],
-        prices: vec![100.],
-        inflows: BTreeMap::new(),
         commitment: BTreeMap::from([("Unit".into(), vec![true])]),
+        ..ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![Reservoir {
+                    operation: Default::default(),
+                    name: "Lake".into(),
+                    storage: Bounds::new(1e6, 4e6),
+                    initial_storage: 3e6,
+                    level: StorageCurve::Polynomial {
+                        reference_volume: 0.,
+                        elevation: 40.,
+                        slope: 20e-6,
+                        curvature: 0.,
+                    },
+                    water_value: 0.001,
+                }],
+                boundaries: vec![Boundary {
+                    name: "Sea".into(),
+                    head: 20.,
+                }],
+                plants: vec![Plant::new("Station", "Lake", "Sea")],
+                units: vec![Unit::new(
+                    "Unit",
+                    "Station",
+                    Bounds::new(5., 20.),
+                    Bounds::new(1., 25.),
+                    Bounds::new(35., 105.),
+                    Efficiency::constant(0.9),
+                )],
+                ..Default::default()
+            },
+            vec![0., 1.],
+            vec![100.],
+        )
     }
 }
 
@@ -251,8 +246,8 @@ fn refined_hydraulics_preserve_original_setpoints_ramps_targets_and_energy() {
     case.grid = vec![0., 0.5, 2.];
     case.prices = vec![80., 160.];
     case.commitment.insert("Unit".into(), vec![true; 2]);
-    case.system.units[0].operation.initial_on = true;
-    case.system.units[0].operation.initial_flow = Some(5.);
+    case.system.units[0].operation.history = crate::UnitHistory::running(0., 1.);
+    case.system.units[0].operation.history.flow = crate::History::steps(vec![-1., 0.], vec![5.]);
     case.system.units[0].operation.flow_ramp.up = Some(10.);
     case.system.units[0].operation.startup_cost = 100.;
     case.operations.push(crate::OperationalSeries {
@@ -686,9 +681,7 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
         allocation: 1.,
         inflow: 0.,
         water_value: 0.,
-        history_grid: vec![],
-        history_release: vec![],
-        history_bernstein: vec![],
+        history: Default::default(),
     });
     let controls = crate::Controls {
         reserve_capacity: None,
@@ -813,11 +806,11 @@ fn elapsed_time_and_discharge_ramps_are_enforced_on_unequal_intervals() {
     case.prices = vec![-100., 200., 200.];
     case.commitment.clear();
     case.system.units[0].operation = crate::UnitOperation {
-        initial_on: true,
-        initial_duration: 0.,
         minimum_up_time: 1.,
-        initial_flow: Some(5.),
-        initial_interval_hours: 0.5,
+        history: crate::UnitHistory {
+            flow: crate::History::steps(vec![-0.5, 0.], vec![5.]),
+            ..Default::default()
+        },
         flow_ramp: crate::RampRates {
             up: Some(2.),
             down: Some(3.),
@@ -846,10 +839,11 @@ fn power_ramps_use_nonlinear_generation_and_unequal_interval_midpoints() {
     case.prices = vec![200.; 3];
     case.commitment.clear();
     case.system.units[0].operation = crate::UnitOperation {
-        initial_on: true,
         minimum_up_time: 3.,
-        initial_power: Some(5.),
-        initial_interval_hours: 0.5,
+        history: crate::UnitHistory {
+            power: crate::History::steps(vec![-0.5, 0.], vec![5.]),
+            ..Default::default()
+        },
         power_ramp: crate::RampRates {
             up: Some(2.),
             down: Some(3.),
@@ -904,9 +898,11 @@ fn historical_output_can_exceed_new_limits_but_transition_must_obey_ramps() {
     let unit = &mut case.system.units[0];
     unit.power.max = 8.;
     unit.operation = crate::UnitOperation {
-        initial_on: true,
-        initial_flow: Some(25.),
-        initial_power: Some(15.),
+        history: crate::UnitHistory {
+            flow: crate::History::steps(vec![-1., 0.], vec![25.]),
+            power: crate::History::steps(vec![-1., 0.], vec![15.]),
+            ..Default::default()
+        },
         flow_ramp: crate::RampRates {
             down: Some(20.),
             ..Default::default()
@@ -934,7 +930,11 @@ fn historical_output_can_exceed_new_limits_but_transition_must_obey_ramps() {
 #[test]
 fn a_stopped_unit_cannot_supply_nonzero_historical_generation() {
     let mut case = reservoir_case();
-    case.system.units[0].operation.initial_power = Some(1.);
+    case.system.units[0].operation.history = crate::UnitHistory {
+        on: crate::History::steps(vec![-1., 0.], vec![0.]),
+        power: crate::History::steps(vec![-1., 0.], vec![1.]),
+        ..Default::default()
+    };
     assert!(matches!(
         SchedulingProblem::new(&case),
         Err(Error::Input(_))
@@ -968,7 +968,7 @@ fn initial_down_time_prevents_an_early_start() {
     case.prices = vec![200.; 3];
     case.commitment.clear();
     case.system.units[0].operation.minimum_down_time = 1.5;
-    case.system.units[0].operation.initial_duration = 0.5;
+    case.system.units[0].operation.history.on = crate::History::steps(vec![-0.5, 0.], vec![0.]);
     let result = solve(
         &case,
         &SolveOptions {
@@ -985,7 +985,7 @@ fn initial_down_time_prevents_an_early_start() {
 fn shutdown_is_charged_once_and_prescribed_dwell_violations_are_rejected() {
     let mut case = reservoir_case();
     case.commitment.get_mut("Unit").unwrap()[0] = false;
-    case.system.units[0].operation.initial_on = true;
+    case.system.units[0].operation.history = crate::UnitHistory::running(0., 1.);
     case.system.units[0].operation.shutdown_cost = 137.;
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible);
@@ -1339,7 +1339,7 @@ fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
             discharge_river: None,
             gate_positions: vec![],
             continuous_opening: None,
-            initial_opening: None,
+            opening_history: Default::default(),
             gate_adjustment_cost: 0.,
             passage: None,
         },
@@ -1353,7 +1353,7 @@ fn pressure_loop_conserves_water_and_handles_reversed_tunnel_orientation() {
             discharge_river: None,
             gate_positions: vec![],
             continuous_opening: None,
-            initial_opening: None,
+            opening_history: Default::default(),
             gate_adjustment_cost: 0.,
             passage: None,
         },
@@ -1496,12 +1496,9 @@ fn delayed_forebay_case() -> ScheduleCase {
         allocation: 1.,
         inflow: 0.,
         water_value: 0.,
-        history_grid: Vec::new(),
-        history_release: Vec::new(),
-        history_bernstein: vec![],
+        history: Default::default(),
     };
-    river.history_grid = vec![-1., 0.];
-    river.history_release = vec![5.];
+    river.history = crate::History::steps(vec![-1., 0.], vec![5.]);
     case.system.rivers.push(river);
     case.grid = vec![0., 0.5, 1.5];
     case.prices = vec![-100., 150.];
@@ -1561,7 +1558,7 @@ fn dispersed_forebay_integrates_polynomial_head_without_hydraulic_subdivision() 
     case.grid = vec![0., 1.];
     case.prices = vec![100.];
     case.commitment.values_mut().for_each(|row| row.truncate(1));
-    case.system.rivers[0].history_release = vec![6.];
+    case.system.rivers[0].history.values = vec![vec![6.]];
     case.system.rivers[0].transport = crate::RiverTransport::Distributed {
         curves: vec![crate::DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
     };
@@ -1679,7 +1676,7 @@ fn endpoint_balance_cannot_hide_overflow_between_control_times() {
     let mut case = delayed_forebay_case();
     case.grid = vec![0., 1.];
     case.prices = vec![100.];
-    case.system.rivers[0].history_release = vec![20.];
+    case.system.rivers[0].history.values = vec![vec![20.]];
     case.commitment = BTreeMap::from([("Unit".into(), vec![false]), ("Lower".into(), vec![true])]);
     let result = solve(
         &case,
@@ -1795,8 +1792,8 @@ fn measured_turbine_envelope_and_nonlinear_power_ramp_limit_generation() {
         .unwrap(),
     );
     unit.head = Bounds::new(80., 120.);
-    unit.operation.initial_on = true;
-    unit.operation.initial_power = Some(5.);
+    unit.operation.history = crate::UnitHistory::running(0., 1.);
+    unit.operation.history.power = crate::History::steps(vec![-1., 0.], vec![5.]);
     unit.operation.power_ramp.up = Some(3.);
     let result = solve(&case, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
@@ -1884,7 +1881,7 @@ fn partial_tunnel_openings_and_gate_resistance_match_hand_calculated_flows() {
         discharge_river: None,
         gate_positions: vec![],
         continuous_opening: None,
-        initial_opening: None,
+        opening_history: Default::default(),
         gate_adjustment_cost: 0.,
         passage: None,
     }];
@@ -1933,7 +1930,7 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
         discharge_river: None,
         gate_positions: vec![],
         continuous_opening: None,
-        initial_opening: None,
+        opening_history: Default::default(),
         gate_adjustment_cost: 0.,
         passage: None,
     }];
@@ -1963,7 +1960,7 @@ fn a_closed_tunnel_disconnects_pressure_without_equating_heads() {
         discharge_river: None,
         gate_positions: vec![],
         continuous_opening: None,
-        initial_opening: None,
+        opening_history: Default::default(),
         gate_adjustment_cost: 0.,
         passage: None,
     });
@@ -2148,9 +2145,7 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
         allocation: 1.,
         inflow: 0.,
         water_value: 0.,
-        history_grid: vec![-1., 0.],
-        history_release: vec![0.],
-        history_bernstein: vec![],
+        history: crate::History::steps(vec![-1., 0.], vec![0.]),
     });
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions {

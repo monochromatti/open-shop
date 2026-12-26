@@ -51,32 +51,27 @@ fn pumped_case() -> ScheduleCase {
     pump.motor_efficiency = 0.96;
     pump.operation.startup_cost = 10.;
     ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: Default::default(),
-        system: HydroSystem {
-            reservoirs,
-            plants: vec![
-                Plant::new("Generating", "Upper", "Lower"),
-                Plant::new("Pumping", "Lower", "Upper"),
-            ],
-            units: vec![turbine, pump],
-            commitment_exclusions: vec![CommitmentExclusion {
-                name: "Reversible".into(),
-                groups: vec![vec!["Turbine".into()], vec!["Pump".into()]],
-            }],
-            ..Default::default()
-        },
-        grid: vec![0., 1., 2., 3., 4.],
-        prices: vec![10., 15., 110., 120.],
-        inflows: BTreeMap::new(),
         commitment: BTreeMap::from([
             ("Turbine".into(), vec![false, false, true, true]),
             ("Pump".into(), vec![true, true, false, false]),
         ]),
+        ..ScheduleCase::new(
+            HydroSystem {
+                reservoirs,
+                plants: vec![
+                    Plant::new("Generating", "Upper", "Lower"),
+                    Plant::new("Pumping", "Lower", "Upper"),
+                ],
+                units: vec![turbine, pump],
+                commitment_exclusions: vec![CommitmentExclusion {
+                    name: "Reversible".into(),
+                    groups: vec![vec!["Turbine".into()], vec!["Pump".into()]],
+                }],
+                ..Default::default()
+            },
+            vec![0., 1., 2., 3., 4.],
+            vec![10., 15., 110., 120.],
+        )
     }
 }
 #[test]
@@ -269,14 +264,8 @@ fn minimum_power_case(table: TableCurve) -> ScheduleCase {
         Efficiency::constant(0.9),
     );
     unit.generator_efficiency_curve = Some(table);
-    ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: Default::default(),
-        system: HydroSystem {
+    ScheduleCase::new(
+        HydroSystem {
             reservoirs: vec![Reservoir {
                 operation: Default::default(),
                 name: "Lake".into(),
@@ -298,11 +287,9 @@ fn minimum_power_case(table: TableCurve) -> ScheduleCase {
             units: vec![unit],
             ..Default::default()
         },
-        grid: vec![0., 1., 2.],
-        prices: vec![1., 100.],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
-    }
+        vec![0., 1., 2.],
+        vec![1., 100.],
+    )
 }
 
 #[test]

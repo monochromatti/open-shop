@@ -2,7 +2,9 @@
 
 use super::{Bounds, ScheduleCase, UnitMode};
 use crate::Error;
+use crate::UnitHistory;
 use crate::hydraulics::passage::PreparedPassage;
+use crate::operation::commitment_inequalities;
 use std::collections::HashMap;
 
 pub(crate) struct HeadReference {
@@ -15,7 +17,6 @@ pub(crate) struct Topology {
     pub unit_nodes: Vec<(usize, usize)>,
     pub unit_plants: Vec<usize>,
     pub plant_units: Vec<Vec<usize>>,
-    pub plant_operation: Vec<crate::UnitOperation>,
     pub plant_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
     pub exclusions: Vec<Vec<Vec<usize>>>,
     pub incidence: Vec<Vec<(usize, f64)>>,
@@ -46,6 +47,14 @@ impl ScheduleCase {
         {
             return Err(Error::Input(
                 "finite increasing grid and one price per interval required".into(),
+            ));
+        }
+        if self
+            .previous_interval_hours
+            .is_some_and(|h| !h.is_finite() || h <= 0.)
+        {
+            return Err(Error::Input(
+                "the operating interval before the start needs a positive finite length".into(),
             ));
         }
         if self.transport_substeps == 0 {
@@ -161,7 +170,7 @@ impl ScheduleCase {
             for (name, bounds) in [("flow", u.flow), ("power", u.power), ("head", u.head)] {
                 bounds.validate(&format!("{} {name}", u.name))?;
             }
-            u.operation.validate(&u.name)?;
+            u.operation.validate(&u.name, self.grid[0])?;
             if !u.minimum_efficiency.is_finite()
                 || !(0. ..=1.).contains(&u.minimum_efficiency)
                 || [u.gross_head_min, u.gross_head_max, u.startup_gross_head_min]
@@ -256,7 +265,6 @@ impl ScheduleCase {
             unit_nodes.push((source, target));
             unit_outfalls.push(outfall);
         }
-        let mut plant_operation = Vec::new();
         let mut plant_commitment = Vec::new();
         let mut outlets = Vec::new();
         for (i, p) in s.plants.iter().enumerate() {
@@ -284,9 +292,14 @@ impl ScheduleCase {
             }
             let prepare = |passage| std::sync::Arc::new(PreparedPassage::new(passage));
             outlets.push(p.outlet.as_ref().map(prepare));
-            let operation = p.operation.resolve(&members, &p.name)?;
-            plant_commitment.push(operation.commitment_inequalities(&self.grid));
-            plant_operation.push(operation);
+            p.operation.validate(&p.name)?;
+            let histories: Vec<_> = members.iter().map(|g| &g.operation.history).collect();
+            plant_commitment.push(commitment_inequalities(
+                UnitHistory::state(&histories),
+                p.operation.minimum_up_time,
+                p.operation.minimum_down_time,
+                &self.grid,
+            ));
         }
         let mut exclusions = Vec::new();
         let mut exclusion_names = std::collections::HashSet::new();
@@ -320,7 +333,7 @@ impl ScheduleCase {
             }
             if groups
                 .iter()
-                .filter(|group| group.iter().any(|&g| s.units[g].operation.initial_on))
+                .filter(|group| group.iter().any(|&g| s.units[g].operation.history.was_on()))
                 .count()
                 > 1
             {
@@ -386,21 +399,21 @@ impl ScheduleCase {
                     tunnel.name
                 )));
             }
+            tunnel
+                .opening_history
+                .validate(&tunnel.name, self.grid[0])?;
             if !tunnel
                 .gate_positions
                 .iter()
                 .all(|v| v.is_finite() && (0. ..=1.).contains(v))
                 || !tunnel.gate_positions.windows(2).all(|w| w[1] > w[0])
-                || !tunnel.initial_opening.unwrap_or(tunnel.opening).is_finite()
-                || !(0. ..=1.).contains(&tunnel.initial_opening.unwrap_or(tunnel.opening))
+                || !(0. ..=1.).contains(&tunnel.previous_opening())
                 || !tunnel.gate_adjustment_cost.is_finite()
                 || tunnel.gate_adjustment_cost < 0.
                 || (!tunnel.gate_positions.is_empty()
                     && tunnel.continuous_opening.is_none()
                     && (!tunnel.gate_positions.contains(&tunnel.opening)
-                        || !tunnel
-                            .gate_positions
-                            .contains(&tunnel.initial_opening.unwrap_or(tunnel.opening))))
+                        || !tunnel.gate_positions.contains(&tunnel.previous_opening())))
             {
                 return Err(Error::Input(format!(
                     "{}: gate positions must be ordered in [0,1], contain initial/static positions, and have a finite nonnegative adjustment cost",
@@ -417,7 +430,7 @@ impl ScheduleCase {
                     || range.min >= range.max
                     || !(tunnel.gate_positions.is_empty() || tunnel.gate_positions == [0.])
                     || !admits(tunnel.opening)
-                    || !admits(tunnel.initial_opening.unwrap_or(tunnel.opening))
+                    || !admits(tunnel.previous_opening())
                 {
                     return Err(Error::Input(format!(
                         "{}: a continuous gate needs 0 < min < max <= 1, at most the closed position 0 listed, and static/initial openings it admits",
@@ -518,7 +531,14 @@ impl ScheduleCase {
         let unit_commitment: Vec<_> = s
             .units
             .iter()
-            .map(|u| u.operation.commitment_inequalities(&self.grid))
+            .map(|u| {
+                commitment_inequalities(
+                    UnitHistory::state(&[&u.operation.history]),
+                    u.operation.minimum_up_time,
+                    u.operation.minimum_down_time,
+                    &self.grid,
+                )
+            })
             .collect();
         for (i, u) in s.units.iter().enumerate() {
             if let Some(on) = self.commitment.get(&u.name)
@@ -555,7 +575,6 @@ impl ScheduleCase {
             unit_nodes,
             unit_plants,
             plant_units,
-            plant_operation,
             plant_commitment,
             exclusions,
             incidence,

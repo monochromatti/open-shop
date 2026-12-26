@@ -1529,8 +1529,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             if tunnel.gate_adjustment_cost == 0. {
                 continue;
             }
-            let mut previous: Expr<'m> =
-                self.zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
+            let mut previous: Expr<'m> = self.zero + tunnel.previous_opening();
             for (j, interval) in self.problem.data.operating.tunnels[e].iter().enumerate() {
                 let opening: Expr<'m> = match self.x.gate[e][j] {
                     Some(b) => b.into(),

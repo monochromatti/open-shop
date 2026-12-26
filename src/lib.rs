@@ -36,7 +36,8 @@ pub use numerics::curve::TableCurve;
 pub use operation::data::{Attribute, Object, OperationalSeries, ReservoirOperation};
 pub use operation::flow_requirements::{FlowRequirement, PeriodRamp, RollingRamp, VolumeWindow};
 pub use operation::gate_interlocks::{ClosureWait, TunnelInterlock};
-pub use operation::level_windows::{LevelWindow, StorageHistory};
+pub use operation::history::{History, UnitHistory};
+pub use operation::level_windows::LevelWindow;
 pub use operation::soft_constraints::{
     PenaltyLimit, PenaltyOrigin, PenaltySettings, ReleasePenalty, ReservePenalty, SoftConstraint,
     SoftSlack, SoftTarget, TargetPenalty,

@@ -57,7 +57,8 @@ fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
         assert!((r.initial_storage - volume).abs() < 1e-6);
     }
     assert!(restored.case().system.rivers.iter().any(|river| {
-        river.history_grid.last() == Some(&time) && river.history_release.iter().any(|&q| q > 0.)
+        river.history.times.last() == Some(&time)
+            && river.history.values.iter().flatten().any(|&q| q > 0.)
     }));
 
     restored

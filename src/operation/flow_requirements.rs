@@ -65,10 +65,10 @@ pub struct FlowRequirement {
     pub rolling_ramps: Vec<RollingRamp>,
     #[serde(default)]
     pub period_ramps: Vec<PeriodRamp>,
-    #[serde(default)]
-    pub history_grid: Vec<f64>,
-    #[serde(default)]
-    pub history_flow: Vec<f64>,
+    /// Past flow of the whole requirement, m³/s. Windows that begin before
+    /// the start need it.
+    #[serde(default, skip_serializing_if = "crate::History::is_empty")]
+    pub history: crate::History,
 }
 impl FlowRequirement {
     pub fn new(name: impl Into<String>) -> Self {
@@ -87,8 +87,7 @@ impl FlowRequirement {
             volume_windows: vec![],
             rolling_ramps: vec![],
             period_ramps: vec![],
-            history_grid: vec![],
-            history_flow: vec![],
+            history: Default::default(),
         }
     }
 }
@@ -167,7 +166,7 @@ impl FlowEquations {
                 data.domains.push(FlowDomain {
                     river: e,
                     minimum,
-                    initial_on: river.flow_on(river.previous_release().unwrap().0),
+                    initial_on: river.flow_on(operating.river_previous[e].unwrap().mean),
                     rates: rates.clone(),
                     capacity: operating.river_capacity[e].clone(),
                     startup_cost: operating.river_startup_cost[e].clone(),
@@ -197,8 +196,8 @@ impl FlowEquations {
                     });
                 }
                 let prior = if t == 0 {
-                    river.previous_release().map(|(q, _)| LinearForm {
-                        constant: q,
+                    operating.river_previous[e].map(|p| LinearForm {
+                        constant: p.mean,
                         ..Default::default()
                     })
                 } else {
@@ -272,20 +271,9 @@ impl FlowEquations {
                 &rule.tunnels,
                 s.tunnels.iter().map(|t| t.name.as_str()).collect(),
             )?;
-            let empty_history = rule.history_grid.is_empty() && rule.history_flow.is_empty();
-            if !empty_history
-                && (rule.history_grid.len() != rule.history_flow.len() + 1
-                    || rule.history_grid.len() < 2
-                    || rule.history_grid.last() != Some(&start)
-                    || !rule.history_grid.windows(2).all(|w| ordered(w[0], w[1]))
-                    || !rule.history_flow.iter().all(|q| q.is_finite()))
-            {
-                return Err(invalid(
-                    "flow history must be finite, ordered and end at the horizon start",
-                ));
-            }
+            rule.history.validate(&rule.name, start)?;
             let history = |a: f64| -> Result<(), Error> {
-                if a < start && (rule.history_grid.is_empty() || rule.history_grid[0] > a) {
+                if a < start && !rule.history.reaches(a) {
                     Err(invalid(
                         "observation window requires complete earlier flow history",
                     ))
@@ -339,19 +327,16 @@ impl FlowEquations {
                     scale: FLOW,
                 });
             }
-            let integral = |a: f64, b: f64| {
+            let integral = |a: f64, b: f64| -> Result<LinearForm, Error> {
                 let mut volume = LinearForm::default();
                 for (t, w) in case.grid.windows(2).enumerate() {
                     volume.add_scaled(&rates[t], 3600. * (b.min(w[1]) - a.max(w[0])).max(0.));
                 }
-                for (t, w) in rule.history_grid.windows(2).enumerate() {
-                    volume.constant +=
-                        3600. * (b.min(w[1]) - a.max(w[0])).max(0.) * rule.history_flow[t];
-                }
-                volume
+                volume.constant += 3600. * rule.history.integral(a, b.min(start))?;
+                Ok(volume)
             };
             if rule.min_volume.is_some() || rule.max_volume.is_some() {
-                let mut total = integral(start, end);
+                let mut total = integral(start, end)?;
                 total.constant += rule.initial_volume;
                 data.rows.push(FlowRow {
                     expression: total,
@@ -381,7 +366,7 @@ impl FlowEquations {
                 }
                 history(w.start_time)?;
                 data.rows.push(FlowRow {
-                    expression: integral(w.start_time, w.end_time),
+                    expression: integral(w.start_time, w.end_time)?,
                     bounds: Bounds::new(
                         w.min_volume.unwrap_or(f64::NEG_INFINITY),
                         w.max_volume.unwrap_or(f64::INFINITY),
@@ -406,7 +391,8 @@ impl FlowEquations {
                 history(start - r.hours)?;
                 let mut knots = case.grid.clone();
                 knots.extend(
-                    rule.history_grid
+                    rule.history
+                        .times
                         .iter()
                         .chain(&case.grid)
                         .map(|t| t + r.hours)
@@ -415,7 +401,7 @@ impl FlowEquations {
                 knots.sort_by(f64::total_cmp);
                 knots.dedup();
                 for time in knots {
-                    let average = integral(time - r.hours, time).scaled(1. / (3600. * r.hours));
+                    let average = integral(time - r.hours, time)?.scaled(1. / (3600. * r.hours));
                     let k = case
                         .grid
                         .partition_point(|v| *v <= time)
@@ -459,8 +445,8 @@ impl FlowEquations {
                         ));
                     }
                     history(a)?;
-                    let mut change = integral(b, c).scaled(1. / (3600. * (c - b)));
-                    change.add_scaled(&integral(a, b), -1. / (3600. * (b - a)));
+                    let mut change = integral(b, c)?.scaled(1. / (3600. * (c - b)));
+                    change.add_scaled(&integral(a, b)?, -1. / (3600. * (b - a)));
                     data.rows.push(FlowRow {
                         expression: change,
                         bounds: Bounds::new(

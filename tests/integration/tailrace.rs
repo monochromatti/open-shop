@@ -1,5 +1,4 @@
 use openshop::*;
-use std::collections::BTreeMap;
 
 fn reservoir(name: &str, level: f64) -> Reservoir {
     Reservoir {
@@ -44,24 +43,16 @@ fn case(receiving: f64, plant: Plant) -> ScheduleCase {
         u.loss_factor = loss_factor;
         u
     };
-    ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: vec![],
-        system: HydroSystem {
+    ScheduleCase::new(
+        HydroSystem {
             reservoirs: vec![reservoir("Upper", 300.), reservoir("Lower", receiving)],
             plants: vec![plant],
             units: vec![unit("A", 0.01), unit("B", 0.02)],
             ..Default::default()
         },
-        grid: vec![0., 1.],
-        prices: vec![50.],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
-    }
+        vec![0., 1.],
+        vec![50.],
+    )
 }
 
 fn plant_with(outlet: Vec<Element>) -> Plant {

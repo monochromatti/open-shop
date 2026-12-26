@@ -1,6 +1,7 @@
 //! Resolve named time series into immutable interval and vertex data.
 //! Name lookup and input interpretation stop at this preparation boundary.
 
+use super::history::{Previous, previous_sum};
 use crate::{
     Bounds, Error, RampRates, ScheduleCase, model::Topology, operation::points::OperatingRanges,
 };
@@ -104,7 +105,9 @@ pub struct ReservoirOperation {
     pub volume_ramp: RampRates,
     pub level_ramp: RampRates,
     pub level_windows: Vec<crate::LevelWindow>,
-    pub history: Option<crate::StorageHistory>,
+    /// Stored water before the start, m³. Level windows that begin earlier
+    /// need it. It ends at the initial storage.
+    pub history: crate::History,
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ChangeLimit {
@@ -228,13 +231,35 @@ pub(crate) struct TunnelInterval {
     pub capacity: f64,
     pub positions: Vec<TunnelPosition>,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct PreviousOutput {
+    pub flow: Option<Previous>,
+    pub power: Option<Previous>,
+}
+impl PreviousOutput {
+    fn new<'a>(
+        members: impl Iterator<Item = &'a crate::UnitHistory> + Clone,
+        hours: f64,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            flow: previous_sum(members.clone().map(|h| &h.flow), hours)?,
+            power: previous_sum(members.map(|h| &h.power), hours)?,
+        })
+    }
+}
+/// Time from the middle of the previous interval to `time`, hours.
+fn half(previous: Option<Previous>) -> f64 {
+    previous.map_or(0., |p| p.hours / 2.)
+}
 #[derive(Clone)]
 pub(crate) struct OperatingData {
     pub units: Vec<Vec<MachineInterval>>,
     pub machine_domains: Vec<crate::hydraulics::head_limits::MachineDomain>,
     pub plants: Vec<Vec<PlantInterval>>,
-    pub plant_initial_flow: Vec<Option<f64>>,
-    pub plant_initial_power: Vec<Option<f64>>,
+    /// Means over the operating interval before the start, where known.
+    pub unit_previous: Vec<PreviousOutput>,
+    pub plant_previous: Vec<PreviousOutput>,
+    pub river_previous: Vec<Option<Previous>>,
     pub reservoirs: Vec<ReservoirData>,
     pub tunnels: Vec<Vec<TunnelInterval>>,
     pub river_capacity: Vec<Vec<f64>>,
@@ -636,19 +661,21 @@ impl OperatingData {
             }
             series.entry(&s.object).or_default().insert(s.attribute, s);
         }
+        let hours = case.previous_hours();
         let mut units = Vec::new();
+        let mut unit_previous = Vec::new();
         for u in &system.units {
+            let previous = PreviousOutput::new([&u.operation.history].into_iter(), hours)?;
+            unit_previous.push(previous);
             let object = Object::Unit(u.name.clone());
             let m = series.get(&object);
             let mut intervals: Vec<MachineInterval> = Vec::new();
             for t in 0..nt {
                 let time = case.grid[t];
                 let b = time + (case.grid[t + 1] - time) / 2.;
-                let a = if t == 0 {
-                    time - u.operation.initial_interval_hours / 2.
-                } else {
-                    (case.grid[t - 1] + time) / 2.
-                };
+                let middle = (t > 0).then(|| (case.grid[t - 1] + time) / 2.);
+                let a = middle.unwrap_or(time - half(previous.flow));
+                let power_a = middle.unwrap_or(time - half(previous.power));
                 let flow = Bounds::new(
                     value(m, FlowMin, time, Some(u.flow.min), false).unwrap(),
                     value(m, FlowMax, time, Some(u.flow.max), false).unwrap(),
@@ -748,8 +775,8 @@ impl OperatingData {
                         down: change(m, FlowRampDown, a, b, u.operation.flow_ramp.down),
                     },
                     power_change: ChangeLimit {
-                        up: change(m, PowerRampUp, a, b, u.operation.power_ramp.up),
-                        down: change(m, PowerRampDown, a, b, u.operation.power_ramp.down),
+                        up: change(m, PowerRampUp, power_a, b, u.operation.power_ramp.up),
+                        down: change(m, PowerRampDown, power_a, b, u.operation.power_ramp.down),
                     },
                     reserve_margin: [0.; 2],
                 });
@@ -757,8 +784,7 @@ impl OperatingData {
             units.push(intervals);
         }
         let mut plants = Vec::new();
-        let mut plant_initial_flow = Vec::new();
-        let mut plant_initial_power = Vec::new();
+        let mut plant_previous = Vec::new();
         for (i, p) in system.plants.iter().enumerate() {
             let object = Object::Plant(p.name.clone());
             let m = series.get(&object);
@@ -775,75 +801,18 @@ impl OperatingData {
                     .map(|&g| system.units[g].power.max)
                     .sum()
             });
-            let op = &topology.plant_operation[i];
-            let history = |power: bool| -> Result<(Option<f64>, f64), Error> {
-                let (explicit, up, down, up_attribute, down_attribute) = if power {
-                    (
-                        p.operation.initial_power,
-                        op.power_ramp.up,
-                        op.power_ramp.down,
-                        PowerRampUp,
-                        PowerRampDown,
-                    )
-                } else {
-                    (
-                        p.operation.initial_flow,
-                        op.flow_ramp.up,
-                        op.flow_ramp.down,
-                        FlowRampUp,
-                        FlowRampDown,
-                    )
-                };
-                if explicit.is_some() {
-                    return Ok((explicit, p.operation.initial_interval_hours));
-                }
-                let enabled = up.is_some()
-                    || down.is_some()
-                    || m.is_some_and(|m| {
-                        m.contains_key(&up_attribute) || m.contains_key(&down_attribute)
-                    });
-                if !enabled {
-                    return Ok((None, p.operation.initial_interval_hours));
-                }
-                let values: Option<Vec<_>> = topology.plant_units[i]
-                    .iter()
-                    .map(|&g| {
-                        if power {
-                            system.units[g].operation.initial_power
-                        } else {
-                            system.units[g].operation.initial_flow
-                        }
-                    })
-                    .collect();
-                let Some(values) = values else {
-                    return Ok((None, p.operation.initial_interval_hours));
-                };
-                let hours = system.units[topology.plant_units[i][0]]
-                    .operation
-                    .initial_interval_hours;
-                if topology.plant_units[i]
-                    .iter()
-                    .any(|&g| system.units[g].operation.initial_interval_hours != hours)
-                {
-                    return Err(Error::Input(format!(
-                        "{}: supply aggregate history when observation durations differ",
-                        p.name
-                    )));
-                }
-                Ok((Some(values.iter().sum()), hours))
-            };
-            let (initial_q, q_hours) = history(false)?;
-            let (initial_p, p_hours) = history(true)?;
-            plant_initial_flow.push(initial_q);
-            plant_initial_power.push(initial_p);
+            let op = &p.operation;
+            let members = topology.plant_units[i]
+                .iter()
+                .map(|&g| &system.units[g].operation.history);
+            let previous = PreviousOutput::new(members, hours)?;
+            plant_previous.push(previous);
             for t in 0..nt {
                 let time = case.grid[t];
                 let b = time + (case.grid[t + 1] - time) / 2.;
-                let a = if t == 0 {
-                    time - q_hours / 2.
-                } else {
-                    (case.grid[t - 1] + time) / 2.
-                };
+                let middle = (t > 0).then(|| (case.grid[t - 1] + time) / 2.);
+                let a = middle.unwrap_or(time - half(previous.flow));
+                let power_a = middle.unwrap_or(time - half(previous.power));
                 let flow = Bounds::new(
                     value(m, FlowMin, time, Some(p.flow_min), false).unwrap(),
                     value(m, FlowMax, time, Some(qmax), false).unwrap(),
@@ -864,7 +833,6 @@ impl OperatingData {
                         p.name
                     )));
                 }
-                let power_a = if t == 0 { time - p_hours / 2. } else { a };
                 let fixed_power = value(m, Power, time, None, false);
                 let fixed_flow = value(m, Discharge, time, None, false);
                 let mut state = forced(m, time)?;
@@ -1061,6 +1029,7 @@ impl OperatingData {
             }
             tunnels.push(intervals);
         }
+        let mut river_previous = Vec::new();
         let mut river_gate = Vec::new();
         let mut river_capacity = Vec::new();
         let mut river_inflow = Vec::new();
@@ -1087,14 +1056,14 @@ impl OperatingData {
             let mut usage = Vec::new();
             let mut starts = Vec::new();
             let mut stops = Vec::new();
-            let prior = river.previous_release();
-            if prior.is_some_and(|(q, _)| q < 0.) {
-                return Err(Error::Input(
-                    "directed river initial releases must be nonnegative".into(),
-                ));
-            }
+            let prior = river.history.previous(hours)?.map(|p| Previous {
+                mean: p.mean.max(0.),
+                ..p
+            });
+            river_previous.push(prior);
             if let Some(minimum) = river.operation.minimum_on_flow
-                && (minimum > river.capacity || prior.is_none_or(|(q, _)| q != 0. && q < minimum))
+                && (minimum > river.capacity
+                    || prior.is_none_or(|p| p.mean != 0. && p.mean < minimum))
             {
                 return Err(Error::Input("river flow commitment requires a positive on minimum within capacity and zero or on-state initial release".into()));
             }
@@ -1142,7 +1111,7 @@ impl OperatingData {
                     .unwrap(),
                 );
                 let a = if t == 0 {
-                    time - prior.map_or(river.operation.initial_interval_hours, |(_, dt)| dt) / 2.
+                    time - half(prior)
                 } else {
                     case.grid[t - 1] + (time - case.grid[t - 1]) / 2.
                 };
@@ -1241,8 +1210,9 @@ impl OperatingData {
                 .collect(),
             units,
             plants,
-            plant_initial_flow,
-            plant_initial_power,
+            unit_previous,
+            plant_previous,
+            river_previous,
             reservoirs,
             tunnels,
             river_capacity,

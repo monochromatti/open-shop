@@ -1,5 +1,4 @@
 use openshop::*;
-use std::collections::BTreeMap;
 fn response() -> RiverTransport {
     RiverTransport::Distributed {
         curves: vec![
@@ -60,9 +59,7 @@ fn reach(name: &str, source: &str, target: &str, transport: RiverTransport) -> R
         gate: Bounds::new(0., 1.),
         inflow: 0.,
         water_value: 0.,
-        history_grid: vec![],
-        history_release: vec![],
-        history_bernstein: vec![],
+        history: Default::default(),
     }
 }
 fn network(cells: usize) -> ScheduleCase {
@@ -92,37 +89,33 @@ fn network(cells: usize) -> ScheduleCase {
     }
     let grid = vec![0., 0.5, 1.5, 3.];
     ScheduleCase {
-        terminal_values: vec![],
-        system: HydroSystem {
-            reservoirs: vec![Reservoir {
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 0.,
-                    curvature: 0.,
-                },
-                water_value: 0.,
-                operation: Default::default(),
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.,
-            }],
-            rivers,
-            ..Default::default()
-        },
-        grid,
-        prices: vec![0.; 3],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
         transport_substeps: cells,
         operations,
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
+        ..ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![Reservoir {
+                    name: "Lake".into(),
+                    storage: Bounds::new(0., 1e6),
+                    initial_storage: 5e5,
+                    level: StorageCurve::Polynomial {
+                        reference_volume: 0.,
+                        elevation: 100.,
+                        slope: 0.,
+                        curvature: 0.,
+                    },
+                    water_value: 0.,
+                    operation: Default::default(),
+                }],
+                boundaries: vec![Boundary {
+                    name: "Sea".into(),
+                    head: 0.,
+                }],
+                rivers,
+                ..Default::default()
+            },
+            grid,
+            vec![0.; 3],
+        )
     }
 }
 /// The only gate openings that `network` permits.
@@ -243,8 +236,7 @@ fn pointwise_arrival_checks_a_trough_between_wave_knots() {
         reach("Tail", "Join", "Sea", response()),
     ];
     for river in &mut case.system.rivers {
-        river.history_grid = vec![-4., 0.];
-        river.history_release = vec![10.];
+        river.history = History::steps(vec![-4., 0.], vec![10.]);
     }
     case.system.rivers[1].operation.arrival_policy = ArrivalPolicy::Pointwise;
     case.system.rivers[1].operation.minimum_arrival = 8.4;
@@ -316,8 +308,8 @@ fn restart_preserves_polynomial_releases_and_water_already_in_transit() {
     let next = session.restart_case(&original, 0.5).unwrap();
     // The Tail reach emitted 6t before restart, not a held mean.
     let tail = &next.system.rivers[1];
-    assert_eq!(tail.history_grid, [0., 0.5]);
-    assert_eq!(tail.history_bernstein[0], [0., 3.]);
+    assert_eq!(tail.history.times, [0., 0.5]);
+    assert_eq!(tail.history.values[0], [0., 3.]);
     let saved = serde_json::to_vec(&next).unwrap();
     let restored: ScheduleCase = serde_json::from_slice(&saved).unwrap();
     let replayed = SchedulingProblem::new(&restored)
@@ -390,7 +382,7 @@ fn exact_water_plan_shuts_down_a_unit_without_enough_water() {
     assert!(fine.validation.feasible && error.converged());
     // B starts on but has only 500 m³ and no inflow. A single hour at
     // 5 m³/s would require 18,000 m³, so no running hour is feasible.
-    assert!(case.system.units[1].operation.initial_on);
+    assert!(case.system.units[1].operation.history.on.last() == Some(1.));
     assert!(fine.commitment[1].iter().all(|&on| !on));
     assert!(fine.objective > 10_000., "{}", fine.objective);
 }
@@ -632,8 +624,7 @@ fn narrow_wave() -> (ScheduleCase, Controls) {
         },
     );
     wave.gate = Bounds::new(0., 0.);
-    wave.history_grid = vec![-0.2, -0.1, 0.];
-    wave.history_release = vec![10., 0.];
+    wave.history = History::steps(vec![-0.2, -0.1, 0.], vec![10., 0.]);
     let mut outlet = reach("Outlet", "Pond", "Sea", RiverTransport::Fixed { delay: 0. });
     outlet.gate = Bounds::new(0.025, 0.025);
     case.system.rivers = vec![wave, outlet];
@@ -720,12 +711,8 @@ fn short_distributed_wave_cannot_hide_storage_or_level_violations_between_sample
     let schedule = problem.reconstruct(&controls).unwrap();
     assert!(schedule.validation.feasible);
     let next = problem.restart_case(&schedule, 1.).unwrap();
-    let history = next.system.reservoirs[1]
-        .operation
-        .history
-        .as_ref()
-        .unwrap();
-    let maximum = history.storage.iter().copied().fold(0., f64::max);
+    let history = &next.system.reservoirs[1].operation.history;
+    let maximum = history.values.iter().flatten().copied().fold(0., f64::max);
     assert!((maximum - 3665.8).abs() < 1e-6, "{maximum}");
 }
 
@@ -788,7 +775,7 @@ fn limited_pond_wave() -> (ScheduleCase, Controls) {
         slope: 0.001,
         curvature: 0.,
     };
-    case.system.rivers[0].history_release[0] = 1.5;
+    case.system.rivers[0].history.values[0] = vec![1.5];
     case.system.rivers[1].gate = Bounds::new(0., 0.005);
     (case, controls)
 }
@@ -977,12 +964,11 @@ fn dispersed_turbine_outfall_respects_a_shared_downstream_capacity() {
             curves: vec![DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
         },
     );
-    tailrace.history_grid = vec![-1., 0.];
     let mut outlet = reach("Outlet", "Join", "Sea", RiverTransport::Fixed { delay: 0. });
     for (capacity, optimum) in [(15., 15.), (40., 30.)] {
         // Arrival ramps from the historical rate to total generation flow.
         // Any increase above a binding limit violates even the first cell mean.
-        tailrace.history_release = vec![optimum];
+        tailrace.history = History::steps(vec![-1., 0.], vec![optimum]);
         outlet.capacity = capacity;
         case.system.rivers = vec![tailrace.clone(), outlet.clone()];
         for cells in [1, 8, 32] {

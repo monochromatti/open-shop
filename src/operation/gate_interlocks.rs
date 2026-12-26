@@ -1,5 +1,5 @@
 //! Open-gate counts and plant shutdown obligations after a gate closes.
-use crate::{Error, ScheduleCase};
+use crate::{Error, ScheduleCase, UnitHistory};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -12,8 +12,6 @@ pub struct ClosureWait {
     pub tunnels: Vec<String>,
     pub plants: Vec<String>,
     pub hours: f64,
-    #[serde(default)]
-    pub initial_remaining: f64,
 }
 /// Count positive gate positions, regardless of whether a tunnel carries water.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,7 +66,7 @@ impl GateInterlocks {
         data.initial_open = s
             .tunnels
             .iter()
-            .map(|e| e.initial_opening.unwrap_or(e.opening) > 0.)
+            .map(|e| e.previous_opening() > 0.)
             .collect();
         for rule in &s.tunnel_interlocks {
             let invalid = |message: &str| Error::Input(format!("{}: {message}", rule.name));
@@ -122,14 +120,9 @@ impl GateInterlocks {
             for wait in &rule.closures {
                 if !wait.hours.is_finite()
                     || wait.hours < 0.
-                    || !wait.initial_remaining.is_finite()
-                    || wait.initial_remaining < 0.
-                    || wait.initial_remaining > wait.hours
                     || !(*case.grid.last().unwrap() + wait.hours).is_finite()
                 {
-                    return Err(invalid(
-                        "closure waits must be finite and nonnegative, with remaining wait no longer than the full wait",
-                    ));
+                    return Err(invalid("closure waits must be finite and nonnegative"));
                 }
                 let mut seen = HashSet::new();
                 let members = wait
@@ -170,19 +163,27 @@ impl GateInterlocks {
                         "a positive closure wait needs tunnels and protected plants",
                     ));
                 }
-                if wait.initial_remaining > 0.
+                // Gates that closed before the start and still hold the plants.
+                let pending: Vec<f64> = members
+                    .iter()
+                    .flat_map(|&e| s.tunnels[e].opening_history.stops())
+                    .filter(|closed| closed + wait.hours > start)
+                    .collect();
+                let first = pending.iter().copied().fold(start, f64::min);
+                if !pending.is_empty()
                     && units.iter().any(|&g| {
-                        s.units[g].operation.initial_on
-                            || s.units[g].operation.initial_duration
-                                < wait.hours - wait.initial_remaining
+                        let state = UnitHistory::state(&[&s.units[g].operation.history]);
+                        state.on || state.hours < start - first
                     })
                 {
                     return Err(invalid(
                         "initial protected-unit history does not cover the pending closure wait",
                     ));
                 }
-                let initial = 0..case.grid[..nt]
-                    .partition_point(|time| *time - start < wait.initial_remaining);
+                let until = pending
+                    .iter()
+                    .fold(start, |until, closed| until.max(closed + wait.hours));
+                let initial = 0..case.grid[..nt].partition_point(|time| *time < until);
                 let after_closure = (0..nt)
                     .map(|t| {
                         t..case.grid[..nt].partition_point(|time| *time - case.grid[t] < wait.hours)

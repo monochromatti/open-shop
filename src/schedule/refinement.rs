@@ -816,9 +816,7 @@ mod tests {
                 allocation: 1.,
                 inflow: 0.,
                 water_value: 0.,
-                history_grid: vec![],
-                history_release: vec![],
-                history_bernstein: vec![],
+                history: Default::default(),
             }],
             ..Default::default()
         };

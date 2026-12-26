@@ -2,9 +2,8 @@ use openshop::*;
 use std::collections::BTreeMap;
 
 fn pressure_loop() -> ScheduleCase {
-    ScheduleCase {
-        terminal_values: vec![],
-        system: HydroSystem {
+    ScheduleCase::new(
+        HydroSystem {
             reservoirs: vec![Reservoir {
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
@@ -41,16 +40,9 @@ fn pressure_loop() -> ScheduleCase {
             ],
             ..Default::default()
         },
-        grid: vec![0., 1., 1.5],
-        prices: vec![100., 20.],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
-        operations: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-    }
+        vec![0., 1., 1.5],
+        vec![100., 20.],
+    )
 }
 
 #[test]
@@ -1185,9 +1177,7 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
         allocation: 1.,
         inflow: 0.,
         water_value: 0.,
-        history_grid: vec![],
-        history_release: vec![],
-        history_bernstein: vec![],
+        history: Default::default(),
     });
     let error = SchedulingProblem::new(&c).err().unwrap().to_string();
     assert!(error.contains("zero-resistance"), "{error}");

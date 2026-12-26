@@ -116,7 +116,7 @@ impl<'m> Gates<'m> {
             let mut positions = Vec::new();
             let mut branches = Vec::new();
             let mut open_row = Vec::new();
-            let mut previous = zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
+            let mut previous = zero + tunnel.previous_opening();
             for (j, interval) in intervals.iter().enumerate() {
                 let choice = interval.positions.len() > 1;
                 let lower = if topology.tunnel_outfalls[e].is_some() {

@@ -251,23 +251,15 @@ mod tests {
         };
         let mut tunnel = crate::Tunnel::new("Link", "Upper", "Lower", 10., 5.);
         tunnel.continuous_opening = Some(Bounds::new(0.2, 1.));
-        let case = ScheduleCase {
-            system: HydroSystem {
+        let case = ScheduleCase::new(
+            HydroSystem {
                 reservoirs: vec![lake("Upper", 100.), lake("Lower", 20.)],
                 tunnels: vec![tunnel],
                 ..Default::default()
             },
-            grid: vec![0., 1., 2.],
-            prices: vec![0.; 2],
-            transport_substeps: 1,
-            terminal_values: vec![],
-            soft_constraints: vec![],
-            reserve_groups: vec![],
-            flow_requirements: vec![],
-            operations: vec![],
-            inflows: Default::default(),
-            commitment: Default::default(),
-        };
+            vec![0., 1., 2.],
+            vec![0.; 2],
+        );
         let problem = PreparedProblem::new(&case).unwrap();
         let opening = vec![vec![0.3, 0.75]];
         let controls = crate::Controls {

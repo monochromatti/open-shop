@@ -1,6 +1,5 @@
 //! Priced routed water usage and priced deviations from named flow targets.
 use openshop::*;
-use std::collections::BTreeMap;
 
 fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
     Reservoir {
@@ -33,9 +32,7 @@ fn reach(name: &str, cost: f64) -> River {
         allocation: 1.,
         inflow: 0.,
         water_value: 0.,
-        history_grid: vec![],
-        history_release: vec![],
-        history_bernstein: vec![],
+        history: Default::default(),
     }
 }
 /// A valued lake that must release 5 m³/s in total through rivers A and B.
@@ -45,25 +42,20 @@ fn routes(grid: Vec<f64>, cost_a: f64, cost_b: f64) -> ScheduleCase {
     gauge.min_flow = 5.;
     let n = grid.len() - 1;
     ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
         flow_requirements: vec![gauge],
-        transport_substeps: 1,
-        operations: vec![],
-        system: HydroSystem {
-            reservoirs: vec![lake("Lake", 100., 5e5, 0.001)],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.,
-            }],
-            rivers: vec![reach("A", cost_a), reach("B", cost_b)],
-            ..Default::default()
-        },
-        grid,
-        prices: vec![0.; n],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
+        ..ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![lake("Lake", 100., 5e5, 0.001)],
+                boundaries: vec![Boundary {
+                    name: "Sea".into(),
+                    head: 0.,
+                }],
+                rivers: vec![reach("A", cost_a), reach("B", cost_b)],
+                ..Default::default()
+            },
+            grid,
+            vec![0.; n],
+        )
     }
 }
 fn solve(c: &ScheduleCase) -> Schedule {
@@ -83,7 +75,7 @@ fn usage_cost_charges_released_volume_not_rate_changes() {
     // 5 m³/s for 2 h through A at 3 currency per (m³/s)·h: 3 · 5 · 2 = 30.
     for grid in [vec![0., 2.], vec![0., 0.5, 2.]] {
         let mut c = routes(grid, 3., 100.);
-        c.system.rivers[0].operation.initial_release = Some(5.);
+        c.system.rivers[0].history = History::steps(vec![-1., 0.], vec![5.]);
         c.system.rivers[0].operation.flow_change_cost = 7.;
         let s = solve(&c);
         let problem = SchedulingProblem::new(&c).unwrap();
@@ -115,7 +107,6 @@ fn closed_tunnel(allowance: f64) -> ScheduleCase {
     let mut gauge = FlowRequirement::new("Tunnel flow");
     gauge.tunnels = vec!["Link".into()];
     ScheduleCase {
-        terminal_values: vec![],
         soft_constraints: vec![SoftConstraint {
             name: "Tunnel minimum".into(),
             target: SoftTarget::ObservedFlow {
@@ -130,24 +121,22 @@ fn closed_tunnel(allowance: f64) -> ScheduleCase {
             }),
             upper: None,
         }],
-        reserve_groups: vec![],
         flow_requirements: vec![gauge],
-        transport_substeps: 1,
         operations: vec![OperationalSeries {
             object: Object::Tunnel("Link".into()),
             attribute: Attribute::Opening,
             times: vec![0.],
             values: vec![0.],
         }],
-        system: HydroSystem {
-            reservoirs: vec![lake("Upper", 100., 5e5, 0.), lake("Lower", 20., 1e5, 0.)],
-            tunnels: vec![link],
-            ..Default::default()
-        },
-        grid: vec![0., 1., 2.],
-        prices: vec![0.; 2],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
+        ..ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![lake("Upper", 100., 5e5, 0.), lake("Lower", 20., 1e5, 0.)],
+                tunnels: vec![link],
+                ..Default::default()
+            },
+            vec![0., 1., 2.],
+            vec![0.; 2],
+        )
     }
 }
 

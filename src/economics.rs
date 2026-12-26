@@ -129,7 +129,7 @@ pub(crate) fn gate_adjustment_cost(tunnels: &[crate::Tunnel], openings: &[Vec<f6
         .iter()
         .zip(openings)
         .map(|(e, row)| {
-            let mut previous = e.initial_opening.unwrap_or(e.opening);
+            let mut previous = e.previous_opening();
             row.iter()
                 .map(|&a| {
                     let cost = (a - previous).abs() * e.gate_adjustment_cost;

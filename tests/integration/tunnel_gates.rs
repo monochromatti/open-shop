@@ -1,5 +1,4 @@
 use openshop::*;
-use std::collections::BTreeMap;
 fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
     Reservoir {
         name: name.into(),
@@ -20,23 +19,15 @@ fn case() -> ScheduleCase {
     e.opening = 0.;
     e.gate_positions = vec![0., 0.25, 1.];
     e.gate_adjustment_cost = 10.;
-    ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: vec![],
-        system: HydroSystem {
+    ScheduleCase::new(
+        HydroSystem {
             reservoirs: vec![lake("Upper", 100., 5e5, 0.), lake("Lower", 20., 1e5, 0.01)],
             tunnels: vec![e],
             ..Default::default()
         },
-        grid: vec![0., 1., 2.],
-        prices: vec![0.; 2],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
-    }
+        vec![0., 1., 2.],
+        vec![0.; 2],
+    )
 }
 fn solve(c: &ScheduleCase) -> Schedule {
     let s = SchedulingProblem::new(c)
@@ -124,7 +115,7 @@ fn undeclared_schedules_and_invalid_initial_gate_positions_are_rejected() {
     });
     assert!(SchedulingProblem::new(&c).is_err());
     c.operations.clear();
-    c.system.tunnels[0].initial_opening = Some(0.5);
+    c.system.tunnels[0].opening_history = History::steps(vec![-1., 0.], vec![0.5]);
     assert!(SchedulingProblem::new(&c).is_err());
 }
 
@@ -292,15 +283,15 @@ fn continuous_gate_inputs_are_validated() {
     // An open initial position in the range is admitted, and a restart that
     // leaves the gate at an interior opening gives a valid case.
     let mut c = continuous(None, vec![3., 3.]);
-    c.system.tunnels[0].initial_opening = Some(0.5);
+    c.system.tunnels[0].opening_history = History::steps(vec![-1., 0.], vec![0.5]);
     let s = solve(&c);
     let next = SchedulingProblem::new(&c)
         .unwrap()
         .restart_case(&s, 1.)
         .unwrap();
-    assert!((next.system.tunnels[0].initial_opening.unwrap() - 0.5625).abs() < 1e-6);
+    assert!((next.system.tunnels[0].opening_history.last().unwrap() - 0.5625).abs() < 1e-6);
     assert!(SchedulingProblem::new(&next).is_ok());
-    c.system.tunnels[0].initial_opening = Some(0.1);
+    c.system.tunnels[0].opening_history = History::steps(vec![-1., 0.], vec![0.1]);
     assert!(SchedulingProblem::new(&c).is_err());
     // A prescribed opening in the range is held, also in the continuous mode.
     let mut c = continuous(None, vec![0., 100.]);

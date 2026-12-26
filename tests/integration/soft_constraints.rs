@@ -3,45 +3,40 @@ use std::collections::BTreeMap;
 
 fn case() -> ScheduleCase {
     ScheduleCase {
-        terminal_values: vec![],
-        system: HydroSystem {
-            reservoirs: vec![Reservoir {
-                name: "Lake".into(),
-                storage: Bounds::new(1e6, 4e6),
-                initial_storage: 3e6,
-                water_value: 0.,
-                operation: Default::default(),
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 40.,
-                    slope: 20e-6,
-                    curvature: 0.,
-                },
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 20.,
-            }],
-            plants: vec![Plant::new("Station", "Lake", "Sea")],
-            units: vec![Unit::new(
-                "Unit",
-                "Station",
-                Bounds::new(5., 20.),
-                Bounds::new(1., 25.),
-                Bounds::new(35., 105.),
-                Efficiency::constant(0.9),
-            )],
-            ..Default::default()
-        },
-        grid: vec![0., 0.5, 2.],
-        prices: vec![100.; 2],
-        inflows: BTreeMap::new(),
         commitment: BTreeMap::from([("Unit".into(), vec![true; 2])]),
-        operations: vec![],
-        transport_substeps: 1,
-        flow_requirements: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
+        ..ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![Reservoir {
+                    name: "Lake".into(),
+                    storage: Bounds::new(1e6, 4e6),
+                    initial_storage: 3e6,
+                    water_value: 0.,
+                    operation: Default::default(),
+                    level: StorageCurve::Polynomial {
+                        reference_volume: 0.,
+                        elevation: 40.,
+                        slope: 20e-6,
+                        curvature: 0.,
+                    },
+                }],
+                boundaries: vec![Boundary {
+                    name: "Sea".into(),
+                    head: 20.,
+                }],
+                plants: vec![Plant::new("Station", "Lake", "Sea")],
+                units: vec![Unit::new(
+                    "Unit",
+                    "Station",
+                    Bounds::new(5., 20.),
+                    Bounds::new(1., 25.),
+                    Bounds::new(35., 105.),
+                    Efficiency::constant(0.9),
+                )],
+                ..Default::default()
+            },
+            vec![0., 0.5, 2.],
+            vec![100.; 2],
+        )
     }
 }
 fn lower(target: SoftTarget, value: f64, allowance: f64, cost: f64) -> SoftConstraint {

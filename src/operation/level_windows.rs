@@ -10,13 +10,6 @@ pub struct LevelWindow {
     pub end_time: f64,
     pub max_change: f64,
 }
-/// Observed storage vertices, m³, connected by linear interpolation in time.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StorageHistory {
-    pub times: Vec<f64>,
-    pub storage: Vec<f64>,
-}
 pub(crate) struct StoragePoint {
     pub interval: usize,
     pub fraction: f64,
@@ -45,24 +38,15 @@ impl LevelEquations {
         for (i, r) in case.system.reservoirs.iter().enumerate() {
             let mesh = layout.node(i);
             let invalid = |message: &str| Error::Input(format!("{}: {message}", r.name));
-            if let Some(h) = &r.operation.history {
-                if h.times.is_empty()
-                    || h.times.len() != h.storage.len()
-                    || h.times.last() != Some(&start)
-                    || h.storage.last() != Some(&r.initial_storage)
-                    || !h.times.iter().all(|v| v.is_finite())
-                    || !h
-                        .times
-                        .windows(2)
-                        .all(|w| w[1] > w[0] && (w[1] - w[0]).is_finite())
-                    || !h.storage.iter().all(|v| v.is_finite() && *v >= 0.)
-                {
-                    return Err(invalid(
-                        "storage history must be finite, ordered and end at the initial storage and time",
-                    ));
-                }
-                let lo = h.storage.iter().copied().fold(r.storage.min, f64::min);
-                let hi = h.storage.iter().copied().fold(r.storage.max, f64::max);
+            let history = &r.operation.history;
+            history.validate(&r.name, start)?;
+            if history.last().is_some_and(|v| v != r.initial_storage) {
+                return Err(invalid("past storage must end at the initial storage"));
+            }
+            if !history.is_empty() {
+                let past = history.range(history.times[0], start)?;
+                let lo = past.min.min(r.storage.min);
+                let hi = past.max.max(r.storage.max);
                 r.level.validate(Bounds::new(lo, hi), &r.name)?;
             }
             for w in &r.operation.level_windows {
@@ -89,32 +73,13 @@ impl LevelEquations {
                 }
                 let mut known_levels = Vec::new();
                 if w.start_time < start {
-                    let h = r
-                        .operation
-                        .history
-                        .as_ref()
-                        .filter(|h| h.times[0] <= w.start_time)
-                        .ok_or_else(|| {
-                            invalid("level window requires complete earlier storage history")
-                        })?;
-                    let a = w.start_time;
-                    let b = w.end_time.min(start);
-                    let mut times = vec![a];
-                    times.extend(h.times.iter().copied().filter(|t| a < *t && *t < b));
-                    times.push(b);
-                    for time in times {
-                        let k = h
-                            .times
-                            .partition_point(|t| *t <= time)
-                            .saturating_sub(1)
-                            .min(h.times.len() - 2);
-                        let fraction = (time - h.times[k]) / (h.times[k + 1] - h.times[k]);
-                        known_levels.push(
-                            r.level.level(
-                                h.storage[k] * (1. - fraction) + h.storage[k + 1] * fraction,
-                            )?,
-                        );
+                    if !history.reaches(w.start_time) {
+                        return Err(invalid(
+                            "level window requires complete earlier storage history",
+                        ));
                     }
+                    let past = history.range(w.start_time, w.end_time.min(start))?;
+                    known_levels.extend([r.level.level(past.min)?, r.level.level(past.max)?]);
                 }
                 if w.start_time <= start {
                     known_levels.push(r.level.level(r.initial_storage)?);

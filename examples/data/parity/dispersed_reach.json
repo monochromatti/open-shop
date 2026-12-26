@@ -149,13 +149,12 @@
       }
      ]
     },
-    "history_grid": [
+    "history": {"times": [
      -6.0,
      0.0
-    ],
-    "history_release": [
+    ], "values": [
      8.0
-    ]
+    ]}
    }
   ]
  },

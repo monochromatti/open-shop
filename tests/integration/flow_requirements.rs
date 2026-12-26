@@ -2,45 +2,40 @@ use openshop::*;
 use std::collections::BTreeMap;
 fn case() -> ScheduleCase {
     ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: vec![],
-        system: HydroSystem {
-            reservoirs: vec![Reservoir {
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 0.,
-                    curvature: 0.,
-                },
-                water_value: 0.,
-                operation: Default::default(),
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.,
-            }],
-            plants: vec![Plant::new("Station", "Lake", "Sea")],
-            units: vec![Unit::new(
-                "Unit",
-                "Station",
-                Bounds::new(1., 20.),
-                Bounds::new(0., 30.),
-                Bounds::new(90., 110.),
-                Efficiency::constant(0.9),
-            )],
-            ..Default::default()
-        },
-        grid: vec![0., 1., 3.],
-        prices: vec![100., 10.],
-        inflows: BTreeMap::new(),
         commitment: BTreeMap::from([("Unit".into(), vec![true; 2])]),
+        ..ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![Reservoir {
+                    name: "Lake".into(),
+                    storage: Bounds::new(0., 1e6),
+                    initial_storage: 5e5,
+                    level: StorageCurve::Polynomial {
+                        reference_volume: 0.,
+                        elevation: 100.,
+                        slope: 0.,
+                        curvature: 0.,
+                    },
+                    water_value: 0.,
+                    operation: Default::default(),
+                }],
+                boundaries: vec![Boundary {
+                    name: "Sea".into(),
+                    head: 0.,
+                }],
+                plants: vec![Plant::new("Station", "Lake", "Sea")],
+                units: vec![Unit::new(
+                    "Unit",
+                    "Station",
+                    Bounds::new(1., 20.),
+                    Bounds::new(0., 30.),
+                    Bounds::new(90., 110.),
+                    Efficiency::constant(0.9),
+                )],
+                ..Default::default()
+            },
+            vec![0., 1., 3.],
+            vec![100., 10.],
+        )
     }
 }
 fn gauge() -> FlowRequirement {
@@ -93,8 +88,7 @@ fn volume_window_integrates_partial_intervals_without_counting_initial_volume_tw
 fn rolling_average_ramps_check_both_sides_of_a_control_change() {
     let mut c = case();
     let mut r = gauge();
-    r.history_grid = vec![-2., -1., 0.];
-    r.history_flow = vec![2., 4.];
+    r.history = History::steps(vec![-2., -1., 0.], vec![2., 4.]);
     r.rolling_ramps.push(RollingRamp {
         hours: 1.,
         up: Some(1.),
@@ -109,8 +103,7 @@ fn rolling_average_ramps_check_both_sides_of_a_control_change() {
 fn period_ramps_use_time_weighted_historical_averages() {
     let mut c = case();
     let mut r = gauge();
-    r.history_grid = vec![-1., -0.25, 0.];
-    r.history_flow = vec![2., 10.];
+    r.history = History::steps(vec![-1., -0.25, 0.], vec![2., 10.]);
     r.period_ramps.push(PeriodRamp {
         grid: vec![-1., 0., 1., 3.],
         up: Some(2.),
@@ -125,8 +118,7 @@ fn period_ramps_use_time_weighted_historical_averages() {
 fn a_window_crossing_the_start_uses_the_complete_flow_history() {
     let mut c = case();
     let mut r = gauge();
-    r.history_grid = vec![-1., -0.25, 0.];
-    r.history_flow = vec![2., 10.];
+    r.history = History::steps(vec![-1., -0.25, 0.], vec![2., 10.]);
     r.volume_windows.push(VolumeWindow {
         start_time: -0.5,
         end_time: 1.5,
@@ -154,7 +146,7 @@ fn observations_retain_signed_tunnel_flow() {
         discharge_river: None,
         gate_positions: vec![],
         continuous_opening: None,
-        initial_opening: None,
+        opening_history: Default::default(),
         gate_adjustment_cost: 0.,
         passage: None,
     });

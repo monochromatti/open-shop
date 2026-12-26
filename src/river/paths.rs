@@ -130,10 +130,10 @@ pub(super) fn build(
             has_projection = true;
         }
         // Each reach's recorded emissions take precedence before the horizon.
-        let history = RiverWave::history(reach)?;
-        let emitted = match &history {
-            Some(history) => RiverWave::sum(&[(1., history), (1., &current)])?,
-            None => current,
+        let emitted = if reach.history.is_empty() {
+            current
+        } else {
+            RiverWave::sum(&[(1., &reach.history.wave()?), (1., &current)])?
         };
         let (emitted, arrival, transit) = route(
             emitted,
@@ -653,7 +653,7 @@ fn roots(coefficients: &[f64]) -> Vec<f64> {
     result
 }
 
-pub(super) fn extrema(coefficients: &[f64]) -> impl Iterator<Item = (f64, f64)> + '_ {
+pub(crate) fn extrema(coefficients: &[f64]) -> impl Iterator<Item = (f64, f64)> + '_ {
     std::iter::once(0.)
         .chain(roots(&derivative(coefficients)))
         .chain([1.])

@@ -3,7 +3,7 @@
 pub(crate) mod prepared;
 pub(crate) mod time_layout;
 
-use crate::Error;
+use crate::{Error, History};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -262,8 +262,9 @@ pub struct Tunnel {
     /// may then list only `0`, which permits exact closure.
     #[serde(default)]
     pub continuous_opening: Option<Bounds>,
-    #[serde(default)]
-    pub initial_opening: Option<f64>,
+    /// Gate opening before the start. If empty, the gate stood at `opening`.
+    #[serde(default, skip_serializing_if = "History::is_empty")]
+    pub opening_history: History,
     #[serde(default)]
     pub gate_adjustment_cost: f64,
     /// Physical description that replaces `loss_factor`, which must then be
@@ -273,6 +274,11 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
+    /// Opening just before the start.
+    pub(crate) fn previous_opening(&self) -> f64 {
+        self.opening_history.last().unwrap_or(self.opening)
+    }
+
     pub fn new(
         name: impl Into<String>,
         source: impl Into<String>,
@@ -289,7 +295,7 @@ impl Tunnel {
             opening: 1.,
             gate_positions: vec![],
             continuous_opening: None,
-            initial_opening: None,
+            opening_history: History::default(),
             gate_adjustment_cost: 0.,
             discharge_river: None,
             passage: None,
@@ -649,15 +655,10 @@ pub struct River {
     /// Terminal inventory value, currency/m³.
     #[serde(default)]
     pub water_value: f64,
-    /// Historical release intervals; omitted history means zero past release.
-    #[serde(default)]
-    pub history_grid: Vec<f64>,
-    #[serde(default)]
-    pub history_release: Vec<f64>,
-    /// Optional polynomial rates on the historical intervals, in the
-    /// Bernstein basis. When supplied, `history_release` contains their means.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub history_bernstein: Vec<Vec<f64>>,
+    /// Release into the reach before the start, m³/s, which may still be on
+    /// its way. If empty, no water was released.
+    #[serde(default, skip_serializing_if = "History::is_empty")]
+    pub history: History,
 }
 
 fn gate_range() -> Bounds {
@@ -690,6 +691,11 @@ pub struct ScheduleCase {
     pub system: HydroSystem,
     /// Control-interval boundaries, hours. Durations may differ.
     pub grid: Vec<f64>,
+    /// Length in hours of the operating interval before the start. The change
+    /// to the first interval starts from the mean over it. By default it is as
+    /// long as the first interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_interval_hours: Option<f64>,
     /// Currency/MWh, one value per control interval.
     pub prices: Vec<f64>,
     /// Reservoir inflows in m³/s; omitted reservoirs have zero inflow.
@@ -712,6 +718,7 @@ impl ScheduleCase {
         Self {
             system,
             grid,
+            previous_interval_hours: None,
             prices,
             terminal_values: vec![],
             inflows: BTreeMap::new(),
@@ -747,8 +754,14 @@ impl ScheduleCase {
                 operation.arrival_window_grid.clone_from(&self.grid);
             }
         }
+        case.previous_interval_hours = Some(self.previous_hours());
         case.grid = grid;
         Ok(case)
+    }
+
+    pub(crate) fn previous_hours(&self) -> f64 {
+        self.previous_interval_hours
+            .unwrap_or(self.grid[1] - self.grid[0])
     }
 
     pub(crate) fn inflow(&self, r: usize, t: usize) -> f64 {

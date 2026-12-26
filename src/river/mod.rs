@@ -10,6 +10,7 @@ pub(crate) use head::HeadRule;
 pub(crate) mod history;
 pub(crate) mod operation;
 mod paths;
+pub(crate) use paths::extrema;
 pub(crate) mod transport;
 pub(crate) mod wave;
 
@@ -19,7 +20,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, HashMap};
 
-use crate::numerics::LinearForm;
+use crate::numerics::{LinearForm, accuracy::PHYSICAL};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReleaseSeries {
@@ -269,27 +270,28 @@ impl Routing {
                 )));
             }
             r.transport.validate(r.capacity, end)?;
-            let empty = r.history_grid.is_empty() && r.history_release.is_empty();
-            if !empty
-                && (r.history_grid.len() != r.history_release.len() + 1
-                    || r.history_grid.len() < 2
-                    || !r.history_grid.iter().all(|t| t.is_finite() && *t <= start)
-                    || !r.history_grid.windows(2).all(|w| w[1] > w[0])
-                    || !r.history_release.iter().all(|q| q.is_finite() && *q >= 0.))
+            // Releases may be negative by the rounding error of their polynomials.
+            r.history.validate(&r.name, start)?;
+            let tolerance = PHYSICAL * r.capacity.max(1.);
+            if r.history
+                .values
+                .iter()
+                .any(|row| extrema(row).any(|(_, rate)| rate < -tolerance))
             {
                 return Err(Error::Input(format!(
-                    "{}: invalid historical river releases",
+                    "{}: past releases must be nonnegative",
                     r.name
                 )));
             }
             if let crate::RiverTransport::Distributed { curves } = &r.transport
                 && curves.len() > 1
-                && r.history_release
+                && r.history
+                    .values
                     .iter()
-                    .any(|q| *q > curves.last().unwrap().reference_flow())
+                    .any(|row| row.len() > 1 || row[0] > curves.last().unwrap().reference_flow())
             {
                 return Err(Error::Input(format!(
-                    "{}: historical release exceeds delay reference domain",
+                    "{}: a delay that depends on flow needs past releases held within its flow range",
                     r.name
                 )));
             }
@@ -398,16 +400,16 @@ impl Routing {
     ) -> Result<(), Error> {
         let wave = &self.paths.release[r];
         let prefix = wave.window(wave.knots()[0], time)?.values(columns)?;
-        river.history_grid = prefix.knots().to_vec();
-        let rates = prefix.bernstein_values(&[]);
-        river.history_release = rates
-            .iter()
-            .map(|row| (row.iter().sum::<f64>() / row.len() as f64).max(0.))
-            .collect();
-        river.history_bernstein = if prefix.varies_within_intervals() {
-            rates
-        } else {
-            vec![]
+        river.history = crate::History {
+            times: prefix.knots().to_vec(),
+            values: prefix
+                .bernstein_values(&[])
+                .into_iter()
+                .map(|row| match row.iter().all(|q| *q == row[0]) {
+                    true => vec![row[0].max(0.)],
+                    false => row,
+                })
+                .collect(),
         };
         Ok(())
     }
@@ -534,20 +536,12 @@ mod tests {
             allocation: 1.,
             inflow: 0.,
             water_value: 0.,
-            history_grid: Vec::new(),
-            history_release: Vec::new(),
-            history_bernstein: vec![],
+            history: Default::default(),
         }
     }
     fn case(rivers: Vec<River>) -> ScheduleCase {
-        ScheduleCase {
-            terminal_values: vec![],
-            soft_constraints: vec![],
-            reserve_groups: vec![],
-            flow_requirements: vec![],
-            transport_substeps: 1,
-            operations: Default::default(),
-            system: HydroSystem {
+        ScheduleCase::new(
+            HydroSystem {
                 reservoirs: vec![Reservoir {
                     operation: Default::default(),
                     name: "Lake".into(),
@@ -568,11 +562,9 @@ mod tests {
                 rivers,
                 ..Default::default()
             },
-            grid: vec![0., 0.5, 1.5, 2.5],
-            prices: vec![0.; 3],
-            inflows: BTreeMap::new(),
-            commitment: BTreeMap::new(),
-        }
+            vec![0., 0.5, 1.5, 2.5],
+            vec![0.; 3],
+        )
     }
 
     fn prepare_routing(case: &ScheduleCase) -> Result<Routing, Error> {
@@ -591,8 +583,7 @@ mod tests {
                 crate::DelayCurve::new(100., vec![0.1, 0.3, 0.6], vec![0.7, 0.3]).unwrap(),
             ],
         };
-        incoming.history_grid = vec![-2., 0.];
-        incoming.history_release = vec![8.];
+        incoming.history = crate::History::steps(vec![-2., 0.], vec![8.]);
         let mut outlet = reach("Outlet", "Lower", "Sea", 0.2);
         outlet.capacity = 20.;
         outlet.passage = Some(crate::Passage::new(vec![crate::Element::reach_with_loss(
@@ -723,8 +714,7 @@ mod tests {
             crate::Section::rectangle(1., 1e-3).unwrap(),
             1. / 9.,
         )]));
-        a.history_grid = vec![-1., 0.];
-        a.history_release = vec![4.];
+        a.history = crate::History::steps(vec![-1., 0.], vec![4.]);
         let mut b = reach("B", "Lake", "Lower", 0.);
         b.transport = crate::RiverTransport::Distributed {
             curves: vec![
@@ -788,10 +778,11 @@ mod tests {
                     let source = layout.node(0);
                     let range = routing.columns.outlets[i].clone();
                     let series = river
-                        .history_grid
+                        .history
+                        .times
                         .windows(2)
                         .map(|w| (w[0], w[1]))
-                        .zip(river.history_release.iter().copied())
+                        .zip(river.history.values.iter().map(|q| q[0]))
                         .chain(
                             source
                                 .grid
@@ -834,8 +825,7 @@ mod tests {
     #[test]
     fn delayed_pulse_and_history_conserve_water_on_unequal_intervals() {
         let mut river = reach("River", "Lake", "Sea", 0.75);
-        river.history_grid = vec![-1., 0.];
-        river.history_release = vec![2.];
+        river.history = crate::History::steps(vec![-1., 0.], vec![2.]);
         let case = case(vec![river]);
         let routing = prepare_routing(&case).unwrap();
         let flow = [4., 8., 0.];
@@ -890,11 +880,9 @@ mod tests {
     #[test]
     fn dispersed_reach_preserves_fixed_delay_junction_events_and_history() {
         let mut a = reach("A", "Lake", "Merge", 0.25);
-        a.history_grid = vec![-1., 0.];
-        a.history_release = vec![2.];
+        a.history = crate::History::steps(vec![-1., 0.], vec![2.]);
         let mut b = reach("B", "Lake", "Merge", 0.75);
-        b.history_grid = vec![-1., 0.];
-        b.history_release = vec![3.];
+        b.history = crate::History::steps(vec![-1., 0.], vec![3.]);
         let mut downstream = reach("Dispersed", "Merge", "Sea", 0.);
         downstream.transport = crate::RiverTransport::Distributed {
             curves: vec![
@@ -902,8 +890,7 @@ mod tests {
                 crate::DelayCurve::new(100., vec![0.05, 0.25, 0.65], vec![0.7, 0.3]).unwrap(),
             ],
         };
-        downstream.history_grid = vec![-0.5, 0.];
-        downstream.history_release = vec![5.];
+        downstream.history = crate::History::steps(vec![-0.5, 0.], vec![5.]);
         let mut c = case(vec![a, b, downstream]);
         // The joined waveform is stated independently of the implementation's
         // release partition, including the water arriving from pre-horizon history.
@@ -1050,8 +1037,7 @@ mod tests {
     #[test]
     fn hydraulic_refinement_preserves_delayed_history_and_terminal_transit() {
         let mut river = reach("River", "Lake", "Sea", 0.75);
-        river.history_grid = vec![-1., 0.];
-        river.history_release = vec![2.];
+        river.history = crate::History::steps(vec![-1., 0.], vec![2.]);
         let c = case(vec![river]);
         let topology = c.topology().unwrap();
         let operating = crate::operation::data::OperatingData::new(&c, &topology).unwrap();

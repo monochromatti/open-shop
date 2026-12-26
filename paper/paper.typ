@@ -948,16 +948,13 @@ between positive positions is not a closure, and reopening does not cancel a
 wait. Controls change only at grid edges; a wait expiring inside an interval
 permits generation at the next edge.
 
-A pre-horizon closure can leave a residual wait $w_(ell d)^0$:
+A gate of the group that closed at $tau_c < tau_0$ still holds the plants when
 
-$ 0 <= w_(ell d)^0 <= L_ell^d, quad
-  u_(g k)=0 quad "when" quad tau_k-tau_0 < w_(ell d)^0. $ <eq:initialswitchwait>
+$ u_(g k)=0 quad "for" quad tau_k < tau_c + L_ell^d. $ <eq:initialswitchwait>
 
-For a positive residual, the protected units must initially be off with off-age
-at least $L_ell^d-w_(ell d)^0$. This makes their histories consistent with the
-implied closure time. Zero declares no pending wait. On restart we retain
-the latest unexpired closure deadline in each group, together with the gate
-positions and unit histories. Closing a gate at the restart edge starts a new
+If $tau_c + L_ell^d > tau_0$, the protected units must have been off since
+$tau_c$. The closure times follow from the past gate openings, which a restart
+extends together with the unit histories. Closing a gate at the restart edge starts a new
 wait in the continuation.
 
 == Flow observations and river operating states

@@ -1,5 +1,4 @@
 use openshop::*;
-use std::collections::BTreeMap;
 fn reservoir(name: &str, head: f64, volume: f64, slope: f64) -> Reservoir {
     Reservoir {
         name: name.into(),
@@ -28,15 +27,12 @@ fn river(source: &str, target: &str, element: Option<Element>) -> River {
         allocation: 1.,
         inflow: 0.,
         water_value: 0.,
-        history_grid: vec![],
-        history_release: vec![],
-        history_bernstein: vec![],
+        history: Default::default(),
     }
 }
 fn case(reservoirs: Vec<Reservoir>, r: River) -> ScheduleCase {
-    ScheduleCase {
-        terminal_values: vec![],
-        system: HydroSystem {
+    ScheduleCase::new(
+        HydroSystem {
             reservoirs,
             boundaries: vec![Boundary {
                 name: "Sea".into(),
@@ -45,16 +41,9 @@ fn case(reservoirs: Vec<Reservoir>, r: River) -> ScheduleCase {
             rivers: vec![r],
             ..Default::default()
         },
-        grid: vec![0., 0.5, 1.5],
-        prices: vec![0.; 2],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: vec![],
-    }
+        vec![0., 0.5, 1.5],
+        vec![0.; 2],
+    )
 }
 fn solve(c: &ScheduleCase) -> Schedule {
     let s = SchedulingProblem::new(c)

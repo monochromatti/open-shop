@@ -2,45 +2,40 @@ use openshop::*;
 use std::collections::BTreeMap;
 fn case() -> ScheduleCase {
     ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: vec![],
-        system: HydroSystem {
-            reservoirs: vec![Reservoir {
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 50.,
-                    slope: 1e-4,
-                    curvature: 0.,
-                },
-                water_value: 0.,
-                operation: Default::default(),
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.,
-            }],
-            plants: vec![Plant::new("Station", "Lake", "Sea")],
-            units: vec![Unit::new(
-                "Unit",
-                "Station",
-                Bounds::new(1., 20.),
-                Bounds::new(0., 30.),
-                Bounds::new(1., 200.),
-                Efficiency::constant(0.9),
-            )],
-            ..Default::default()
-        },
-        grid: vec![0., 1., 3.],
-        prices: vec![100., 10.],
-        inflows: BTreeMap::new(),
         commitment: BTreeMap::from([("Unit".into(), vec![true; 2])]),
+        ..ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![Reservoir {
+                    name: "Lake".into(),
+                    storage: Bounds::new(0., 1e6),
+                    initial_storage: 5e5,
+                    level: StorageCurve::Polynomial {
+                        reference_volume: 0.,
+                        elevation: 50.,
+                        slope: 1e-4,
+                        curvature: 0.,
+                    },
+                    water_value: 0.,
+                    operation: Default::default(),
+                }],
+                boundaries: vec![Boundary {
+                    name: "Sea".into(),
+                    head: 0.,
+                }],
+                plants: vec![Plant::new("Station", "Lake", "Sea")],
+                units: vec![Unit::new(
+                    "Unit",
+                    "Station",
+                    Bounds::new(1., 20.),
+                    Bounds::new(0., 30.),
+                    Bounds::new(1., 200.),
+                    Efficiency::constant(0.9),
+                )],
+                ..Default::default()
+            },
+            vec![0., 1., 3.],
+            vec![100., 10.],
+        )
     }
 }
 fn solve(c: &ScheduleCase) -> Schedule {
@@ -96,10 +91,7 @@ fn a_zero_level_range_keeps_inflow_and_discharge_balanced() {
 fn level_window_history_interpolates_storage_at_the_window_start() {
     let mut c = case();
     let op = &mut c.system.reservoirs[0].operation;
-    op.history = Some(StorageHistory {
-        times: vec![-1., 0.],
-        storage: vec![520000., 500000.],
-    });
+    op.history = History::line(vec![-1., 0.], &[520000., 500000.]);
     op.level_windows.push(LevelWindow {
         start_time: -0.5,
         end_time: 1.,
@@ -165,9 +157,7 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
         inflow: 0.1,
         water_value: 0.,
         gate: Bounds::new(0., 1.),
-        history_grid: vec![-0.5, -0.25, 0.],
-        history_release: vec![1., 0.],
-        history_bernstein: vec![],
+        history: openshop::History::steps(vec![-0.5, -0.25, 0.], vec![1., 0.]),
     });
     let s = solve(&c);
     assert!(s.validation.feasible, "{:?}", s.validation);
