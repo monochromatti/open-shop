@@ -104,6 +104,12 @@ the lines above the flow law are loose over such a range. Narrower ranges of
 volume, from the rule that a tunnel cannot lift a lake above its supplier,
 changed no bound and were not kept.
 
+A pipe that ends at turbines returns no water. The bound now narrows each tunnel
+flow to what its junctions can balance. That lowered the bounds of the
+March 2024, April 2020 and April 2021 weeks by 0.2 to 0.3%, at no cost in time.
+Their income changed by -0.4%, -0.5 to -1.0% and -0.1%. Small changes of the
+linear programs lead to other on/off plans, whose incomes differ by this much.
+
 The tree search does nothing on the week-long cases. For April 2020 its first
 linear program, with 47,000 columns and 138,000 rows, took 184 seconds and
 85,000 simplex iterations. After 464 seconds it was still at the first node and
@@ -282,6 +288,8 @@ about ten seconds.
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |
 | Keep every processor busy with new plans near the latest linear program | Up to 11% less income in the April 2020 week and 5% or more in two days of March 2024. The processors also solve these programs, and more plans leave less time for each |
 | Remember the dispatched plans when the search starts again on finer steps | The best plan of a small watercourse in 11 instead of 10 of 14 runs, which is within the variation between runs |
+| Bound over time how far a tunnel can lift a lake above its supplier | The bound of the March 2024 week fell by 0.4%, those of four other cases by 0.07% at most. Most linear programs took up to twice as long |
+| Narrow the volumes again with the prices of the final linear program, as if the best income were known from the start | The bound of the March 2024 week fell by 0.4%, and by 0.03% more the next time |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
 Dispatch once restarted from the lowest discharge when it could not reach the

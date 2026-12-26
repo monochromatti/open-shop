@@ -314,6 +314,7 @@ impl<'m> Master<'m> {
             &problem.routing,
         );
         let nt = mesh.dt.len();
+        let first = column_bounds.len();
         for (e, intervals) in operating.tunnels.iter().enumerate() {
             let (a, b) = topology.tunnel_nodes[e];
             for t in 0..nt {
@@ -347,14 +348,16 @@ impl<'m> Master<'m> {
                     .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |a, b| {
                         Bounds::new(a.min.min(b.min), a.max.max(b.max))
                     });
-                model.set_bounds(
-                    tunnel[[e, t]],
-                    bounds.min / flow_scale,
-                    bounds.max / flow_scale,
-                )?;
                 columns.push((tunnel[[e, t]] * flow_scale).into());
                 column_bounds.push(bounds);
             }
+        }
+        for t in 0..nt {
+            balance_junctions(problem, t, column_bounds);
+        }
+        for (k, bounds) in column_bounds[first..].iter().enumerate() {
+            let (low, high) = (bounds.min / flow_scale, bounds.max / flow_scale);
+            model.set_bounds(tunnel[[k / nt, k % nt]], low, high)?;
         }
         for (e, &r) in routing.outlets.iter().enumerate() {
             let law = &system.rivers[r].law;
@@ -625,5 +628,82 @@ impl<'m> Master<'m> {
             }
         }
         Ok(storage_domains)
+    }
+}
+
+/// Narrow the tunnel flows of step `t` to what each junction can balance:
+/// `s_e q_e = −Σ_{k≠e} s_k q_k`. A pipe that ends at turbines, for example,
+/// returns no water.
+fn balance_junctions(problem: &PreparedProblem<'_>, t: usize, flows: &mut [Bounds]) {
+    let system = &problem.case().system;
+    let topology = &problem.data.topology;
+    let (nt, nu, nr) = (
+        problem.mesh.dt.len(),
+        system.units.len(),
+        system.reservoirs.len(),
+    );
+    // A chain of junctions passes a limit on in as many rounds.
+    for _ in 0..system.junctions.len() {
+        for n in nr..nr + system.junctions.len() {
+            let tunnels = &topology.tunnel_incidence[n];
+            for &(e, sign) in tunnels {
+                let units = topology.incidence[n].iter().copied();
+                let others = tunnels.iter().filter(|(k, _)| *k != e);
+                let net = units
+                    .chain(others.map(|&(k, s)| (nu + k, s)))
+                    .fold(Bounds::new(0., 0.), |sum, (k, s)| {
+                        sum.add_scaled(-s / sign, flows[k * nt + t])
+                    });
+                let q = &mut flows[(nu + e) * nt + t];
+                *q = Bounds::new(q.min.max(net.min.min(q.max)), q.max.min(net.max.max(q.min)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pipe_carries_what_the_turbines_at_its_end_can_draw() {
+        let pipe = |name, source, target| {
+            serde_json::json!({"name": name, "source": source, "target": target,
+                "capacity": 60., "loss_factor": 0.001, "opening": 1.})
+        };
+        let case: crate::ScheduleCase = serde_json::from_value(serde_json::json!({
+            "grid": [0., 1.],
+            "prices": [50.],
+            "inflows": {},
+            "system": {
+                "reservoirs": [{"name": "Lake", "initial_storage": 1e6,
+                    "storage": {"min": 0., "max": 2e6}, "water_value": 0.01,
+                    "level": {"kind": "polynomial", "reference_volume": 0.,
+                        "elevation": 100., "slope": 1e-6, "curvature": 0.}}],
+                "junctions": [
+                    {"name": "Fork", "head": {"min": 0., "max": 200.}},
+                    {"name": "Intake", "head": {"min": 0., "max": 200.}},
+                ],
+                "boundaries": [{"name": "Sea", "head": 0.}],
+                "tunnels": [pipe("Main", "Lake", "Fork"), pipe("Penstock", "Fork", "Intake")],
+                "plants": [{"name": "Plant", "source": "Intake", "target": "Sea"}],
+                "units": [{"name": "Unit", "plant": "Plant", "loss_factor": 0.,
+                    "flow": {"min": 5., "max": 20.}, "power": {"min": 0., "max": 30.},
+                    "head": {"min": 5., "max": 200.},
+                    "efficiency": {"kind": "quadratic", "peak": 0.9, "best_flow": 15.,
+                        "flow_curvature": 0., "best_head": 0., "head_curvature": 0.}}],
+            },
+        }))
+        .unwrap();
+        let problem = PreparedProblem::new(&case).unwrap();
+        let steps = problem.mesh.dt.len();
+        let mut flows = vec![Bounds::new(0., 20.); steps];
+        flows.resize(3 * steps, Bounds::new(-60., 60.));
+        for t in 0..steps {
+            balance_junctions(&problem, t, &mut flows);
+        }
+        for q in &flows[steps..] {
+            assert!(q.min.abs() < 1e-9 && (q.max - 20.).abs() < 1e-9, "{q:?}");
+        }
     }
 }
