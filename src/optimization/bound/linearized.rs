@@ -28,14 +28,14 @@
 //! ```
 //!
 //! In a passage `R = 1/G_full`, and `D = R Q|Q|` with its discharge `Q(h_a, h_b)`
-//! depends on the opening instead. Its slopes vanish at the sill, so they are
-//! means as well, over a share of the reachable levels.
+//! depends on the opening instead. Its slopes `G(h) / G_full` are bounded, and we
+//! take them over a centimetre around `h°`. Over a wider range the flow into a
+//! lake below the sill would seem to depend on the level of that lake.
 //!
 //! Here `M` exceeds the residual of a position that carries no water. A mean
 //! flow can keep within the capacity `C` when the flow at an end of the step does
 //! not. A gate with a choice needs `|D| ≤ R_max C²` at both ends, where `D` follows
-//! from the volumes there. The
-//! changes of the heads are
+//! from the volumes there. The changes of the heads are
 //!
 //! ```text
 //!   lake      h − h° = L′(V°) (V̄ − V°),    L(V°) = h°
@@ -185,6 +185,9 @@ struct Machine {
     power: LinearTerms<'static>,
     on: LinearTerms<'static>,
 }
+
+/// Change of a level over which the slopes of a passage are taken, m.
+const LEVEL: f64 = 0.01;
 
 /// Discharges at which a unit's power is evaluated, less one.
 const FLOWS: usize = 16;
@@ -522,12 +525,10 @@ impl<'p> LocalLaws<'p> {
                     law.resistance * q * q.abs()
                 };
                 let slope = |i: usize| {
-                    let range = self.heads[t][[a, b][i]];
-                    let reach = (SHARE * (range.max - range.min)).max(SHARE * SHARE);
                     let (mut low, mut high) = (h, h);
-                    low[i] -= reach;
-                    high[i] += reach;
-                    (drive(high) - drive(low)) / (2. * reach)
+                    low[i] -= LEVEL / 2.;
+                    high[i] += LEVEL / 2.;
+                    (drive(high) - drive(low)) / LEVEL
                 };
                 (drive(h), [slope(0), slope(1)])
             }

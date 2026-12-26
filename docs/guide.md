@@ -917,7 +917,8 @@ points `√G` is linear, as the wetted area is.
 A tunnel that is submerged between two inlets above the lake floors (SHOP's
 `start_height`, `end_height` and inlet weir) consists of its loss and a crest at
 each end. A lake drains to its crest and no further, and
-water falls freely into a lake below the other one:
+water falls freely into a lake below the other one. SHOP applies the weir only
+where water enters the tunnel; `Element::Sill` states an end without it:
 
 ```rust
 use openshop::{Element, Error, Passage, Section};

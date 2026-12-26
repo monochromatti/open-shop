@@ -15,8 +15,8 @@ def flow(name):
     return {"flow": {"through": [name]}}
 
 
-def mouth(elevation, width):
-    """The end of a tunnel in a lake: water enters over a crest of this width."""
+def crest(elevation, width):
+    """The end of a tunnel in the lake that supplies it, at least this high."""
     return dict(kind="opening", floor=elevation,
                 section=dict(width=dict(x=[0.0, 1.0], y=[width, width]), open_top=True))
 
@@ -95,9 +95,11 @@ def schedule_case(case):
         dict(name=t["name"], source=t["source"], target=t["target"],
              capacity=t["capacity"],
              passage=[
-                 *([mouth(**t["source_mouth"])] if "source_mouth" in t else []),
+                 *([crest(**t["source_mouth"])] if "source_mouth" in t else []),
                  *([dict(kind="loss", factor=t["resistance"])] if t["resistance"] else []),
-                 *([mouth(**t["target_mouth"])] if "target_mouth" in t else []),
+                 # Above the lake there, water falls freely from the tunnel.
+                 *([dict(kind="sill", level=t["target_mouth"]["elevation"])]
+                   if "target_mouth" in t else []),
              ])
         for t in case["tunnels"]
     ]

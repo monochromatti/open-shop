@@ -7,6 +7,10 @@
   in the March 2024 week (most of 3.8% of its 6.4% gap). The lines above the
   tunnel law are loose while the levels can range over metres. See
   `docs/solver-experiments.md`.
+- The first linear program bounds the flow of a passage by three planes over all
+  reachable levels. In the January 2024 week it counts on 140 m³/s through a tunnel
+  that carries 87. Tighten these planes, and find out why the plans of March 2024
+  and April 2020 earn 3% and 10% less than the best known.
 - A better plan on finer time steps starts the search again, which forgets the
   plans already dispatched. Within a few seconds, small watercourses can then miss
   their best plan, depending on which thread finishes first.

@@ -55,9 +55,12 @@ instead of being clipped.
 
 Lakes that start above their tunnel mouths are kept above them. In winter and
 spring Førsvatn and Våmarvatn often start below: then the lake keeps its full
-storage range and that end of the tunnel becomes a crest at the height of the
-mouth, which water passes only above it. Its
-width is an estimate from the tunnel's length and friction. The gap
+storage range and no water passes that end of the tunnel below the height of the
+mouth. Water that enters the tunnel there passes a crest, whose
+width is an estimate from the tunnel's length and friction. Water that leaves
+it falls freely, without the depth that this takes: Totak then supplies
+Våmarvatn as long as it stands above the mouth. With a crest of the estimated
+width at this end too, income in the January week's first two days is 22% lower. The gap
 between schedule and bound is larger for winter starts; see the
 [solver benchmarks](../../docs/solver-experiments.md#current-inputs).
 

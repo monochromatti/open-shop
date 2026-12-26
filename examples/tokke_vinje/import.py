@@ -731,7 +731,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
     terminal_price = sum(terminal) / len(terminal)
     # Lakes that start above their tunnel mouths are kept above them.
     # A lake that starts below a mouth cannot keep it submerged: it gets the
-    # full storage range, and the tunnel end an explicit crest instead.
+    # full storage range, and the tunnel end an explicit element instead.
     minimum_wet_head = collections.defaultdict(float)
     dry_starts = {}
     for name, obj in model["tunnel"].items():
@@ -751,10 +751,9 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                 if linear(curve["y"], curve["x"], levels[lake]) < linear(
                     curve["y"], curve["x"], height
                 ):
-                    dry_starts[name, end] = {
-                        "elevation": height,
-                        "width": mouth_width(obj),
-                    }
+                    dry_starts[name, end] = {"elevation": height}
+                    if side == "from":
+                        dry_starts[name, end]["width"] = mouth_width(obj)
                 else:
                     minimum_wet_head[lake] = max(minimum_wet_head[lake], height)
     restrictions = []
@@ -1264,7 +1263,7 @@ def main():
             "The source's r_Vest_Vassdraget reach is retained: Lio discharge, four bypass/spill arrivals and dated local inflow merge before reaching Bandak. Zero delay preserves the earlier eliminated-reach physics.",
             "Environmental constraints, reserves and source soft-bound penalty semantics are excluded from this generation/hydraulic profile.",
             "Source river maximum flows are hard. Reservoirs may rise above HRL to the end of the source's extended level curve and spill over the crest at the source's spill cost.",
-            "Storage lower bounds are tightened where needed to keep documented inter-reservoir tunnel mouths submerged. A lake that starts below a mouth keeps its full storage range, and that tunnel end follows a wet/dry mouth law with an estimated inlet width (dry_tunnel_mouths).",
+            "Storage lower bounds are tightened where needed to keep documented inter-reservoir tunnel mouths submerged. A lake that starts below a mouth keeps its full storage range, and that tunnel end is explicit (dry_tunnel_mouths): a crest of estimated width where the lake supplies the tunnel, a sill where the tunnel supplies the lake.",
             "No artificial minimum efficiency is imposed; all supplied physical low-efficiency points are retained.",
             "Historical water levels use documented <=31-day interpolation plus Hyljelihyl/Vatjern constants and the Totak-derived Vaamarvatn extension.",
             "The dataset's final output_data is gitignored; topology is independently reconstructed from literal public notebook configuration without licensed SHOP.",
@@ -1293,7 +1292,7 @@ def main():
                 "turb_eff_curves": "reconstructed nominal-head knots, linear in discharge and independent of head; curves at other heads omitted",
             },
             "tunnel": {
-                "length": "only for the estimated width of explicit mouths",
+                "length": "only for the estimated width of explicit inlets",
                 "start_height": "storage bound, or explicit mouth where the lake starts below it",
                 "end_height": "storage bound, or explicit mouth where the lake starts below it",
                 "loss_factor": "exact q|q| loss equation",

@@ -233,9 +233,9 @@ class ExternalInputTests(unittest.TestCase):
                 )
                 system = IMPORTER.schedule_case(case)["system"]
                 lakes = {r["name"]: r for r in system["reservoirs"]}
-                # A crest at the end of a tunnel's passage.
-                mouths = {t["target"]: t["passage"][-1]["floor"] for t in system["tunnels"]
-                          if t["passage"] and t["passage"][-1]["kind"] == "opening"}
+                # A sill at the end of a tunnel's passage.
+                mouths = {t["target"]: t["passage"][-1]["level"] for t in system["tunnels"]
+                          if t["passage"] and t["passage"][-1]["kind"] == "sill"}
                 self.assertEqual(set(mouths), dry)
                 self.assertFalse(any(t["passage"] and t["passage"][0]["kind"] == "opening"
                                      for t in system["tunnels"]))

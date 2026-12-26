@@ -32,26 +32,35 @@ Results with the inputs that the repository now generates. The gap is that of
 
 | Case | Allowance (s) | Income | Gap | First schedule (s) |
 | --- | ---: | ---: | ---: | ---: |
-| Tokke–Vinje, 1 September 2024, 7 days | 45 | 5,763,847 | 0.82% | 16.2 |
-| The same, 14 days | 90 | 12,667,839 | 1.33% | 32.9 |
-| Tokke–Vinje, 15 January 2024, 2 days | 45 | 1,105,698 | 2.6% | 3.3 |
-| The same, 7 days | 100 | 4,082,411 | 3.4% | 26.3 |
-| Tokke–Vinje, 15 March 2024, 7 days | 100 | 1,669,008 | 7.2% | 15.7 |
-| Tokke–Vinje, 15 April 2020, 7 days | 100 | 93,702 | 5.3% | 9.0 |
-| Tokke–Vinje, 15 April 2021, 7 days | 45 | 1,631,398 | 7.2% | 14.8 |
-| Tokke–Vinje, 15 May 2022, 7 days | 45 | 29,292,261 | 1.1% | 11.2 |
-| `fixed`, 7 days | 15 | 493,918 | 1.18% | 0.7 |
-| `distributed`, 7 days | 15 | 493,417 | 1.24% | 2.0 |
-| `joined-lakes`, 7 days | 15 | 462,267 | 0.12% | 0.3 |
-| `shared-tunnel`, 7 days | 15 | 967,775 | 0.07% | 0.7 |
-| `river-lakes`, 7 days | 15 | 539,437 | 0.83% | 0.7 |
-| `adjustable-gates`, 7 days | 15 | 599,924 | 2.26% | 0.7 |
-| `small-forebay`, 7 days | 15 | 435,485 | 4.31% | 0.5 |
-| `small-forebay-distributed`, 7 days | 15 | 443,932 | 7.86% | 4.1 |
+| Tokke–Vinje, 1 September 2024, 7 days | 45 | 5,771,452 | 0.52% | 13.0 |
+| The same, 14 days | 90 | 12,671,477 | 1.20% | 34.5 |
+| Tokke–Vinje, 15 January 2024, 2 days | 45 | 1,105,923 | 2.6% | 3.8 |
+| The same, 7 days | 100 | 4,027,103 | 4.9% | 22.7 |
+| Tokke–Vinje, 15 March 2024, 7 days | 100 | 1,620,786 | 8.8% | 14.5 |
+| Tokke–Vinje, 15 April 2020, 7 days | 100 | 84,273 | 16.6% | 16.2 |
+| Tokke–Vinje, 15 April 2021, 7 days | 45 | 1,620,443 | 7.8% | 12.9 |
+| Tokke–Vinje, 15 May 2022, 7 days | 45 | 29,299,468 | 0.7% | 11.0 |
+| `fixed`, 7 days | 15 | 494,514 | 0.80% | 0.8 |
+| `distributed`, 7 days | 15 | 493,686 | 0.95% | 1.6 |
+| `joined-lakes`, 7 days | 15 | 462,267 | 0.11% | 0.3 |
+| `shared-tunnel`, 7 days | 15 | 967,781 | 0.07% | 0.7 |
+| `river-lakes`, 7 days | 15 | 540,760 | 0.08% | 1.0 |
+| `adjustable-gates`, 7 days | 15 | 599,925 | 2.26% | 0.9 |
+| `small-forebay`, 7 days | 15 | 435,542 | 4.24% | 0.4 |
+| `small-forebay-distributed`, 7 days | 15 | 442,782 | 8.13% | 3.9 |
 
 Times and gaps vary between runs: one bound step can finish just before or
 after the time limit. The September week also ended at 2.0%. After only 60
 seconds, the April 2020 week had an income of 83,000–92,000 and a gap of 8–19%.
+
+While each kind of tunnel end had its own law, some winter weeks earned more: 93,696
+in April 2020 and 1,673,687 in March 2024. The planes that now bound every passage
+are looser in the first linear program. In January it sends up to 140 m³/s from
+Totak to Våmarvatn, where the tunnel carries 87 m³/s, and the simulated Våmarvatn
+falls far below its floor. The laws that guide a plan are therefore written again
+near possible flows (`completion.rs`). Without this, the January week got no
+schedule in 60 seconds. In March and April the difference in flow is smaller, and
+the cause of the lower income is not settled.
 
 The winter starts gave no schedule before. Våmarvatn is then nearly empty, and
 the best plans draw it down to its lowest level. Its inflow through the open
@@ -162,7 +171,6 @@ Gap to the upper bound, with a target of 0.1%:
 | Cascade with spread-out delay, 7 days | 15 | 17.3% | 14.2% |
 
 Tokke–Vinje over fourteen days reaches a gap of 1.51% in 90 seconds.
-
 
 ## Partly full passages
 
