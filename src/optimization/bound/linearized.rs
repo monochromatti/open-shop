@@ -435,7 +435,7 @@ impl<'p> LocalLaws<'p> {
     /// The capacity `C` at both ends of a step,
     ///
     /// ```text
-    ///   σ (D − D°) ≤ R_max C² − |D°| + M (1 − w)
+    ///   ±D ≤ R_max C² + M (1 − w)
     /// ```
     ///
     /// for tunnels between lakes and boundaries. Junctions have no head there.
@@ -453,15 +453,16 @@ impl<'p> LocalLaws<'p> {
         let most = passage.resistance.max * capacity * capacity;
         let limit = |end: usize| {
             let drive = self.drive(passage, passage.resistance.max, head, &self.vertex, end);
-            let sign = drive.reference.signum();
-            let mut row = drive.change.at_most(sign);
-            let room = most - drive.reference.abs();
-            let free = drive.largest - room.min(0.);
-            row.terms.push((w.index(), free));
-            row.upper += room + free;
-            row
+            [1., -1.].map(|sign| {
+                let mut row = drive.change.clone().at_most(sign);
+                let room = most - sign * drive.reference;
+                let free = (drive.largest - room).max(0.);
+                row.terms.push((w.index(), free));
+                row.upper += room + free;
+                row
+            })
         };
-        vec![limit(t), limit(t + 1)]
+        [t, t + 1].into_iter().flat_map(limit).collect()
     }
 
     /// The driving head near the heads `h°`, with each lake `n` at `volume[n][at]`.

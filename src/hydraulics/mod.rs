@@ -431,8 +431,8 @@ impl HydraulicStep<'_, '_> {
             let (a, b) = topology.tunnel_nodes[e];
             let q = x[tunnel + k] * self.scales[tunnel + k];
             f[tunnel + k] = if let Some(r) = self.resistance[k] {
-                let drive = physics::mouth_drive(&s.tunnels[e], r, w.head[a], w.head[b]);
-                (drive - q * q.abs() * r) / self.rows[tunnel + k]
+                let (ha, hb) = (w.head[a], w.head[b]);
+                physics::tunnel_residual(&s.tunnels[e], r, ha, hb, q) / self.rows[tunnel + k]
             } else {
                 q / self.rows[tunnel + k]
             };

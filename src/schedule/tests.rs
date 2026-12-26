@@ -2484,3 +2484,36 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         Err(Error::TimeLimit)
     ));
 }
+
+#[test]
+fn no_water_passes_a_dry_mouth() {
+    // The mouth in the pond lies above the pond and the lake. Water in the pond is
+    // worth more, so a leak from the lake would raise the income.
+    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+        "grid": [0., 1., 2.],
+        "prices": [1.77, 48.8],
+        "inflows": {"Lake": [1.88, 3.93]},
+        "system": {
+            "reservoirs": [
+                lake_json("Lake", [60., 0.], 2.05e5, 1.77e5, 0.0046),
+                lake_json("Pond", [62.7, 0.], 2.59e5, 1.09e5, 0.00897),
+            ],
+            "junctions": [],
+            "boundaries": [],
+            "tunnels": [{"name": "Link", "source": "Pond", "target": "Lake",
+                "capacity": 10.9, "loss_factor": 0.028, "opening": 1.,
+                "source_mouth": {"elevation": 63.9, "weir_coefficient": 9.74},
+                "target_mouth": {"elevation": 58.5, "weir_coefficient": 19.6}}],
+            "plants": [],
+            "units": [],
+        },
+    }))
+    .unwrap();
+    let schedule = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve(&SolveOptions::default())
+        .unwrap();
+    assert!(schedule.validation.feasible);
+    let inflow = 3600. * (1.88 + 3.93) * 0.0046;
+    assert!((schedule.objective - inflow).abs() < 1e-6 * inflow);
+}
