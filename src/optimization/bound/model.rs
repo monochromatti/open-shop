@@ -44,6 +44,8 @@ fn solver_options(
     let options = ScipOptions::default()
         .time_limit(time_limit)
         .threads(1)
+        // The interrupt signal belongs to the program that calls this library.
+        .bool_param("misc/catchctrlc", false)
         .int_param("lp/scaling", 2)
         // Presolving after a restart reports a dual bound below the optimum,
         // which the limit below would accept.
@@ -158,6 +160,7 @@ impl PreparedProblem<'_> {
         let options = ScipOptions::default()
             .threads(1)
             .verbose(false)
+            .bool_param("misc/catchctrlc", false)
             .mip_gap(0.05)
             .real_param("numerics/feastol", LINEAR)
             .real_param("heuristics/completesol/maxunknownrate", 1.0)

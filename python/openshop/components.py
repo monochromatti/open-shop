@@ -1,0 +1,506 @@
+"""The parts of a watercourse.
+
+An argument such as `storage=(1e6, 4e6)` gives the range of a quantity, and the
+attribute of the same name, `lake.storage`, is the quantity itself. Components
+refer to each other directly, so a problem finds all of them from a few.
+They hold no forecast and no state: values that change with each run are given
+to `Problem.solve`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+
+from ._data import Data, Duration, Json, hours
+from .hydraulics import (
+    Curve,
+    Delay,
+    Gate,
+    Hill,
+    Passage,
+    Polynomial,
+    PumpCurve,
+    Quadratic,
+    curve,
+    passage,
+    transport,
+)
+from .quantities import (
+    Flow,
+    Level,
+    OpenGates,
+    Opening,
+    Part,
+    Power,
+    Running,
+    Starting,
+    Storage,
+    Transit,
+    WaterLevel,
+)
+
+type Range = tuple[float, float]
+type Resolve = Callable[[Data], Json]
+"""Turns known data into the values over time that the core reads."""
+
+
+def _bounds(limits: Range) -> Json:
+    return {"min": limits[0], "max": limits[1]}
+
+
+class _Named:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.name!r})"
+
+
+class Reservoir(_Named):
+    """A lake or pond."""
+
+    def __init__(
+        self, name: str, *, storage: Range, level: Curve | Polynomial, inflow: Data = 0.0
+    ) -> None:
+        """
+        Args:
+            storage: Least and greatest storage, m³.
+            level: Water level in m by storage in m³.
+            inflow: Natural inflow, m³/s.
+        """
+        super().__init__(name)
+        self._storage = storage
+        self._level = level
+        self._inflow = inflow
+
+    @property
+    def storage(self) -> Storage:
+        return Storage((Part("reservoir", self.name),))
+
+    @property
+    def level(self) -> Level:
+        return Level(Part("reservoir", self.name))
+
+    def _json(self, resolve: Resolve) -> dict[str, Json]:
+        return {
+            "name": self.name,
+            "storage": _bounds(self._storage),
+            "level": (
+                self._level._json()
+                if isinstance(self._level, Polynomial)
+                else {"kind": "table", **curve(self._level)}
+            ),
+            "inflow": resolve(self._inflow),
+        }
+
+
+class Boundary(_Named):
+    """The sea, or other water whose level is known."""
+
+    def __init__(self, name: str, *, level: Data) -> None:
+        """
+        Args:
+            level: Water level, m.
+        """
+        super().__init__(name)
+        self._level = level
+
+    @property
+    def level(self) -> WaterLevel:
+        return WaterLevel(Part("boundary", self.name))
+
+    def _json(self, resolve: Resolve) -> dict[str, Json]:
+        return {"name": self.name, "head": resolve(self._level)}
+
+
+class Junction(_Named):
+    """A point where tunnels meet under pressure."""
+
+    def __init__(self, name: str, *, head: Range) -> None:
+        """
+        Args:
+            head: Least and greatest pressure head, m.
+        """
+        super().__init__(name)
+        self._head = head
+
+    def _json(self, resolve: Resolve) -> dict[str, Json]:
+        return {"name": self.name, "head": _bounds(self._head)}
+
+
+class RiverJunction(_Named):
+    """A point where rivers meet, part or begin below an outlet."""
+
+
+type Node = Reservoir | Junction | Boundary
+"""Where a tunnel or plant can end: a point with a water level or pressure."""
+
+
+class _Switched(_Named):
+    """Something that is started and stopped."""
+
+    def __init__(
+        self,
+        name: str,
+        start_cost: Data,
+        stop_cost: Data,
+        minimum_up: Duration,
+        minimum_down: Duration,
+    ) -> None:
+        super().__init__(name)
+        self._start_cost = start_cost
+        self._stop_cost = stop_cost
+        self._minimum_up = minimum_up
+        self._minimum_down = minimum_down
+
+    def _switching(self, resolve: Resolve) -> Json:
+        return {
+            "minimum_up_time": hours(self._minimum_up),
+            "minimum_down_time": hours(self._minimum_down),
+            "startup_cost": resolve(self._start_cost),
+            "shutdown_cost": resolve(self._stop_cost),
+        }
+
+
+class River(_Switched):
+    """A river reach, in which water takes time to travel."""
+
+    def __init__(
+        self,
+        name: str,
+        source: Reservoir | RiverJunction,
+        target: Reservoir | Boundary | RiverJunction,
+        *,
+        capacity: float,
+        delay: Delay = "0h",
+        inflow: Data = 0.0,
+        share: float = 1.0,
+        minimum_flow: float = 0.0,
+        start_cost: Data = 0.0,
+        stop_cost: Data = 0.0,
+        minimum_up: Duration = "0h",
+        minimum_down: Duration = "0h",
+    ) -> None:
+        """
+        Args:
+            capacity: Greatest flow, m³/s.
+            delay: Travel time.
+            inflow: Natural inflow at the upper end, m³/s.
+            share: Part of the water at a river junction that takes this way.
+            minimum_flow: If positive, the river carries at least this flow or is dry.
+            start_cost: Cost each time a dry river starts to run.
+            stop_cost: Cost each time it runs dry.
+            minimum_up: Least time from a start to the next stop.
+            minimum_down: Least time from a stop to the next start.
+        """
+        super().__init__(name, start_cost, stop_cost, minimum_up, minimum_down)
+        self.source = source
+        self.target = target
+        self._capacity = capacity
+        self._delay = delay
+        self._inflow = inflow
+        self._share = share
+        self._minimum_flow = minimum_flow
+
+    @property
+    def flow(self) -> Flow:
+        """All water that enters the river, m³/s."""
+        return Flow((Part("river", self.name),))
+
+    @property
+    def arrival(self) -> Flow:
+        """Flow out of the lower end, m³/s."""
+        return Flow((Part("river", self.name, arriving=True),))
+
+    @property
+    def running(self) -> Running:
+        return Running(Part("river", self.name))
+
+    @property
+    def storage(self) -> Transit:
+        """Water on its way, m³."""
+        return Transit(Part("river", self.name))
+
+    def _json(self, resolve: Resolve) -> dict[str, Json]:
+        return {
+            "name": self.name,
+            "source": self.source.name,
+            "target": self.target.name,
+            "capacity": self._capacity,
+            "transport": transport(self._delay),
+            "inflow": resolve(self._inflow),
+            "allocation": self._share,
+            "minimum_flow": self._minimum_flow,
+            "switching": self._switching(resolve),
+        }
+
+
+class Tunnel(_Named):
+    """A tunnel, channel, gate, weir or spillway between two water levels."""
+
+    def __init__(
+        self,
+        name: str,
+        source: Node,
+        target: Node | River,
+        *,
+        capacity: float,
+        passage: Passage = (),
+        gate: Gate | None = None,
+        into: River | None = None,
+    ) -> None:
+        """
+        Args:
+            target: The water level at the lower end. Into a river, water falls freely.
+            capacity: Greatest flow in either direction, m³/s.
+            passage: What the water passes from source to target. Nothing equates the heads.
+            gate: Openings that can be chosen. Without a gate the tunnel is open.
+            into: The river that the water enters, if `target` only states the level.
+        """
+        super().__init__(name)
+        self.source = source
+        self.target = target
+        self.into = into
+        self._capacity = capacity
+        self._passage = passage
+        self._gate = gate
+
+    @property
+    def flow(self) -> Flow:
+        """Flow in m³/s, negative from target to source."""
+        return Flow((Part("tunnel", self.name),))
+
+    @property
+    def opening(self) -> Opening:
+        return Opening(Part("tunnel", self.name))
+
+    @property
+    def is_open(self) -> OpenGates:
+        """1 while the gate is open, for counting open gates."""
+        return OpenGates((Part("tunnel", self.name),))
+
+    def _json(self, resolve: Resolve) -> dict[str, Json]:
+        return {
+            "name": self.name,
+            "source": self.source.name,
+            "target": self.target.name,
+            "discharge_river": self.into.name if self.into else None,
+            "capacity": self._capacity,
+            "passage": passage(self._passage),
+            **({"gate": self._gate._json()} if self._gate else {}),
+        }
+
+
+class _Machine(_Switched):
+    """A turbine or pump."""
+
+    _flow: Range
+    _power: Range
+    _head: Range
+    _electrical: float | Curve
+    _penstock_loss: float
+
+    @property
+    def flow(self) -> Flow:
+        """Discharge, m³/s."""
+        return Flow((Part("unit", self.name),))
+
+    @property
+    def power(self) -> Power:
+        """Generation, or consumption of a pump, MW."""
+        return Power((Part("unit", self.name),))
+
+    @property
+    def running(self) -> Running:
+        return Running(Part("unit", self.name))
+
+    @property
+    def starting(self) -> Starting:
+        return Starting(Part("unit", self.name))
+
+    def _common(self, plant: str, resolve: Resolve) -> dict[str, Json]:
+        electrical = self._electrical
+        return {
+            "name": self.name,
+            "plant": plant,
+            "flow": _bounds(self._flow),
+            "power": _bounds(self._power),
+            "head": _bounds(self._head),
+            "electrical_efficiency": (
+                curve(electrical) if isinstance(electrical, Mapping) else electrical
+            ),
+            "loss_factor": self._penstock_loss,
+            "switching": self._switching(resolve),
+        }
+
+
+def _efficiency(value: float | Quadratic | Hill) -> Json:
+    return Quadratic(value)._json() if isinstance(value, (int, float)) else value._json()
+
+
+class Turbine(_Machine):
+    """A generating unit."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        flow: Range,
+        power: Range,
+        head: Range,
+        efficiency: float | Quadratic | Hill,
+        generator: float | Curve = 1.0,
+        penstock_loss: float = 0.0,
+        minimum_efficiency: float = 0.0,
+        start_cost: Data = 0.0,
+        stop_cost: Data = 0.0,
+        minimum_up: Duration = "0h",
+        minimum_down: Duration = "0h",
+    ) -> None:
+        """
+        Args:
+            flow: Least and greatest discharge while running, m³/s.
+            power: Least and greatest generation while running, MW.
+            head: Least and greatest net head, m.
+            efficiency: Hydraulic efficiency: a constant, a parabola or measured curves.
+            generator: Electrical efficiency: a constant, or by power in MW.
+            penstock_loss: Factor R of the head loss R·Q², s²/m⁵.
+            minimum_efficiency: Least hydraulic efficiency while running.
+            start_cost: Cost of each start.
+            stop_cost: Cost of each stop.
+            minimum_up: Least time from a start to the next stop.
+            minimum_down: Least time from a stop to the next start.
+        """
+        super().__init__(name, start_cost, stop_cost, minimum_up, minimum_down)
+        self._flow = flow
+        self._power = power
+        self._head = head
+        self._efficiency = efficiency
+        self._electrical = generator
+        self._penstock_loss = penstock_loss
+        self._minimum_efficiency = minimum_efficiency
+
+    def _json(self, plant: str, resolve: Resolve) -> dict[str, Json]:
+        return {
+            **self._common(plant, resolve),
+            "efficiency": _efficiency(self._efficiency),
+            "minimum_efficiency": self._minimum_efficiency,
+        }
+
+
+class Pump(_Machine):
+    """A pumping unit. Its plant runs from the lower water to the upper."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        flow: Range,
+        power: Range,
+        head: Range,
+        efficiency: float | Quadratic | Hill | PumpCurve,
+        motor: float | Curve = 1.0,
+        penstock_loss: float = 0.0,
+        start_cost: Data = 0.0,
+        stop_cost: Data = 0.0,
+        minimum_up: Duration = "0h",
+        minimum_down: Duration = "0h",
+    ) -> None:
+        """
+        Args:
+            flow: Least and greatest discharge while running, m³/s.
+            power: Least and greatest consumption while running, MW.
+            head: Least and greatest lift, m.
+            efficiency: Hydraulic efficiency. A `PumpCurve` makes the speed fixed.
+            motor: Electrical efficiency: a constant, or by power in MW.
+            penstock_loss: Factor R of the head loss R·Q², s²/m⁵.
+            start_cost: Cost of each start.
+            stop_cost: Cost of each stop.
+            minimum_up: Least time from a start to the next stop.
+            minimum_down: Least time from a stop to the next start.
+        """
+        super().__init__(name, start_cost, stop_cost, minimum_up, minimum_down)
+        self._flow = flow
+        self._power = power
+        self._head = head
+        self._efficiency = efficiency
+        self._electrical = motor
+        self._penstock_loss = penstock_loss
+
+    def _json(self, plant: str, resolve: Resolve) -> dict[str, Json]:
+        fixed = isinstance(self._efficiency, PumpCurve)
+        return {
+            **self._common(plant, resolve),
+            "mode": "pump",
+            # The characteristic of a fixed-speed pump holds its efficiency.
+            "efficiency": _efficiency(
+                1.0 if isinstance(self._efficiency, PumpCurve) else self._efficiency
+            ),
+            **({"pump_characteristic": self._efficiency._json()} if fixed else {}),
+        }
+
+
+type Machine = Turbine | Pump
+
+
+class Plant(_Switched):
+    """Units with a common intake and outlet. It runs while any of them runs."""
+
+    def __init__(
+        self,
+        name: str,
+        source: Node,
+        target: Node,
+        units: Sequence[Turbine] | Sequence[Pump],
+        *,
+        outlet: Passage | None = None,
+        into: River | None = None,
+        start_cost: Data = 0.0,
+        stop_cost: Data = 0.0,
+        minimum_up: Duration = "0h",
+        minimum_down: Duration = "0h",
+    ) -> None:
+        """
+        Args:
+            target: The water that states the level at the outlet.
+            units: Either turbines or pumps.
+            outlet: What the water of all units passes on its way to the target.
+            into: The river that the water enters, if `target` only states the level.
+            start_cost: Cost of each start of the first unit.
+            stop_cost: Cost of each stop of the last unit.
+            minimum_up: Least time from a start to the next stop.
+            minimum_down: Least time from a stop to the next start.
+        """
+        super().__init__(name, start_cost, stop_cost, minimum_up, minimum_down)
+        self.source = source
+        self.target = target
+        self.units: tuple[Machine, ...] = tuple(units)
+        self.into = into
+        self._outlet = outlet
+
+    @property
+    def flow(self) -> Flow:
+        """Discharge of all units, m³/s."""
+        return Flow((Part("plant", self.name),))
+
+    @property
+    def power(self) -> Power:
+        """Generation or consumption of all units, MW."""
+        return Power((Part("plant", self.name),))
+
+    @property
+    def running(self) -> Running:
+        return Running(Part("plant", self.name))
+
+    def _json(self, resolve: Resolve) -> dict[str, Json]:
+        return {
+            "name": self.name,
+            "source": self.source.name,
+            "target": self.target.name,
+            "discharge_river": self.into.name if self.into else None,
+            **({"outlet": passage(self._outlet)} if self._outlet is not None else {}),
+            "switching": self._switching(resolve),
+        }
+
+
+type Component = Reservoir | Boundary | Junction | RiverJunction | River | Tunnel | Plant

@@ -1,3 +1,6 @@
+[workspace]
+members = ["python"]
+
 [package]
 name = "openshop"
 description = "Nonlinear hydropower scheduling on connected watercourses"
@@ -33,8 +36,11 @@ incremental = true
 debug = "line-tables-only"
 lto = "thin"
 
-[lints.rust]
+[workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+[lints]
+workspace = true

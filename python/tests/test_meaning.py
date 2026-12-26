@@ -1,0 +1,243 @@
+"""Expressions must state exactly what the user guide of the core says in JSON."""
+
+import json
+from pathlib import Path
+from typing import Any, cast
+
+import polars as pl
+import pytest
+
+import openshop as op
+from openshop._data import Json
+
+lake = op.Reservoir("Lake", storage=(1e6, 4e6), level={1e6: 60.0, 4e6: 120.0})
+upper = op.Reservoir("Upper", storage=(1e6, 4e6), level={1e6: 160.0, 4e6: 220.0})
+fjord = op.Boundary("Fjord", level=20.0)
+bypass = op.River("Bypass", lake, fjord, capacity=30, minimum_flow=1.0)
+brook = op.River("Brook", op.RiverJunction("Below the dam"), fjord, capacity=30, delay="2h")
+g1 = op.Turbine("G1", flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9)
+g2 = op.Turbine("G2", flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9)
+station = op.Plant("Station", lake, fjord, [g1, g2])
+gate = op.Tunnel(
+    "Gate", upper, lake, capacity=20, passage=op.Loss(0.05, gate=True), gate=op.Gate([0, (0.2, 1)])
+)
+side = op.Tunnel(
+    "Side", upper, lake, capacity=20, passage=op.Loss(0.05, gate=True), gate=op.Gate([0, 1])
+)
+
+COMPONENTS: list[op.Component] = [station, bypass, brook, gate, side]
+FORECAST = {"time": [6.0 * k for k in range(8)], "least": [4.0, 4.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0]}
+STATE = op.State({lake.storage: 3e6, upper.storage: 3e6})
+
+
+def stated(limit: op.Rule, state: op.State = STATE) -> dict[str, Json]:
+    problem = op.Problem(COMPONENTS, price=50.0, limits=[limit])
+    limits = problem._case(FORECAST, state, None)[1]["limits"]
+    assert isinstance(limits, list)
+    row = limits[0]
+    assert isinstance(row, dict)
+    return {k: v for k, v in json.loads(json.dumps(row)).items() if k != "name"}
+
+
+FLOW: dict[str, Json] = {"arriving": [], "inflow": 0.0}
+STATION: Json = {"power": ["Station"]}
+
+CASES: list[tuple[op.Rule, dict[str, Json]]] = [
+    # The limits of "Limits" in docs/guide.md
+    (
+        bypass.flow >= {0.0: 4.0, 12.0: 6.0},
+        {
+            "quantity": {"flow": {"through": ["Bypass"], **FLOW}},
+            "min": {"times": [0, 12], "values": [4, 6]},
+        },
+    ),
+    (
+        abs(station.power.rate()) <= 20,
+        {"quantity": STATION, "measure": "rate", "min": -20, "max": 20},
+    ),
+    (
+        (station.power.mean(between=(0.0, 24.0)) >= 50).or_pay(80),
+        {"quantity": STATION, "window": {"periods": [0, 24]}, "min": {"value": 50, "price": 80}},
+    ),
+    (
+        (lake.storage.at(24.0) >= 3e6).or_pay(0.02, up_to=2e4),
+        {
+            "quantity": {"storage": "Lake"},
+            "window": {"at": 24},
+            "min": {"value": 3e6, "price": 0.02, "allowance": 2e4},
+        },
+    ),
+    (
+        lake.level.range(every="1d") <= 0.5,
+        {
+            "quantity": {"level": "Lake"},
+            "measure": "range",
+            "window": {"periods": [0, 24, 48]},
+            "max": 0.5,
+        },
+    ),
+    (
+        g1.running <= {0.0: 0, 6.0: 1},
+        {"quantity": {"running": "G1"}, "max": {"times": [0, 6], "values": [0, 1]}},
+    ),
+    # A plan, conditions, costs and gates
+    (
+        g1.running == {0.0: 1, 6.0: 0},
+        {
+            "quantity": {"running": "G1"},
+            "min": {"times": [0, 6], "values": [1, 0]},
+            "max": {"times": [0, 6], "values": [1, 0]},
+        },
+    ),
+    (
+        (lake.level - fjord.level >= 118).when(g1.running),
+        {
+            "quantity": {"head": {"from": "Lake", "to": "Fjord"}},
+            "min": 118,
+            "when": {"running": "G1"},
+        },
+    ),
+    (
+        (lake.level - fjord.level >= 120).when(g1.starting),
+        {
+            "quantity": {"head": {"from": "Lake", "to": "Fjord"}},
+            "min": 120,
+            "when": {"starting": "G1"},
+        },
+    ),
+    (
+        bypass.flow.costs(0.002),
+        {
+            "quantity": {"flow": {"through": ["Bypass"], **FLOW}},
+            "max": {"value": 0, "price": 0.002},
+        },
+    ),
+    (
+        (bypass.flow.change() == 0).or_pay(7),
+        {
+            "quantity": {"flow": {"through": ["Bypass"], **FLOW}},
+            "measure": "change",
+            "min": {"value": 0, "price": 7},
+            "max": {"value": 0, "price": 7},
+        },
+    ),
+    (
+        op.sum(t.is_open for t in (gate, side)) <= 1,
+        {"quantity": {"open_gates": ["Gate", "Side"]}, "max": 1},
+    ),
+    (gate.opening == 0.6, {"quantity": {"opening": "Gate"}, "min": 0.6, "max": 0.6}),
+    # A gauge below several outlets, a rolling mean, and amounts
+    (
+        station.flow + brook.arrival + 3.0 >= 5,
+        {
+            "quantity": {"flow": {"through": ["Station"], "arriving": ["Brook"], "inflow": 3}},
+            "min": 5,
+        },
+    ),
+    (
+        bypass.flow.mean(rolling="6h") >= 2,
+        {"quantity": {"flow": {"through": ["Bypass"], **FLOW}}, "window": {"rolling": 6}, "min": 2},
+    ),
+    (
+        bypass.flow.total(every="1d") <= 86400,
+        {
+            "quantity": {"flow": {"through": ["Bypass"], **FLOW}},
+            "window": {"periods": [0, 24, 48]},
+            "max": 1,
+        },
+    ),
+    (
+        (station.power.total(every="1d") >= 1200).or_pay(80, up_to=240),
+        {
+            "quantity": STATION,
+            "window": {"periods": [0, 24, 48]},
+            "min": {"value": 50, "price": 80, "allowance": 10},
+        },
+    ),
+    (station.power.always() <= 40, {"quantity": STATION, "window": "always", "max": 40}),
+    # Known data
+    (
+        bypass.flow >= pl.col("least"),
+        {
+            "quantity": {"flow": {"through": ["Bypass"], **FLOW}},
+            "min": {"times": [0, 12], "values": [4, 6]},
+        },
+    ),
+    (50 >= station.power, {"quantity": STATION, "max": 50}),
+]
+
+
+@pytest.mark.parametrize(("limit", "expected"), CASES, ids=lambda x: repr(x)[:60])
+def test_expression_states_the_limit(limit: op.Rule, expected: dict[str, Json]) -> None:
+    assert stated(limit) == {"measure": "value", **expected}
+
+
+def test_rules_between_objects() -> None:
+    rules = [
+        op.at_most_one(g1, [g2]),
+        op.wait_after_closing([gate], plants=[station], wait="3h"),
+    ]
+    case = op.Problem(COMPONENTS, price=50.0, limits=rules)._case(FORECAST, STATE, None)[1]
+    system = case["system"]
+    assert isinstance(system, dict)
+    assert system["commitment_exclusions"] == [
+        {"name": "at most one of [['G1'], ['G2']]", "groups": [["G1"], ["G2"]]}
+    ]
+    assert system["closure_waits"] == [{"tunnels": ["Gate"], "plants": ["Station"], "hours": 3.0}]
+
+
+def test_cut_table_states_marginal_values() -> None:
+    """The example of "Coupled terminal water values" in docs/guide.md."""
+    above = lake.storage - 482_000
+    value = op.minimum(10_000 + 0.04 * above, 10_000 + 0.01 * above)
+    problem = op.Problem(COMPONENTS, price=50.0, terminal_value=value + 0.02 * upper.storage)
+    case = problem._case(FORECAST, STATE, None)[1]
+    assert case["terminal_values"] == [
+        {
+            "name": "terminal value 1",
+            "slices": [
+                {
+                    "cuts": [
+                        {
+                            "rhs": pytest.approx(10_000 - 0.04 * 482_000),
+                            "storage": {"Lake": {"reference_mm3": 0.0, "value_per_mm3": 40_000}},
+                        },
+                        {
+                            "rhs": pytest.approx(10_000 - 0.01 * 482_000),
+                            "storage": {"Lake": {"reference_mm3": 0.0, "value_per_mm3": 10_000}},
+                        },
+                    ]
+                }
+            ],
+        }
+    ]
+    system = cast(Any, case["system"])
+    assert {r["name"]: r.get("water_value") for r in system["reservoirs"]} == {
+        "Lake": None,
+        "Upper": 0.02,
+    }
+
+
+def _plain(value: Any) -> Any:
+    """Without order of objects, defaults of the core and rounding."""
+    if isinstance(value, dict):
+        kept = {k: _plain(v) for k, v in value.items()}
+        defaults = {"allocation": 1.0, "electrical_efficiency": 1.0}
+        return {
+            k: v
+            for k, v in sorted(kept.items())
+            if v not in (0.0, None, [], {}) and defaults.get(k) != v
+        }
+    if isinstance(value, list):
+        rows = [_plain(v) for v in value]
+        named = all(isinstance(r, dict) and "name" in r for r in rows)
+        return sorted(rows, key=lambda r: r["name"]) if named else rows
+    return round(value, 12) if isinstance(value, float) else value
+
+
+def test_cascade_is_the_case_of_the_rust_example() -> None:
+    from examples import cascade
+
+    path = Path(__file__).parents[2] / "examples/data/cascade.json"
+    case = cascade.problem._case(cascade.forecast, cascade.state, None)[1]
+    assert _plain(json.loads(json.dumps(case))) == _plain(json.loads(path.read_text()))

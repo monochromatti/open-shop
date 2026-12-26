@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "openshop"
+description = "Hydropower scheduling on connected watercourses"
+version = "0.9.0"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["polars>=1.30"]
+
+[dependency-groups]
+dev = ["maturin>=1.9,<2", "pytest>=8", "ruff>=0.12", "ty>=1.5"]
+
+[tool.maturin]
+module-name = "openshop._native"
+
+[tool.uv]
+# Build with `maturin develop` inside `nix develop`, which provides SCIP and PIQP.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "RUF"]
+
+[tool.ty.rules]
+all = "error"
+# Marks every `__repr__` and `__eq__`, which cannot override anything by accident.
+missing-override-decorator = "ignore"

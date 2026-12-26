@@ -1,0 +1,405 @@
+"""A solved or simulated schedule, read with the expressions that state limits."""
+
+from __future__ import annotations
+
+import bisect
+import json
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cached_property
+from itertools import accumulate, pairwise
+from typing import TypedDict, cast
+
+import polars as pl
+
+from . import _native
+from ._data import Clock, Duration, Json, Table, Time, seconds
+from ._errors import InputError, NoSolutionError
+from ._limits import Limit
+from .components import Reservoir
+from .quantities import Always, At, AtMost, Between, Every, Observation, Part, Rolling, Subject
+from .state import Record, State
+
+type Readable = Observation[Limit] | AtMost[Limit]
+
+
+@dataclass(frozen=True)
+class Course:
+    """Values between edges in hours, or at them if there are as many."""
+
+    edges: Sequence[float]
+    values: Sequence[float]
+
+    @property
+    def pointwise(self) -> bool:
+        return len(self.edges) == len(self.values)
+
+    @cached_property
+    def _integral(self) -> list[float]:
+        cells = zip(pairwise(self.edges), self.values, strict=True)
+        return [0.0, *accumulate((b - a) * v for (a, b), v in cells)]
+
+    def at(self, time: float) -> float:
+        k = min(max(bisect.bisect_right(self.edges, time) - 1, 0), len(self.edges) - 2)
+        if not self.pointwise:
+            return self.values[k]
+        a, b = self.edges[k], self.edges[k + 1]
+        share = (time - a) / (b - a)
+        return (1 - share) * self.values[k] + share * self.values[k + 1]
+
+    def mean(self, a: float, b: float) -> float:
+        whole = Course(self.edges, self._integral)
+        return (whole.at(b) - whole.at(a)) / (b - a)
+
+
+@dataclass(frozen=True)
+class Income:
+    """What the objective consists of. Costs are positive numbers."""
+
+    energy: float
+    """Sale of generated power, less the cost of pumping."""
+    reservoirs: float
+    """Change in the value of stored water."""
+    rivers: float
+    """Change in the value of water on its way."""
+    reserves: float
+    reserve_shortfall: float
+    starts: float
+    stops: float
+    gate_movements: float
+    limits: float
+    """Cost of what lies outside the priced limits."""
+
+    @property
+    def total(self) -> float:
+        costs = (
+            self.reserve_shortfall + self.starts + self.stops + self.gate_movements + self.limits
+        )
+        return self.energy + self.reservoirs + self.rivers + self.reserves - costs
+
+
+@dataclass(frozen=True)
+class Bound:
+    """No schedule on the same time steps earns more than `upper`."""
+
+    upper: float
+    gap: float
+    """Distance from the schedule to the bound, relative to the objective."""
+
+
+class _Outcome(TypedDict):
+    name: str
+    windows: list[tuple[float, float]]
+    values: list[float]
+    deviations: list[float]
+    cost: float
+
+
+class _Components(TypedDict):
+    energy_revenue: float
+    reservoir_value: float
+    transit_value: float
+    reserve_revenue: float
+    reserve_shortfall_cost: float
+    startup_cost: float
+    shutdown_cost: float
+    gate_adjustment_cost: float
+    limit_cost: float
+
+
+class _Bound(TypedDict):
+    upper_bound: float
+    relative_gap: float
+
+
+class _Summary(TypedDict):
+    """What the core reports beside trajectories."""
+
+    grid: list[float]
+    objective: float
+    verified: bool
+    income: _Components
+    bound: _Bound | None
+    limits: list[_Outcome]
+
+
+class Schedule:
+    """A plan and the simulation of what it does to the watercourse."""
+
+    def __init__(
+        self, solution: _native.Solution, forecast: Table, limits: Mapping[Limit, str]
+    ) -> None:
+        self._solution = solution
+        self._forecast = forecast
+        self._limits = dict(limits)
+        self._summary = cast(_Summary, json.loads(solution.summary()))
+        self._courses: dict[tuple[str, Part], Course] = {}
+        self._inflow_values: tuple[dict[str, list[float]] | None, float] | None = None
+
+    @property
+    def _clock(self) -> Clock:
+        return self._forecast.clock
+
+    @property
+    def _grid(self) -> list[float]:
+        return self._summary["grid"]
+
+    @property
+    def objective(self) -> float:
+        """Income less costs, in the currency of the prices."""
+        return self._summary["objective"]
+
+    @property
+    def verified(self) -> bool:
+        """Whether an independent simulation on finer time steps keeps every limit."""
+        return self._summary["verified"]
+
+    @property
+    def start(self) -> Time:
+        return self._clock.time(self._grid[0])
+
+    @property
+    def end(self) -> Time:
+        return self._clock.time(self._grid[-1])
+
+    @property
+    def income(self) -> Income:
+        parts = self._summary["income"]
+        return Income(
+            energy=parts["energy_revenue"],
+            reservoirs=parts["reservoir_value"],
+            rivers=parts["transit_value"],
+            reserves=parts["reserve_revenue"],
+            reserve_shortfall=parts["reserve_shortfall_cost"],
+            starts=parts["startup_cost"],
+            stops=parts["shutdown_cost"],
+            gate_movements=parts["gate_adjustment_cost"],
+            limits=parts["limit_cost"],
+        )
+
+    @property
+    def bound(self) -> Bound | None:
+        """A bound on what any schedule can earn, if the solve was given a gap."""
+        bound = self._summary["bound"]
+        return Bound(bound["upper_bound"], bound["relative_gap"]) if bound else None
+
+    @property
+    def limits(self) -> pl.DataFrame:
+        """What each limit observed: `limit`, `start`, `end`, `value`, `deviation`.
+
+        Limits at every moment, and those on heads, ranges, openings and states, report no rows.
+        """
+        subjects = {name: limit.subject for limit, name in self._limits.items()}
+        names: list[str] = []
+        starts: list[float] = []
+        ends: list[float] = []
+        values: list[float] = []
+        deviations: list[float] = []
+        for limit in self._summary["limits"]:
+            subject = subjects[limit["name"]]
+            outcomes = zip(limit["windows"], limit["values"], limit["deviations"], strict=True)
+            for (a, b), value, deviation in outcomes:
+                unit = amount_of(subject, b - a)
+                names.append(limit["name"])
+                starts.append(a)
+                ends.append(b)
+                values.append(unit * value)
+                deviations.append(unit * deviation)
+        return pl.DataFrame(
+            [
+                pl.Series("limit", names, dtype=pl.String),
+                self._clock.series("start", starts),
+                self._clock.series("end", ends),
+                pl.Series("value", values, dtype=pl.Float64),
+                pl.Series("deviation", deviations, dtype=pl.Float64),
+            ]
+        )
+
+    def cost_of(self, limit: Limit) -> float:
+        """Cost of what lies outside a limit."""
+        if limit not in self._limits:
+            raise InputError(f"the problem has no limit {limit.name}")
+        outcomes = self._summary["limits"]
+        return math.fsum(o["cost"] for o in outcomes if o["name"] == self._limits[limit])
+
+    # Reading quantities
+
+    def __getitem__(self, quantity: Readable) -> pl.Series:
+        """One value for each window of the expression, or each interval of the forecast.
+
+        Flow and power are means over the interval, and storage, level and head the
+        values at its beginning.
+        """
+        _, values = self._observe(quantity)
+        return pl.Series(repr(quantity), values, dtype=pl.Float64)
+
+    def select(self, *quantities: Readable, **named: Readable) -> pl.DataFrame:
+        """Several quantities side by side, with the time at which each row begins."""
+        columns = {**{repr(q): q for q in quantities}, **named}
+        read = {name: self._observe(q) for name, q in columns.items()}
+        windows = {tuple(windows) for windows, _ in read.values()}
+        if len(windows) != 1:
+            raise InputError("quantities in one table need the same windows of time")
+        times = self._clock.series("time", [a for a, _ in windows.pop()])
+        series = [pl.Series(name, v, dtype=pl.Float64) for name, (_, v) in read.items()]
+        return pl.DataFrame([times, *series])
+
+    def trace(self, quantity: Observation[Limit]) -> pl.DataFrame:
+        """The course within the intervals, on the time steps of the simulation.
+
+        Flow and power have the columns `start`, `end` and `value`. Storage, level and
+        head have `time` and `value`, with straight lines in between.
+        """
+        seen = quantity._subject
+        if seen.measure != "value" or not isinstance(seen.window, (Always, type(None))):
+            raise InputError("a trace shows a quantity itself, not a measure of it")
+        course = self._sum(seen)
+        values = pl.Series("value", course.values, dtype=pl.Float64)
+        if course.pointwise:
+            return pl.DataFrame([self._clock.series("time", course.edges), values])
+        starts = self._clock.series("start", course.edges[:-1])
+        return pl.DataFrame([starts, self._clock.series("end", course.edges[1:]), values])
+
+    def _course(self, kind: str, part: Part) -> Course:
+        key = (kind, part)
+        if key not in self._courses:
+            if part.group == "river" and kind == "running":
+                flow = self._course("flow", part)
+                self._courses[key] = Course(flow.edges, [float(q > 0) for q in flow.values])
+            else:
+                read = "arrival" if part.arriving else "opening" if kind == "open_gates" else kind
+                edges, values = self._solution.trajectory(f"{part.group}.{read}", part.name)
+                if kind == "open_gates":
+                    values = [float(b > 0) for b in values]
+                self._courses[key] = Course(edges, values)
+        return self._courses[key]
+
+    def _sum(self, seen: Subject) -> Course:
+        kind = "level" if seen.kind == "head" else seen.kind
+        terms = [(1.0, self._course(kind, part)) for part in seen.parts]
+        if seen.kind == "head":
+            terms[1] = (-1.0, terms[1][1])
+        for data in seen.added:
+            known = self._forecast.held(data)
+            values = [known.at(t) or 0.0 for t in self._grid[:-1]]
+            terms.append((1.0, Course(self._grid, values)))
+        if len(terms) == 1:
+            return terms[0][1]
+        edges = sorted({t for _, course in terms for t in course.edges})
+        pointwise = any(course.pointwise for _, course in terms)
+        at = edges if pointwise else edges[:-1]
+        return Course(edges, [math.fsum(s * c.at(t) for s, c in terms) for t in at])
+
+    def _observe(self, quantity: Readable) -> tuple[list[tuple[float, float]], list[float | None]]:
+        if isinstance(quantity, AtMost):
+            windows, values = self._observe(quantity._observation)
+            return windows, [None if v is None else abs(v) for v in values]
+        seen = quantity._subject
+        windows = self._windows(seen)
+        course = self._sum(seen)
+        value: Callable[[float, float], float] = (
+            course.mean if seen.kind in ("flow", "power") else lambda a, _: course.at(a)
+        )
+        if seen.measure == "range":
+            return windows, [_range(course, a, b) for a, b in windows]
+        if seen.measure == "value":
+            found: list[float | None] = [amount_of(seen, b - a) * value(a, b) for a, b in windows]
+            return windows, found
+        if seen.kind in ("storage", "level"):
+            changes = [course.at(b) - course.at(a) for a, b in windows]
+            if seen.measure == "rate":
+                changes = [c / (b - a) for c, (a, b) in zip(changes, windows, strict=True)]
+            return windows, [*changes]
+        # A change from the time before the start is not part of the schedule.
+        found = [None]
+        for before, now in pairwise(windows):
+            change = value(*now) - value(*before)
+            middles = (now[0] + now[1] - before[0] - before[1]) / 2
+            found.append(change / middles if seen.measure == "rate" else change)
+        return windows, found
+
+    def _windows(self, seen: Subject) -> list[tuple[float, float]]:
+        start, end = self._grid[0], self._grid[-1]
+        match seen.window:
+            case None:
+                return list(pairwise(self._grid))
+            case At(time):
+                at = self._clock.hours(time)
+                windows = [(at, at)]
+            case Between(a, b):
+                windows = [(self._clock.hours(a), self._clock.hours(b))]
+            case Every(length, _):
+                edges = self._clock.periods(length, start, end)
+                return list(pairwise([start, *edges[1:-1], end]))
+            case Always() | Rolling():
+                raise InputError(f"read the quantity itself, or its trace, instead of {seen!r}")
+        if windows[0][0] < start or windows[0][1] > end:
+            raise InputError(f"{seen!r} lies outside the schedule")
+        return windows
+
+    # Continuing
+
+    def state_at(self, time: Time) -> State:
+        """The state after carrying out the schedule until `time`, where a new one can start."""
+        case = json.loads(self._solution.remaining_case(self._clock.hours(time)))
+        clock, system = self._clock, case["system"]
+        values: dict[tuple[str, Part], float | Record] = {}
+
+        def note(kind: str, part: Part, history: dict[str, list[Json]] | None) -> None:
+            if history is not None and history["times"]:
+                values[kind, part] = _record(clock, history)
+
+        for r in system["reservoirs"]:
+            part = Part("reservoir", r["name"])
+            values["storage", part] = r["initial_storage"]
+            note("storage", part, r.get("history"))
+        for unit in system["units"]:
+            for kind, name in (("running", "on"), ("flow", "flow"), ("power", "power")):
+                note(kind, Part("unit", unit["name"]), unit["history"].get(name))
+        for tunnel in system["tunnels"]:
+            gate = tunnel.get("gate") or {}
+            note("opening", Part("tunnel", tunnel["name"]), gate.get("history"))
+        for river in system["rivers"]:
+            note("flow", Part("river", river["name"]), river.get("history"))
+        limits = {
+            limit["name"]: _record(clock, limit["history"])
+            for limit in case["limits"]
+            if limit.get("history", {}).get("times")
+        }
+        return State._recorded(time, values, limits, case["previous_interval_hours"])
+
+    def inflow_value(self, reservoir: Reservoir, *, time_limit: Duration = "60s") -> pl.Series:
+        """What one more m³ of inflow in each interval would earn.
+
+        Raises:
+            NoSolutionError: The schedule can still be improved, so it has no such price.
+        """
+        if self._inflow_values is None:
+            self._inflow_values = self._solution.inflow_values(seconds(time_limit))
+        prices, residual = self._inflow_values
+        if prices is None:
+            raise NoSolutionError(f"the schedule is not stationary (residual {residual:.2g})")
+        return pl.Series(f"{reservoir.name}.inflow_value", prices[reservoir.name], dtype=pl.Float64)
+
+    def __repr__(self) -> str:
+        state = "verified" if self.verified else "not verified"
+        return f"Schedule({self.start} to {self.end}, objective {self.objective:,.2f}, {state})"
+
+
+def amount_of(subject: Subject, length: float) -> float:
+    """What a mean amounts to in a window of some hours: m³ or MWh for a total."""
+    if not subject.amount:
+        return 1.0
+    return length * (3600 if subject.kind == "flow" else 1)
+
+
+def _record(clock: Clock, history: dict[str, list[Json]]) -> Record:
+    times = tuple(t for t in history["times"] if isinstance(t, (int, float)))
+    return Record(clock, times, tuple(history["values"]))
+
+
+def _range(course: Course, a: float, b: float) -> float:
+    inside = [v for t, v in zip(course.edges, course.values, strict=True) if a < t < b]
+    values = [course.at(a), *inside, course.at(b)]
+    return max(values) - min(values)
