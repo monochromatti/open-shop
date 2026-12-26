@@ -117,7 +117,9 @@ def schedule_case(case):
                        for j in case["junctions"]],
             tunnels=[dict(name=t["name"], source=t["source"], target=t["target"],
                           capacity=t["capacity"], loss_factor=t["resistance"],
-                          opening=t["opening"]) for t in case["tunnels"]],
+                          opening=t["opening"],
+                          **{end: t[end] for end in ("source_mouth", "target_mouth") if end in t})
+                     for t in case["tunnels"]],
         ),
         grid=grid, prices=case["prices"], operations=operations,
         terminal_values=terminal_values,
