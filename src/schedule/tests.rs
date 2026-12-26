@@ -2303,6 +2303,71 @@ fn expired_bounded_search_does_not_restart_the_clock_for_a_saved_plan() {
 }
 
 #[test]
+fn a_gate_stays_closed_while_its_tunnel_would_exceed_its_capacity() {
+    // Opening the gate would let the pond at 87 m drive 38 m³/s to the mouth at
+    // 62.9 m, through a tunnel that may carry 22.4 m³/s.
+    let lake = |name, elevation, slope, max, initial, water_value| {
+        serde_json::json!({
+            "name": name, "initial_storage": initial, "water_value": water_value,
+            "storage": {"min": 0., "max": max},
+            "level": {"kind": "polynomial", "reference_volume": 0.,
+                "elevation": elevation, "slope": slope, "curvature": 0.},
+        })
+    };
+    let unit = |name, flow, best_flow, flow_curvature, power, startup_cost, on| {
+        serde_json::json!({
+            "name": name, "plant": "Plant", "loss_factor": 0.,
+            "flow": {"min": flow, "max": flow},
+            "power": {"min": 0., "max": power},
+            "head": {"min": 5., "max": 300.},
+            "efficiency": {"kind": "quadratic", "peak": 0.92, "best_flow": best_flow,
+                "flow_curvature": flow_curvature, "best_head": 0., "head_curvature": 0.},
+            "operation": {"startup_cost": startup_cost, "initial_on": on},
+        })
+    };
+    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+        "grid": [0., 1., 2., 3.],
+        "prices": [50., 50., 50.],
+        "inflows": {"Lake": [11.2, 13.6, 9.15]},
+        "system": {
+            "reservoirs": [
+                lake("Lake", 60., 1.86e-4, 2.16e5, 3.86e4, 0.00947),
+                lake("Side", 68.5, 5.74e-5, 1.54e5, 1.09e5, 0.00511),
+                lake("Pond", 59., 1.4e-4, 2.79e5, 2e5, 0.00981),
+            ],
+            "junctions": [{"name": "Intake", "head": {"min": 0., "max": 300.}}],
+            "boundaries": [{"name": "Sea", "head": 4.83}],
+            "tunnels": [
+                {"name": "T1", "source": "Lake", "target": "Intake",
+                    "capacity": 60., "loss_factor": 0.00847, "opening": 1.},
+                {"name": "T2", "source": "Side", "target": "Intake",
+                    "capacity": 60., "loss_factor": 0.0146, "opening": 1.},
+                {"name": "T3", "source": "Pond", "target": "Lake",
+                    "capacity": 22.4, "loss_factor": 0.0134, "opening": 1.,
+                    "gate_positions": [0., 1.],
+                    "target_mouth": {"elevation": 62.9, "weir_coefficient": 18.2}},
+            ],
+            "plants": [{"name": "Plant", "source": "Intake", "target": "Sea"}],
+            "units": [
+                unit("U0", 13.7, 13.1, 2.18e-4, 27., 183., false),
+                unit("U1", 9.14, 7.03, 3.26e-3, 28.6, 153., true),
+            ],
+        },
+    }))
+    .unwrap();
+    let options = SolveOptions {
+        time_limit: 2.,
+        ..Default::default()
+    };
+    let result = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve_with_gap(&options, 1.)
+        .unwrap();
+    assert!(result.schedule.validation.feasible);
+    assert!(result.schedule.tunnel_flow[2][0].abs() < 1e-6);
+}
+
+#[test]
 fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
     use crate::optimization::bound::Relaxation;
     let case = reservoir_case();

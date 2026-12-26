@@ -562,7 +562,27 @@ impl<'a, 'm> Account<'a, 'm> {
                 let arriving = column(model, Bounds::new(-span, span))?;
                 product_ceiling(model, arriving * s, q, flow, to, s);
                 step.leaving[b] = step.leaving[b] - arriving * s;
-                self.limit_mouth_flow(step, e, q);
+                let positions = &problem.data.operating.tunnels[e][step.j].positions;
+                // A closed gate resists every flow.
+                let any = positions
+                    .iter()
+                    .fold(Bounds::new(f64::INFINITY, 0.), |range, p| {
+                        let (least, greatest) = if p.opening > 0. {
+                            (p.resistance, p.resistance_max)
+                        } else {
+                            (f64::INFINITY, f64::INFINITY)
+                        };
+                        Bounds::new(range.min.min(least), range.max.max(greatest))
+                    });
+                self.limit_mouth_flow(step, e, q, any, zero + 1.);
+                for branch in branches.iter() {
+                    if let Some(chosen) = branch.chosen {
+                        let resistance = Bounds::new(branch.resistance, branch.resistance_max);
+                        let flow = branch.flow * branch.flow_scale;
+                        let chosen = model.variable_handle(chosen).into();
+                        self.limit_mouth_flow(step, e, flow, resistance, chosen);
+                    }
+                }
             }
             return Ok(Vec::new());
         }
@@ -616,25 +636,22 @@ impl<'a, 'm> Account<'a, 'm> {
         Ok(laws)
     }
 
-    /// The greatest flow each way through a tunnel with mouths (mouths.rs).
-    fn limit_mouth_flow(&self, step: &Step<'m>, e: usize, q: Expr<'m>) {
-        let problem = self.problem;
-        let tunnel = &problem.case().system.tunnels[e];
-        let interval = &problem.data.operating.tunnels[e][step.j];
-        // A closed gate resists every flow.
-        let positions = interval.positions.iter().map(|p| {
-            if p.opening > 0. {
-                Bounds::new(p.resistance, p.resistance_max)
-            } else {
-                Bounds::new(f64::INFINITY, f64::INFINITY)
-            }
-        });
-        let resistance = positions.fold(Bounds::new(f64::INFINITY, 0.), |range, p| {
-            Bounds::new(range.min.min(p.min), range.max.max(p.max))
-        });
+    /// The greatest flow `q` each way through a tunnel with mouths (mouths.rs)
+    /// at gate positions with these resistances. `chosen` is one if the gate
+    /// has such a position, and otherwise zero as is `q`.
+    fn limit_mouth_flow(
+        &self,
+        step: &Step<'m>,
+        e: usize,
+        q: Expr<'m>,
+        resistance: Bounds,
+        chosen: Expr<'m>,
+    ) {
         if !resistance.min.is_finite() {
             return;
         }
+        let problem = self.problem;
+        let tunnel = &problem.case().system.tunnels[e];
         let (a, b) = problem.data.topology.tunnel_nodes[e];
         let ends = [(a, tunnel.source_mouth), (b, tunnel.target_mouth)];
         let scale = tunnel.capacity.max(1.);
@@ -667,7 +684,9 @@ impl<'a, 'm> Account<'a, 'm> {
                 } else if resistance.min > 0. {
                     let head = depth * acting.slope + acting.value - low;
                     for line in friction_lines(drop, resistance, back) {
-                        most((head - line.root) * line.slope);
+                        // Without this position the line may not force a flow.
+                        let least = (line.slope * (drop.min - line.root)).min(0.);
+                        most((head - line.root) * line.slope - (-chosen + 1.) * least);
                     }
                 }
             }

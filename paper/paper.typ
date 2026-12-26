@@ -2616,6 +2616,16 @@ $D = hat(E)_v - z_w$. The mouth at $w$ can then be dry, so $F(D) = 0$ for
 $D < 0$. The chord of $W_v$ over the reachable heads bounds $Q$ at a supplying
 mouth. The same rows with the ends exchanged bound the reverse flow.
 
+These rows hold for every gate position at once, so a gate that can close forces
+no flow. For a listed position $k$ with choice $w_k$, discharge $q_k$ and its own
+range of resistances, a line $L$ above $F$ also gives
+
+$ q_k <= L(D) - (1 - w_k) min(0, L(D^min)), $
+
+where $D^min$ is the least possible $D$. The last term makes the row hold for
+$q_k = 0$ when the position is not chosen. A position whose forced flow exceeds
+the capacity of the tunnel can then not be chosen.
+
 === Power limits at the ends of a step
 
 The variable for power is a mean over the step, but its limit holds at every
