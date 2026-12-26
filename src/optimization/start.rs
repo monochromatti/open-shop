@@ -3,7 +3,7 @@
 use crate::{Error, Schedule};
 
 /// Decisions dispatch holds fixed.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DiscreteControls {
     pub unit_on: Vec<Vec<bool>>,
     pub gate_position: Vec<Vec<usize>>,

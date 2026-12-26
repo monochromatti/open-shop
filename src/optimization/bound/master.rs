@@ -4,6 +4,7 @@
 use super::relaxation::StorageDomains;
 use super::{
     curves,
+    cuts::Cut,
     gates::{Gates, Position},
 };
 use crate::numerics::accuracy::PHYSICAL;
@@ -412,6 +413,31 @@ impl CommandColumns {
         units
             .chain(single.map(|v| vec![v]))
             .map(|columns| Alternatives { columns })
+    }
+
+    /// The row `Σ_on x − Σ_off x ≤ |on| − 1` that every plan but this one obeys.
+    pub fn another_plan(&self, plan: &DiscreteControls) -> Cut {
+        let units = self.on.iter().zip(&plan.unit_on);
+        let rivers = self.river_on.iter().zip(&plan.river_on);
+        let states = units
+            .chain(rivers)
+            .flat_map(|(columns, on)| columns.iter().copied().zip(on.iter().copied()));
+        let gates = self.positions.iter().zip(&plan.gate_position);
+        let gates = gates
+            .flat_map(|(cells, chosen)| cells.iter().zip(chosen))
+            .flat_map(|(cell, &chosen)| {
+                let columns = cell.iter().enumerate();
+                columns.filter_map(move |(k, p)| Some((p.chosen?, k == chosen)))
+            });
+        let states: Vec<_> = states.chain(gates).collect();
+        let on = states.iter().filter(|(_, on)| *on).count();
+        Cut {
+            terms: states
+                .into_iter()
+                .map(|(v, on)| (v, if on { 1. } else { -1. }))
+                .collect(),
+            upper: on as f64 - 1.,
+        }
     }
 
     /// The plan at a point where every decision is integral.

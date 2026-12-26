@@ -257,19 +257,6 @@ fn divide(
     Ok(())
 }
 
-/// At least one decision differs from the plan at `x`.
-fn another_plan(columns: &CommandColumns, x: impl Fn(VarId) -> f64) -> Cut {
-    let terms: Vec<_> = columns
-        .decisions()
-        .map(|v| (v, if x(v) > 0.5 { 1. } else { -1. }))
-        .collect();
-    let on = terms.iter().filter(|(_, a)| *a > 0.).count();
-    Cut {
-        terms,
-        upper: on as f64 - 1.,
-    }
-}
-
 struct Physics(Rc<RefCell<State>>);
 
 impl ScipConstraintHandler for Physics {
@@ -335,7 +322,8 @@ impl ScipConstraintHandler for Physics {
             // Leave this plan and keep its neighbours. The bound covers this
             // node's volumes only, so the plan stays possible elsewhere.
             state.removed = state.removed.max(bound);
-            add_below(&solver.context, &here, &another_plan(&state.columns, x))?;
+            let other = state.columns.another_plan(&state.columns.plan(x));
+            add_below(&solver.context, &here, &other)?;
             return Ok(ConshdlrResult::ConsAdded);
         }
         Ok(ConshdlrResult::Feasible)
@@ -343,7 +331,7 @@ impl ScipConstraintHandler for Physics {
 }
 
 /// Equal units start in one fixed order, and so do equal pipes.
-fn order_equal_units(model: &Model, columns: &CommandColumns) {
+pub(super) fn order_equal_units(model: &Model, columns: &CommandColumns) {
     for branches in &columns.classes {
         for j in 0..columns.on[0].len() {
             let on = |g: usize| model.variable_handle(columns.on[g][j]);
@@ -372,7 +360,6 @@ pub(super) fn search(
     deadline: Deadline<'_>,
     gap: f64,
 ) -> Result<f64, Error> {
-    order_equal_units(model, &columns);
     let (cost, cost_offset) = {
         let arena = model.arena();
         let objective = model

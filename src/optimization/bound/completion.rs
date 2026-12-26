@@ -195,7 +195,7 @@ fn better_plan(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::cuts::Cut, *};
     use oximo::prelude::*;
 
     /// Water for three of six intervals, and a cost of running in each. The
@@ -227,6 +227,32 @@ mod tests {
         let better = better_plan(&program, first, &states, &mut || false);
         let on: Vec<_> = better[..6].iter().map(|x| x.round()).collect();
         assert_eq!(on, [0., 1., 0., 1., 0., 1.]);
+    }
+
+    /// Water for two of three intervals allows seven of the eight plans.
+    #[test]
+    fn excluding_each_plan_found_gives_every_plan_once() {
+        let model = Model::new("others");
+        variable!(model, on[t in 0..3usize], Bin);
+        constraint!(model, sum!(on[t] for t in 0..3usize) <= 2.);
+        objective!(model, Max, sum!(on[t] for t in 0..3usize));
+        let mut program = Program::new(&model, &[], 1e-6).unwrap();
+        let state = |t| Alternatives {
+            columns: vec![VarId(t)],
+        };
+        let states: Vec<_> = (0..3).map(state).collect();
+        let point = vec![0.9, 0.6, 0.2];
+        let mut plans = std::collections::BTreeSet::new();
+        while let Some(plan) = nearest_plan(&program, point.clone(), &states, &mut || false) {
+            let on: Vec<_> = plan.iter().map(|x| *x > 0.5).collect();
+            let others = (0..3).map(|t| (VarId(t), if on[t as usize] { 1. } else { -1. }));
+            program.exclude(Cut {
+                terms: others.collect(),
+                upper: on.iter().filter(|on| **on).count() as f64 - 1.,
+            });
+            assert!(plans.insert(on), "the same plan again");
+        }
+        assert_eq!(plans.len(), 7);
     }
 
     /// In each of four groups a fractional start of the first unit earns income
