@@ -2275,3 +2275,79 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         Err(Error::TimeLimit)
     ));
 }
+
+/// A lake spills into the forebay of a station. One step of an hour gives
+/// slightly more spill than the shorter steps of the forebay. The least power
+/// is what the station gives at the lowest level on these separate steps, so
+/// the same discharge misses it when the lake takes the shorter steps too.
+#[test]
+fn a_plan_at_a_limit_can_be_bounded_and_improved_on_common_steps() {
+    let mut case = reservoir_case();
+    let mut upper = case.system.reservoirs[0].clone();
+    (upper.name, upper.initial_storage) = ("Upper".into(), 3.1e6);
+    case.system.reservoirs.push(upper);
+    let crest = crate::Element::opening(99.9, crate::Section::channel(1.).unwrap());
+    let passage = crate::Passage::new(vec![crest]);
+    case.system.tunnels = vec![crate::Tunnel::with_passage(
+        "Spillway", "Upper", "Brook", 200., passage,
+    )];
+    case.system.rivers = vec![crate::River {
+        name: "Brook".into(),
+        source: "Below the dam".into(),
+        target: "Lake".into(),
+        capacity: 200.,
+        minimum_flow: 0.,
+        switching: Default::default(),
+        transport: crate::RiverTransport::Fixed { delay: 0. },
+        allocation: 1.,
+        inflow: Default::default(),
+        water_value: 0.,
+        history: Default::default(),
+    }];
+    let controls = crate::Controls {
+        reserve_capacity: None,
+        head_guess: None,
+        commitment: vec![vec![true]],
+        unit_flow: vec![vec![10.]],
+        river_withdrawal: vec![vec![0.]],
+        tunnel_opening: vec![vec![1.]],
+    };
+    let on_separate_steps = |case: &ScheduleCase| {
+        let problem = PreparedProblem::new(case).unwrap();
+        let time = problem.layout.schedule_time(&problem.data.topology);
+        let mut grids = time.component_grids();
+        let lake = problem.layout.component(0);
+        assert_ne!(lake, problem.layout.component(1));
+        grids[lake] = vec![0., 0.25, 0.5, 0.75, 1.];
+        let problem = problem.on_components_before(&grids, 1, Deadline::default());
+        problem.unwrap().reconstruct(&controls).unwrap()
+    };
+    let lowest = on_separate_steps(&case).storage[0][4];
+    let power = 0.00981 * 0.9 * 10. * (40. + 20e-6 * lowest - 20.);
+    case.system.units[0].power.min = power;
+    let plan = on_separate_steps(&case);
+    assert!(plan.validation.feasible);
+    let problem = PreparedProblem::new(&case).unwrap();
+    let common = problem.on_mesh(&plan.grid, 1).unwrap();
+    assert!(!common.reconstruct(&controls).unwrap().validation.feasible);
+
+    // The bound concerns the plan as it is.
+    let scope = crate::BoundScope::Case;
+    let bound = problem.objective_bound(&plan, scope, 3.).unwrap();
+    let change = (bound.feasible_value - plan.objective).abs();
+    assert!(change < 1e-3 * plan.objective.abs());
+    // An improved plan keeps the limit on the common steps.
+    let options = SolveOptions {
+        time_limit: 3.,
+        ..Default::default()
+    };
+    let better = problem.improve_with_bound(&plan, scope, &options).unwrap();
+    assert!(better.schedule.validation.feasible);
+    assert!(better.schedule.objective > plan.objective);
+    assert!(better.bound.relative_gap < 1e-3);
+
+    // A plan that misses the limit on its own steps is refused.
+    case.system.units[0].power.min = power + 0.01;
+    let problem = PreparedProblem::new(&case).unwrap();
+    assert!(problem.objective_bound(&plan, scope, 3.).is_err());
+}

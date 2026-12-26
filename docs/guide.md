@@ -226,7 +226,11 @@ the schedule failed at least one check.
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
 and bounds the objective on a common refinement of the supplied hydraulic
-partitions. With a verified plan and finite variable bounds, PIQP first
+partitions. The schedule must keep its limits on its own time steps. On the common
+ones a plan at a limit can exceed it slightly; the bound still holds, and the
+reported value is that of the same plan. `improve_with_bound` and the search with a
+requested gap return schedules on the common steps, so they first dispatch such a
+plan again, with the same unit states and gate positions, until it keeps its limits. With a verified plan and finite variable bounds, PIQP first
 prices the continuous relaxation of the linear master. OpenSHOP recomputes
 an upper bound from those row prices, including the contribution from
 any residual in the dual equations. SCIP can tighten this bound within
