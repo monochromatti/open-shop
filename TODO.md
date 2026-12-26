@@ -3,9 +3,12 @@
 - Improve cold-start and short-budget reliability on large mixed pressure/river
   networks, including small forebays and fixed-speed pumps. Measure time to the
   first verified schedule and the objective at equal wall time.
-- Make the tree search count on week-long watercourses. Its first linear program
-  takes longer than the time limit, and cannot be interrupted when a plan with
-  finer time steps makes the rest of the search unnecessary.
+- Find what separates the bound from dispatch when the on/off plan is kept, first
+  in the March 2024 week (5.1% of its 7.2% gap). See
+  `docs/solver-experiments.md`.
+- The tree search does not get past its first linear program on week-long
+  watercourses, and cannot be interrupted when a plan with finer time steps makes
+  the rest of the search unnecessary.
 - Investigate conservative piecewise-linear transport of dispersed arrivals
   across successive reaches, avoiding unnecessary averaging.
 - Improve same-grid nonlinear objective bounds, measuring time to a useful
