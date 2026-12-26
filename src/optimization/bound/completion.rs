@@ -43,11 +43,14 @@
 //! parabola through both gives the next limit
 //!
 //! ```text
-//!   n = m s / (2 (s − c))
+//!   n ← min(m, n) s / (2 (s − c))
 //! ```
 //!
-//! A new plan is kept if it earns more. Stop when a small move gains less than
-//! the accuracy of the linear programs, or when less than one switch is left.
+//! A repaired plan can switch more states than asked, `m > n`. A plan that
+//! earns no more is dropped, and the limit then falls to `n / 2` or less. A
+//! gain below the accuracy of the linear programs counts as none, so the
+//! search ends: there are finitely many plans, and less than one switch is
+//! soon left.
 
 use super::{
     decisions::{Decisions, Outcome},
@@ -157,10 +160,10 @@ fn better_plan(
                 .map(|v| (x[v.index()] - plan[v.index()]).abs());
             moves.sum()
         };
-        let Some(small) = limit
-            .or_else(|| near(None).map(|free| moved(&free)))
-            .and_then(|switches| near(Some(switches)))
-        else {
+        let Some(asked) = limit.or_else(|| near(None).map(|free| moved(&free))) else {
+            break;
+        };
+        let Some(small) = near(Some(asked)) else {
             break;
         };
         let gain = program.income(&small) - income;
@@ -177,8 +180,8 @@ fn better_plan(
             break;
         };
         let change = program.income(&next) - income;
-        let switches = moved(&next).round() * slope / (2. * (slope - change).max(0.));
-        if change > 0. {
+        let switches = moved(&next).round().min(asked) * slope / (2. * (slope - change).max(0.));
+        if change > program.accuracy() * income.abs() {
             income += change;
             plan = next;
         }
@@ -224,5 +227,40 @@ mod tests {
         let better = better_plan(&program, first, &states, &mut || false);
         let on: Vec<_> = better[..6].iter().map(|x| x.round()).collect();
         assert_eq!(on, [0., 1., 0., 1., 0., 1.]);
+    }
+
+    /// In each of four groups a fractional start of the first unit earns income
+    /// and a whole one loses it. The three others must then run too, though a
+    /// fraction of each satisfies the program.
+    #[test]
+    fn the_search_ends_when_repairs_switch_more_states_than_asked() {
+        let model = Model::new("repairs");
+        variable!(model, on[g in 0..4usize, i in 0..4usize], Bin);
+        variable!(model, 0. <= flow[g in 0..4usize] <= 0.3);
+        constraint!(model, work[g in 0..4usize], flow[g] - on[(g, 0)] <= 0.);
+        constraint!(
+            model,
+            help[g in 0..4usize, i in 1..4usize],
+            on[(g, i)] - 0.2 * on[(g, 0)] >= 0.
+        );
+        let price = [10., 9.5, 9., 8.5];
+        objective!(
+            model,
+            Max,
+            sum!(price[g] * flow[g] - 4. * on[(g, 0)] for g in 0..4usize)
+        );
+        let program = Program::new(&model, &[], 1e-6).unwrap();
+        let state = |i| Alternatives {
+            columns: vec![VarId(i)],
+        };
+        let states: Vec<_> = (0..16).map(state).collect();
+        let mut asked = 0;
+        let mut abandon = || {
+            asked += 1;
+            asked > 10_000
+        };
+        let plan = better_plan(&program, vec![0.; 20], &states, &mut abandon);
+        assert_eq!(plan, [0.; 20]);
+        assert!(asked < 1000, "{asked}");
     }
 }

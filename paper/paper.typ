@@ -1464,7 +1464,7 @@ The mean flow of a step can keep within the capacity $C$ of the tunnel when the
 flow at the start or end does not. Between reservoirs, a position of a gate with
 a choice must therefore also satisfy
 
-$ sigma D <= R_max C^2 + M (1 - w) $
+$ abs(D) <= R_max C^2 + M (1 - w) $
 
 at the volumes at both ends of the step.
 
@@ -1503,9 +1503,11 @@ used most of their room. A whole switch moves $1 \/ Delta$ times the water of
 a small move, so $n$ limits the number of switches. It is first the sum of the
 moves without this limit. Let $s = (V(x) - V(x^circle.small)) \/ Delta$ be the
 slope and let $m$ switches change income by $c$. The parabola through both has
-its top at $n = m s \/ (2 (s - c))$, the next limit. We keep a plan that
-earns more. We stop when a small move gains less than the accuracy of the
-programs, when less than one switch is left, or when no plan is found.
+its top at $m s \/ (2 (s - c))$ switches. Repairs can switch more states than
+asked, $m > n$, so the next limit is $min(m, n) s \/ (2 (s - c))$. We keep a plan
+that earns more. Otherwise the limit at least halves. We stop when a small move
+gains less than the accuracy of the programs, when less than one switch is left,
+or when no plan is found.
 
 The rows for tunnels, units and storage within steps are approximate or stricter
 than the physics. They guide the completion of a plan only and never enter the
