@@ -156,11 +156,10 @@ fn observations_retain_signed_tunnel_flow() {
         continuous_opening: None,
         initial_opening: None,
         gate_adjustment_cost: 0.,
-        gate_loss: None,
-        gate_location: 0.,
-        free_surface: None,
+        gate_loss_factor_curve: None,
         source_mouth: None,
         target_mouth: None,
+        passage: None,
     });
     let mut r = FlowRequirement::new("Gauge");
     r.tunnels.push("Link".into());

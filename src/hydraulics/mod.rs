@@ -7,17 +7,18 @@
 
 pub(crate) mod head_limits;
 pub(crate) mod machine;
+pub(crate) mod passage;
 pub(crate) mod physics;
-pub(crate) mod tunnel;
 pub(crate) mod turbine;
 
-use crate::numerics::accuracy::{EQUATION, HEAD, LINEAR};
+use crate::numerics::accuracy::{EQUATION, LINEAR};
 use crate::{
     Controls, Error, PreparedProblem, Schedule, deadline::Deadline,
     model::time_layout::HydraulicLayout, numerics::time_grid::TimeDiscretization, river::Routing,
 };
 use nalgebra::{Const, DMatrix, DVector, U1};
 use num_dual::{DualNum, DualSVec64};
+use passage::TunnelLaw;
 
 /// Interval heads integrated over the represented storage paths.
 pub(crate) fn hydraulic_heads(
@@ -176,8 +177,8 @@ struct HydraulicStep<'a, 'b> {
     duration: f64,
     routing: StepRouting<'a>,
     pumps: Vec<usize>,
-    /// Opening of each tunnel in the domain, or none if it is closed.
-    opening: Vec<Option<f64>>,
+    /// Law of each tunnel in the domain, or none if it is closed.
+    laws: Vec<Option<TunnelLaw<'a>>>,
     scales: Vec<f64>,
     rows: Vec<f64>,
     nonnegative: Vec<usize>,
@@ -432,9 +433,8 @@ impl HydraulicStep<'_, '_> {
         for (k, &e) in domain.tunnels.iter().enumerate() {
             let (a, b) = topology.tunnel_nodes[e];
             let q = x[tunnel + k] * self.scales[tunnel + k];
-            f[tunnel + k] = if let Some(opening) = self.opening[k] {
-                tunnel::head_residual(&s.tunnels[e], opening, w.head[a], w.head[b], q)
-                    / self.rows[tunnel + k]
+            f[tunnel + k] = if let Some(law) = &self.laws[k] {
+                law.residual(w.head[a], w.head[b], q) / self.rows[tunnel + k]
             } else {
                 q / self.rows[tunnel + k]
             };
@@ -675,8 +675,8 @@ fn pressure_references(
         }
     }
     for (e, &(a, b)) in p.data.topology.tunnel_nodes.iter().enumerate() {
-        // A sill or rated level fixes elevations: a head shift changes the loss.
-        if controls.tunnel_opening[e][j] > 0. && tunnel::has_level_dependent_loss(&s.tunnels[e]) {
+        let opening = controls.tunnel_opening[e][j];
+        if opening > 0. && TunnelLaw::new(p, e, opening).depends_on_elevation() {
             anchored[component[a]] = true;
             anchored[component[b]] = true;
         }
@@ -796,7 +796,7 @@ impl<'a> PressureSystems<'a> {
                     // Invert the head loss without clipping capacity or
                     // direction; operating-limit residuals test those bounds.
                     state.tunnel_flow[e] =
-                        tunnel::discharge(&s.tunnels[e], opening, state.head[a], state.head[b]);
+                        TunnelLaw::new(p, e, opening).discharge(state.head[a], state.head[b]);
                 }
             }
             if domain.junctions.is_empty()
@@ -886,12 +886,12 @@ fn hydraulic_step_in_domain(
         }))
         .chain(s.boundaries.iter().map(|b| b.head))
         .collect();
-    let opening: Vec<_> = domain
+    let laws: Vec<_> = domain
         .tunnels
         .iter()
         .map(|&e| {
             let a = controls.tunnel_opening[e][j];
-            (a > 0.).then_some(a)
+            (a > 0.).then(|| TunnelLaw::new(p, e, a))
         })
         .collect();
     let mut x = Vec::new();
@@ -931,9 +931,9 @@ fn hydraulic_step_in_domain(
     for (k, &e) in domain.tunnels.iter().enumerate() {
         let (a, b) = topology.tunnel_nodes[e];
         let scale = s.tunnels[e].capacity.max(1.);
-        let q = opening[k].map_or(0., |opening| {
-            let dh = tunnel::head_residual(&s.tunnels[e], opening, head[a], head[b], 0.);
-            let physical = tunnel::discharge(&s.tunnels[e], opening, head[a], head[b]);
+        let q = laws[k].as_ref().map_or(0., |law| {
+            let dh = law.residual(head[a], head[b], 0.);
+            let physical = law.discharge(head[a], head[b]);
             reference.map_or(physical, |v| {
                 let q = v.tunnel_flow[e];
                 if q.signum() == dh.signum() && q != 0. {
@@ -945,7 +945,7 @@ fn hydraulic_step_in_domain(
         });
         x.push(q / scale);
         scales.push(scale);
-        rows.push(if opening[k].is_some() { HEAD } else { scale });
+        rows.push(laws[k].as_ref().map_or(scale, TunnelLaw::scale));
         if topology.tunnel_outfalls[e].is_some() {
             nonnegative.push(nr + nj + k);
         }
@@ -1030,7 +1030,7 @@ fn hydraulic_step_in_domain(
         duration,
         routing,
         pumps,
-        opening,
+        laws,
         scales,
         rows,
         nonnegative,

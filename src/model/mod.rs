@@ -265,22 +265,19 @@ pub struct Tunnel {
     pub initial_opening: Option<f64>,
     #[serde(default)]
     pub gate_adjustment_cost: f64,
-    /// Additional signed-flow resistance of the gate.
+    /// Additional signed-flow resistance as a function of gate position.
     #[serde(default)]
-    pub gate_loss: Option<crate::GateLoss>,
-    /// Share of the friction resistance on the source side of the gate. It
-    /// matters where the loss of head depends on the water level.
-    #[serde(default)]
-    pub gate_location: f64,
-    /// Lets the tunnel run partly full; without it the tunnel flows full.
-    #[serde(default)]
-    pub free_surface: Option<crate::FreeSurface>,
+    pub gate_loss_factor_curve: Option<crate::TableCurve>,
     /// Mouth at the source end; without it the end is always submerged.
     #[serde(default)]
     pub source_mouth: Option<TunnelMouth>,
     /// Mouth at the target end; without it the end is always submerged.
     #[serde(default)]
     pub target_mouth: Option<TunnelMouth>,
+    /// Physical description that replaces `loss_factor` (then zero), the
+    /// gate-loss curve and the mouths. `opening` sets the height of its gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage: Option<crate::Passage>,
 }
 
 /// A tunnel mouth at `elevation` (m). Below its water level the mouth is
@@ -314,12 +311,25 @@ impl Tunnel {
             continuous_opening: None,
             initial_opening: None,
             gate_adjustment_cost: 0.,
-            gate_loss: None,
-            gate_location: 0.,
-            free_surface: None,
+            gate_loss_factor_curve: None,
             discharge_river: None,
             source_mouth: None,
             target_mouth: None,
+            passage: None,
+        }
+    }
+    /// A tunnel described by the elements that water passes from source to
+    /// target. Optimization does not support it yet.
+    pub fn with_passage(
+        name: impl Into<String>,
+        source: impl Into<String>,
+        target: impl Into<String>,
+        capacity: f64,
+        passage: crate::Passage,
+    ) -> Self {
+        Self {
+            passage: Some(passage),
+            ..Self::new(name, source, target, capacity, 0.)
         }
     }
 }

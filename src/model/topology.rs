@@ -20,6 +20,7 @@ pub(crate) struct Topology {
     pub incidence: Vec<Vec<(usize, f64)>>,
     pub tunnel_nodes: Vec<(usize, usize)>,
     pub tunnel_outfalls: Vec<Option<usize>>,
+    pub passages: Vec<Option<crate::hydraulics::passage::PreparedPassage>>,
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
     pub unit_outfalls: Vec<Option<usize>>,
     pub unit_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
@@ -448,12 +449,27 @@ impl ScheduleCase {
                     )));
                 }
             }
-            if !(0. ..=1.).contains(&tunnel.gate_location)
-                || (crate::hydraulics::tunnel::has_level_dependent_loss(tunnel)
-                    && (tunnel.loss_factor == 0. || mouths.iter().any(Option::is_some)))
+            if let Some(passage) = &tunnel.passage {
+                if tunnel.loss_factor != 0.
+                    || tunnel.gate_loss_factor_curve.is_some()
+                    || mouths.iter().any(Option::is_some)
+                {
+                    return Err(Error::Input(format!(
+                        "{}: a passage replaces the loss factor, gate-loss curve and mouths",
+                        tunnel.name
+                    )));
+                }
+                passage
+                    .validate()
+                    .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
+            }
+            if let Some(curve) = &tunnel.gate_loss_factor_curve
+                && (curve.coordinates()[0] > 0.
+                    || *curve.coordinates().last().unwrap() < 1.
+                    || curve.values().iter().any(|v| *v < 0.))
             {
                 return Err(Error::Input(format!(
-                    "{}: a gate location must lie in [0,1]; a free surface or a level-dependent gate loss needs positive friction and no tunnel mouths",
+                    "{}: gate resistance table must cover [0,1] and be nonnegative",
                     tunnel.name
                 )));
             }
@@ -508,11 +524,12 @@ impl ScheduleCase {
             n
         }
         for (tunnel, &(a, b)) in s.tunnels.iter().zip(&tunnel_nodes) {
-            let ideal = tunnel.loss_factor == 0.
+            let ideal = tunnel.passage.is_none()
+                && tunnel.loss_factor == 0.
                 && tunnel
-                    .gate_loss
+                    .gate_loss_factor_curve
                     .as_ref()
-                    .is_none_or(|g| g.opening_curve().values().contains(&0.));
+                    .is_none_or(|c| c.values().contains(&0.));
             if !ideal {
                 continue;
             }
@@ -580,6 +597,14 @@ impl ScheduleCase {
             incidence,
             tunnel_nodes,
             tunnel_outfalls,
+            passages: s
+                .tunnels
+                .iter()
+                .map(|t| {
+                    let passage = t.passage.as_ref()?;
+                    Some(crate::hydraulics::passage::PreparedPassage::new(passage))
+                })
+                .collect(),
             tunnel_incidence,
             unit_outfalls,
             unit_commitment,

@@ -295,34 +295,48 @@ The right side is continuous in both heads, zero for a dry supplying mouth,
 and equal to @eq:tunnel when both ends are submerged and the weirs do not bind.
 The global model writes the maxima and the clamp with exact positive parts.
 
-A tunnel can also run partly full. Let its floor be horizontal at the sill
-elevation $z$, and let $kappa(d) in [0,1]$ be the conveyance at water depth $d$
-relative to flowing full. It is nondecreasing and equals one at the roof and
-above. Slowly varying flow in a uniform tunnel, without inertia, loses head at
-a rate proportional to $Q abs(Q) \/ kappa^2$. Integrating along the tunnel gives
-a difference of the potential
+A _passage_ replaces these laws by one that follows from geometry. It consists
+of passive elements in series: reaches of tunnel or channel, gates, crests and
+orifices. Element $k$ has a conductance $G_k (h) >= 0$ in $"m"^5\/"s"^2$ at water
+level $h$, zero below its floor $z_k$. Between levels $H_a$ and $H_b$ on its two
+sides it passes
 
-$ Psi^"cv" (H) = integral_z^(max(H, z)) kappa(h - z)^2 dif h. $ <eq:conveyance>
+$ Q abs(Q) = integral_(H_b)^(H_a) G_k (h) dif h = Phi_k^"cd" (H_a) - Phi_k^"cd" (H_b). $ <eq:conductance>
 
-A gate with a share $lambda$ of the friction on its source side has levels
-$H_1$ and $H_2$ on its source and target sides. Its loss factor
-$G_e (b, H^"up")$ may depend on the level $H^"up"$ on its supplying side, which
-is $H_1$ for $Q_e >= 0$ and $H_2$ otherwise. The three losses act in series:
+Slowly varying flow along a uniform reach of length $L$ loses head at the rate
+$Q abs(Q) \/ K^2$, where $K = M A (A \/ P)^(2\/3)$ for wetted area $A(h)$, wetted
+perimeter $P(h)$ and Strickler coefficient $M$. Integration gives
+$G = K^2 \/ L$. We limit $K$ by its value in the full section. An opening
+contracts the water to a share $mu$ of its wetted area, and the velocity head is
+lost downstream, so $G = 2 g (mu A)^2$. For a crest of width $W$ this gives
+$Q = mu W sqrt(2 g \/ 3) thin d^(3\/2)$ at depth $d$. Critical flow has
+$Q = (2\/3)^(3\/2) sqrt(g) thin W d^(3\/2)$, hence $mu = 2\/3$. The wetted area
+stops growing when the water reaches the upper edge of a gate, and the weir
+becomes an orifice. A submerged element has constant $G = 1\/K_e$, which
+restores @eq:tunnel.
 
-$ Psi^"cv" (H_v) - Psi^"cv" (H_1) &= lambda R_e Q_e abs(Q_e), \
-  H_1 - H_2 &= G_e (b, H^"up") Q_e abs(Q_e), \
-  Psi^"cv" (H_2) - Psi^"cv" (H_w) &= (1 - lambda) R_e Q_e abs(Q_e), $ <eq:partlyfull>
+The elements carry one flow. For $Q >= 0$ and elements $1, dots, n$ from source
+to target, the level needed on the supplying side of each follows from the
+level $H_n = H_w$ at the target:
 
-with $H_1, H_2 >= z$. Above the roof $Psi^"cv"$ has slope one, and the sum is
-@eq:tunnel with $K_e = R_e + G_e$. Eliminating $H_1$ and $H_2$ leaves the residual
-$F(Q_e) = H_1 - H_2 - G_e Q_e abs(Q_e)$. For $R_e > 0$, $H_1$ decreases and
-$H_2$ increases with $Q_e$. If $Q_e^2 partial G_e \/ partial H <= 1$ up to
-capacity, which we require of the data, then $F$ is strictly decreasing, so the
-end heads and the opening determine at most one flow within capacity. Its sign
-is that of $max(H_v, z) - max(H_w, z)$: an end below the sill supplies nothing.
-We use $kappa >= 0.01$ at positive depth to keep the inverse of $Psi^"cv"$
-well-conditioned. Reconstruction and replay solve this law with prescribed gate
-positions. The optimization models below do not include it.
+$ H_(k-1) = (Phi_k^"cd")^(-1) (Phi_k^"cd" (H_k) + Q^2), quad k = n, dots, 1. $ <eq:passage>
+
+The passage carries $Q$ when $H_0 = H_v$. Each step increases with $Q^2$, so the
+end levels determine at most one $Q > 0$. At rest, $H_0$ is the larger of $H_w$ and
+the highest floor $z = max_k z_k$. Water therefore starts to flow when the supply
+rises above both. Reversed flow exchanges the ends. Since
+$Phi_k^"cd" (H_a) - Phi_k^"cd" (H_b) <= (H_a - H_b) max_h G_k$, each element loses at
+least the head that it would lose at its greatest conductance.
+
+Reconstruction solves $T(H_v) = T(H_0)$ for $Q >= 0$ and $T(H_v^') = T(H_w)$
+otherwise, where $H_v^'$ is the level needed at the target. The function
+$T(H) = integral_z^(max(H,z)) (sum_k 1\/G_k (h))^(-1) dif h$ is flat below the
+sill, so the residual is continuous at $Q = 0$. Each $sqrt(G_k)$, which is
+proportional to a conveyance or a wetted area, is tabulated and interpolated
+linearly. $Phi_k^"cd"$ is then piecewise cubic with an explicit inverse. Below
+1 cm of depth we hold $G_k$ constant to bound the slope of that inverse.
+Passages enter reconstruction and replay with prescribed gate positions. The
+optimization models below do not include them.
 
 A closed gate permits a head difference while stopping flow:
 
@@ -559,7 +573,8 @@ river connections must be physically applicable over the operating range.
 Transport conservation does not enforce downhill flow or a gravitational
 energy balance along a routed reach. A plant or tunnel's hydraulic outlet
 reference must also represent its actual outfall head. Tunnel connections
-assume submerged entrances and exits unless they have mouths or a free surface.
+assume submerged entrances and exits unless they have mouths or are described
+by a passage.
 
 #block(breakable: false)[
 At a zero-storage river node, incoming water is distributed among outgoing

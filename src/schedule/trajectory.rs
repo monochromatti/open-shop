@@ -672,9 +672,8 @@ fn validate(
                 // impose no pressure law.
                 0.
             } else {
-                crate::hydraulics::tunnel::head_residual(
-                    tunnel,
-                    opening,
+                let law = crate::hydraulics::passage::TunnelLaw::new(problem, e, opening);
+                law.residual(
                     schedule.head[a][layout.node(a).cell_at(mesh.grid[t])],
                     schedule.head[b][layout.node(b).cell_at(mesh.grid[t])],
                     q,

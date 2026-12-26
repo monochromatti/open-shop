@@ -1,0 +1,507 @@
+//! Passages: tunnels, gates, weirs and orifices under one conductance law.
+use openshop::*;
+use std::collections::BTreeMap;
+
+const GRAVITY: f64 = 9.81;
+const FLOOR: f64 = 100.;
+const WIDTH: f64 = 5.;
+const HEIGHT: f64 = 5.;
+const STRICKLER: f64 = 35.;
+
+fn section() -> Section {
+    Section::rectangle(WIDTH, HEIGHT).unwrap()
+}
+fn reach(floor: f64, length: f64) -> Element {
+    Element::reach(floor, section(), length, STRICKLER)
+}
+/// 2 km of tunnel with a gate after 800 m.
+fn gated() -> Passage {
+    Passage::new(vec![
+        reach(FLOOR, 800.),
+        Element::gate(FLOOR, section()),
+        reach(FLOOR, 1200.),
+    ])
+}
+/// Level `elevation + slope (V − 5e6)` in m for storage V in m³.
+fn lake(name: &str, elevation: f64, slope: f64) -> Reservoir {
+    Reservoir {
+        name: name.into(),
+        storage: Bounds::new(0., 1e7),
+        initial_storage: 5e6,
+        level: StorageCurve::Polynomial {
+            reference_volume: 5e6,
+            elevation,
+            slope,
+            curvature: 0.,
+        },
+        water_value: 0.,
+        operation: Default::default(),
+    }
+}
+fn case(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> ScheduleCase {
+    ScheduleCase {
+        terminal_values: vec![],
+        soft_constraints: vec![],
+        reserve_groups: vec![],
+        flow_requirements: vec![],
+        transport_substeps: 1,
+        operations: vec![],
+        system: HydroSystem {
+            reservoirs: vec![a, b],
+            tunnels: vec![Tunnel::with_passage("Link", "A", "B", 60., passage)],
+            ..Default::default()
+        },
+        grid: (0..=hours).map(|t| t as f64).collect(),
+        prices: vec![0.; hours],
+        inflows: BTreeMap::new(),
+        commitment: BTreeMap::new(),
+    }
+}
+/// Permit any gate position, and reconstruct the given ones.
+fn replay(c: &mut ScheduleCase, openings: &[f64]) -> Schedule {
+    c.operations = vec![OperationalSeries {
+        object: Object::Tunnel("Link".into()),
+        attribute: Attribute::Opening,
+        times: c.grid[..openings.len()].to_vec(),
+        values: openings.to_vec(),
+    }];
+    let others = c.system.tunnels.len() - 1;
+    let controls = Controls {
+        head_guess: None,
+        reserve_capacity: None,
+        commitment: vec![],
+        unit_flow: vec![],
+        river_opening: vec![vec![0.; openings.len()]; c.system.rivers.len()],
+        tunnel_opening: [
+            vec![openings.to_vec()],
+            vec![vec![1.; openings.len()]; others],
+        ]
+        .concat(),
+    };
+    let problem = SchedulingProblem::new(c).unwrap();
+    let s = problem.reconstruct(&controls).unwrap();
+    assert!(s.validation.feasible, "{:?}", s.validation);
+    s
+}
+fn close(value: f64, expected: f64, relative: f64) {
+    assert!(
+        (value - expected).abs() <= relative * expected.abs(),
+        "{value} {expected}"
+    );
+}
+
+#[test]
+fn an_open_crest_is_a_weir() {
+    let weir = |floor| Element::opening(floor, Section::channel(WIDTH).unwrap());
+    let crest = Passage::new(vec![weir(FLOOR)]);
+    // Critical flow: Q = (2/3)^(3/2) √g W d^(3/2), the coefficient 1.705.
+    let free = |d: f64| (2f64 / 3.).powf(1.5) * GRAVITY.sqrt() * WIDTH * d.powf(1.5);
+    for d in [0.2, 1., 3., 40.] {
+        let q = crest.discharge(1., FLOOR + d, 90.).unwrap();
+        close(q, free(d), 1e-3);
+        assert_eq!(q, crest.discharge(1., FLOOR + d, FLOOR).unwrap());
+        assert_eq!(-q, crest.discharge(1., 90., FLOOR + d).unwrap());
+        // Villemonte (1947) for a crest drowned to a share r of the depth.
+        for r in [0.3f64, 0.5, 0.7, 0.9, 0.95] {
+            let drowned = free(d) * (1. - r.powf(1.5)).powf(0.385);
+            close(
+                crest.discharge(1., FLOOR + d, FLOOR + r * d).unwrap(),
+                drowned,
+                0.15,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_gate_passes_from_weir_to_sluice_without_a_switch() {
+    let gate = Passage::new(vec![Element::gate(FLOOR, section())]);
+    let crest = Passage::new(vec![Element::opening(
+        FLOOR,
+        Section::channel(WIDTH).unwrap(),
+    )]);
+    let (opening, contraction) = (0.2, 0.61);
+    let height = opening * HEIGHT;
+    // The raised edge does not touch the water.
+    let below = |p: &Passage, b| p.discharge(b, FLOOR + 0.9 * height, 90.).unwrap();
+    close(below(&gate, opening), below(&crest, 1.), 1e-12);
+    // Free jet of contracted height, and a drowned one.
+    for supply in [1.5 * height, 3. * height, 10. * height] {
+        let head = 2. * GRAVITY * (supply - contraction * height);
+        let jet = contraction * height * WIDTH * head.sqrt();
+        close(
+            gate.discharge(opening, FLOOR + supply, 90.).unwrap(),
+            jet,
+            0.1,
+        );
+        let drowned = 2. / 3. * height * WIDTH * (2. * GRAVITY).sqrt();
+        close(
+            gate.discharge(opening, 110. + 1., 110.).unwrap(),
+            drowned,
+            1e-9,
+        );
+    }
+    // No jump at the edge, and more water at every greater level and opening.
+    let mut previous = 0.;
+    for i in 1..=400 {
+        let q = gate
+            .discharge(opening, FLOOR + f64::from(i) / 100., 90.)
+            .unwrap();
+        assert!(q > previous && q - previous < 0.2);
+        assert!(
+            gate.discharge(0.3, FLOOR + f64::from(i) / 100., 90.)
+                .unwrap()
+                >= q - 1e-12
+        );
+        previous = q;
+    }
+    assert_eq!(gate.discharge(0., 110., 90.).unwrap(), 0.);
+}
+
+/// Supplying level for `q > 0` into `outlet`, by small steps in distance along
+/// each reach and in level at the gate. The gate's edge is at `edge` m depth.
+fn supply_level(outlet: f64, q: f64, lengths: [f64; 2], edge: f64) -> f64 {
+    let friction = |h: f64| {
+        let conveyance =
+            |d: f64, perimeter: f64| STRICKLER * WIDTH * d * (WIDTH * d / perimeter).powf(2. / 3.);
+        let full = conveyance(HEIGHT, 2. * (WIDTH + HEIGHT));
+        let d = (h - FLOOR).min(HEIGHT);
+        (q / conveyance(d, WIDTH + 2. * d).min(full)).powi(2)
+    };
+    let march = |mut h: f64, length: f64| {
+        let n = 100_000;
+        let dx = length / f64::from(n);
+        for _ in 0..n {
+            let middle = h + friction(h) * dx / 2.;
+            h += friction(middle) * dx;
+        }
+        h
+    };
+    let after = march(outlet, lengths[1]);
+    let conductance = |h: f64| 2. * GRAVITY * (2. / 3. * WIDTH * (h - FLOOR).min(edge)).powi(2);
+    let (mut before, mut left) = (after, q * q);
+    let dh = 1e-5;
+    while left > conductance(before) * dh {
+        left -= conductance(before + dh / 2.) * dh;
+        before += dh;
+    }
+    march(before + left / conductance(before), lengths[0])
+}
+
+#[test]
+fn flow_matches_the_integrated_water_surface_in_both_directions() {
+    let forward = gated();
+    let mut backward = gated();
+    backward.elements.reverse();
+    // Partly full, touching the roof, and submerged.
+    for (outlet, q) in [(101., 6.), (103.5, 15.), (108., 30.)] {
+        for opening in [0.2, 0.6, 1.] {
+            let supply = supply_level(outlet, q, [800., 1200.], opening * HEIGHT);
+            close(forward.discharge(opening, supply, outlet).unwrap(), q, 1e-3);
+            close(
+                backward.discharge(opening, outlet, supply).unwrap(),
+                -q,
+                1e-3,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_full_passage_adds_its_resistances() {
+    let mut c = case(gated(), lake("A", 112., 1e-6), lake("B", 107., 1e-6), 3);
+    let s = replay(&mut c, &[1., 0.5, 0.2]);
+    // Manning friction of the full 5 x 5 m section, and 1/(2g (2/3 b A)²).
+    let friction = 2000. / (STRICKLER * 25. * (25f64 / 20.).powf(2. / 3.)).powi(2);
+    let gate = |b: f64| 1. / (2. * GRAVITY * (2. / 3. * b * 25.).powi(2));
+    let losses = [1., 0.5, 0.2].map(|b| friction + gate(b));
+    // The same tunnel through known losses, and as the resistance law.
+    let known = Passage::new(vec![
+        Element::Loss { factor: friction },
+        Element::Measured {
+            openings: vec![0.2, 0.5, 1.],
+            conductance: [0.2, 0.5, 1.]
+                .map(|b| TableCurve::new(vec![0., 1.], vec![1. / gate(b); 2]).unwrap())
+                .into(),
+        },
+    ]);
+    let known = replay(
+        &mut case(known, lake("A", 112., 1e-6), lake("B", 107., 1e-6), 3),
+        &[1., 0.5, 0.2],
+    );
+    let mut law = c.clone();
+    law.system.tunnels[0] = Tunnel::new("Link", "A", "B", 60., friction);
+    law.system.tunnels[0].gate_loss_factor_curve = Some(
+        TableCurve::new(
+            vec![0., 0.2, 0.5, 1.],
+            vec![1., gate(0.2), gate(0.5), gate(1.)],
+        )
+        .unwrap(),
+    );
+    let law = replay(&mut law, &[1., 0.5, 0.2]);
+    for (t, loss) in losses.into_iter().enumerate() {
+        let q = s.tunnel_flow[0][t];
+        close(q, ((s.head[0][t] - s.head[1][t]) / loss).sqrt(), 1e-8);
+        close(known.tunnel_flow[0][t], q, 1e-8);
+        close(law.tunnel_flow[0][t], q, 1e-7);
+    }
+}
+
+#[test]
+fn a_reach_scales_to_a_known_full_loss() {
+    let friction = 2000. / (STRICKLER * 25. * (25f64 / 20.).powf(2. / 3.)).powi(2);
+    let rough = Passage::new(vec![reach(FLOOR, 2000.)]);
+    let known = Passage::new(vec![Element::reach_with_loss(FLOOR, section(), friction)]);
+    for (a, b) in [(101., 90.), (104., 102.), (110., 103.)] {
+        close(
+            known.discharge(1., a, b).unwrap(),
+            rough.discharge(1., a, b).unwrap(),
+            1e-12,
+        );
+    }
+}
+
+#[test]
+fn a_circular_section_fills_like_a_circle() {
+    // Orifice: Q = 2/3 A √(2 g Δh). Reach: R = L / (M A (D/4)^(2/3))².
+    let circle = Section::circle(4.).unwrap();
+    let area = std::f64::consts::PI * 4.;
+    let orifice = Passage::new(vec![Element::opening(FLOOR, circle.clone())]);
+    let q = orifice.discharge(1., 111., 110.).unwrap();
+    close(q, 2. / 3. * area * (2. * GRAVITY).sqrt(), 1e-3);
+    let tunnel = Passage::new(vec![Element::reach(FLOOR, circle, 1000., 60.)]);
+    let q = tunnel.discharge(1., 111., 110.).unwrap();
+    close(q, 60. * area / 1000f64.sqrt(), 1e-3);
+}
+
+#[test]
+fn the_highest_floor_is_the_sill_and_levels_determine_one_downhill_flow() {
+    for floors in [
+        [100., 100., 100.],
+        [102., 99., 98.],
+        [98., 99.5, 102.],
+        [97., 102., 96.],
+    ] {
+        let passage = Passage::new(vec![
+            reach(floors[0], 800.),
+            Element::gate(floors[1], section()),
+            reach(floors[2], 1200.),
+        ]);
+        let sill = floors.into_iter().fold(0., f64::max);
+        let levels = [
+            90., 97.5, 100., 101., 102., 102.001, 102.5, 104., 107., 112.,
+        ];
+        for opening in [0.05, 0.4, 1.] {
+            for a in levels {
+                let mut previous = f64::INFINITY;
+                for b in levels {
+                    let q = passage.discharge(opening, a, b).unwrap();
+                    let drop = a.max(sill) - b.max(sill);
+                    assert!(q * drop >= 0. && (q == 0.) == (drop == 0.), "{a} {b} {q}");
+                    // A higher receiving level never increases the flow.
+                    assert!(q <= previous + 1e-9);
+                    previous = q;
+                    let back = passage.discharge(opening, b, a).unwrap();
+                    assert!(drop != 0. || back == 0.);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shallow_reservoir_drains_to_the_sill_and_refills_when_the_deep_one_rises() {
+    // Shallow (A) falls from 103 m; deep (B) starts at 96 m, below the sill,
+    // and rises above it on a large inflow. Both change by 1 m per 1e5 m³.
+    let hours = 48;
+    let mut c = case(gated(), lake("A", 103., 1e-5), lake("B", 96., 1e-5), hours);
+    let mut inflow = vec![0.; hours];
+    inflow[30..40].fill(25.);
+    c.inflows.insert("B".into(), inflow);
+    let s = replay(&mut c, &vec![1.; hours]);
+    let q = &s.tunnel_flow[0];
+    assert!(q[0] > 5. && q[..29].windows(2).all(|w| w[1] < w[0]));
+    assert!(q[29] < 0.1 * q[0]);
+    // One hourly step of the drainage may end slightly below the sill.
+    assert!(s.head[0].iter().all(|h| *h > FLOOR - 1e-3));
+    assert!(q[39] < -5., "the deep reservoir refills the shallow one");
+    let moved: f64 = q.iter().map(|q| q * 3600.).sum();
+    let supplied = 10. * 25. * 3600.;
+    assert!((s.storage[0][hours] - (5e6 - moved)).abs() < 1e-2);
+    assert!((s.storage[1][hours] - (5e6 + moved + supplied)).abs() < 1e-2);
+}
+
+#[test]
+fn levels_below_the_sill_exchange_no_water() {
+    let mut c = case(gated(), lake("A", 99., 1e-6), lake("B", 95., 1e-6), 2);
+    let s = replay(&mut c, &[1., 0.5]);
+    assert_eq!(s.tunnel_flow[0], vec![0., 0.]);
+}
+
+#[test]
+fn reconstructed_shallow_flow_obeys_the_law() {
+    for depth in [0.05, 0.3, 1.] {
+        let mut c = case(
+            gated(),
+            lake("A", FLOOR + depth, 1e-6),
+            lake("B", 95., 1e-6),
+            2,
+        );
+        let s = replay(&mut c, &[1., 0.3]);
+        for (t, b) in [1., 0.3].into_iter().enumerate() {
+            let law = gated().discharge(b, s.head[0][t], s.head[1][t]).unwrap();
+            assert!(
+                (s.tunnel_flow[0][t] - law).abs() < 1e-4 * law,
+                "{depth} {law}"
+            );
+        }
+    }
+}
+
+#[test]
+fn closed_listed_and_continuous_gate_positions_are_replayed() {
+    let mut c = case(gated(), lake("A", 104., 1e-6), lake("B", 101., 1e-6), 4);
+    c.system.tunnels[0].gate_positions = vec![0.];
+    c.system.tunnels[0].continuous_opening = Some(Bounds::new(0.05, 1.));
+    let s = replay(&mut c, &[1., 0.3, 0.1, 0.]);
+    let q = &s.tunnel_flow[0];
+    assert!(q[0] > q[1] && q[1] > q[2] && q[2] > 0.);
+    assert_eq!(q[3], 0.);
+    assert!(s.head[0][3] > s.head[1][3] + 2.);
+    c.system.tunnels[0].gate_positions = vec![0., 1.];
+    c.system.tunnels[0].continuous_opening = None;
+    let s = replay(&mut c, &[1., 0., 1., 0.]);
+    assert!(s.tunnel_flow[0][2] > 0. && s.tunnel_flow[0][3] == 0.);
+}
+
+#[test]
+fn a_pressure_junction_divides_water_from_a_partly_full_passage() {
+    // A supplies the hub, which feeds B and C through full tunnels of loss
+    // factors 0.02 and 0.08.
+    let mut c = case(gated(), lake("A", 104., 0.), lake("B", 90., 0.), 1);
+    c.system.reservoirs.push(lake("C", 90., 0.));
+    c.system.junctions.push(Junction {
+        name: "Hub".into(),
+        head: Bounds::new(80., 120.),
+    });
+    c.system.tunnels[0].target = "Hub".into();
+    c.system.tunnels.extend([
+        Tunnel::new("To B", "Hub", "B", 60., 0.02),
+        Tunnel::new("To C", "Hub", "C", 60., 0.08),
+    ]);
+    let s = replay(&mut c, &[1.]);
+    let [q, b, d] = [0, 1, 2].map(|e| s.tunnel_flow[e][0]);
+    assert!((q - b - d).abs() < 1e-6 && (b - 2. * d).abs() < 1e-6);
+    let hub = 90. + 0.02 * b * b;
+    close(gated().discharge(1., 104., hub).unwrap(), q, 1e-6);
+}
+
+#[test]
+fn replay_converges_in_time_through_the_transition() {
+    let mut c = case(gated(), lake("A", 106., 2e-6), lake("B", 98., 2e-6), 24);
+    let s = replay(&mut c, &[1.; 24]);
+    assert!(s.head[0][0] > FLOOR + HEIGHT && s.head[0][23] < FLOOR + HEIGHT);
+    let (fine, error) = SchedulingProblem::new(&c)
+        .unwrap()
+        .validate_replay(&s, &TimeAccuracy::default())
+        .unwrap();
+    assert!(fine.validation.feasible && error.converged());
+}
+
+#[test]
+fn a_measured_gate_interpolates_its_wetted_area() {
+    // √G grows by 10 per metre above 100 m when open, and half that at 0.5.
+    let curve = |root: f64| {
+        TableCurve::new(vec![99., 100., 102.], vec![0., 0., (2. * root).powi(2)]).unwrap()
+    };
+    let gate = Passage::new(vec![Element::Measured {
+        openings: vec![0.5, 1.],
+        conductance: vec![curve(5.), curve(10.)],
+    }]);
+    // ∫ (k d)² dd to depth 2 m, then the constant (2 k)² for 1 m.
+    for (opening, k) in [(0.5, 5.), (0.75, 7.5), (1., 10.)] {
+        let expected = k * (8f64 / 3. + 4.).sqrt();
+        close(gate.discharge(opening, 103., 95.).unwrap(), expected, 1e-4);
+        assert_eq!(gate.discharge(opening, 100., 99.5).unwrap(), 0.);
+    }
+    assert!(gate.discharge(0.4, 103., 95.).is_err());
+}
+
+#[test]
+fn input_is_checked_and_survives_a_json_round_trip() {
+    let c = case(gated(), lake("A", 104., 0.), lake("B", 101., 0.), 1);
+    let json = serde_json::to_string(&c).unwrap();
+    let read: ScheduleCase = serde_json::from_str(&json).unwrap();
+    assert_eq!(read.system.tunnels, c.system.tunnels);
+    let documented: Passage = serde_json::from_str(
+        r#"[
+          {"kind": "reach", "floor": 100, "section": {"width": {"x": [0, 5], "y": [5, 5]}},
+           "friction": {"strickler": {"length": 800, "coefficient": 35}}},
+          {"kind": "opening", "floor": 100, "section": {"width": {"x": [0, 5], "y": [5, 5]}},
+           "movable": true},
+          {"kind": "reach", "floor": 100, "section": {"width": {"x": [0, 5], "y": [5, 5]}},
+           "friction": {"strickler": {"length": 1200, "coefficient": 35}}}
+        ]"#,
+    )
+    .unwrap();
+    assert_eq!(documented, gated());
+    let accepted = |edit: &dyn Fn(&mut Tunnel)| {
+        let mut c = c.clone();
+        edit(&mut c.system.tunnels[0]);
+        SchedulingProblem::new(&c).is_ok()
+    };
+    let through = |e: Vec<Element>| accepted(&|t| t.passage = Some(Passage::new(e.clone())));
+    let gate = || Element::gate(FLOOR, section());
+    let channel = || Section::channel(5.).unwrap();
+    assert!(accepted(&|t| t.opening = 0.3));
+    assert!(!accepted(&|t| t.loss_factor = 1e-3));
+    assert!(!accepted(
+        &|t| t.gate_loss_factor_curve = Some(TableCurve::new(vec![0., 1.], vec![1., 0.]).unwrap())
+    ));
+    assert!(!through(vec![]));
+    assert!(!through(vec![gate(), gate()]));
+    assert!(!through(vec![reach(FLOOR, 0.)]));
+    assert!(!through(vec![reach(f64::NAN, 1.)]));
+    assert!(!through(vec![Element::gate(FLOOR, channel())]));
+    assert!(!through(vec![Element::reach_with_loss(
+        FLOOR,
+        channel(),
+        1.
+    )]));
+    // Only a gate can throttle or shut the passage.
+    let plain = Passage::new(vec![reach(FLOOR, 100.)]);
+    for opening in [0., 0.5] {
+        assert!(!accepted(&|t| {
+            t.passage = Some(plain.clone());
+            t.opening = opening;
+        }));
+    }
+    let falling = TableCurve::new(vec![100., 101.], vec![2., 1.]).unwrap();
+    assert!(!through(vec![Element::Measured {
+        openings: vec![1.],
+        conductance: vec![falling],
+    }]));
+}
+
+#[test]
+fn optimization_refuses_a_passage() {
+    let mut c = case(gated(), lake("A", 104., 0.), lake("B", 101., 0.), 1);
+    let s = replay(&mut c, &[1.]);
+    let options = SolveOptions::default();
+    let controls = s.controls().unwrap();
+    let mut problem = SchedulingProblem::new(&c).unwrap();
+    let refused = |e: Option<Error>| {
+        assert!(matches!(e, Some(Error::Input(m)) if m.contains("Link: optimization")));
+    };
+    refused(problem.solve(&options).err());
+    refused(problem.solve_from(&controls, &options).err());
+    refused(problem.refine(&controls, &options).err());
+    refused(problem.solve_with_gap(&options, 0.1).err());
+    refused(problem.objective_bound(&s, BoundScope::Case, 1.).err());
+    refused(
+        problem
+            .improve_with_bound(&s, BoundScope::Case, &options)
+            .err(),
+    );
+    refused(problem.inflow_values(&s, &options).err());
+}

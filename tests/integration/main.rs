@@ -12,7 +12,7 @@ mod machines;
 mod objective_bound;
 mod operating_series;
 mod parity_fixtures;
-mod partly_full_tunnels;
+mod passages;
 mod reserve_products;
 mod reserves;
 mod river_laws;

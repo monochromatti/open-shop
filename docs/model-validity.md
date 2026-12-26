@@ -9,14 +9,16 @@ a case; they do not follow from passing the numerical validation.
 - Reservoir level curves must be nondecreasing. Their integral mean preserves
   storage work in real arithmetic, but does not guarantee time accuracy or
   uniqueness of the implicit step.
-- Tunnel connections are assumed submerged unless they have mouths or a free
-  surface; their signed resistance laws dissipate energy. The model has no
-  water hammer, momentum state or inlet geometry.
-- A free surface assumes slowly varying flow in a uniform tunnel with a
-  horizontal floor. It has no critical-depth control, hydraulic jump, trapped
-  air, travel time or stored water. A short tunnel can therefore be limited by
-  its inlet before the modeled friction limits it. The gate loss sees only the
-  level on the supplying side, so a free jet below the gate is approximate.
+- Tunnel connections are assumed submerged unless they have mouths or are
+  described by a passage; their signed resistance laws dissipate energy. The
+  model has no water hammer or momentum state.
+- A passage assumes slowly varying flow in uniform reaches with horizontal
+  floors. It has no waves, hydraulic jumps, trapped air, travel time or stored
+  water, and equates water level with energy level between elements. With the
+  default contraction 2/3 an opening matches free weir theory. It passes 6–9%
+  more than a sluice gate with contraction 0.61, and 3–14% more than
+  Villemonte's formula for a drowned weir. Below 1 cm of depth an element keeps
+  its conductance at 1 cm.
 - A passive reference-level-dependent channel can have multiple implicit
   roots. Even affine passive equalization can overshoot with a long step.
   Adaptive replay reduces these risks; it is not a general convergence proof.

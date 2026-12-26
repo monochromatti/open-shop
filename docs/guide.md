@@ -517,10 +517,8 @@ Tunnel positions are normalized to [0,1]. They are not actuator travel, area,
 or an inferred gate height. For signed discharge Q, the pressure loss is
 `H_source − H_target = R Q |Q|`. For an open gate, R is
 `loss_factor / opening` without a gate-loss curve, or
-`loss_factor + G(opening)` with `gate_loss: Some(GateLoss::of_opening(curve)?)`.
-The supplied curve adds resistance (s²/m⁵), is nonnegative and covers [0,1].
-In JSON it is `"gate_loss": {"curves": [{"x": [0, 1], "y": [0.2, 0]}]}`. The loss
-can also depend on water level; see [Partly full tunnels](#partly-full-tunnels).
+`loss_factor + G(opening)` with `gate_loss_factor_curve`. The supplied curve
+adds resistance (s²/m⁵), is nonnegative and covers [0,1].
 A closed gate imposes zero flow, not equal heads.
 
 `loss_factor` may be zero for an ideal connector. When open with zero total
@@ -565,51 +563,69 @@ listed gate. The law applies in dispatch, reconstruction and replay on the
 hydraulic partition, so a crossing inside a decision interval is resolved
 there.
 
-## Partly full tunnels
+## Passages
 
-`free_surface: Some(FreeSurface::new(sill, conveyance)?)` lets a tunnel run partly
-full or dry. `sill` is the highest elevation of its floor in metres. `conveyance`
-maps water depth, from 0 m to the tunnel height, to the carrying capacity κ
-relative to flowing full: nonnegative, nondecreasing and 1 at the roof. A wide
-rectangular section has κ ≈ (depth/height)^{5/3}. With
+A `Passage` describes a tunnel by what the water passes, in order from source to
+target. The same law covers full, partly full and dry tunnels, gates, weirs and
+orifices:
 
-`Ψ(H) = ∫ κ² dh` from the sill to level `H`,
+```rust
+use openshop::{Element, Error, Passage, Section, Tunnel};
 
-slowly varying flow obeys `R Q|Q| = Ψ(H_source) − Ψ(H_target)`, where R is
-`loss_factor`. An end below the sill supplies nothing and receives a free
-outfall. When both ends are above the roof the ordinary tunnel law holds.
-
-The gate stands at `gate_location`, the share of the friction on its source side
-(0 at the source, 1 at the target). `GateLoss::new(levels, curves)` gives its loss
-factor `G(b, H)`: one curve of opening per water level on the supplying side of
-the gate, linear between levels, with the nearest curve outside them. The three
-losses act in series, with levels H₁ and H₂ on either side of the gate:
-
-```text
-Ψ(H_source) − Ψ(H₁) = gate_location · R Q|Q|
-H₁ − H₂             = G(b, H₁ or H₂) Q|Q|
-Ψ(H₂) − Ψ(H_target) = (1 − gate_location) · R Q|Q|
+fn link() -> Result<Tunnel, Error> {
+    let section = Section::rectangle(5., 5.)?;
+    let passage = Passage::new(vec![
+        // Floor in m, section, length in m, Strickler coefficient in m^(1/3)/s.
+        Element::reach(100., section.clone(), 800., 35.),
+        Element::gate(100., section.clone()),
+        Element::reach(98., section, 1200., 35.),
+    ]);
+    // Half-open gate, supply at 104 m, receiving level at 101 m.
+    println!("{} m³/s", passage.discharge(0.5, 104., 101.)?);
+    Ok(Tunnel::with_passage("Link", "Shallow", "Deep", 60., passage))
+}
 ```
 
-Without a gate loss, `G = R (1/b − 1)`. Fixed, listed and continuous positions
-and exact closure work as for other tunnels. At `capacity`, the gate loss may
-rise by at most 1 m per metre of water level (`capacity² ∂G/∂H ≤ 1`); the heads
-then determine one discharge, and a steeper table is rejected. A level-dependent
-gate loss may also be used without a free surface.
+Each element has a conductance `G(h) ≥ 0` (m⁵/s²) that depends on the water level
+`h` and passes `Q|Q| = ∫ G dh` between the levels on its two sides. No water passes
+below the highest floor.
+
+| Element | Conductance |
+| --- | --- |
+| `Element::reach` | `K²/L`: Strickler conveyance `K` of the wetted section over length `L` |
+| `Element::reach_with_loss` | The same shape, scaled to a known loss factor R (s²/m⁵) of the full section |
+| `Element::opening` | `2g (μA)²` for wetted area `A`; an orifice, an inlet or, with `Section::channel`, a weir |
+| `Element::gate` | An opening whose upper edge stands at `opening` times the section height |
+| `Element::Loss` | `1/R` at every level, for a part that always flows full |
+| `Element::Measured` | Tables of G by water level, one per gate opening |
+
+The contraction `μ` is 2/3, from critical flow over a crest; set `contraction` in
+`Element::Opening` to use a measured value. A `Section` tabulates width against
+height above the floor and may have an `open_top`. `rectangle`, `circle` and
+`channel` build common ones.
+
+A passage has at most one gate, driven by the tunnel's `opening`, listed positions,
+continuous range or `Opening` series. Without a gate the opening must stay 1. For
+measured gate losses `ΔH = R(b, h) Q|Q|`, supply `G = 1/R`; a zero loss cannot be
+represented. Between data points `√G` is linear, as the wetted area is.
+
+A passage replaces `loss_factor`, `gate_loss_factor_curve` and the mouths, which must
+be zero or absent. In JSON, `passage` is a list of elements:
 
 ```json
-"free_surface": {"sill": 100, "conveyance": {"x": [0, 1, 2.5, 5], "y": [0, 0.07, 0.31, 1]}},
-"gate_location": 0.4,
-"gate_loss": {"levels": [101, 104], "curves": [
-  {"x": [0, 0.5, 1], "y": [0.02, 0.003, 0]},
-  {"x": [0, 0.5, 1], "y": [0.02, 0.0032, 0]}]}
+"passage": [
+  {"kind": "reach", "floor": 100, "section": {"width": {"x": [0, 5], "y": [5, 5]}},
+   "friction": {"strickler": {"length": 800, "coefficient": 35}}},
+  {"kind": "opening", "floor": 100, "section": {"width": {"x": [0, 5], "y": [5, 5]}},
+   "movable": true}
+]
 ```
 
-These tunnels need positive friction and cannot have tunnel mouths. **They are
-supported in `reconstruct` and `validate_replay` with prescribed controls only.**
-Every optimization call returns an input error. Relative conveyance below 1%
-counts as 1%, which slightly overstates flow at very small depth. Water stored
-in the tunnel is not modeled; include it in the reservoir curves if it matters.
+**Passages work in `reconstruct` and `validate_replay` with prescribed controls.
+Optimization does not support them yet:** every optimization call returns an
+input error. Water stored in the passage is not modeled; include it in the
+reservoir curves if it matters. See [model validity](model-validity.md) for the
+accuracy of the law.
 
 ## Tunnel outfalls
 
