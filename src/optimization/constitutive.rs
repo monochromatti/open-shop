@@ -444,7 +444,7 @@ impl Equation {
         unit: Arc<Unit>,
         flow: LinearForm,
         head: LinearForm,
-        limits: &crate::operation::data::MachineInterval,
+        limits: &crate::operation::data::OutputInterval,
         domain: crate::hydraulics::head_limits::MachineDomain,
     ) -> Vec<Self> {
         let (flow_scale, power_scale) = (unit.flow.max.max(1.), unit.power.max.max(1.));

@@ -11,31 +11,44 @@ use super::{
     },
 };
 use crate::{Bounds, Error, ScheduleCase, model::Topology, operation::points::OperatingRanges};
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
+/// Flow and power of a unit or plant in one operating interval, as the limits
+/// on it leave them. The ranges hold while it runs.
 #[derive(Clone, PartialEq)]
-pub(crate) struct MachineInterval {
+pub(crate) struct OutputInterval {
     pub flow: Bounds,
     pub power: Bounds,
     pub forced: Option<bool>,
-    pub fixed_power: Option<f64>,
     pub fixed_flow: Option<f64>,
-    pub stopping_power_min: f64,
+    pub fixed_power: Option<f64>,
     pub flow_change: ChangeLimit,
     pub power_change: ChangeLimit,
-    /// Power in MW that activation must reach beyond the reserve, upward and
-    /// downward. Zero, but for a solve on coarser steps than its check.
+    /// Least power in the interval before, from which a stop falls to zero.
+    pub stopping_power_min: f64,
+    /// Power in MW that activation must reach beyond the reserve of a unit,
+    /// upward and downward. Zero, but for a solve on coarser steps than its
+    /// check.
     pub reserve_margin: [f64; 2],
 }
-#[derive(Clone, PartialEq)]
-pub(crate) struct PlantInterval {
-    pub flow: Bounds,
-    pub power: Bounds,
-    pub forced: Option<bool>,
-    pub fixed_power: Option<f64>,
-    pub fixed_flow: Option<f64>,
-    pub flow_change: ChangeLimit,
-    pub power_change: ChangeLimit,
+/// The machines that a unit or plant consists of, and what the limits and the
+/// history say of their total output.
+pub(crate) struct Output<'a> {
+    pub part: Part,
+    pub members: Cow<'a, [usize]>,
+    pub intervals: &'a [OutputInterval],
+    pub previous: &'a PreviousOutput,
+    pub states: &'a States,
+}
+impl Output<'_> {
+    /// Largest total flow and power, at least 1, by which residuals are scaled.
+    pub fn scales(&self, units: &[crate::Unit]) -> [f64; 2] {
+        let total = |value: fn(&crate::Unit) -> f64| {
+            let values = self.members.iter().map(|&g| value(&units[g]));
+            values.sum::<f64>().max(1.)
+        };
+        [total(|u| u.flow.max), total(|u| u.power.max)]
+    }
 }
 #[derive(Clone)]
 pub(crate) struct ReservoirData {
@@ -169,9 +182,9 @@ pub(crate) struct OperatingData {
     /// Water level of each boundary in each interval, m.
     pub boundaries: Vec<Vec<f64>>,
     pub heads: Vec<HeadLimit>,
-    pub units: Vec<Vec<MachineInterval>>,
+    pub units: Vec<Vec<OutputInterval>>,
     pub machine_domains: Vec<crate::hydraulics::head_limits::MachineDomain>,
-    pub plants: Vec<Vec<PlantInterval>>,
+    pub plants: Vec<Vec<OutputInterval>>,
     /// Means over the operating interval before the start, where known.
     pub unit_previous: Vec<PreviousOutput>,
     pub plant_previous: Vec<PreviousOutput>,
@@ -297,8 +310,8 @@ fn check_prescribed_states(
     case: &ScheduleCase,
     topology: &Topology,
     [unit_states, plant_states]: [&[States]; 2],
-    units: &[Vec<MachineInterval>],
-    plants: &[Vec<PlantInterval>],
+    units: &[Vec<OutputInterval>],
+    plants: &[Vec<OutputInterval>],
 ) -> Result<(), Error> {
     let system = &case.system;
     let nt = case.intervals();
@@ -426,16 +439,6 @@ impl OperatingData {
         moved.then_some(out)
     }
 }
-/// Flow and power of a unit or plant in one operating interval, as the limits
-/// on it leave them.
-struct Output {
-    flow: Bounds,
-    power: Bounds,
-    fixed_flow: Option<f64>,
-    fixed_power: Option<f64>,
-    forced: Option<bool>,
-}
-
 /// The limits on one unit or plant, by kind.
 struct OutputLimits<'a> {
     name: &'a str,
@@ -459,10 +462,18 @@ impl<'a> OutputLimits<'a> {
         }
     }
 
-    /// Ranges while running, within those of the machines. A limit that also
-    /// binds a stopped machine decides whether it runs: a positive minimum
-    /// needs it running, and a maximum below the least output stops it.
-    fn at(&self, time: f64, flow: Bounds, power: Bounds) -> Result<Output, Error> {
+    /// Flow and power in the interval `t`, within the ranges of the machines. A
+    /// limit that also binds a stopped machine decides whether it runs: a
+    /// positive minimum needs it running, and a maximum below the least output
+    /// stops it.
+    fn at(
+        &self,
+        grid: &[f64],
+        t: usize,
+        [flow, power]: [Bounds; 2],
+        previous: PreviousOutput,
+    ) -> Result<OutputInterval, Error> {
+        let time = grid[t];
         let invalid = |message: &str| Error::Input(format!("{}: {message}", self.name));
         let (mut on, mut off) = forced_states(&self.running, time)?;
         let mut narrow = |limits: &Narrowing<'_>, range: Bounds| {
@@ -490,17 +501,23 @@ impl<'a> OutputLimits<'a> {
             }
             Ok((within, fixed))
         };
+        let least_power = power.min;
         let (flow, fixed_flow) = narrow(&self.flow, flow)?;
         let (power, fixed_power) = narrow(&self.power, power)?;
         if on && off {
             return Err(invalid("limits require it both to run and to stand still"));
         }
-        Ok(Output {
+        let [flow_change, power_change] = self.changes(grid, t, previous);
+        Ok(OutputInterval {
             flow,
             power,
+            forced: (on || off).then_some(on),
             fixed_flow,
             fixed_power,
-            forced: (on || off).then_some(on),
+            flow_change,
+            power_change,
+            stopping_power_min: self.power.range_before(grid[0]).min.max(least_power),
+            reserve_margin: [0.; 2],
         })
     }
 
@@ -528,6 +545,24 @@ impl OperatingData {
         self.boundaries.iter().map(move |heads| heads[interval])
     }
 
+    /// The output of every unit, then of every plant.
+    pub fn outputs<'a>(&'a self, topology: &'a Topology) -> impl Iterator<Item = Output<'a>> {
+        let units = (0..self.units.len()).map(|g| Output {
+            part: Part::Unit(g),
+            members: Cow::Owned(vec![g]),
+            intervals: &self.units[g],
+            previous: &self.unit_previous[g],
+            states: &self.unit_states[g],
+        });
+        units.chain((0..self.plants.len()).map(|p| Output {
+            part: Part::Plant(p),
+            members: Cow::Borrowed(&topology.plant_units[p]),
+            intervals: &self.plants[p],
+            previous: &self.plant_previous[p],
+            states: &self.plant_states[p],
+        }))
+    }
+
     pub fn new(case: &ScheduleCase, topology: &Topology) -> Result<Self, Error> {
         let system = &case.system;
         let grid = &case.grid;
@@ -540,70 +575,54 @@ impl OperatingData {
             .map(|b| b.head.intervals(&b.name, grid, |_| true))
             .collect::<Result<_, _>>()?;
 
-        let mut units = Vec::new();
-        let mut unit_previous = Vec::new();
-        let mut unit_states = Vec::new();
-        for (g, u) in system.units.iter().enumerate() {
-            let own = OutputLimits::new(&limits, Part::Unit(g), &u.name);
-            let previous = PreviousOutput::new([&u.history].into_iter(), hours)?;
-            unit_previous.push(previous);
-            let initial = UnitHistory::state(&[&u.history]);
-            unit_states.push(States::new(&u.name, &u.switching, initial, grid)?);
-            let mut intervals: Vec<MachineInterval> = Vec::new();
-            for t in 0..nt {
-                let output = own.at(grid[t], u.flow, u.power)?;
-                let stopping_power_min = if t == 0 {
-                    own.power.range_before(grid[0]).min.max(u.power.min)
-                } else {
-                    intervals[t - 1].power.min
-                };
-                let [flow_change, power_change] = own.changes(grid, t, previous);
-                intervals.push(MachineInterval {
-                    flow: output.flow,
-                    power: output.power,
-                    forced: output.forced,
-                    fixed_power: output.fixed_power,
-                    fixed_flow: output.fixed_flow,
-                    stopping_power_min,
-                    flow_change,
-                    power_change,
-                    reserve_margin: [0.; 2],
-                });
-            }
-            units.push(intervals);
-        }
-
-        let mut plants = Vec::new();
-        let mut plant_previous = Vec::new();
-        let mut plant_states = Vec::new();
-        for (i, p) in system.plants.iter().enumerate() {
-            let own = OutputLimits::new(&limits, Part::Plant(i), &p.name);
-            let members = &topology.plant_units[i];
-            let total = |value: fn(&crate::Unit) -> f64| {
-                Bounds::new(0., members.iter().map(|&g| value(&system.units[g])).sum())
-            };
-            let (flow, power) = (total(|u| u.flow.max), total(|u| u.power.max));
+        // A unit is a group of one machine.
+        let output = |part, name, switching, members: &[usize], ranges| {
+            let own = OutputLimits::new(&limits, part, name);
             let histories = members.iter().map(|&g| &system.units[g].history);
             let initial = UnitHistory::state(&histories.clone().collect::<Vec<_>>());
-            plant_states.push(States::new(&p.name, &p.switching, initial, grid)?);
             let previous = PreviousOutput::new(histories, hours)?;
-            plant_previous.push(previous);
-            let mut intervals = Vec::new();
+            let mut intervals: Vec<OutputInterval> = Vec::new();
             for t in 0..nt {
-                let output = own.at(grid[t], flow, power)?;
-                let [flow_change, power_change] = own.changes(grid, t, previous);
-                intervals.push(PlantInterval {
-                    flow: output.flow,
-                    power: output.power,
-                    forced: output.forced,
-                    fixed_power: output.fixed_power,
-                    fixed_flow: output.fixed_flow,
-                    flow_change,
-                    power_change,
-                });
+                let mut interval = own.at(grid, t, ranges, previous)?;
+                if let Some(before) = intervals.last() {
+                    interval.stopping_power_min = before.power.min;
+                }
+                intervals.push(interval);
             }
-            plants.push(intervals);
-        }
+            let states = States::new(name, switching, initial, grid)?;
+            Ok::<_, Error>((intervals, (previous, states)))
+        };
+        let (units, (unit_previous, unit_states)): (Vec<_>, (Vec<_>, Vec<_>)) = (system.units)
+            .iter()
+            .enumerate()
+            .map(|(g, u)| {
+                output(
+                    Part::Unit(g),
+                    &u.name,
+                    &u.switching,
+                    &[g],
+                    [u.flow, u.power],
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        let (plants, (plant_previous, plant_states)): (Vec<_>, (Vec<_>, Vec<_>)) = (system.plants)
+            .iter()
+            .enumerate()
+            .map(|(p, plant)| {
+                let members = &topology.plant_units[p];
+                let total = |value: fn(&crate::Unit) -> f64| {
+                    Bounds::new(0., members.iter().map(|&g| value(&system.units[g])).sum())
+                };
+                let ranges = [total(|u| u.flow.max), total(|u| u.power.max)];
+                output(
+                    Part::Plant(p),
+                    &plant.name,
+                    &plant.switching,
+                    members,
+                    ranges,
+                )
+            })
+            .collect::<Result<_, _>>()?;
 
         check_prescribed_states(
             case,

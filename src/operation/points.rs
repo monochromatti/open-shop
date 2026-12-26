@@ -1461,13 +1461,6 @@ impl OperatingPoints {
         let controls = schedule.controls()?;
         let mut residuals = vec![0_f64; self.points.len()];
         let pressure = crate::hydraulics::PressureSystems::new(p);
-        let violation = |x: f64, lo: f64, hi: f64, scale: f64| {
-            if x.is_finite() {
-                ((lo - x).max(x - hi)).max(0.) / scale
-            } else {
-                f64::INFINITY
-            }
-        };
         // With held discharge, consecutive observed head spans form a
         // connected interval. The extrema of power, efficiency and admissible
         // flow on their union are exactly the extrema on the full head range.
@@ -1489,21 +1482,15 @@ impl OperatingPoints {
                 let on = controls.commitment[g][operating_t];
                 let limits = &p.data.operating.units[g][operating_t];
                 let q = state.unit_flow[g];
-                excess = excess
-                    .max(violation(
-                        q,
-                        if on { limits.flow.min } else { 0. },
-                        if on { limits.flow.max } else { 0. },
-                        u.flow.max.max(1.),
-                    ))
-                    .max(violation(
-                        power[g],
-                        if on { limits.power.min } else { 0. },
-                        if on { limits.power.max } else { 0. },
-                        u.power.max.max(1.),
-                    ));
+                let h = if on {
+                    crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow)
+                } else {
+                    0.
+                };
+                excess = excess.max(crate::hydraulics::machine::machine_excess(
+                    u, limits, on, q, power[g], h,
+                ));
                 if on {
-                    let h = crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow);
                     let range = &mut head_ranges[g][operating_t];
                     if h < range.0 {
                         range.0 = h;
@@ -1513,25 +1500,7 @@ impl OperatingPoints {
                         range.1 = h;
                         range.3 = i;
                     }
-                    excess = excess
-                        .max((-q * h).max(0.) / (u.flow.max.max(1.) * HEAD))
-                        .max(violation(h, u.head.min, u.head.max, HEAD))
-                        .max(violation(
-                            crate::hydraulics::machine::hydraulic_efficiency(u, q, h),
-                            u.minimum_efficiency,
-                            1.,
-                            1.,
-                        ));
-                    if u.pump_characteristic.is_none()
-                        && let crate::Efficiency::Table(table) = &u.efficiency
-                    {
-                        excess = excess.max(violation(
-                            q,
-                            table.envelope_data(h, false).value,
-                            table.envelope_data(h, true).value,
-                            u.flow.max.max(1.),
-                        ));
-                    }
+                    excess = excess.max(u.head.excess(h, HEAD));
                 }
             }
             for (j, members) in p.data.topology.plant_units.iter().enumerate() {
@@ -1553,18 +1522,17 @@ impl OperatingPoints {
                     .sum::<f64>()
                     .max(1.);
                 excess = excess
-                    .max(violation(
-                        q,
-                        if on { limits.flow.min } else { 0. },
-                        limits.flow.max,
-                        qs,
-                    ))
-                    .max(violation(
-                        power_sum,
-                        if on { limits.power.min } else { 0. },
-                        limits.power.max,
-                        ps,
-                    ));
+                    .max(
+                        crate::Bounds::new(if on { limits.flow.min } else { 0. }, limits.flow.max)
+                            .excess(q, qs),
+                    )
+                    .max(
+                        crate::Bounds::new(
+                            if on { limits.power.min } else { 0. },
+                            limits.power.max,
+                        )
+                        .excess(power_sum, ps),
+                    );
             }
             for (e, &q) in state.tunnel_flow.iter().enumerate() {
                 let (a, b) = p.data.topology.tunnel_nodes[e];
@@ -1576,27 +1544,23 @@ impl OperatingPoints {
                 } else {
                     p.data.operating.tunnels[e][operating_t].capacity
                 };
-                excess = excess.max(violation(
-                    q,
-                    if p.data.topology.tunnel_outfalls[e].is_some() {
-                        0.
-                    } else {
-                        -cap
-                    },
-                    cap,
-                    s.tunnels[e].capacity.max(1.),
-                ));
+                excess = excess.max(
+                    crate::Bounds::new(
+                        if p.data.topology.tunnel_outfalls[e].is_some() {
+                            0.
+                        } else {
+                            -cap
+                        },
+                        cap,
+                    )
+                    .excess(q, s.tunnels[e].capacity.max(1.)),
+                );
             }
             for (j, node) in s.junctions.iter().enumerate() {
                 if !point.groups[p.layout.component(s.reservoirs.len() + j)] {
                     continue;
                 }
-                excess = excess.max(violation(
-                    state.head[s.reservoirs.len() + j],
-                    node.head.min,
-                    node.head.max,
-                    HEAD,
-                ));
+                excess = excess.max(node.head.excess(state.head[s.reservoirs.len() + j], HEAD));
             }
             residuals[i] = excess;
         }
@@ -1626,12 +1590,7 @@ impl OperatingPoints {
                         .as_ref()
                         .map_or(q, |c| c.trial_discharge(h));
                     let power = u.trial_power(q, h);
-                    excess = excess.max(violation(
-                        power,
-                        limits.power.min,
-                        limits.power.max,
-                        u.power.max.max(1.),
-                    ));
+                    excess = excess.max(limits.power.excess(power, u.power.max.max(1.)));
                 }
                 // The interval envelope is determined by these two head
                 // extrema. Add both so its full head span is constrained.

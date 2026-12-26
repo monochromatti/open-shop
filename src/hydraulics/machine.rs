@@ -286,6 +286,41 @@ pub(crate) fn table_value<D: DualNum<Primitive = f64> + Copy>(c: &TableCurve, x:
         + values[i]
 }
 
+/// How far a unit that does or does not run lies outside its limits on
+/// discharge `q`, power `p` and efficiency at the net head `h`, relative to
+/// the scale of each. Its head range is left to the caller.
+pub(crate) fn machine_excess(
+    u: &Unit,
+    limits: &crate::operation::data::OutputInterval,
+    on: bool,
+    q: f64,
+    p: f64,
+    h: f64,
+) -> f64 {
+    let (flow_scale, power_scale) = (u.flow.max.max(1.), u.power.max.max(1.));
+    let still = Bounds::new(0., 0.);
+    if !on {
+        return still
+            .excess(q, flow_scale)
+            .max(still.excess(p, power_scale));
+    }
+    let admitted = match (&u.pump_characteristic, &u.efficiency) {
+        (Some(pump), _) => (q - pump.trial_discharge(h)).abs() / flow_scale,
+        (None, Efficiency::Table(table)) => {
+            let [least, most] = [false, true].map(|upper| table.envelope_data(h, upper).value);
+            Bounds::new(least, most).excess(q, flow_scale)
+        }
+        _ => 0.,
+    };
+    let efficiency = Bounds::new(u.minimum_efficiency, 1.);
+    (limits.flow.excess(q, flow_scale))
+        .max(limits.power.excess(p, power_scale))
+        .max(admitted)
+        // Water does no work against a negative head.
+        .max((-q * h).max(0.) / (flow_scale * crate::numerics::accuracy::HEAD))
+        .max(efficiency.excess(hydraulic_efficiency(u, q, h), 1.))
+}
+
 pub(crate) fn hydraulic_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, h: D) -> D {
     if let Some(c) = &u.pump_characteristic {
         return c.trial_efficiency(h);

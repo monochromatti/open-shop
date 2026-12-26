@@ -2,10 +2,11 @@
 
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{
-    Controls, Error, ObjectiveComponents, PreparedProblem, Schedule, ScheduleCase, Validation,
+    Bounds, Controls, Error, ObjectiveComponents, PreparedProblem, Schedule, ScheduleCase,
+    Validation,
     deadline::Deadline,
     economics::gate_adjustment_cost,
-    hydraulics::hydraulic_heads,
+    hydraulics::{hydraulic_heads, machine::machine_excess},
     numerics::time_grid::TimeDiscretization,
     operation::{
         limit_equations::LimitValues,
@@ -19,8 +20,6 @@ struct OperatingValues {
     storage: Vec<Vec<f64>>,
     unit_flow: Vec<Vec<f64>>,
     unit_power: Vec<Vec<f64>>,
-    plant_flow: Vec<Vec<f64>>,
-    plant_power: Vec<Vec<f64>>,
     river_release: Vec<Vec<f64>>,
     head: Vec<Vec<f64>>,
     controls: crate::Controls,
@@ -51,8 +50,6 @@ impl OperatingValues {
                 .collect::<Result<Vec<_>, _>>()?,
             unit_flow: means(&s.unit_flow, &|g| s.time.unit_flow(g))?,
             unit_power: means(&s.unit_power, &|g| s.time.unit_power(g))?,
-            plant_flow: means(&s.plant_flow, &|p| s.time.plant(p))?,
-            plant_power: means(&s.plant_power, &|p| s.time.plant(p))?,
             river_release: means(&s.river_release, &|e| s.time.river_arrival(e))?,
             head: means(&s.head, &|n| s.time.node(n))?,
             controls: s.controls()?,
@@ -203,7 +200,7 @@ pub(crate) fn evaluate(
         &schedule,
         &values,
         operating,
-        &topology.plant_units,
+        topology,
         &problem.data.terminal,
         limit_cost(&schedule.limits),
     );
@@ -282,7 +279,7 @@ impl PreparedProblem<'_> {
             schedule,
             &values,
             &self.data.operating,
-            &self.data.topology.plant_units,
+            &self.data.topology,
             &self.data.terminal,
             cost,
         );
@@ -311,7 +308,7 @@ fn objective_components(
     schedule: &Schedule,
     values: &OperatingValues,
     operating: &crate::operation::data::OperatingData,
-    plant_units: &[Vec<usize>],
+    topology: &crate::model::Topology,
     terminal: &crate::terminal::TerminalValues,
     limit_cost: f64,
 ) -> ObjectiveComponents {
@@ -336,11 +333,8 @@ fn objective_components(
         result.startup_cost += startup;
         result.shutdown_cost += shutdown;
     };
-    for (states, on) in operating.unit_states.iter().zip(on) {
-        change(states, on);
-    }
-    for (states, members) in operating.plant_states.iter().zip(plant_units) {
-        change(states, &any_running(on, members));
+    for output in operating.outputs(topology) {
+        change(output.states, &any_running(on, &output.members));
     }
     for (states, release) in operating.river_states.iter().zip(&values.river_release) {
         if let Some(river) = states {
@@ -384,13 +378,6 @@ fn validate(
         feasible: true,
         ..Default::default()
     };
-    let violation = |value: f64, lo: f64, hi: f64, scale: f64| {
-        if value.is_finite() {
-            (lo - value).max(value - hi).max(0.) / scale
-        } else {
-            f64::INFINITY
-        }
-    };
     let mut columns: Vec<_> = schedule
         .unit_flow
         .iter()
@@ -427,12 +414,10 @@ fn validate(
                 .partition_point(|time| *time <= series.grid[k])
                 .saturating_sub(1)
                 .min(case.intervals() - 1);
-            result.operating_limits = result.operating_limits.max(violation(
-                rate.value(&columns),
-                0.,
-                operating.river_capacity[r][period],
-                case.system.rivers[r].capacity.max(1.),
-            ));
+            result.limit(
+                Bounds::new(0., operating.river_capacity[r][period])
+                    .excess(rate.value(&columns), case.system.rivers[r].capacity.max(1.)),
+            );
         }
         for t in 0..mesh.dt.len() {
             let seconds = 3600. * mesh.dt[t];
@@ -440,16 +425,10 @@ fn validate(
                 / seconds
                 - schedule.river_release[r][t]
                 + schedule.river_arrival_volume[r][t] / seconds;
-            result.water_balance = result.water_balance.max(if balance.is_finite() {
-                balance.abs()
-            } else {
-                f64::INFINITY
-            });
+            result.balance(balance);
         }
     }
-    result.operating_limits = result
-        .operating_limits
-        .max(routing.paths.operating_residual(case, operating, &columns));
+    result.limit(routing.paths.operating_residual(case, operating, &columns));
     for &e in &routing.outlets {
         let mesh = layout.outlet(e).unwrap();
         let river = &case.system.rivers[e];
@@ -468,41 +447,31 @@ fn validate(
                 // A command is held over its operating interval.
                 None => schedule.river_withdrawal[e][mesh.cells[j].start].max(0.),
             };
-            result.water_balance = result
-                .water_balance
-                .max((schedule.river_withdrawal[e][t] - expected).abs());
+            result.balance(schedule.river_withdrawal[e][t] - expected);
             let limits = operating.river_opening[e][j];
-            result.operating_limits = result
-                .operating_limits
-                .max(violation(gate, limits.min, limits.max, 1.));
+            result.limit(limits.excess(gate, 1.));
         }
     }
     for (r, reservoir) in case.system.reservoirs.iter().enumerate() {
         let mesh = layout.node(r);
         let scale = (reservoir.storage.max - reservoir.storage.min).max(1.);
-        result.operating_limits = result
-            .operating_limits
-            .max((schedule.storage[r][0] - reservoir.initial_storage).abs() / scale);
+        result.limit((schedule.storage[r][0] - reservoir.initial_storage).abs() / scale);
         for (t, &volume) in schedule.storage[r].iter().enumerate() {
             let bounds = match mesh.vertices.binary_search(&t) {
                 Ok(j) => operating.reservoirs[r].storage[j],
                 Err(_) => operating.reservoirs[r].interval_storage[mesh.interval[t]],
             };
-            result.operating_limits = result
-                .operating_limits
-                .max(violation(volume, bounds.min, bounds.max, scale));
+            result.limit(bounds.excess(volume, scale));
         }
         for (t, vertices) in routing.storage_shape[r].iter().enumerate() {
             for (f, c) in vertices {
                 let volume = (1. - f) * schedule.storage[r][t]
                     + f * schedule.storage[r][t + 1]
                     + c.value(&columns);
-                result.operating_limits = result.operating_limits.max(violation(
-                    volume,
-                    operating.reservoirs[r].interval_storage[mesh.interval[t]].min,
-                    operating.reservoirs[r].interval_storage[mesh.interval[t]].max,
-                    scale,
-                ));
+                result.limit(
+                    operating.reservoirs[r].interval_storage[mesh.interval[t]]
+                        .excess(volume, scale),
+                );
             }
         }
         for t in 0..mesh.dt.len() {
@@ -520,12 +489,7 @@ fn validate(
                     .map(|&(e, sign)| sign * schedule.tunnel_flow[e][t])
                     .sum::<f64>();
             let rate = (schedule.storage[r][t + 1] - schedule.storage[r][t]) / (3600. * mesh.dt[t]);
-            let error = (rate - net).abs();
-            result.water_balance = result.water_balance.max(if error.is_finite() {
-                error
-            } else {
-                f64::INFINITY
-            });
+            result.balance(rate - net);
         }
     }
     let nr = case.system.reservoirs.len();
@@ -543,13 +507,12 @@ fn validate(
                     .iter()
                     .map(|&(e, sign)| sign * schedule.tunnel_flow[e][t])
                     .sum::<f64>();
-            result.water_balance = result.water_balance.max(net.abs());
-            result.operating_limits = result.operating_limits.max(violation(
-                schedule.head[node][t],
-                junction.head.min,
-                junction.head.max,
-                junction.head.max.abs().max(1.),
-            ));
+            result.balance(net);
+            result.limit(
+                junction
+                    .head
+                    .excess(schedule.head[node][t], junction.head.max.abs().max(1.)),
+            );
         }
     }
     for (e, tunnel) in case.system.tunnels.iter().enumerate() {
@@ -559,7 +522,7 @@ fn validate(
             let interval = &operating.tunnels[e][j];
             let opening = schedule.tunnel_opening[e][t];
             let Some(law) = interval.position_of(opening).map(|i| interval.positions[i]) else {
-                result.operating_limits = f64::INFINITY;
+                result.limit(f64::INFINITY);
                 continue;
             };
             let (a, b) = topology.tunnel_nodes[e];
@@ -583,73 +546,85 @@ fn validate(
             } else {
                 interval.capacity
             };
-            result.operating_limits = result.operating_limits.max(violation(
-                q,
-                if topology.tunnel_outfalls[e].is_some() {
-                    0.
-                } else {
-                    -capacity
-                },
-                capacity,
-                tunnel.capacity.max(1.),
-            ));
+            result.limit(
+                Bounds::new(
+                    if topology.tunnel_outfalls[e].is_some() {
+                        0.
+                    } else {
+                        -capacity
+                    },
+                    capacity,
+                )
+                .excess(q, tunnel.capacity.max(1.)),
+            );
+        }
+    }
+    let on = &values.controls.commitment;
+    for output in operating.outputs(topology) {
+        let members = &output.members;
+        let running = any_running(on, members);
+        let [q_scale, p_scale] = output.scales(&case.system.units);
+        let total = |rows: &[Vec<f64>], t: usize| members.iter().map(|&g| rows[g][t]).sum::<f64>();
+        result.limit(output.states.residual(&running));
+        for (t, limits) in output.intervals.iter().enumerate() {
+            let on_now = running[t];
+            if limits.forced.is_some_and(|state| state != on_now) {
+                result.limit(f64::INFINITY);
+            }
+            // Power may also rise by the least power of the units that start,
+            // and fall by that of the units that stop.
+            let mut jumps = [0.; 2];
+            for &g in members.iter() {
+                let (start, stop) = operating.unit_states[g].transitions(&on[g], t);
+                let unit = &operating.units[g][t];
+                jumps[0] += if start { unit.power.min } else { 0. };
+                jumps[1] += if stop { unit.stopping_power_min } else { 0. };
+            }
+            for (rows, range, fixed, change, previous, [rise, fall], scale) in [
+                (
+                    &values.unit_flow,
+                    limits.flow,
+                    limits.fixed_flow,
+                    limits.flow_change,
+                    output.previous.flow,
+                    [0.; 2],
+                    q_scale,
+                ),
+                (
+                    &values.unit_power,
+                    limits.power,
+                    limits.fixed_power,
+                    limits.power_change,
+                    output.previous.power,
+                    jumps,
+                    p_scale,
+                ),
+            ] {
+                let value = total(rows, t);
+                let mut error = Bounds::new(if on_now { range.min } else { 0. }, range.max)
+                    .excess(value, scale);
+                if let Some(fixed) = fixed {
+                    error = error.max((value - fixed).abs() / scale);
+                }
+                let prior = match t {
+                    0 => previous.map(|p| p.mean),
+                    _ => Some(total(rows, t - 1)),
+                };
+                if let Some(prior) = prior {
+                    error = error.max(
+                        Bounds::new(
+                            change.down.map_or(f64::NEG_INFINITY, |x| -x - fall),
+                            change.up.map_or(f64::INFINITY, |x| x + rise),
+                        )
+                        .excess(value - prior, scale),
+                    );
+                }
+                result.limit(error);
+            }
         }
     }
     for (i, u) in case.system.units.iter().enumerate() {
         let mesh = layout.plant(topology.unit_plants[i]);
-        let residual = operating.unit_states[i].residual(&values.controls.commitment[i]);
-        result.operating_limits = result.operating_limits.max(residual);
-        for t in 0..case.intervals() {
-            let limits = &operating.units[i][t];
-            let previous_q = if t == 0 {
-                operating.unit_previous[i].flow.map(|p| p.mean)
-            } else {
-                Some(values.unit_flow[i][t - 1])
-            };
-            if let Some(previous) = previous_q {
-                result.operating_limits = result.operating_limits.max(violation(
-                    values.unit_flow[i][t] - previous,
-                    limits.flow_change.down.map_or(f64::NEG_INFINITY, |x| -x),
-                    limits.flow_change.up.unwrap_or(f64::INFINITY),
-                    u.flow.max.max(1.),
-                ));
-            }
-            let previous_p = if t == 0 {
-                operating.unit_previous[i].power.map(|p| p.mean)
-            } else {
-                Some(values.unit_power[i][t - 1])
-            };
-            if let Some(previous) = previous_p {
-                let (start, stop) =
-                    operating.unit_states[i].transitions(&values.controls.commitment[i], t);
-                result.operating_limits = result.operating_limits.max(violation(
-                    values.unit_power[i][t] - previous,
-                    limits.power_change.down.map_or(f64::NEG_INFINITY, |x| {
-                        -x - if stop { limits.stopping_power_min } else { 0. }
-                    }),
-                    limits.power_change.up.map_or(f64::INFINITY, |x| {
-                        x + if start { limits.power.min } else { 0. }
-                    }),
-                    u.power.max.max(1.),
-                ));
-            }
-            if limits
-                .forced
-                .is_some_and(|state| state != values.controls.commitment[i][t])
-            {
-                result.operating_limits = f64::INFINITY;
-            }
-            if let Some(p) = limits.fixed_power {
-                result.operating_limits = result
-                    .operating_limits
-                    .max((values.unit_power[i][t] - p).abs() / u.power.max.max(1.));
-            }
-            if let Some(q) = limits.fixed_flow {
-                result.operating_limits = result
-                    .operating_limits
-                    .max((values.unit_flow[i][t] - q).abs() / u.flow.max.max(1.));
-            }
-        }
         for t in 0..mesh.dt.len() {
             let j = mesh.interval[t];
             let limits = &operating.units[i][j];
@@ -657,51 +632,9 @@ fn validate(
             let q = schedule.unit_flow[i][layout.unit_flow(i).cell_at(mesh.grid[t])];
             let p = schedule.unit_power[i][t];
             let h = schedule.unit_head[i][t];
-            result.operating_limits = result.operating_limits.max(violation(
-                q,
-                if on { limits.flow.min } else { 0. },
-                if on { limits.flow.max } else { 0. },
-                u.flow.max.max(1.),
-            ));
-            result.operating_limits = result.operating_limits.max(violation(
-                p,
-                if on { limits.power.min } else { 0. },
-                if on { limits.power.max } else { 0. },
-                u.power.max.max(1.),
-            ));
-            if on && let Some(characteristic) = &u.pump_characteristic {
-                result.operating_limits = result
-                    .operating_limits
-                    .max((q - characteristic.trial_discharge(h)).abs() / u.flow.max.max(1.));
-            }
-            if on
-                && u.pump_characteristic.is_none()
-                && let crate::Efficiency::Table(table) = &u.efficiency
-            {
-                let minimum = table.envelope_data(h, false).value;
-                let maximum = table.envelope_data(h, true).value;
-                result.operating_limits =
-                    result
-                        .operating_limits
-                        .max(violation(q, minimum, maximum, u.flow.max.max(1.)));
-            }
+            result.limit(machine_excess(u, limits, on, q, p, h));
             if on {
-                result.operating_limits = result
-                    .operating_limits
-                    .max((-q * h).max(0.) / (u.flow.max.max(1.) * HEAD));
-                let eta = crate::hydraulics::machine::hydraulic_efficiency(u, q, h);
-                result.operating_limits =
-                    result
-                        .operating_limits
-                        .max(violation(eta, u.minimum_efficiency, 1., 1.));
-            }
-            if on {
-                result.operating_limits = result.operating_limits.max(violation(
-                    h,
-                    u.head.min,
-                    u.head.max,
-                    u.head.max.max(1.),
-                ));
+                result.limit(u.head.excess(h, u.head.max.max(1.)));
             }
         }
     }
@@ -736,9 +669,7 @@ fn validate(
                 ),
             };
             if applies {
-                result.operating_limits = result
-                    .operating_limits
-                    .max(violation(difference, bounds.min, bounds.max, HEAD));
+                result.limit(bounds.excess(difference, HEAD));
             }
         }
     }
@@ -750,104 +681,9 @@ fn validate(
             .clone()
             .any(|(forced, on)| forced.is_some_and(|f| f != *on))
         {
-            result.operating_limits = f64::INFINITY;
+            result.limit(f64::INFINITY);
         }
-        result.operating_limits = result.operating_limits.max(river.states.residual(&on));
-    }
-    for i in 0..case.system.plants.len() {
-        let members = &topology.plant_units[i];
-        let on = any_running(&values.controls.commitment, members);
-        let residual = operating.plant_states[i].residual(&on);
-        result.operating_limits = result.operating_limits.max(residual);
-        let q_scale = members
-            .iter()
-            .map(|&g| case.system.units[g].flow.max)
-            .sum::<f64>()
-            .max(1.);
-        let p_scale = members
-            .iter()
-            .map(|&g| case.system.units[g].power.max)
-            .sum::<f64>()
-            .max(1.);
-        for (t, &running) in on.iter().enumerate() {
-            let limits = &operating.plants[i][t];
-            if limits.forced.is_some_and(|state| state != running) {
-                result.operating_limits = f64::INFINITY;
-            }
-            if let Some(p) = limits.fixed_power {
-                result.operating_limits = result
-                    .operating_limits
-                    .max((values.plant_power[i][t] - p).abs() / p_scale);
-            }
-            if let Some(q) = limits.fixed_flow {
-                result.operating_limits = result
-                    .operating_limits
-                    .max((values.plant_flow[i][t] - q).abs() / q_scale);
-            }
-            result.operating_limits = result.operating_limits.max(violation(
-                values.plant_flow[i][t],
-                if running { limits.flow.min } else { 0. },
-                limits.flow.max,
-                q_scale,
-            ));
-            result.operating_limits = result.operating_limits.max(violation(
-                values.plant_power[i][t],
-                if running { limits.power.min } else { 0. },
-                limits.power.max,
-                p_scale,
-            ));
-            let prior_q = if t == 0 {
-                operating.plant_previous[i].flow.map(|p| p.mean)
-            } else {
-                Some(values.plant_flow[i][t - 1])
-            };
-            if let Some(prior) = prior_q {
-                let change = values.plant_flow[i][t] - prior;
-                result.operating_limits = result.operating_limits.max(violation(
-                    change,
-                    limits.flow_change.down.map_or(f64::NEG_INFINITY, |x| -x),
-                    limits.flow_change.up.unwrap_or(f64::INFINITY),
-                    q_scale,
-                ));
-            }
-            let prior_p = if t == 0 {
-                operating.plant_previous[i].power.map(|p| p.mean)
-            } else {
-                Some(values.plant_power[i][t - 1])
-            };
-            if let Some(prior) = prior_p {
-                let jump_up: f64 = members
-                    .iter()
-                    .filter(|&&g| {
-                        operating.unit_states[g]
-                            .transitions(&values.controls.commitment[g], t)
-                            .0
-                    })
-                    .map(|&g| operating.units[g][t].power.min)
-                    .sum();
-                let jump_down: f64 = members
-                    .iter()
-                    .filter(|&&g| {
-                        operating.unit_states[g]
-                            .transitions(&values.controls.commitment[g], t)
-                            .1
-                    })
-                    .map(|&g| operating.units[g][t].stopping_power_min)
-                    .sum();
-                result.operating_limits = result.operating_limits.max(violation(
-                    values.plant_power[i][t] - prior,
-                    limits
-                        .power_change
-                        .down
-                        .map_or(f64::NEG_INFINITY, |x| -x - jump_down),
-                    limits
-                        .power_change
-                        .up
-                        .map_or(f64::INFINITY, |x| x + jump_up),
-                    p_scale,
-                ));
-            }
-        }
+        result.limit(river.states.residual(&on));
     }
     for rule in &topology.exclusions {
         for t in 0..case.intervals() {
@@ -857,7 +693,7 @@ fn validate(
                 .count()
                 > 1
             {
-                result.operating_limits = f64::INFINITY;
+                result.limit(f64::INFINITY);
             }
         }
     }

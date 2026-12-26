@@ -107,6 +107,21 @@ pub struct Validation {
     /// Maximum bound violation divided by the quantity's scale.
     pub operating_limits: f64,
 }
+impl Validation {
+    /// Record how far a quantity lies outside its limits, relative to its scale.
+    pub(crate) fn limit(&mut self, excess: f64) {
+        self.operating_limits = self.operating_limits.max(excess);
+    }
+    /// Record an error of a water balance, m³/s.
+    pub(crate) fn balance(&mut self, error: f64) {
+        let error = if error.is_finite() {
+            error.abs()
+        } else {
+            f64::INFINITY
+        };
+        self.water_balance = self.water_balance.max(error);
+    }
+}
 
 /// Initial interval-mean node heads, metres, on an explicit time grid.
 /// Reservoir and boundary heads are calculated from their physical data.

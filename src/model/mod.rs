@@ -34,6 +34,14 @@ impl Bounds {
     pub fn contains(self, value: f64) -> bool {
         value.is_finite() && self.min <= value && value <= self.max
     }
+    /// Distance of `value` from this range, relative to `scale`.
+    pub(crate) fn excess(self, value: f64, scale: f64) -> f64 {
+        if value.is_finite() {
+            (self.min - value).max(value - self.max).max(0.) / scale
+        } else {
+            f64::INFINITY
+        }
+    }
     pub(crate) fn validate(self, name: &str) -> Result<(), Error> {
         if self.min.is_finite() && self.max.is_finite() && self.min <= self.max {
             Ok(())
