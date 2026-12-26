@@ -288,6 +288,9 @@ impl<'m> Network<'_, 'm> {
                 passages.extend(account.passage(&step, e, branches, &gates.positions[e][j])?);
                 tunnels.extend(account.convey(&mut step, e, x.into(), loss.into(), branches)?);
             }
+            for (k, &r) in problem.routing.outlets.iter().enumerate() {
+                passages.extend(account.outfall(&step, k, r)?);
+            }
             for g in 0..nu {
                 account.deliver(&mut step, g);
             }
@@ -649,21 +652,8 @@ impl<'a, 'm> Account<'a, 'm> {
         let Some(passage) = &topology.passages[e] else {
             return Ok(vec![]);
         };
-        let end = |n: usize| {
-            let linear = |x: Expr<'m>| {
-                extract_linear(&self.model.arena(), x.id)
-                    .map(LinearTerms::into_owned)
-                    .ok_or_else(|| Error::Model("a head estimate must be linear".into()))
-            };
-            Ok::<_, Error>(End {
-                above: linear(step.head[n].above)?,
-                below: linear(step.head[n].below)?,
-                datum: self.datum[n],
-                range: self.domains[step.t][n],
-            })
-        };
         let (a, b) = topology.tunnel_nodes[e];
-        let (source, target) = (end(a)?, end(b)?);
+        let (source, target) = (self.end(step, a)?, self.end(step, b)?);
         let highest = source.range.max.max(target.range.max);
         let result = branches.iter_mut().map(|branch| {
             let openings = positions[branch.position].range;
@@ -678,9 +668,58 @@ impl<'a, 'm> Account<'a, 'm> {
                 source: source.clone(),
                 target: target.clone(),
                 passage: std::sync::Arc::clone(passage),
+                outfall: false,
             }
         });
         Ok(result.collect())
+    }
+
+    /// Head of node `n` with its linear estimates.
+    fn end(&self, step: &Step<'m>, n: usize) -> Result<End, Error> {
+        let linear = |x: Expr<'m>| {
+            extract_linear(&self.model.arena(), x.id)
+                .map(LinearTerms::into_owned)
+                .ok_or_else(|| Error::Model("a head estimate must be linear".into()))
+        };
+        Ok(End {
+            above: linear(step.head[n].above)?,
+            below: linear(step.head[n].below)?,
+            datum: self.datum[n],
+            range: self.domains[step.t][n],
+        })
+    }
+
+    /// Outlet `k`, through which a reservoir releases into river `r` at a rate
+    /// that depends on its level.
+    fn outfall(&self, step: &Step<'m>, k: usize, r: usize) -> Result<Option<PassageStep>, Error> {
+        let problem = self.problem;
+        let Some(passage) = &problem.data.topology.river_passages[r] else {
+            return Ok(None);
+        };
+        let system = &problem.case().system;
+        let lakes = &mut system.reservoirs.iter();
+        let name = &system.rivers[r].source;
+        let source = lakes.position(|v| &v.name == name).unwrap();
+        let openings = problem.data.operating.river_gate[r][step.j];
+        let flow = self.master.withdrawal[[k, step.t]];
+        let source = self.end(step, source)?;
+        let highest = passage.free_discharge(source.range.max, openings.max);
+        if highest <= 0. {
+            self.model.fix(flow, 0.)?;
+            return Ok(None);
+        }
+        let capacity = problem.data.operating.river_capacity[r][step.j];
+        Ok(Some(PassageStep {
+            t: step.t,
+            flow: id(flow.into()),
+            chosen: None,
+            range: Bounds::new(0., capacity),
+            openings,
+            source,
+            target: End::at(passage.outlet_floor()),
+            passage: std::sync::Arc::clone(passage),
+            outfall: true,
+        }))
     }
 
     /// Water that unit `g` delivers to a junction arrives with its head.
@@ -852,8 +891,7 @@ impl<'a, 'm> Account<'a, 'm> {
             for (i, river) in system.rivers.iter().enumerate() {
                 if river.target == lake.name {
                     let c = problem.data.operating.river_capacity[i][j];
-                    let low = if river.law.is_delta() { -c } else { 0. };
-                    rate = rate.add_scaled(1., Bounds::new(low, c));
+                    rate = rate.add_scaled(1., Bounds::new(0., c));
                 }
             }
             let mut pressurized = 0.;

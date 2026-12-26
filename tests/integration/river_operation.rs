@@ -23,6 +23,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 head: 0.,
             }],
             rivers: vec![River {
+                passage: None,
                 name: "Reach".into(),
                 source: "Lake".into(),
                 target: "Sea".into(),
@@ -34,7 +35,6 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 history_grid: vec![-2., 0.],
                 history_release: vec![0.],
                 history_bernstein: vec![],
-                law: RiverLaw::Controlled,
                 gate: Bounds::new(0., 1.),
                 operation: RiverOperation {
                     minimum_arrival: 3.,

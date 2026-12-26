@@ -4,6 +4,7 @@ pub(crate) mod prepared;
 pub(crate) mod time_layout;
 
 use crate::Error;
+use crate::numerics::curve::CurveFamily;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -532,8 +533,8 @@ impl TailraceLoss {
     pub fn value(&self, discharge: f64, receiving_level: f64) -> Result<f64, Error> {
         self.family().value(discharge, receiving_level)
     }
-    pub(crate) fn family(&self) -> crate::LevelFlowCurve {
-        crate::LevelFlowCurve::family(self.data.receiving_levels.clone(), self.data.curves.clone())
+    pub(crate) fn family(&self) -> CurveFamily {
+        CurveFamily::new(self.data.receiving_levels.clone(), self.data.curves.clone())
     }
 }
 
@@ -697,8 +698,13 @@ pub struct HydroSystem {
 pub struct River {
     #[serde(default)]
     pub operation: crate::RiverOperation,
-    #[serde(default)]
-    pub law: crate::RiverLaw,
+    /// What water passes on its way from the source reservoir into the reach,
+    /// where it falls freely. Its discharge follows from the reservoir level
+    /// and the opening of its gate, if it has one. Without a passage the
+    /// release is commanded, as a fraction of the capacity left by `inflow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage: Option<crate::Passage>,
+    /// Range within `[0, 1]` of the gate opening or the commanded fraction.
     #[serde(default = "gate_range")]
     pub gate: Bounds,
     pub name: String,
@@ -805,12 +811,10 @@ impl ScheduleCase {
         }
         for river in &mut case.system.rivers {
             let operation = &mut river.operation;
-            if !river.law.is_delta()
-                && matches!(
-                    operation.arrival_policy,
-                    crate::ArrivalPolicy::IntervalAverage
-                )
-                && operation.arrival_window_grid.is_empty()
+            if matches!(
+                operation.arrival_policy,
+                crate::ArrivalPolicy::IntervalAverage
+            ) && operation.arrival_window_grid.is_empty()
             {
                 operation.arrival_window_grid.clone_from(&self.grid);
             }

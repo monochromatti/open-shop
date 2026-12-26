@@ -86,19 +86,13 @@ impl PreparedProblem<'_> {
         schedule: &Schedule,
         river: &str,
     ) -> Result<RiverReleaseHistory, Error> {
-        let (r, reach) = self
+        let r = self
             .case()
             .system
             .rivers
             .iter()
-            .enumerate()
-            .find(|(_, reach)| reach.name == river)
+            .position(|reach| reach.name == river)
             .ok_or_else(|| Error::Input(format!("unknown river {river}")))?;
-        if reach.law.is_delta() {
-            return Err(Error::Input(
-                "a signed channel has no directed release history".into(),
-            ));
-        }
         if schedule.operating_grid != self.case().grid {
             return Err(Error::Input(
                 "schedule operating grid does not match the case".into(),

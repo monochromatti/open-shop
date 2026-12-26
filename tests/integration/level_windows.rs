@@ -154,6 +154,7 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
         values: vec![0.3],
     });
     c.system.rivers.push(River {
+        passage: None,
         operation: Default::default(),
         name: "Pulse".into(),
         source: "Upstream".into(),
@@ -163,7 +164,6 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
         allocation: 1.,
         inflow: 0.1,
         water_value: 0.,
-        law: RiverLaw::Controlled,
         gate: Bounds::new(0., 1.),
         history_grid: vec![-0.5, -0.25, 0.],
         history_release: vec![1., 0.],

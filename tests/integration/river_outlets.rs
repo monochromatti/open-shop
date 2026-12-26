@@ -15,13 +15,13 @@ fn reservoir(name: &str, head: f64, volume: f64, slope: f64) -> Reservoir {
         operation: Default::default(),
     }
 }
-fn river(source: &str, target: &str, law: RiverLaw) -> River {
+fn river(source: &str, target: &str, element: Option<Element>) -> River {
     River {
         operation: Default::default(),
         name: "Reach".into(),
         source: source.into(),
         target: target.into(),
-        law,
+        passage: element.map(|e| Passage::new(vec![e])),
         gate: Bounds::new(0., 1.),
         capacity: 100.,
         transport: RiverTransport::Fixed { delay: 0. },
@@ -81,78 +81,143 @@ fn gate(c: &mut ScheduleCase, values: Vec<f64>) {
         });
     }
 }
+/// `Q = 2 √(H − 90)`: a short pipe with a constant loss factor.
+fn pipe(floor: f64) -> Element {
+    Element::reach_with_loss(floor, Section::rectangle(1., 1e-4).unwrap(), 0.25)
+}
+/// `Q = √(2g/3) µ w (H − floor)^1.5` over a crest 0.1 m wide.
+fn crest(floor: f64) -> Element {
+    Element::opening(floor, Section::channel(0.1).unwrap())
+}
 #[test]
-fn outlet_laws_match_heads_and_gate_schedules_without_losing_natural_inflow() {
-    let laws = [
-        RiverLaw::Controlled,
-        RiverLaw::Orifice {
-            coefficient: 2.,
-            crest: 90.,
-            allow_dry: false,
-        },
-        RiverLaw::Weir {
-            coefficient: 0.1,
-            crest: 90.,
-            allow_dry: false,
-        },
-        RiverLaw::Level {
-            curve: TableCurve::new(vec![80., 100., 120.], vec![1., 8., 12.]).unwrap(),
-        },
+fn outlets_follow_levels_and_gate_schedules_without_losing_natural_inflow() {
+    let levels = TableCurve::new(vec![80., 100., 120.], vec![1., 8., 12.]).unwrap();
+    let dry = TableCurve::new(vec![80., 120.], vec![0., 0.]).unwrap();
+    let gate_rating = Element::gate_with_rating(vec![0., 1.], vec![dry, levels.clone()]);
+    type Law = Box<dyn Fn(f64, f64) -> f64>;
+    let cases: [(Option<Element>, bool, Law); 5] = [
+        (None, true, Box::new(|_, b| b * (100. - 3.))),
+        (
+            Some(gate_rating),
+            true,
+            Box::new({
+                let levels = levels.clone();
+                move |h, b| b * levels.value(h).unwrap()
+            }),
+        ),
+        (
+            Some(Element::rating(levels.clone())),
+            false,
+            Box::new(move |h, _| levels.value(h).unwrap()),
+        ),
+        (
+            Some(pipe(90.)),
+            false,
+            Box::new(|h, _| 2. * (h - 90. - 1e-4 * 0.5).sqrt()),
+        ),
+        (
+            Some(crest(90.)),
+            false,
+            Box::new(|h, _| {
+                let passage = Passage::new(vec![crest(90.)]);
+                let one = passage.free_discharge(1., 91.).unwrap();
+                one * (h - 90_f64).powf(1.5)
+            }),
+        ),
     ];
-    for law in laws {
-        let weir = matches!(law, RiverLaw::Weir { .. });
+    for (element, gated, law) in cases {
         let mut c = case(
             vec![reservoir("Lake", 105., 1e6, 1e-5)],
-            river("Lake", "Sea", law),
+            river("Lake", "Sea", element),
         );
         c.system.rivers[0].inflow = 3.;
-        if !weir {
+        if gated {
             gate(&mut c, vec![0., 0.6]);
         }
         let s = solve(&c);
         for t in 0..2 {
-            let g = if weir { 1. } else { [0., 0.6][t] };
-            let q = c.system.rivers[0]
-                .law
-                .outlet_flow(s.head[0][t], g, 100., 3.)
-                .unwrap();
-            assert!((s.river_withdrawal[0][t] - q).abs() < 1e-6);
+            let q = law(s.head[0][t], if gated { [0., 0.6][t] } else { 1. });
+            assert!((s.river_withdrawal[0][t] - q).abs() < 1e-4, "{q}");
+            let q = s.river_withdrawal[0][t];
+            let seconds = 3600. * (c.grid[t + 1] - c.grid[t]);
             assert!((s.river_release[0][t] - q - 3.).abs() < 1e-6);
-            assert!(
-                (s.river_arrival_volume[0][t]
-                    - 3600. * (c.grid[t + 1] - c.grid[t]) * s.river_release[0][t])
-                    .abs()
-                    < 1e-5
-            );
-            assert!(
-                (s.storage[0][t + 1] - s.storage[0][t] + 3600. * (c.grid[t + 1] - c.grid[t]) * q)
-                    .abs()
-                    < 1e-4
-            );
+            assert!((s.river_arrival_volume[0][t] - seconds * s.river_release[0][t]).abs() < 1e-5);
+            assert!((s.storage[0][t + 1] - s.storage[0][t] + seconds * q).abs() < 1e-4);
         }
     }
 }
 #[test]
-fn dry_outlets_have_zero_discharge_without_singular_root_evaluation() {
-    for law in [
-        RiverLaw::Orifice {
-            coefficient: 2.,
-            crest: 120.,
-            allow_dry: true,
-        },
-        RiverLaw::Weir {
-            coefficient: 0.1,
-            crest: 120.,
-            allow_dry: true,
-        },
-    ] {
+fn dry_outlets_have_zero_discharge() {
+    for element in [pipe(120.), crest(120.)] {
         let c = case(
             vec![reservoir("Lake", 100., 1e6, 1e-5)],
-            river("Lake", "Sea", law),
+            river("Lake", "Sea", Some(element)),
         );
         let s = solve(&c);
         assert!(s.river_withdrawal[0].iter().all(|q| q.abs() < 1e-7));
     }
+}
+/// A gate that narrows the section of a sluice. The planned opening must give
+/// the required release, and the bound must hold and close.
+#[test]
+fn a_sluice_gate_opens_as_far_as_the_required_release_needs() {
+    let sluice = Element::gate(100., Section::rectangle(2., 1.5).unwrap());
+    let passage = Passage::new(vec![sluice.clone()]);
+    let mut c = case(
+        vec![reservoir("Lake", 105., 1e6, 0.)],
+        river("Lake", "Sea", Some(sluice)),
+    );
+    c.system.reservoirs[0].water_value = 0.001;
+    c.operations.push(OperationalSeries {
+        object: Object::River("Reach".into()),
+        attribute: Attribute::MinRelease,
+        times: vec![0.],
+        values: vec![8.],
+    });
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let result = SchedulingProblem::new(&c)
+        .unwrap()
+        .solve_with_gap(&options, 1e-3)
+        .unwrap();
+    let s = result.schedule;
+    for t in 0..2 {
+        let opening = s.river_opening[0][t];
+        assert!(0.1 < opening && opening < 0.9, "{opening}");
+        assert!((s.river_release[0][t] - 8.).abs() < 1e-4);
+        let q = passage.free_discharge(opening, 105.).unwrap();
+        assert!((q - 8.).abs() < 1e-4, "{q}");
+    }
+    let upper = result.bound.upper_bound;
+    assert!(upper >= s.objective - 1e-6 && upper - s.objective < 0.05);
+}
+#[test]
+fn outlets_that_cannot_describe_the_release_are_rejected() {
+    let lakes = || vec![reservoir("Lake", 105., 1e6, 0.)];
+    let rejected = |r: River| SchedulingProblem::new(&case(lakes(), r)).is_err();
+    let rating = |low: f64| TableCurve::new(vec![low, 120.], vec![0., 9.]).unwrap();
+    assert!(!rejected(river(
+        "Lake",
+        "Sea",
+        Some(Element::rating(rating(100.)))
+    )));
+    // The lake can be lower than the rating states.
+    assert!(rejected(river(
+        "Lake",
+        "Sea",
+        Some(Element::rating(rating(105.5)))
+    )));
+    // Without a gate, the passage cannot be closed.
+    let mut closed = river("Lake", "Sea", Some(crest(100.)));
+    closed.gate = Bounds::new(0., 0.5);
+    assert!(rejected(closed));
+    // Water cannot fall freely from an element without a floor.
+    let loss = Element::gate_with_loss(vec![0.5, 1.], vec![0.2, 0.1]).unwrap();
+    let mut open = river("Lake", "Sea", Some(loss));
+    open.gate = Bounds::new(0.5, 1.);
+    assert!(rejected(open));
 }
 /// Inflow would lift the lake above its spillway crest. A cheap outlet can
 /// release it, but only if the plan foresees the spill and the dispatch does
@@ -160,11 +225,11 @@ fn dry_outlets_have_zero_discharge_without_singular_root_evaluation() {
 #[test]
 fn a_cheap_outlet_opens_before_the_lake_spills() {
     let rating = TableCurve::new(vec![80., 101., 102.], vec![0., 0., 60.]).unwrap();
-    let mut spillway = river("Lake", "Sea", RiverLaw::Level { curve: rating });
+    let mut spillway = river("Lake", "Sea", Some(Element::rating(rating)));
     spillway.name = "Spillway".into();
     spillway.gate = Bounds::new(1., 1.);
     spillway.operation.flow_cost = 1000.;
-    let mut bypass = river("Lake", "Sea", RiverLaw::Controlled);
+    let mut bypass = river("Lake", "Sea", None);
     bypass.operation.flow_cost = 10.;
     let hours = 6;
     for volume in [1.8e6, 1.95e6] {
@@ -204,7 +269,7 @@ fn a_cheap_outlet_opens_before_the_lake_spills() {
 #[test]
 fn the_bound_charges_for_spill_forced_by_the_level() {
     let rating = TableCurve::new(vec![80., 101., 102.], vec![0., 0., 60.]).unwrap();
-    let mut spillway = river("Lake", "Sea", RiverLaw::Level { curve: rating });
+    let mut spillway = river("Lake", "Sea", Some(Element::rating(rating)));
     spillway.gate = Bounds::new(1., 1.);
     spillway.operation.flow_cost = 1000.;
     // Level 101.5 m at 1.95 hm³, crest at 1.9 hm³.
@@ -222,32 +287,32 @@ fn the_bound_charges_for_spill_forced_by_the_level() {
     assert!(objective < -5000., "{objective}");
     assert!(bound >= objective - 1e-6, "{bound} {objective}");
 }
+/// A channel between two lakes, known by its flow at measured differences of
+/// the levels. It is a tunnel whose only loss is measured.
+fn channel(reference: ReferenceLevel, flow: &[f64]) -> Tunnel {
+    let curves: Vec<_> = flow
+        .iter()
+        .map(|&q| TableCurve::new(vec![-20., 0., 20.], vec![-q, 0., q]).unwrap())
+        .collect();
+    let levels = [80., 120.][..flow.len()].to_vec();
+    let element = Element::channel_with_flow(reference, levels, &curves).unwrap();
+    Tunnel::with_passage("Channel", "A", "B", 8., Passage::new(vec![element]))
+}
+fn lakes(a: f64, tunnel: Tunnel) -> ScheduleCase {
+    let lakes = vec![
+        reservoir("A", a, 1e6, 1e-5),
+        reservoir("B", 100., 1e6, 2e-5),
+    ];
+    let mut c = case(lakes, river("A", "Sea", None));
+    c.system.rivers.clear();
+    c.system.tunnels.push(tunnel);
+    c
+}
 #[test]
 fn channels_follow_signed_level_differences_and_conserve_water_in_both_directions() {
     for direction in [-1., 0., 1.] {
         for reference in [ReferenceLevel::Upstream, ReferenceLevel::Downstream] {
-            let response = LevelFlowCurve::new(
-                vec![80., 120.],
-                vec![
-                    TableCurve::new(vec![-20., 0., 20.], vec![-8., 0., 8.]).unwrap(),
-                    TableCurve::new(vec![-20., 0., 20.], vec![-16., 0., 16.]).unwrap(),
-                ],
-            )
-            .unwrap();
-            let c = case(
-                vec![
-                    reservoir("A", 100. + 10. * direction, 1e6, 1e-5),
-                    reservoir("B", 100., 1e6, 2e-5),
-                ],
-                river(
-                    "A",
-                    "B",
-                    RiverLaw::Delta {
-                        curve: response.clone(),
-                        reference,
-                    },
-                ),
-            );
+            let c = lakes(100. + 10. * direction, channel(reference, &[8., 16.]));
             let s = solve(&c);
             for t in 0..2 {
                 let (a, b) = (s.head[0][t], s.head[1][t]);
@@ -255,61 +320,41 @@ fn channels_follow_signed_level_differences_and_conserve_water_in_both_direction
                     ReferenceLevel::Upstream => a,
                     ReferenceLevel::Downstream => b,
                 };
-                assert!(
-                    (s.river_withdrawal[0][t] - response.value(a - b, h).unwrap()).abs() < 1e-6
-                );
+                // 20 m lose 8 m³/s at a level of 80 m and 16 m³/s at 120 m.
+                let share = (h - 80.) / 40.;
+                let loss = 20. / 8. * (1. - share) + 20. / 16. * share;
+                let q = s.tunnel_flow[0][t];
+                assert!((a - b - loss * q).abs() < 1e-5, "{a} {b} {q}");
                 assert!((s.storage[0][t + 1] + s.storage[1][t + 1] - 2e6).abs() < 1e-4);
-                assert!(s.river_storage[0][t].abs() < 1e-6);
-                assert!(s.river_withdrawal[0][t] * direction >= -1e-7);
+                assert!(q * direction >= -1e-7);
             }
         }
     }
 }
 #[test]
-fn passive_channel_data_and_incompatible_operating_inputs_are_rejected() {
-    assert!(
-        LevelFlowCurve::new(
-            vec![100.],
-            vec![TableCurve::new(vec![-1., 0., 1.], vec![1., 0., 2.]).unwrap()]
-        )
-        .is_err()
-    );
-    let response = LevelFlowCurve::new(
-        vec![100.],
-        vec![TableCurve::new(vec![-1., 0., 1.], vec![-1., 0., 1.]).unwrap()],
-    )
-    .unwrap();
-    let mut c = case(
-        vec![
-            reservoir("A", 100., 1e6, 1e-5),
-            reservoir("B", 90., 1e6, 1e-5),
-        ],
-        river(
-            "A",
-            "B",
-            RiverLaw::Delta {
-                curve: response,
-                reference: ReferenceLevel::Upstream,
-            },
-        ),
-    );
-    c.system.rivers[0].transport = RiverTransport::Fixed { delay: 0.1 };
-    assert!(SchedulingProblem::new(&c).is_err());
-    c.system.rivers[0].transport = RiverTransport::default();
-    c.operations.push(OperationalSeries {
-        object: Object::River("Reach".into()),
-        attribute: Attribute::Inflow,
-        times: vec![0.],
-        values: vec![0.],
-    });
-    assert!(SchedulingProblem::new(&c).is_err());
+fn channel_measurements_that_are_not_a_loss_are_rejected() {
+    // Flow must rise with the level difference.
+    let falling = TableCurve::new(vec![-1., 0., 1.], vec![1., 0., 2.]).unwrap();
+    let reference = ReferenceLevel::Upstream;
+    assert!(Element::channel_with_flow(reference, vec![100.], &[falling]).is_err());
+    // Water would flow between equal levels.
+    let offset = TableCurve::new(vec![-20., 20.], vec![-7., 9.]).unwrap();
+    let element = Element::channel_with_flow(reference, vec![100.], &[offset]).unwrap();
+    let mut tunnel = channel(reference, &[8.]);
+    tunnel.passage = Some(Passage::new(vec![element]));
+    assert!(SchedulingProblem::new(&lakes(101., tunnel)).is_err());
+    // The capacity exceeds the measured flows.
+    let mut tunnel = channel(reference, &[8.]);
+    assert!(SchedulingProblem::new(&lakes(101., tunnel.clone())).is_ok());
+    tunnel.capacity = 9.;
+    assert!(SchedulingProblem::new(&lakes(101., tunnel)).is_err());
 }
 
 #[test]
 fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
     let mut c = case(
         vec![reservoir("Lake", 100., 1e6, 0.)],
-        river("Lake", "Sea", RiverLaw::Controlled),
+        river("Lake", "Sea", None),
     );
     c.system.reservoirs[0].water_value = 0.001;
     c.system.rivers[0].inflow = 1.;
@@ -346,7 +391,7 @@ fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
 fn priced_release_deficits_trade_missing_volume_against_stored_water() {
     let mut c = case(
         vec![reservoir("Lake", 100., 1e6, 0.)],
-        river("Lake", "Sea", RiverLaw::Controlled),
+        river("Lake", "Sea", None),
     );
     c.system.reservoirs[0].water_value = 0.001;
     c.system.rivers[0].inflow = 1.;
@@ -387,7 +432,7 @@ fn priced_release_deficits_trade_missing_volume_against_stored_water() {
 fn a_river_junction_release_minimum_is_an_interval_average() {
     let mut c = case(
         vec![reservoir("Lake", 100., 1e6, 0.)],
-        river("Lake", "Join", RiverLaw::Controlled),
+        river("Lake", "Join", None),
     );
     c.grid = vec![0., 1., 2.];
     c.prices = vec![0.; 2];
@@ -395,7 +440,7 @@ fn a_river_junction_release_minimum_is_an_interval_average() {
     c.system.rivers[0].name = "Upper".into();
     c.system.rivers[0].capacity = 10.;
     c.system.rivers[0].transport = RiverTransport::Fixed { delay: 0.5 };
-    let mut lower = river("Join", "Sea", RiverLaw::Controlled);
+    let mut lower = river("Join", "Sea", None);
     lower.name = "Lower".into();
     lower.capacity = 10.;
     c.system.rivers.push(lower);
@@ -413,100 +458,85 @@ fn a_river_junction_release_minimum_is_an_interval_average() {
     assert!(SchedulingProblem::new(&c).is_err());
 }
 
-/// Gate setting 0..0.5 raises the gate 0..0.5 m, 0.5..1 raises it to 2 m.
-/// Ratings at 0, 1 and 2 m have different level knots and are not proportional.
-fn gate_rating(middle: [f64; 3]) -> GateRating {
-    GateRating::new(
-        TableCurve::new(vec![0., 0.5, 1.], vec![0., 0.5, 2.]).unwrap(),
-        vec![0., 1., 2.],
+/// A gate that rises from the sill, so a higher gate lets less water over it.
+/// It is open (1) at 0 m and shut (0) at 2 m. Ratings at 2, 1 and 0 m have
+/// different levels and are not proportional.
+fn rising_gate(middle: [f64; 3]) -> Element {
+    Element::gate_with_rating(
+        vec![0., 0.5, 1.],
         vec![
-            TableCurve::new(vec![100., 104., 110.], vec![0., 20., 80.]).unwrap(),
-            TableCurve::new(vec![100., 108., 110.], middle.to_vec()).unwrap(),
             TableCurve::new(vec![100., 102., 106., 110.], vec![2., 4., 10., 30.]).unwrap(),
+            TableCurve::new(vec![100., 108., 110.], middle.to_vec()).unwrap(),
+            TableCurve::new(vec![100., 104., 110.], vec![3., 20., 80.]).unwrap(),
         ],
     )
-    .unwrap()
 }
 
 #[test]
-fn gate_ratings_reproduce_each_rated_height_and_interpolate_between_heights() {
-    let r = gate_rating([1., 30., 40.]);
-    // Settings 0 and 1 are the 0 m and 2 m ratings; 1 m is at setting 2/3.
-    for (setting, rating) in [(0., 0), (2. / 3., 1), (1., 2)] {
-        for level in [100., 101., 103., 105., 107., 109.5, 110.] {
-            let expected = r.ratings()[rating].value(level).unwrap();
-            assert!((r.value(level, setting).unwrap() - expected).abs() < 1e-9);
-        }
+fn gate_ratings_hold_at_each_opening_and_interpolate_between_openings() {
+    let passage = Passage::new(vec![rising_gate([2.5, 30., 40.])]);
+    let value = |opening, level| passage.free_discharge(opening, level).unwrap();
+    // R(105, 0 m) = 30, R(105, 1 m) = 2.5 + 27.5 * 5/8, R(105, 2 m) = 8.5.
+    let (low, middle, high) = (30., 2.5 + 27.5 * 5. / 8., 8.5);
+    for (opening, expected) in [
+        (1., low),
+        (0.5, middle),
+        (0., high),
+        (0.875, 0.75 * low + 0.25 * middle),
+        (0.375, 0.75 * middle + 0.25 * high),
+    ] {
+        assert!((value(opening, 105.) - expected).abs() < 1e-9);
     }
-    // Setting 0.25 is 0.25 m: weight 0.25 on the 1 m rating.
-    // R(105, 0 m) = 30, R(105, 1 m) = 1 + 29 * 5/8 = 19.125.
-    assert!((r.value(105., 0.25).unwrap() - (0.75 * 30. + 0.25 * 19.125)).abs() < 1e-9);
-    // Setting 0.75 is 1.25 m: weight 0.25 on the 2 m rating.
-    // R(105, 2 m) = 8.5, R(103, 1 m) = 11.875, R(103, 2 m) = 5.5, R(101, 1 m) = 4.625, R(101, 2 m) = 3.
-    assert!((r.value(105., 0.75).unwrap() - (0.75 * 19.125 + 0.25 * 8.5)).abs() < 1e-9);
-    assert!((r.value(103., 0.75).unwrap() - (0.75 * 11.875 + 0.25 * 5.5)).abs() < 1e-9);
-    assert!((r.value(101., 0.75).unwrap() - (0.75 * 4.625 + 0.25 * 3.)).abs() < 1e-9);
-    assert!(r.value(111., 0.5).is_err() && r.value(105., 1.1).is_err());
+    // R(101, 1 m) = 5.9375 and R(101, 2 m) = 3.
+    assert!((value(0.375, 101.) - (0.75 * 5.9375 + 0.25 * 3.)).abs() < 1e-9);
+    assert!(passage.free_discharge(1.1, 105.).is_err());
+    // It survives a JSON round trip. Unknown fields are rejected.
+    let json = serde_json::to_string(&passage).unwrap();
+    let back: Passage = serde_json::from_str(&json).unwrap();
+    assert_eq!(serde_json::to_string(&back).unwrap(), json);
+    let unknown = json.replace("\"openings\"", "\"heights\"");
+    assert!(serde_json::from_str::<Passage>(&unknown).is_err());
 }
 
 #[test]
 fn malformed_gate_ratings_are_rejected() {
-    let curve = |x: Vec<f64>, y: Vec<f64>| TableCurve::new(x, y).unwrap();
-    let ratings = || {
-        vec![
-            curve(vec![100., 110.], vec![0., 10.]),
-            curve(vec![100., 110.], vec![0., 5.]),
-        ]
+    let curve = |low: f64, high: f64| TableCurve::new(vec![100., 110.], vec![low, high]).unwrap();
+    let accepted = |openings: Vec<f64>, ratings: Vec<TableCurve>| {
+        let gate = Element::gate_with_rating(openings, ratings);
+        let lake = reservoir("Lake", 104., 1e6, 0.);
+        SchedulingProblem::new(&case(vec![lake], river("Lake", "Sea", Some(gate)))).is_ok()
     };
-    // Setting heights beyond the rated heights would extrapolate.
-    assert!(GateRating::new(curve(vec![0., 1.], vec![0., 3.]), vec![0., 2.], ratings()).is_err());
-    // Settings must cover [0, 1].
-    assert!(GateRating::new(curve(vec![0., 0.8], vec![0., 2.]), vec![0., 2.], ratings()).is_err());
-    // Height must increase with setting.
-    assert!(GateRating::new(curve(vec![0., 1.], vec![2., 0.]), vec![0., 2.], ratings()).is_err());
-    // A rating must not decrease with level.
-    let decreasing = vec![
-        curve(vec![100., 110.], vec![10., 0.]),
-        curve(vec![100., 110.], vec![0., 5.]),
-    ];
-    assert!(GateRating::new(curve(vec![0., 1.], vec![0., 2.]), vec![0., 2.], decreasing).is_err());
-    // Unknown fields are rejected; a valid rating survives a JSON round trip.
-    let law = RiverLaw::GatedLevel {
-        rating: gate_rating([1., 30., 40.]),
-    };
-    let json = serde_json::to_string(&law).unwrap();
-    let back: RiverLaw = serde_json::from_str(&json).unwrap();
-    assert_eq!(serde_json::to_string(&back).unwrap(), json);
-    assert!(
-        serde_json::from_str::<RiverLaw>(&json.replace("\"ratings\"", "\"rating_curves\""))
-            .is_err()
-    );
-    // Reservoir levels outside a rating are rejected for the river.
-    let c = case(
-        vec![reservoir("Lake", 112., 1e6, 0.)],
-        river("Lake", "Sea", law),
-    );
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(accepted(vec![0., 1.], vec![curve(0., 5.), curve(0., 10.)]));
+    // The gate can open to 1, which has no rating.
+    assert!(!accepted(
+        vec![0., 0.8],
+        vec![curve(0., 5.), curve(0., 10.)]
+    ));
+    // Discharge falls with the opening.
+    assert!(!accepted(vec![0., 1.], vec![curve(0., 10.), curve(0., 5.)]));
+    // Discharge falls with the level.
+    assert!(!accepted(vec![0., 1.], vec![curve(0., 5.), curve(10., 6.)]));
+    // One rating is missing.
+    assert!(!accepted(vec![0., 1.], vec![curve(0., 5.)]));
 }
 
 #[test]
 fn a_closed_gate_keeps_its_overflow_rating_and_water_moves_once_between_reservoirs() {
-    let law = RiverLaw::GatedLevel {
-        rating: gate_rating([1., 30., 40.]),
-    };
+    let element = rising_gate([2.5, 30., 40.]);
+    let passage = Passage::new(vec![element.clone()]);
     let mut c = case(
         vec![
             reservoir("Upper", 105., 1e6, 2e-6),
             reservoir("Lower", 90., 1e6, 1e-5),
         ],
-        river("Upper", "Lower", law.clone()),
+        river("Upper", "Lower", Some(element)),
     );
     c.system.rivers[0].transport = RiverTransport::Fixed { delay: 0.75 };
-    gate(&mut c, vec![1., 0.75]);
+    gate(&mut c, vec![0., 0.375]);
     let s = solve(&c);
     for t in 0..2 {
-        let setting = [1., 0.75][t];
-        let q = law.outlet_flow(s.head[0][t], setting, 100., 0.).unwrap();
+        let opening = [0., 0.375][t];
+        let q = passage.free_discharge(opening, s.head[0][t]).unwrap();
         assert!((s.river_withdrawal[0][t] - q).abs() < 1e-6);
     }
     // The closed (2 m) gate still overflows: R(105, 2 m) = 8.5 m³/s.
@@ -528,20 +558,14 @@ fn a_closed_gate_keeps_its_overflow_rating_and_water_moves_once_between_reservoi
 }
 
 #[test]
-fn the_optimized_gate_setting_follows_the_intermediate_rating() {
+fn the_optimized_opening_follows_the_intermediate_rating() {
     // A valued lake must release 15 m³/s at a constant 105 m level. The lowest
-    // release that meets it lies where R(105, Z(a)) = 15. The 0 m and 2 m
-    // ratings are unchanged between the two cases.
-    let setting = |middle: [f64; 3]| {
+    // release that meets it lies where R(105, b) = 15. The 0 m and 2 m ratings
+    // are unchanged between the two cases.
+    let opening = |middle: [f64; 3]| {
         let mut c = case(
             vec![reservoir("Lake", 105., 1e6, 0.)],
-            river(
-                "Lake",
-                "Sea",
-                RiverLaw::GatedLevel {
-                    rating: gate_rating(middle),
-                },
-            ),
+            river("Lake", "Sea", Some(rising_gate(middle))),
         );
         c.system.reservoirs[0].water_value = 0.001;
         c.operations.push(OperationalSeries {
@@ -578,10 +602,10 @@ fn the_optimized_gate_setting_follows_the_intermediate_rating() {
         );
         s.river_opening[0][0]
     };
-    // R(105, 1 m) = 19.125: 15 = 19.125 - 10.625 w at 1 + w m, setting 0.5 + (0.5 + w) / 3.
-    let w = 4.125 / 10.625;
-    assert!((setting([1., 30., 40.]) - (0.5 + (0.5 + w) / 3.)).abs() < 1e-4);
-    // R(105, 1 m) = 14.125: 15 = 30 - 15.875 z at z m, setting 0.5 + (z - 0.5) / 3.
-    let z = 15. / 15.875;
-    assert!((setting([1., 22., 40.]) - (0.5 + (z - 0.5) / 3.)).abs() < 1e-4);
+    // Between 2 m and 1 m, where R(105, 1 m) = 19.6875.
+    let share = (15. - 8.5) / (19.6875 - 8.5);
+    assert!((opening([2.5, 30., 40.]) - 0.5 * share).abs() < 1e-4);
+    // Between 1 m and 0 m, where R(105, 1 m) = 14.6875.
+    let share = (15. - 14.6875) / (30. - 14.6875);
+    assert!((opening([2.5, 22., 40.]) - 0.5 * (1. + share)).abs() < 1e-4);
 }

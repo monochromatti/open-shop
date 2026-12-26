@@ -1174,11 +1174,11 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
     let mut c = ideal_intake();
     c.system.tunnels[0].discharge_river = Some("Spill".into());
     c.system.rivers.push(River {
+        passage: None,
         operation: Default::default(),
         name: "Spill".into(),
         source: "Outfall".into(),
         target: "Sea".into(),
-        law: RiverLaw::Controlled,
         gate: Bounds::new(0., 1.),
         capacity: 20.,
         transport: RiverTransport::Fixed { delay: 0. },

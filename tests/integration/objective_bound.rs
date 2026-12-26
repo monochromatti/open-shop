@@ -934,7 +934,7 @@ fn the_size_of_a_bypass_that_no_good_schedule_uses_does_not_loosen_the_bound() {
                 }],
                 "rivers": [{
                     "name": "Bypass", "source": "Lake", "target": "Sea",
-                    "capacity": capacity, "law": { "kind": "controlled" },
+                    "capacity": capacity,
                     "gate": { "min": 0., "max": 1. },
                     "transport": { "kind": "fixed", "delay": 0. }
                 }]

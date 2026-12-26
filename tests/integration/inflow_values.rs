@@ -227,11 +227,11 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
     // requires smaller steps upstream than in the receiving reservoir.
     let river = &mut case.system.rivers[0];
     river.gate = Bounds::new(1., 1.);
-    river.law = RiverLaw::Orifice {
-        crest: 89.98,
-        coefficient: 2. / 0.18_f64.sqrt(),
-        allow_dry: false,
-    };
+    river.passage = Some(Passage::new(vec![Element::reach_with_loss(
+        89.98,
+        Section::rectangle(1., 1e-3).unwrap(),
+        0.18 / 4.,
+    )]));
     let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&options).unwrap();
@@ -270,11 +270,11 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     let mut case = delayed_lake(500.);
     let river = &mut case.system.rivers[0];
     river.gate = Bounds::new(1., 1.);
-    river.law = RiverLaw::Orifice {
-        crest: 89.98,
-        coefficient: 2. / 0.18_f64.sqrt(),
-        allow_dry: false,
-    };
+    river.passage = Some(Passage::new(vec![Element::reach_with_loss(
+        89.98,
+        Section::rectangle(1., 1e-3).unwrap(),
+        0.18 / 4.,
+    )]));
     let mut spill = case.system.rivers[0].clone();
     spill.name = "LowerSpill".into();
     spill.source = "Lower".into();
@@ -282,17 +282,19 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     spill.capacity = 100.;
     spill.water_value = 0.;
     spill.gate = Bounds::new(0., 1.);
-    spill.law = RiverLaw::Controlled;
+    spill.passage = None;
     spill.transport = serde_json::from_value(json!({"kind":"fixed","delay":0.0})).unwrap();
     case.system.rivers.push(spill);
     case.inflows.insert("Lower".into(), vec![0.]);
 
     let mut options = SolveOptions::default();
-    options.time_accuracy.absolute_storage = 5e-4;
-    // The first solve places the case at the onset of spill. Both solves
-    // are more accurate than the residuals that the price check accepts.
+    // A secant over 1 m³ divides the time errors of two solves, each worth
+    // 0.03 €/m³, by that volume.
+    options.time_accuracy.absolute_storage = 2.5e-4;
+    // The first solve places the case at the onset of spill. All solves are
+    // more accurate than the residuals that the price check accepts.
     let mut accurate = options.clone();
-    accurate.tolerance *= 0.1;
+    accurate.tolerance *= 0.01;
     let base = SchedulingProblem::new(&case)
         .unwrap()
         .solve(&accurate)
@@ -324,7 +326,7 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
         shifted.inflows.get_mut(name).unwrap()[0] += h / 3600.;
         let result = SchedulingProblem::new(&shifted)
             .unwrap()
-            .solve(&options)
+            .solve(&accurate)
             .unwrap();
         assert!(result.validation.feasible);
         assert_eq!(result.commitment, schedule.commitment);
@@ -385,9 +387,8 @@ fn full_reservoir_at_spill_crest_cannot_generate_from_negative_spill() {
     case.system.reservoirs[0].water_value = 0.05;
     let river = &mut case.system.rivers[0];
     river.gate = Bounds::new(1., 1.);
-    river.law = RiverLaw::Level {
-        curve: TableCurve::new(vec![90., 110., 111.], vec![0., 0., 50.]).unwrap(),
-    };
+    let crest = TableCurve::new(vec![90., 110., 111.], vec![0., 0., 50.]).unwrap();
+    river.passage = Some(Passage::new(vec![Element::rating(crest)]));
 
     // Storage is more valuable than generation. At full storage the
     // turbine passes the inflow at 110 m of head in both directions.

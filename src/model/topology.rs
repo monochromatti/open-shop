@@ -2,6 +2,8 @@
 
 use super::{Bounds, ScheduleCase, UnitMode};
 use crate::Error;
+use crate::hydraulics::passage::PreparedPassage;
+use crate::numerics::curve::CurveFamily;
 use std::collections::HashMap;
 
 pub(crate) struct HeadReference {
@@ -20,13 +22,15 @@ pub(crate) struct Topology {
     pub incidence: Vec<Vec<(usize, f64)>>,
     pub tunnel_nodes: Vec<(usize, usize)>,
     pub tunnel_outfalls: Vec<Option<usize>>,
-    pub passages: Vec<Option<std::sync::Arc<crate::hydraulics::passage::PreparedPassage>>>,
+    pub passages: Vec<Option<std::sync::Arc<PreparedPassage>>>,
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
     pub unit_outfalls: Vec<Option<usize>>,
     pub unit_commitment: Vec<Vec<crate::operation::CommitmentInequality>>,
     /// Common tailrace loss of each plant, m, as a function of total discharge
     /// and receiving level. A flow-only curve is the one-level case.
-    pub tailwater: Vec<Option<std::sync::Arc<crate::LevelFlowCurve>>>,
+    pub tailwater: Vec<Option<std::sync::Arc<CurveFamily>>>,
+    /// Free outfalls from reservoirs into rivers, by river.
+    pub river_passages: Vec<Option<std::sync::Arc<PreparedPassage>>>,
 }
 
 impl ScheduleCase {
@@ -276,7 +280,7 @@ impl ScheduleCase {
                         p.name
                     )));
                 }
-                (Some(c), None) => Some(crate::LevelFlowCurve::family(vec![0.], vec![c.clone()])),
+                (Some(c), None) => Some(CurveFamily::new(vec![0.], vec![c.clone()])),
                 (None, Some(loss)) => Some(loss.family()),
                 (None, None) => None,
             };
@@ -446,6 +450,13 @@ impl ScheduleCase {
                 passage
                     .validate()
                     .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
+                let measured = passage.measured_flows();
+                if measured.min > -tunnel.capacity || measured.max < tunnel.capacity {
+                    return Err(Error::Input(format!(
+                        "{}: measured losses must cover the capacity in both directions",
+                        tunnel.name
+                    )));
+                }
             }
             let source = *nodes
                 .get(tunnel.source.as_str())
@@ -570,14 +581,71 @@ impl ScheduleCase {
                 .iter()
                 .map(|t| {
                     let passage = t.passage.as_ref()?;
-                    let prepared = crate::hydraulics::passage::PreparedPassage::new(passage);
+                    let prepared = PreparedPassage::new(passage);
                     Some(std::sync::Arc::new(prepared))
                 })
                 .collect(),
+            river_passages: s
+                .rivers
+                .iter()
+                .map(|r| r.outfall(s))
+                .collect::<Result<_, _>>()?,
             tunnel_incidence,
             unit_outfalls,
             unit_commitment,
             tailwater,
         })
+    }
+}
+
+impl super::River {
+    /// The passage through which the source reservoir releases into this reach.
+    fn outfall(
+        &self,
+        system: &super::HydroSystem,
+    ) -> Result<Option<std::sync::Arc<PreparedPassage>>, Error> {
+        let bad = |message: &str| Error::Input(format!("{}: {message}", self.name));
+        self.gate.validate(&self.name)?;
+        if self.gate.min < 0. || self.gate.max > 1. {
+            return Err(bad("river gate bounds must lie in [0,1]"));
+        }
+        let source = system.reservoirs.iter().find(|r| r.name == self.source);
+        let Some(source) = source else {
+            if self.passage.is_some() {
+                return Err(bad("a passage into a river needs a reservoir as source"));
+            }
+            if self.gate != Bounds::new(0., 1.) {
+                return Err(bad("river junctions have no independent gates"));
+            }
+            return Ok(None);
+        };
+        let Some(passage) = &self.passage else {
+            return Ok(None);
+        };
+        passage
+            .validate()
+            .and_then(|()| passage.validate_outfall())
+            .and_then(|()| {
+                if passage.has_gate() {
+                    passage.validate_openings(self.gate)
+                } else {
+                    passage.validate_openings(Bounds::new(1., 1.))
+                }
+            })
+            .map_err(bad)?;
+        if !passage.has_gate() && self.gate.max < 1. {
+            return Err(bad("a passage without a gate cannot be closed"));
+        }
+        let level = |v: f64| source.level.trial_level(v);
+        if let Some(range) = passage.rated_levels()
+            && !(range.contains(level(source.storage.min))
+                && range.contains(level(source.storage.max)))
+        {
+            return Err(bad("every rating must cover the reservoir levels"));
+        }
+        if passage.measured_flows().max < self.capacity {
+            return Err(bad("measured losses must cover the capacity"));
+        }
+        Ok(Some(std::sync::Arc::new(PreparedPassage::outfall(passage))))
     }
 }

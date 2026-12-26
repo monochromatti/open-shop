@@ -581,6 +581,8 @@ below the highest floor.
 | `Element::Loss` | `1/R` at every level, for a part that always flows full |
 | `Element::gate_with_loss` | `1/R` at every level, for a known loss factor R at each gate opening |
 | `Element::Measured` | Tables of G by water level, one per gate opening |
+| `Element::rating`, `Element::gate_with_rating` | `dR²/dh` of a measured free discharge R(h), for one or several openings |
+| `Element::channel_with_flow`, `Element::MeasuredLoss` | Measured head loss by flow and by the level on one side |
 
 The contraction `μ` is 2/3, from critical flow over a crest; set `contraction` in
 `Element::Opening` to use a measured value. A `Section` tabulates width against
@@ -661,48 +663,81 @@ Initial unit history must already cover the elapsed part of a pending wait.
 Several groups express different closure obligations without direction-specific
 special fields. These are operating restrictions, independent of flow direction.
 
-## Reservoir outlets and level-difference channels
+## Reservoir outlets
 
-`River::law` selects a physical outlet: `Controlled`, `Orifice`, `Weir`,
-`Level`, `GatedLevel`, or `Delta`. Ordinary outlets optimize a gate fraction held over each
-control interval. `River::gate` and time-dependent `GateMin`/`GateMax` bound
-that fraction. A weir has no gate control. Natural inflow enters after the
-reservoir withdrawal and is included in downstream routing and capacity checks.
+A river that starts at a reservoir has a `passage` if its release depends on the
+water level. Water falls freely from the last element into the reach, so that
+element needs a floor. A river without a passage has a commanded release: the
+opening times the capacity left by natural inflow.
 
-Orifices satisfy `Q = C a sqrt(max(H − crest, 0))`; weirs satisfy
-`Q = C max(H − crest, 0)^(3/2)`. Possible drying requires `allow_dry`.
-Orifice coefficients use m^(5/2)/s and weir coefficients m^(3/2)/s. A `Level` table supplies full-open
-discharge as a nonnegative, nondecreasing function of reservoir mean head.
+`River::gate` and the series `GateMin` and `GateMax` bound the opening, which is
+held over each control interval. A passage without a gate element, such as a
+spillway, is always open. Natural inflow enters after the reservoir withdrawal and
+is included in downstream routing and capacity checks.
 
-`GatedLevel` takes a `GateRating::new(setting_heights, gate_heights, ratings)`:
-a family of upstream-level ratings `Q = R(H, z)` (m → m³/s), one per gate height
-`z` in metres, as in SHOP's gate-indexed `up_level_flow_curve`. The optimized or
-prescribed gate fraction is the setting `a`; `setting_heights` maps it to
-`z = Z(a)` (SHOP's `gate_opening_curve`). `Z` must cover settings `[0, 1]`,
-increase strictly and stay within the rated heights. Each rating has its own
-level knots, must be nonnegative and nondecreasing, and must cover the source
-reservoir levels. Discharge is linear in `z` between neighbouring rated heights
-and equals the supplied rating at a rated height. A closed gate is not a zero
-multiplier: its rating, for example an overflow above the gate, still applies.
-The dispatch, reconstruction, replay and bound all use the same law. `Level`
-remains the cheaper choice when discharge is proportional to the opening.
+```rust
+use openshop::{Bounds, Element, Error, Passage, River, Section, TableCurve};
 
-```json
-"law": {"kind": "gated_level", "rating": {
-  "setting_heights": {"x": [0, 1], "y": [0, 2]},
-  "gate_heights": [0, 2],
-  "ratings": [{"x": [100, 110], "y": [0, 80]}, {"x": [100, 106, 110], "y": [2, 10, 30]}]
-}}
+fn outlets(sluice: &mut River, spillway: &mut River) -> Result<(), Error> {
+    // A bottom gate 2 m wide and 1.5 m high at 96 m.
+    let section = Section::rectangle(2., 1.5)?;
+    sluice.passage = Some(Passage::new(vec![Element::gate(96., section)]));
+    sluice.gate = Bounds::new(0., 1.);
+    // Measured spill, m³/s, by water level, m. The crest is at 104 m.
+    let spill = TableCurve::new(vec![90., 104., 105.], vec![0., 0., 60.])?;
+    spillway.passage = Some(Passage::new(vec![Element::rating(spill)]));
+    Ok(())
+}
 ```
 
-`LevelFlowCurve::new(reference_levels, curves)` defines a passive signed channel
-response. Each curve maps upstream minus downstream level to discharge and
-must be nondecreasing and contain `(0, 0)`. Curves are interpolated in either
-upstream or downstream reference level; outside that reference range the nearest
-curve applies. Channel equations extend each delta-level curve by its end
-secants, while raw `value` lookups reject delta levels outside the supplied
-domain. A channel connects two reservoirs immediately, with signed discharge,
-zero delay, and no gate, natural inflow or historical inventory.
+A weir is `Element::opening` with `Section::channel`; an orifice is an opening with a
+small section. Use `Element::reach_with_loss` for a pipe with a known loss.
+
+`Element::gate_with_rating(openings, discharge)` takes one table of free discharge
+by water level for each opening. Tables may have different levels, but each must
+cover the levels of the reservoir. Discharge may not fall when the level or the
+opening rises. It is linear between neighbouring openings. The table at opening 0
+still applies when the gate is closed, for example if water flows over it.
+
+For SHOP's `up_level_flow_curve` with one table per gate height, convert each height to
+an opening between 0 and 1. If a higher gate lets less water pass, the highest gate
+has opening 0. A single table that the gate scales in proportion becomes two tables,
+with zero discharge at opening 0:
+
+```json
+"passage": [{"kind": "rating", "openings": [0, 1], "discharge": [
+  {"x": [100, 110], "y": [0, 0]}, {"x": [100, 110], "y": [0, 80]}
+]}]
+```
+
+If water below the outlet can rise and hinder the flow, use a `Tunnel` with this
+passage and set `discharge_river` if the water enters a reach.
+
+## Channels between reservoirs
+
+A channel in which water can flow both ways is a tunnel with a passage. Where only
+the flow at measured level differences is known, use
+`Element::channel_with_flow(reference, levels, flow)`. Each table maps the source
+level minus the target level (m) to the flow (m³/s), and applies at one water level
+on the `reference` side:
+
+```rust
+use openshop::{Element, Error, Passage, ReferenceLevel, TableCurve, Tunnel};
+
+fn channel() -> Result<Tunnel, Error> {
+    let flow = [
+        TableCurve::new(vec![-2., 0., 2.], vec![-30., 0., 30.])?,
+        TableCurve::new(vec![-2., 0., 2.], vec![-50., 0., 50.])?,
+    ];
+    let element = Element::channel_with_flow(ReferenceLevel::Upstream, vec![100., 104.], &flow)?;
+    Ok(Tunnel::with_passage("Sound", "North", "South", 30., Passage::new(vec![element])))
+}
+```
+
+Flow must rise with the level difference, be zero at zero difference, and be measured
+up to the tunnel's capacity. The passage stores the inverse, the head loss by flow.
+Between two water levels the loss is interpolated, and beyond them the nearest table
+applies. Water passes at once, without a travel time.
 
 ## River travel times
 

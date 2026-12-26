@@ -8,15 +8,16 @@
 //!   efficiency     η = on · η(q, h),  η ≥ η_min · on
 //!   power          P = 0.00981 h q η η_e(P)   (pump: P η η_m = 0.00981 h q)
 //!   reserve        the same laws at activated flows q ± Δq
-//!   outlet         R = law(h, α);  transfers and operating limits on heads
+//!   outlet         R = α (c − inflow), or the rating R(h, α) of a passage that
+//!                  consists of one, else R(h, α_min) ≤ R ≤ R(h, α_max);
+//!                  transfers and operating limits on heads
 //! ```
 //!
 //! Every equality is imposed within `EQUATION_RADIUS` after scaling.
 
 use crate::numerics::accuracy::LINEAR;
 use crate::{
-    Attribute, Bounds, Efficiency, Error, Object, PreparedProblem, ReferenceLevel, RiverLaw,
-    StorageCurve, UnitMode,
+    Attribute, Bounds, Efficiency, Error, Object, PreparedProblem, StorageCurve, UnitMode,
     optimization::bound::StorageDomains,
     optimization::bound::curves::{self as curves, positive},
     optimization::master::{Generation, Master},
@@ -419,7 +420,7 @@ impl<'m> Network<'_, 'm> {
                     let tail = problem.data.topology.tailwater[plant_id].as_ref().map_or(
                         self.zero,
                         |curve| {
-                            let levels = curve.reference_levels();
+                            let levels = curve.levels();
                             let column = |c: usize| {
                                 curves::table(
                                     total,
@@ -651,72 +652,43 @@ impl<'m> Network<'_, 'm> {
                 let gate = problem.data.operating.river_gate[r][j];
                 model.set_bounds(outlet_gate[[k, j]], gate.min, gate.max)?;
             }
+            let storage = s.reservoirs[source].storage;
+            let level = |v| s.reservoirs[source].level.trial_level(v);
+            let reachable = Bounds::new(level(storage.min), level(storage.max));
+            let mut tables = std::collections::HashMap::new();
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let gate = outlet_gate[[k, j]];
                 let h = head[source][t];
                 let domain = problem.node_head_bounds(source, j);
-                let discharge: Expr<'_> = match &river.law {
-                    RiverLaw::Controlled => {
+                let discharge: Expr<'_> = match &problem.data.topology.river_passages[r] {
+                    None => {
                         let net = problem.data.operating.river_capacity[r][j]
                             - problem.data.operating.river_inflow[r][j];
                         (gate * net).into()
                     }
-                    RiverLaw::Level { curve } => curves::table(h, domain, curve, self.zero) * gate,
-                    RiverLaw::GatedLevel { rating } => {
-                        let columns = rating.columns();
-                        let setting = problem.data.operating.river_gate[r][j];
+                    Some(passage) => {
+                        let Some(rating) = passage.rating() else {
+                            let q = self.withdrawal[k][t] / river.capacity.max(1.);
+                            let opening = problem.data.operating.river_gate[r][j];
+                            let mut limit = |opening: f64, i: usize| {
+                                let tables = tables.entry(opening.to_bits()).or_insert_with(|| {
+                                    curves::bracket(passage, opening, reachable)
+                                });
+                                curves::table(h, domain, &tables[i], self.zero)
+                                    / river.capacity.max(1.)
+                            };
+                            let (below, above) = (limit(opening.min, 0), limit(opening.max, 1));
+                            constraint!(model, q - below >= 0.);
+                            constraint!(model, q - above <= 0.);
+                            continue;
+                        };
+                        let opening = problem.data.operating.river_gate[r][j];
                         curves::interpolate_columns(
                             self.zero + gate,
-                            setting,
-                            columns.reference_levels(),
-                            |c| curves::table(h, domain, &columns.curves()[c], self.zero),
+                            opening,
+                            rating.levels(),
+                            |c| curves::table(h, domain, &rating.curves()[c], self.zero),
                         )
-                    }
-                    RiverLaw::Delta { curve, reference } => {
-                        let target = s
-                            .reservoirs
-                            .iter()
-                            .position(|v| v.name == river.target)
-                            .unwrap();
-                        let outlet = problem.node_head_bounds(target, j);
-                        let delta = h - head[target][t];
-                        let box_delta =
-                            Bounds::new(domain.min - outlet.max, domain.max - outlet.min);
-                        let (h_ref, domain) = match reference {
-                            ReferenceLevel::Upstream => (h, domain),
-                            ReferenceLevel::Downstream => (head[target][t], outlet),
-                        };
-                        // A reference outside the measured columns uses the nearest column.
-                        let vl = curve.reference_levels()[0];
-                        let vu = *curve.reference_levels().last().unwrap();
-                        let clamped = self.zero + vl + positive(h_ref - vl) - positive(h_ref - vu);
-                        let domain =
-                            Bounds::new(domain.min.clamp(vl, vu), domain.max.clamp(vl, vu));
-                        curves::interpolate_columns(
-                            clamped,
-                            domain,
-                            curve.reference_levels(),
-                            |j| curves::table(delta, box_delta, &curve.curves()[j], self.zero),
-                        )
-                    }
-                    RiverLaw::Orifice {
-                        coefficient,
-                        crest,
-                        allow_dry,
-                    }
-                    | RiverLaw::Weir {
-                        coefficient,
-                        crest,
-                        allow_dry,
-                    } => {
-                        let depth = h - *crest;
-                        let wet = if *allow_dry { positive(depth) } else { depth };
-                        let root = wet.sqrt();
-                        if matches!(river.law, RiverLaw::Weir { .. }) {
-                            root * wet * *coefficient
-                        } else {
-                            (root * gate * *coefficient).into()
-                        }
                     }
                 };
                 equation(

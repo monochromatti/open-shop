@@ -1,5 +1,6 @@
 //! Algebraic forms of the same interpolants used by physical reconstruction.
 
+use crate::hydraulics::passage::PreparedPassage;
 use crate::numerics::accuracy::LINEAR;
 use crate::{Bounds, StorageCurve, TableCurve, TurbineTable};
 use oximo::prelude::*;
@@ -44,6 +45,41 @@ pub(crate) fn table<'m>(
 ) -> Expr<'m> {
     let ordinates: Vec<_> = curve.values().iter().map(|&y| zero + y).collect();
     linear(x, domain, curve.coordinates(), &ordinates)
+}
+
+/// Tables below and above the discharge of a free outfall with a fixed opening,
+/// over a range of source levels. The discharge `Q(H)` increases, so between
+/// neighbouring levels of a fine sample `a < b` it lies in `[Q(a), Q(b)]`. The
+/// largest distance of such an interval from the table's chord separates both
+/// tables from the chords.
+pub(super) fn bracket(passage: &PreparedPassage, opening: f64, range: Bounds) -> [TableCurve; 2] {
+    const KNOTS: usize = 24;
+    const SAMPLES: usize = 256;
+    let discharge = |level| passage.free_discharge(level, opening);
+    // Discharge bends most just above the level at which it starts.
+    let law = passage.least_law(opening);
+    let sill = law.map_or(passage.outlet_floor(), |law| law.sill());
+    let base = sill.clamp(range.min, range.max);
+    let level = |i: usize| base + (range.max - base) * (i as f64 / KNOTS as f64).powi(2);
+    let mut levels: Vec<f64> = (0..=KNOTS).map(level).collect();
+    levels.insert(0, range.min);
+    levels.dedup();
+    let mut distance = 0_f64;
+    for pair in levels.windows(2) {
+        let (low, high) = (discharge(pair[0]), discharge(pair[1]));
+        let chord = |i: usize| low + (high - low) * i as f64 / SAMPLES as f64;
+        let mut before = low;
+        for i in 1..=SAMPLES {
+            let share = i as f64 / SAMPLES as f64;
+            let after = discharge(pair[0] + share * (pair[1] - pair[0]));
+            distance = distance.max(after - chord(i - 1)).max(chord(i) - before);
+            before = after;
+        }
+    }
+    [-distance, distance].map(|shift| {
+        let values = levels.iter().map(|&h| discharge(h) + shift).collect();
+        TableCurve::new(levels.clone(), values).expect("levels increase")
+    })
 }
 
 /// The height and an antiderivative on a normalized storage coordinate
@@ -410,6 +446,29 @@ pub(super) fn upper_envelope(curve: impl Iterator<Item = (f64, f64)>) -> Vec<(f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Weirs bend upwards, submerged gates downwards.
+    #[test]
+    fn tables_enclose_the_discharge_of_an_outfall() {
+        use crate::{Element, Passage, Section};
+        let section = Section::rectangle(2., 1.).unwrap();
+        let passage = PreparedPassage::outfall(&Passage::new(vec![
+            Element::reach(100., section.clone(), 50., 40.),
+            Element::gate(100.5, section),
+        ]));
+        let range = Bounds::new(98., 106.);
+        for opening in [0., 0.3, 1.] {
+            let [below, above] = bracket(&passage, opening, range);
+            let most = passage.free_discharge(range.max, opening);
+            for i in 0..=5000 {
+                let level = range.min + f64::from(i) / 5000. * (range.max - range.min);
+                let q = passage.free_discharge(level, opening);
+                let (low, high) = (below.extended_value(level), above.extended_value(level));
+                assert!(low <= q + 1e-9 && q <= high + 1e-9, "{low} {q} {high}");
+                assert!(high - low <= 0.02 * most + 1e-9, "{low} {high} {most}");
+            }
+        }
+    }
     use crate::{DischargeInterpolation, Extrapolation, TurbineOptions};
 
     #[test]

@@ -677,9 +677,9 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
         source: "Lake".into(),
         target: "Sea".into(),
         capacity: 5.,
-        law: crate::RiverLaw::Level {
-            curve: crate::TableCurve::new(vec![10., 20.], vec![0., 1.]).unwrap(),
-        },
+        passage: Some(crate::Passage::new(vec![crate::Element::rating(
+            crate::TableCurve::new(vec![10., 20.], vec![0., 1.]).unwrap(),
+        )])),
         gate: Bounds::new(1., 1.),
         operation: Default::default(),
         transport: Default::default(),
@@ -1485,8 +1485,8 @@ fn delayed_forebay_case() -> ScheduleCase {
         .push(Plant::new("Downstream", "Forebay", "Sea"));
     case.system.units.push(lower);
     let mut river = crate::River {
+        passage: None,
         operation: Default::default(),
-        law: Default::default(),
         gate: Bounds::new(0., 1.),
         name: "River".into(),
         source: "Outfall".into(),
@@ -2137,11 +2137,11 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
     inflow[1] = 6.;
     case.inflows.insert("Lake".into(), inflow);
     case.system.rivers.push(crate::River {
+        passage: None,
         name: "Spill".into(),
         source: "Lake".into(),
         target: "Sea".into(),
         capacity: 10.,
-        law: Default::default(),
         gate: Bounds::new(0., 1.),
         operation: Default::default(),
         transport: crate::RiverTransport::Fixed { delay: 1. },

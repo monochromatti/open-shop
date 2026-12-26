@@ -352,10 +352,10 @@ impl<'m> Master<'m> {
             }
         }
         for (e, &r) in routing.outlets.iter().enumerate() {
-            let law = &system.rivers[r].law;
+            let commanded = system.rivers[r].passage.is_none();
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let capacity = operating.river_capacity[r][j];
-                let bounds = if matches!(law, crate::RiverLaw::Controlled) {
+                let bounds = if commanded {
                     // Only the controllable portion is withdrawn from storage.
                     let net = capacity - operating.river_inflow[r][j];
                     let gate = operating.river_gate[r][j];
@@ -366,7 +366,7 @@ impl<'m> Master<'m> {
                     }
                     Bounds::new(net * gate.min, net * gate.max)
                 } else {
-                    Bounds::new(if law.is_delta() { -capacity } else { 0. }, capacity)
+                    Bounds::new(0., capacity)
                 };
                 model.set_bounds(
                     withdrawal[[e, t]],
@@ -602,7 +602,6 @@ impl<'m> Master<'m> {
             }
         }
         for (r, release) in routing.releases.iter().enumerate() {
-            let signed = system.rivers[r].law.is_delta();
             for (t, rate) in release.rates.iter().enumerate() {
                 let interval = case
                     .grid
@@ -613,15 +612,12 @@ impl<'m> Master<'m> {
                 // upstream releases. Omit only rows implied by their domains.
                 let capacity = operating.river_capacity[r][interval];
                 let domain = rate.bounds(column_bounds);
-                if domain.max <= capacity && (!signed || domain.min >= -capacity) {
+                if domain.max <= capacity {
                     continue;
                 }
                 let limit = capacity / flow_scale;
                 let rate = linear_expression(rate, columns, zero) / flow_scale;
                 constraint!(model, rate <= limit);
-                if signed {
-                    constraint!(model, rate >= -limit);
-                }
             }
         }
         Ok(storage_domains)

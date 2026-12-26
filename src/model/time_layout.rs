@@ -46,14 +46,6 @@ impl PressureComponents {
                 join(a, b);
             }
         }
-        for river in &system.rivers {
-            if river.law.is_delta() {
-                let reservoir = |name: &str| system.reservoirs.iter().position(|r| r.name == name);
-                if let (Some(a), Some(b)) = (reservoir(&river.source), reservoir(&river.target)) {
-                    join(a, b);
-                }
-            }
-        }
         // River feedback between pressure components can put different time
         // cells in the same implicit system. Use a shared partition for such
         // components, rather than impose a one-way approximation on a cycle.

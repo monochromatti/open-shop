@@ -6,6 +6,7 @@ use super::{
     curves,
     gates::{Gates, Position},
 };
+use crate::hydraulics::passage::PreparedPassage;
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Bounds, Controls, Error, Object, Plant, PreparedProblem, ScheduleCase, SoftTarget, Tunnel,
@@ -166,7 +167,7 @@ impl<'m> Master<'m> {
                 .outlets
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| matches!(system.rivers[**r].law, crate::RiverLaw::Controlled))
+                .filter(|(_, r)| system.rivers[**r].passage.is_none())
                 .flat_map(|(k, &r)| {
                     (0..nc).filter_map(move |j| {
                         let net = operating.river_capacity[r][j] - operating.river_inflow[r][j];
@@ -183,15 +184,16 @@ impl<'m> Master<'m> {
                 .outlets
                 .iter()
                 .enumerate()
-                .filter(|&(_, &r)| {
-                    use crate::RiverLaw::{GatedLevel, Level, Orifice};
-                    matches!(
-                        system.rivers[r].law,
-                        Orifice { .. } | Level { .. } | GatedLevel { .. }
-                    )
-                })
-                .map(|(k, &r)| {
+                .filter_map(|(k, &r)| {
                     let river = &system.rivers[r];
+                    let passage = problem.data.topology.river_passages[r].as_ref()?;
+                    river
+                        .passage
+                        .as_ref()?
+                        .has_gate()
+                        .then_some((k, r, river, passage))
+                })
+                .map(|(k, r, river, passage)| {
                     let source = system
                         .reservoirs
                         .iter()
@@ -199,7 +201,7 @@ impl<'m> Master<'m> {
                         .unwrap();
                     Outlet {
                         river: r,
-                        law: river.law.clone(),
+                        passage: std::sync::Arc::clone(passage),
                         level: system.reservoirs[source].level.clone(),
                         storage: system.reservoirs[source].storage,
                         steps: mesh
@@ -317,7 +319,7 @@ fn spread(branches: &[Vec<usize>]) -> Vec<usize> {
 #[derive(Clone)]
 struct Outlet {
     river: usize,
-    law: crate::RiverLaw,
+    passage: std::sync::Arc<PreparedPassage>,
     level: crate::StorageCurve,
     storage: Bounds,
     /// Withdrawal and storage columns at the start of each interval.
@@ -333,7 +335,7 @@ impl Outlet {
         let target = x(withdrawal) * self.flow_scale;
         let volume = self.storage.min + x(storage) * (self.storage.max - self.storage.min);
         let head = self.level.trial_level(volume);
-        let flow = |a| self.law.trial_outlet_flow(head, a, 0., 0.);
+        let flow = |a| self.passage.free_discharge(head, a);
         let (mut low, mut high) = (gate.min, gate.max);
         for _ in 0..40 {
             let middle = 0.5 * (low + high);

@@ -328,6 +328,15 @@ needs one step. Each $sqrt(G_k)$, which is
 proportional to a conveyance or a wetted area, is tabulated and interpolated
 linearly. $Phi_k^"cd"$ is then piecewise cubic with an explicit inverse. Below
 1 cm of depth we hold $G_k$ constant to bound the slope of that inverse.
+
+Some elements are only known by measurement. A rating $D(h)$ states the free
+discharge at level $h$. With no water on the other side @eq:conductance reads
+$D^2 = Phi^"cd"$, which gives the element's law also when it is submerged. A
+measured loss $ell(Q, h)$ replaces its step in @eq:passage by $H_(k-1) = H_k + ell$,
+with $h$ the level on the side to which the data refer. If that is the supplying
+side, the step solves $x = H_k + ell(Q, x)$. We require
+$abs(ell(Q, h_(i+1)) - ell(Q, h_i)) < h_(i+1) - h_i$ between measured levels, so
+there is one solution and the level needed rises with $H_k$.
 Passages enter reconstruction, replay, dispatch (@sec:passage-steps), the
 commitment search and the global bounds (@sec:passage-bounds). Local values of
 inflow do not include them.
@@ -524,45 +533,39 @@ in transit.
 A river _reach_ is a link with a defined entry and downstream destination.
 For a reach fed by a reservoir outlet, total entry is
 $R_(r t)=n_(r t)+d_(r t)$: natural reach inflow $n$ plus reservoir withdrawal
-$d$. With outlet opening $a_(r t)$, one chosen law determines withdrawal:
+$d$. The withdrawal is either commanded by the opening $a_(r t)$ or follows from
+the passage between the reservoir and the reach:
 
 $ d_(r t) = cases(
-    (C_(r t) - n_(r t)) a_(r t) & "controlled outlet",
-    c_r a_(r t) sqrt(ell_(r t)) & "orifice",
-    c_r ell_(r t)^(3/2) & "uncontrolled weir",
-    a_(r t) D_r (H_("source"(r),t)) & "supplied discharge curve",
-    D_r (H_("source"(r),t), Z_r (a_(r t))) & "gate-indexed ratings".
+    (C_(r t) - n_(r t)) a_(r t) & "commanded release",
+    D_r (H_("source"(r),t), a_(r t)) & "free outfall of a passage".
   ) $ <eq:outlets>
 
-$ell$ is the head above the outlet crest, $H_"source"-z_r^"crest"$.
-It must be nonnegative unless dry operation is allowed, in which case we use
-$[H_"source"-z_r^"crest"]_+$, with $[x]_+=max(x,0)$.
-Gate-indexed ratings tabulate $D_r (dot, z_i)$ at gate heights
-$z_1<dots.c<z_m$ (m), each piecewise linear in level with its own knots.
-Between rated heights, $D_r (H, z)=(1-w)D_r (H, z_i)+w D_r (H, z_(i+1))$ with
-$w=(z-z_i)/(z_(i+1)-z_i)$, and the strictly increasing piecewise-linear
-$Z_r$ maps the setting $a in [0,1]$ into $[z_1, z_m]$. The composite is thus
-piecewise linear in $a$ between the knots of $Z_r$ and the settings
-$Z_r^(-1)(z_i)$; each such breakpoint carries an exact level rating, and the
-equations interpolate these columns in $a$. The closed setting keeps its own
-rating, which need not vanish.
-The coefficient $c_r$ or curve $D_r$ is supplied. An uncontrolled weir has
-$a=1$, also when its law is given as a table. Other openings satisfy their
+Water falls freely from the last element, whose floor is $z_n$. The discharge
+$D_r (H, a)$ is therefore the flow $Q$ that solves $H = H_0 (z_n, Q, a)$ with
+@eq:passage. It is zero up to the sill and rises with the level and the opening. A
+crest of width $W$, and a rectangular orifice of area $A$ and height $e$ once its
+upper edge is under water, give
+
+$ D = mu W sqrt(2 g \/ 3) thin (H - z)^(3\/2), quad
+  D = mu A sqrt(2 g (H - z - 2 e \/ 3)). $
+
+Measured ratings $D_r (dot, a_i)$ at openings $a_1<dots.c<a_m$ are piecewise linear
+in level, each with its own knots, and we interpolate linearly between neighbouring
+openings. The rating at $a=0$ need not vanish: water can flow over a closed gate.
+A passage without a gate has $a=1$. Other openings satisfy their
 bounds in $[0,1]$. Ordinary reaches obey $n_(r t)<=R_(r t)<=C_(r t)$.
 The reservoir loses $d=R-n$. Natural reach inflow enters the river directly
 and must not be subtracted from reservoir storage.
 
-#block(breakable: false)[
-The square-root derivative is singular at a dry outlet. Local dispatch instead
-uses $w>=0$ with $w^2=[ell]_+$. This piecewise polynomial equality gives
-exactly $w=sqrt([ell]_+)$, so withdrawal is $c a w$ or $c w^3$.
-The global model uses a binary positive-part graph followed by $w^2=[ell]_+$.
-Both formulations retain the crest boundary without smoothing the physical law.
-]
-The analytic outlet laws are one-level responses; they do not calculate
-downstream backwater or gate geometry. A supplied one-level curve is valid only
+At the sill $D$ can have an unbounded slope. The local dispatch evaluates $D$ and its
+derivatives directly, and fixes the withdrawal to zero where even the highest
+permitted level is dry. The global model uses planes above and below $D$
+(@sec:passage-bounds).
+
+A free outfall does not account for backwater. A measured rating is valid only
 where the omitted conditions are fixed or accounted for in its calibration;
-it cannot describe independently varying downstream counterpressure. Directed
+where the level below varies independently, the passage belongs in a tunnel. Directed
 river connections must be physically applicable over the operating range.
 Transport conservation does not enforce downhill flow or a gravitational
 energy balance along a routed reach. A plant or tunnel's hydraulic outlet
@@ -1775,7 +1778,7 @@ rows without changing the feasible set~@fourer_gay_presolve.
 
 The release law at a reservoir outlet has the form
 $R=I+alpha F(Z)$. Here $I>=0$ is natural river inflow, $alpha>=0$ is
-the gate fraction and $F(Z)>=0$ is full-opening discharge on the permitted
+the opening and $F(Z)>=0$ the discharge per opening on the permitted
 head range. It already implies $R>=I$. Local dispatch therefore omits
 this additional lower bound. To see why duplication matters, consider a dry
 spillway with $I=0$: its law requires $R=0$, while an explicit $R>=0$ supplies a second
@@ -1784,7 +1787,7 @@ make multipliers nonunique and impair interior-point iterations; related
 strict-feasibility difficulties occur even in linear programming~@im_wolkowicz.
 Zero arrival minima are omitted too, since nonnegative released water and
 transfer weights already imply them. Positive environmental requirements,
-capacity limits and signed channel bounds remain in the model. These are
+and capacity limits remain in the model. These are
 algebraic reductions of the same physical problem.
 
 Limits on the same quantity can also come from different parts of the model,
@@ -2452,8 +2455,11 @@ $ abs(Q) <= C o, quad o(H_v-H_w)=K(b)Q abs(Q) $
 
 combine @eq:tunnel and @eq:closed. A shut gate gives $Q=0$ and leaves the
 head difference free. For a directed outfall the discharge is nonnegative.
-A drying outlet uses $(H-z^"crest")_+$ for its effective depth in
-@eq:outlets. Flow-dependent river transfers use the interpolated fraction
+An outfall that consists of one rating enters exactly. For other free outfalls we
+tabulate $D(H,a_min)$ from below and $D(H,a_max)$ from above. As $D$ increases, it
+lies in $[D(x),D(x')]$ between neighbouring points $x<x'$ of a fine sample. The
+largest distance $e$ of such an interval from the table's chord bounds the error,
+and we shift the two tables by $-e$ and $e$. Flow-dependent river transfers use the interpolated fraction
 times the release, as in @eq:arrival.
 
 == Upper bounds for global optimization
@@ -2640,8 +2646,9 @@ $ a_t q <= P^max u. $
 
 === Spill forced by the level
 
-A spillway with rating $F$ and crest $z_c$ releases $R=F(macron(Z))$ at the
-mean level $macron(Z)$ of a step, so water stored above the crest must spill.
+A free outfall releases at least $R=F(macron(Z))$ at the mean level $macron(Z)$ of a
+step, with $F(Z)=D(Z,a_min)$ its discharge at the narrowest permitted opening. Water
+stored above the crest of a spillway, which has no gate, must thus spill.
 Without this rule the plan would store water there at no cost. Let $L$ be a
 line below $F(Z(V))$ on the reachable volumes, $V_0$ its root and
 $macron(V)$ the mean volume of the step. Write
@@ -2728,7 +2735,9 @@ $Q = 0$ there.
 With listed positions, let $m$ be the least value of the plane over the
 reachable levels. Then $q_k <= alpha H_s + beta H_r + gamma - (1 - w_k) m$ holds
 for the chosen position and for one without flow. The planes use linear bounds of the
-levels in the volumes and, at a pressure junction, the ends of its head range.
+levels in the volumes and, at a pressure junction, the ends of its head range. A
+free outfall has the constant target level $z_n$. Its planes follow when a solution
+violates them if the outfall is dry in the middle of the reachable levels.
 
 The planes are only as close as the range of levels, because the flow through a
 partly full passage is convex in the supplying level. @eq:volume-step

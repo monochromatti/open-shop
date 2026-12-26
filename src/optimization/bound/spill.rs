@@ -1,15 +1,17 @@
 //! Release that a reservoir's level forces, as rows of the linear master.
 //!
-//! An outlet with a level rating `R` releases `q = a R(h̄)`, where `a` is the
-//! gate opening and `h̄` the mean level of a step. A spillway has `a = 1` and
-//! `R = 0` up to its crest, so water stored above the crest must spill. With
-//! `V̄` the mean volume of the step:
+//! A free outfall releases at least `R(h̄)`, its discharge at the mean level `h̄`
+//! of a step through the narrowest opening of its gate. A spillway has no gate
+//! and `R = 0` up to its crest, so water stored above the crest must spill.
+//! With `V̄` the mean volume of the step:
 //!
 //! ```text
 //!   G(V) = R(level(V)),      line L ≤ G on the reachable volumes
 //!   |h̄ − level(V̄)| ≤ δ,     R(h̄) ≥ R(level(V̄)) − δ max R′ ≥ L(V̄) − δ max R′
-//!   q ≥ a_min (L(V̄) − δ max R′)
+//!   q ≥ L(V̄) − δ max R′
 //! ```
+//!
+//! `R` is a table here, or lies just above one (`curves::bracket`).
 //!
 //! The level is a mean over the step, and not the level at the mean volume.
 //! Write `level(V) − level(V̄) = σ(V) (V − V̄)` with `σ` a slope of the level
@@ -24,12 +26,40 @@
 //! above `2 V₀ − V_max`, and its mean distance from `V̄` is a quarter of its
 //! length. Other paths may use the whole reachable range.
 
-use super::{curves::upper_envelope, hydraulics::Network};
-use crate::{Bounds, PreparedProblem, RiverLaw, StorageCurve, TableCurve, river::HeadRule};
+use super::{
+    curves::{bracket, upper_envelope},
+    hydraulics::Network,
+};
+use crate::hydraulics::passage::PreparedPassage;
+use crate::{Bounds, PreparedProblem, StorageCurve, TableCurve, river::HeadRule};
 use oximo::prelude::*;
 
 /// Pieces between two knots of the rating on a parabolic level curve.
 const PIECES: usize = 8;
+
+/// A table below the least discharge of an outfall at the levels in `range`,
+/// or none if its gate can shut.
+fn least_rating(passage: &PreparedPassage, opening: f64, range: Bounds) -> Option<TableCurve> {
+    let law = passage.least_law(opening)?;
+    let Some(rating) = passage.rating() else {
+        return (law.sill() < range.max).then(|| {
+            let [below, _] = bracket(passage, opening, range);
+            below
+        });
+    };
+    // Between two openings the discharge has the knots of both curves.
+    let mut levels: Vec<f64> = rating
+        .curves()
+        .iter()
+        .flat_map(|c| c.coordinates())
+        .copied()
+        .collect();
+    levels.sort_by(f64::total_cmp);
+    levels.dedup();
+    let discharge = levels.iter().map(|&h| rating.extended_value(h, opening));
+    let discharge = discharge.collect();
+    TableCurve::new(levels, discharge).ok()
+}
 
 /// `y = slope (x − root)`.
 struct Line {
@@ -125,7 +155,7 @@ impl<'m> Network<'_, 'm> {
         let system = &problem.case().system;
         for (k, &e) in problem.routing.outlets.iter().enumerate() {
             let river = &system.rivers[e];
-            let RiverLaw::Level { curve } = &river.law else {
+            let Some(passage) = &problem.data.topology.river_passages[e] else {
                 continue;
             };
             let r = system
@@ -134,17 +164,27 @@ impl<'m> Network<'_, 'm> {
                 .position(|r| r.name == river.source)
                 .unwrap();
             let level = &system.reservoirs[r].level;
+            let reachable = system.reservoirs[r].storage;
+            let reachable = Bounds::new(
+                level.trial_level(reachable.min),
+                level.trial_level(reachable.max),
+            );
+            let gates = &problem.data.operating.river_gate[e];
+            let mut table = None;
             for (t, &j) in problem.mesh.interval.iter().enumerate() {
                 let range = self.storage_domain[r][t];
+                if range.max <= range.min {
+                    continue;
+                }
                 let q = self.withdrawal[k][t] / river.capacity.max(1.);
-                if curve.extended_value(level.trial_level(range.max)) <= 0. {
-                    constraint!(model, q <= 0.);
-                    continue;
+                let opening = gates[j].min;
+                if table.as_ref().is_none_or(|(b, _)| *b != opening) {
+                    table = Some((opening, least_rating(passage, opening, reachable)));
                 }
-                let gate = problem.data.operating.river_gate[e][j].min / river.capacity.max(1.);
-                if gate <= 0. || range.max <= range.min {
+                let Some((_, Some(curve))) = &table else {
                     continue;
-                }
+                };
+                let unit = river.capacity.max(1.).recip();
                 let path = &problem.routing.storage_shape[r][t];
                 let straight = path.len() == 2
                     && path
@@ -156,7 +196,7 @@ impl<'m> Network<'_, 'm> {
                     let slack = level_error(level, range, line.root, straight) * steepest(curve);
                     constraint!(
                         model,
-                        q >= (volume - line.root) * (line.slope * gate) - slack * gate
+                        q >= (volume - line.root) * (line.slope * unit) - slack * unit
                     );
                 }
             }

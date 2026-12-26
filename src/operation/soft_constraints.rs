@@ -192,9 +192,6 @@ impl crate::PreparedProblem<'_> {
             .collect();
         let mut releases = Vec::new();
         for (r, river) in self.case().system.rivers.iter().enumerate() {
-            if river.law.is_delta() {
-                continue;
-            }
             let object = Object::River(river.name.clone());
             let series_start = |attribute| {
                 self.case()

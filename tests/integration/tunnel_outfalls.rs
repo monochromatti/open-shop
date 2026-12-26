@@ -33,6 +33,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
             }],
             tunnels: vec![tunnel],
             rivers: vec![River {
+                passage: None,
                 operation: Default::default(),
                 name: "Reach".into(),
                 source: "Outfall".into(),
@@ -42,7 +43,6 @@ fn case(transport: RiverTransport) -> ScheduleCase {
                 allocation: 1.,
                 inflow: 0.,
                 water_value: 0.,
-                law: RiverLaw::Controlled,
                 gate: Bounds::new(0., 1.),
                 history_grid: vec![],
                 history_release: vec![],

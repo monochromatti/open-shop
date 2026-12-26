@@ -1289,7 +1289,7 @@ impl OperatingPoints {
                     laws.push(Equation {
                         linear: LinearForm::variable(tw_flat[[idx]].var_id().unwrap().index(), -1.),
                         terms: vec![Term {
-                            function: PhysicalFunction::LevelFlow(curve.clone()),
+                            function: PhysicalFunction::CurveFamily(curve.clone()),
                             inputs: [
                                 nlp::linear_form(m, q)?,
                                 nlp::linear_form(m, head[receiving])?,
@@ -1309,7 +1309,7 @@ impl OperatingPoints {
                         .sum();
                     let z0 = initial
                         .as_ref()
-                        .map_or(curve.reference_levels()[0], |v| v.head[receiving]);
+                        .map_or(curve.levels()[0], |v| v.head[receiving]);
                     let largest = members.iter().map(|&g| s.units[g].flow.max).sum();
                     let range = curve.range(0., largest);
                     m.set_bounds(tw_flat[[idx]], range.min, range.max)?;

@@ -575,12 +575,11 @@ impl RiverPaths {
             let scale = river.capacity.max(1.);
             for (t, w) in case.grid.windows(2).enumerate() {
                 let cap = operating.river_capacity[r][t];
-                let lower = if river.law.is_delta() { -cap } else { 0. };
                 check(
                     self.inlet[r].as_ref().unwrap_or(&self.release[r]),
                     w[0],
                     w[1],
-                    lower,
+                    0.,
                     cap,
                     scale,
                 );

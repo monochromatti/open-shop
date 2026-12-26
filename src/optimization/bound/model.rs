@@ -87,10 +87,8 @@ impl PreparedProblem<'_> {
             .flatten()
             .all(|t| t.positions.len() == 1)
             && self.routing.outlets.iter().all(|&r| {
-                matches!(
-                    self.case().system.rivers[r].law,
-                    crate::RiverLaw::Controlled
-                ) || operating.river_gate[r].iter().all(|b| b.min == b.max)
+                self.case().system.rivers[r].passage.is_none()
+                    || operating.river_gate[r].iter().all(|b| b.min == b.max)
             })
     }
 

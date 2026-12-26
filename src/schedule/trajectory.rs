@@ -488,11 +488,7 @@ fn validate(
                 .min(case.prices.len() - 1);
             result.operating_limits = result.operating_limits.max(violation(
                 rate.value(&columns),
-                if case.system.rivers[r].law.is_delta() {
-                    -operating.river_capacity[r][period]
-                } else {
-                    0.
-                },
+                0.,
                 operating.river_capacity[r][period],
                 case.system.rivers[r].capacity.max(1.),
             ));
@@ -526,39 +522,17 @@ fn validate(
             let j = mesh.interval[t];
             let h = schedule.head[source][t];
             let gate = schedule.river_opening[e][t];
-            let expected = match &river.law {
-                crate::RiverLaw::Delta { curve, reference } => {
-                    let target = case
-                        .system
-                        .reservoirs
-                        .iter()
-                        .position(|r| r.name == river.target)
-                        .unwrap();
-                    let other = schedule.head[target][t];
-                    curve.extended_value(
-                        h - other,
-                        match reference {
-                            crate::ReferenceLevel::Upstream => h,
-                            crate::ReferenceLevel::Downstream => other,
-                        },
-                    )
-                }
-                _ => river.law.trial_outlet_flow(
-                    h,
-                    gate,
-                    operating.river_capacity[e][j],
-                    operating.river_inflow[e][j],
-                ),
+            let expected = match &topology.river_passages[e] {
+                Some(passage) => passage.free_discharge(h, gate),
+                None => gate * (operating.river_capacity[e][j] - operating.river_inflow[e][j]),
             };
             result.water_balance = result
                 .water_balance
                 .max((schedule.river_withdrawal[e][t] - expected).abs());
-            if !river.law.is_delta() {
-                let limits = operating.river_gate[e][j];
-                result.operating_limits = result
-                    .operating_limits
-                    .max(violation(gate, limits.min, limits.max, 1.));
-            }
+            let limits = operating.river_gate[e][j];
+            result.operating_limits = result
+                .operating_limits
+                .max(violation(gate, limits.min, limits.max, 1.));
         }
     }
     for (r, reservoir) in case.system.reservoirs.iter().enumerate() {
@@ -1319,6 +1293,7 @@ mod tests {
                     Efficiency::constant(0.9),
                 )],
                 rivers: vec![River {
+                    passage: None,
                     operation: Default::default(),
                     name: "Reach".into(),
                     source: "Lake".into(),
@@ -1331,7 +1306,6 @@ mod tests {
                     history_grid: vec![-1., 0.],
                     history_release: vec![6.],
                     history_bernstein: vec![],
-                    law: RiverLaw::Controlled,
                     gate: Bounds::new(0., 1.),
                 }],
                 ..Default::default()

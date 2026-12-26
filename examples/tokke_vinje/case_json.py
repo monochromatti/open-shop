@@ -73,17 +73,19 @@ def schedule_case(case):
     for r in case["rivers"]:
         law = r["law"]
         if law == "weir":
-            discharge_law = dict(kind="level", curve=r["discharge_curve"])
+            passage = [
+                dict(kind="rating", openings=[1.0], discharge=[r["discharge_curve"]])
+            ]
             gate = bounds(1.0, 1.0)
         elif law in {"controlled", "junction"}:
-            discharge_law = dict(kind="controlled")
+            passage = None
             gate = bounds(0.0, 1.0)
         else:
             raise ValueError(f"{r['name']}: unsupported discharge law {law}")
         rivers.append(dict(
             name=r["name"], source=merge_nodes.get(r["name"], r["source"]),
             target=merge_nodes.get(r["target"], r["target"]), capacity=r["capacity"],
-            inflow=r.get("inflow", 0.0), law=discharge_law, gate=gate,
+            inflow=r.get("inflow", 0.0), passage=passage, gate=gate,
             transport=dict(kind="fixed", delay=r["deterministic_delay"]),
             water_value=r["water_value"] / volume,
             operation=dict(flow_cost=r.get("flow_cost", 0.0)),

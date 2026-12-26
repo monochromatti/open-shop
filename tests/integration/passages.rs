@@ -913,6 +913,7 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
     c.system.tunnels[0].target = "Tail".into();
     c.system.tunnels[0].discharge_river = Some("Reach".into());
     c.system.rivers.push(River {
+        passage: None,
         operation: Default::default(),
         name: "Reach".into(),
         source: "Outfall".into(),
@@ -922,7 +923,6 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
         allocation: 1.,
         inflow: 0.,
         water_value: 0.,
-        law: RiverLaw::Controlled,
         gate: Bounds::new(0., 1.),
         history_grid: vec![],
         history_release: vec![],

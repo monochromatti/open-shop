@@ -51,9 +51,8 @@ use super::{
 use crate::operation::equations::OperatingExpressions;
 use crate::operation::points::OperatingPoints;
 use crate::{
-    Bounds, Error, PreparedProblem, ReferenceLevel, RiverLaw, StorageCurve, Unit, UnitMode,
-    deadline::Deadline, hydraulics::passage::TunnelLaw, numerics::LinearForm,
-    river::TransferEquation,
+    Bounds, Error, PreparedProblem, StorageCurve, Unit, UnitMode, deadline::Deadline,
+    hydraulics::passage::TunnelLaw, numerics::LinearForm, river::TransferEquation,
 };
 use oximo::{expr::Expr, prelude::*};
 use std::sync::Arc;
@@ -472,7 +471,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
     /// nonnegative gate and rating already bound the others.
     fn primary_columns(&self) -> Result<Vec<Expr<'m>>, Error> {
         let (m, problem, scale) = (self.m, self.problem, &self.scale);
-        let (s, operating) = (&problem.case().system, &problem.data.operating);
+        let operating = &problem.data.operating;
         let mut columns = Vec::new();
         for (g, row) in self.x.flow.iter().enumerate() {
             for &q in row {
@@ -489,20 +488,12 @@ impl<'a, 'm> Formulation<'a, 'm> {
             let mesh = problem.layout.outlet(e).unwrap();
             for (t, &withdrawal) in self.x.withdrawal[k].iter().enumerate() {
                 let capacity = operating.river_capacity[e][mesh.interval[t]] / scale.river[e];
-                let lower = if s.rivers[e].law.is_delta() {
-                    -capacity
-                } else {
-                    0.
-                };
-                if s.rivers[e].law.is_delta() {
-                    m.set_bounds(withdrawal, lower, capacity)?;
-                }
                 // Total-release bounds below impose capacity. Repeating these
                 // as withdrawal bounds makes closed outlets degenerate.
                 let guess = self
                     .start
                     .map_or(0., |p| p.river_withdrawal[e][t] / scale.river[e]);
-                m.set_initial(withdrawal, guess.clamp(lower, capacity))?;
+                m.set_initial(withdrawal, guess.clamp(0., capacity))?;
                 columns.push(Expr::from(withdrawal * scale.river[e]));
             }
         }
@@ -935,22 +926,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
         );
         let layout = &problem.layout;
         let head_at = |node: usize, time: f64| head[node][layout.node(node).cell_at(time)];
-        let nroot: Vec<_> = routing
-            .outlets
-            .iter()
-            .map(|&e| {
-                if matches!(
-                    s.rivers[e].law,
-                    RiverLaw::Orifice { .. } | RiverLaw::Weir { .. }
-                ) {
-                    layout.outlet(e).unwrap().dt.len()
-                } else {
-                    0
-                }
-            })
-            .collect();
-        variable!(m,root_flat[k in 0..nroot.iter().sum::<usize>()]>=0.);
-        let root = rows(&nroot, |k| root_flat[[k]]);
         let reservoir = |name: &str| s.reservoirs.iter().position(|r| r.name == name).unwrap();
         for (k, &e) in routing.outlets.iter().enumerate() {
             self.deadline.check()?;
@@ -968,107 +943,32 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 m.set_initial(opening, guess.clamp(gate.min, gate.max))?;
                 let h = head_at(source, mesh.grid[t]);
                 let withdrawal = q * self.scale.river[e];
-                let outflow_law = |function, inputs| Equation {
+                let Some(passage) = &problem.data.topology.river_passages[e] else {
+                    let net = operating.river_capacity[e][j] - operating.river_inflow[e][j];
+                    constraint!(m, withdrawal - opening * net == 0.);
+                    continue;
+                };
+                // The discharge rises with the level. If the highest feasible
+                // level is still dry, the slope above the crest would predict
+                // negative spill as the level falls.
+                let highest = problem.node_head_bounds(source, j).max;
+                if passage.free_discharge(highest, gate.max) == 0. {
+                    m.fix(q, 0.)?;
+                    continue;
+                }
+                self.laws.push(Equation {
                     linear: LinearForm::variable(var_index(q), -self.scale.river[e]),
                     terms: vec![Term {
-                        function,
-                        inputs,
+                        function: PhysicalFunction::Outfall(Arc::clone(passage)),
+                        inputs: [
+                            nlp::linear_form(m, h)?,
+                            nlp::linear_form(m, opening.into())?,
+                            Default::default(),
+                        ],
                         weight: 1.,
                     }],
                     bounds: Bounds::new(0., 0.),
-                };
-                match &river.law {
-                    RiverLaw::Controlled => {
-                        let net = operating.river_capacity[e][j] - operating.river_inflow[e][j];
-                        constraint!(m, withdrawal - opening * net == 0.);
-                    }
-                    RiverLaw::Delta { curve, reference } => {
-                        let downstream = head_at(reservoir(&river.target), mesh.grid[t]);
-                        let level = match reference {
-                            ReferenceLevel::Upstream => h,
-                            ReferenceLevel::Downstream => downstream,
-                        };
-                        self.laws.push(outflow_law(
-                            PhysicalFunction::LevelFlow(Arc::new(curve.clone())),
-                            [
-                                nlp::linear_form(m, h - downstream)?,
-                                nlp::linear_form(m, level)?,
-                                Default::default(),
-                            ],
-                        ));
-                        m.fix(opening, 0.)?;
-                    }
-                    RiverLaw::GatedLevel { rating } => {
-                        self.laws.push(outflow_law(
-                            PhysicalFunction::LevelFlow(Arc::new(rating.columns().clone())),
-                            [
-                                nlp::linear_form(m, h)?,
-                                nlp::linear_form(m, opening.into())?,
-                                Default::default(),
-                            ],
-                        ));
-                    }
-                    RiverLaw::Level { curve } => {
-                        // The rating is nonnegative and nondecreasing. If the
-                        // highest feasible level is still dry, the slope above
-                        // the crest would predict negative spill as head falls.
-                        let highest = problem.node_head_bounds(source, j).max;
-                        if curve
-                            .coordinates()
-                            .iter()
-                            .zip(curve.values())
-                            .any(|(&level, &rate)| level >= highest && rate == 0.)
-                        {
-                            m.fix(q, 0.)?;
-                            continue;
-                        }
-                        self.laws.push(outflow_law(
-                            PhysicalFunction::OutletTable(Arc::new(curve.clone())),
-                            [
-                                nlp::linear_form(m, h)?,
-                                nlp::linear_form(m, opening.into())?,
-                                Default::default(),
-                            ],
-                        ));
-                    }
-                    RiverLaw::Orifice {
-                        coefficient,
-                        crest,
-                        allow_dry,
-                    }
-                    | RiverLaw::Weir {
-                        coefficient,
-                        crest,
-                        allow_dry,
-                    } => {
-                        let root = root[k][t];
-                        let level = &s.reservoirs[source];
-                        let depth_root =
-                            |volume| (level.level.trial_level(volume) - crest).max(0.).sqrt();
-                        let lo = depth_root(level.storage.min);
-                        let hi = depth_root(level.storage.max);
-                        m.set_bounds(root, lo, hi)?;
-                        let guess = self.start.map_or((lo + hi) / 2., |p| {
-                            (p.head[source][t] - crest).max(0.).sqrt()
-                        });
-                        m.set_initial(root, guess.clamp(lo, hi))?;
-                        let depth = h - *crest;
-                        let wet_depth = if *allow_dry {
-                            (depth + depth.abs()) * 0.5
-                        } else {
-                            depth
-                        };
-                        if lo < hi {
-                            constraint!(m, root.square() - wet_depth == 0.);
-                        }
-                        let discharge: Expr<'m> = if matches!(river.law, RiverLaw::Weir { .. }) {
-                            ((root * root * root) * *coefficient).into()
-                        } else {
-                            (root * opening * *coefficient).into()
-                        };
-                        constraint!(m, withdrawal - discharge == 0.);
-                    }
-                }
+                });
             }
         }
         Ok(())
@@ -1269,7 +1169,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 self.laws.push(Equation {
                     linear: LinearForm::variable(var_index(level), -1.),
                     terms: vec![Term {
-                        function: PhysicalFunction::LevelFlow(curve.clone()),
+                        function: PhysicalFunction::CurveFamily(curve.clone()),
                         inputs: [
                             total,
                             nlp::linear_form(m, head[receiving][cell])?,

@@ -19,6 +19,7 @@ fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
 }
 fn reach(name: &str, cost: f64) -> River {
     River {
+        passage: None,
         operation: RiverOperation {
             flow_cost: cost,
             ..Default::default()
@@ -26,7 +27,6 @@ fn reach(name: &str, cost: f64) -> River {
         name: name.into(),
         source: "Lake".into(),
         target: "Sea".into(),
-        law: RiverLaw::Controlled,
         gate: Bounds::new(0., 1.),
         capacity: 10.,
         transport: RiverTransport::Fixed { delay: 0. },

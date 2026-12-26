@@ -49,6 +49,7 @@ fn narrow_releases_and_small_late_tails_do_not_lose_volume_to_cancellation() {
 }
 fn reach(name: &str, source: &str, target: &str, transport: RiverTransport) -> River {
     River {
+        passage: None,
         operation: Default::default(),
         name: name.into(),
         source: source.into(),
@@ -56,7 +57,6 @@ fn reach(name: &str, source: &str, target: &str, transport: RiverTransport) -> R
         capacity: 40.,
         transport,
         allocation: 1.,
-        law: RiverLaw::Controlled,
         gate: Bounds::new(0., 1.),
         inflow: 0.,
         water_value: 0.,

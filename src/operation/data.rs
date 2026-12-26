@@ -482,11 +482,6 @@ impl OperatingData {
                 Object::River(name) => {
                     system.rivers.iter().any(|x| {
                         &x.name == name
-                            && (!x.law.is_delta()
-                                || matches!(
-                                    s.attribute,
-                                    Capacity | FlowRampUp | FlowRampDown | FlowChangeCost
-                                ))
                             && (system.reservoirs.iter().any(|r| r.name == x.source)
                                 || !matches!(s.attribute, GateMin | GateMax))
                             && (!matches!(s.attribute, StartupCost | ShutdownCost)
@@ -1093,18 +1088,17 @@ impl OperatingData {
             let mut starts = Vec::new();
             let mut stops = Vec::new();
             let prior = river.previous_release();
-            if prior.is_some_and(|(q, _)| q < 0.) && !river.law.is_delta() {
+            if prior.is_some_and(|(q, _)| q < 0.) {
                 return Err(Error::Input(
                     "directed river initial releases must be nonnegative".into(),
                 ));
             }
             if let Some(minimum) = river.operation.minimum_on_flow
-                && (river.law.is_delta()
-                    || minimum > river.capacity
-                    || prior.is_none_or(|(q, _)| q != 0. && q < minimum))
+                && (minimum > river.capacity || prior.is_none_or(|(q, _)| q != 0. && q < minimum))
             {
                 return Err(Error::Input("river flow commitment requires a positive on minimum within capacity and zero or on-state initial release".into()));
             }
+            let always_open = river.passage.as_ref().is_some_and(|p| !p.has_gate());
             for (t, &time) in case.grid[..nt].iter().enumerate() {
                 let c = value(m, Capacity, time, Some(river.capacity), false).unwrap();
                 let q = value(m, Inflow, time, Some(river.inflow), false).unwrap();
@@ -1123,17 +1117,14 @@ impl OperatingData {
                 }
                 let lo = value(m, GateMin, time, Some(river.gate.min), false).unwrap();
                 let hi = value(m, GateMax, time, Some(river.gate.max), false).unwrap();
-                if lo < river.gate.min
-                    || hi > river.gate.max
-                    || lo > hi
-                    || (matches!(river.law, crate::RiverLaw::Weir { .. }) && hi < 1.)
+                if lo < river.gate.min || hi > river.gate.max || lo > hi || (always_open && hi < 1.)
                 {
                     return Err(Error::Input(format!(
                         "{}: invalid river gate limits",
                         river.name
                     )));
                 }
-                gates.push(if matches!(river.law, crate::RiverLaw::Weir { .. }) {
+                gates.push(if always_open {
                     Bounds::new(1., 1.)
                 } else {
                     Bounds::new(lo, hi)
@@ -1182,12 +1173,6 @@ impl OperatingData {
                 );
                 let flow_cost =
                     value(m, FlowCost, time, Some(river.operation.flow_cost), false).unwrap();
-                if river.law.is_delta() && flow_cost != 0. {
-                    return Err(Error::Input(format!(
-                        "{}: a signed channel has no usage cost",
-                        river.name
-                    )));
-                }
                 usage.push(flow_cost);
                 starts.push(
                     value(

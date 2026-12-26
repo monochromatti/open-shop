@@ -70,6 +70,22 @@ pub(super) struct End {
     pub range: Bounds,
 }
 
+impl End {
+    /// A constant level.
+    pub fn at(level: f64) -> Self {
+        let form = LinearTerms {
+            coeffs: Default::default(),
+            constant: 0.,
+        };
+        Self {
+            above: form.clone(),
+            below: form,
+            datum: level,
+            range: Bounds::new(level, level),
+        }
+    }
+}
+
 fn value(form: &LinearTerms<'_>, x: impl Fn(VarId) -> f64) -> f64 {
     let terms = form.coeffs.iter().map(|&(v, a)| a * x(v));
     form.constant + terms.sum::<f64>()
@@ -86,18 +102,37 @@ pub(super) struct PassageStep {
     pub source: End,
     pub target: End,
     pub passage: Arc<PreparedPassage>,
+    /// Whether water falls freely at a constant target level and never returns.
+    pub outfall: bool,
 }
 
 impl PassageStep {
+    /// The law at the widest and at the narrowest opening, if that lets water
+    /// pass.
+    fn laws(&self) -> (PassageLaw<'_>, Option<PassageLaw<'_>>) {
+        let Bounds { min, max } = self.openings;
+        (self.passage.law(max), self.passage.least_law(min))
+    }
+
+    /// Whether the supplying end is the source, for each side of the flow to be
+    /// bounded. Nothing but zero lies below the release through a shut gate.
+    fn directions(&self, narrow: &Option<PassageLaw<'_>>) -> impl Iterator<Item = bool> + use<> {
+        let both = !self.outfall || narrow.is_some();
+        [Some(true), both.then_some(false)].into_iter().flatten()
+    }
+
     /// Planes that are close in the middle and at the ends of the levels.
     pub fn initial(&self, scale: f64) -> Vec<Row> {
-        let (wide, narrow) = (
-            self.passage.law(self.openings.max),
-            self.passage.law(self.openings.min),
-        );
+        let (wide, narrow) = self.laws();
+        let middle = |b: Bounds| (b.min + b.max) / 2.;
         let mut rows = Vec::new();
-        for forward in [true, false] {
-            let side = Side::new(self, &wide, &narrow, forward);
+        // Most spillways stay dry. Their planes can wait until water reaches
+        // the crest in a solution.
+        if wide.discharge(middle(self.source.range), middle(self.target.range)) == 0. {
+            return rows;
+        }
+        for forward in self.directions(&narrow) {
+            let side = Side::new(self, &wide, narrow.as_ref().unwrap_or(&wide), forward);
             let sign = if forward { 1. } else { -1. };
             let at = |b: Bounds, share: f64| b.min + share * (b.max - b.min);
             let (supply, receive) = (side.ends.0.range, side.ends.1.range);
@@ -118,14 +153,10 @@ impl PassageStep {
         if share < PHYSICAL {
             return vec![];
         }
-        let (wide, narrow) = (
-            self.passage.law(self.openings.max),
-            self.passage.law(self.openings.min),
-        );
-        [true, false]
-            .into_iter()
+        let (wide, narrow) = self.laws();
+        self.directions(&narrow)
             .filter_map(|forward| {
-                let side = Side::new(self, &wide, &narrow, forward);
+                let side = Side::new(self, &wide, narrow.as_ref().unwrap_or(&wide), forward);
                 let sign = if forward { 1. } else { -1. };
                 let flow = sign * x(self.flow) * scale;
                 let (supplying, receiving) = side.ends;
@@ -133,7 +164,10 @@ impl PassageStep {
                     value(&supplying.above, &x) + supplying.datum,
                     value(&receiving.below, &x) + receiving.datum,
                 ];
-                if flow <= side.most_at(levels, share) + tolerance {
+                if side.attains(
+                    (flow - tolerance) / share,
+                    side.chosen_levels(levels, share),
+                ) {
                     return None;
                 }
                 let plane = side.plane(&side.sample(), levels, share)?;
@@ -252,16 +286,21 @@ impl<'a> Side<'a> {
         }
     }
 
-    /// The greatest flow between two levels. With a share `w` of a choice, the
-    /// levels are those of the chosen part if the rest lies at the corner of
-    /// the box where the plane is least.
-    fn most_at(&self, levels: [f64; 2], share: f64) -> f64 {
+    /// The levels of the chosen part, with a share `w` of a choice, if the rest
+    /// lies at the corner of the box where the plane is least.
+    fn chosen_levels(&self, levels: [f64; 2], share: f64) -> [f64; 2] {
         let (supply, receive) = (self.ends.0.range, self.ends.1.range);
         let part = |level: f64, corner: f64, range: Bounds| {
             ((level - (1. - share) * corner) / share).clamp(range.min, range.max)
         };
-        let from = part(levels[0], supply.min, supply);
-        let to = part(levels[1], receive.max, receive);
+        [
+            part(levels[0], supply.min, supply),
+            part(levels[1], receive.max, receive),
+        ]
+    }
+
+    /// The greatest flow between two levels.
+    fn most(&self, from: f64, to: f64) -> f64 {
         let flow = |law: &PassageLaw<'_>| {
             if self.forward {
                 law.discharge(from, to)
@@ -271,7 +310,22 @@ impl<'a> Side<'a> {
         };
         let wide = flow(self.wide);
         let most = if wide > 0. { wide } else { flow(self.narrow) };
-        share * most.min(self.flow.max)
+        most.min(self.flow.max)
+    }
+
+    /// Whether means of flows at reachable levels attain `flow` at the mean
+    /// levels. No plane excludes such a flow. We try the ends of either range.
+    fn attains(&self, flow: f64, [from, to]: [f64; 2]) -> bool {
+        let mean = |range: Bounds, level: f64, most: &dyn Fn(f64) -> f64| {
+            let width = range.max - range.min;
+            width > 0. && {
+                let share = (level - range.min) / width;
+                flow <= (1. - share) * most(range.min) + share * most(range.max)
+            }
+        };
+        flow <= self.most(from, to)
+            || mean(self.ends.0.range, from, &|from| self.most(from, to))
+            || mean(self.ends.1.range, to, &|to| self.most(from, to))
     }
 
     /// The level needed at one end for a flow of this magnitude from there to
@@ -416,7 +470,7 @@ impl<'a> Side<'a> {
         // The greatest flows lie on the edge of the highest supply.
         for i in 0..=SAMPLES {
             let level = at(receive, i);
-            points.push([supply.max, level, self.most_at([supply.max, level], 1.)]);
+            points.push([supply.max, level, self.most(supply.max, level)]);
         }
         points
     }
@@ -525,6 +579,7 @@ mod tests {
                 source: end(source),
                 target: end(target),
                 passage: Arc::clone(&passage),
+                outfall: false,
             };
             let (wide, narrow) = (passage.law(openings.max), passage.law(openings.min));
             for forward in [true, false] {
@@ -541,7 +596,7 @@ mod tests {
                         for k in 0..=40 {
                             let h = [at(supply, i as f64 / 40.), at(receive, k as f64 / 40.)];
                             let above = plane.supply * h[0] + plane.receive * h[1] + plane.constant;
-                            let excess = above - side.most_at(h, 1.);
+                            let excess = above - side.most(h[0], h[1]);
                             assert!(excess >= -1e-9, "{h:?} {excess}");
                             least = least.min(excess);
                         }

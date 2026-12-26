@@ -425,7 +425,7 @@ pub(crate) fn constrain_hydraulics<'a>(
                     laws.push(Equation {
                         linear: linear_form(model, (-tail).into())?,
                         terms: vec![Term {
-                            function: PhysicalFunction::LevelFlow(Arc::clone(curve)),
+                            function: PhysicalFunction::CurveFamily(Arc::clone(curve)),
                             inputs: [
                                 linear_form(model, total)?,
                                 linear_form(model, receiving)?,

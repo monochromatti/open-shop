@@ -23,7 +23,7 @@ use model::prepared::PreparedProblem;
 
 pub use economics::{ObjectiveComponents, energy_conversion_factor, volume_water_value};
 pub use hydraulics::machine::PumpCharacteristic;
-pub use hydraulics::passage::{Element, Friction, Passage, Section};
+pub use hydraulics::passage::{Element, Friction, Passage, ReferenceLevel, Section};
 pub use hydraulics::turbine::{
     DischargeInterpolation, Extrapolation, TurbineOptions, TurbineTable,
 };
@@ -46,7 +46,6 @@ pub use optimization::bound::{BoundScope, BoundedSchedule, ObjectiveBound};
 pub use optimization::nlp::SolverStatus;
 pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};
 pub use river::history::{MinimumArrival, RiverReleaseHistory};
-pub use river::laws::{GateRating, LevelFlowCurve, ReferenceLevel, RiverLaw};
 pub use river::operation::{ArrivalPolicy, RiverOperation};
 pub use river::transport::{DelayCurve, RiverTransport, TimeSide};
 pub use river::wave::RiverWave;

@@ -18,8 +18,9 @@ a case; they do not follow from passing the numerical validation.
   default contraction 2/3 an opening matches free weir theory. It passes 6–9%
   more than a sluice gate with contraction 0.61, and 3–14% more than
   Villemonte's formula for a drowned weir. Below 1 cm of depth an element keeps
-  its conductance at 1 cm.
-- A passive reference-level-dependent channel can have multiple implicit
+  its conductance at 1 cm. An outlet into a river assumes that water falls
+  freely; the river below does not hinder it.
+- A channel whose measured loss depends on a water level can have multiple implicit
   roots. Even affine passive equalization can overshoot with a long step.
   Adaptive replay reduces these risks; it is not a general convergence proof.
 - An unanchored pressure component may admit a common head shift.

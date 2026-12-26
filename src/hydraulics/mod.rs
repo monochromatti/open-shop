@@ -449,46 +449,12 @@ impl HydraulicStep<'_, '_> {
                 .unwrap();
             let h = w.head[source];
             let g = self.controls.river_opening[e][j];
-            let rate = match &river.law {
-                crate::RiverLaw::Controlled => D::from(
+            let rate = match &topology.river_passages[e] {
+                Some(passage) => passage.free_discharge(h, D::from(g)),
+                None => D::from(
                     g * (p.data.operating.river_capacity[e][j]
                         - p.data.operating.river_inflow[e][j]),
                 ),
-                crate::RiverLaw::Level { curve } => machine::table_value(curve, h) * g,
-                crate::RiverLaw::GatedLevel { rating } => {
-                    rating.columns().extended_value(h, D::from(g))
-                }
-                crate::RiverLaw::Delta { curve, reference } => {
-                    let target = s
-                        .reservoirs
-                        .iter()
-                        .position(|r| r.name == river.target)
-                        .unwrap();
-                    let href = match reference {
-                        crate::ReferenceLevel::Upstream => h,
-                        crate::ReferenceLevel::Downstream => w.head[target],
-                    };
-                    curve.extended_value(h - w.head[target], href)
-                }
-                crate::RiverLaw::Orifice {
-                    coefficient, crest, ..
-                } => {
-                    if h.re() <= *crest {
-                        D::from(0.)
-                    } else {
-                        (h - *crest).sqrt() * (coefficient * g)
-                    }
-                }
-                crate::RiverLaw::Weir {
-                    coefficient, crest, ..
-                } => {
-                    if h.re() <= *crest {
-                        D::from(0.)
-                    } else {
-                        let d = h - *crest;
-                        d * d.sqrt() * *coefficient
-                    }
-                }
             };
             f[outlet + k] =
                 (x[outlet + k] * self.scales[outlet + k] - rate) / self.rows[outlet + k];
@@ -959,31 +925,18 @@ fn hydraulic_step_in_domain(
             .position(|r| r.name == river.source)
             .unwrap();
         let scale = river.capacity.max(1.);
-        let q = if let crate::RiverLaw::Delta { curve, reference } = &river.law {
-            let target = s
-                .reservoirs
-                .iter()
-                .position(|r| r.name == river.target)
-                .unwrap();
-            let href = match reference {
-                crate::ReferenceLevel::Upstream => head[source],
-                crate::ReferenceLevel::Downstream => head[target],
-            };
-            curve.extended_value(head[source] - head[target], href)
-        } else {
-            river.law.trial_outlet_flow(
-                head[source],
-                controls.river_opening[e][j],
-                p.data.operating.river_capacity[e][j],
-                p.data.operating.river_inflow[e][j],
-            )
+        let g = controls.river_opening[e][j];
+        let q = match &topology.river_passages[e] {
+            Some(passage) => passage.free_discharge(head[source], g),
+            None => {
+                let operating = &p.data.operating;
+                g * (operating.river_capacity[e][j] - operating.river_inflow[e][j])
+            }
         };
         x.push(q / scale);
         scales.push(scale);
         rows.push(scale);
-        if !river.law.is_delta() {
-            nonnegative.push(nr + nj + ne + k);
-        }
+        nonnegative.push(nr + nj + ne + k);
     }
     for (k, &g) in pumps.iter().enumerate() {
         let scale = s.units[g].flow.max.max(1.);

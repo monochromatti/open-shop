@@ -8,7 +8,6 @@
 mod head;
 pub(crate) use head::HeadRule;
 pub(crate) mod history;
-pub(crate) mod laws;
 pub(crate) mod operation;
 mod paths;
 pub(crate) mod transport;
@@ -269,7 +268,6 @@ impl Routing {
                     r.name
                 )));
             }
-            r.law.validate(r, s)?;
             r.transport.validate(r.capacity, end)?;
             let empty = r.history_grid.is_empty() && r.history_release.is_empty();
             if !empty
@@ -525,8 +523,8 @@ mod tests {
 
     fn reach(name: &str, source: &str, target: &str, delay: f64) -> River {
         River {
+            passage: None,
             operation: Default::default(),
-            law: Default::default(),
             gate: Bounds::new(0., 1.),
             name: name.into(),
             source: source.into(),
@@ -597,11 +595,11 @@ mod tests {
         incoming.history_release = vec![8.];
         let mut outlet = reach("Outlet", "Lower", "Sea", 0.2);
         outlet.capacity = 20.;
-        outlet.law = crate::RiverLaw::Orifice {
-            coefficient: 80_f64.sqrt(),
-            crest: 19.8,
-            allow_dry: true,
-        };
+        outlet.passage = Some(crate::Passage::new(vec![crate::Element::reach_with_loss(
+            19.8,
+            crate::Section::rectangle(1., 1e-3).unwrap(),
+            1. / 80.,
+        )]));
         let mut c = case(vec![incoming, outlet]);
         c.grid = vec![0., 1., 2., 3., 4.];
         c.prices = vec![0.; 4];
@@ -720,11 +718,11 @@ mod tests {
         // delay contribute to its balance. The receiver does not inherit the
         // emitter's finer pressure grid.
         let mut a = reach("A", "Lake", "Lower", 0.25);
-        a.law = crate::RiverLaw::Orifice {
-            coefficient: 3.,
-            crest: 95.,
-            allow_dry: true,
-        };
+        a.passage = Some(crate::Passage::new(vec![crate::Element::reach_with_loss(
+            95.,
+            crate::Section::rectangle(1., 1e-3).unwrap(),
+            1. / 9.,
+        )]));
         a.history_grid = vec![-1., 0.];
         a.history_release = vec![4.];
         let mut b = reach("B", "Lake", "Lower", 0.);

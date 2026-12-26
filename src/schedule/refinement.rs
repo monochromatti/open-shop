@@ -800,11 +800,11 @@ mod tests {
                 head: 0.,
             }],
             rivers: vec![River {
+                passage: None,
                 name: "Reach".into(),
                 source: "Lake".into(),
                 target: "Sea".into(),
                 capacity: 10.,
-                law: RiverLaw::Controlled,
                 gate: Bounds::new(0., 0.),
                 operation: Default::default(),
                 transport: RiverTransport::Distributed {

@@ -24,8 +24,9 @@
 
 use crate::hydraulics::passage::PreparedPassage;
 use crate::{
-    Bounds, Error, TableCurve, TurbineTable, Unit, numerics::LinearForm,
-    numerics::curve::Derivatives2,
+    Bounds, Error, TableCurve, TurbineTable, Unit,
+    numerics::LinearForm,
+    numerics::curve::{CurveFamily, Derivatives2},
 };
 use nalgebra::{DMatrix, SVector};
 use num_dual::{DualNum, gradient, hessian};
@@ -81,10 +82,10 @@ pub(crate) enum PhysicalFunction {
     Transfer(Arc<crate::river::transport::ReleaseFraction>),
     /// Piecewise-linear table of one input.
     Table(Arc<TableCurve>),
-    /// Outlet flow of a level difference and reference level.
-    LevelFlow(Arc<crate::LevelFlowCurve>),
-    /// Full-opening outlet table of the level, times the gate opening.
-    OutletTable(Arc<TableCurve>),
+    /// Plant discharge and receiving level to tailrace loss.
+    CurveFamily(Arc<CurveFamily>),
+    /// Discharge of a free outfall, of the source level and the gate opening.
+    Outfall(Arc<PreparedPassage>),
     /// Fixed-speed pump discharge as a function of head.
     Characteristic(Arc<crate::PumpCharacteristic>),
     /// Smallest tabulated turbine discharge at a head.
@@ -115,7 +116,7 @@ impl PhysicalFunction {
             Self::Production(u) => crate::hydraulics::machine::power_balance(u, x[0], x[1], x[2]),
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
-            Self::OutletTable(c) => crate::hydraulics::machine::table_value(c, x[0]) * x[1],
+            Self::Outfall(p) => p.free_discharge(x[0], x[1]),
             Self::PassageSupply(p) => p.law(x[2]).supplied(x[0], x[1]),
             Self::PassageDemand(p) => p.law(x[2]).received(x[0], x[1]),
             _ => unreachable!("this physical function uses analytic derivatives"),
@@ -127,7 +128,7 @@ impl PhysicalFunction {
             | Self::Production(_)
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
-            | Self::OutletTable(_)
+            | Self::Outfall(_)
             | Self::PassageSupply(_)
             | Self::PassageDemand(_) => {
                 let (_, g) = gradient(|x| self.ad_value(&x), &SVector::from(x));
@@ -141,6 +142,9 @@ impl PhysicalFunction {
     fn slopes(&self, x: [f64; 3], slopes: Slopes) -> [f64; 3] {
         let gradient = self.gradient(x);
         let passage = match self {
+            Self::Outfall(p) if matches!(slopes, Slopes::Steps) => {
+                return p.outfall_step_slopes(gradient, x);
+            }
             Self::PassageDemand(p) if x[1] >= 0. => p,
             Self::PassageSupply(p) if x[1] < 0. => p,
             _ => return gradient,
@@ -178,12 +182,10 @@ impl PhysicalFunction {
     /// `q == q_knot` equals `discharge_kink`, or level knots of an outlet rating.
     fn nearby_discharge_kinks(&self, [q, h, p]: [f64; 3], radius_q: f64) -> Vec<(f64, f64)> {
         use crate::hydraulics::machine::{generator_efficiency, motor_efficiency};
-        if let Self::OutletTable(rating) = self {
-            let opening = h;
-            return rating
-                .nearby_kinks(q, radius_q)
-                .map(|(level, drop)| (level, opening * drop))
-                .collect();
+        if let Self::Outfall(passage) = self {
+            let (level, opening) = (q, h);
+            let rating = passage.rating();
+            return rating.map_or(vec![], |r| r.nearby_kinks(level, opening, radius_q));
         }
         let (Self::Production(u) | Self::ShaftPower(u) | Self::Efficiency(u)) = self else {
             return Vec::new();
@@ -232,8 +234,8 @@ impl PhysicalFunction {
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::StorageMean(c) => c.mean_data(x[0], x[1]).value,
             Self::Table(c) => c.extended_value(x[0]),
-            Self::LevelFlow(c) => c.extended_value(x[0], x[1]),
-            Self::OutletTable(c) => c.extended_value(x[0]) * x[1],
+            Self::CurveFamily(c) => c.extended_value(x[0], x[1]),
+            Self::Outfall(p) => p.free_discharge(x[0], x[1]),
             Self::Characteristic(c) => c.trial_discharge(x[1]),
             Self::MinimumFlow(c) => c.envelope_data(x[1], false).value,
             Self::MaximumFlow(c) => c.envelope_data(x[1], true).value,
@@ -245,7 +247,7 @@ impl PhysicalFunction {
             | Self::Production(_)
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
-            | Self::OutletTable(_)
+            | Self::Outfall(_)
             | Self::PassageSupply(_)
             | Self::PassageDemand(_) => {
                 let (_, g, h) = hessian(|x| self.ad_value(&x), &SVector::from(x));
@@ -278,7 +280,7 @@ impl PhysicalFunction {
             Self::Characteristic(c) => c.discharge_data(x[1]).into(),
             Self::MinimumFlow(c) => c.envelope_data(x[1], false).into(),
             Self::MaximumFlow(c) => c.envelope_data(x[1], true).into(),
-            Self::LevelFlow(c) => c.data(x[0], x[1]).into(),
+            Self::CurveFamily(c) => c.data(x[0], x[1]).into(),
             Self::Table(c) => {
                 let coordinates = c.coordinates();
                 let i = coordinates
@@ -896,7 +898,7 @@ impl Nlp {
                             delta,
                             target,
                             coeff,
-                            release: matches!(term.function, PhysicalFunction::OutletTable(_)),
+                            release: matches!(term.function, PhysicalFunction::Outfall(_)),
                         });
                     }
                 }
@@ -1395,6 +1397,7 @@ impl TNLP for Nlp {
 mod tests {
     use super::*;
     use crate::optimization::nlp::sqp::SqpProblem;
+    use crate::{Element, Passage};
     use oximo::prelude::*;
 
     #[test]
@@ -1978,12 +1981,17 @@ mod tests {
                 references: vec![0., 10., 40.],
                 coefficients: vec![0.8, 0.6, 0.2],
             })),
-            PhysicalFunction::OutletTable(Arc::new(
-                TableCurve::new(vec![0., 10., 30.], vec![1., 4., 8.]).unwrap(),
-            )),
-            PhysicalFunction::LevelFlow(Arc::new(
-                crate::LevelFlowCurve::new(vec![80., 160.], curves).unwrap(),
-            )),
+            PhysicalFunction::Outfall(Arc::new(PreparedPassage::outfall(&Passage::new(vec![
+                Element::gate_with_rating(
+                    vec![0., 1.],
+                    [1., 4.]
+                        .map(|a| {
+                            TableCurve::new(vec![0., 10., 30.], vec![a, 4. * a, 8. * a]).unwrap()
+                        })
+                        .into(),
+                ),
+            ])))),
+            PhysicalFunction::CurveFamily(Arc::new(CurveFamily::new(vec![80., 160.], curves))),
         ];
         let equations = functions
             .into_iter()

@@ -345,7 +345,7 @@ pub(crate) struct ReserveCheck {
 struct StationResponse<'a> {
     units: Vec<&'a crate::Unit>,
     gross: f64,
-    tailwater: Option<&'a crate::LevelFlowCurve>,
+    tailwater: Option<&'a crate::numerics::curve::CurveFamily>,
     /// Scheduled receiving level, m; activation does not move it.
     receiving: f64,
     requested_power: Vec<f64>,

@@ -29,7 +29,7 @@ pub struct Schedule {
     pub gate_adjustment_cost: f64,
     /// River by hydraulic cell. Withdrawal excludes local river inflow/outfalls.
     pub river_withdrawal: Vec<Vec<f64>>,
-    /// Reservoir outlet gate fraction, river by hydraulic cell; zero for signed channels and river junctions.
+    /// Reservoir outlet gate fraction, river by hydraulic cell; zero for river junctions.
     pub river_opening: Vec<Vec<f64>>,
     pub river_release: Vec<Vec<f64>>,
     /// Downstream arrival volume, m³, by reach and receiving time cell.

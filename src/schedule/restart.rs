@@ -265,9 +265,6 @@ impl PreparedProblem<'_> {
             }
             op.initial_release = Some(releases[r][previous]);
             op.initial_interval_hours = duration;
-            if river.law.is_delta() {
-                continue;
-            }
             problem
                 .routing
                 .record_release_history(r, time, &columns, river)?;
