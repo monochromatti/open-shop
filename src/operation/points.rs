@@ -602,6 +602,29 @@ impl OperatingPoints {
                 }
             }
         }
+        // Discharges that a unit's efficiency table admits at a head.
+        let admit = |flow: &mut Bounds, g: usize, head: f64| {
+            if units[g].pump_characteristic.is_none()
+                && let crate::Efficiency::Table(table) = &units[g].efficiency
+            {
+                flow.min = flow.min.max(table.envelope_data(head, false).value);
+                flow.max = flow.max.min(table.envelope_data(head, true).value);
+            }
+        };
+        // Limits hold for the means over the hydraulic steps, and at every
+        // instant.
+        for (i, members) in topology.plant_units.iter().enumerate() {
+            for (s, &t) in p.layout.plant(i).interval.iter().enumerate() {
+                let running = |g: &&usize| controls.commitment[**g][t];
+                for &g in members.iter().filter(running) {
+                    include(&mut ranges.unit_power[g][t], schedule.unit_power[g][s]);
+                    admit(&mut ranges.unit_flow[g][t], g, schedule.unit_head[g][s]);
+                }
+                if members.iter().any(|g| running(&g)) {
+                    include(&mut ranges.plant_power[i][t], schedule.plant_power[i][s]);
+                }
+            }
+        }
         for point in &full.points {
             let t = p.mesh.interval[point.interval];
             let (state, power) = point.evaluate(p, &pressure, &controls, schedule, &columns)?;
@@ -623,15 +646,8 @@ impl OperatingPoints {
                 }
                 for &g in members.iter().filter(running) {
                     include(&mut ranges.unit_power[g][t], power[g]);
-                    if units[g].pump_characteristic.is_none()
-                        && let crate::Efficiency::Table(table) = &units[g].efficiency
-                    {
-                        let h =
-                            crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow);
-                        let flow = &mut ranges.unit_flow[g][t];
-                        flow.min = flow.min.max(table.envelope_data(h, false).value);
-                        flow.max = flow.max.min(table.envelope_data(h, true).value);
-                    }
+                    let h = crate::hydraulics::machine_head(p, g, &state.head, &state.unit_flow);
+                    admit(&mut ranges.unit_flow[g][t], g, h);
                 }
                 let total = members.iter().map(|&g| power[g]).sum();
                 include(&mut ranges.plant_power[i][t], total);

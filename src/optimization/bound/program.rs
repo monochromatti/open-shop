@@ -298,6 +298,22 @@ mod tests {
     }
 
     #[test]
+    fn a_column_known_up_to_rounding_is_no_contradiction() {
+        // Two pipes at rest give one junction head twice.
+        let model = Model::new("known head");
+        variable!(model, 0. <= flow <= 1.);
+        variable!(model, 0.5 <= head <= 0.5 + 1e-8);
+        constraint!(model, flow + 10. * head <= 5.5);
+        constraint!(model, 10. * head == 5. + 2e-8);
+        constraint!(model, 16. * head == 8. + 1e-7);
+        objective!(model, Max, flow);
+        let mut program = Program::new(&model, &[], PHYSICAL).unwrap();
+        (program.lb[1], program.ub[1]) = (0.5, 0.5 + 1e-8);
+        let point = program.point().ok().unwrap();
+        assert!((point[0] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
     fn an_unlimited_column_gives_no_program() {
         let model = Model::new("unbounded box");
         variable!(model, x >= 0.);
