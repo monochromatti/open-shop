@@ -11,6 +11,14 @@ cargo run -p openshop --example reservoir
 cargo run -p openshop --example schedule -- examples/data/tabulated_cascade.json
 ```
 
+For the Python package, continue in the same shell:
+
+```sh
+cd python && uv sync && . .venv/bin/activate
+maturin develop --release
+ruff format --check && ruff check && ty check && pytest
+```
+
 Integration tests share one executable, `tests/integration`. Add a new file
 there as a module in `main.rs`. Keep horizons and time limits as short as the
 tested property allows: a solve that cannot close its gap runs until its limit.

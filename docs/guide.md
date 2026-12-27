@@ -720,6 +720,14 @@ the bound changes within a window, its mean over the window counts. For a `Range
 the bound at the beginning of the period counts. To limit the first change, the
 bound needs a value before the start.
 
+A bound can also pause. Where a maximum is `f64::INFINITY`, or a minimum
+`f64::NEG_INFINITY`, nothing is limited, nor in any window that includes such a time.
+JSON writes both as `null`:
+
+```json
+"max": {"times": [0, 6, 18], "values": [20, null, 20]}
+```
+
 A known plan is a limit too. This one keeps a unit running until hour 6 and stopped
 from then on. `solve` optimizes the flows and all states that remain free:
 

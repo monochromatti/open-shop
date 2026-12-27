@@ -719,7 +719,9 @@ impl LimitEquations {
                     Some([from, to]) => side.value.integral(from, to),
                     None => mean(&side.value),
                 };
-                let Some(bound) = bound else { continue };
+                let Some(bound) = bound.filter(|v| v.is_finite()) else {
+                    continue;
+                };
                 let price = match &side.price {
                     Some(price) => mean(price)
                         .ok_or_else(|| invalid("a price needs a value throughout each window"))?,

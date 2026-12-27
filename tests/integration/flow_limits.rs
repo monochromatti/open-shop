@@ -342,6 +342,70 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     assert!((a.values[0] - b.values[0]).abs() < 1e-6 && (a.cost - b.cost).abs() < 1e-3);
 }
 
+#[test]
+fn a_limit_pauses_where_it_is_infinite() {
+    let free = {
+        let mut c = limited_case();
+        c.limits.clear();
+        c
+    };
+    let schedule = |c: &ScheduleCase| {
+        let options = SolveOptions {
+            time_limit: 5.,
+            ..Default::default()
+        };
+        SchedulingProblem::new(c).unwrap().solve(&options).unwrap()
+    };
+    // Limits of every form that never apply leave the schedule free.
+    let mut paused = limited_case();
+    for limit in &mut paused.limits {
+        for (side, infinity) in [
+            (&mut limit.min, f64::NEG_INFINITY),
+            (&mut limit.max, f64::INFINITY),
+        ] {
+            if let Some(side) = side {
+                side.value = Series::steps(vec![0., 1.], vec![infinity; 2]);
+            }
+        }
+    }
+    let text = serde_json::to_string(&paused.limits).unwrap();
+    assert!(text.contains("null"));
+    assert_eq!(
+        serde_json::from_str::<Vec<Limit>>(&text).unwrap(),
+        paused.limits
+    );
+    let (a, b) = (schedule(&free), schedule(&paused));
+    assert!(b.validation.feasible);
+    assert!((a.objective - b.objective).abs() < 1e-3 * a.objective.abs());
+    assert!(b.limits.iter().all(|l| l.cost == 0.));
+
+    // A maximum of the first interval only, and a period that includes a pause.
+    let mut c = free.clone();
+    let through = serde_json::json!({ "flow": { "through": ["Unit", "Bypass"] } });
+    crate::set_limits(
+        &mut c,
+        serde_json::from_value(serde_json::json!([
+            { "name": "First", "quantity": through,
+              "max": { "times": [0., 1.], "values": [6., null] } },
+            { "name": "Period", "quantity": through, "window": { "periods": [0., 3.] },
+              "max": { "value": { "times": [0., 1.], "values": [0., null] }, "price": 9. } }
+        ]))
+        .unwrap(),
+    );
+    let s = schedule(&c);
+    let total = |t: usize| s.unit_flow[0][t] + s.tunnel_flow[0][t];
+    assert!(total(0) <= 6. + 1e-5);
+    assert!(total(1) > 6.5);
+    assert_eq!(s.limits[1].cost, 0.);
+
+    // Infinity has one direction, and nothing else may be missing.
+    c.limits[0].min = Some(f64::INFINITY.into());
+    assert!(SchedulingProblem::new(&c).is_err());
+    c.limits[0].min = None;
+    c.prices = serde_json::from_str(r#"{ "times": [0, 1], "values": [50, null] }"#).unwrap();
+    assert!(SchedulingProblem::new(&c).is_err());
+}
+
 /// A bound that a feasible plan exceeds is an error of `bounded_report`.
 fn best(c: &ScheduleCase) -> f64 {
     let options = SolveOptions {

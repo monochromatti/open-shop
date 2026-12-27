@@ -29,6 +29,9 @@ Check `schedule.validation.feasible` before using the result.
 The same problem can accept updated forecasts, advance through executed
 intervals, and be saved and restored with Serde. [Rust user guide](docs/guide.md)
 
+A typed Python API is under development in `python/`. See its
+[design](docs/python-api.md).
+
 Outside Nix, building requires Rust 1.98 or newer, PIQP (`libpiqpc`), SCIP, and
 libclang.
 

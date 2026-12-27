@@ -42,7 +42,8 @@ impl<'a> SchedulingProblem<'a> {
         })
     }
 
-    pub(crate) fn from_owned(case: ScheduleCase) -> Result<Self, Error> {
+    /// Like `new`, but the problem owns its case.
+    pub fn from_owned(case: ScheduleCase) -> Result<Self, Error> {
         Ok(Self {
             problem: PreparedProblem::prepare(Cow::Owned(case))?,
             plan: None,

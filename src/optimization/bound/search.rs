@@ -406,6 +406,7 @@ pub(super) fn search(
         // A solution of the relaxation is not a schedule.
         .heuristics(ScipSetting::Off)
         .separating(ScipSetting::Off)
+        .bool_param("misc/catchctrlc", false)
         // The handler's laws are unknown to SCIP's presolver, so it may
         // not discard solutions on grounds of optimality.
         .bool_param("misc/allowstrongdualreds", false)

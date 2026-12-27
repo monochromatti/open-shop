@@ -9,7 +9,18 @@ use serde::{Deserialize, Serialize};
 #[serde(untagged, deny_unknown_fields)]
 pub enum Series {
     Constant(f64),
-    Steps { times: Vec<f64>, values: Vec<f64> },
+    Steps {
+        times: Vec<f64>,
+        #[serde(deserialize_with = "numbers")]
+        values: Vec<f64>,
+    },
+}
+
+/// JSON has no infinity and writes it as `null`. That is read as not-a-number,
+/// which only a [`LimitValue`](crate::LimitValue) can interpret.
+fn numbers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
+    let values = Vec::<Option<f64>>::deserialize(d)?;
+    Ok(values.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect())
 }
 
 impl From<f64> for Series {
@@ -94,10 +105,17 @@ impl Series {
     /// Finite values at ordered times. Steps inside the horizon must lie on
     /// its operating grid.
     pub(crate) fn validate(&self, name: &str, grid: &[f64]) -> Result<(), Error> {
-        let invalid = |message: &str| Err(Error::Input(format!("{name}: {message}")));
         if !self.values().iter().all(|v| v.is_finite()) {
-            return invalid("values over time must be finite");
+            return Err(Error::Input(format!(
+                "{name}: values over time must be finite"
+            )));
         }
+        self.validate_times(name, grid)
+    }
+
+    /// As [`Self::validate`], for values that may be infinite.
+    pub(crate) fn validate_times(&self, name: &str, grid: &[f64]) -> Result<(), Error> {
+        let invalid = |message: &str| Err(Error::Input(format!("{name}: {message}")));
         let Self::Steps { times, values } = self else {
             return Ok(());
         };
