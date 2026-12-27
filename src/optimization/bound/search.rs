@@ -72,9 +72,7 @@ impl State {
     /// The bound at which the search may stop.
     fn target(&self) -> f64 {
         let best = self.dispatcher.best;
-        if self.dispatcher.stopped {
-            f64::INFINITY
-        } else if !self.dispatcher.found() {
+        if !self.dispatcher.found() {
             f64::NEG_INFINITY
         } else {
             // Slightly inside the gap, which is computed again in other units.
@@ -358,7 +356,7 @@ pub(super) fn search(
     program: Option<Program>,
     mut dispatcher: Dispatcher,
     upper: f64,
-    deadline: Deadline<'_>,
+    deadline: Deadline,
     gap: f64,
 ) -> Result<f64, Error> {
     let (cost, cost_offset) = {
@@ -428,9 +426,6 @@ pub(super) fn search(
         .solve(model, &options)
         .map_err(|e| Error::Solver(e.to_string()))?;
     let state = &mut *state.borrow_mut();
-    if deadline.stopped() {
-        return Ok(upper);
-    }
     state.dispatcher.finish()?;
     let open = match result.best_bound {
         Some(b) if b.is_finite() => b,

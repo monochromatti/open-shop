@@ -48,7 +48,7 @@ impl PreparedProblem<'_> {
         controls: &crate::Controls,
         plan: Option<&DiscreteControls>,
         options: &SolveOptions,
-        deadline: Deadline<'_>,
+        deadline: Deadline,
         found: &mut dyn FnMut(&Schedule),
     ) -> Result<Schedule, Error> {
         options.validate()?;
@@ -331,7 +331,7 @@ struct Improvement<'a, 'c> {
     controls: DiscreteControls,
     options: &'a SolveOptions,
     purpose: Purpose,
-    deadline: Deadline<'a>,
+    deadline: Deadline,
     started: Instant,
     /// The case on the present steps, unless they are its own.
     steps: Option<PreparedProblem<'c>>,

@@ -692,22 +692,11 @@ impl PreparedProblem<'_> {
         grid: &[f64],
         transport_substeps: usize,
     ) -> Result<Schedule, Error> {
-        self.reconstruct_on_mesh_before(controls, grid, transport_substeps, Deadline::default())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reconstruct_on_mesh_before(
-        &self,
-        controls: &Controls,
-        grid: &[f64],
-        transport_substeps: usize,
-        deadline: Deadline,
-    ) -> Result<Schedule, Error> {
         if self.mesh.grid == grid && self.routing.transport_substeps == transport_substeps {
-            self.reconstruct_before(controls, deadline)
+            self.reconstruct(controls)
         } else {
-            self.on_mesh_before(grid, transport_substeps, deadline)?
-                .reconstruct_before(controls, deadline)
+            self.on_mesh(grid, transport_substeps)?
+                .reconstruct(controls)
         }
     }
 

@@ -225,8 +225,8 @@ the schedule failed at least one check.
 ## Objective bounds
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
-and bounds the objective on a common refinement of the supplied hydraulic
-partitions. With a verified plan and finite variable bounds, PIQP first
+the schedule and bounds the income of every schedule on the time steps of the
+case. With a verified plan and finite variable bounds, PIQP first
 prices the continuous relaxation of the linear master. OpenSHOP recomputes
 an upper bound from those row prices, including the contribution from
 any residual in the dual equations. SCIP can tighten this bound within
@@ -236,9 +236,10 @@ enforce case prescriptions. The report gives the reconstructed value, best
 available numerical upper bound, and absolute and relative gaps.
 `coupled_upper_bound` is the nonlinear-pass bound when available.
 
-The bound applies to that finite model, not another time grid or the
-continuous-time problem. `improve_with_bound(&schedule, scope, &options)` also attempts local dispatch
-from the global search's discrete decisions and keeps a verified improvement.
+The bound applies to that finite model, not to other time steps or the
+continuous-time problem. `improve_with_bound(&schedule, scope, &options)`
+improves the schedule with the ordinary search and returns the result with its
+bound.
 
 To require a numerical gap before saving a plan, give the search and
 continuous dispatch a single time allowance in seconds.
@@ -255,7 +256,7 @@ let schedule = result.schedule;
 The second argument is a fraction. A value of 0.05 requires a 5% gap or
 better, measured as `(upper_bound - feasible_value) / max(1, abs(feasible_value))`.
 The solver checks this condition after reconstruction and finer replay.
-An error leaves the saved plan unchanged. Common-grid reconstruction, finer
+An error leaves the saved plan unchanged. Reconstruction, finer
 replay, model construction and the solver share one allowance. The limit is
 cooperative: model translation and native solver calls may finish after it.
 
@@ -265,35 +266,29 @@ without saving anything. Match on `report.outcome`.
 - `BoundedOutcome::Verified(result)` includes the schedule and its case-wide
   bound, even when `result.bound.relative_gap` exceeds the requested target.
   Verification concerns the physical schedule. Check the gap separately.
-- `BoundedOutcome::Unverified` gives the upper bound and its hydraulic grid
-  and transport resolution. No schedule passed verification within the
-  search, and the grid is that of the case. This does not prove infeasibility.
+- `BoundedOutcome::Unverified` gives only the upper bound. No schedule passed
+  verification within the search. This does not prove infeasibility.
 
 If an optional tightening pass times out before finding a finite dual bound,
-the search retains its earlier upper bound on the same grid. A change in
-hydraulic grid or transport resolution always requires a fresh bound.
+the search retains its earlier upper bound.
 Invalid inputs, failed solver calls and absence of any finite upper bound
 still return errors. The report times start at the search, after case preparation.
-`timings.first_verified` includes revalidation of an existing plan on a warm
-start and is absent if no plan was verified. `timings.bounding` includes
-model construction and any later bound tightening.
-`reconstruction` and `replay` measure common-grid preparation and verification,
-and `dispatch` measures adaptive continuous recovery including its own checks.
-Several plans are checked and dispatched at once beside the search, so these
-three times are sums over plans and can exceed `timings.elapsed`.
+`first_verified` includes rechecking a saved plan and is absent if no plan was
+verified.
 
-The case-wide bound keeps all operating intervals. It rechecks an existing
-plan on the common grid. Only plans that pass reconstruction and finer replay
-can be used with a bound.
+`bounded_report` and `solve` run the same search. They differ in the gap at which
+they stop, and `bounded_report` tightens the bound in the time that is left.
 
-A bound holds only for the time steps on which it was computed, and a plan can
-need finer steps than the case. Without a plan, the search therefore first finds
-one verified schedule. Its time steps, divided further if its accuracy requires,
-become the common grid for the search and the bound. If a better plan needs finer
-steps still, the search continues from that plan on its steps. If time runs out
-before these steps have a bound, the report holds the better plan and the bound of
-the earlier steps. `bound.covers(&schedule)` is then false, the reported gap is only
-indicative, and `solve_with_gap` does not accept it.
+The bound concerns the time steps of the case. A schedule can need finer steps to
+pass replay, and each hydraulic system then keeps its own. The bound is therefore
+compared with the income of the same controls on the steps of the case,
+`bound.value_on_case_steps`. It differs from `bound.feasible_value`, the income of
+the schedule on its own steps, by the error of the coarser steps. This value is
+`None` if the controls miss a limit on the steps of the case. The gap then uses
+`feasible_value`, and finer steps can account for part of it.
+
+The search stops by the income of the schedule on its own steps. Ask for a gap no
+smaller than the error of the time steps, or the final comparison can miss it.
 
 One search tree decides unit states, listed gate positions and river
 operating states, and dispatches each plan it finds. An existing plan sets
@@ -304,7 +299,7 @@ and the levels. Dispatch then optimizes the opening held in each interval.
 The upper bound covers all permitted commitments, whichever plans were tried. A
 failure to find a plan within the allowance does not establish infeasibility.
 
-The gap is numerical and applies only to the finite common grid.
+The gap is numerical and applies only to the time steps of the case.
 A loose upper bound alone says little about actual lost revenue.
 The [benchmark notes](solver-experiments.md) show how to run a cold
 check and how to check a saved schedule.

@@ -278,7 +278,7 @@ fn exact_transport_bounded_search_verifies_on_its_own_representation() {
     };
     let report = session.bounded_report(&options, 1e-5).unwrap();
     let BoundedOutcome::Verified(result) = report.outcome else {
-        panic!("no verified plan: {:?}", report.timings);
+        panic!("no verified plan: {:?}", report.events);
     };
     let exact = 100. * 0.00981 * 0.9 * (6. * 80. + 40.);
     assert!((result.schedule.objective - exact).abs() < 1e-8);
@@ -372,15 +372,10 @@ fn a_unit_without_enough_water_stays_off() {
     let session = SchedulingProblem::new(&case).unwrap();
     let report = session.bounded_report(&options, 0.05).unwrap();
     let BoundedOutcome::Verified(result) = report.outcome else {
-        panic!("no verified distributed schedule: {:?}", report.timings);
+        panic!("no verified distributed schedule: {:?}", report.events);
     };
     assert!(session.schedule().is_none());
     assert_eq!(result.bound.scope, BoundScope::Case);
-    assert_eq!(result.bound.hydraulic_grid, result.schedule.grid);
-    assert_eq!(
-        result.bound.transport_substeps,
-        result.schedule.transport_substeps
-    );
     assert!(result.bound.upper_bound >= result.schedule.objective);
     let (fine, error) = session
         .validate_replay(&result.schedule, &options.time_accuracy)

@@ -1,7 +1,7 @@
 //! Stateful Rust interface to scheduling an immutable prepared watercourse.
 
 mod bounded;
-pub use bounded::{BoundedOutcome, BoundedReport, BoundedTimings};
+pub use bounded::{BoundedOutcome, BoundedReport};
 mod dispatch;
 mod inflow;
 pub use inflow::InflowValues;
@@ -64,11 +64,14 @@ impl<'a> SchedulingProblem<'a> {
     /// Solve as `solve` and also return the timed search steps, including the
     /// time to the first verified schedule.
     pub fn solve_report(&mut self, options: &SolveOptions) -> Result<SolveReport, Error> {
-        let controls = self.plan.as_ref().map(|p| &p.controls);
-        let mesh = self.plan.as_ref().map(|p| (&p.time, p.transport_substeps));
-        let report = self.problem.solve_schedule(options, controls, mesh)?;
+        let report = self.problem.solve_schedule(options, self.start())?;
         self.remember(&report.schedule, &options.time_accuracy)?;
         Ok(report)
+    }
+
+    fn start(&self) -> Option<solve::Start<'_>> {
+        let plan = self.plan.as_ref()?;
+        Some((&plan.controls, Some((&plan.time, plan.transport_substeps))))
     }
 
     /// Run the same case-wide search as `solve_with_gap` without changing the
@@ -84,30 +87,19 @@ impl<'a> SchedulingProblem<'a> {
                 "relative gap must be finite and nonnegative".into(),
             ));
         }
-        options.validate()?;
-        let started = std::time::Instant::now();
-        let mut timings = BoundedTimings::default();
-        let outcome = self.problem.solve_bounded_case(
-            self.schedule(),
-            options,
-            max_relative_gap,
-            started,
-            &mut timings,
-        )?;
-        timings.elapsed = started.elapsed();
-        Ok(BoundedReport { outcome, timings })
+        let start = self.start();
+        self.problem
+            .solve_bounded_case(start, options, max_relative_gap)
     }
 
     /// Solve, then require a case-wide numerical upper bound within the
     /// requested relative gap. On failure the saved plan remains unchanged.
-    /// The gap applies only to the returned common hydraulic grid, so a bound
-    /// for other time steps does not count. It is
-    /// (upper bound - verified value) / max(1, |verified value|).
+    /// The bound holds for the time steps of the case, and the gap compares it
+    /// with the schedule's controls on the same steps. The schedule itself can
+    /// need finer ones. See [`ObjectiveBound::value_on_case_steps`].
     ///
-    /// Uses the current verified schedule if present, and otherwise
-    /// finds one first. Its time steps, divided further if its accuracy requires, become the common
-    /// grid. Reconstruction, replay, bounding and dispatch share the
-    /// cooperative time limit in `options`.
+    /// This is the search of `solve`, and starts from the saved plan if there
+    /// is one. All steps share the cooperative time limit in `options`.
     pub fn solve_with_gap(
         &mut self,
         options: &SolveOptions,
@@ -115,15 +107,14 @@ impl<'a> SchedulingProblem<'a> {
     ) -> Result<BoundedSchedule, Error> {
         let result = match self.bounded_report(options, max_relative_gap)?.outcome {
             BoundedOutcome::Verified(result) => *result,
-            BoundedOutcome::Unverified { upper_bound, .. } => {
+            BoundedOutcome::Unverified { upper_bound } => {
                 return Err(Error::NoSolution(format!(
                     "no verified incumbent for case upper bound {upper_bound}"
                 )));
             }
         };
         let gap = result.bound.relative_gap;
-        let covered = result.bound.covers(&result.schedule);
-        if !covered || !gap.is_finite() || gap > max_relative_gap {
+        if !gap.is_finite() || gap > max_relative_gap {
             return Err(Error::GapNotReached {
                 gap,
                 requested: max_relative_gap,
@@ -147,7 +138,7 @@ impl<'a> SchedulingProblem<'a> {
     ) -> Result<Schedule, Error> {
         let result = self
             .problem
-            .solve_schedule(options, Some(controls), None)?
+            .solve_schedule(options, Some((controls, None)))?
             .schedule;
         self.remember(&result, &options.time_accuracy)?;
         Ok(result)
@@ -175,8 +166,8 @@ impl<'a> SchedulingProblem<'a> {
         self.problem.validate_replay(schedule, accuracy)
     }
 
-    /// Bound the objective on a common refinement of the supplied hydraulic partitions.
-    /// The bound applies to this finite discretization; the time allowance is for SCIP.
+    /// Bound the objective on the time steps of the case and compare a schedule.
+    /// The time allowance is for the bound alone.
     pub fn objective_bound(
         &self,
         schedule: &Schedule,
@@ -186,8 +177,8 @@ impl<'a> SchedulingProblem<'a> {
         self.problem.objective_bound(schedule, scope, time_limit)
     }
 
-    /// Use the global relaxation's discrete choices to attempt an improvement.
-    /// The bound and continuous dispatch share the time allowance.
+    /// Improve a feasible schedule with the search of `solve`. The bound and
+    /// dispatch share the time allowance.
     pub fn improve_with_bound(
         &self,
         schedule: &Schedule,

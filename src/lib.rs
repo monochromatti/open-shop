@@ -49,8 +49,8 @@ pub use river::wave::RiverWave;
 pub use schedule::refinement::{TimeAccuracy, TimeIntegrationError};
 pub use schedule::solution::{Controls, HeadGuess, Schedule, Validation};
 pub use schedule::{
-    BoundedOutcome, BoundedReport, BoundedTimings, InflowValues, SchedulingProblem, SearchEvent,
-    SearchStep, SolveReport, Trial,
+    BoundedOutcome, BoundedReport, InflowValues, SchedulingProblem, SearchEvent, SearchStep,
+    SolveReport, Trial,
 };
 
 use serde::{Deserialize, Serialize};

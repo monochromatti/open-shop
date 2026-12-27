@@ -81,8 +81,8 @@ impl Work {
 enum Answer {
     /// Income of a verified schedule.
     Income(f64),
-    /// A request is finished. `stop` if the rest of the search is unnecessary.
-    Done { stop: bool },
+    /// A request is finished.
+    Done,
 }
 
 /// Closes the queue if its thread panics, so that no one waits for its answer.
@@ -108,8 +108,6 @@ pub(super) struct Dispatcher {
     pub scale: f64,
     /// Best dispatched value in units of the master's objective.
     pub best: f64,
-    /// Whether a dispatch made the rest of the search unnecessary.
-    pub stopped: bool,
 }
 
 impl Dispatcher {
@@ -121,7 +119,7 @@ impl Dispatcher {
         dispatch: &'env Dispatch<'env>,
         laws: &'env Laws<'env>,
         columns: CommandColumns,
-        deadline: Deadline<'env>,
+        deadline: Deadline,
         known: Option<f64>,
         scale: f64,
     ) -> Self {
@@ -176,8 +174,7 @@ impl Dispatcher {
                             }
                         }
                     }
-                    let stop = deadline.stopped();
-                    if answer.send(Answer::Done { stop }).is_err() {
+                    if answer.send(Answer::Done).is_err() {
                         break;
                     }
                 }
@@ -190,7 +187,6 @@ impl Dispatcher {
             pending: 0,
             scale,
             best: known.map_or(f64::NEG_INFINITY, |v| v / scale),
-            stopped: false,
         }
     }
 
@@ -218,10 +214,7 @@ impl Dispatcher {
     fn receive(&mut self, answer: Answer) {
         match answer {
             Answer::Income(income) => self.best = self.best.max(income),
-            Answer::Done { stop } => {
-                self.pending -= 1;
-                self.stopped |= stop;
-            }
+            Answer::Done => self.pending -= 1,
         }
     }
 

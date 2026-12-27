@@ -59,8 +59,6 @@ use serde::{Deserialize, Serialize};
 /// request can discard the primal solution, including any gate decisions.
 pub(crate) enum Search<'a> {
     Cold,
-    /// Stop at the first verified plan, whatever the bound.
-    First,
     Improve(&'a Schedule, BoundScope),
     Bound(&'a Schedule, BoundScope),
     /// Optional second pass on the same case grid, with its existing upper bound.
@@ -74,7 +72,7 @@ impl Search<'_> {
     /// The verified objective to beat.
     pub(crate) fn value(&self) -> Option<f64> {
         match *self {
-            Search::Cold | Search::First => None,
+            Search::Cold => None,
             Search::Tighten(plan, _) | Search::Improve(plan, _) | Search::Bound(plan, _) => {
                 Some(plan.objective)
             }
@@ -107,26 +105,30 @@ pub enum BoundScope {
     ScheduleUnitCommitment,
 }
 
+/// An upper bound on the income of every schedule on the time steps of the case,
+/// compared with a verified one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObjectiveBound {
     pub scope: BoundScope,
-    /// Time steps of the model that was bounded, in hours.
-    pub hydraulic_grid: Vec<f64>,
-    pub transport_substeps: usize,
+    /// Income of the verified schedule on its own time steps.
     pub feasible_value: f64,
+    /// Income of the same controls on the time steps of the case, which the bound
+    /// concerns. It differs from `feasible_value` by the error of these steps.
+    /// None if the controls miss a limit there that finer steps resolve.
+    pub value_on_case_steps: Option<f64>,
     /// Numerical upper bound for the stated interval model.
     pub upper_bound: f64,
     /// Bound from the coupled nonlinear model, when the solver returned one.
     #[serde(default)]
     pub coupled_upper_bound: Option<f64>,
+    /// The bound less `value_on_case_steps`, or less `feasible_value` without
+    /// one. Zero if finer steps raise that above the bound.
     pub absolute_gap: f64,
-    /// Absolute gap divided by max(1, |feasible_value|).
+    /// Absolute gap divided by the size of that income, or by 1 if larger.
     pub relative_gap: f64,
 }
 
-/// The best verified schedule and a numerical upper bound. The bound can be for
-/// coarser time steps if time ran out before the steps of the schedule had one.
-/// See [`ObjectiveBound::covers`].
+/// The best verified schedule and a numerical upper bound.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BoundedSchedule {
     pub schedule: Schedule,
@@ -139,41 +141,39 @@ pub(crate) struct Relaxation {
 }
 
 impl ObjectiveBound {
-    /// Whether the bound was computed on the time steps of `schedule`.
-    pub fn covers(&self, schedule: &Schedule) -> bool {
-        self.hydraulic_grid == schedule.grid
-            && self.transport_substeps == schedule.transport_substeps
-    }
-
     /// Compare `schedule` with the bound of `model`. Replay accepts limits
     /// exceeded by `PHYSICAL`, so a verified income can pass the bound for
-    /// exact limits by `INCOME`. A larger excess means an invalid bound.
+    /// exact limits by `INCOME`. A larger excess on the same time steps means an
+    /// invalid bound.
     pub(crate) fn new(
         model: &crate::PreparedProblem,
         schedule: &Schedule,
         scope: BoundScope,
         relaxation: &Relaxation,
     ) -> Result<Self, Error> {
-        let feasible_value = schedule.objective;
+        let same_steps = model.reconstruct(&schedule.controls()?).ok();
+        let value_on_case_steps = same_steps
+            .filter(|s| s.validation.feasible)
+            .map(|s| s.objective);
         let accuracy = INCOME * (1e-3 * model.income_unit() + relaxation.upper_bound.abs());
-        let excess = feasible_value - relaxation.upper_bound;
-        if !excess.is_finite() || excess > accuracy {
+        if let Some(value) = value_on_case_steps
+            && (value - relaxation.upper_bound > accuracy || !relaxation.upper_bound.is_finite())
+        {
             return Err(Error::Numerical(format!(
-                "the numerical upper bound {} is below the reconstructed objective {feasible_value}",
+                "the numerical upper bound {} is below the reconstructed objective {value}",
                 relaxation.upper_bound
             )));
         }
-        let upper_bound = relaxation.upper_bound.max(feasible_value);
-        let absolute_gap = upper_bound - feasible_value;
+        let value = value_on_case_steps.unwrap_or(schedule.objective);
+        let upper_bound = relaxation.upper_bound.max(value);
         Ok(Self {
             scope,
-            hydraulic_grid: model.mesh.grid.to_vec(),
-            transport_substeps: model.routing.transport_substeps,
-            feasible_value,
+            feasible_value: schedule.objective,
+            value_on_case_steps,
             upper_bound,
             coupled_upper_bound: relaxation.coupled_upper_bound,
-            absolute_gap,
-            relative_gap: relative_gap(upper_bound, feasible_value),
+            absolute_gap: upper_bound - value,
+            relative_gap: relative_gap(upper_bound, value),
         })
     }
 }

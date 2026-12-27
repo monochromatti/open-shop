@@ -13,11 +13,11 @@
 
 use crate::optimization::bound::{Candidate, Relaxation, Search};
 use crate::{
-    Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, SolverStatus,
+    BoundScope, Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions,
+    SolverStatus,
     deadline::Deadline,
     optimization::start::{DiscreteControls, StartingPoint},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// A schedule from an ordinary solve with the steps that produced it.
@@ -76,9 +76,9 @@ impl Trial {
 
 /// Events recorded while solving.
 pub(super) struct Trace {
-    started: Instant,
-    events: Vec<SearchEvent>,
-    first_verified: Option<Duration>,
+    pub started: Instant,
+    pub events: Vec<SearchEvent>,
+    pub first_verified: Option<Duration>,
 }
 
 impl Trace {
@@ -106,16 +106,32 @@ impl Trace {
 /// The warm start finishes by this share of the allowance.
 const INITIALIZATION_SHARE: f64 = 0.5;
 
+/// Controls to start from, with their time partitions and transport substeps
+/// if these are known.
+pub(super) type Start<'s> = (&'s Controls, Option<(&'s ScheduleTime, usize)>);
+
+/// Result of a search: the best schedule, and an upper bound for the time steps
+/// of the case or the reason why there is none.
+pub(super) struct Found {
+    /// Verified, or a supplied start that failed the limits or the replay.
+    pub schedule: Option<Schedule>,
+    pub relaxation: Result<Relaxation, Error>,
+}
+
 impl PreparedProblem<'_> {
     pub(crate) fn solve_schedule(
         &self,
         options: &SolveOptions,
-        initial: Option<&Controls>,
-        initial_mesh: Option<(&ScheduleTime, usize)>,
+        start: Option<Start>,
     ) -> Result<SolveReport, Error> {
-        options.validate()?;
         let mut trace = Trace::new(Instant::now());
-        let schedule = self.search_schedule(options, initial, initial_mesh, &mut trace)?;
+        // A gap finer than the time steps can resolve is not sought.
+        let gap = options.time_accuracy.relative_objective;
+        let found = self.search_schedule(options, start, BoundScope::Case, gap, &mut trace)?;
+        let schedule = found.schedule.ok_or_else(|| match found.relaxation {
+            Err(error @ Error::Infeasible(_)) => error,
+            _ => Error::NoSolution("no plan passed the hydraulic equations and limits".into()),
+        })?;
         Ok(SolveReport {
             schedule,
             first_verified: trace.first_verified,
@@ -124,82 +140,74 @@ impl PreparedProblem<'_> {
         })
     }
 
-    fn search_schedule(
+    /// The one search behind every solve. Each plan is dispatched and verified
+    /// on the time steps it needs, and the bound uses those of the case.
+    pub(super) fn search_schedule(
         &self,
         options: &SolveOptions,
-        initial: Option<&Controls>,
-        initial_mesh: Option<(&ScheduleTime, usize)>,
+        start: Option<Start>,
+        scope: BoundScope,
+        max_relative_gap: f64,
         trace: &mut Trace,
-    ) -> Result<Schedule, Error> {
-        let started = trace.started;
-        let deadline = Deadline::after(started, options.time_limit);
-        let mut reference = self.warm_start(initial, initial_mesh, deadline)?;
-        // Verification and projected improvements share one allowance.
-        // Keep the second half for commitment and nonlinear dispatch.
-        let initialization_deadline =
-            Deadline::after(started, options.time_limit * INITIALIZATION_SHARE);
-        if let (Some(schedule), Some(controls)) = (reference.take(), initial) {
-            reference = Some(self.resolve_controls(
-                schedule,
-                controls,
-                &options.time_accuracy,
-                initialization_deadline,
-            )?);
-        }
-        if initial.is_some() {
+    ) -> Result<Found, Error> {
+        options.validate()?;
+        let deadline = Deadline::after(trace.started, options.time_limit);
+        let mut reference = None;
+        if let Some((controls, time)) = start {
+            // Keep the second half of the time for commitment and dispatch.
+            let half = Deadline::after(trace.started, options.time_limit * INITIALIZATION_SHARE);
+            reference = self
+                .warm_start(controls, time, deadline)?
+                .map(|s| self.resolve_controls(s, controls, &options.time_accuracy, half))
+                .transpose()?;
             trace.record(SearchStep::WarmStart(reference.as_ref().map(Trial::of)));
         }
-        let mut best = if reference.as_ref().is_some_and(|s| s.validation.feasible) {
-            reference.take()
-        } else {
-            None
-        };
-
-        let search = best.as_ref().map_or(Search::Cold, |plan| {
-            Search::Improve(plan, crate::BoundScope::Case)
-        });
-        let (relaxation, found) = self.search_plans_adaptively(search, options, trace, deadline);
-        let failure = relaxation.err();
-        if failure.as_ref().is_some_and(|e| !e.failed_attempt()) {
-            return Err(failure.unwrap());
-        }
+        let mut best = reference.take_if(|s| s.validation.feasible);
+        let search = best
+            .as_ref()
+            .map_or(Search::Cold, |plan| Search::Improve(plan, scope));
+        let (relaxation, found) =
+            self.search_plans(search, options, max_relative_gap, trace, deadline);
         if let Some(plan) = found
             && best.as_ref().is_none_or(|b| plan.objective > b.objective)
         {
             best = Some(plan);
         }
-        // With every decision prescribed there is nothing to search. Dispatch
-        // solves the equations directly, whatever the relaxation concluded.
-        if best.is_none()
+        if relaxation.as_ref().is_err_and(|e| !e.failed_attempt()) {
+            return Err(relaxation.err().unwrap());
+        }
+        let schedule = if best.is_none()
             && let Some(controls) = self.prescribed_controls()
             && deadline.remaining() > 0.
         {
+            // With every decision prescribed there is nothing to search. Dispatch
+            // solves the equations directly, whatever the relaxation concluded.
             let mut budget = options.clone();
             budget.time_limit = deadline.remaining();
             let result = self.dispatch(controls, None, &budget, deadline);
             trace.record(SearchStep::Dispatch(result.as_ref().ok().map(Trial::of)));
-            return result;
-        }
-        let result = best.or(reference).ok_or_else(|| match failure {
-            Some(error @ Error::Infeasible(_)) => error,
-            _ => Error::NoSolution("no plan passed the hydraulic equations and limits".into()),
-        })?;
-        // The search values plans only as accurately as it needs to compare them.
-        self.refine_final(result, options, trace, deadline)
+            Some(result?)
+        } else {
+            // The search values plans only as accurately as it needs to compare them.
+            best.or(reference)
+                .map(|plan| self.refine_final(plan, options, trace, deadline))
+                .transpose()?
+        };
+        Ok(Found {
+            schedule,
+            relaxation,
+        })
     }
 
     /// Reconstruct saved controls, on their own time partitions when given.
     /// Forecast and operating changes can invalidate a warm start.
-    fn warm_start(
+    pub(super) fn warm_start(
         &self,
-        initial: Option<&Controls>,
-        initial_mesh: Option<(&ScheduleTime, usize)>,
+        controls: &Controls,
+        time: Option<(&ScheduleTime, usize)>,
         deadline: Deadline,
     ) -> Result<Option<Schedule>, Error> {
-        let Some(controls) = initial else {
-            return Ok(None);
-        };
-        if let Some((grid, transport_substeps)) = initial_mesh {
+        if let Some((grid, transport_substeps)) = time {
             return match self
                 .on_time_before(grid, transport_substeps, deadline)
                 .and_then(|problem| problem.reconstruct_before(controls, deadline))
@@ -229,24 +237,20 @@ impl PreparedProblem<'_> {
     }
 
     /// Search the plans of the case, each dispatched on its own adaptive time
-    /// steps. Returns the best verified schedule. A gap finer than the time
-    /// steps can resolve is not sought.
-    pub(super) fn search_plans_adaptively(
+    /// steps. Returns the best verified schedule.
+    fn search_plans(
         &self,
         search: Search<'_>,
         options: &SolveOptions,
+        max_relative_gap: f64,
         trace: &mut Trace,
         deadline: Deadline,
     ) -> (Result<Relaxation, Error>, Option<Schedule>) {
-        // Once a first plan is verified, every other dispatch may stop.
-        let first = matches!(search, Search::First);
-        let found = AtomicBool::new(false);
-        let dispatching = deadline.or(&found);
         // The search values plans here, on other threads.
         let shared = std::sync::Mutex::new((trace, None::<Schedule>));
         let dispatch = |candidate: &Candidate| -> Option<f64> {
             let mut budget = options.clone();
-            budget.time_limit = dispatching.remaining();
+            budget.time_limit = deadline.remaining();
             if budget.time_limit <= 0.01 {
                 return None;
             }
@@ -255,7 +259,6 @@ impl PreparedProblem<'_> {
                 let trial = Trial::of(plan);
                 let (trace, best) = &mut *shared.lock().unwrap();
                 if trial.verified {
-                    found.fetch_or(first, Ordering::Relaxed);
                     value = Some(value.map_or(plan.objective, |v| v.max(plan.objective)));
                     if best.as_ref().is_none_or(|s| plan.objective >= s.objective) {
                         *best = Some(plan.clone());
@@ -267,7 +270,7 @@ impl PreparedProblem<'_> {
                 &candidate.controls,
                 Some(&candidate.plan),
                 &budget,
-                dispatching,
+                deadline,
                 &mut consider,
             );
             if let Ok(plan) = result {
@@ -275,12 +278,7 @@ impl PreparedProblem<'_> {
             }
             value
         };
-        let relaxation = self.solve_relaxation(
-            search,
-            dispatching,
-            options.time_accuracy.relative_objective,
-            &dispatch,
-        );
+        let relaxation = self.solve_relaxation(search, deadline, max_relative_gap, &dispatch);
         (relaxation, shared.into_inner().unwrap().1)
     }
 

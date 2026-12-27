@@ -30,16 +30,25 @@ times it prints do not add up to `elapsed`.
 Results with the inputs that the repository now generates. The gap is that of
 `check_gap` with a target of 0.1%.
 
+| Case | Allowance (s) | Income | Gap | First schedule (s) | Elapsed (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tokke–Vinje, 15 April 2020, 7 days | 60 | 92,095 | 7.1% | 8 | 61 |
+| Tokke–Vinje, 15 April 2021, 7 days | 60 | 1,692,650 | 3.6% | 18 | 64 |
+| Tokke–Vinje, 10 October 2022, 7 days | 60 | 30,077,285 | 0.42% | 20 | 66 |
+| Tokke–Vinje, 5 June 2023, 7 days | 60 | 33,343,937 | 0.078% | 14 | 64 |
+| Tokke–Vinje, 15 March 2024, 7 days | 60 | 1,607,191 | 11% | 21 | 61 |
+| Tokke–Vinje, 1 September 2024, 7 days | 60 | 5,774,974 | 0.5% | 20 | 65 |
+| Tokke–Vinje, 15 April 2021, 14 days | 120 | 3,418,565 | 6.9% | 39 | 126 |
+| Tokke–Vinje, 22 November 2021, 14 days | 120 | 16,294,919 | 2.9% | 58 | 144 |
+| Tokke–Vinje, 10 October 2022, 14 days | 120 | 47,810,207 | 0.43% | 47 | 131 |
+| Tokke–Vinje, 5 June 2023, 14 days | 120 | 65,848,825 | 0.25% | 41 | 132 |
+| Tokke–Vinje, 15 March 2024, 14 days | 120 | 3,387,304 | 11% | 57 | 136 |
+| Tokke–Vinje, 1 September 2024, 14 days | 120 | 12,685,618 | 0.57% | 40 | 140 |
+
+The synthetic cases are from an earlier version:
+
 | Case | Allowance (s) | Income | Gap | First schedule (s) |
 | --- | ---: | ---: | ---: | ---: |
-| Tokke–Vinje, 1 September 2024, 7 days | 45 | 5,771,264 | 0.52% | 14.7 |
-| The same, 14 days | 90 | 12,668,474 | 0.74% | 29.1 |
-| Tokke–Vinje, 15 January 2024, 2 days | 45 | 1,094,267 | 3.6% | 4.2 |
-| The same, 7 days | 150 | 4,071,550 | 3.6% | 30.3 |
-| Tokke–Vinje, 15 March 2024, 7 days | 150 | 1,613,330 | 9.3% | 14.7 |
-| Tokke–Vinje, 15 April 2020, 7 days | 150 | 92,692 | 6.0% | 7.1 |
-| Tokke–Vinje, 15 April 2021, 7 days | 45 | 1,625,979 | 7.4% | 14.7 |
-| Tokke–Vinje, 15 May 2022, 7 days | 45 | 29,303,802 | 0.7% | 13.2 |
 | `fixed`, 7 days | 15 | 494,524 | 0.79% | 0.8 |
 | `distributed`, 7 days | 15 | 493,731 | 0.95% | 1.4 |
 | `joined-lakes`, 7 days | 15 | 462,267 | 0.11% | 0.3 |
@@ -49,13 +58,16 @@ Results with the inputs that the repository now generates. The gap is that of
 | `small-forebay`, 7 days | 15 | 435,542 | 4.24% | 0.5 |
 | `small-forebay-distributed`, 7 days | 15 | 447,428 | 6.67% | 4.1 |
 
-Times and gaps vary between runs: one bound step can finish just before or
-after the time limit. The September week also ended at 2.0%.
+The gap is that of the time steps of the case, and six of the twelve schedules
+miss a limit on them, so there it contains the error of the time steps. The time
+limit is overrun by up to 24 seconds, since a linear program cannot be interrupted.
 
-The winter weeks vary most. A plan that needs finer time steps starts the search
-again, and income then jumps. In April 2020 this comes after about 100 seconds:
-income is 82,816 before and 92,692 after. Compare versions of the solver over
-several time limits, one run at a time.
+Runs vary. Income differed by 1.7% between two runs of April 2020 for seven days, and
+by 1.5% between two of April 2021 for fourteen: the threads finish in another order,
+and another plan is found. Before, a plan on finer time steps
+started the search again on these steps for the whole watercourse. On fourteen
+days its linear programs grew tenfold, and October 2022 and November 2021 got no
+answer within 210 seconds.
 
 The first linear program bounds the flow of a passage by a few planes. It counted
 on up to 140 m³/s from Totak to Våmarvatn in January, where the tunnel
@@ -127,6 +139,12 @@ m³ of uphill flow remain, because the levels can range over several metres and
 the lines above the flow law are loose over such a range. Narrower ranges of
 volume, from the rule that a tunnel cannot lift a lake above its supplier,
 changed no bound and were not kept.
+
+A pipe that ends at turbines returns no water. We tried to narrow each tunnel
+flow to what its junctions can balance (commit 58ee196, not merged). That lowered the bounds of the
+March 2024, April 2020 and April 2021 weeks by 0.2 to 0.3%, at no cost in time.
+Their income changed by -0.4%, -0.5 to -1.0% and -0.1%. Small changes of the
+linear programs lead to other on/off plans, whose incomes differ by this much.
 
 The tree search does nothing on the week-long cases. For April 2020 its first
 linear program, with 47,000 columns and 138,000 rows, took 184 seconds and
@@ -330,6 +348,8 @@ about ten seconds.
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |
 | Keep every processor busy with new plans near the latest linear program | Up to 11% less income in the April 2020 week and 5% or more in two days of March 2024. The processors also solve these programs, and more plans leave less time for each |
 | Remember the dispatched plans when the search starts again on finer steps | The best plan of a small watercourse in 11 instead of 10 of 14 runs, which is within the variation between runs |
+| Bound over time how far a tunnel can lift a lake above its supplier | The bound of the March 2024 week fell by 0.4%, those of four other cases by 0.07% at most. Most linear programs took up to twice as long |
+| Narrow the volumes again with the prices of the final linear program, as if the best income were known from the start | The bound of the March 2024 week fell by 0.4%, and by 0.03% more the next time |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
 Dispatch once restarted from the lowest discharge when it could not reach the
