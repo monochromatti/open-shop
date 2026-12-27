@@ -36,3 +36,35 @@ impl Deadline {
         }
     }
 }
+
+/// Work of similar pieces that cannot be interrupted, such as linear programs.
+/// A piece that would end after the time limit is not worth starting.
+pub(crate) struct Pace {
+    deadline: Deadline,
+    started: Instant,
+    /// Duration of the longest piece so far, in seconds.
+    longest: f64,
+}
+
+impl Pace {
+    pub fn new(deadline: Deadline) -> Self {
+        Self {
+            deadline,
+            started: Instant::now(),
+            longest: 0.,
+        }
+    }
+
+    /// End the present piece. Whether another one as long as the longest so far
+    /// fits in the time left.
+    pub fn allows_another(&mut self) -> bool {
+        self.longest = self.longest.max(self.started.elapsed().as_secs_f64());
+        self.resume();
+        self.deadline.remaining() > self.longest
+    }
+
+    /// Leave out the time since the last piece, spent on other work.
+    pub fn resume(&mut self) {
+        self.started = Instant::now();
+    }
+}

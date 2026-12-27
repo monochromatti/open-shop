@@ -8,8 +8,13 @@ use super::{
     master::{Candidate, CommandColumns},
     program::Program,
 };
-use crate::{Controls, Error, deadline::Deadline, optimization::start::DiscreteControls};
+use crate::{
+    Controls, Error,
+    deadline::{Deadline, Pace},
+    optimization::start::DiscreteControls,
+};
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
@@ -155,7 +160,9 @@ impl Dispatcher {
                                 program.exclude(columns.another_plan(plan));
                             }
                             // A complete plan from the tree takes precedence.
-                            let abandon = || work.plan_waits() || deadline.check().is_err();
+                            let pace = RefCell::new(Pace::new(deadline));
+                            let abandon =
+                                || !pace.borrow_mut().allows_another() || work.plan_waits();
                             let near = |laws| {
                                 let (program, point) = (program.clone(), point.clone());
                                 Completion::near(program, point, &columns, laws, abandon)
@@ -168,6 +175,7 @@ impl Dispatcher {
                                 // better plan.
                                 if !found.load(Ordering::Relaxed) {
                                     value(plan.candidate(&columns));
+                                    pace.borrow_mut().resume();
                                 }
                                 plan.improve(abandon);
                                 value(plan.candidate(&columns));
