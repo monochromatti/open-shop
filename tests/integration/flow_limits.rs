@@ -342,6 +342,127 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     assert!((a.values[0] - b.values[0]).abs() < 1e-6 && (a.cost - b.cost).abs() < 1e-3);
 }
 
+/// `limited_case` without its limits.
+fn free_case() -> ScheduleCase {
+    let mut c = limited_case();
+    c.limits.clear();
+    c
+}
+
+/// `limited_case` with limits of every form that never apply.
+fn paused_case() -> ScheduleCase {
+    let mut paused = limited_case();
+    for limit in &mut paused.limits {
+        for (side, infinity) in [
+            (&mut limit.min, f64::NEG_INFINITY),
+            (&mut limit.max, f64::INFINITY),
+        ] {
+            if let Some(side) = side {
+                side.value = Series::steps(vec![0., 1.], vec![infinity; 2]);
+            }
+        }
+    }
+    paused
+}
+
+#[test]
+fn json_writes_a_pause_as_null() {
+    let limits = paused_case().limits;
+    let text = serde_json::to_string(&limits).unwrap();
+    assert!(text.contains("null"));
+    assert_eq!(serde_json::from_str::<Vec<Limit>>(&text).unwrap(), limits);
+}
+
+#[test]
+fn limits_that_pause_all_the_time_leave_the_schedule_free() {
+    let (a, b) = (solve(&free_case()), solve(&paused_case()));
+    assert!((a.objective - b.objective).abs() < 1e-3 * a.objective.abs());
+    assert!(b.limits.iter().all(|l| l.cost == 0.));
+}
+
+#[test]
+fn a_pause_lifts_a_limit_from_its_time_on_and_from_the_window_that_holds_it() {
+    let mut c = free_case();
+    let through = serde_json::json!({ "flow": { "through": ["Unit", "Bypass"] } });
+    crate::set_limits(
+        &mut c,
+        serde_json::from_value(serde_json::json!([
+            { "name": "First", "quantity": through,
+              "max": { "times": [0., 1.], "values": [6., null] } },
+            { "name": "Period", "quantity": through, "window": { "periods": [0., 3.] },
+              "max": { "value": { "times": [0., 1.], "values": [0., null] }, "price": 9. } }
+        ]))
+        .unwrap(),
+    );
+    let s = solve(&c);
+    let total = |t: usize| s.unit_flow[0][t] + s.tunnel_flow[0][t];
+    assert!(total(0) <= 6. + 1e-5);
+    assert!(total(1) > 6.5);
+    assert_eq!(s.limits[1].cost, 0.);
+}
+
+#[test]
+fn infinity_has_one_direction_and_prices_have_no_pause() {
+    let mut c = free_case();
+    crate::set_limits(&mut c, vec![gauge().min(f64::INFINITY)]);
+    assert!(SchedulingProblem::new(&c).is_err());
+    c.limits.clear();
+    assert!(SchedulingProblem::new(&c).is_ok());
+    c.prices = serde_json::from_str(r#"{ "times": [0, 1], "values": [50, null] }"#).unwrap();
+    assert!(SchedulingProblem::new(&c).is_err());
+}
+
+#[test]
+fn a_pause_lifts_a_level_range_from_its_whole_period() {
+    let earned = |max: Series| {
+        let mut c = case();
+        c.system.reservoirs[0].level = StorageCurve::Polynomial {
+            reference_volume: 5e5,
+            elevation: 100.,
+            slope: 1e-5,
+            curvature: 0.,
+        };
+        let range = Limit::new("Range", Quantity::level("Lake"))
+            .measure(Measure::Range)
+            .between(0., 3.)
+            .max(LimitValue::from(max));
+        crate::set_limits(&mut c, vec![range]);
+        solve(&c).objective
+    };
+    let (free, held) = (earned(1e3.into()), earned(0.9.into()));
+    assert!(held < free - 1.);
+    for values in [[0.9, f64::INFINITY], [f64::INFINITY, 0.9]] {
+        let paused = earned(Series::steps(vec![0., 1.], values.to_vec()));
+        assert!((paused - free).abs() < 1e-3 * free.abs());
+    }
+}
+
+#[test]
+fn a_horizon_can_follow_the_end_of_another() {
+    let c = case();
+    let problem = SchedulingProblem::new(&c).unwrap();
+    let day = solve(&c);
+    let end = *c.grid.last().unwrap();
+    assert!(problem.restart_case(&day, end).is_err());
+    let mut next = problem.carry_out(&day, end).unwrap();
+    assert_eq!(next.grid, [end]);
+    let lake = &next.system.reservoirs[0];
+    assert_eq!(lake.initial_storage, *day.storage[0].last().unwrap());
+    let flow = &next.system.units[0].history.flow;
+    assert_eq!(flow.times.last(), Some(&end));
+    next.grid = c.grid.iter().map(|t| t + end).collect();
+    next.prices = Series::on_grid(&next.grid, vec![50.; next.grid.len() - 1]);
+    assert!(solve(&next).validation.feasible);
+}
+
+#[test]
+fn json_leaves_out_a_side_that_never_limits() {
+    let limit = gauge().min(3.).max(LimitValue::priced(f64::INFINITY, 5.));
+    let text = serde_json::to_string(&limit).unwrap();
+    let read: Limit = serde_json::from_str(&text).unwrap();
+    assert_eq!((read.min, read.max), (limit.min, None));
+}
+
 /// A bound that a feasible plan exceeds is an error of `bounded_report`.
 fn best(c: &ScheduleCase) -> f64 {
     let options = SolveOptions {

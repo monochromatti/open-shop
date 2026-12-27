@@ -42,7 +42,8 @@ impl<'a> SchedulingProblem<'a> {
         })
     }
 
-    pub(crate) fn from_owned(case: ScheduleCase) -> Result<Self, Error> {
+    /// Like `new`, but the problem owns its case.
+    pub fn from_owned(case: ScheduleCase) -> Result<Self, Error> {
         Ok(Self {
             problem: PreparedProblem::prepare(Cow::Owned(case))?,
             plan: None,
@@ -204,8 +205,15 @@ impl<'a> SchedulingProblem<'a> {
 
     /// Continue at an interior operating boundary, preserving executed controls
     /// as physical history. Time remains absolute.
-    /// Arrival averaging windows and priced targets may not straddle the boundary.
     pub fn restart_case(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
         self.problem.restart_case(schedule, time)
+    }
+
+    /// The case whose histories hold what the schedule does until `time`. As
+    /// [`Self::restart_case`], but `time` may also be the end of the horizon,
+    /// where the grid of the result has a single time and another horizon can
+    /// follow.
+    pub fn carry_out(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
+        self.problem.carry_out(schedule, time)
     }
 }

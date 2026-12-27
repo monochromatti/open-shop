@@ -60,8 +60,12 @@ impl LevelEquations {
                 for w in times.windows(2) {
                     let invalid =
                         |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
+                    // An infinite value lifts the limit from the whole period.
+                    let paused = limit.input.max.as_ref().is_some_and(|side| {
+                        side.value.range(w[0], w[1].min(end)).max == f64::INFINITY
+                    });
                     let max_change = limit.bounds(w[0]).max;
-                    if w[0] >= end || w[1] <= start || max_change == f64::INFINITY {
+                    if w[0] >= end || w[1] <= start || paused || max_change == f64::INFINITY {
                         continue;
                     }
                     for time in [w[0], w[1]] {

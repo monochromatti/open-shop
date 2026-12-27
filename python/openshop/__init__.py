@@ -1,0 +1,162 @@
+"""Hydropower scheduling on connected watercourses.
+
+A watercourse is a class of what is built. A case says what is observed, expected and
+limited in some hours, and is solved:
+
+```python
+import openshop as op
+
+
+class Valley(op.Watercourse):
+    lake = op.Reservoir(storage=(1e6, 4e6), level={1e6: 60.0, 4e6: 120.0})
+    sea = op.Boundary(level=20.0)
+    g1 = op.Turbine(flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9)
+    station = op.Plant(lake, sea, [g1])
+
+
+v = Valley()
+schedule = (
+    v.case(start, end, every="1h")
+    .observe({v.lake.level: 101.3})
+    .expect({v.price: prices, v.lake.inflow: 6.0, v.lake.water_value: 0.009})
+    .limit(ramp=v.station.power.rate().abs() <= 12)
+    .solve()
+)
+schedule.select(v.price, v.station.power, v.lake.level)
+```
+
+Units: m³, m³/s, m, MW, hours, and one currency.
+"""
+
+from . import quantities
+from ._clock import Duration, Time
+from ._errors import (
+    GapNotReachedError,
+    InfeasibleError,
+    InputError,
+    NoSolutionError,
+    NumericalError,
+    OpenShopError,
+    TimeLimitError,
+)
+from ._limits import (
+    ConditionalLimit,
+    Limit,
+    OperatingLimit,
+    PriceableLimit,
+    Rule,
+    at_most_one,
+    wait_after_closing,
+)
+from ._past import Past
+from .case import Accuracy, Case, Decision, Expectable
+from .components import (
+    Boundary,
+    Component,
+    Junction,
+    Machine,
+    Plant,
+    Pump,
+    Reserve,
+    Reservoir,
+    River,
+    RiverJunction,
+    Tunnel,
+    Turbine,
+)
+from .expected import Column, Data, Expected, Values
+from .hydraulics import (
+    Channel,
+    Curve,
+    Delay,
+    Gate,
+    Hill,
+    Loss,
+    Orifice,
+    Passage,
+    Polynomial,
+    PumpCurve,
+    Quadratic,
+    Rating,
+    Reach,
+    Section,
+    Sill,
+    Spread,
+    Strickler,
+)
+from .quantities import TerminalValue, by_price, last_week, minimum, sum
+from .schedule import Bound, Income, Outcome, Readable, Schedule, Violation
+from .tables import Series, Table
+from .watercourse import Watercourse
+
+__all__ = [
+    "Accuracy",
+    "Bound",
+    "Boundary",
+    "Case",
+    "Channel",
+    "Column",
+    "Component",
+    "ConditionalLimit",
+    "Curve",
+    "Data",
+    "Decision",
+    "Delay",
+    "Duration",
+    "Expectable",
+    "Expected",
+    "GapNotReachedError",
+    "Gate",
+    "Hill",
+    "Income",
+    "InfeasibleError",
+    "InputError",
+    "Junction",
+    "Limit",
+    "Loss",
+    "Machine",
+    "NoSolutionError",
+    "NumericalError",
+    "OpenShopError",
+    "OperatingLimit",
+    "Orifice",
+    "Outcome",
+    "Passage",
+    "Past",
+    "Plant",
+    "Polynomial",
+    "PriceableLimit",
+    "Pump",
+    "PumpCurve",
+    "Quadratic",
+    "Rating",
+    "Reach",
+    "Readable",
+    "Reserve",
+    "Reservoir",
+    "River",
+    "RiverJunction",
+    "Rule",
+    "Schedule",
+    "Section",
+    "Series",
+    "Sill",
+    "Spread",
+    "Strickler",
+    "Table",
+    "TerminalValue",
+    "Time",
+    "TimeLimitError",
+    "Tunnel",
+    "Turbine",
+    "Values",
+    "Violation",
+    "Watercourse",
+    "at_most_one",
+    "by_price",
+    "last_week",
+    "minimum",
+    "quantities",
+    "sum",
+    "wait_after_closing",
+]

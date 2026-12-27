@@ -16,24 +16,23 @@ impl PreparedProblem<'_> {
     /// part counts through the histories. Periods that have ended are dropped.
     /// The new objective measures changes in water value from the restart state.
     pub fn restart_case(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
-        let next = self.remaining_case(schedule, time)?;
+        let next = self.carry_out(schedule, time)?;
         PreparedProblem::new(&next)?;
         Ok(next)
     }
 
-    pub(crate) fn remaining_case(
-        &self,
-        schedule: &Schedule,
-        time: f64,
-    ) -> Result<ScheduleCase, Error> {
+    /// The case whose histories hold what the schedule does until `time`, an
+    /// operating boundary after the start. At the end of the horizon nothing
+    /// remains to be planned, and the grid has a single time.
+    pub(crate) fn carry_out(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
         let original = self.case();
         let edge = original
             .grid
             .iter()
             .position(|&x| x == time)
-            .filter(|&i| i > 0 && i < original.intervals())
+            .filter(|&i| i > 0)
             .ok_or_else(|| {
-                Error::Input("restart time must be an interior operating boundary".into())
+                Error::Input("restart time must be an operating boundary after the start".into())
             })?;
         if schedule.operating_grid != original.grid {
             return Err(Error::Input(

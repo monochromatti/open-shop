@@ -132,7 +132,7 @@ impl SchedulingProblem<'_> {
                 "advancing requires a verified schedule".into(),
             ));
         };
-        let case = self.problem.remaining_case(schedule, time)?;
+        let case = self.problem.carry_out(schedule, time)?;
         let edge = self.case().grid.len() - case.grid.len();
         let mut next = Self::from_owned(case)?;
         if let Some(mut start) = self.plan.take() {
@@ -141,6 +141,19 @@ impl SchedulingProblem<'_> {
         }
         *self = next;
         Ok(())
+    }
+
+    /// Start the next solve from these controls. If they cannot be simulated
+    /// with the current inputs, the search begins without them.
+    pub fn start_from(&mut self, controls: Controls) {
+        let problem = &self.problem;
+        self.schedule = None;
+        self.plan = Some(Plan {
+            controls,
+            time: problem.layout.schedule_time(&problem.data.topology),
+            transport_substeps: problem.routing.transport_substeps,
+            verified_with: None,
+        });
     }
 
     /// Import a plan by independently reconstructing and replaying its controls.

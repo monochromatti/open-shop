@@ -17,7 +17,7 @@
 //! Every other limit becomes linear equations in `limit_equations`.
 use super::series::Series;
 use crate::{Bounds, Error, History, ScheduleCase};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 
 /// What is limited. Objects are given by name.
@@ -149,7 +149,10 @@ pub enum When {
 pub struct LimitValue {
     /// In the unit of the quantity, or per hour for a rate. The limit begins
     /// at the first time of a course. If the value changes within a window,
-    /// its mean counts, or for a range the value at the beginning.
+    /// its mean counts, or for a range the value at the beginning. Where the
+    /// value is infinite, −∞ for a minimum and ∞ for a maximum, nothing is
+    /// limited, nor in any window that includes such a time. JSON writes it as
+    /// `null`.
     pub value: Series,
     /// Currency per m³ of flow, MWh of power, m³ of storage or m of level that
     /// lies outside the limit. For a change, per unit of the quantity. Without
@@ -233,6 +236,28 @@ impl LimitValue {
     }
 }
 
+/// A minimum from JSON, in which `null` says that nothing is limited.
+fn minimum<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LimitValue>, D::Error> {
+    Ok(Option::deserialize(d)?.map(|side| unlimited(side, f64::NEG_INFINITY)))
+}
+fn maximum<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LimitValue>, D::Error> {
+    Ok(Option::deserialize(d)?.map(|side| unlimited(side, f64::INFINITY)))
+}
+fn unlimited(mut side: LimitValue, infinity: f64) -> LimitValue {
+    if let Series::Steps { values, .. } = &mut side.value {
+        for value in values.iter_mut().filter(|v| v.is_nan()) {
+            *value = infinity;
+        }
+    }
+    side
+}
+
+/// A side that JSON leaves out: none, or one that is always infinite.
+fn limits_nothing(side: &Option<LimitValue>) -> bool {
+    side.as_ref()
+        .is_none_or(|side| matches!(side.value, Series::Constant(value) if value.is_infinite()))
+}
+
 /// Bounds on a measure of a quantity in windows of time. A limit without
 /// bounds only reports what it observes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -248,9 +273,17 @@ pub struct Limit {
     pub window: Option<Window>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<When>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "minimum",
+        skip_serializing_if = "limits_nothing"
+    )]
     pub min: Option<LimitValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "maximum",
+        skip_serializing_if = "limits_nothing"
+    )]
     pub max: Option<LimitValue>,
     /// Flow before the start, m³/s, for windows that begin earlier. It is
     /// needed for tunnels and arrivals. Units, plants and rivers have histories
@@ -508,10 +541,10 @@ impl<'a> Narrowing<'a> {
     /// Change that rate limits permit from `a` to `b`.
     pub fn change(&self, a: f64, b: f64) -> ChangeLimit {
         self.0.iter().fold(ChangeLimit::default(), |change, l| {
-            let [down, up] = l
-                .input
-                .sides()
-                .map(|s| s.and_then(|s| s.value.integral(a, b)));
+            let [down, up] = l.input.sides().map(|s| {
+                s.and_then(|s| s.value.integral(a, b))
+                    .filter(|v| v.is_finite())
+            });
             ChangeLimit {
                 up: least(change.up, up),
                 down: least(change.down, down.map(|v| -v)),
@@ -706,8 +739,15 @@ fn validate_values(case: &ScheduleCase, limit: &Limit) -> Result<(), String> {
             .validate("values", &case.grid)
             .map_err(|e| e.to_string())
     };
-    for side in limit.sides().into_iter().flatten() {
-        check(&side.value)?;
+    for (side, infinity) in [(&limit.min, f64::NEG_INFINITY), (&limit.max, f64::INFINITY)] {
+        let Some(side) = side else { continue };
+        let mut values = side.value.values().iter();
+        if !values.all(|v| v.is_finite() || *v == infinity) {
+            return Err("a limit must be finite, or −∞ below and ∞ above".into());
+        }
+        side.value
+            .validate_times("values", &case.grid)
+            .map_err(|e| e.to_string())?;
         if let Some(price) = &side.price {
             check(price)?;
             if price.values().iter().any(|p| *p <= 0.) {

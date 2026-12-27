@@ -9,3 +9,5 @@ __pycache__/
 
 /target/
 /.venv/
+/python/.venv/
+/python/openshop/_native*.so

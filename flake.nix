@@ -49,7 +49,10 @@
         packages = [ pkgs.git (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
       };
       default = pkgs.mkShell (r.native // {
-        packages = [ r.toolchain r.pkgs.cargo-nextest ];
+        packages = [ r.toolchain pkgs.cargo-nextest pkgs.python3 pkgs.uv ];
+        # The Python package runs against the interpreter of this shell.
+        UV_PYTHON = "${pkgs.python3}/bin/python3";
+        UV_PYTHON_DOWNLOADS = "never";
         RAYON_NUM_THREADS = "1";
         OMP_NUM_THREADS = "1";
         OPENBLAS_NUM_THREADS = "1";

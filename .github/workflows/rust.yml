@@ -2,7 +2,7 @@ name: Rust
 on:
   push:
     branches: [main]
-    paths: &paths ['Cargo.*', 'build.rs', 'rust-toolchain.toml', 'flake.*', 'src/**', 'tests/**', 'examples/**', '.github/workflows/rust.yml']
+    paths: &paths ['Cargo.*', 'build.rs', 'rust-toolchain.toml', 'flake.*', 'src/**', 'tests/**', 'examples/**', 'python/**', '.github/workflows/rust.yml']
   pull_request:
     paths: *paths
   workflow_dispatch:
@@ -18,7 +18,7 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: cachix/install-nix-action@v32.0.0
@@ -49,6 +49,17 @@ jobs:
         run: nix develop -c cargo run -p openshop --example reservoir
       - name: Connected watercourse
         run: nix develop -c cargo run -p openshop --example schedule -- examples/data/cascade.json 10 > "$RUNNER_TEMP/schedule.json"
+      - name: Python package
+        run: |
+          nix develop -c sh -euc '
+            cd python
+            uv sync --locked
+            . .venv/bin/activate
+            maturin develop
+            ruff format --check
+            ruff check
+            ty check
+            pytest -q'
       - name: Keep only dependencies in the cache
         if: steps.cargo.outputs.cache-hit != 'true'
-        run: nix develop -c cargo clean -p openshop
+        run: nix develop -c cargo clean -p openshop -p openshop-python

@@ -259,6 +259,45 @@ impl Controls {
         Ok(controls)
     }
 
+    /// The same decisions for the objects and intervals of another case, whose
+    /// clock is `shift` hours behind. After the last interval of `from`, its
+    /// decisions are held. Reserve offers and the head guess are left out.
+    pub fn for_case(
+        &self,
+        from: &ScheduleCase,
+        to: &ScheduleCase,
+        shift: f64,
+    ) -> Result<Self, Error> {
+        let columns: Vec<usize> = (to.grid[..to.intervals()].iter())
+            .map(|t| {
+                let k = from.grid.partition_point(|e| e + shift <= *t);
+                k.saturating_sub(1).min(from.intervals() - 1)
+            })
+            .collect();
+        let (a, b) = (&from.system, &to.system);
+        macro_rules! rows {
+            ($field:ident, $objects:ident) => {
+                (b.$objects.iter())
+                    .map(|object| {
+                        let row = a.$objects.iter().position(|x| x.name == object.name);
+                        let row = row.ok_or_else(|| {
+                            Error::Input(format!("the starting schedule has no {}", object.name))
+                        })?;
+                        Ok(columns.iter().map(|&k| self.$field[row][k]).collect())
+                    })
+                    .collect::<Result<_, Error>>()?
+            };
+        }
+        Ok(Self {
+            head_guess: None,
+            reserve_capacity: None,
+            commitment: rows!(commitment, units),
+            unit_flow: rows!(unit_flow, units),
+            river_withdrawal: rows!(river_withdrawal, rivers),
+            tunnel_opening: rows!(tunnel_opening, tunnels),
+        })
+    }
+
     pub(crate) fn validate(&self, p: &PreparedProblem<'_>) -> Result<(), Error> {
         let s = &p.case().system;
         let nt = p.case().intervals();
