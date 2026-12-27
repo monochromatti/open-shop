@@ -255,12 +255,13 @@ pub(crate) fn observe(
                 }
                 _ => None,
             };
-            let mut before = previous.map(|p| {
+            // Without a value of the added flow before the start, the first change is unknown.
+            let mut before = previous.and_then(|p| {
                 let inflow = match &limit.quantity {
-                    Quantity::Flow { inflow, .. } if !own => inflow.before(start).unwrap_or(0.),
+                    Quantity::Flow { inflow, .. } if !own => inflow.before(start)?,
                     _ => 0.,
                 };
-                (p.mean + inflow, start - p.hours / 2.)
+                Some((p.mean + inflow, start - p.hours / 2.))
             });
             let mut values = Vec::new();
             windows.retain(|&[a, b]| {
