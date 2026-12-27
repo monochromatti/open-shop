@@ -204,7 +204,7 @@ schedule, as `schedule.limits` does, for any measure and window within the horiz
 the storage in each interval, a rolling mean of one unit or the level of a boundary.
 Flow, power and head are means over a window, and storage, level and the controls
 their values at its beginning. The first change of a flow or power counts where the
-histories give the interval before the start. `always()` gives the course on the
+histories, and any added inflow, give the interval before the start. `always()` gives the course on the
 schedule's own steps.
 
 Pressure-connected reservoirs, junctions, tunnels, level-difference channels

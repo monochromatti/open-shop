@@ -519,3 +519,32 @@ fn limits_that_state_nothing_are_rejected() {
     let unpriced = read(r#"{"value":5,"allowance":2}"#).unwrap();
     assert!(error(unpriced).contains("an allowance needs a price"));
 }
+
+#[test]
+fn an_added_flow_unknown_before_the_start_has_no_first_change() {
+    // 30 m³/s added from the start, or always. Only the second is known before.
+    for (inflow, first) in [
+        (Series::steps(vec![0.], vec![30.]), 1.),
+        (Series::Constant(30.), 0.),
+    ] {
+        let mut c = case();
+        c.system.units[0].history = UnitHistory::running(0., 1.);
+        c.system.units[0].history.flow = History::steps(vec![-1., 0.], vec![9.]);
+        let quantity = Quantity::Flow {
+            through: vec!["Unit".into()],
+            arriving: vec![],
+            inflow,
+        };
+        set_limits(
+            &mut c,
+            vec![Limit::new("Ramp", quantity).measure(Measure::Rate).max(6.)],
+        );
+        let schedule = solve(&c);
+        let ramp = &schedule.limits[0];
+        assert_eq!(ramp.windows[0][0], first);
+        assert!(ramp.values.iter().all(|v| *v <= 6. + 1e-6), "{ramp:?}");
+        let problem = SchedulingProblem::new(&c).unwrap();
+        let seen = problem.observe(&schedule, &c.limits[..1]).unwrap();
+        assert_eq!(seen[0].windows, ramp.windows);
+    }
+}

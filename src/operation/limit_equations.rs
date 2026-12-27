@@ -405,13 +405,14 @@ impl<'a> Integrals<'a> {
             return Ok(None);
         };
         let previous = previous_sum(past.into_iter(), self.case.previous_hours())?;
-        Ok(previous.map(|mut p| {
+        // Without a value of the added flow before the start, the first change is unknown.
+        Ok(previous.and_then(|mut p| {
             if limit.input.history.is_empty()
                 && let crate::Quantity::Flow { inflow, .. } = &limit.input.quantity
             {
-                p.mean += inflow.before(self.start()).unwrap_or(0.);
+                p.mean += inflow.before(self.start())?;
             }
-            p
+            Some(p)
         }))
     }
 

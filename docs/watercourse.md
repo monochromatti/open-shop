@@ -357,7 +357,8 @@ the mean can be slightly greater between these times.
 A limit whose bound is a [`Series`](#values-over-time) begins at its first time. If
 the bound changes within a window, its mean over the window counts. For a `Range`,
 the bound at the beginning of the period counts, unless it pauses within it. To limit
-the first change, the bound needs a value before the start.
+the first change, the bound needs a value before the start, and so does any added
+`inflow` of the flow, unless the limit has a `history` of its own.
 
 A bound can also pause. Where a maximum is `f64::INFINITY`, or a minimum
 `f64::NEG_INFINITY`, nothing is limited, nor in any window that includes such a time.
