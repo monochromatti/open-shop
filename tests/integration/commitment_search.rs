@@ -10,7 +10,7 @@ fn weekly_cold_start_preserves_a_short_price_peak_on_replay() {
     case.prices = Series::steps(vec![0., 81., 82.], vec![-100., 150., -100.]);
     let options = within(5.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&options).unwrap();
+    let schedule = problem.solve(&options).unwrap().schedule;
     assert!(schedule.validation.feasible);
     let fine = replay_finer(&problem, &schedule);
     assert!(fine.objective > 0.);
@@ -32,7 +32,10 @@ fn full_grid_recovers_one_profitable_hour_with_limited_water() {
     lake.level = flat(120.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = within(3.);
-    let result = problem.solve_with_gap(&options, 1e-5).unwrap();
+    let result = problem
+        .solve_with_gap(&options, 1e-5)
+        .unwrap()
+        .reached(1e-5);
     assert_eq!(result.bound.scope, BoundScope::Case);
     assert!(result.bound.relative_gap <= 1e-5);
     let optimum = 100. * 0.00981 * 100. * 0.9 * 19_000. / 3600.;
@@ -68,24 +71,21 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
             Err(Error::Input(_))
         ));
     }
-    let report = problem.bounded_report(&options, 0.).unwrap();
-    let BoundedOutcome::Verified(candidate) = report.outcome else {
-        panic!("expected a replayed candidate outside the target");
-    };
+    // A candidate outside the target is reported but not saved.
+    let report = problem.solve_with_gap(&options, 0.).unwrap();
+    let candidate = report.verified.expect("a replayed candidate");
     assert!(candidate.bound.relative_gap > 0.);
     assert!(candidate.schedule.validation.feasible);
     assert!(candidate.schedule.time_error.unwrap().converged());
     assert!(problem.schedule().is_none());
-    let err = problem.solve_with_gap(&options, 0.).unwrap_err();
-    assert!(matches!(err, Error::GapNotReached { requested: 0., .. }));
-    assert!(problem.schedule().is_none());
 
-    let accepted = problem.solve_with_gap(&options, 1e-5).unwrap();
+    let accepted = problem
+        .solve_with_gap(&options, 1e-5)
+        .unwrap()
+        .reached(1e-5);
     let before = serde_json::to_value(&accepted.schedule).unwrap();
-    assert!(matches!(
-        problem.solve_with_gap(&options, 0.),
-        Err(Error::GapNotReached { .. })
-    ));
+    let outside = problem.solve_with_gap(&options, 0.).unwrap().verified;
+    assert!(outside.unwrap().bound.relative_gap > 0.);
     assert_eq!(
         serde_json::to_value(problem.schedule().unwrap()).unwrap(),
         before
@@ -125,7 +125,7 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
     });
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = within(5.);
-    let schedule = problem.solve(&options).unwrap();
+    let schedule = problem.solve(&options).unwrap().schedule;
     let fine = replay_finer(&problem, &schedule);
     assert!((fine.objective - 529.74).abs() < 1e-4);
     assert!(schedule.commitment[0][1]);
@@ -163,11 +163,9 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
             } else {
                 5.5 * prices.into_iter().fold(0., f64::max)
             };
-        let problem = SchedulingProblem::new(&case).unwrap();
-        let report = problem.bounded_report(&within(2.), 1e-5).unwrap();
-        let BoundedOutcome::Verified(result) = report.outcome else {
-            panic!("missing schedule for {prices:?}");
-        };
+        let mut problem = SchedulingProblem::new(&case).unwrap();
+        let report = problem.solve_with_gap(&within(2.), 1e-5).unwrap();
+        let result = report.verified.as_ref().expect("a verified schedule");
         let bound = &result.bound;
         assert!(
             bound.feasible_value <= optimum + 1e-6 && optimum <= bound.upper_bound + 1e-6,
@@ -175,7 +173,7 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
         );
         assert!(bound.relative_gap <= 1e-5);
         assert!(report.first_verified.unwrap() <= report.elapsed);
-        assert!(problem.schedule().is_none());
+        assert!(problem.schedule().is_some());
     }
 }
 
@@ -184,7 +182,10 @@ fn a_bounded_search_without_time_keeps_the_saved_plan() {
     let case = reservoir_case();
     let mut session = SchedulingProblem::new(&case).unwrap();
     let mut options = within(2.);
-    let result = session.solve_with_gap(&options, 1e-5).unwrap();
+    let result = session
+        .solve_with_gap(&options, 1e-5)
+        .unwrap()
+        .reached(1e-5);
     options.time_limit = 1e-9;
     assert!(matches!(
         session.solve_with_gap(&options, 1e-5),

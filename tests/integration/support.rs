@@ -76,7 +76,9 @@ pub fn solve(case: &ScheduleCase) -> Schedule {
 
 /// What the solver returns, whether or not it is feasible.
 pub fn try_solve(case: &ScheduleCase) -> Result<Schedule, Error> {
-    SchedulingProblem::new(case)?.solve(&within(10.))
+    SchedulingProblem::new(case)?
+        .solve(&within(10.))
+        .map(|r| r.schedule)
 }
 
 /// The physical response of the case to prescribed controls.
@@ -188,4 +190,16 @@ pub fn reservoir_case() -> ScheduleCase {
 /// A limit on the change per hour.
 pub fn rate(name: &str, quantity: Quantity) -> Limit {
     Limit::new(name, quantity).measure(Measure::Rate)
+}
+
+/// A solve with a gap that has to reach it, as `solve_with_gap` once required.
+pub trait Reached {
+    fn reached(self, gap: f64) -> BoundedSchedule;
+}
+impl Reached for BoundedReport {
+    fn reached(self, gap: f64) -> BoundedSchedule {
+        let result = self.verified.expect("a verified schedule");
+        assert!(result.bound.relative_gap <= gap, "{:?}", result.bound);
+        result
+    }
 }

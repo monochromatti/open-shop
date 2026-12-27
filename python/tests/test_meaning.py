@@ -72,7 +72,7 @@ FLOW: dict[str, Json] = {"arriving": [], "inflow": 0.0}
 STATION: Json = {"power": ["Station"]}
 
 CASES: list[tuple[op.Rule, dict[str, Json]]] = [
-    # The limits of "Limits" in docs/guide.md
+    # The limits of "Limits" in docs/watercourse.md
     (
         bypass.flow >= {0.0: 4.0, 12.0: 6.0},
         {
@@ -249,7 +249,7 @@ def test_rules_between_objects() -> None:
 
 
 def test_cut_table_states_marginal_values() -> None:
-    """The example of "Coupled terminal water values" in docs/guide.md."""
+    """The example of "Terminal water values" in docs/watercourse.md."""
     above = lake.storage - 482_000
     value = op.minimum(10_000 + 0.04 * above, 10_000 + 0.01 * above)
     stated = lowered(valued(value, upper_value=0.02))
@@ -314,7 +314,7 @@ def _as_attributes(value: Any) -> Any:
 
 
 def test_a_reserve_states_its_market() -> None:
-    """The example of "Spinning reserve capacity" in docs/guide.md, with a price for what lacks."""
+    """The reserve example in docs/watercourse.md, with a price for what lacks."""
     spinning = op.Reserve([g1], response="15m", name="Spinning")
     base = case(spinning).expect({spinning.up.price: 25.0, g1.reserve_available: {0: 1, 24: 0}})
     stated = lowered(

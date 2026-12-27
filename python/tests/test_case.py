@@ -2,6 +2,7 @@
 
 import math
 from datetime import timedelta
+from itertools import pairwise
 
 import pytest
 
@@ -93,9 +94,13 @@ def test_a_tide_changes_the_head() -> None:
     tide = [20.0] * 12 + [22.0] * 12
     schedule = base.expect({sea.level: tide}).solve(time_limit="5s")
     assert list(schedule[sea.level]) == tide
+    # The head of an interval is the mean of the level, joined by lines between steps.
+    level = schedule.trace(lake.level)
+    steps = list(pairwise(zip(level.times, level, strict=True)))
     head = schedule[lake.level - sea.level]
-    levels = zip(schedule[lake.level], tide, strict=True)
-    assert list(head) == pytest.approx([a - b for a, b in levels])
+    for a, b, h, low in zip(head.times, head.ends, head, tide, strict=True):
+        area = sum((d - c).seconds * (u + v) / 2 for (c, u), (d, v) in steps if a <= c < d <= b)
+        assert h == pytest.approx(area / (b - a).seconds - low)
     assert set(base.solve(time_limit="5s")[sea.level]) == {20.0}
 
 

@@ -39,7 +39,7 @@
 use crate::numerics::accuracy::LINEAR;
 use crate::{
     Bounds, Error, PreparedProblem,
-    operation::equations::{OperatingExpressions, constrain},
+    operation::limit_equations::{OperatingExpressions, constrain},
     optimization::{bound::StorageDomains, commitment, nlp::linear_expression},
     reserves::ReserveVariables,
 };

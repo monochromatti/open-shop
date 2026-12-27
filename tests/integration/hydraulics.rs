@@ -120,7 +120,7 @@ fn optimized_storage_and_transport_agree_with_independent_reconstruction() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let solution = problem.solve(&within(5.)).unwrap();
+    let solution = problem.solve(&within(5.)).unwrap().schedule;
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     // Count every parcel once: in a reservoir or in transit through a reach.
     for (t, w) in case.grid.windows(2).enumerate() {
@@ -201,7 +201,7 @@ fn optimization_respects_instantaneous_power_as_well_as_interval_average_power()
     case.system.units[0].power.max = 13.1;
     prescribe(&mut case, "Unit", vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let solution = problem.solve(&within(5.)).unwrap();
+    let solution = problem.solve(&within(5.)).unwrap().schedule;
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     let q = solution.unit_flow[0][0];
     let first_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
@@ -227,7 +227,7 @@ fn electrical_efficiency_does_not_hide_an_instantaneous_power_limit() {
         .into();
     prescribe(&mut case, "Unit", vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let result = problem.solve(&within(5.)).unwrap();
+    let result = problem.solve(&within(5.)).unwrap().schedule;
     assert!(result.validation.feasible, "{:?}", result.validation);
     let q = result.controls().unwrap().unit_flow[0][0];
     let initial_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
@@ -279,7 +279,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
     assert!(physical.unit_power[0][0] < 11.);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.003);
-    let solution = problem.solve(&within(5.)).unwrap();
+    let solution = problem.solve(&within(5.)).unwrap().schedule;
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     let peak = case.system.units[0]
         .power(solution.unit_flow[0][0], 150.)
@@ -521,7 +521,7 @@ fn crossing_an_outlet_sill_cannot_hide_an_interior_power_peak() {
     assert!(physical.unit_power[0][0] < 7.2);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.1);
-    let solution = problem.solve(&within(10.)).unwrap();
+    let solution = problem.solve(&within(10.)).unwrap().schedule;
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     let q = solution.unit_flow[0][0];
     let fraction = 2. / (20. - q);
@@ -570,7 +570,8 @@ fn a_committed_idle_unit_can_have_negative_head_without_transferring_water_uphil
             tolerance: 1e-11,
             ..Default::default()
         })
-        .unwrap();
+        .unwrap()
+        .schedule;
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     assert!(solution.commitment[0].iter().all(|on| *on));
     assert!(solution.unit_flow[0].iter().all(|q| q.abs() < 1e-8));
@@ -717,7 +718,7 @@ fn serial_turbines() -> ScheduleCase {
 fn optimized_serial_turbines_retain_their_pressure_allocation_during_reconstruction() {
     let c = serial_turbines();
     let mut p = SchedulingProblem::new(&c).unwrap();
-    let s = p.solve(&within(3.)).unwrap();
+    let s = p.solve(&within(3.)).unwrap().schedule;
     assert!(s.validation.feasible, "{:?}", s.validation);
     // A metre of head produces more power in the upper, more efficient machine.
     let expected = 100. * 0.00981 * 20. * (79. * 0.9 + 0.8);
@@ -902,7 +903,7 @@ fn ideal_intake() -> ScheduleCase {
 fn an_ideal_link_keeps_distinct_nodes_equal_heads_and_its_flow_cap() {
     let c = ideal_intake();
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let s = problem.solve(&SolveOptions::default()).unwrap();
+    let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(s.validation.feasible, "{:?}", s.validation);
     for t in 0..2 {
         // Equal heads at the open ideal link; its capacity binds the unit.
@@ -916,7 +917,8 @@ fn an_ideal_link_keeps_distinct_nodes_equal_heads_and_its_flow_cap() {
     let bounded = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(&SolveOptions::default(), 1e-4)
-        .unwrap();
+        .unwrap()
+        .reached(1e-4);
     assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
     assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs());
 }

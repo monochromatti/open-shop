@@ -61,10 +61,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (cold, cold_seconds) = {
         let mut cold_problem = SchedulingProblem::new(problem.case())?;
         let start = Instant::now();
-        (cold_problem.solve(&options), start.elapsed().as_secs_f64())
+        (
+            cold_problem.solve(&options).map(|r| r.schedule),
+            start.elapsed().as_secs_f64(),
+        )
     };
     let start = Instant::now();
-    let warm = problem.solve(&options);
+    let warm = problem.solve(&options).map(|r| r.schedule);
     let warm_seconds = start.elapsed().as_secs_f64();
     let outcome = |schedule: Result<Schedule, openshop::Error>, elapsed| match schedule {
         Ok(schedule) => json!({

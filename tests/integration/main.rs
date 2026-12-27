@@ -18,6 +18,7 @@ mod parity_fixtures;
 mod passages;
 mod ponds;
 mod priced_limits;
+mod readings;
 mod reserve_products;
 mod reserves;
 mod river_operation;

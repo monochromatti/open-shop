@@ -67,7 +67,8 @@ Test equations and public behavior, not private layout. For stress testing,
 see [optimization campaigns](docs/testing.md). Keep long runs outside CI.
 The [proof project](formal/README.md) checks mathematical identities in
 Lean. Run `nix develop .#paper -c make -C paper` when changing the formulation.
-Update the [user guide](docs/guide.md) when input or result semantics change.
+Update the [user guide](docs/guide.md) when the API or result semantics change,
+and [Describing a watercourse](docs/watercourse.md) when inputs do.
 
 For data import changes, run the [Tokke–Vinje tests](examples/tokke_vinje/README.md).
 Keep upstream data external and respect its redistribution terms.

@@ -49,7 +49,7 @@ fn case() -> ScheduleCase {
 fn cold_solve_co_optimizes_energy_and_spinning_capacity() {
     let case = case();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&within(8.)).unwrap();
+    let schedule = problem.solve(&within(8.)).unwrap().schedule;
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     let reserve = schedule.reserves.as_ref().unwrap();
     assert!((reserve.capacity.up[0][0][0] - 3.5).abs() < 1e-5);
@@ -78,7 +78,7 @@ fn unavailable_unit_includes_shortfall_cost_without_spinning_capacity() {
     case.reserve_groups[0].shortfall_cost = Some(7.);
     case.system.units[0].reserve.available = 0.0.into();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&within(8.)).unwrap();
+    let schedule = problem.solve(&within(8.)).unwrap().schedule;
     assert!(schedule.validation.feasible);
     let reserve = schedule.reserves.unwrap();
     assert!(reserve.revenue.abs() < 1e-7);

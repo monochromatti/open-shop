@@ -1,13 +1,13 @@
 //! Native kernel of the Python package.
 //!
 //! The Python layer states a case in the serialized form of
-//! [`openshop::ScheduleCase`] and reads trajectories by the name of an object.
+//! [`openshop::ScheduleCase`] and reads schedules with limits without bounds.
 //! It owns the expressions, calendar time and tables; this module owns the
 //! prepared problem and its schedule. Times are hours in the clock of the case.
 
 use openshop::{
-    Controls, Error, InflowValues, ObjectiveBound, Schedule, ScheduleCase, SchedulingProblem,
-    SolveOptions, TimeAccuracy,
+    Controls, Error, InflowValues, Limit, ObjectiveBound, Schedule, ScheduleCase,
+    SchedulingProblem, SolveOptions, TimeAccuracy,
 };
 use pyo3::prelude::*;
 use serde_json::json;
@@ -26,9 +26,6 @@ fn raise(error: Error) -> PyErr {
         Error::Input(message) => InputError::new_err(message),
         Error::Infeasible(message) => InfeasibleError::new_err(message),
         Error::NoSolution(_) => NoSolutionError::new_err(message),
-        Error::GapNotReached {
-            gap, upper_bound, ..
-        } => GapNotReachedError::new_err((message, gap, upper_bound)),
         Error::TimeLimit => TimeLimitError::new_err(message),
         _ => NumericalError::new_err(message),
     }
@@ -65,8 +62,8 @@ fn interruptible<T: Send + 'static>(
     }
 }
 
-/// Edges in hours and the values between them, or at them if there are as many.
-type Course = (Vec<f64>, Vec<f64>);
+/// Windows in hours and the measure in each.
+type Measured = (Vec<(f64, f64)>, Vec<f64>);
 
 /// Values by reservoir and interval.
 type Prices = BTreeMap<String, Vec<f64>>;
@@ -79,77 +76,19 @@ struct Solution {
     bound: Option<ObjectiveBound>,
 }
 
-impl Solution {
-    /// Course of a quantity, such as `unit.flow`, of the object with this name.
-    fn course(&self, kind: &str, name: &str) -> PyResult<Course> {
-        let (system, s) = (&self.problem.case().system, &self.schedule);
-        let time = &s.time;
-        let (group, quantity) = kind.split_once('.').unwrap_or((kind, ""));
-        let names: Vec<&str> = match group {
-            "unit" => system.units.iter().map(|x| x.name.as_str()).collect(),
-            "plant" => system.plants.iter().map(|x| x.name.as_str()).collect(),
-            "tunnel" => system.tunnels.iter().map(|x| x.name.as_str()).collect(),
-            "river" => system.rivers.iter().map(|x| x.name.as_str()).collect(),
-            "reservoir" => system.reservoirs.iter().map(|x| x.name.as_str()).collect(),
-            "boundary" => system.boundaries.iter().map(|x| x.name.as_str()).collect(),
-            "junction" => system.junctions(),
-            _ => vec![],
-        };
-        let i = (names.iter().position(|n| *n == name))
-            .ok_or_else(|| InputError::new_err(format!("the schedule has no {group} {name}")))?;
-        let intervals = s.operating_grid.windows(2);
-        let held = |values: Vec<f64>| (s.operating_grid.clone(), values);
-        let running = |on: &dyn Fn(usize) -> bool| {
-            let states = s.controls().map_err(raise)?.commitment;
-            let members: Vec<_> = (0..states.len()).filter(|&g| on(g)).collect();
-            let any = |t| f64::from(members.iter().any(|&g: &usize| states[g][t]));
-            Ok::<_, PyErr>((0..intervals.len()).map(any).collect())
-        };
-        Ok(match (group, quantity) {
-            ("unit", "flow") => (time.unit_flow(i).into(), s.unit_flow[i].clone()),
-            ("unit", "power") => (time.unit_power(i).into(), s.unit_power[i].clone()),
-            ("unit", "running") => held(running(&|g| g == i)?),
-            ("plant", "flow") => (time.plant(i).into(), s.plant_flow[i].clone()),
-            ("plant", "power") => (time.plant(i).into(), s.plant_power[i].clone()),
-            ("plant", "running") => held(running(&|g| system.units[g].plant == name)?),
-            ("tunnel", "flow") => (time.tunnel(i).into(), s.tunnel_flow[i].clone()),
-            ("tunnel", "opening") => {
-                held(s.controls().map_err(raise)?.tunnel_opening.swap_remove(i))
-            }
-            ("river", "flow") => (time.river_arrival(i).into(), s.river_release[i].clone()),
-            ("river", "arrival") => {
-                let edges = time.river_arrival(i);
-                let volumes = s.river_arrival_volume[i].iter().zip(edges.windows(2));
-                let rates = volumes.map(|(v, t)| v / (3600. * (t[1] - t[0])));
-                (edges.into(), rates.collect())
-            }
-            ("reservoir", "storage") => (time.node(i).into(), s.storage[i].clone()),
-            ("reservoir", "level") => {
-                // A simulation can empty a reservoir below its level curve.
-                let level = |v: &f64| system.reservoirs[i].level.trial_level(*v);
-                (
-                    time.node(i).into(),
-                    s.storage[i].iter().map(level).collect(),
-                )
-            }
-            ("junction", "level") => {
-                let node = system.reservoirs.len() + i;
-                (time.node(node).into(), s.head[node].clone())
-            }
-            ("boundary", "level") => {
-                let level = |w: &[f64]| system.boundaries[i].head.at(w[0]).unwrap_or(f64::NAN);
-                held(intervals.map(level).collect())
-            }
-            _ => return Err(InputError::new_err(format!("unknown quantity {kind}"))),
-        })
-    }
-}
-
 #[pymethods]
 impl Solution {
-    /// Course of one quantity on its own time partition.
-    fn trajectory(&self, kind: &str, name: &str) -> PyResult<Course> {
-        self.course(kind, name)
+    /// What limits without bounds, given as JSON, report of the schedule.
+    fn observe(&self, limits: &str) -> PyResult<Vec<Measured>> {
+        let limits: Vec<Limit> = serde_json::from_str(limits).map_err(malformed)?;
+        let outcomes = self
+            .problem
+            .observe(&self.schedule, &limits)
+            .map_err(raise)?;
+        let pairs = |o: openshop::LimitOutcome| {
+            (o.windows.iter().map(|w| (w[0], w[1])).collect(), o.values)
+        };
+        Ok(outcomes.into_iter().map(pairs).collect())
     }
 
     /// Everything except trajectories, as JSON.
@@ -186,10 +125,10 @@ impl Solution {
     }
 
     /// The case after carrying out the schedule until an operating boundary, as JSON.
-    fn carry_out(slf: Py<Self>, py: Python<'_>, time: f64) -> PyResult<String> {
+    fn restart_case(slf: Py<Self>, py: Python<'_>, time: f64) -> PyResult<String> {
         let case = interruptible(py, move || {
             let solution = slf.get();
-            solution.problem.carry_out(&solution.schedule, time)
+            solution.problem.restart_case(&solution.schedule, time)
         })?;
         serde_json::to_string(&case).map_err(malformed)
     }
@@ -249,23 +188,51 @@ fn solve(
         controls.for_case(start.problem.case(), &case, shift)
     });
     let controls = controls.transpose().map_err(raise)?;
-    interruptible(py, move || {
+    // An ordinary solve gives a schedule, a solve with a gap a report.
+    let (problem, solved, report) = interruptible(py, move || {
         let mut problem = SchedulingProblem::from_owned(case)?;
         if let Some(controls) = controls {
-            problem.start_from(controls);
+            problem.start_from(controls)?;
         }
-        let (schedule, bound) = match gap {
+        Ok(match gap {
             Some(gap) => {
-                let result = problem.solve_with_gap(&options, gap)?;
-                (result.schedule, Some(result.bound))
+                let report = problem.solve_with_gap(&options, gap)?;
+                (problem, None, Some(report))
             }
-            None => (problem.solve(&options)?, None),
-        };
-        Ok(Solution {
-            problem,
-            schedule,
-            bound,
+            None => {
+                let schedule = problem.solve(&options)?.schedule;
+                (problem, Some(schedule), None)
+            }
         })
+    })?;
+    let (schedule, bound) = match (solved, report) {
+        (Some(schedule), _) => (schedule, None),
+        (None, None) => unreachable!("every solve returns a schedule or a report"),
+        (None, Some(report)) => {
+            let gap = gap.unwrap_or_default();
+            let Some(result) = report.verified else {
+                let message = format!(
+                    "no verified schedule for upper bound {}",
+                    report.upper_bound
+                );
+                return Err(NoSolutionError::new_err(message));
+            };
+            let found = result.bound.relative_gap;
+            if found.is_nan() || found > gap {
+                let message = format!("objective gap {found} exceeds requested {gap}");
+                return Err(GapNotReachedError::new_err((
+                    message,
+                    found,
+                    report.upper_bound,
+                )));
+            }
+            (result.schedule, Some(result.bound))
+        }
+    };
+    Ok(Solution {
+        problem,
+        schedule,
+        bound,
     })
 }
 

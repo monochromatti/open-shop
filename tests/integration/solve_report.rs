@@ -53,10 +53,10 @@ fn cold_and_warm_reports_time_the_returned_verified_schedule() {
     let case = cascade();
     let mut problem = SchedulingProblem::new(&case).unwrap();
 
-    let cold = problem.solve_report(&options).unwrap();
+    let cold = problem.solve(&options).unwrap();
     check_report(&cold, &problem);
 
-    let warm = problem.solve_report(&options).unwrap();
+    let warm = problem.solve(&options).unwrap();
     check_report(&warm, &problem);
     assert!(
         matches!(warm.events[0].step, SearchStep::WarmStart(Some(t)) if t.verified),
@@ -71,7 +71,7 @@ fn ordinary_solve_improves_on_its_first_verified_schedule() {
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions::default();
-    let report = problem.solve_report(&options).unwrap();
+    let report = problem.solve(&options).unwrap();
     check_report(&report, &problem);
     let first = verified_objectives(&report)[0];
     assert!(report.schedule.objective > first);

@@ -159,7 +159,7 @@ fn optimized_pointwise_minima_include_history_and_flow_dependent_delay_blends() 
         c.system.rivers[0].history.values = vec![vec![3.]];
         c.limits = least_arrival(Window::Always, 3.);
         let mut p = SchedulingProblem::new(&c).unwrap();
-        let result = p.solve(&within(5.)).unwrap();
+        let result = p.solve(&within(5.)).unwrap().schedule;
         assert!(result.validation.feasible, "{:?}", result.validation);
         let r = &c.system.rivers[0];
         for j in 0..=200 {
@@ -338,7 +338,7 @@ fn river_commitment_is_searched_and_refinement_holds_the_selected_states() {
     c.limits = vec![release().min(Series::steps(vec![0., 1.], vec![3., 0.]))];
     let mut p = SchedulingProblem::new(&c).unwrap();
     let options = within(5.);
-    let solved = p.solve(&options).unwrap();
+    let solved = p.solve(&options).unwrap().schedule;
     let refined = p.refine(&controls(vec![8., 0.]), &options).unwrap();
     for s in [solved, refined] {
         assert!(s.validation.feasible, "{:?}", s.validation);
@@ -437,7 +437,11 @@ fn a_river_keeps_each_state_for_its_least_time() {
         vec![Limit::new("Wet", Quantity::running("Reach")).min(Series::steps(vec![3.], vec![1.]))];
     let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let result = problem.solve_with_gap(&options, 1e-3).unwrap().schedule;
+    let result = problem
+        .solve_with_gap(&options, 1e-3)
+        .unwrap()
+        .reached(1e-3)
+        .schedule;
     for (q, wanted) in result.river_release[0].iter().zip([4., 0., 0., 4.]) {
         assert!((q - wanted).abs() < 1e-3, "{:?}", result.river_release);
     }

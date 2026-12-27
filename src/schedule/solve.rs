@@ -199,39 +199,36 @@ impl PreparedProblem<'_> {
         })
     }
 
-    /// Reconstruct saved controls, on their own time partitions when given.
-    /// Forecast and operating changes can invalidate a warm start.
+    /// Reconstruct saved controls, on their own time partitions when given,
+    /// or else on those of the case, refined where a hydraulic step fails.
+    /// Forecast and operating changes can invalidate a start, which is then
+    /// dropped.
     pub(super) fn warm_start(
         &self,
         controls: &Controls,
         time: Option<(&ScheduleTime, usize)>,
         deadline: Deadline,
     ) -> Result<Option<Schedule>, Error> {
-        if let Some((grid, transport_substeps)) = time {
-            return match self
+        let result = match time {
+            Some((grid, transport_substeps)) => self
                 .on_time_before(grid, transport_substeps, deadline)
-                .and_then(|problem| problem.reconstruct_before(controls, deadline))
-            {
-                Ok(schedule) => Ok(Some(schedule)),
-                Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => Ok(None),
-                Err(error) => Err(error),
-            };
-        }
-        match self.reconstruct_before(controls, deadline) {
+                .and_then(|problem| problem.reconstruct_before(controls, deadline)),
+            None => match self.reconstruct_before(controls, deadline) {
+                Err(Error::HydraulicStep { .. }) => {
+                    let grids = self
+                        .layout
+                        .schedule_time(&self.data.topology)
+                        .component_grids();
+                    let substeps = self.routing.transport_substeps;
+                    self.reconstruct_refining(controls, grids, substeps, deadline)
+                        .map(|(_, schedule)| schedule)
+                }
+                other => other,
+            },
+        };
+        match result {
             Ok(schedule) => Ok(Some(schedule)),
-            Err(Error::HydraulicStep { .. }) => {
-                let grids = self
-                    .layout
-                    .schedule_time(&self.data.topology)
-                    .component_grids();
-                let refined = self.reconstruct_refining(
-                    controls,
-                    grids,
-                    self.routing.transport_substeps,
-                    deadline,
-                )?;
-                Ok(Some(refined.1))
-            }
+            Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => Ok(None),
             Err(error) => Err(error),
         }
     }

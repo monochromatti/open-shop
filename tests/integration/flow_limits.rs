@@ -244,7 +244,10 @@ fn limits_of_every_form_hold_in_the_plan_and_its_bound() {
     assert_eq!(serde_json::from_str::<Vec<Limit>>(&text).unwrap(), c.limits);
     let mut problem = SchedulingProblem::new(&c).unwrap();
     let options = within(10.);
-    let result = problem.solve_with_gap(&options, 1e-3).unwrap();
+    let result = problem
+        .solve_with_gap(&options, 1e-3)
+        .unwrap()
+        .reached(1e-3);
     let s = result.schedule;
     assert!(s.validation.feasible, "{:?}", s.validation);
     let (unit, bypass) = (&s.unit_flow[0], &s.tunnel_flow[0]);
@@ -273,7 +276,7 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     let c = limited_case();
     let mut problem = SchedulingProblem::new(&c).unwrap();
     let options = within(5.);
-    let full = problem.solve(&options).unwrap();
+    let full = problem.solve(&options).unwrap().schedule;
     // The change of storage since the start is unknown to the later case.
     assert!(
         problem
@@ -284,7 +287,7 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     let mut c = c;
     c.limits.retain(|l| l.name != "Change");
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let full = problem.solve(&options).unwrap();
+    let full = problem.solve(&options).unwrap().schedule;
     let next = problem.restart_case(&full, 1.).unwrap();
     let all = full.controls().unwrap();
     let last = |rows: &[Vec<f64>]| rows.iter().map(|row| vec![row[1]]).collect::<Vec<_>>();
@@ -404,8 +407,7 @@ fn a_horizon_can_follow_the_end_of_another() {
     let problem = SchedulingProblem::new(&c).unwrap();
     let day = solve(&c);
     let end = *c.grid.last().unwrap();
-    assert!(problem.restart_case(&day, end).is_err());
-    let mut next = problem.carry_out(&day, end).unwrap();
+    let mut next = problem.restart_case(&day, end).unwrap();
     assert_eq!(next.grid, [end]);
     let lake = &next.system.reservoirs[0];
     assert_eq!(lake.initial_storage, *day.storage[0].last().unwrap());
@@ -424,14 +426,11 @@ fn json_leaves_out_a_side_that_never_limits() {
     assert_eq!((read.min, read.max), (limit.min, None));
 }
 
-/// A bound that a feasible plan exceeds is an error of `bounded_report`.
+/// A bound that a feasible plan exceeds is an error of `solve_with_gap`.
 fn best(c: &ScheduleCase) -> f64 {
-    let options = within(5.);
-    let problem = SchedulingProblem::new(c).unwrap();
-    match problem.bounded_report(&options, 1e-3).unwrap().outcome {
-        BoundedOutcome::Verified(plan) => plan.bound.upper_bound,
-        BoundedOutcome::Unverified { .. } => panic!("no plan within the gap"),
-    }
+    let mut problem = SchedulingProblem::new(c).unwrap();
+    let report = problem.solve_with_gap(&within(5.), 1e-3).unwrap();
+    report.verified.expect("a verified plan").bound.upper_bound
 }
 
 #[test]

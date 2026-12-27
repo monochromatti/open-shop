@@ -10,7 +10,7 @@
 //!                 stop if (U − v) / max(1, |v|) meets the target
 //!                 the prices also limit the volumes that a better schedule
 //!                 can reach, and the relaxation is built again on these
-//!                 (volumes.rs)
+//!                 (dual.rs)
 //! 3. plan search  the relaxation with energy conserved through the pressure
 //!                 network (energy.rs), gate positions (gates.rs) and planes
 //!                 around the discharge of passages (passages.rs); branch
@@ -46,7 +46,6 @@ mod relaxation;
 mod search;
 mod spill;
 mod surface;
-mod volumes;
 
 pub(crate) use master::Candidate;
 

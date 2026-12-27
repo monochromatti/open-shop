@@ -643,7 +643,8 @@ fn distinct<T: std::hash::Hash + Eq + Copy>(
         .collect()
 }
 
-fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, String> {
+/// The objects of a quantity, by index.
+pub(crate) fn measured(case: &ScheduleCase, quantity: &Quantity) -> Result<Measured, String> {
     let s = &case.system;
     let reservoir = |name: &str| {
         position(s.reservoirs.iter().map(|x| &x.name), name)
@@ -656,7 +657,7 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
                 .ok_or_else(|| format!("no reservoir or boundary is named {name}"))
         })
     };
-    let measured = match &limit.quantity {
+    Ok(match quantity {
         Quantity::Flow {
             through,
             arriving,
@@ -706,7 +707,11 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
             Part::Tunnel(_) => return Err("a tunnel is neither started nor stopped".into()),
             p => Measured::Running(p),
         },
-    };
+    })
+}
+
+fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, String> {
+    let measured = measured(case, &limit.quantity)?;
     let when = match &limit.when {
         None => None,
         Some(When::Running(name)) => match part(case, name)? {
@@ -733,7 +738,7 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
     })
 }
 
-fn validate_values(case: &ScheduleCase, limit: &Limit) -> Result<(), String> {
+pub(crate) fn validate_values(case: &ScheduleCase, limit: &Limit) -> Result<(), String> {
     let check = |series: &Series| {
         series
             .validate("values", &case.grid)

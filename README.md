@@ -22,12 +22,13 @@ In Rust, prepare a `ScheduleCase` and solve it:
 
 ```rust,ignore
 let mut problem = openshop::SchedulingProblem::new(&case)?;
-let schedule = problem.solve(&openshop::SolveOptions::default())?;
+let schedule = problem.solve(&openshop::SolveOptions::default())?.schedule;
 ```
 
 Check `schedule.validation.feasible` before using the result.
 The same problem can accept updated forecasts, advance through executed
-intervals, and be saved and restored with Serde. [Rust user guide](docs/guide.md)
+intervals, and be saved and restored with Serde. See the [Rust user guide](docs/guide.md)
+and [Describing a watercourse](docs/watercourse.md).
 
 A typed Python API is under development in `python/`. See its
 [design](docs/python-api.md).

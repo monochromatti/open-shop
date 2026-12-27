@@ -2,8 +2,7 @@
 
 Build a competitive open-source Rust hydropower scheduling library. The Rust API
 is a primary interface, and `python/` holds a typed Python API over it, with its
-guide in [docs/python-api.md](docs/python-api.md) and design in
-[docs/python-design.md](docs/python-design.md). Read
+guide and design in [docs/python-api.md](docs/python-api.md). Read
 [CONTRIBUTING.md](CONTRIBUTING.md) for the module structure and local checks.
 
 ## Code and language
@@ -38,7 +37,8 @@ guide in [docs/python-api.md](docs/python-api.md) and design in
   `nix develop`.
 - When formal statements change, build the Lean project with `lake build --wfail`
   and run `lake env lean CheckAxioms.lean`. State proof assumptions and limits.
-- Update the user guide for API changes and the paper for mathematical changes.
+- Update the user guide (`docs/guide.md`, `docs/watercourse.md`) for API changes
+  and the paper for mathematical changes.
 - Benchmark realistic mixed pressure-tunnel and delayed-river watercourses.
   Use seven-day horizons first, fourteen days for scaling, and shorter cases
   to isolate numerical costs. Report time to first verified schedule, actual

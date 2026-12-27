@@ -1,5 +1,5 @@
 //! Solve from scratch or check a saved schedule against a case-wide objective bound.
-use openshop::{BoundedOutcome, Schedule, ScheduleCase, SchedulingProblem, SolveOptions};
+use openshop::{Schedule, ScheduleCase, SchedulingProblem, SolveOptions};
 use std::{env, error::Error, fs::File, time::Instant};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -22,30 +22,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         let schedule: Schedule = serde_json::from_reader(File::open(source)?)?;
         problem.set_schedule(&schedule, &options.time_accuracy)?;
     }
-    let report = problem.bounded_report(&options, gap)?;
+    let report = problem.solve_with_gap(&options, gap)?;
     let elapsed = start.elapsed().as_secs_f64();
     let first = report
         .first_verified
         .map_or_else(|| "none".into(), |t| format!("{:.3}s", t.as_secs_f64()));
     let timing = format!("first_verified={first} elapsed={elapsed:.3}s");
-    match report.outcome {
-        BoundedOutcome::Verified(result) => {
-            let bound = result.bound;
-            println!(
-                "objective={:.2} on_case_steps={:.2} upper={:.2} gap={:.3}% {timing}",
-                bound.feasible_value,
-                bound.value_on_case_steps.unwrap_or(f64::NAN),
-                bound.upper_bound,
-                100. * bound.relative_gap
-            );
-            if !bound.relative_gap.is_finite() || bound.relative_gap > gap {
-                return Err("verified schedule outside requested gap".into());
-            }
-        }
-        BoundedOutcome::Unverified { upper_bound } => {
-            println!("objective=none upper={upper_bound:.2} gap=none {timing}");
-            return Err("no verified schedule".into());
-        }
+    let Some(result) = report.verified else {
+        let upper = report.upper_bound;
+        println!("objective=none upper={upper:.2} gap=none {timing}");
+        return Err("no verified schedule".into());
+    };
+    let bound = result.bound;
+    println!(
+        "objective={:.2} on_case_steps={:.2} upper={:.2} gap={:.3}% {timing}",
+        bound.feasible_value,
+        bound.value_on_case_steps.unwrap_or(f64::NAN),
+        bound.upper_bound,
+        100. * bound.relative_gap
+    );
+    if !bound.relative_gap.is_finite() || bound.relative_gap > gap {
+        return Err("verified schedule outside requested gap".into());
     }
     Ok(())
 }

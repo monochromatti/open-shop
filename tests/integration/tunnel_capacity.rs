@@ -73,7 +73,8 @@ fn assert_the_gate_stays_closed(
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(&options, 1.5)
-        .unwrap();
+        .unwrap()
+        .reached(1.5);
     assert!(result.schedule.validation.feasible);
     assert!(result.schedule.tunnel_flow[2][0].abs() < 1e-6);
 }
@@ -210,6 +211,6 @@ fn an_open_tunnel_that_must_exceed_its_capacity_leaves_no_schedule() {
     .unwrap();
     let report = SchedulingProblem::new(&case)
         .unwrap()
-        .bounded_report(&SolveOptions::default(), 0.);
+        .solve_with_gap(&SolveOptions::default(), 0.);
     assert!(matches!(report, Err(Error::Infeasible(_))), "{report:?}");
 }

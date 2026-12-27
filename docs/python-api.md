@@ -2,7 +2,7 @@
 
 This page shows how to use the `openshop` Python package in `python/`, which solves,
 simulates, bounds and continues schedules with the Rust core. [CONTRIBUTING](../CONTRIBUTING.md)
-says how to build it, and [the design notes](python-design.md) why it looks as it does.
+says how to build it, and [the design notes](#design) why it looks as it does.
 
 The package has no dependencies. It takes numbers from, and gives them to, any
 library for arrays or tables.
@@ -207,8 +207,10 @@ that functions make have types such as `op.PriceableLimit`, which has `or_pay`.
 
 `schedule[...]` and `schedule.trace(...)` give a `Series`: a sequence of numbers
 that also has `times` and `ends`. `select` gives a `Table`, a `dict` of columns.
-Storage and level are read at the beginning of each interval, and at the end as
-`schedule[lake.level.at(schedule.end)]`. Cases, schedules and tables show themselves in a
+The core reads them as its limits do. Storage and level are read at the beginning of
+each interval, and at the end as `schedule[lake.level.at(schedule.end)]`; a head is its
+mean in each interval. The first rate or change of a flow or power counts where the case
+knows the interval before the start. Cases, schedules and tables show themselves in a
 notebook.
 
 `solve` returns a verified schedule or raises an error. A simulation may break limits, and
@@ -282,7 +284,7 @@ case.expect(
 ```
 
 A reservoir with both is an error. `last_week` and `transit` follow the core, see
-[coupled terminal water values](guide.md#coupled-terminal-water-values). All amounts
+[terminal water values](watercourse.md#terminal-water-values). All amounts
 are in m³, not million m³. `examples/market.py` uses both reserves and prices.
 
 ## Known limits
@@ -299,3 +301,57 @@ are in m³, not million m³. `examples/market.py` uses both reserves and prices.
   in currency per MWh, saving a case or a schedule, and progress during a solve.
 - There are no wheels. The package builds inside `nix develop`, which supplies
   SCIP and PIQP. It needs Python 3.13.
+
+## Design
+
+The Python layer is plain Python without dependencies. It writes a `ScheduleCase` as
+JSON and reads trajectories by name. The Rust module `_native` has four functions,
+`solve`, `simulate`, `check` and `circle`, and one class, `Solution`. The interpreter
+lock is released during a solve, so threads can solve in parallel.
+
+Inside the package, as for a user, a quantity such as `unit.flow` is the name of a thing: it
+is the key of what is observed and prescribed. `_core_case.py` is the only place that writes
+the input of the core, except for the components, which each state their own settings.
+
+A case and a schedule carry the type of their times, dates by default. The default of a type
+parameter needs Python 3.13. `tests/typing_mistakes.py` holds lines that `ty` must reject,
+and `tests/typing_uses.py` programs that it must accept.
+
+The design was chosen over cvxpy-style expressions, string column names and
+dataclasses that mirror the Rust structures, because typed quantities of
+components let `ty` report a misspelt name, a lower bound on a range or a limit
+the solver cannot price before the program runs.
+Results are plain `dict`s keyed by time (`Table`), not NumPy arrays or read-only
+mappings: arrays would add a dependency and lose their times, and pandas reads a
+read-only mapping as one row of text without an error.
+
+### Choices worth questioning
+
+- `==` between a quantity and data makes a limit, and between two quantities it
+  compares them, so that quantities can be dictionary keys.
+- Every reservoir needs an inflow, even 0, since a forgotten inflow would give a
+  plausible but wrong schedule. A river has none unless expected.
+- `expect` refuses what the watercourse lacks, which finds mistakes, so one mapping
+  cannot serve several watercourses.
+- Expected quantities have no arithmetic. `1.1 * price` is done on the numbers.
+- `-20 <= flow <= 20` cannot work in Python, which would drop one side. It is an
+  error for `ty` and when run; use `flow.between(-20, 20)`.
+- A quantity stands best on the left of a comparison. A column of polars or pandas
+  on the left claims the operator, and is refused when run. A NumPy array is not.
+
+### Proposed changes to the core
+
+In order of value to Python:
+
+1. **Separate the watercourse from what is observed and expected in `ScheduleCase`.**
+   Python already does so. The core would then prepare the topology once for a
+   rolling horizon.
+2. **Cancellation.** Let `SolveOptions` carry a stop flag that `Deadline` checks. A solve could then end at once after Ctrl-C, and it allows progress
+   reports.
+3. **`observe(schedule, quantity, measure, window)`.** Python repeats the means,
+   changes and ranges that the core uses for limits. One definition is safer.
+4. **Past arrivals from past releases**, computed by the river equations.
+5. **Limits on reserves in the one form of `Limit`.** Requirements, maxima and
+   shortfall prices would then be ordinary limits, with a price for each direction.
+6. **Errors that name the limit or object as data**, not only in the message, also
+   when no schedule is feasible.

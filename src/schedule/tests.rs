@@ -695,7 +695,7 @@ fn validation_finds_lost_water_and_flow_through_a_closed_gate() {
         ..crate::Tunnel::new("Gate", "Lake", "Sea", 50., crate::Element::loss_gate(1.))
     }];
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let result = problem.solve(&SolveOptions::default()).unwrap();
+    let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(result.validation.feasible, "{:?}", result.validation);
     let check = |change: &dyn Fn(&mut Schedule)| {
         let mut changed = result.clone();
@@ -730,7 +730,7 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
         ..crate::Tunnel::new("Gate", "Lake", "Sea", 50., crate::Element::loss_gate(1.))
     }];
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let mut result = problem.solve(&SolveOptions::default()).unwrap();
+    let mut result = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(result.validation.feasible, "{:?}", result.validation);
     result.tunnel_flow[0][0] += 1e-5;
     result.storage[0][1] -= 3600. * 1e-5;
@@ -747,7 +747,7 @@ fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
     use crate::optimization::bound::Relaxation;
     let case = reservoir_case();
     let mut session = SchedulingProblem::new(&case).unwrap();
-    let schedule = session.solve(&SolveOptions::default()).unwrap();
+    let schedule = session.solve(&SolveOptions::default()).unwrap().schedule;
     let problem = &session.problem;
     let compare = |share: f64| {
         let relaxation = Relaxation {
@@ -768,6 +768,8 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
     let mut session = SchedulingProblem::new(&case).unwrap();
     let result = session
         .solve_with_gap(&SolveOptions::default(), 1e-5)
+        .unwrap()
+        .verified
         .unwrap();
     let bound = result.bound;
     let problem = &session.problem;

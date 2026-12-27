@@ -6,15 +6,15 @@ import bisect
 import html
 import json
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import cached_property
-from itertools import accumulate, pairwise
+from itertools import pairwise
 from typing import TypedDict, cast
 
 from . import _native
-from ._clock import Clock, Duration, Time, seconds
+from ._clock import Clock, Duration, Time, hours, seconds
 from ._core_case import CoreCase
 from ._errors import InputError, NoSolutionError, choices
 from ._json import Json
@@ -29,8 +29,6 @@ from .quantities import (
     AtMost,
     Between,
     Every,
-    Kind,
-    Observable,
     Observation,
     Part,
     Rolling,
@@ -40,35 +38,6 @@ from .tables import Cell, Series, Table
 
 type Readable = Observation[Limit] | AtMost[Limit] | Allocation | Expected
 type Windows = Sequence[tuple[float, float]]
-
-
-@dataclass(frozen=True)
-class Course:
-    """Values between edges in hours, or at them if there are as many."""
-
-    edges: Sequence[float]
-    values: Sequence[float]
-
-    @property
-    def pointwise(self) -> bool:
-        return len(self.edges) == len(self.values)
-
-    @cached_property
-    def _integral(self) -> list[float]:
-        cells = zip(pairwise(self.edges), self.values, strict=True)
-        return [0.0, *accumulate((b - a) * v for (a, b), v in cells)]
-
-    def at(self, time: float) -> float:
-        k = min(max(bisect.bisect_right(self.edges, time) - 1, 0), len(self.edges) - 2)
-        if not self.pointwise:
-            return self.values[k]
-        a, b = self.edges[k], self.edges[k + 1]
-        share = (time - a) / (b - a)
-        return (1 - share) * self.values[k] + share * self.values[k + 1]
-
-    def mean(self, a: float, b: float) -> float:
-        whole = Course(self.edges, self._integral)
-        return (whole.at(b) - whole.at(a)) / (b - a)
 
 
 @dataclass(frozen=True)
@@ -198,7 +167,7 @@ class Schedule[T: Time = datetime]:
         self._past = case.past
         self._limits = case.limits
         self._summary = cast(_Summary, json.loads(solution.summary()))
-        self._courses: dict[Observable, Course] = {}
+        self._read: dict[tuple[object, str], tuple[Windows, Sequence[float]]] = {}
         self._inflow_values: tuple[dict[str, list[float]] | None, float] | None = None
 
     @property
@@ -290,17 +259,16 @@ class Schedule[T: Time = datetime]:
 
     def _outside(self, limit: Limit) -> Series[T]:
         """How far a quantity that is limited at every moment lies outside."""
-        course = self._sum(limit.subject)
+        windows, values = self._reading(limit.subject, "always")
         low, high = self._case.bounds(limit)
-        at = course.edges if course.pointwise else course.edges[:-1]
         distances = []
-        for t, value in zip(at, course.values, strict=True):
+        for (t, _), value in zip(windows, values, strict=True):
             least = low.at(t) if low else None
             most = high.at(t) if high else None
             under = min(0.0, value - least) if least is not None else 0.0
             over = max(0.0, value - most) if most is not None else 0.0
             distances.append(under + over)
-        return self._series([(t, t) for t in at], distances)
+        return self._series(windows, distances)
 
     def _worst(
         self, name: str, course: Series[T], low: float, high: float
@@ -328,7 +296,7 @@ class Schedule[T: Time = datetime]:
             if name not in reported:
                 continue
             seen = reported[name]
-            units = [self._unit(limit.subject, window) for window in seen["windows"]]
+            units = [_unit(limit.subject, b - a) for a, b in seen["windows"]]
             values = [u * v for u, v in zip(units, seen["values"], strict=True)]
             deviations = [u * v for u, v in zip(units, seen["deviations"], strict=True)]
             windows = seen["windows"]
@@ -336,19 +304,6 @@ class Schedule[T: Time = datetime]:
                 seen["cost"], self._series(windows, values), self._series(windows, deviations)
             )
         return found
-
-    def _unit(self, seen: Subject, window: tuple[float, float]) -> float:
-        """The bound of a limit, over what the core reports for it in a window."""
-        a, b = window
-        if seen.measure != "rate":
-            return amount_of(seen, b - a)
-        if seen.kind in ("storage", "level"):
-            return 1 / (b - a)
-        # Flow and power change between the middles of two intervals.
-        k = self._grid.index(a)
-        first = self._past.state.previous_hours or self._grid[1] - self._grid[0]
-        before = a - self._grid[k - 1] if k else first
-        return 2 / (b - a + before)
 
     def _reserve_outcome(self, limit: Limit) -> Outcome[T]:
         part = limit.subject.parts[0]
@@ -359,7 +314,7 @@ class Schedule[T: Time = datetime]:
             missing = [0.0] * len(windows)
         price = limit.price if isinstance(limit.price, (int, float)) else 0.0
         cost = math.fsum(price * mw * (b - a) for mw, (a, b) in zip(missing, windows, strict=True))
-        values = self._course("reserve", part).values
+        values = self._reserved(part)
         return Outcome(
             cost, self._series(windows, values), self._series(windows, [-mw for mw in missing])
         )
@@ -369,11 +324,11 @@ class Schedule[T: Time = datetime]:
     def __getitem__(self, quantity: Readable) -> Series[T]:
         """One value for each window of the expression, or each interval of the case.
 
-        Flow, power and expected values are means over the interval, and storage, level and head
-        the values at its beginning. The value at the end is
-        `schedule[lake.level.at(schedule.end)]`. A change from before the start is left
-        out. Of a calendar period that is only partly in the schedule, that part counts,
-        unless it has `partial="drop"`.
+        Flow, power, head and expected values are means over the interval, and storage and
+        level the values at its beginning. The value at the end is
+        `schedule[lake.level.at(schedule.end)]`. A change from before the start counts where
+        the case knows it. Of a calendar period that is only partly in the schedule, that part
+        counts, unless it has `partial="drop"`.
         """
         return self._series(*self._observe(quantity))
 
@@ -409,10 +364,7 @@ class Schedule[T: Time = datetime]:
         seen = quantity._subject
         if not seen.itself:
             raise InputError("a trace shows a quantity itself, not a measure of it")
-        course = self._sum(seen)
-        edges = course.edges
-        windows = [(t, t) for t in edges] if course.pointwise else list(pairwise(edges))
-        return self._series(windows, course.values)
+        return self._series(*self._reading(seen, "always"))
 
     def _series(self, windows: Windows, values: Sequence[float]) -> Series[T]:
         time = self._time
@@ -420,21 +372,19 @@ class Schedule[T: Time = datetime]:
             tuple(time(a) for a, _ in windows), tuple(time(b) for _, b in windows), tuple(values)
         )
 
-    def _course(self, kind: Kind, part: Part) -> Course:
-        key = (kind, part)
-        if key not in self._courses:
-            if part.group == "reserve":
-                self._courses[key] = Course(self._grid, self._reserved(part))
-            elif part.group == "river" and kind == "running":
-                flow = self._course("flow", part)
-                self._courses[key] = Course(flow.edges, [float(q > 0) for q in flow.values])
-            else:
-                read = "arrival" if part.arriving else "opening" if kind == "open_gates" else kind
-                edges, values = self._solution.trajectory(f"{part.group}.{read}", part.name)
-                if kind == "open_gates":
-                    values = [float(b > 0) for b in values]
-                self._courses[key] = Course(edges, values)
-        return self._courses[key]
+    def _reading(self, seen: Subject, window: Json) -> tuple[Windows, Sequence[float]]:
+        """What the core reads of a quantity in a window."""
+        key = (seen.key, json.dumps(window))
+        if key not in self._read:
+            reading = {
+                "name": repr(seen),
+                "quantity": self._case.quantity(seen),
+                "measure": seen.measure,
+                "window": window,
+            }
+            [read] = self._solution.observe(json.dumps([reading]))
+            self._read[key] = read
+        return self._read[key]
 
     def _reserved(self, part: Part) -> list[float]:
         reserve = self._summary["reserves"].get(part.name)
@@ -446,22 +396,6 @@ class Schedule[T: Time = datetime]:
         ]
         return [math.fsum(column) for column in zip(*chosen, strict=True)]
 
-    def _sum(self, seen: Subject) -> Course:
-        kind = "level" if seen.kind == "head" else seen.kind
-        terms = [(1.0, self._course(kind, part)) for part in seen.parts]
-        if seen.kind == "head":
-            terms[1] = (-1.0, terms[1][1])
-        for data in seen.added:
-            known = self._expected.held(data)
-            values = [known.mean(a, b) or 0.0 for a, b in pairwise(self._grid)]
-            terms.append((1.0, Course(self._grid, values)))
-        if len(terms) == 1:
-            return terms[0][1]
-        edges = sorted({t for _, course in terms for t in course.edges})
-        pointwise = any(course.pointwise for _, course in terms)
-        at = edges if pointwise else edges[:-1]
-        return Course(edges, [math.fsum(s * c.at(t) for s, c in terms) for t in at])
-
     def _observe(self, quantity: Readable) -> tuple[Windows, Sequence[float]]:
         if isinstance(quantity, Expected):
             known = self._expected[quantity]
@@ -472,52 +406,65 @@ class Schedule[T: Time = datetime]:
         if not isinstance(quantity, (Observation, Allocation)):
             raise InputError(f"{quantity!r} is not a quantity, such as lake.level")
         seen = quantity._subject
-        windows = self._windows(seen)
-        course = self._sum(seen)
-        value: Callable[[float, float], float] = (
-            course.mean if seen.kind in ("flow", "power", "reserve") else lambda a, _: course.at(a)
-        )
-        if seen.measure == "range":
-            return windows, [_range(course, a, b) for a, b in windows]
+        window = self._window(seen)
+        if window is None:
+            return (), ()
+        if seen.kind == "reserve":
+            windows, values = self._reserve(seen, window)
+        else:
+            windows, values = self._reading(seen, window)
         if seen.measure == "value":
-            return windows, [amount_of(seen, b - a) * value(a, b) for a, b in windows]
-        if seen.kind in ("storage", "level"):
-            changes = [course.at(b) - course.at(a) for a, b in windows]
-            if seen.measure == "rate":
-                changes = [c / (b - a) for c, (a, b) in zip(changes, windows, strict=True)]
-            return windows, changes
-        # A change from the time before the start is not part of the schedule.
-        changes = []
-        for before, now in pairwise(windows):
-            change = value(*now) - value(*before)
-            middles = (now[0] + now[1] - before[0] - before[1]) / 2
-            changes.append(change / middles if seen.measure == "rate" else change)
-        return windows[1:], changes
+            values = [_unit(seen, b - a) * v for (a, b), v in zip(windows, values, strict=True)]
+        return windows, values
+
+    def _reserve(self, seen: Subject, window: Json) -> tuple[Windows, Sequence[float]]:
+        """Mean reserve capacity, MW, held in each interval."""
+        if seen.measure != "value" or not isinstance(window, (str, dict)) or "rolling" in window:
+            raise InputError(f"a reserve is read by its value in intervals or periods: {seen!r}")
+        held = [math.fsum(c) for c in zip(*(self._reserved(p) for p in seen.parts), strict=True)]
+        grid = self._grid
+        windows: Windows = list(pairwise(grid))
+        if isinstance(window, dict):
+            periods = window.get("periods")
+            edges = cast(list[float], periods if periods is not None else [window["at"]] * 2)
+            windows = list(pairwise(edges))
+
+        def mean(a: float, b: float) -> float:
+            k = min(max(bisect.bisect_right(grid, a) - 1, 0), len(held) - 1)
+            if a == b:
+                return held[k]
+            cells = zip(pairwise(grid), held, strict=True)
+            return math.fsum(max(0.0, min(d, b) - max(c, a)) * v for (c, d), v in cells) / (b - a)
+
+        return windows, [mean(a, b) for a, b in windows]
 
     def _hours(self, series: Series[Time]) -> Windows:
         """The windows of an expected series: the last ones of the grid."""
         return list(pairwise(self._grid))[len(self._grid) - 1 - len(series) :]
 
-    def _windows(self, seen: Subject) -> list[tuple[float, float]]:
+    def _window(self, seen: Subject) -> Json:
+        """The window of the core, or None if no window lies in the schedule."""
         start, end = self._grid[0], self._grid[-1]
         match seen.window:
             case None:
-                return list(pairwise(self._grid))
+                return "intervals"
+            case Always():
+                return "always"
+            case Rolling(length):
+                return {"rolling": hours(length)}
             case At(time):
-                at = self._clock.hours(time)
-                windows = [(at, at)]
+                edges = [self._clock.hours(time)] * 2
             case Between(a, b):
-                windows = [(self._clock.hours(a), self._clock.hours(b))]
+                edges = [self._clock.hours(a), self._clock.hours(b)]
             case Every(length, partial):
                 edges = self._clock.periods(length, start, end)
                 if partial == "drop":
-                    return [(a, b) for a, b in pairwise(edges) if start <= a and b <= end]
-                return list(pairwise([start, *edges[1:-1], end]))
-            case Always() | Rolling():
-                raise InputError(f"read the quantity itself, or its trace, instead of {seen!r}")
-        if windows[0][0] < start or windows[0][1] > end:
+                    edges = [t for t in edges if start <= t <= end]
+                    return {"periods": edges} if len(edges) > 1 else None
+                return {"periods": [start, *edges[1:-1], end]}
+        if edges[0] < start or edges[1] > end:
             raise InputError(f"{seen!r} lies outside the schedule")
-        return windows
+        return {"at": edges[0]} if isinstance(seen.window, At) else {"periods": edges}
 
     # Continuing
 
@@ -528,7 +475,7 @@ class Schedule[T: Time = datetime]:
         tunnels, which only limits look back on, follows from the simulation.
         """
         clock, end = self._clock, self._clock.hours(time)
-        case = json.loads(self._solution.carry_out(end))
+        case = json.loads(self._solution.restart_case(end))
         system = case["system"]
         values: dict[Observation[Limit], Record] = {}
 
@@ -538,12 +485,14 @@ class Schedule[T: Time = datetime]:
                 values[quantity] = Record(clock, History(times, tuple(history["values"])))
 
         def simulated(quantity: Observation[Limit]) -> History:
-            course = self._sum(quantity._subject)
-            until = bisect.bisect_left(course.edges, end - 1e-9)
-            edges = (*course.edges[:until], end)
-            if course.pointwise:
-                return History.lines(dict(zip(edges, course.values, strict=False)))
-            return History(edges, tuple(course.values[:until])).merged()
+            windows, values = self._reading(quantity._subject, "always")
+            pointwise = all(a == b for a, b in windows)
+            times = [a for a, _ in windows] + ([] if pointwise else [windows[-1][1]])
+            until = bisect.bisect_left(times, end - 1e-9)
+            edges = (*times[:until], end)
+            if pointwise:
+                return History.lines(dict(zip(edges, values, strict=False)))
+            return History(edges, tuple(values[:until])).merged()
 
         def goes_on(quantity: Observation[Limit], done: History) -> None:
             values[quantity] = Record(clock, self._past.get(quantity).followed_by(done))
@@ -600,14 +549,8 @@ class Schedule[T: Time = datetime]:
         return f"<p>{title}</p><table><tr>{income}</tr></table>{table._repr_html_()}"
 
 
-def amount_of(subject: Subject, length: float) -> float:
-    """What a mean amounts to in a window of some hours: m³ or MWh for a total."""
-    if not subject.amount:
+def _unit(subject: Subject, length: float) -> float:
+    """What a value of the core amounts to in a window of some hours: m³ or MWh for a total."""
+    if not subject.amount or subject.measure == "rate":
         return 1.0
     return length * (3600 if subject.kind == "flow" else 1)
-
-
-def _range(course: Course, a: float, b: float) -> float:
-    inside = [v for t, v in zip(course.edges, course.values, strict=True) if a < t < b]
-    values = [course.at(a), *inside, course.at(b)]
-    return max(values) - min(values)

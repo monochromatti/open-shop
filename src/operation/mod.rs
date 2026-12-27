@@ -1,7 +1,6 @@
 //! Unit commitment and interval-average flow and power restrictions in physical time.
 
 pub(crate) mod data;
-pub(crate) mod equations;
 pub(crate) mod gate_interlocks;
 pub(crate) mod history;
 pub(crate) mod level_windows;
