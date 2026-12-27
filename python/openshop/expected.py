@@ -14,14 +14,17 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import date, datetime
 from itertools import pairwise
-from numbers import Real
+from numbers import Integral, Real
 from typing import Literal, Protocol, cast
 
-from ._clock import Clock, Time, moment
+from ._clock import HOUR, Clock, Time, instant, moment
 from ._errors import InputError
 from .tables import Series
+
+A_YEAR = 8760.0
+"""Hours for which a constant past reaches back."""
 
 
 class Column(Protocol):
@@ -32,6 +35,15 @@ class Column(Protocol):
 
     def __len__(self) -> int: ...
     def __iter__(self) -> Iterator[float | None]: ...
+
+
+class DatedColumn(Protocol):
+    """A column with an index of dates, such as a series of pandas."""
+
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[float | None]: ...
+    @property
+    def index(self) -> Iterable[object]: ...
 
 
 # The key of a mapping is invariant, so each kind of time has its own alternative.
@@ -48,11 +60,12 @@ type Values = Dated | Column
 
 * a number is constant;
 * a mapping `{time: value}` holds each value from its time on;
-* a `Series`, or one of pandas with dates as its index, is placed by its times. What
-  a case expects must be known until its end, which such a series can tell;
+* a `Series`, or one of pandas with dates as its index, is placed by its times. It must
+  cover the case without a gap, since a missing row says nothing;
 * any other column has one value for each interval of the case.
 
-A missing value is an error. In a limit, `math.inf` says that nothing is limited.
+A missing value is an error. In an upper limit `math.inf`, and in a lower one
+`-math.inf`, says that nothing is limited.
 """
 
 
@@ -125,30 +138,56 @@ def is_data(value: object) -> bool:
 def negative(data: Data) -> Data:
     if isinstance(data, Expected):
         return Negative(data)
-    if isinstance(data, (int, float)):
-        return -data
+    if isinstance(data, Real):
+        return -float(data)
+    if (known := points(data)) is None:
+        return [-number(v) for v in cast(Column, data)]
     if isinstance(data, Mapping):
-        return cast(Data, {t: -v for t, v in data.items()})
-    if (known := dated(data)) is not None:
-        return {t: -v for t, v in known.items()}
-    return [None if v is None else -v for v in cast(Column, data)]
+        return cast(Data, {t: -v for t, v in known})
+    series = data if isinstance(data, Series) else _dated_rows(known)
+    return Series(series.times, series.ends, tuple(-v for v in series.values))
 
 
-def dated(values: Values) -> dict[Time, float] | None:
-    """Values that have times of their own: a mapping, or a series with dates."""
+def number(value: object) -> float:
+    """A value of any library. One that is missing is not-a-number."""
+    if value is None or type(value).__name__ == "NAType":  # `pandas.NA`
+        return math.nan
+    try:
+        return float(cast(float, value))
+    except (TypeError, ValueError):
+        raise InputError(f"{value!r} is not a number") from None
+
+
+def points(values: Values | DatedColumn) -> list[tuple[Time, float]] | None:
+    """Values that have times of their own, or `None` for a column without them.
+
+    These are pairs and not a mapping, since the two hours that a clock repeats in
+    autumn are equal as keys.
+    """
     if isinstance(values, Mapping):
-        return dict(cast(Mapping[Time, float], values))
+        return [(t, number(v)) for t, v in cast(Mapping[Time, float], values).items()]
     if isinstance(values, Series):
-        return dict(zip(values.times, values, strict=True))
-    # Lists have a method of this name.
-    index = getattr(values, "index", None)
+        return list(zip(values.times, values, strict=True))
+    if not isinstance(values, Iterable) or (labels := _index(values)) is None:
+        return None
+    return [(moment(t), number(v)) for t, v in zip(labels, values, strict=True)]
+
+
+def _index(column: Iterable[object]) -> list[date] | None:
+    """The dates of a pandas series. Rows that are only counted have none."""
+    index = getattr(column, "index", None)  # Lists have a method of this name.
     if not isinstance(index, Iterable):
         return None
-    times = [moment(t) for t in index if isinstance(t, datetime)]
-    column = list(cast(Column, values))
-    if len(times) != len(column):
-        return None
-    return {t: math.nan if v is None else float(v) for t, v in zip(times, column, strict=True)}
+    labels = list(index)
+    if all(isinstance(t, date) for t in labels):
+        return cast("list[date]", labels)
+    if all(isinstance(t, Integral) for t in labels):
+        rows = [int(cast(int, t)) for t in labels]
+        if rows == list(range(rows[0], rows[0] + len(rows))):
+            return None
+        raise InputError("the rows of a series are out of order, or some are missing")
+    kind = type(labels[0]).__name__
+    raise InputError(f"the index of a series holds {kind}, not times: convert it, or give a list")
 
 
 def anchored(data: Data, times: Sequence[Time], end: Time) -> Data:
@@ -159,25 +198,54 @@ def anchored(data: Data, times: Sequence[Time], end: Time) -> Data:
         return float(data)
     if isinstance(data, str) or not isinstance(data, Iterable):
         raise InputError(f"{data!r} is not a number, a column or a mapping from times to values")
-    if (known := dated(data)) is not None:
-        return known if isinstance(data, Mapping) else _until_the_next(known)
-    column = list(cast(Column, data))
+    if (known := points(data)) is not None:
+        return cast(Data, dict(known)) if isinstance(data, Mapping) else _dated_rows(known)
+    column = [number(v) for v in cast(Column, data)]
     if len(column) != len(times):
         raise InputError(f"{len(column)} values for {len(times)} intervals")
-    values = tuple(math.nan if v is None else float(v) for v in column)
-    return Series(tuple(times), (*times[1:], end), values)
+    return Series(tuple(times), (*times[1:], end), tuple(column))
 
 
-def _until_the_next(known: Mapping[Time, float]) -> Dated:
-    """A dated series, whose last value lasts as long as the one before it."""
-    dates = [t for t in known if isinstance(t, datetime)]
-    if len(dates) < 2 or len({t.tzinfo is None for t in dates}) > 1:
-        return known
-    # In a time zone, a day in which clocks change must not change the length.
-    ordered = sorted(t if t.tzinfo is None else t.astimezone(UTC) for t in dates)
-    end = 2 * (ordered[-1] - ordered[-2]) + ordered[-2]
-    times = sorted(dates, key=lambda t: t if t.tzinfo is None else t.astimezone(UTC))
-    return Series(tuple(times), (*times[1:], end), tuple(known[t] for t in times))
+def _dated_rows(known: Sequence[tuple[Time, float]]) -> Series:
+    """A dated series, each value of which lasts until the next row.
+
+    The last one lasts as long as the one before it. Where a step is longer than those
+    around it, rows are missing, and the value before them lasts as long as usual.
+    """
+    rows = sorted(cast("Sequence[tuple[datetime, float]]", known), key=lambda row: instant(row[0]))
+    if len(rows) < 2:
+        raise InputError(
+            f"a series with {len(rows)} dates does not say how long its value lasts: "
+            "give a number, or a mapping {time: value}"
+        )
+    dates = [t for t, _ in rows]
+    steps = [(instant(b) - instant(a)) / HOUR for a, b in pairwise(dates)]
+    if 0 in steps:
+        raise InputError(f"there are two values at {dates[steps.index(0)]}")
+    ends: list[Time] = list(dates[1:])
+    for k, step in enumerate(steps):
+        finer = [min(s) for s in (steps[:k], steps[k + 1 :]) if s]
+        if k in (0, len(steps) - 1):  # At the edge there is one neighbour to compare with.
+            finer = [steps[1] if k == 0 else steps[k - 1]] if len(steps) > 1 else []
+        if finer and all(step > 1.5 * usual for usual in finer):
+            steps[k] = max(finer)
+            ends[k] = Clock(dates[k]).time(steps[k])
+    # In a time zone, a day has 23 or 25 hours when clocks change.
+    wall = dates[-1].replace(tzinfo=None) - dates[-2].replace(tzinfo=None)
+    whole_days = wall.seconds == 0 and dates[-1] == ends[-1]
+    last = dates[-1] + wall if whole_days else Clock(dates[-1]).time(steps[-1])
+    return Series(tuple(dates), (*ends, last), tuple(v for _, v in rows))
+
+
+def by_hour(values: Dated | DatedColumn, clock: Clock) -> dict[float, float]:
+    """Values with times of their own, in order of time."""
+    found: dict[float, float] = {}
+    for time, value in points(values) or []:
+        hour = clock.hours(time)
+        if hour in found:
+            raise InputError(f"there are two values at {time}")
+        found[hour] = value
+    return {hour: found[hour] for hour in sorted(found)}
 
 
 @dataclass(frozen=True)
@@ -225,9 +293,14 @@ class Held:
     def scaled(self, factor: float) -> Held:
         return Held(self.times, tuple(factor * v for v in self.values))
 
-    def since(self, start: float) -> Held:
-        """The same values on a clock that begins `start` hours later."""
-        return Held(tuple(t - start for t in self.times), self.values)
+    def from_long_ago(self, start: float) -> Held:
+        """Values known at `start`, of which the first held also before it."""
+        if self.times[0] > start:
+            return self
+        return Held((min(self.times[0], start - A_YEAR), *self.times[1:]), self.values)
+
+    def changes_between(self, a: float, b: float) -> bool:
+        return any(a < t < b for t in self.times)
 
 
 def steps(values: Mapping[float, float]) -> Held:
@@ -244,23 +317,23 @@ def total(terms: Sequence[Held]) -> Held:
     return steps({t: math.fsum(term.at(t) or 0.0 for term in terms) for t in times})
 
 
-def held(values: Values, clock: Clock) -> Held:
-    """Numbers over time as steps. A column without times must be `anchored` first."""
+def held(values: Dated, clock: Clock) -> Held:
+    """Numbers over time as steps."""
     if isinstance(values, Real):
         return Held((-math.inf,), (_known(float(values), "the value"),))
-    known = dated(values)
-    if known is None:
-        raise InputError("values over time need their times, {time: value}")
+    known = by_hour(values, clock)
     if not known:
         raise InputError("there are no values")
-    given = {clock.hours(t): (t, v) for t, v in known.items()}
-    return steps({h: _known(v, f"the value at {t}") for h, (t, v) in given.items()})
+    return steps({h: _known(v, f"the value at {clock.time(h)}") for h, v in known.items()})
 
 
-def _known(value: float | None, what: str) -> float:
-    if value is None or math.isnan(value):
-        raise InputError(f"{what} is missing: fill it, or use math.inf where nothing is limited")
-    return float(value)
+def _known(value: float, what: str) -> float:
+    if math.isnan(value):
+        raise InputError(
+            f"{what} is missing: fill it, or, where nothing is limited, use math.inf in an "
+            "upper limit and -math.inf in a lower one"
+        )
+    return value
 
 
 def brief(data: Data) -> str:
@@ -269,9 +342,9 @@ def brief(data: Data) -> str:
         return f"{float(data):g}"
     if isinstance(data, Expected):
         return repr(data)
-    known = dated(data)
-    column = list(known.values()) if known is not None else [*cast(Column, data)]
-    found = [v for v in column if v is not None and not math.isnan(v)]
+    known = points(data)
+    column = [v for _, v in known] if known is not None else map(number, cast(Column, data))
+    found = [v for v in column if not math.isnan(v)]
     if not found:
         return "nothing"
     low, high = min(found), max(found)

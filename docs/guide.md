@@ -330,7 +330,8 @@ Advance at an interior operating boundary. The elapsed prefix becomes storage,
 release, unit and gate history. Times remain absolute. A limit over a period that
 has begun keeps its value and price, and the executed part counts through the
 histories. Periods that have ended are dropped. A change of storage or level over a
-period cannot continue after a restart within it.
+period cannot continue after a restart within it. `problem.carry_out(&schedule, time)`
+gives the same histories, also at the end of the horizon, where a new grid can follow.
 
 `case.with_grid(refined_grid)` adds decision times without moving existing
 boundaries or the windows of arrival limits. Map existing controls using
@@ -717,12 +718,13 @@ the mean can be slightly greater between these times.
 
 A limit whose bound is a [`Series`](#values-over-time) begins at its first time. If
 the bound changes within a window, its mean over the window counts. For a `Range`,
-the bound at the beginning of the period counts. To limit the first change, the
+the bound at the beginning of the period counts, unless it pauses within it. To limit the first change, the
 bound needs a value before the start.
 
 A bound can also pause. Where a maximum is `f64::INFINITY`, or a minimum
 `f64::NEG_INFINITY`, nothing is limited, nor in any window that includes such a time.
-JSON writes both as `null`:
+JSON writes both as `null`. A window that begins before the start still needs the
+earlier values, since its mean is reported:
 
 ```json
 "max": {"times": [0, 6, 18], "values": [20, null, 20]}

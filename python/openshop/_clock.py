@@ -24,13 +24,15 @@ type Duration = timedelta | str
 
 _UNITS = {"w": 604800.0, "d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0, "ms": 1e-3}
 _DURATION = re.compile(r"(\d+)(ms|[wdhms])")
-_HOUR = timedelta(hours=1)
+HOUR = timedelta(hours=1)
 _DAY = 86400.0
 
 
 def seconds(duration: Duration) -> float:
     if isinstance(duration, timedelta):
         return duration.total_seconds()
+    if not isinstance(duration, str):
+        raise InputError(f"{duration!r} is not a length of time: write '10s', '45m' or '1d12h'")
     parts = _DURATION.findall(duration)
     if not parts or "".join(n + unit for n, unit in parts) != duration:
         raise InputError(f"{duration!r} is not a length of time such as '45m' or '1d12h'")
@@ -45,6 +47,8 @@ def moment(value: object) -> Time:
     """A time from any library as a `datetime` or a number of hours."""
     if isinstance(value, datetime):
         # `pandas.Timestamp` is a datetime with arithmetic of its own.
+        if value != value:  # `pandas.NaT`
+            raise InputError("a time is missing")
         plain = getattr(value, "to_pydatetime", None)
         return cast(datetime, plain()) if plain is not None else value
     if isinstance(value, date):
@@ -58,7 +62,8 @@ def moment(value: object) -> Time:
     raise InputError(f"{value!r} is not a time: give a datetime or a number of hours")
 
 
-def _instant(time: datetime) -> datetime:
+def instant(time: datetime) -> datetime:
+    """The time in UTC, in which hours that a clock repeats differ."""
     return time.replace(tzinfo=UTC) if time.tzinfo is None else time.astimezone(UTC)
 
 
@@ -67,6 +72,10 @@ class Clock:
     """Hours since `origin`. A clock without an origin counts plain numbers."""
 
     origin: datetime | None = None
+
+    @classmethod
+    def starting(cls, time: Time) -> Clock:
+        return cls(time if isinstance(time, datetime) else None)
 
     def hours(self, time: Time) -> float:
         time = moment(time)
@@ -78,7 +87,7 @@ class Clock:
                     f"{time} and the case must both have a time zone, or neither of them"
                 )
             # Differences between wall clocks in one zone ignore daylight saving.
-            return (_instant(time) - _instant(self.origin)) / _HOUR
+            return (instant(time) - instant(self.origin)) / HOUR
         if self.origin is not None:
             raise InputError(f"{time} is a number, but the case has dates")
         return time
@@ -87,8 +96,8 @@ class Clock:
         if self.origin is None:
             return hour
         zone = self.origin.tzinfo
-        instant = _instant(self.origin) + timedelta(microseconds=round(hour * 3.6e9))
-        return instant.replace(tzinfo=None) if zone is None else instant.astimezone(zone)
+        utc = instant(self.origin) + timedelta(microseconds=round(hour * 3.6e9))
+        return utc.replace(tzinfo=None) if zone is None else utc.astimezone(zone)
 
     def periods(self, every: Duration, start: float, end: float) -> list[float]:
         """Edges of the calendar periods that cover the time from start to end.
@@ -130,7 +139,7 @@ def _marks(time: datetime, length: float) -> Iterator[datetime]:
         marks = [w.replace(tzinfo=zone) for w in wall]
         if zone is not None and length <= 3600:
             # An hour that the clocks repeat in autumn has its own periods.
-            marks = sorted((m.replace(fold=f) for m in marks for f in (0, 1)), key=_instant)
+            marks = sorted((m.replace(fold=f) for m in marks for f in (0, 1)), key=instant)
         yield from marks
         ordinal += days
 

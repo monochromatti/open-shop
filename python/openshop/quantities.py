@@ -14,9 +14,11 @@ import functools
 import operator
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from numbers import Real
 from typing import TYPE_CHECKING, Literal, cast, overload
 
 from ._clock import Duration, Time
+from ._errors import InputError
 from ._limits import (
     ConditionalLimit,
     HeadLimit,
@@ -249,10 +251,17 @@ class _Carried(Observation[OperatingLimit]):
         between: tuple[Time, Time] | None = None,
         partial: Partial = "error",
     ) -> Observation[PriceableLimit] | Observation[Limit]:
-        """The mean in each calendar period, any window of a length, or one period."""
-        window = _window(every, rolling, between, partial)
-        subject = self._seen("value", window)
-        if rolling is not None:
+        """The mean in each calendar period, any window of a length, or one period.
+
+        If a bound changes within a window, its own mean counts.
+        """
+        return self._windowed(_window(every, rolling, between, partial), amount=False)
+
+    def _windowed(
+        self, window: Window, *, amount: bool
+    ) -> Observation[PriceableLimit] | Observation[Limit]:
+        subject = self._seen("value", window, amount=amount)
+        if isinstance(window, Rolling):
             return Observation(subject, Limit)
         return Observation(subject, PriceableLimit)
 
@@ -272,12 +281,12 @@ class _Carried(Observation[OperatingLimit]):
         between: tuple[Time, Time] | None = None,
         partial: Partial = "error",
     ) -> Observation[PriceableLimit] | Observation[Limit]:
-        """The amount in each window: m³ of water or MWh of energy."""
-        window = _window(every, rolling, between, partial)
-        subject = self._seen("value", window, amount=True)
-        if rolling is not None:
-            return Observation(subject, Limit)
-        return Observation(subject, PriceableLimit)
+        """The amount in each window: m³ of water or MWh of energy.
+
+        A bound has one value for each whole period. With `partial="clip"`, a period that
+        is half known has half the bound.
+        """
+        return self._windowed(_window(every, rolling, between, partial), amount=True)
 
     def rate(self) -> Change[ConditionalLimit]:
         """The change per hour, between the middles of two operating intervals."""
@@ -315,7 +324,7 @@ class Flow(_Carried):
         mine = self._subject
         if isinstance(other, Flow):
             return Flow(mine.parts + other._subject.parts, mine.added + other._subject.added)
-        if isinstance(other, (int, float, Expected)):
+        if isinstance(other, (Real, Expected)):
             return Flow(mine.parts, (*mine.added, other))
         return NotImplemented
 
@@ -327,13 +336,23 @@ class Flow(_Carried):
 
 
 class Power(_Carried):
-    """Power in MW. The power of pumps counts as positive."""
+    """Power in MW. The power of pumps counts as positive, also in a sum with turbines."""
 
     def __init__(self, parts: tuple[Part, ...]) -> None:
         super().__init__(Subject("power", parts), OperatingLimit)
 
     def __add__(self, other: Power) -> Power:
+        if not isinstance(other, Power):
+            return NotImplemented
         return Power(self._subject.parts + other._subject.parts)
+
+    if not TYPE_CHECKING:
+
+        def __sub__(self, other: object) -> Power:
+            raise TypeError(
+                "limits take sums of power, not differences: limit generation and pumping "
+                "apart, and subtract the numbers of a schedule"
+            )
 
 
 class _Stored(Observation[Limit]):
@@ -485,7 +504,11 @@ class Level(_Stored, WaterLevel):
         WaterLevel.__init__(self, part)
 
     def range(self, *, every: Duration) -> AtMost[Limit]:
-        """Greatest less least level in each calendar period."""
+        """Greatest less least level in each calendar period.
+
+        What is known of the level before the start counts in the period that has begun.
+        If the bound changes within a period, its value at the beginning counts.
+        """
         return AtMost(Observation(self._seen("range", Every(every, "clip")), Limit), both=False)
 
 
@@ -641,6 +664,8 @@ def by_price(
         levels: Water values by price, currency/MWh.
         transit: As in `minimum`.
     """
+    if any(isinstance(value, LeastValue) and value.transit for value in levels.values()):
+        raise InputError("give transit= to by_price, and not to its levels")
     found = {
         price: value if isinstance(value, LeastValue) else LeastValue((value,))
         for price, value in sorted(levels.items())

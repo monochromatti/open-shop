@@ -32,7 +32,10 @@ def test_limits_are_added_replaced_and_dropped_by_name() -> None:
     assert list(schedule.limits) == ["ramp", "firm", "available[g1]"]
     assert "[-20, 20]" in repr(wider)
     assert "[-12, 12]" in repr(base)
-    assert list(wider.drop("available", "ramp")._limits) == ["firm"]
+    fewer = repr(wider.drop("available", "ramp"))
+    assert "firm" in fewer
+    assert "ramp" not in fewer
+    assert "available" not in fewer
     with pytest.raises(op.InputError, match="no limit is named rmp; did you mean ramp"):
         base.drop("rmp")
     with pytest.raises(KeyError, match="did you mean firm"):
@@ -78,8 +81,7 @@ def test_a_level_states_the_storage() -> None:
     assert schedule[lake.storage][0] == pytest.approx(2.875e6)
     assert schedule[lake.level][0] == pytest.approx(97.5)
     upper = cascade.c.upper_a  # A polynomial, 500 m at 5 Mm³
-    known = cascade.case.observe({upper.level: 500.0})._state._values
-    stored = next(v for (kind, part), v in known.items() if part.name == upper.name)
+    stored = cascade.case.observe({upper.level: 500.0}).solve(time_limit="2s")[upper.storage][0]
     assert stored == pytest.approx(5e6)
     with pytest.raises(op.InputError, match=r"lake.level: 300 m lies outside 60 to 120 m"):
         base.observe({lake.level: 300.0})
@@ -141,7 +143,7 @@ def test_everything_that_is_missing_is_named_at_once() -> None:
     [
         ([1.0], "price: 1 values for 24 intervals"),
         ([1.0] * 23 + [None], "price: the value at 2026-03-02 23:00:00 is missing"),
-        ([1.0] * 23 + [math.nan], "is missing: fill it, or use math.inf"),
+        ([1.0] * 23 + [math.nan], "is missing: fill it, or, where nothing is limited"),
         ({0.0: 1.0}, "price: 0.0 is a number, but the case has dates"),
     ],
 )

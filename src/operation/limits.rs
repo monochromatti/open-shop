@@ -252,6 +252,12 @@ fn unlimited(mut side: LimitValue, infinity: f64) -> LimitValue {
     side
 }
 
+/// A side that JSON leaves out: none, or one that is always infinite.
+fn limits_nothing(side: &Option<LimitValue>) -> bool {
+    side.as_ref()
+        .is_none_or(|side| matches!(side.value, Series::Constant(value) if value.is_infinite()))
+}
+
 /// Bounds on a measure of a quantity in windows of time. A limit without
 /// bounds only reports what it observes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -270,13 +276,13 @@ pub struct Limit {
     #[serde(
         default,
         deserialize_with = "minimum",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "limits_nothing"
     )]
     pub min: Option<LimitValue>,
     #[serde(
         default,
         deserialize_with = "maximum",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "limits_nothing"
     )]
     pub max: Option<LimitValue>,
     /// Flow before the start, m³/s, for windows that begin earlier. It is

@@ -9,10 +9,10 @@ from itertools import pairwise
 
 from ._clock import hours
 from ._errors import InputError
-from ._forecast import Forecast
+from ._expectations import Expectations
 from ._json import Json
 from ._limits import AtMostOne, Limit, Rule
-from ._state import Histories, History
+from ._past import Histories, History, summed
 from .components import (
     Boundary,
     Component,
@@ -106,26 +106,22 @@ def explain[T](name: str, state: Callable[[], T]) -> T:
 
 
 @dataclass(frozen=True)
-class Lowering:
+class CoreCase:
     """Knows everything that turns expressions into numbers on the clock of a case."""
 
     network: Network
-    forecast: Forecast
+    expected: Expectations
     past: Histories
     names: dict[Limit, str] = field(default_factory=dict)
     """The name under which the core reports each limit."""
 
     @property
     def start(self) -> float:
-        return self.forecast._starts[0]
+        return self.expected.grid[0]
 
     @property
     def end(self) -> float:
-        return self.forecast._end
-
-    @property
-    def grid(self) -> list[float]:
-        return self.forecast._grid
+        return self.expected.end
 
     def json(
         self, price: Data, rules: Sequence[Rule], terminal: TerminalValue | None
@@ -137,35 +133,33 @@ class Lowering:
         groups = self.terminal(terminal, system) if terminal is not None else []
         case: dict[str, Json] = {
             "system": system,
-            "grid": self.grid,
+            "grid": self.expected.grid,
             "prices": explain("price", lambda: self.values(price)),
             "limits": self.limits(limits),
             "terminal_values": groups,
             "reserve_groups": self.reserves(reserved),
         }
-        if self.past.state._previous_hours is not None:
-            case["previous_interval_hours"] = self.past.state._previous_hours
-        if unused := self.past.unused():
-            raise InputError(f"the case observes {', '.join(unused)}, which the watercourse lacks")
+        if self.past.state.previous_hours is not None:
+            case["previous_interval_hours"] = self.past.state.previous_hours
         return case
 
     def values(self, data: Data) -> Json:
-        known = self.forecast._held(data)
-        if any(math.isinf(v) for v in known.values):
-            raise InputError("only a limit can be infinite")
-        return known.json()
+        return finite(self.expected.held(data)).json()
 
-    def bound(self, limit: Limit, data: Data, *, least: bool) -> Held:
+    def bound(self, data: Data, *, least: bool) -> Held:
         """The value of a limit, in its own unit. Infinity says that nothing is limited."""
-        known = self.forecast._held(data)
+        known = self.expected.held(data)
         nothing = -math.inf if least else math.inf
         if any(math.isinf(v) and v != nothing for v in known.values):
-            raise InputError(f"no value can be {'at least' if least else 'at most'} {-nothing}")
+            side = "at least" if least else "at most"
+            raise InputError(
+                f"no value can be {side} {-nothing}; where nothing is limited, write {nothing}"
+            )
         return known
 
     def reserve_bound(self, limit: Limit, data: Data, *, least: bool) -> Json:
         """As `bound`, for a reserve: at least nothing, and at most all of its units."""
-        known = self.bound(limit, data, least=least)
+        known = self.bound(data, least=least)
         reserve = next(r for r in self.network.reserves if r.name == limit.subject.parts[0].name)
         most = math.fsum(unit._power[1] for unit in reserve.units)
         whole = 0.0 if least else most
@@ -180,12 +174,18 @@ class Lowering:
         ) -> dict[str, Json]:
             return explain(component.name, lambda: component._json(values))
 
+        ranges = {
+            rule.subject.parts[0]
+            for rule in rules
+            if isinstance(rule, Limit) and rule.subject.measure == "range"
+        }
         reservoirs = []
         for lake in w.reservoirs:
-            initial, history = past.storage(Part("reservoir", lake.name))
-            reservoirs.append(
-                {**stated(lake), "initial_storage": initial, "history": history.json()}
-            )
+            part = Part("reservoir", lake.name)
+            row = {**stated(lake), "initial_storage": past.storage(part)}
+            if part in ranges:  # Nothing else looks back on storage.
+                row["history"] = past.get("storage", part).json()
+            reservoirs.append(row)
         units = []
         for plant in w.plants:
             for unit in plant.units:
@@ -204,19 +204,19 @@ class Lowering:
         tunnels = []
         for tunnel in w.tunnels:
             data = stated(tunnel)
-            opening = past.get("opening", Part("tunnel", tunnel.name))
             if tunnel._gate:
+                opening = past.get("opening", Part("tunnel", tunnel.name))
                 data["gate"] = {**tunnel._gate._json(), "history": opening.json()}
-            past.get("flow", Part("tunnel", tunnel.name))
             tunnels.append(data)
         rivers = []
         for river in w.rivers:
             flow = past.get("flow", Part("river", river.name))
-            past.get("flow", Part("river", river.name, arriving=True))
             rivers.append({**stated(river), "history": flow.json()})
         exclusions, waits = [], []
         for rule in rules:
             if isinstance(rule, AtMostOne):
+                if any(isinstance(unit, Plant) for group in rule.groups for unit in group):
+                    raise InputError(f"{rule.label}: at_most_one takes units, not plants")
                 groups = [[unit.name for unit in group] for group in rule.groups]
                 name = rule.label or f"at most one of {groups}"
                 exclusions.append({"name": name, "groups": groups})
@@ -348,30 +348,45 @@ class Lowering:
 
     def limit(self, limit: Limit, name: str) -> Json:
         seen = limit.subject
+        clock = self.expected.clock
         row: dict[str, Json] = {
             "name": name,
             "quantity": self.quantity(seen),
             "measure": seen.measure,
         }
         full: list[float] | None = None
+        """Edges of the whole windows, of which `assessed` can be observed."""
+        assessed: list[float] = []
+        looks_back = seen.measure in ("rate", "change")
         match seen.window:
             case None:
                 pass
             case Always():
                 row["window"] = "always"
             case At(time):
-                row["window"] = {"at": self.forecast._clock.hours(time)}
+                at = clock.hours(time)
+                if at <= self.start and self.past.state.continued:
+                    return None  # It has passed.
+                row["window"] = {"at": at}
             case Rolling(length):
                 row["window"] = {"rolling": hours(length)}
                 full = [0.0, hours(length)]
+                looks_back = True
             case Between(a, b):
-                full = [self.forecast._clock.hours(a), self.forecast._clock.hours(b)]
-                row["window"] = {"periods": full}
+                full = assessed = [clock.hours(a), clock.hours(b)]
             case Every() as every:
                 full, assessed = self.periods(seen, every)
                 if len(assessed) < 2:
                     return None
-                row["window"] = {"periods": assessed}
+        if assessed:
+            row["window"] = {"periods": assessed}
+            looks_back |= assessed[0] < self.start
+
+        def known(data: Data) -> Held:
+            """A value at the start that has a past to be compared with holds in it too."""
+            value = self.expected.held(data)
+            return value.from_long_ago(self.start) if looks_back else value
+
         # An amount in m³ or MWh is a mean of m³/s or MW over the window.
         unit = (1 / 3600 if seen.kind == "flow" else 1.0) if seen.amount else 1.0
         edges = full if seen.amount else None
@@ -381,27 +396,50 @@ class Lowering:
         for side, bound in (("min", limit.lower), ("max", limit.upper)):
             if bound is None:
                 continue
-            value = self.bound(limit, bound, least=side == "min")
+            self.bound(bound, least=side == "min")
+            value = known(bound)
             if value.constant and math.isinf(value.values[0]):
                 continue
+            if seen.window is None and seen.measure == "value":
+                self.starts_within(seen, value, least=side == "min")
             if edges is not None:
+                for a, b in pairwise(assessed):
+                    if value.changes_between(a, b):
+                        raise InputError(
+                            f"the bound of a total changes between {clock.time(a)} and "
+                            f"{clock.time(b)}: give one value for each whole period"
+                        )
                 value = value.per_hour(edges).scaled(unit)
             row[side] = value.json()
             if limit.price is not None:
-                price = {"value": value.json(), "price": self.values(limit.price)}
+                price = {"value": value.json(), "price": finite(known(limit.price)).json()}
                 row[side] = price if allowance is None else {**price, "allowance": allowance}
         if limit.condition is not None:
             if isinstance(limit.condition, Running):
                 row["when"] = {"running": limit.condition._subject.parts[0].name}
             else:
                 row["when"] = {"starting": limit.condition.part.name}
-        parts = [unit for part in seen.parts for unit in self.network.units_of(part)]
-        history = self.past.limit(name, parts)
-        if seen.kind == "flow" and not history.times:
+        if seen.kind == "flow":
             history = self.summed_past(seen)
-        if history.times:
-            row["history"] = history.json()
+            if history.times:
+                row["history"] = history.json()
         return row
+
+    def starts_within(self, seen: Subject, value: Held, *, least: bool) -> None:
+        """Refuse a limit on storage or level that the case breaks as it starts."""
+        part = seen.parts[0]
+        if seen.kind not in ("storage", "level") or part.group != "reservoir":
+            return
+        observed = self.past.storage(part)
+        if seen.kind == "level":
+            lake = next(r for r in self.network.reservoirs if r.name == part.name)
+            observed = lake._level_at(observed)
+        bound = value.at(self.start)
+        if bound is None:
+            return
+        beyond = bound - observed if least else observed - bound
+        if beyond > 1e-6 * max(1.0, abs(bound)):
+            raise InputError(f"{seen!r} is {observed:g} at the start, which is outside the limit")
 
     def quantity(self, seen: Subject) -> Json:
         names = [p.name for p in seen.parts]
@@ -423,55 +461,64 @@ class Lowering:
 
     def added(self, seen: Subject) -> Held:
         """Known flow in a sum."""
-        terms = [self.forecast._held(data) for data in (0.0, *seen.added)]
+        terms = [self.expected.held(data) for data in (0.0, *seen.added)]
         return total(terms)
 
     def periods(self, seen: Subject, every: Every) -> tuple[list[float], list[float]]:
         """Edges of the calendar periods, and of those that can be assessed."""
-        clock = self.forecast._clock
+        clock = self.expected.clock
         full = clock.periods(every.length, self.start, self.end)
         edges = list(full)
         if seen.measure == "range":
-            # The part inside the horizon counts.
-            edges[0] = max(edges[0], self.start)
+            # What is known of the level before the start counts too.
+            past = self.past.get("storage", Part("reservoir", seen.parts[0].name))
+            first = past.times[0] if past.times else self.start
+            edges[0] = max(edges[0], first)
             return full, edges
         begins = edges[0] < self.start and not self.known(seen, edges[0])
         ends = edges[-1] > self.end
         if every.partial == "error" and (begins or ends):
             a, b = (edges[0], edges[1]) if begins else (edges[-2], edges[-1])
             why = "begins in an unknown past" if begins else "ends after the case"
+            share = ", with that share of the bound" if seen.amount else ""
             raise InputError(
                 f"the period from {clock.time(a)} to {clock.time(b)} {why}; "
-                "pass partial='clip' to assess the known part or partial='drop' to skip it"
+                f"pass partial='clip' to assess the known part{share}, or partial='drop' to skip it"
             )
         if every.partial == "clip":
             edges[0] = self.start if begins else edges[0]
             edges[-1] = self.end if ends else edges[-1]
         else:
             edges = edges[1 if begins else 0 : -1 if ends else None]
+        if seen.measure == "change" and seen.kind in ("flow", "power") and not begins:
+            # The first period is compared with the one before it, if that is known.
+            earlier = clock.periods(every.length, full[0] - 1e-6, full[0])[0]
+            if self.known(seen, earlier):
+                full, edges = [earlier, *full], [earlier, *edges]
         return full, edges
+
+    def terms(self, seen: Subject) -> list[History]:
+        """The past of each object in a sum. A plant has those of its units."""
+        parts = [unit for part in seen.parts for unit in self.network.units_of(part)]
+        return [self.past.get(seen.kind, part) for part in parts]
 
     def known(self, seen: Subject, time: float) -> bool:
         """Whether the past of a flow or power is known from `time` on."""
         if seen.kind not in ("flow", "power"):
             return False
-        parts = [unit for part in seen.parts for unit in self.network.units_of(part)]
-        return all(self.past.get(seen.kind, part).reaches(time) for part in parts)
+        return all(term.reaches(time) for term in self.terms(seen))
 
     def summed_past(self, seen: Subject) -> History:
-        """Past of a sum with tunnels or arrivals, which have no history of their own."""
-        if not any(p.arriving or p.group == "tunnel" for p in seen.parts) or seen.added:
+        """Past of a sum with tunnels or arrivals, which the core has no history of."""
+        if not any(p.arriving or p.group == "tunnel" for p in seen.parts):
             return History()
-        parts = [unit for part in seen.parts for unit in self.network.units_of(part)]
-        terms = [self.past.get("flow", part) for part in parts]
-        if not all(term.times for term in terms):
-            return History()
-        first = max(term.times[0] for term in terms)
-        edges = sorted({t for term in terms for t in term.times if t >= first})
-        return History(
-            tuple(edges),
-            tuple(math.fsum(term.at(a) for term in terms) for a, _ in pairwise(edges)),
-        )
+        return summed(self.terms(seen), [self.expected.held(data) for data in seen.added])
+
+
+def finite(known: Held) -> Held:
+    if any(math.isinf(v) for v in known.values):
+        raise InputError("only a limit can be infinite")
+    return known
 
 
 def levels(

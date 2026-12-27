@@ -13,14 +13,14 @@ from numbers import Real
 from typing import Self, cast
 
 from . import _native
-from ._case import Lowering, Network, explain, levels
 from ._clock import Clock, Duration, Time, moment, seconds, times
-from ._errors import InputError, choices
-from ._forecast import Forecast
+from ._core_case import CoreCase, Network, explain, levels
+from ._errors import InputError, NoSolutionError, choices
+from ._expectations import Expectations
 from ._json import Json
 from ._limits import AtMostOne, Limit, Rule, WaitAfterClosing
-from ._state import Histories, Past, State, observed
-from .components import OutsideLevel, Reservoir
+from ._past import Histories, Observed, Past, observed
+from .components import OutsideLevel, Reservoir, River
 from .expected import (
     PRICE,
     Data,
@@ -31,10 +31,12 @@ from .expected import (
     Worth,
     anchored,
     brief,
-    dated,
+    points,
 )
 from .quantities import (
     Allocation,
+    At,
+    Between,
     Flow,
     LeastValue,
     Level,
@@ -92,7 +94,7 @@ class Case:
     times: tuple[Time, ...]
     """When each interval begins, and decisions can change."""
     end: Time
-    _state: State = field(default_factory=State)
+    _observed: Observed = field(default_factory=Observed)
     _expected: Mapping[Expected, Dated] = field(default_factory=dict)
     _worth: Mapping[Worth, float] = field(default_factory=dict)
     _future: TerminalValue | None = None
@@ -104,7 +106,7 @@ class Case:
         cls, network: Network, start: Time, end: Time, every: Duration | Mapping[Time, Duration]
     ) -> Case:
         start, end = moment(start), moment(end)
-        clock = Clock(start if isinstance(start, datetime) else None)
+        clock = Clock.starting(start)
         steps = every if isinstance(every, Mapping) else {start: every}
         lengths = {clock.hours(t): (moment(t), step) for t, step in steps.items()}
         begins = sorted(lengths)
@@ -146,23 +148,26 @@ class Case:
         ```
 
         There, `running` or `opening` as a number says how it is just now.
+
+        What is observed says how it was, not how it will be. The solver may start the
+        unit again at once, unless a limit such as `g1.running <= {noon: 0, evening: 1}`
+        says how long it is out.
         """
         lakes = {lake.name: lake for lake in self._network.reservoirs}
         known = _observable(self._network)
+        names = [f"{p.name}.{'arrival' if p.arriving else kind}" for kind, p in known]
         found: dict[tuple[str, Part], Past] = {}
         for quantity, past in values.items():
             kind, part = observed(quantity)
-            if part not in known:
-                raise InputError(
-                    f"cannot observe {quantity!r}; {choices(part.name, (p.name for p in known))}"
-                )
+            if (kind, part) not in known:
+                raise InputError(f"cannot observe {quantity!r}; {choices(repr(quantity), names)}")
             course = _past(quantity, past)
             if kind == "level":
                 kind, course = "storage", _storage(lakes[part.name], course)
             if (kind, part) in found:
                 raise InputError(f"{part.name}: give either its level or its storage")
             found[kind, part] = course
-        return replace(self, _state=self._state.corrected(found))
+        return replace(self, _observed=self._observed.corrected(found))
 
     def expect[K: Expectable](self, values: Mapping[K, Values | TerminalValue]) -> Self:
         """State what comes from outside: prices, inflows, and what water will be worth.
@@ -210,7 +215,7 @@ class Case:
         ```
 
         `Schedule.limits` has the outcomes by name, and several of a kind as
-        `available[g1]`.
+        `available[g1]`. Limits whose names come from a table are given as `**limits`.
         """
         stated = {name: _rules(name, given, self.times, self.end) for name, given in limits.items()}
         return replace(self, _limits={**self._limits, **stated})
@@ -225,7 +230,8 @@ class Case:
     def continue_from(self, schedule: Schedule, *, at: Time | None = None) -> Self:
         """Start where an earlier schedule has been carried out until `at`.
 
-        The start of the case moves to `at`, which by default is where it is. All that
+        The start of the case moves to `at`, which by default is where it is. That may
+        also be the end of the schedule, such as when each day has one of its own. All that
         was observed before gives way to what the schedule has done. The solver first
         tries to improve on the rest of the schedule. Where the schedule itself starts,
         nothing has been done, and that is all that it is used for.
@@ -234,21 +240,28 @@ class Case:
         base.continue_from(morning, at=noon).observe({lake.level: 97.5}).solve()
         ```
         """
+        ours, theirs = (_observable(network) for network in (self._network, schedule._network))
+        if ours != theirs:
+            raise InputError("the schedule is one of another watercourse")
         now = moment(at) if at is not None else self.start
-        clock = Clock(self.start if isinstance(self.start, datetime) else None)
+        clock = Clock.starting(self.start)
         hour = clock.hours(now)
         if not clock.hours(self.start) - 1e-9 <= hour < clock.hours(self.end):
             raise InputError(f"{now} lies outside the case, {self.start} to {self.end}")
         if abs(hour - clock.hours(schedule.start)) < 1e-9 and now == self.start:
             return replace(self, _earlier=schedule)
-        steps = schedule._forecast[PRICE].times
-        if not any(abs(hour - clock.hours(t)) < 1e-9 for t in steps[1:]):
+        edges = [clock.hours(schedule._clock.time(t)) for t in schedule._grid]
+        if not any(abs(hour - t) < 1e-9 for t in edges[1:]):
             raise InputError(
                 f"{now} is not between two intervals of the schedule, "
                 f"which goes from {schedule.start} to {schedule.end}"
             )
         later = (t for t in self.times if clock.hours(t) > hour + 1e-9)
-        return replace(self, times=(now, *later), _state=schedule._state_at(now), _earlier=schedule)
+        # After its end, a schedule has no decisions to start from.
+        earlier = schedule if hour < edges[-1] - 1e-9 else None
+        return replace(
+            self, times=(now, *later), _observed=schedule._observed_at(now), _earlier=earlier
+        )
 
     # What to do with it
 
@@ -258,7 +271,7 @@ class Case:
         Raises:
             InputError: Something is missing, malformed or inconsistent.
         """
-        case, _ = self._lowered()
+        case, _ = self._for_core()
         _native.check(json.dumps(case))
         return self
 
@@ -283,10 +296,10 @@ class Case:
             InfeasibleError: No schedule can keep every limit.
             NoSolutionError: No verified schedule was found, or none within the gap.
         """
-        case, lowering = self._lowered()
+        case, core = self._for_core()
         earlier, shift = self._earlier, 0.0
         if earlier is not None and earlier._clock.origin is not None:
-            shift = lowering.forecast._clock.hours(earlier._clock.origin)
+            shift = core.expected.clock.hours(earlier._clock.origin)
         solution = _native.solve(
             json.dumps(case),
             seconds=seconds(time_limit),
@@ -295,21 +308,30 @@ class Case:
             start=earlier._solution if earlier is not None else None,
             shift=shift,
         )
-        return Schedule(solution, self._network, lowering.forecast, lowering.names)
+        schedule = Schedule(solution, core)
+        if not schedule.verified:
+            # The core falls back on where it started, such as an earlier schedule.
+            raise NoSolutionError(f"no schedule was found that keeps every limit: {schedule!r}")
+        return schedule
 
     def simulate[D: Decision](self, decisions: Mapping[D, Values]) -> Schedule:
         """Simulate given decisions without optimizing them.
 
         They state the flow of every unit and of every river that starts at a
         reservoir, and the opening of every gate. A reserve that is left out is 0.
+        The flow of a river includes its natural inflow.
         A unit runs while its flow is positive, unless `running` is stated.
-        The result need not keep the limits; see `Schedule.verified`.
+        The result need not keep the limits; see `Schedule.violations`.
         """
-        case, lowering = self._lowered()
-        starts = lowering.forecast._starts
+        case, core = self._for_core()
+        expected = core.expected
+        starts = expected.starts
         stated: dict[tuple[str, Part], list[float]] = {}
         for quantity, data in decisions.items():
-            values = lowering.forecast._held(_dated(repr(quantity), data, self.times, self.end))
+            name = repr(quantity)
+            steps = _dated(name, data, self.times, self.end)
+            _cover(name, steps, expected.clock, starts[0], expected.end)
+            values = explain(name, lambda steps=steps: expected.held(steps))
             row = [values.at(t) for t in starts]
             seen = quantity._subject
             if len(seen.parts) != 1 or any(v is None for v in row):
@@ -328,13 +350,21 @@ class Case:
             take("running", unit) if ("running", unit) in stated else flow
             for unit, flow in zip(units, flows, strict=True)
         ]
+
+        def released(river: River) -> list[float]:
+            """What is let out of the reservoir, beside the natural inflow."""
+            if not isinstance(river.source, Reservoir):
+                return idle
+            flow = take("flow", Part("river", river.name))
+            out = [q - own for q, own in zip(flow, expected[river.inflow], strict=True)]
+            if min(out) < -1e-6:
+                raise InputError(f"{river.name}.flow is less than its natural inflow")
+            return [max(0.0, q) for q in out]
+
         controls: dict[str, Json] = {
             "unit_flow": flows,
             "commitment": [[v > 0 for v in row] for row in running],
-            "river_withdrawal": [
-                take("flow", Part("river", r.name)) if isinstance(r.source, Reservoir) else idle
-                for r in w.rivers
-            ],
+            "river_withdrawal": [released(river) for river in w.rivers],
             "tunnel_opening": [
                 take("opening", Part("tunnel", t.name)) if t._gate else [1.0] * len(starts)
                 for t in w.tunnels
@@ -356,15 +386,15 @@ class Case:
             names = ", ".join(f"{part.name}.{kind}" for kind, part in stated)
             raise InputError(f"{names} cannot be prescribed: it follows from the other decisions")
         solution = _native.simulate(json.dumps(case), json.dumps(controls))
-        return Schedule(solution, w, lowering.forecast, lowering.names)
+        return Schedule(solution, core)
 
-    def _lowered(self) -> tuple[dict[str, Json], Lowering]:
+    def _for_core(self) -> tuple[dict[str, Json], CoreCase]:
         self._complete()
-        forecast = Forecast(self.times, self.end, self._expected)
-        past = Histories(self._state, forecast._clock, forecast._starts[0])
-        lowering = Lowering(self._network, forecast, past)
+        expected = Expectations(self.times, self.end, self._expected)
+        past = Histories(self._observed, expected.clock, expected.starts[0])
+        core = CoreCase(self._network, expected, past)
         rules = [rule for group in self._limits.values() for rule in group]
-        return lowering.json(PRICE, rules, self._terminal()), lowering
+        return core.json(PRICE, rules, self._terminal()), core
 
     def _terminal(self) -> TerminalSum:
         """Water values and future income together."""
@@ -378,7 +408,11 @@ class Case:
     def _complete(self) -> None:
         """Name everything that is missing at once."""
         lakes = self._network.reservoirs
-        unseen = [f"{lake.name}.level" for lake in lakes if not self._state.gives(lake.storage)]
+        unseen = [
+            f"{lake.name}.level"
+            for lake in lakes
+            if ("storage", lake.storage._subject.parts[0]) not in self._observed.values
+        ]
         valued = {
             part
             for term in self._terminal().terms
@@ -399,46 +433,57 @@ class Case:
         self._in_time()
 
     def _in_time(self) -> None:
-        """Refuse series of other days, which would otherwise be held or do nothing."""
-        clock = Clock(self.start if isinstance(self.start, datetime) else None)
+        """Refuse series that do not cover the case, whose gaps would do nothing or hold."""
+        clock = Clock.starting(self.start)
         start, end = clock.hours(self.start), clock.hours(self.end)
         for key, values in self._expected.items():
-            first = explain(repr(key), lambda v=values: _first(v, clock))
-            if first > start + 1e-9:
+            _cover(repr(key), values, clock, start, end)
+            if isinstance(values, Series) or (known := points(values)) is None:
+                continue
+            name = repr(key)
+            hours = sorted(explain(name, lambda k=known: [clock.hours(t) for t, _ in k]))
+            if not hours:
+                raise InputError(f"{name}: there are no values")
+            if hours[0] > start + 1e-9:
                 raise InputError(
-                    f"{key!r}: the first value is from {clock.time(first)}, "
+                    f"{key!r}: the first value is from {clock.time(hours[0])}, "
                     f"but the case starts {self.start}"
                 )
-        for rules in self._limits.values():
-            for rule in rules:
-                sides = (rule.lower, rule.upper) if isinstance(rule, Limit) else ()
-                for side in sides:
-                    if side is None or isinstance(side, Expected):
-                        continue
-                    name = rule.label or ""
-                    if explain(name, lambda s=side: _first(s, clock)) >= end:
-                        raise InputError(f"{rule.label}: its values begin after the case")
-        # The last value would hold for ever, so a series that is too short is not noticed.
-        for key, values in self._expected.items():
-            if isinstance(values, Series):
-                until = clock.hours(values.ends[-1])
-            else:
-                # Steps hold their last value, but a mapping of prices has one for each time.
-                hours = sorted(map(clock.hours, dated(values) or {})) if key == PRICE else []
-                if len(hours) < 2:
-                    continue
-                until = 2 * hours[-1] - hours[-2]
+            # Steps hold their last value, but a mapping of prices has one for each time.
+            until = 2 * hours[-1] - hours[-2] if key == PRICE and len(hours) > 1 else end
             if until < end - 1e-9:
                 raise InputError(
                     f"{key!r}: known until {clock.time(until)}, but the case ends {self.end}"
                 )
+        for rule in (rule for rules in self._limits.values() for rule in rules):
+            if not isinstance(rule, Limit):
+                continue
+            match rule.subject.window:
+                case At(time):
+                    a = b = clock.hours(time)
+                case Between(first, last):
+                    a, b = max(start, clock.hours(first)), min(end, clock.hours(last))
+                case _:
+                    a, b = start, end
+            for values in (rule.lower, rule.upper, rule.price, *rule.subject.added):
+                if isinstance(values, Series):
+                    _cover(rule.name, values, clock, a, b)
+                elif isinstance(values, Mapping) and (known := points(values)) is not None:
+                    if (
+                        explain(
+                            rule.name,
+                            lambda k=known: min((clock.hours(t) for t, _ in k), default=end),
+                        )
+                        >= end
+                    ):
+                        raise InputError(f"{rule.name}: its values begin after the case")
 
     # Showing it
 
     def _said(self) -> dict[str, list[tuple[str, str]]]:
         future = [("future_income", "from the water that is left")] if self._future else []
         return {
-            "observe": self._state.described(),
+            "observe": self._observed.described(),
             "expect": [
                 *((repr(key), brief(value)) for key, value in self._expected.items()),
                 *((repr(key), f"{value:g}") for key, value in self._worth.items()),
@@ -470,18 +515,50 @@ class Case:
         return f"<p>{html.escape(self._title())}</p><table>{rows}</table>"
 
 
-def _first(values: Values, clock: Clock) -> float:
-    """Hour from which values are known."""
-    return min(map(clock.hours, dated(values) or {}), default=-math.inf)
+def _cover(name: str, values: Dated, clock: Clock, start: float, end: float) -> None:
+    """Refuse a series that says nothing about some time from start to end."""
+    if not isinstance(values, Series):
+        return
+
+    def cover() -> None:
+        steps = sorted(
+            (clock.hours(a), clock.hours(b)) for a, b in zip(values.times, values.ends, strict=True)
+        )
+        if not steps:
+            raise InputError("there are no values")
+        first, last = steps[0][0], steps[-1][1]
+        if first > start + 1e-9:
+            raise InputError(
+                f"the first value is from {clock.time(first)}, but it is needed "
+                f"from {clock.time(start)}"
+            )
+        if last < end - 1e-9:
+            raise InputError(
+                f"known until {clock.time(last)}, but it is needed until {clock.time(end)}"
+            )
+        for (_, a), (b, _) in pairwise(steps):
+            if b > a + 1e-9 and a < end and b > start:
+                raise InputError(
+                    f"no value is known from {clock.time(a)} to {clock.time(b)}: fill the gap, or "
+                    "give a mapping {time: value}, which holds each value until the next time"
+                )
+
+    explain(name, cover)
 
 
-def _observable(network: Network) -> list[Part]:
+def _observable(network: Network) -> list[tuple[str, Part]]:
     w = network
+    units = [Part("unit", unit.name) for plant in w.plants for unit in plant.units]
     return [
-        *(Part("reservoir", r.name) for r in w.reservoirs),
-        *(Part("unit", unit.name) for plant in w.plants for unit in plant.units),
-        *(Part("tunnel", t.name) for t in w.tunnels),
-        *(Part("river", r.name, arriving) for r in w.rivers for arriving in (False, True)),
+        *((kind, Part("reservoir", r.name)) for r in w.reservoirs for kind in ("level", "storage")),
+        *((kind, unit) for unit in units for kind in ("running", "flow", "power")),
+        *(("opening", Part("tunnel", t.name)) for t in w.tunnels if t._gate),
+        *(("flow", Part("tunnel", t.name)) for t in w.tunnels),
+        *(
+            ("flow", Part("river", r.name, arriving))
+            for r in w.rivers
+            for arriving in (False, True)
+        ),
     ]
 
 
@@ -501,24 +578,28 @@ def _expectable(network: Network) -> list[Expectable]:
 
 
 def _past(quantity: Quantity | Level, past: Past) -> Past:
+    if isinstance(past, Real) and math.isfinite(past):
+        return float(past)
     try:
-        course = anchored(past, (), 0.0)
-    except InputError:
-        raise InputError(
-            f"{quantity!r}: observe one number, or a past with times, {{time: value}}"
-        ) from None
-    if isinstance(course, Expected):
-        raise InputError(f"{quantity!r}: give numbers, not {course!r}")
-    numbers = dated(course) if not isinstance(course, float) else {0.0: course}
-    if numbers is None or not numbers or not all(map(math.isfinite, numbers.values())):
+        known = points(past)
+    except InputError as error:
+        raise InputError(f"{quantity!r}: {error}") from None
+    if isinstance(past, (Real, Expected)) or known is None:
+        raise InputError(f"{quantity!r}: observe one number, or a past with times, {{time: value}}")
+    if not known or not all(math.isfinite(v) for _, v in known):
         raise InputError(f"{quantity!r}: a value is missing or not finite")
-    return course if isinstance(course, float) else cast(Past, numbers)
+    if isinstance(past, Mapping):
+        return cast(Past, dict(known))
+    times, values = zip(*known, strict=True)
+    return Series(times, times, values)
 
 
 def _storage(lake: Reservoir, level: Past) -> Past:
     if isinstance(level, float):
         return lake._storage_at(level)
-    return {t: lake._storage_at(v) for t, v in (dated(level) or {}).items()}
+    if isinstance(level, Series):
+        return replace(level, values=tuple(lake._storage_at(v) for v in level.values))
+    return cast(Past, {t: lake._storage_at(v) for t, v in points(level) or []})
 
 
 def _dated(name: str, value: Data, times: tuple[Time, ...], end: Time) -> Dated:
@@ -541,6 +622,9 @@ def _rules(
 ) -> tuple[Rule, ...]:
     kinds = (Limit, AtMostOne, WaitAfterClosing)
     several = not isinstance(given, kinds) and isinstance(given, Iterable)
+    if several and isinstance(getattr(given, "index", None), Iterable):
+        # A series of pandas on the left compares its rows one by one.
+        raise InputError(f"{name}: write the quantity first, as in station.power <= series")
     rules: list[object] = [*cast(Iterable[Rule], given)] if several else [given]
     found: list[Rule] = []
     for rule in rules:

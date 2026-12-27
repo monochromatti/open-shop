@@ -17,8 +17,11 @@ class Series(Sequence[float]):
     """Numbers over time. It works wherever a sequence of numbers does.
 
     ```python
-    max(series), series[0], numpy.asarray(series), dict(zip(series.times, series))
+    max(series), series[0], numpy.asarray(series), list(zip(series.times, series))
     ```
+
+    Another case takes it as it is. As the keys of a mapping, the two hours that a clock
+    repeats in autumn are equal, so one of them would be lost.
     """
 
     times: tuple[Time, ...]

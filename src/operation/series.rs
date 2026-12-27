@@ -17,7 +17,7 @@ pub enum Series {
 }
 
 /// JSON has no infinity and writes it as `null`. That is read as not-a-number,
-/// which only a [`LimitValue`](crate::LimitValue) can interpret.
+/// which only the sides of a [`Limit`](crate::Limit) can interpret.
 fn numbers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
     let values = Vec::<Option<f64>>::deserialize(d)?;
     Ok(values.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect())

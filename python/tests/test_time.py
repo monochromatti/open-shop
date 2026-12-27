@@ -31,7 +31,7 @@ def case(start: datetime, hours: int) -> op.Case:
 
 
 def lowered(known: op.Case) -> dict[str, Any]:
-    return cast(dict[str, Any], json.loads(json.dumps(known._lowered()[0])))
+    return cast(dict[str, Any], json.loads(json.dumps(known._for_core()[0])))
 
 
 def windows(limit: op.Rule, known: op.Case) -> list[Any]:
@@ -105,7 +105,7 @@ def test_a_schedule_continues_as_the_core_continues_it() -> None:
         least=bypass.flow >= 2,
     )
     first = base.solve(time_limit="2s")
-    core = json.loads(first._solution.remaining_case(7.0))
+    core = json.loads(first._solution.carry_out(7.0))
     ours = lowered(base.continue_from(first, at=start + timedelta(hours=7)))
 
     def shifted(history: dict[str, list[float]]) -> tuple[list[float], list[float]]:
@@ -303,8 +303,10 @@ def test_dates_decide_where_values_belong() -> None:
     with pytest.raises(op.InputError, match=r"Lake\.inflow: known until 2026-01-01 06:00"):
         known.expect({lake.inflow: prices(start, 6)}).validate()
     known.expect({lake.inflow: {start: 5.0, start + timedelta(hours=1): 6.0}}).validate()
-    known.limit(cap=station.power <= prices(start, 6)).validate()  # Holds until it changes.
-    late = station.power <= prices(start + timedelta(days=2), 24)
+    with pytest.raises(op.InputError, match="cap: known until 2026-01-01 06:00"):
+        known.limit(cap=station.power <= prices(start, 6)).validate()
+    known.limit(cap=station.power <= {start: 9.0}).validate()  # Steps hold until they change.
+    late = station.power <= {start + timedelta(days=2): 9.0}
     with pytest.raises(op.InputError, match="cap: its values begin after the case"):
         known.limit(cap=late).validate()
 

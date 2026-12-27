@@ -142,9 +142,12 @@ impl Solution {
             }
             "reservoir.level" => {
                 let r = object("reservoir")?;
-                let level = |v: &f64| system.reservoirs[r].level.level(*v).map_err(raise);
-                let levels = s.storage[r].iter().map(level).collect::<PyResult<_>>()?;
-                (time.node(r).into(), levels)
+                // A simulation can empty a reservoir below its level curve.
+                let level = |v: &f64| system.reservoirs[r].level.trial_level(*v);
+                (
+                    time.node(r).into(),
+                    s.storage[r].iter().map(level).collect(),
+                )
             }
             "junction.level" => {
                 let j = (system.junctions().iter())
@@ -258,10 +261,7 @@ impl Solution {
         Ok(json!({
             "objective": s.objective,
             "grid": s.operating_grid,
-            "feasible": s.validation.feasible,
             "verified": s.validation.feasible && converged,
-            "status": s.solver_status,
-            "validation": s.validation,
             "limits": s.limits,
             "income": self.problem.objective_components(s).map_err(raise)?,
             "bound": self.bound,
@@ -270,25 +270,32 @@ impl Solution {
         .to_string())
     }
 
-    /// The case that remains at an operating boundary, as JSON.
-    fn remaining_case(&self, py: Python<'_>, time: f64) -> PyResult<String> {
-        let case = py
-            .detach(|| self.problem.restart_case(&self.schedule, time))
-            .map_err(raise)?;
+    /// The case after carrying out the schedule until an operating boundary, as JSON.
+    fn carry_out(slf: Py<Self>, py: Python<'_>, time: f64) -> PyResult<String> {
+        let case = interruptible(py, move || {
+            let solution = slf.get();
+            solution.problem.carry_out(&solution.schedule, time)
+        })?;
         serde_json::to_string(&case).map_err(malformed)
     }
 
     /// Value of one more m³ of inflow by reservoir and interval, if the
     /// schedule is stationary, and the stationarity residual.
-    fn inflow_values(&self, py: Python<'_>, seconds: f64) -> PyResult<(Option<Prices>, f64)> {
+    fn inflow_values(
+        slf: Py<Self>,
+        py: Python<'_>,
+        seconds: f64,
+    ) -> PyResult<(Option<Prices>, f64)> {
         let options = SolveOptions {
             time_limit: seconds,
             ..Default::default()
         };
-        let values: InflowValues = py
-            .detach(|| self.problem.inflow_values(&self.schedule, &options))
-            .map_err(raise)?;
-        let reservoirs = self.problem.case().system.reservoirs.iter();
+        let solution = slf.clone_ref(py);
+        let values: InflowValues = interruptible(py, move || {
+            let solution = solution.get();
+            solution.problem.inflow_values(&solution.schedule, &options)
+        })?;
+        let reservoirs = slf.get().problem.case().system.reservoirs.iter();
         let named = |rows: &[Vec<f64>]| {
             let names = reservoirs.map(|r| r.name.clone());
             names.zip(rows.iter().cloned()).collect()
@@ -360,7 +367,7 @@ fn check(py: Python<'_>, case: &str) -> PyResult<()> {
 fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
     let case: ScheduleCase = serde_json::from_str(case).map_err(malformed)?;
     let controls: Controls = serde_json::from_str(controls).map_err(malformed)?;
-    py.detach(|| {
+    interruptible(py, move || {
         let problem = SchedulingProblem::from_owned(case)?;
         let mut schedule = problem.reconstruct(&controls)?;
         let (_, error) = problem.validate_replay(&schedule, &TimeAccuracy::default())?;
@@ -371,7 +378,6 @@ fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
             bound: None,
         })
     })
-    .map_err(raise)
 }
 
 /// Hydraulic data of a section, as JSON.

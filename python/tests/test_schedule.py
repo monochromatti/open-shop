@@ -80,18 +80,19 @@ def test_a_study_adds_limits_to_a_problem(schedule: op.Schedule) -> None:
     assert schedule.objective > 0
 
 
-def test_inflow_has_a_value(schedule: op.Schedule) -> None:
-    try:
-        value = schedule.inflow_value(lake)
-    except op.NoSolutionError as error:
-        pytest.skip(f"this plan has no single price: {error}")
+def test_inflow_is_worth_what_one_more_unit_earns(schedule: op.Schedule) -> None:
+    value = schedule.inflow_value(lake)
     assert len(value) == 24
-    assert min(value) >= 0
+    for hour in (0, 12):
+        inflow = [6.0 + (h == hour) for h in range(24)]
+        wetter = base.expect({lake.inflow: inflow}).continue_from(schedule).solve(time_limit="5s")
+        earned = (wetter.objective - schedule.objective) / 3600
+        assert earned == pytest.approx(value[hour], rel=1e-3)
 
 
 def test_infeasible_limits_are_an_error() -> None:
     full = base.limit(full=lake.storage.at(example.start + timedelta(hours=2)) >= 4e6)
-    with pytest.raises((op.InfeasibleError, op.NoSolutionError)):
+    with pytest.raises(op.InfeasibleError):
         full.solve(time_limit="5s")
 
 
@@ -109,24 +110,6 @@ def test_a_limit_on_arrivals_needs_those_before_the_start() -> None:
     result = limited.observe(past).solve(time_limit="2s")
     assert result.verified
     assert result.trace(c.left.arrival)[0] == pytest.approx(9.0, abs=0.5)
-
-
-def test_an_interrupt_reaches_python_at_once() -> None:
-    week = (
-        valley.case(example.start, example.start + timedelta(days=7), every="1h")
-        .observe({lake.level: 100.0})
-        .expect({spot: example.prices * 7, lake.inflow: 6.0, lake.water_value: 0.009})
-    )
-    previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
-    began = time.monotonic()
-    try:
-        signal.setitimer(signal.ITIMER_REAL, 0.5)
-        with pytest.raises(KeyboardInterrupt):
-            week.solve(gap=1e-9, time_limit="6s")
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-    assert time.monotonic() - began < 2.0
 
 
 def test_validate_finds_what_solve_would_refuse() -> None:
@@ -178,3 +161,145 @@ def test_water_is_valued_between_two_prices(sold: op.Schedule) -> None:
 
     end = schedule[m.lake.storage.at(schedule.end)][0]
     assert schedule.income.reservoirs == pytest.approx(value(end) - value(3e6))
+
+
+def test_down_reserves_are_told_from_up(sold: op.Schedule) -> None:
+    m = market.market
+    held = (
+        market.case.expect({m.fcr.up.price: 0.0, m.fcr.down.price: 20.0})
+        .drop("owed", "offered")
+        .limit(down=m.fcr.down <= 4, owed=(m.fcr.down >= 5).or_pay(1.0))
+        .solve(time_limit="2s")
+    )
+    down = held[m.fcr.down]
+    assert max(down) == pytest.approx(4, abs=1e-4)
+    assert held.income.reserves == pytest.approx(20 * sum(down))
+    missing = [5 - mw for mw in down]
+    assert [-mw for mw in held.limits["owed"].deviations] == pytest.approx(missing, abs=1e-5)
+
+
+UNEVEN = valley.case(
+    example.start,
+    example.start + timedelta(hours=4),
+    every={example.start: "30m", example.start + timedelta(hours=2): "1h"},
+)
+
+
+def uneven() -> op.Case:
+    return UNEVEN.observe({lake.level: 100.0, g1.running: 1, g1.flow: 10.0, g1.power: 6.0}).expect(
+        {spot: 50.0, lake.inflow: 6.0, lake.water_value: 0.009}
+    )
+
+
+def test_rates_are_per_hour_whatever_the_steps() -> None:
+    """Flow changes between the middles of intervals, and storage over each of them."""
+    flows = [10.0, 12.0, 12.0, 9.0, 15.0, 10.0]
+    hours = [0.5, 0.5, 0.5, 0.75, 1.0]
+    rates = [(b - a) / h for a, b, h in zip(flows, flows[1:], hours, strict=False)]
+    result = (
+        uneven()
+        .limit(
+            ramp=station.flow.rate() <= 3,
+            level=lake.level.rate() <= 0,
+            water=lake.storage.rate().abs() <= 1,
+        )
+        .simulate({g1.flow: flows})
+    )
+    assert list(result[station.flow.rate()]) == pytest.approx(rates)
+    ramp = result.limits["ramp"]
+    assert list(ramp.values) == pytest.approx([0.0, *rates])
+    assert list(ramp.deviations) == pytest.approx([0.0, *(max(0.0, r - 3) for r in rates)])
+    water = [3600 * (6.0 - q) for q in flows]
+    assert list(result[lake.storage.rate()]) == pytest.approx(water)
+    assert list(result.limits["water"].values) == pytest.approx(water)
+    assert list(result.limits["level"].values) == pytest.approx([w * 60 / 3e6 for w in water])
+
+
+def test_a_range_sees_what_lies_within_the_period() -> None:
+    result = uneven().simulate({g1.flow: [20.0, 20.0, 0.0, 0.0, 0.0, 0.0]})
+    level = result.trace(lake.level)
+    assert result[lake.level.range(every="4h")][0] == pytest.approx(max(level) - min(level))
+    assert min(level) < min(level[0], level[-1])
+
+
+def test_a_simulation_says_what_it_breaks() -> None:
+    """Emptying the lake is a result to look at, not an error."""
+    empty = base.observe({lake.level: 65.0}).limit(high=lake.level >= 64).simulate({g1.flow: 20.0})
+    assert not empty.verified
+    found = {broken.name: broken for broken in empty.violations}
+    assert found["lake.storage"].amount == pytest.approx(empty[lake.storage.at(empty.end)][0] - 1e6)
+    assert found["lake.storage"].time == empty.end
+    assert found["high"].amount < -4
+    assert "firm" not in found  # It has a price.
+    assert "below its limit" in repr(empty)
+    assert empty.trace(lake.level)[-1] < 60  # The curve continues below its first point.
+    assert "lake.level" in empty._repr_html_()
+    assert base.solve(time_limit="2s").violations == ()
+
+
+def test_a_simulation_takes_back_what_a_schedule_says() -> None:
+    below = op.River(lake, sea, capacity=30, name="below").delay("1h")
+    known = (
+        op.Watercourse([station, below])
+        .case(0, 4, every="1h")
+        .observe({lake.storage: 3e6})
+        .expect({spot: 50.0, lake.inflow: 6.0, lake.water_value: 0.009, below.inflow: 2.0})
+    )
+    result = known.simulate({g1.flow: 0.0, below.flow: [4.0, 4.0, 6.0, 2.0]})
+    assert list(result[below.flow]) == pytest.approx([4, 4, 6, 2])
+    lost = result[lake.storage][0] - result[lake.storage.at(4.0)][0]
+    assert lost == pytest.approx(3600 * (16 - 4 * 2 - 4 * 6))
+    with pytest.raises(op.InputError, match="less than its natural inflow"):
+        known.simulate({g1.flow: 0.0, below.flow: 1.0})
+    with pytest.raises(op.InputError, match=r"below\.arrival|cannot be prescribed"):
+        known.simulate({g1.flow: 0.0, below.flow: 4.0, below.arrival: 1.0})
+    with pytest.raises(op.InputError, match=r"station\.flow cannot be prescribed"):
+        known.simulate({g1.flow: 0.0, below.flow: 4.0, station.flow: 1.0})
+
+
+def test_running_can_be_stated() -> None:
+    """A unit that is stated to run without water breaks its least flow."""
+    still = uneven().simulate({g1.flow: 0.0, g1.running: 1})
+    assert set(still[g1.running]) == {1.0}
+    assert not still.verified
+    assert set(uneven().simulate({g1.flow: 0.0})[g1.running]) == {0.0}
+
+
+def test_accuracy_is_that_of_the_core() -> None:
+    with pytest.raises(op.InputError):
+        base.solve(accuracy=op.Accuracy(level=-1.0), time_limit="1s")
+
+
+def test_what_is_expected_can_be_traced(schedule: op.Schedule) -> None:
+    assert list(schedule.trace(spot)) == list(schedule[spot])
+    assert set(schedule.trace(sea.level)) == {20.0}
+    with pytest.raises(op.InputError, match="is not a quantity, such as"):
+        schedule["station.power"]  # ty: ignore[invalid-argument-type]
+    with pytest.raises(op.InputError, match="read it by itself"):
+        schedule.select(station.power, station.power.total(every="6h"))
+
+
+def test_a_period_that_is_dropped_is_not_read(schedule: op.Schedule) -> None:
+    noon = base.continue_from(schedule, at=example.start + timedelta(hours=6))
+    rest = noon.simulate({g1.flow: schedule[g1.flow][6:]})
+    assert len(rest[station.power.mean(every="12h")]) == 2
+    assert len(rest[station.power.mean(every="12h", partial="drop")]) == 1
+
+
+def test_an_interrupt_reaches_python_at_once() -> None:
+    """It is the last test here, since the solver thread runs on until its time limit."""
+    week = (
+        valley.case(example.start, example.start + timedelta(days=7), every="1h")
+        .observe({lake.level: 100.0})
+        .expect({spot: example.prices * 7, lake.inflow: 6.0, lake.water_value: 0.009})
+    )
+    previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
+    began = time.monotonic()
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.5)
+        with pytest.raises(KeyboardInterrupt):
+            week.solve(gap=1e-9, time_limit="3s")
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert time.monotonic() - began < 2.0

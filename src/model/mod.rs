@@ -77,7 +77,9 @@ impl StorageCurve {
         }
         Ok(value)
     }
-    pub(crate) fn trial_level(&self, volume: f64) -> f64 {
+    /// The level at any volume. Beyond its ends, a table continues along its
+    /// last lines.
+    pub fn trial_level(&self, volume: f64) -> f64 {
         match self {
             Self::Polynomial {
                 reference_volume,

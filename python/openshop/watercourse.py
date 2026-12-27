@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 
-from ._case import Network
 from ._clock import Duration, Time
+from ._core_case import Network
 from ._errors import InputError
 from ._limits import AtMostOne, Limit, WaitAfterClosing
 from ._names import Named
@@ -70,6 +70,14 @@ class Watercourse:
         housed = {unit.name: unit for plant in self._network.plants for unit in plant.units}
         if idle := [m.name for m in machines if housed.get(m.name) is not m]:
             raise InputError(f"{', '.join(idle)}: a machine must belong to a plant")
+        for reserve in self._network.reserves:
+            for unit in reserve.units:
+                if housed.get(unit.name) is not unit:
+                    raise InputError(
+                        f"{reserve.name}: {unit.name} is not the unit of that name in a plant; a "
+                        "setting such as start_cost() makes a changed copy, so use it where the "
+                        "unit is made"
+                    )
 
     @property
     def price(self) -> Expected:

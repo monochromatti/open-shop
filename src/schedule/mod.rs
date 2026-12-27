@@ -209,4 +209,12 @@ impl<'a> SchedulingProblem<'a> {
     pub fn restart_case(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
         self.problem.restart_case(schedule, time)
     }
+
+    /// The case whose histories hold what the schedule does until `time`. As
+    /// [`Self::restart_case`], but `time` may also be the end of the horizon,
+    /// where the grid of the result has a single time and another horizon can
+    /// follow.
+    pub fn carry_out(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
+        self.problem.carry_out(schedule, time)
+    }
 }

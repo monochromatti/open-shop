@@ -60,7 +60,14 @@ impl LevelEquations {
                 for w in times.windows(2) {
                     let invalid =
                         |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
-                    let max_change = limit.bounds(w[0]).max;
+                    let inside = limit.input.max.as_ref().map(|side| {
+                        // An infinite value lifts the limit from the whole period.
+                        side.value.range(w[0], w[1].min(end)).max
+                    });
+                    let max_change = match inside {
+                        Some(f64::INFINITY) => f64::INFINITY,
+                        _ => limit.bounds(w[0]).max,
+                    };
                     if w[0] >= end || w[1] <= start || max_change == f64::INFINITY {
                         continue;
                     }

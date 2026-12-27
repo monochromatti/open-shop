@@ -406,6 +406,57 @@ fn a_limit_pauses_where_it_is_infinite() {
     assert!(SchedulingProblem::new(&c).is_err());
 }
 
+#[test]
+fn a_pause_lifts_a_level_range_from_its_whole_period() {
+    let earned = |max: Series| {
+        let mut c = case();
+        c.system.reservoirs[0].level = StorageCurve::Polynomial {
+            reference_volume: 5e5,
+            elevation: 100.,
+            slope: 1e-5,
+            curvature: 0.,
+        };
+        let range = Limit::new("Range", Quantity::level("Lake"))
+            .measure(Measure::Range)
+            .between(0., 3.)
+            .max(LimitValue::from(max));
+        crate::set_limits(&mut c, vec![range]);
+        solve(&c).objective
+    };
+    let (free, held) = (earned(1e3.into()), earned(0.9.into()));
+    assert!(held < free - 1.);
+    for values in [[0.9, f64::INFINITY], [f64::INFINITY, 0.9]] {
+        let paused = earned(Series::steps(vec![0., 1.], values.to_vec()));
+        assert!((paused - free).abs() < 1e-3 * free.abs());
+    }
+}
+
+#[test]
+fn a_horizon_can_follow_the_end_of_another() {
+    let c = case();
+    let problem = SchedulingProblem::new(&c).unwrap();
+    let day = solve(&c);
+    let end = *c.grid.last().unwrap();
+    assert!(problem.restart_case(&day, end).is_err());
+    let mut next = problem.carry_out(&day, end).unwrap();
+    assert_eq!(next.grid, [end]);
+    let lake = &next.system.reservoirs[0];
+    assert_eq!(lake.initial_storage, *day.storage[0].last().unwrap());
+    let flow = &next.system.units[0].history.flow;
+    assert_eq!(flow.times.last(), Some(&end));
+    next.grid = c.grid.iter().map(|t| t + end).collect();
+    next.prices = Series::on_grid(&next.grid, vec![50.; next.grid.len() - 1]);
+    assert!(solve(&next).validation.feasible);
+}
+
+#[test]
+fn json_leaves_out_a_side_that_never_limits() {
+    let limit = gauge().min(3.).max(LimitValue::priced(f64::INFINITY, 5.));
+    let text = serde_json::to_string(&limit).unwrap();
+    let read: Limit = serde_json::from_str(&text).unwrap();
+    assert_eq!((read.min, read.max), (limit.min, None));
+}
+
 /// A bound that a feasible plan exceeds is an error of `bounded_report`.
 fn best(c: &ScheduleCase) -> f64 {
     let options = SolveOptions {

@@ -27,7 +27,7 @@ def test_a_setting_returns_a_changed_copy() -> None:
         lake = valley.lake
         case = course.case(0, 2, every="1h").observe({lake.level: 100.0})
         case = case.expect({course.price: 50.0, lake.inflow: 0.0, lake.water_value: 0.0})
-        return json.loads(json.dumps(case._lowered()[0]))["system"]["units"][0]
+        return json.loads(json.dumps(case._for_core()[0]))["system"]["units"][0]
 
     before, after = unit(plain), unit(dear)
     assert before["switching"] != after["switching"]

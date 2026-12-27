@@ -372,11 +372,14 @@ class Tunnel(Named):
 class _Machine(_Switched):
     """A turbine or pump."""
 
-    _flow: Range
-    _power: Range
-    _head: Range
     _electrical: float | Curve = 1.0
     _penstock_loss: float = 0.0
+
+    def __init__(self, name: str | None, flow: Range, power: Range, head: Range) -> None:
+        super().__init__(name)
+        self._flow = flow
+        self._power = power
+        self._head = head
 
     def penstock_loss(self, factor: float) -> Self:
         """Factor R of the head loss R·Q² in the unit's own penstock, s²/m⁵."""
@@ -442,10 +445,7 @@ class Turbine(_Machine):
             head: Least and greatest net head, m.
             efficiency: Hydraulic efficiency: a constant, a parabola or measured curves.
         """
-        super().__init__(name)
-        self._flow = flow
-        self._power = power
-        self._head = head
+        super().__init__(name, flow, power, head)
         self._efficiency = efficiency
 
     def generator(self, efficiency: float | Curve) -> Self:
@@ -495,10 +495,7 @@ class Pump(_Machine):
             head: Least and greatest lift, m.
             efficiency: Hydraulic efficiency. A `PumpCurve` makes the speed fixed.
         """
-        super().__init__(name)
-        self._flow = flow
-        self._power = power
-        self._head = head
+        super().__init__(name, flow, power, head)
         self._efficiency = efficiency
 
     def motor(self, efficiency: float | Curve) -> Self:

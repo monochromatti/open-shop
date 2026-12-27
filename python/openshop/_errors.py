@@ -43,4 +43,4 @@ def choices(given: str, valid: Iterable[str]) -> str:
     near = get_close_matches(given, known, 1)
     hint = f"did you mean {near[0]}? " if near else ""
     shown = ", ".join(known[:20]) + (", ..." if len(known) > 20 else "")
-    return f"{hint}There are: {shown or 'none'}"
+    return f"{hint}There are: {shown}" if known else "there are none"

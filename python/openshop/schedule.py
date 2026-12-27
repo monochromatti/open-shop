@@ -6,20 +6,19 @@ import bisect
 import html
 import json
 import math
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from functools import cached_property
 from itertools import accumulate, pairwise
 from typing import TypedDict, cast
 
 from . import _native
-from ._case import Network
 from ._clock import Clock, Duration, Time, seconds
+from ._core_case import CoreCase
 from ._errors import InputError, NoSolutionError, choices
-from ._forecast import Forecast
 from ._json import Json
 from ._limits import Limit
-from ._state import Record, State
+from ._past import History, Observed, Record
 from .components import OutsideLevel, Reservoir
 from .expected import PRICE, Expected
 from .quantities import (
@@ -116,6 +115,17 @@ class Outcome:
     """How far each value lies outside the limit."""
 
 
+@dataclass(frozen=True)
+class Violation:
+    """Something that lies outside its range or limit."""
+
+    name: str
+    """The quantity, or the name of the limit."""
+    time: Time
+    amount: float
+    """How far above, or below if negative, in the unit of the quantity."""
+
+
 class _Outcome(TypedDict):
     name: str
     windows: list[tuple[float, float]]
@@ -176,21 +186,20 @@ class Schedule:
     def __init__(
         self,
         solution: _native.Solution,
-        network: Network,
-        forecast: Forecast,
-        limits: Mapping[Limit, str],
+        case: CoreCase,
     ) -> None:
         self._solution = solution
-        self._network = network
-        self._forecast = forecast
-        self._limits = dict(limits)
+        self._network = case.network
+        self._expected = case.expected
+        self._past = case.past
+        self._limits = dict(case.names)
         self._summary = cast(_Summary, json.loads(solution.summary()))
         self._courses: dict[tuple[str, Part], Course] = {}
         self._inflow_values: tuple[dict[str, list[float]] | None, float] | None = None
 
     @property
     def _clock(self) -> Clock:
-        return self._forecast._clock
+        return self._expected.clock
 
     @property
     def _grid(self) -> list[float]:
@@ -236,6 +245,64 @@ class Schedule:
         return Bound(bound["upper_bound"], bound["relative_gap"]) if bound else None
 
     @cached_property
+    def violations(self) -> tuple[Violation, ...]:
+        """Where a simulation lies outside the range of a reservoir or unit, or a limit.
+
+        Each has its greatest distance. Those of heads, openings, states and the ramp of
+        power are not listed, so a schedule can be unverified without any of these.
+        """
+        found = [*self._out_of_range(), *self._broken_limits()]
+        return tuple(sorted(found, key=lambda v: (self._clock.hours(v.time), v.name)))
+
+    def _out_of_range(self) -> Iterator[Violation]:
+        w = self._network
+        for lake in w.reservoirs:
+            yield from self._worst(f"{lake.name}.storage", self.trace(lake.storage), *lake._storage)
+        for unit in (unit for plant in w.plants for unit in plant.units):
+            for what, seen, (low, high) in (
+                ("flow", unit.flow, unit._flow),
+                ("power", unit.power, unit._power),
+            ):
+                course = self.trace(seen)
+                running = [v or low for v in course]
+                values = replace(course, values=tuple(running))
+                yield from self._worst(f"{unit.name}.{what}", values, low, high)
+
+    def _broken_limits(self) -> Iterator[Violation]:
+        for limit, name in self._limits.items():
+            seen = limit.subject
+            if name in self.limits and (outside := self.limits[name].deviations).times:
+                if limit.price is None:
+                    yield from self._worst(name, outside, 0.0, 0.0)
+            elif seen.measure == "value" and seen.kind in ("storage", "level", "flow", "power"):
+                if limit.condition is None:
+                    yield from self._worst(name, self._outside(limit), 0.0, 0.0)
+
+    def _outside(self, limit: Limit) -> Series:
+        """How far a quantity that is limited at every moment lies outside."""
+        course = self._sum(limit.subject)
+        low, high = (
+            None if bound is None else self._expected.held(bound)
+            for bound in (limit.lower, limit.upper)
+        )
+        at = course.edges if course.pointwise else course.edges[:-1]
+        distances = []
+        for t, value in zip(at, course.values, strict=True):
+            least = low.at(t) if low else None
+            most = high.at(t) if high else None
+            under = min(0.0, value - least) if least is not None else 0.0
+            over = max(0.0, value - most) if most is not None else 0.0
+            distances.append(under + over)
+        return self._series([(t, t) for t in at], distances)
+
+    def _worst(self, name: str, course: Series, low: float, high: float) -> Iterator[Violation]:
+        """The greatest distance outside a range, if it is more than rounding."""
+        amounts = [min(0.0, v - low) + max(0.0, v - high) for v in course]
+        k = max(range(len(amounts)), key=lambda k: abs(amounts[k]), default=0)
+        if amounts and abs(amounts[k]) > 1e-5 * max(1.0, abs(low), abs(high)):
+            yield Violation(name, course.times[k], amounts[k])
+
+    @cached_property
     def limits(self) -> Mapping[str, Outcome]:
         """What each limit of the case observed and cost, by name.
 
@@ -251,7 +318,7 @@ class Schedule:
             if name not in reported:
                 continue
             seen = reported[name]
-            units = [amount_of(limit.subject, b - a) for a, b in seen["windows"]]
+            units = [self._unit(limit.subject, window) for window in seen["windows"]]
             values = [u * v for u, v in zip(units, seen["values"], strict=True)]
             deviations = [u * v for u, v in zip(units, seen["deviations"], strict=True)]
             windows = seen["windows"]
@@ -259,6 +326,19 @@ class Schedule:
                 seen["cost"], self._series(windows, values), self._series(windows, deviations)
             )
         return found
+
+    def _unit(self, seen: Subject, window: tuple[float, float]) -> float:
+        """The bound of a limit, over what the core reports for it in a window."""
+        a, b = window
+        if seen.measure != "rate":
+            return amount_of(seen, b - a)
+        if seen.kind in ("storage", "level"):
+            return 1 / (b - a)
+        # Flow and power change between the middles of two intervals.
+        k = self._grid.index(a)
+        first = self._past.state.previous_hours or self._grid[1] - self._grid[0]
+        before = a - self._grid[k - 1] if k else first
+        return 2 / (b - a + before)
 
     def _reserve_outcome(self, limit: Limit) -> Outcome:
         part = limit.subject.parts[0]
@@ -280,7 +360,10 @@ class Schedule:
         """One value for each window of the expression, or each interval of the case.
 
         Flow, power and expected values are means over the interval, and storage, level and head
-        the values at its beginning. A change from before the start is left out.
+        the values at its beginning. The value at the end is
+        `schedule[lake.level.at(schedule.end)]`. A change from before the start is left
+        out. Of a calendar period that is only partly in the schedule, that part counts,
+        unless it has `partial="drop"`.
         """
         return self._series(*self._observe(quantity))
 
@@ -296,17 +379,23 @@ class Schedule:
         for name, (own, values) in read.items():
             found = dict(zip(own, values, strict=True))
             if not found.keys() <= set(windows):
-                raise InputError("quantities in one table need the same windows of time")
+                raise InputError(
+                    f"{name} has other windows of time than the rest of the table: "
+                    "read it by itself, schedule[...]"
+                )
             cells: tuple[Cell, ...] = tuple(found.get(window) for window in windows)
             table[name] = cells
         return table
 
-    def trace(self, quantity: Observation[Limit]) -> Series:
+    def trace(self, quantity: Observation[Limit] | OutsideLevel | Expected) -> Series:
         """The course within the intervals, on the time steps of the simulation.
 
         Flow and power are constant from each time to its end. Storage, level and head
-        are given at moments, with straight lines in between.
+        are given at moments, with straight lines in between. What the case expects has
+        one value in each interval.
         """
+        if isinstance(quantity, (OutsideLevel, Expected)):
+            return self[quantity]
         seen = quantity._subject
         if seen.measure != "value" or not isinstance(seen.window, (Always, type(None))):
             raise InputError("a trace shows a quantity itself, not a measure of it")
@@ -353,7 +442,7 @@ class Schedule:
         if seen.kind == "head":
             terms[1] = (-1.0, terms[1][1])
         for data in seen.added:
-            known = self._forecast._held(data)
+            known = self._expected.held(data)
             values = [known.mean(a, b) or 0.0 for a, b in pairwise(self._grid)]
             terms.append((1.0, Course(self._grid, values)))
         if len(terms) == 1:
@@ -367,11 +456,13 @@ class Schedule:
         if isinstance(quantity, OutsideLevel):
             return self._observe(quantity._expected)
         if isinstance(quantity, Expected):
-            known = self._forecast[quantity]
+            known = self._expected[quantity]
             return self._hours(known), known
         if isinstance(quantity, AtMost):
             windows, values = self._observe(quantity._observation)
             return windows, [abs(v) for v in values]
+        if not isinstance(quantity, (Observation, Allocation)):
+            raise InputError(f"{quantity!r} is not a quantity, such as lake.level")
         seen = quantity._subject
         windows = self._windows(seen)
         course = self._sum(seen)
@@ -409,8 +500,10 @@ class Schedule:
                 windows = [(at, at)]
             case Between(a, b):
                 windows = [(self._clock.hours(a), self._clock.hours(b))]
-            case Every(length, _):
+            case Every(length, partial):
                 edges = self._clock.periods(length, start, end)
+                if partial == "drop":
+                    return [(a, b) for a, b in pairwise(edges) if start <= a and b <= end]
                 return list(pairwise([start, *edges[1:-1], end]))
             case Always() | Rolling():
                 raise InputError(f"read the quantity itself, or its trace, instead of {seen!r}")
@@ -420,34 +513,55 @@ class Schedule:
 
     # Continuing
 
-    def _state_at(self, time: Time) -> State:
-        """The state after carrying out the schedule until `time`, where another case can start."""
-        case = json.loads(self._solution.remaining_case(self._clock.hours(time)))
-        clock, system = self._clock, case["system"]
-        values: dict[tuple[str, Part], float | Record] = {}
+    def _observed_at(self, time: Time) -> Observed:
+        """What is known after carrying out the schedule until `time`.
+
+        The core writes what its equations look back on. The past of storage, arrivals and
+        tunnels, which only limits look back on, follows from the simulation.
+        """
+        clock, end = self._clock, self._clock.hours(time)
+        case = json.loads(self._solution.carry_out(end))
+        system = case["system"]
+        values: dict[tuple[str, Part], Record] = {}
 
         def note(kind: str, part: Part, history: dict[str, list[Json]] | None) -> None:
             if history is not None and history["times"]:
-                values[kind, part] = _record(clock, history)
+                times = tuple(t for t in history["times"] if isinstance(t, (int, float)))
+                values[kind, part] = Record(clock, History(times, tuple(history["values"])))
+
+        def simulated(kind: str, part: Part) -> History:
+            course = self._course(kind, part)
+            until = bisect.bisect_left(course.edges, end - 1e-9)
+            edges = (*course.edges[:until], end)
+            if course.pointwise:
+                return History.lines(dict(zip(edges, course.values, strict=False)))
+            return History(edges, tuple(course.values[:until])).merged()
 
         for r in system["reservoirs"]:
             part = Part("reservoir", r["name"])
-            values["storage", part] = r["initial_storage"]
-            note("storage", part, r.get("history"))
+            done = simulated("storage", part)
+            # The core keeps the storage at the start within its limits, whatever the rounding.
+            ends = done.values[-1]
+            assert isinstance(ends, list)
+            done = History(done.times, (*done.values[:-1], [ends[0], r["initial_storage"]]))
+            values["storage", part] = Record(
+                clock, self._past.get("storage", part).followed_by(done)
+            )
         for unit in system["units"]:
             for kind, name in (("running", "on"), ("flow", "flow"), ("power", "power")):
                 note(kind, Part("unit", unit["name"]), unit["history"].get(name))
         for tunnel in system["tunnels"]:
+            part = Part("tunnel", tunnel["name"])
             gate = tunnel.get("gate") or {}
-            note("opening", Part("tunnel", tunnel["name"]), gate.get("history"))
+            note("opening", part, gate.get("history"))
+            before = self._past.get("flow", part)
+            values["flow", part] = Record(clock, before.followed_by(simulated("flow", part)))
         for river in system["rivers"]:
             note("flow", Part("river", river["name"]), river.get("history"))
-        limits = {
-            limit["name"]: _record(clock, limit["history"])
-            for limit in case["limits"]
-            if limit.get("history", {}).get("times")
-        }
-        return State.recorded(values, limits, case["previous_interval_hours"])
+            part = Part("river", river["name"], arriving=True)
+            before = self._past.get("flow", part)
+            values["flow", part] = Record(clock, before.followed_by(simulated("flow", part)))
+        return Observed(values, case["previous_interval_hours"], continued=True)
 
     def inflow_value(self, reservoir: Reservoir, *, time_limit: Duration = "60s") -> Series:
         """What one more m³ of inflow in each interval would earn.
@@ -464,6 +578,10 @@ class Schedule:
 
     def __repr__(self) -> str:
         state = "verified" if self.verified else "not verified"
+        if not self.verified and self.violations:
+            worst = self.violations[0]
+            side = "above" if worst.amount > 0 else "below"
+            state += f": {worst.name} is {abs(worst.amount):,.6g} {side} its limit at {worst.time}"
         return f"Schedule({self.start} to {self.end}, objective {self.objective:,.2f}, {state})"
 
     def _repr_html_(self) -> str:
@@ -482,11 +600,6 @@ def amount_of(subject: Subject, length: float) -> float:
     if not subject.amount:
         return 1.0
     return length * (3600 if subject.kind == "flow" else 1)
-
-
-def _record(clock: Clock, history: dict[str, list[Json]]) -> Record:
-    times = tuple(t for t in history["times"] if isinstance(t, (int, float)))
-    return Record(clock, times, tuple(history["values"]))
 
 
 def _range(course: Course, a: float, b: float) -> float:

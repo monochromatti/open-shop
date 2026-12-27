@@ -133,16 +133,27 @@ A value is a number, a column with one number for each interval, or numbers with
 their own times: a mapping `{time: value}`, a `Series`, or a pandas series whose
 index has dates. Numbers with times are placed by their times:
 
-- A series may be longer than the case. One that begins after its start is an error.
-- Each value holds until the next. What a case expects must be known until its end: a
-  series of inflows that is too short is an error. The last value of a series lasts as
-  long as the one before it.
-- A mapping states steps, and its last value holds from then on. Only a mapping of
-  prices must reach the end.
-- A limit holds its last value too, because limits are often stored only when they change.
-- A missing value, `None` or not-a-number, is an error. In a limit, `math.inf` says
-  that nothing is limited, so one series can state a limit for some hours only. A mean
-  over a window that includes such an hour is not limited either.
+- **A series must cover the case, or the period that a limit concerns.** It may be longer.
+  If it begins late, ends early or lacks rows, that is an error, since a missing row says
+  nothing. Rows are missing where a step is more than half as long again as those on both
+  sides of it. The last value lasts as long as the one before it.
+- **A mapping states steps**, and each value holds until the next, the last one for ever.
+  Values that are stored only when they change are such steps: `dict(series)`. A limit
+  begins with its first step. What a case expects must be known from the start, and a
+  mapping of several prices must also reach the end.
+- **Values change when decisions can.** Prices by the quarter in a case with hours are an
+  error: take their mean, or use `every="15m"`.
+- A missing value, `None` or not-a-number, is an error. In an upper limit `math.inf`, and
+  in a lower one `-math.inf`, says that nothing is limited, so one series can state a limit
+  for some hours only. A window that includes such an hour is not limited either.
+- If the bound of a mean changes within a window, its own mean counts. A total has one
+  bound for each whole period. With `partial="clip"`, a period that is half known has half
+  the bound.
+- The index of a pandas series holds times, or only counts the rows. Text is an error.
+
+In a time zone, the two hours that a clock repeats in autumn are equal as keys of a mapping,
+so one is lost. Lists and series keep both. Mappings can use times in UTC. A type checker
+takes a `pandas.Timestamp` for possibly missing; `.to_pydatetime()` settles it.
 
 ```python
 base.limit(
@@ -152,7 +163,8 @@ base.limit(
 ```
 
 A name can stand for several limits. They are reported as `available[g1]`, and
-`drop("available")` lifts all of them.
+`drop("available")` lifts all of them. Names that come from a table go in as
+`base.limit(**{row.name: station.power <= row.most for row in rows})`.
 
 `observe` takes the level or the storage of a reservoir. After `continue_from`, values
 with times change what the schedule did from the first of them on, and what was before
@@ -163,7 +175,13 @@ base.continue_from(morning, at=noon).observe({g1.running: {ten_past_eleven: 0}})
 ```
 
 This unit tripped at 11:10. Its flow and power are as scheduled until then and zero after,
-so a mean or a ramp that looks back still works. As a number, `running` or `opening` says
+so a mean or a ramp that looks back still works. **What is observed says how it was, and a
+limit how it may be.** Without a limit, the solver may start the unit again at noon:
+
+```python
+tripped.limit(outage=g1.running <= {noon: 0, evening: 1})
+```
+ As a number, `running` or `opening` says
 how it is just now, for the last second before the start. Any other number, and the
 level or storage of a reservoir, replaces the whole past of its quantity. If somebody has
 started a unit that the schedule left stopped, its flow and power become unknown, unless
@@ -178,9 +196,29 @@ pandas.DataFrame(schedule.select(lake.level, station.power))
 numpy.asarray(schedule[station.power])
 ```
 
+A case can also start where a schedule ends, as when each day has one of its own. Means,
+ramps, ranges and changes from the day before then still work:
+
+```python
+tomorrow = valley.case(end, end + day, every="1h").expect(...).continue_from(today)
+```
+
+A case remembers what each quantity did, and not what each limit saw. A new limit has
+the same past as one that was there before.
+
 `schedule[...]` and `schedule.trace(...)` give a `Series`: a sequence of numbers
 that also has `times` and `ends`. `select` gives a `Table`, a `dict` of columns.
-Cases, schedules and tables show themselves in a notebook.
+Storage and level are read at the beginning of each interval, and at the end as
+`schedule[lake.level.at(schedule.end)]`. Cases, schedules and tables show themselves in a
+notebook.
+
+`solve` returns a verified schedule or raises an error. A simulation may break limits, and
+`schedule.violations` lists where it leaves the range of a reservoir or unit, or a limit:
+name, time and distance.
+
+The power of a pump counts as positive, as its consumption, also in a sum with turbines. A
+sum over all plants is thus what they generate and consume together, and there is no net
+power to limit.
 
 ## The watercourse as a class
 
@@ -262,7 +300,7 @@ are in m³, not million m³. `examples/market.py` uses both reserves and prices.
 
 ### How a case is told
 
-`Forecast`, `State` and `Input` were classes of their own. A user had to
+At first, forecasts, states and inputs were classes of their own. A user had to
 learn when each was needed, and to combine them with `|`. In a case they are the
 verbs `expect` and `observe`, and the quantities themselves are the keys.
 
@@ -314,7 +352,7 @@ it as one row of text without an error, so `Table` is a true `dict`.
 - `-20 <= flow <= 20` cannot work in Python, which would drop one side. It is an
   error for `ty` and when run; use `flow.between(-20, 20)`.
 - A quantity stands best on the left of a comparison. A column of polars or pandas
-  on the left claims the operator, and is refused when run.
+  on the left claims the operator, and is refused when run. A NumPy array is not.
 
 ## Checks
 
@@ -330,8 +368,10 @@ it as one row of text without an error, so `Table` is a true `dict`.
   `restart_case` keeps. A corrected level leaves units, rivers and the start as they were.
 - Limits of `math.inf` leave the income of a schedule unchanged. A unit that trips keeps
   the flow and power before it, also in a limit on flow and arrivals together.
-- Checked once by hand, outside the tests: pandas series with a time zone on the day
-  when clocks change.
+- The past of arrivals that Python keeps for each river equals the one that the core keeps
+  for each limit.
+- The day in autumn with 25 hours keeps 25 prices, inflows and limits.
+- The value of inflow equals what one more m³/s earns when the case is solved again.
 
 ## Structure
 
@@ -344,10 +384,10 @@ lock is released during a solve, so threads can solve in parallel.
 
 - After Ctrl-C the `KeyboardInterrupt` comes at once, but the solver thread runs
   until its time limit, since the core cannot be cancelled.
-- A limit that ends before the case holds its last value without notice.
-- A schedule can be continued only from between two of its intervals.
-- A limit that looks back on river arrivals needs the past arrivals to be observed,
-  although they follow from the past releases.
+- A schedule can be continued only from between two of its intervals, or from its end.
+- A limit that looks back on river arrivals before the first schedule needs them to be
+  observed, although they follow from the past releases.
+- `violations` does not list heads, openings, states or the ramp of power.
 - `validate` names all that is missing at once, but only the first of other errors.
 - An `InfeasibleError` does not say which limit cannot be kept.
 - Not yet in Python: which cut decided the value of the remaining water, water values

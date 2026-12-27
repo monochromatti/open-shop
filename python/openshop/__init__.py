@@ -40,11 +40,13 @@ from ._errors import (
     TimeLimitError,
 )
 from ._limits import Limit, Rule, at_most_one, wait_after_closing
+from ._past import Past
 from .case import Accuracy, Case
 from .components import (
     Boundary,
     Component,
     Junction,
+    Machine,
     Plant,
     Pump,
     Reserve,
@@ -54,14 +56,16 @@ from .components import (
     Tunnel,
     Turbine,
 )
-from .expected import Column, Data, Values
+from .expected import Column, Data, Expected, Values
 from .hydraulics import (
     Channel,
     Curve,
+    Delay,
     Gate,
     Hill,
     Loss,
     Orifice,
+    Passage,
     Polynomial,
     PumpCurve,
     Quadratic,
@@ -72,8 +76,8 @@ from .hydraulics import (
     Spread,
     Strickler,
 )
-from .quantities import by_price, last_week, minimum, sum
-from .schedule import Bound, Income, Outcome, Schedule
+from .quantities import TerminalValue, by_price, last_week, minimum, sum
+from .schedule import Bound, Income, Outcome, Schedule, Violation
 from .tables import Series, Table
 from .watercourse import Watercourse
 
@@ -87,7 +91,9 @@ __all__ = [
     "Component",
     "Curve",
     "Data",
+    "Delay",
     "Duration",
+    "Expected",
     "GapNotReachedError",
     "Gate",
     "Hill",
@@ -97,11 +103,14 @@ __all__ = [
     "Junction",
     "Limit",
     "Loss",
+    "Machine",
     "NoSolutionError",
     "NumericalError",
     "OpenShopError",
     "Orifice",
     "Outcome",
+    "Passage",
+    "Past",
     "Plant",
     "Polynomial",
     "Pump",
@@ -121,11 +130,13 @@ __all__ = [
     "Spread",
     "Strickler",
     "Table",
+    "TerminalValue",
     "Time",
     "TimeLimitError",
     "Tunnel",
     "Turbine",
     "Values",
+    "Violation",
     "Watercourse",
     "at_most_one",
     "by_price",
