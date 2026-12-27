@@ -941,6 +941,24 @@ fn flow_over_a_crest_is_bounded_by_its_passage() {
     }
 }
 
+#[test]
+fn the_bound_of_a_gated_passage_closes_to_a_hundredth_of_a_percent() {
+    // B values water more, so the gate opens and the inlet limits the flow.
+    let lake = |name: &str, level: f64, slope: f64, value: f64| Reservoir {
+        water_value: value,
+        ..lake(name, level, slope)
+    };
+    let crest = |floor| Element::opening(floor, Section::channel(0.586).unwrap());
+    let passage = Passage::new(vec![crest(98.), Element::loss(5.), crest(40.)]);
+    let (a, b) = (lake("A", 100., 1e-5, 0.001), lake("B", 20., 0., 0.01));
+    let mut c = case(passage, a, b, 2);
+    c.system.tunnels[0].gate = Some(Gate::positions(vec![0., 1.]));
+    let mut problem = SchedulingProblem::new(&c).unwrap();
+    let solution = problem.solve_with_gap(&SolveOptions::default(), 1e-4);
+    let solution = solution.unwrap();
+    assert_eq!(solution.schedule.tunnel_opening[0], [1., 1.]);
+}
+
 /// A bound below the income of a feasible plan is an error here.
 fn bound_without_a_plan(c: &ScheduleCase) -> f64 {
     let options = SolveOptions {

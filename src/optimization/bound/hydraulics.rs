@@ -42,6 +42,7 @@ fn equation(model: &Model, residual: Expr<'_>) {
 pub(crate) struct Network<'a, 'm> {
     pub storage_domain: &'a [Vec<Bounds>],
     pub vertex_domain: &'a [Vec<Bounds>],
+    pub mean_level: &'a [Vec<Bounds>],
     pub storage: &'a [Vec<Expr<'m>>],
     pub flow: &'a [Vec<Expr<'m>>],
     pub power: &'a [Vec<Expr<'m>>],
@@ -104,6 +105,7 @@ impl<'a, 'm> Network<'a, 'm> {
             storage: &rows.storage,
             storage_domain: &storage.cell,
             vertex_domain: &storage.vertex,
+            mean_level: &storage.mean_level,
             flow: &generation.flow,
             power: &generation.power,
             unit_on: &generation.operating.on,

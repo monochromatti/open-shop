@@ -49,7 +49,7 @@ pub enum Quantity {
     Opening(String),
     /// Number of tunnels with an open gate, whether or not water flows.
     OpenGates(Vec<String>),
-    /// 1 while a unit or plant runs and 0 while it is stopped.
+    /// 1 while a unit or plant runs, or water passes a river, and 0 otherwise.
     Running(String),
 }
 
@@ -137,8 +137,7 @@ pub enum Window {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum When {
-    /// While the named unit or plant runs. While the named river carries
-    /// water, for a limit on its own flow.
+    /// While the named unit or plant runs.
     Running(String),
     /// At the moments when the named unit starts.
     Starting(String),
@@ -150,7 +149,7 @@ pub enum When {
 pub struct LimitValue {
     /// In the unit of the quantity, or per hour for a rate. The limit begins
     /// at the first time of a course. If the value changes within a window,
-    /// its mean counts.
+    /// its mean counts, or for a range the value at the beginning.
     pub value: Series,
     /// Currency per m³ of flow, MWh of power, m³ of storage or m of level that
     /// lies outside the limit. For a change, per unit of the quantity. Without

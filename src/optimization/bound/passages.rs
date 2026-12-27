@@ -51,7 +51,10 @@ use oximo::expr::{LinearTerms, VarId};
 use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
 
 /// Flow error of the constant, as a share of the flow range.
-const ACCURACY: f64 = 2e-3;
+const ACCURACY: f64 = 1e-4;
+/// Level differences at which the first planes touch the law, as shares of the
+/// greatest one.
+const DROPS: [f64; 4] = [0.01, 0.04, 0.16, 0.5];
 /// Most cells that are halved for one constant.
 const CELLS: usize = 1500;
 /// Intervals of the sample in a level and in the flow.
@@ -119,7 +122,9 @@ impl PassageStep {
         [Some(true), both.then_some(false)].into_iter().flatten()
     }
 
-    /// Planes that are close in the middle and at the ends of the levels.
+    /// Planes that are close in the middle and at the ends of the levels and,
+    /// between two bodies of water, where their levels nearly meet: there the
+    /// flow changes most with the levels, as `√ΔH`.
     pub fn initial(&self, scale: f64) -> Vec<Cut> {
         let (wide, narrow) = self.laws();
         let middle = |b: Bounds| (b.min + b.max) / 2.;
@@ -135,8 +140,16 @@ impl PassageStep {
             let at = |b: Bounds, share: f64| b.min + share * (b.max - b.min);
             let (supply, receive) = (side.ends.0.range, side.ends.1.range);
             let sample = side.sample();
-            for share in [0., 0.5, 1.] {
-                let levels = [at(supply, share), at(receive, 1. - share)];
+            let across = [0., 0.5, 1.].map(|share| [at(supply, share), at(receive, 1. - share)]);
+            let mut points = across.to_vec();
+            if !self.passage.falls() {
+                let most = supply.max - receive.min;
+                for from in [at(supply, 0.5), supply.max] {
+                    let near = DROPS.map(|d| (from - d * most).clamp(receive.min, receive.max));
+                    points.extend(near.map(|to| [from, to]));
+                }
+            }
+            for levels in points {
                 let plane = side.plane(&sample, levels, 1.);
                 rows.extend(plane.map(|p| self.row(&p, side.ends, sign, scale)));
             }

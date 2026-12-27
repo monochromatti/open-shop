@@ -337,7 +337,8 @@ $ T(H_v) = T(H_0 (H_w, Q, b)) quad "for" Q >= 0, quad
 where $H_v^'$ is the level needed at the target and $b$ the position of the gate.
 The function
 $T(H) = G^(-1) integral_z^(max(H,z)) (sum_k 1\/G_k (h))^(-1) dif h$, with the gate wide
-open and $G$ the conductance of the full passage, is in metres. It is flat below
+open and $G$ the conductance of the full passage, is in metres. An open section or a
+table counts as full at its highest listed level. It is flat below
 the sill, so the residual is continuous at $Q = 0$. If neither end is above the
 sill, reconstruction solves the equivalent $Q = 0$, for which Newton's method
 needs one step. Each $sqrt(G_k)$, which is
@@ -354,8 +355,14 @@ side, the step solves $x = H_k + ell(Q, x)$. We require
 $abs(ell(Q, h_(i+1)) - ell(Q, h_i)) < h_(i+1) - h_i$ between measured levels, so
 there is one solution and the level needed rises with $H_k$.
 Passages enter reconstruction, replay, dispatch (@sec:passage-steps), the
-commitment search and the global bounds (@sec:passage-bounds). Local values of
-inflow do not include them.
+commitment search, the global bounds (@sec:passage-bounds) and the local values of
+inflow (@sec:inflow).
+
+Water on both sides requires more of a rating than a free fall. Its inverse exists
+only if $D$ rises strictly once water passes, and $G = dif D^2 \/ dif h$ states the
+whole law only if $D = 0$ at the first level. A wider opening passes more
+between any two levels if $G$ does not fall with the opening. We require
+this of the data.
 
 A closed gate permits a head difference while stopping flow:
 
@@ -2700,7 +2707,7 @@ $[h_0, h_1] times [q_0, q_1]$ of receiving levels and flows
 
 $ Q - alpha H_s - beta H_r <= q_1 - alpha N(h_0, q_0) - beta h_1. $
 
-We halve the cell with the largest right side until it is within 0.2% of the
+We halve the cell with the largest right side until it is within 0.01% of the
 flow range of a value that the law attains, and take that right side as $gamma$. It is
 valid wherever the division stops, so the slopes need not be exact. A level that
 cannot change gets the slope zero: any slope would fit it, and a steep one would
@@ -2727,8 +2734,11 @@ The nonlinear network model states each element as it is, except that $Phi^"cd"$
 partly full element lies between two tables.
 
 The planes are only as close as the range of levels, because the flow through a
-partly full passage is convex in the supplying level. @eq:volume-step
-keeps this range narrow. In the spatial search the opening stays free within
+partly full passage is convex in the supplying level. The law holds for the mean
+levels over a step. A mean level rises with the volumes before and after, so
+it lies between its values at both least and at both greatest volumes. This range is
+narrower than that of the levels during the step, and @eq:volume-step
+limits the volumes themselves. In the spatial search the opening stays free within
 its range, so the bound may choose it anew in every hydraulic step.
 
 === Pricing the continuous master before branching

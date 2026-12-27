@@ -32,35 +32,50 @@ Results with the inputs that the repository now generates. The gap is that of
 
 | Case | Allowance (s) | Income | Gap | First schedule (s) |
 | --- | ---: | ---: | ---: | ---: |
-| Tokke–Vinje, 1 September 2024, 7 days | 45 | 5,771,452 | 0.52% | 13.0 |
-| The same, 14 days | 90 | 12,671,477 | 1.20% | 34.5 |
-| Tokke–Vinje, 15 January 2024, 2 days | 45 | 1,105,923 | 2.6% | 3.8 |
-| The same, 7 days | 100 | 4,027,103 | 4.9% | 22.7 |
-| Tokke–Vinje, 15 March 2024, 7 days | 100 | 1,620,786 | 8.8% | 14.5 |
-| Tokke–Vinje, 15 April 2020, 7 days | 100 | 84,273 | 16.6% | 16.2 |
-| Tokke–Vinje, 15 April 2021, 7 days | 45 | 1,620,443 | 7.8% | 12.9 |
-| Tokke–Vinje, 15 May 2022, 7 days | 45 | 29,299,468 | 0.7% | 11.0 |
-| `fixed`, 7 days | 15 | 494,514 | 0.80% | 0.8 |
-| `distributed`, 7 days | 15 | 493,686 | 0.95% | 1.6 |
+| Tokke–Vinje, 1 September 2024, 7 days | 45 | 5,771,264 | 0.52% | 14.7 |
+| The same, 14 days | 90 | 12,668,474 | 0.74% | 29.1 |
+| Tokke–Vinje, 15 January 2024, 2 days | 45 | 1,094,267 | 3.6% | 4.2 |
+| The same, 7 days | 150 | 4,071,550 | 3.6% | 30.3 |
+| Tokke–Vinje, 15 March 2024, 7 days | 150 | 1,613,330 | 9.3% | 14.7 |
+| Tokke–Vinje, 15 April 2020, 7 days | 150 | 92,692 | 6.0% | 7.1 |
+| Tokke–Vinje, 15 April 2021, 7 days | 45 | 1,625,979 | 7.4% | 14.7 |
+| Tokke–Vinje, 15 May 2022, 7 days | 45 | 29,303,802 | 0.7% | 13.2 |
+| `fixed`, 7 days | 15 | 494,524 | 0.79% | 0.8 |
+| `distributed`, 7 days | 15 | 493,731 | 0.95% | 1.4 |
 | `joined-lakes`, 7 days | 15 | 462,267 | 0.11% | 0.3 |
 | `shared-tunnel`, 7 days | 15 | 967,781 | 0.07% | 0.7 |
-| `river-lakes`, 7 days | 15 | 540,760 | 0.08% | 1.0 |
-| `adjustable-gates`, 7 days | 15 | 599,925 | 2.26% | 0.9 |
-| `small-forebay`, 7 days | 15 | 435,542 | 4.24% | 0.4 |
-| `small-forebay-distributed`, 7 days | 15 | 442,782 | 8.13% | 3.9 |
+| `river-lakes`, 7 days | 15 | 540,760 | 0.08% | 0.9 |
+| `adjustable-gates`, 7 days | 15 | 599,925 | 2.26% | 0.7 |
+| `small-forebay`, 7 days | 15 | 435,542 | 4.24% | 0.5 |
+| `small-forebay-distributed`, 7 days | 15 | 447,428 | 6.67% | 4.1 |
 
 Times and gaps vary between runs: one bound step can finish just before or
-after the time limit. The September week also ended at 2.0%. After only 60
-seconds, the April 2020 week had an income of 83,000–92,000 and a gap of 8–19%.
+after the time limit. The September week also ended at 2.0%.
 
-While each kind of tunnel end had its own law, some winter weeks earned more: 93,696
-in April 2020 and 1,673,687 in March 2024. The planes that now bound every passage
-are looser in the first linear program. In January it sends up to 140 m³/s from
-Totak to Våmarvatn, where the tunnel carries 87 m³/s, and the simulated Våmarvatn
-falls far below its floor. The laws that guide a plan are therefore written again
-near possible flows (`completion.rs`). Without this, the January week got no
-schedule in 60 seconds. In March and April the difference in flow is smaller, and
-the cause of the lower income is not settled.
+The winter weeks vary most. A plan that needs finer time steps starts the search
+again, and income then jumps. In April 2020 this comes after about 100 seconds:
+income is 82,816 before and 92,692 after. Compare versions of the solver over
+several time limits, one run at a time.
+
+The first linear program bounds the flow of a passage by a few planes. It counted
+on up to 140 m³/s from Totak to Våmarvatn in January, where the tunnel
+carries 87 m³/s, and the simulated Våmarvatn fell far below its floor. Two
+changes help. The laws that guide a plan are written again near possible flows
+(`completion.rs`); without this, the January week got no schedule in 60 seconds.
+And the first planes also touch the law where the two levels nearly meet, where the
+flow changes most (`bound/passages.rs`). Results without and with these points:
+
+| Case | Allowance (s) | Income without | Income with |
+| --- | ---: | ---: | ---: |
+| 15 January 2024, 7 days | 75–150 | 3,797,577–4,078,151 | 4,019,942–4,071,550 |
+| 15 April 2020, 7 days | 75–100 | 72,956 | 82,816 |
+| The same | 150 | 92,512 | 92,692 |
+| 15 March 2024, 7 days | 75 | 1,607,830 | 1,613,330 |
+| The same | 100–240 | 1,681,180 | 1,613,330 |
+| 15 January 2024, 2 days | 45 | 1,102,699 | 1,094,267 |
+
+In March the search does not find the plan that needs finer steps, with any
+allowance up to 240 seconds.
 
 The winter starts gave no schedule before. Våmarvatn is then nearly empty, and
 the best plans draw it down to its lowest level. Its inflow through the open

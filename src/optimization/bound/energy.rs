@@ -695,11 +695,18 @@ impl<'a, 'm> Account<'a, 'm> {
                 .map(LinearTerms::into_owned)
                 .ok_or_else(|| Error::Model("a head estimate must be linear".into()))
         };
+        let mut range = self.domains[step.t][n];
+        if let Some(level) = self.network.mean_level.get(n) {
+            range = Bounds::new(
+                range.min.max(level[step.t].min),
+                range.max.min(level[step.t].max),
+            );
+        }
         Ok(End {
             above: linear(step.head[n].above)?,
             below: linear(step.head[n].below)?,
             datum: self.datum[n],
-            range: self.domains[step.t][n],
+            range,
         })
     }
 

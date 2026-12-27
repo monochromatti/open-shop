@@ -669,7 +669,7 @@ The same in JSON:
 | `power` | MW | Sum over units and plants. Pumps count as positive |
 | `storage`, `level` | m³, m | Of a reservoir. `level` is also the head at a [junction](#junctions), at every moment |
 | `head(from, to)` | m | Level of one reservoir or boundary above another |
-| `opening` | 0 to 1 | Gate of a tunnel or river |
+| `opening` | 0 to 1 | Gate of a tunnel |
 | `OpenGates` | number | Tunnels with an open gate, also when no water flows |
 | `running` | 0 or 1 | State of a unit, a plant or a river with a `minimum_flow` |
 
@@ -703,15 +703,16 @@ value at every moment while the head changes.
 
 A volume is a mean flow over a period: at most 86 400 m³ in a day is a mean of
 1 m³/s. Rates of flow and power are taken between the middles of two intervals.
-Power may in addition change by the minimum power at a start or stop. Discharge
-has no such allowance.
+The power of a single unit or plant may in addition change by the minimum power at
+a start or stop. Discharge and sums of several objects have no such allowance.
 
 A period may begin before the start if the past is known. Units, plants and rivers
 have [histories](#before-the-start). For tunnels and arrivals, state the past flow
 in the `history` of the limit; if it is given, it replaces all others. A period
 whose past is unknown is an error. Periods of flow need not follow the operating
 grid, but must end within the horizon. The range of a level may be limited over a
-period that ends later; the part inside the horizon then counts.
+period that ends later; the part inside the horizon then counts. A period that ended
+before the start no longer counts, and one that begins after the end is an error.
 
 A rolling mean is checked whenever one of its edges passes a change of the flow,
 where a mean of held flows has its extrema. If travel times disperse the arrivals,
@@ -720,7 +721,9 @@ the mean can be slightly greater between these times.
 ### Changes and conditions
 
 A limit whose bound is a [`Series`](#values-over-time) begins at its first time. If
-the bound changes within a window, its mean over the window counts.
+the bound changes within a window, its mean over the window counts. For a `Range`,
+the bound at the beginning of the period counts. To limit the first change, the
+bound needs a value before the start.
 
 A known plan is a limit too. This one keeps a unit running until hour 6 and stopped
 from then on. `solve` optimizes the flows and all states that remain free:
@@ -782,7 +785,8 @@ fn costs() -> [Limit; 2] {
 }
 ```
 
-Prices apply to values and changes in intervals, in periods or at a time.
+Prices apply to values and changes in intervals, in periods or at a time. A price
+that is a `Series` must have a value throughout each window that it applies to.
 
 ### Results
 
@@ -1031,6 +1035,8 @@ by water level for each opening. Tables may have different levels, but each must
 cover the levels of the source. Discharge may not fall when the level or the
 opening rises. It is linear between neighbouring openings. The table at opening 0
 still applies when the gate is closed, for example if water flows over it.
+If other elements precede the table, discharge must rise strictly with the level
+once water passes, because the law then needs the level for a given flow.
 
 For SHOP's `up_level_flow_curve` with one table per gate height, convert each height to
 an opening between 0 and 1. If a higher gate lets less water pass, the highest gate
@@ -1045,7 +1051,9 @@ with zero discharge at opening 0:
 
 If water below the opening can rise and hinder the flow, let `target` name the
 reservoir, junction or boundary that states its level, and set `discharge_river` if
-the water enters a reach.
+the water enters a reach. A table of free discharge R(h) then also gives the flow
+under water, `Q² = R(h_a)² − R(h_b)²`. It must start at zero and rise strictly, and
+a wider opening may not lower the slope of R² at any level.
 
 ## Channels between reservoirs
 

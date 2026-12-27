@@ -603,6 +603,8 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
 pub(crate) struct StorageDomains {
     pub vertex: Vec<Vec<Bounds>>,
     pub cell: Vec<Vec<Bounds>>,
+    /// Mean level over each step, m: the level that flows depend on.
+    pub mean_level: Vec<Vec<Bounds>>,
 }
 
 /// Cells of the initial volume and trial volumes in each.
@@ -825,6 +827,7 @@ impl StorageDomains {
             }
         }
         let mut cell = Vec::with_capacity(nr);
+        let mut mean_level = Vec::with_capacity(nr);
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
             let volume = &mut vertex[r];
             for t in (1..nt).rev() {
@@ -836,7 +839,27 @@ impl StorageDomains {
                 range.validate(&reservoir.name)?;
             }
             cell.push((0..nt).map(|t| during(r, t, volume)).collect());
+            // It rises with the volume before and with the volume after.
+            let mean = |t: usize| {
+                let lake = TunnelInflow {
+                    problem,
+                    flow,
+                    r,
+                    t,
+                    heads: &[],
+                };
+                let (before, after) = (volume[t], volume[t + 1]);
+                Bounds::new(
+                    lake.mean_level(before.min, after.min, false),
+                    lake.mean_level(before.max, after.max, true),
+                )
+            };
+            mean_level.push((0..nt).map(mean).collect());
         }
-        Ok(Self { vertex, cell })
+        Ok(Self {
+            vertex,
+            cell,
+            mean_level,
+        })
     }
 }
