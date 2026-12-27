@@ -851,12 +851,8 @@ mod tests {
         case.system.reservoirs[0].inflow = 1.0.into();
         let problem = PreparedProblem::new(&case).unwrap();
         let controls = Controls {
-            reserve_capacity: None,
-            head_guess: None,
-            commitment: vec![],
-            unit_flow: vec![],
             river_withdrawal: vec![vec![0.]],
-            tunnel_opening: vec![],
+            ..Default::default()
         };
         let schedule = problem.reconstruct(&controls).unwrap();
         let (fine, error, refinement) = problem
@@ -893,12 +889,7 @@ mod tests {
         let case = ScheduleCase::new(system, vec![0., 0.5, 2.], vec![50., 100.]);
         let problem = PreparedProblem::new(&case).unwrap();
         let controls = Controls {
-            reserve_capacity: None,
-            head_guess: None,
-            commitment: vec![],
-            unit_flow: vec![],
-            river_withdrawal: vec![],
-            tunnel_opening: vec![],
+            ..Default::default()
         };
         let schedule = problem.reconstruct(&controls).unwrap();
         let (fine, error) = problem

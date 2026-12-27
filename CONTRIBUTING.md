@@ -20,7 +20,11 @@ ruff format --check && ruff check && ty check && pytest
 ```
 
 Integration tests share one executable, `tests/integration`. Add a new file
-there as a module in `main.rs`. Keep horizons and time limits as short as the
+there as a module in `main.rs`. `support.rs` holds the common lakes, rivers and
+checks, so that a test states only the values it depends on. A test of the
+public API belongs there. Tests stay in `src` when they need private items.
+Give each test one behavior that no other test covers, and compare with a value
+worked out by hand, a conservation law or an independent calculation. Keep horizons and time limits as short as the
 tested property allows: a solve that cannot close its gap runs until its limit.
 CI runs these checks on Linux only, so run them locally when a change could
 behave differently on macOS.

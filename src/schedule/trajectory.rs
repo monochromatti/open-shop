@@ -889,12 +889,9 @@ mod tests {
         );
         let problem = PreparedProblem::new(&case).unwrap();
         let controls = Controls {
-            head_guess: None,
-            reserve_capacity: None,
             commitment: vec![vec![true; 2]],
             unit_flow: vec![vec![10., 18.]],
-            river_withdrawal: vec![],
-            tunnel_opening: vec![],
+            ..Default::default()
         };
         let grids = vec![vec![0., 0.25, 1., 1.75, 2.], vec![0., 0.5, 1., 1.25, 2.]];
         let layout = crate::model::time_layout::HydraulicLayout::local(
@@ -1005,12 +1002,10 @@ mod tests {
         let problem = PreparedProblem::new(&case).unwrap();
         let physical = problem
             .reconstruct(&Controls {
-                reserve_capacity: None,
-                head_guess: None,
                 commitment: vec![vec![true; 2]],
                 unit_flow: vec![vec![10.; 2]],
                 river_withdrawal: vec![vec![4.5, 13.5]],
-                tunnel_opening: vec![],
+                ..Default::default()
             })
             .unwrap();
         assert!(physical.validation.feasible, "{:?}", physical.validation);

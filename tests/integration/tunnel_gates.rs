@@ -1,18 +1,10 @@
+use crate::support::*;
 use openshop::*;
 fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
     Reservoir {
-        inflow: Default::default(),
-        name: name.into(),
-        storage: Bounds::new(0., 1e6),
         initial_storage: volume,
-        level: StorageCurve::Polynomial {
-            reference_volume: 0.,
-            elevation: head,
-            slope: 0.,
-            curvature: 0.,
-        },
         water_value: value,
-        history: Default::default(),
+        ..crate::support::lake(name, flat(head))
     }
 }
 /// The opening in the hour before the start.
@@ -42,17 +34,6 @@ fn case() -> ScheduleCase {
 /// Prescribed positions of the adjustable gate.
 fn positions(times: Vec<f64>, values: Vec<f64>) -> Limit {
     Limit::new("Position", Quantity::opening("Link")).equal(Series::steps(times, values))
-}
-fn solve(c: &ScheduleCase) -> Schedule {
-    let s = SchedulingProblem::new(c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
-    s
 }
 #[test]
 fn discrete_gates_are_optimized_even_when_no_unit_commitments_are_free() {
@@ -114,8 +95,8 @@ fn gate_resistance_curves_remain_physical_during_position_optimization() {
 fn unlisted_openings_and_malformed_gates_are_rejected() {
     let mut c = case();
     c.limits.push(positions(vec![1.], vec![0.5]));
-    assert!(SchedulingProblem::new(&c).is_err());
-    crate::set_limits(&mut c, vec![]);
+    assert!(rejected(&c));
+    set_limits(&mut c, vec![]);
     let rejected = |gate: Option<Gate>, limits: Vec<Limit>| {
         let mut c = case();
         c.system.tunnels[0].gate = gate;
@@ -163,10 +144,7 @@ fn a_gate_can_combine_positions_and_ranges() {
     // 1 m³/s lies between the positions.
     let mut c = continuous(None, vec![1.; 2]);
     gate(&mut c).openings = vec![Opening::At(0.1), Opening::Between(Bounds::new(0.3, 0.6))];
-    let refused = SchedulingProblem::new(&c).unwrap().solve(&SolveOptions {
-        time_limit: 3.,
-        ..Default::default()
-    });
+    let refused = SchedulingProblem::new(&c).unwrap().solve(&within(3.));
     assert!(refused.map_or(true, |s| !s.validation.feasible));
 }
 
@@ -197,15 +175,7 @@ fn closed_gate_does_not_transmit_a_head_bound() {
     link.capacity = 1.;
     link.gate = Some(Gate::positions([0., 1.]));
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let result = problem
-        .solve_with_gap(
-            &SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            },
-            1e-5,
-        )
-        .unwrap();
+    let result = problem.solve_with_gap(&within(3.), 1e-5).unwrap();
     assert_eq!(result.schedule.tunnel_opening[0], [0., 0.]);
     assert!(result.schedule.objective.abs() < 1e-6);
     assert!(result.bound.upper_bound.abs() < 1e-5);
@@ -232,11 +202,7 @@ fn continuous(gate: Option<Element>, flow: Vec<f64>) -> ScheduleCase {
 
 fn solve_and_replay(c: &ScheduleCase) -> Schedule {
     let s = solve(c);
-    let (fine, error) = SchedulingProblem::new(c)
-        .unwrap()
-        .validate_replay(&s, &TimeAccuracy::default())
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    replay_finer(&SchedulingProblem::new(c).unwrap(), &s);
     s
 }
 
@@ -256,13 +222,7 @@ fn a_continuous_gate_finds_an_interior_opening_for_a_required_flow() {
     // The coupled bound with b and r = 5 / b encloses the schedule.
     let bounded = SchedulingProblem::new(&continuous(None, vec![3., 3.]))
         .unwrap()
-        .solve_with_gap(
-            &SolveOptions {
-                time_limit: 10.,
-                ..Default::default()
-            },
-            1e-4,
-        )
+        .solve_with_gap(&within(10.), 1e-4)
         .unwrap();
     assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
     assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs().max(1.));
@@ -296,10 +256,7 @@ fn a_closed_continuous_gate_stops_flow_and_can_reopen_at_an_interior_position() 
     // A closed gate under 80 m of head difference stays dry in reconstruction.
     let mut controls = s.controls().unwrap();
     controls.tunnel_opening[0] = vec![0., 0.];
-    let r = SchedulingProblem::new(&c)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let r = reconstruct(&c, &controls);
     assert!(r.tunnel_flow[0].iter().all(|q| *q == 0.));
     // An opening outside every admitted state is rejected.
     controls.tunnel_opening[0] = vec![0.1, 0.5];
@@ -315,10 +272,10 @@ fn a_closed_continuous_gate_stops_flow_and_can_reopen_at_an_interior_position() 
 fn continuous_gate_inputs_are_validated() {
     let mut c = continuous(None, vec![3., 3.]);
     c.system.tunnels[0].gate = Some(Gate::between(0., 1.));
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
     let mut c = continuous(None, vec![3., 3.]);
     gate(&mut c).openings.push(Opening::At(0.5));
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
     // An open initial position in the range is admitted, and a restart that
     // leaves the gate at an interior opening gives a valid case.
     let mut c = continuous(None, vec![3., 3.]);
@@ -368,29 +325,12 @@ fn an_adjustable_gate_that_could_exceed_the_capacity_passes_as_much_as_it_may() 
     for (elements, gate, target) in cases {
         let lake = |name: &str, bottom: f64, value: f64| Reservoir {
             storage: Bounds::new(0., 6e6),
-            level: StorageCurve::Polynomial {
-                reference_volume: 0.,
-                elevation: bottom,
-                slope: 1e-5 / 3.,
-                curvature: 0.,
-            },
+            level: sloping(bottom, 1e-5 / 3.),
             ..lake(name, bottom, 3e6, value)
         };
         let mut tunnel = Tunnel::new("Link", "Upper", target, 15., Passage::new(elements));
         tunnel.gate = Some(gate);
-        let brook = River {
-            minimum_flow: 0.,
-            switching: Default::default(),
-            name: "Brook".into(),
-            source: "Below".into(),
-            target: "Lower".into(),
-            capacity: 200.,
-            transport: RiverTransport::Fixed { delay: 0. },
-            allocation: 1.,
-            inflow: 0.0.into(),
-            water_value: 0.,
-            history: Default::default(),
-        };
+        let brook = river("Brook", "Below", "Lower", 200.);
         let c = ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![lake("Upper", 90., 0.), lake("Lower", 5., 0.01)],

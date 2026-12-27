@@ -1,36 +1,16 @@
 //! Prices of released water, of changes and of deviations from flow targets.
+use crate::support::*;
 use openshop::*;
 
 fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
     Reservoir {
-        inflow: Default::default(),
-        name: name.into(),
-        storage: Bounds::new(0., 1e6),
         initial_storage: volume,
-        level: StorageCurve::Polynomial {
-            reference_volume: 0.,
-            elevation: head,
-            slope: 0.,
-            curvature: 0.,
-        },
         water_value: value,
-        history: Default::default(),
+        ..crate::support::lake(name, flat(head))
     }
 }
 fn reach(name: &str) -> River {
-    River {
-        minimum_flow: 0.,
-        switching: Default::default(),
-        name: name.into(),
-        source: "Lake".into(),
-        target: "Sea".into(),
-        capacity: 10.,
-        transport: RiverTransport::Fixed { delay: 0. },
-        allocation: 1.,
-        inflow: 0.0.into(),
-        water_value: 0.,
-        history: Default::default(),
-    }
+    river(name, "Lake", "Sea", 10.)
 }
 /// Every released cubic metre costs `price`.
 fn charge(name: &str, price: f64) -> Limit {
@@ -48,10 +28,7 @@ fn routes(grid: Vec<f64>, cost_a: f64, cost_b: f64) -> ScheduleCase {
         ..ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![lake("Lake", 100., 5e5, 0.001)],
-                boundaries: vec![Boundary {
-                    name: "Sea".into(),
-                    head: 0.0.into(),
-                }],
+                boundaries: vec![sea(0.)],
                 rivers: vec![reach("A"), reach("B")],
                 ..Default::default()
             },
@@ -59,17 +36,6 @@ fn routes(grid: Vec<f64>, cost_a: f64, cost_b: f64) -> ScheduleCase {
             vec![0.; n],
         )
     }
-}
-fn solve(c: &ScheduleCase) -> Schedule {
-    let s = SchedulingProblem::new(c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
-    s
 }
 
 #[test]
@@ -104,7 +70,7 @@ fn the_cheaper_route_carries_the_required_release() {
     assert!(b.river_release[0][0].abs() < 1e-6 && (b.river_release[1][0] - 5.).abs() < 1e-6);
     let mut c = routes(vec![0., 1.], 0.001, 0.002);
     c.limits[1] = charge("A", -1.);
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 
 /// A closed tunnel between two lakes with a 6 m³/s floor on its observed flow.
@@ -158,10 +124,7 @@ fn a_priced_tunnel_floor_charges_the_shortfall_without_moving_water() {
     // A smaller allowance than the shortfall cannot be met with a shut gate.
     let s = SchedulingProblem::new(&closed_tunnel(3.))
         .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        });
+        .solve(&within(3.));
     assert!(s.is_err() || !s.unwrap().validation.feasible);
 }
 

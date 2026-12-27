@@ -1,8 +1,5 @@
-use openshop::{
-    Boundary, Bounds, Efficiency, Element, HydroSystem, Limit, Plant, Quantity, Reservoir,
-    ScheduleCase, SchedulingProblem, Series, SolveOptions, StorageCurve, TimeAccuracy, Tunnel,
-    Unit,
-};
+use crate::support::*;
+use openshop::*;
 
 fn cascade() -> ScheduleCase {
     serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap()
@@ -15,10 +12,7 @@ fn resume(problem: &SchedulingProblem<'_>) -> SchedulingProblem<'static> {
 
 #[test]
 fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
-    let options = SolveOptions {
-        time_limit: 8.,
-        ..Default::default()
-    };
+    let options = within(8.);
     let case = cascade();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let first = problem.solve(&options).unwrap();
@@ -79,24 +73,12 @@ fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
 
 #[test]
 fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the_new_forecast() {
-    let options = SolveOptions {
-        time_limit: 8.,
-        ..Default::default()
-    };
+    let options = within(8.);
     let system = HydroSystem {
         reservoirs: vec![Reservoir {
-            inflow: Default::default(),
-            name: "Lake".into(),
             storage: Bounds::new(1e6, 4e6),
             initial_storage: 3e6,
-            history: Default::default(),
-            level: StorageCurve::Polynomial {
-                reference_volume: 0.,
-                elevation: 100.,
-                slope: 0.,
-                curvature: 0.,
-            },
-            water_value: 0.,
+            ..lake("Lake", flat(100.))
         }],
         boundaries: vec![Boundary {
             name: "Tailwater".into(),
@@ -154,18 +136,9 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
     // The lakes level out within hours, so the plan needs finer steps than the
     // operating grid. New input or accuracy meets the plan on those steps.
     let lake = |name: &str, elevation: f64, initial_storage: f64| Reservoir {
-        name: name.into(),
         storage: Bounds::new(0., 4e5),
         initial_storage,
-        level: StorageCurve::Polynomial {
-            reference_volume: 0.,
-            elevation,
-            slope: 2e-5,
-            curvature: 0.,
-        },
-        inflow: Default::default(),
-        water_value: 0.,
-        history: Default::default(),
+        ..lake(name, sloping(elevation, 2e-5))
     };
     let case = ScheduleCase::new(
         HydroSystem {
@@ -176,10 +149,7 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
         (0..=6).map(f64::from).collect(),
         vec![0.; 6],
     );
-    let mut options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let mut options = within(5.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let first = problem.solve(&options).unwrap();
     assert!(first.time.node(0).len() > case.grid.len());
@@ -202,10 +172,7 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
 #[test]
 fn controls_follow_the_clock_and_the_names_of_a_later_case() {
     let first = cascade();
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let schedule = SchedulingProblem::new(&first)
         .unwrap()
         .solve(&options)

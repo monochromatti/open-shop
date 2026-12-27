@@ -1,29 +1,11 @@
+use crate::support::*;
 use openshop::*;
-fn lake() -> Reservoir {
-    Reservoir {
-        inflow: Default::default(),
-        name: "Lake".into(),
-        storage: Bounds::new(0., 1e6),
-        initial_storage: 5e5,
-        level: StorageCurve::Polynomial {
-            reference_volume: 0.,
-            elevation: 100.,
-            slope: 0.,
-            curvature: 0.,
-        },
-        water_value: 0.,
-        history: Default::default(),
-    }
-}
 fn case() -> ScheduleCase {
     let e = Tunnel::new("Link", "Lake", "Sea", 10., Element::loss_gate(5.));
     ScheduleCase::new(
         HydroSystem {
-            reservoirs: vec![lake()],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            reservoirs: vec![lake("Lake", flat(100.))],
+            boundaries: vec![sea(0.)],
             plants: vec![Plant::new("Station", "Lake", "Sea")],
             units: vec![Unit::new(
                 "Unit",
@@ -72,17 +54,6 @@ fn open_gates() -> Limit {
     let names = ["Link", "Other"].map(String::from).to_vec();
     Limit::new("Open gates", Quantity::OpenGates(names))
 }
-fn solve(c: &ScheduleCase) -> Schedule {
-    let s = SchedulingProblem::new(c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
-    s
-}
 #[test]
 fn closing_a_gate_stops_protected_units_and_reopening_does_not_cancel_the_wait() {
     let mut c = case();
@@ -116,7 +87,7 @@ fn a_pending_wait_uses_history_and_survives_reopening() {
     let s = solve(&c);
     assert_eq!(s.commitment[0], vec![false, false, true]);
     c.system.units[0].history.on = stopped(0.1);
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 #[test]
 fn changing_between_positive_positions_is_not_a_closure() {
@@ -193,21 +164,18 @@ fn impossible_counts_and_unknown_tunnels_are_rejected() {
     let mut c = case();
     wait(&mut c, 1.);
     c.system.closure_waits[0].tunnels = vec!["Unknown".into()];
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 
 #[test]
 fn prescribed_units_cannot_bypass_a_gate_closure_wait() {
     let mut c = case();
-    crate::prescribe(&mut c, "Unit", vec![true; 4]);
+    prescribe(&mut c, "Unit", vec![true; 4]);
     positions(&mut c, 0, vec![0.5], vec![0.]);
     wait(&mut c, 1.);
     let s = SchedulingProblem::new(&c)
         .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
+        .solve(&within(3.))
         .unwrap();
     assert!(!s.validation.feasible);
 }
@@ -235,7 +203,7 @@ fn successive_restarts_accumulate_running_time_and_past_closures() {
     c.system.units[0].switching.minimum_up_time = 1.;
     positions(&mut c, 0, vec![0.5, 1.], vec![0., 1.]);
     wait(&mut c, 0.5);
-    crate::prescribe(&mut c, "Unit", vec![false, false, true, true]);
+    prescribe(&mut c, "Unit", vec![false, false, true, true]);
     let schedule = solve(&c);
     let problem = SchedulingProblem::new(&c).unwrap();
     let next = problem.restart_case(&schedule, 0.5).unwrap();
@@ -250,7 +218,7 @@ fn successive_restarts_accumulate_running_time_and_past_closures() {
     );
     // The unit has run for half an hour of the hour it must run.
     let mut stopped = next.clone();
-    crate::prescribe(&mut stopped, "Unit", vec![false]);
-    assert!(SchedulingProblem::new(&stopped).is_err());
+    prescribe(&mut stopped, "Unit", vec![false]);
+    assert!(rejected(&stopped));
     assert!(SchedulingProblem::new(&next).is_ok());
 }

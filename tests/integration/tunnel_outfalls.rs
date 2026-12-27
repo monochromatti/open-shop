@@ -1,18 +1,9 @@
+use crate::support::*;
 use openshop::*;
 fn lake(name: &str, head: f64, volume: f64) -> Reservoir {
     Reservoir {
-        inflow: Default::default(),
-        name: name.into(),
-        storage: Bounds::new(0., 1e6),
         initial_storage: volume,
-        level: StorageCurve::Polynomial {
-            reference_volume: 0.,
-            elevation: head,
-            slope: 0.,
-            curvature: 0.,
-        },
-        water_value: 0.,
-        history: Default::default(),
+        ..crate::support::lake(name, flat(head))
     }
 }
 fn case(transport: RiverTransport) -> ScheduleCase {
@@ -27,17 +18,8 @@ fn case(transport: RiverTransport) -> ScheduleCase {
             }],
             tunnels: vec![tunnel],
             rivers: vec![River {
-                minimum_flow: 0.,
-                switching: Default::default(),
-                name: "Reach".into(),
-                source: "Outfall".into(),
-                target: "Lower".into(),
-                capacity: 10.,
                 transport,
-                allocation: 1.,
-                inflow: 0.0.into(),
-                water_value: 0.,
-                history: Default::default(),
+                ..river("Reach", "Outfall", "Lower", 10.)
             }],
             ..Default::default()
         },
@@ -45,42 +27,28 @@ fn case(transport: RiverTransport) -> ScheduleCase {
         vec![100.; 2],
     )
 }
-fn solve(c: &ScheduleCase) -> Schedule {
-    SchedulingProblem::new(c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap()
-}
 #[test]
 fn tunnel_outfall_keeps_pressure_reference_and_routes_water_only_once() {
-    for transport in [
-        RiverTransport::Fixed { delay: 0.5 },
-        RiverTransport::Distributed {
-            curves: vec![
-                DelayCurve::new(0., vec![0.25, 0.75], vec![1.]).unwrap(),
-                DelayCurve::new(10., vec![0., 0.5], vec![1.]).unwrap(),
-            ],
-        },
+    // At 4 m³/s the mean delays of 0.5 h at rest and 0.25 h at 10 m³/s give 0.4 h.
+    // The river was dry, so the first hour misses the water of that time.
+    for (transport, delay) in [
+        (RiverTransport::Fixed { delay: 0.5 }, 0.5),
+        (
+            RiverTransport::Distributed {
+                curves: vec![
+                    DelayCurve::new(0., vec![0.25, 0.75], vec![1.]).unwrap(),
+                    DelayCurve::new(10., vec![0., 0.5], vec![1.]).unwrap(),
+                ],
+            },
+            0.4,
+        ),
     ] {
         let c = case(transport);
         let s = solve(&c);
-        assert!(s.validation.feasible, "{:?}", s.validation);
         for t in 0..2 {
             assert!((s.tunnel_flow[0][t] - 4.).abs() < 1e-6);
             assert!((s.river_release[0][t] - 4.).abs() < 1e-6);
-            let expected: f64 = c
-                .grid
-                .windows(2)
-                .map(|w| {
-                    c.system.rivers[0]
-                        .transport
-                        .arrival_volume((w[0], w[1]), 4., (c.grid[t], c.grid[t + 1]))
-                        .unwrap()
-                })
-                .sum();
+            let expected = 4. * 3600. * [1. - delay, 2.][t];
             assert!((s.river_arrival_volume[0][t] - expected).abs() < 0.01);
             let total = s.storage.iter().map(|v| v[t + 1]).sum::<f64>() + s.river_storage[0][t + 1];
             assert!((total - 6e5).abs() < 0.01);
@@ -97,7 +65,6 @@ fn a_pressure_junction_balances_a_tunnel_outfall() {
         Tunnel::new("Feeder", "Upper", "Hub", 10., Element::loss(2.)),
     );
     let s = solve(&c);
-    assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(
         s.tunnel_flow
             .iter()
@@ -116,10 +83,9 @@ fn a_directed_outfall_cannot_create_reverse_river_release() {
         problem.bounded_report(&SolveOptions::default(), 0.05),
         Err(Error::Infeasible(_))
     ));
-    assert!(!solve(&c).validation.feasible);
+    assert!(!try_solve(&c).unwrap().validation.feasible);
     c.system.tunnels[0].gate = Some(Gate::fixed(0.));
     let s = solve(&c);
-    assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.tunnel_flow[0].iter().all(|q| q.abs() < 1e-8));
 }
 #[test]
@@ -146,7 +112,6 @@ fn commitment_and_flow_observations_include_tunnel_outfalls() {
         .max(8.),
     );
     let s = solve(&c);
-    assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.commitment[0].iter().all(|on| *on));
     assert!(s.unit_flow[0].iter().all(|q| (*q - 5.).abs() < 1e-5));
     assert!((s.limits[0].values[0] - 6.).abs() < 1e-5);
@@ -182,12 +147,9 @@ fn restarting_preserves_delayed_arrivals_and_counted_observation_water() {
         let restarted = SchedulingProblem::new(&next).unwrap();
         let suffix = restarted
             .reconstruct(&Controls {
-                reserve_capacity: None,
-                head_guess: None,
-                commitment: vec![],
-                unit_flow: vec![],
                 river_withdrawal: vec![vec![0.]],
                 tunnel_opening: vec![vec![1.]],
+                ..Default::default()
             })
             .unwrap();
         assert!(suffix.validation.feasible, "{:?}", suffix.validation);

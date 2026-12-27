@@ -1,27 +1,12 @@
+use crate::support::*;
 use openshop::*;
 use serde_json::json;
 
-fn lake() -> ScheduleCase {
+fn case() -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
-            reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                water_value: 0.,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 0.,
-                    curvature: 0.,
-                },
-                history: Default::default(),
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            reservoirs: vec![lake("Lake", flat(100.))],
+            boundaries: vec![sea(0.)],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![Unit::new(
                 "Unit",
@@ -40,18 +25,15 @@ fn lake() -> ScheduleCase {
 
 fn controls(flow: f64) -> Controls {
     Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true]],
         unit_flow: vec![vec![flow]],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     }
 }
 
 #[test]
 fn dispatch_and_bound_agree_at_terminal_cut_switch() {
-    let mut case = lake();
+    let mut case = case();
     case.system.reservoirs[0].water_value = 1.; // Replaced by group, not added.
     case.terminal_values = serde_json::from_value(json!([{"name":"valley","slices":[{"cuts":[
         {"rhs":10000.,"storage":{"Lake":{"reference_mm3":0.482,"value_per_mm3":40000.}}},
@@ -97,13 +79,13 @@ fn dispatch_and_bound_agree_at_terminal_cut_switch() {
 
 #[test]
 fn interpolate_independent_envelopes_with_last_week_inflows() {
-    let mut case = lake();
+    let mut case = case();
     case.grid = vec![0., 20., 104., 188.];
     case.prices = Series::on_grid(&case.grid, vec![901., 25., 75.]);
     let mut lower = case.system.reservoirs[0].clone();
     lower.name = "Lower".into();
     case.system.reservoirs.push(lower);
-    crate::set_inflow(&mut case, "Lake", vec![0., 0.5, 0.5]);
+    set_inflow(&mut case, "Lake", vec![0., 0.5, 0.5]);
     case.terminal_values=serde_json::from_value(json!([{"name":"joint","slices":[
         {"price":40.,"cuts":[
             {"rhs":9000.,"storage":{"Lake":{"value_per_mm3":0.},"Lower":{"value_per_mm3":0.}}},
@@ -133,22 +115,22 @@ fn interpolate_independent_envelopes_with_last_week_inflows() {
 
 #[test]
 fn reject_overlapping_groups_and_invalid_unused_slices() {
-    let mut case = lake();
+    let mut case = case();
     let group:TerminalValueGroup=serde_json::from_value(json!({"name":"A","slices":[{"price":0.,"cuts":[{"rhs":1.,"storage":{"Lake":{"value_per_mm3":1.}}}]}]})).unwrap();
     case.terminal_values = vec![group.clone(), group.clone()];
     case.terminal_values[1].name = "B".into();
-    assert!(SchedulingProblem::new(&case).is_err());
+    assert!(rejected(&case));
     case.terminal_values.pop();
     let mut extra = group.slices[0].clone();
     extra.price = Some(1.);
     case.terminal_values[0].slices.push(extra);
     case.terminal_values[0].slices[0].cuts[0].storage.clear();
-    assert!(SchedulingProblem::new(&case).is_err());
+    assert!(rejected(&case));
 }
 
 #[test]
 fn a_delayed_release_uses_the_initial_cut_and_short_week_scaling() {
-    let mut case = lake();
+    let mut case = case();
     let mut upper = case.system.reservoirs[0].clone();
     upper.name = "Upper".into();
     case.system.reservoirs.push(upper);
@@ -159,7 +141,7 @@ fn a_delayed_release_uses_the_initial_cut_and_short_week_scaling() {
         }))
         .unwrap(),
     );
-    crate::set_inflow(&mut case, "Lake", vec![1.]);
+    set_inflow(&mut case, "Lake", vec![1.]);
     case.terminal_values=serde_json::from_value(json!([{"name":"valley","transit_to":{"reach":"Lake"},"slices":[{"cuts":[
       {"rhs":0.,"storage":{"Lake":{"reference_mm3":0.501,"value_per_mm3":20000.}},"inflow_per_mm3":{"Lake":1000.}},
       {"rhs":0.,"storage":{"Lake":{"reference_mm3":0.501,"value_per_mm3":5000.}},"inflow_per_mm3":{"Lake":1000.}}
@@ -180,12 +162,9 @@ fn a_delayed_release_uses_the_initial_cut_and_short_week_scaling() {
 
 #[test]
 fn a_single_cut_matches_scalar_valuation_at_both_price_extremes() {
-    let mut case = lake();
+    let mut case = case();
     case.system.reservoirs[0].water_value = 0.01;
-    let reference = SchedulingProblem::new(&case)
-        .unwrap()
-        .reconstruct(&controls(7.))
-        .unwrap();
+    let reference = reconstruct(&case, &controls(7.));
     case.terminal_values = serde_json::from_value(json!([{"name":"lake","slices":[
         {"price":10.,"cuts":[{"rhs":-50.,"storage":{"Lake":{"value_per_mm3":10000.}}}]},
         {"price":80.,"cuts":[{"rhs":900.,"storage":{"Lake":{"value_per_mm3":10000.}}}]}
@@ -193,10 +172,7 @@ fn a_single_cut_matches_scalar_valuation_at_both_price_extremes() {
     .unwrap();
     for price in [0_f64, 10., 80., 100.] {
         case.prices = price.into();
-        let s = SchedulingProblem::new(&case)
-            .unwrap()
-            .reconstruct(&controls(7.))
-            .unwrap();
+        let s = reconstruct(&case, &controls(7.));
         assert_eq!(s.terminal_income[0].binding.len(), 1);
         assert_eq!(
             s.terminal_income[0].binding[0].price,
@@ -211,7 +187,7 @@ fn a_single_cut_matches_scalar_valuation_at_both_price_extremes() {
 
 #[test]
 fn neighboring_prices_can_bind_at_different_storage_breakpoints() {
-    let mut case = lake();
+    let mut case = case();
     // The price of 100 gives equal weights. Between 0.478 and 0.482 Mm³
     // the mean slope is 0.025 per m³, just above generation revenue.
     case.terminal_values = serde_json::from_value(json!([{"name":"pair","slices":[

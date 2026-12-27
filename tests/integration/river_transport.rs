@@ -1,3 +1,4 @@
+use crate::support::*;
 use openshop::*;
 fn response() -> RiverTransport {
     RiverTransport::Distributed {
@@ -48,17 +49,8 @@ fn narrow_releases_and_small_late_tails_do_not_lose_volume_to_cancellation() {
 }
 fn reach(name: &str, source: &str, target: &str, transport: RiverTransport) -> River {
     River {
-        minimum_flow: 0.,
-        switching: Default::default(),
-        name: name.into(),
-        source: source.into(),
-        target: target.into(),
-        capacity: 40.,
         transport,
-        allocation: 1.,
-        inflow: 0.0.into(),
-        water_value: 0.,
-        history: Default::default(),
+        ..river(name, source, target, 40.)
     }
 }
 fn network(cells: usize) -> ScheduleCase {
@@ -86,24 +78,8 @@ fn network(cells: usize) -> ScheduleCase {
         ],
         ..ScheduleCase::new(
             HydroSystem {
-                reservoirs: vec![Reservoir {
-                    inflow: Default::default(),
-                    name: "Lake".into(),
-                    storage: Bounds::new(0., 1e6),
-                    initial_storage: 5e5,
-                    level: StorageCurve::Polynomial {
-                        reference_volume: 0.,
-                        elevation: 100.,
-                        slope: 0.,
-                        curvature: 0.,
-                    },
-                    water_value: 0.,
-                    history: Default::default(),
-                }],
-                boundaries: vec![Boundary {
-                    name: "Sea".into(),
-                    head: 0.0.into(),
-                }],
+                reservoirs: vec![lake("Lake", flat(100.))],
+                boundaries: vec![sea(0.)],
                 rivers,
                 ..Default::default()
             },
@@ -115,28 +91,15 @@ fn network(cells: usize) -> ScheduleCase {
 /// The only releases that `network` permits.
 fn prescribed_releases() -> Controls {
     Controls {
-        reserve_capacity: None,
-        head_guess: None,
-        commitment: vec![],
-        unit_flow: vec![],
-        tunnel_opening: vec![],
         river_withdrawal: vec![vec![20., 0., 10.], vec![0.; 3], vec![0.; 3], vec![0.; 3]],
+        ..Default::default()
     }
 }
 fn unaveraged_step(pond_storage: f64) -> (ScheduleCase, Controls) {
     let reservoir = |name: &str, initial_storage, capacity, elevation| Reservoir {
-        inflow: Default::default(),
-        name: name.into(),
         initial_storage,
         storage: Bounds::new(0., capacity),
-        level: StorageCurve::Polynomial {
-            reference_volume: 0.,
-            elevation,
-            slope: 0.,
-            curvature: 0.,
-        },
-        water_value: 0.,
-        history: Default::default(),
+        ..lake(name, flat(elevation))
     };
     let lens = || RiverTransport::Distributed {
         curves: vec![DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
@@ -149,10 +112,7 @@ fn unaveraged_step(pond_storage: f64) -> (ScheduleCase, Controls) {
                 reservoir("Lake", 1e6, 2e6, 100.),
                 reservoir("Pond", pond_storage, 2000., 60.),
             ],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 20.0.into(),
-            }],
+            boundaries: vec![sea(20.)],
             plants: vec![upper, Plant::new("Lower", "Pond", "Sea")],
             units: [("Upper", 6.), ("Lower", 1.)]
                 .into_iter()
@@ -176,16 +136,14 @@ fn unaveraged_step(pond_storage: f64) -> (ScheduleCase, Controls) {
         vec![0., 1.],
         vec![100.],
     );
-    crate::free_units(&mut case);
-    crate::prescribe(&mut case, "Upper", vec![true]);
-    crate::prescribe(&mut case, "Lower", vec![true]);
+    free_units(&mut case);
+    prescribe(&mut case, "Upper", vec![true]);
+    prescribe(&mut case, "Lower", vec![true]);
     let controls = Controls {
-        head_guess: None,
-        reserve_capacity: None,
         unit_flow: vec![vec![6.], vec![1.]],
         commitment: vec![vec![true]; 2],
         river_withdrawal: vec![vec![0.]; 2],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
     (case, controls)
 }
@@ -227,7 +185,7 @@ fn pointwise_arrival_checks_a_trough_between_wave_knots() {
     };
     case.grid = vec![0., 0.5, 1., 1.5, 2.5, 3.];
     case.prices = Series::on_grid(&case.grid, vec![0.; 5]);
-    crate::set_limits(&mut case, vec![]);
+    set_limits(&mut case, vec![]);
     case.system.rivers = vec![
         reach("Inlet", "Lake", "Join", response()),
         reach("Tail", "Join", "Sea", response()),
@@ -240,14 +198,10 @@ fn pointwise_arrival_checks_a_trough_between_wave_knots() {
             .always()
             .min(flow)
     };
-    crate::set_limits(&mut case, vec![least(8.4)]);
+    set_limits(&mut case, vec![least(8.4)]);
     let controls = Controls {
-        head_guess: None,
-        reserve_capacity: None,
-        unit_flow: vec![],
-        commitment: vec![],
-        tunnel_opening: vec![],
         river_withdrawal: vec![vec![6., 10., 10., 10., 10.], vec![0.; 5]],
+        ..Default::default()
     };
     // A deficit of 4 m³/s over [0, 0.5] passes through two unit uniforms.
     // Its largest arriving deficit is 4(F(1.25)-F(0.75)) = 1.75 m³/s.
@@ -255,7 +209,7 @@ fn pointwise_arrival_checks_a_trough_between_wave_knots() {
     let schedule = session.reconstruct(&controls).unwrap();
     assert!(!schedule.validation.feasible);
     assert!((schedule.validation.operating_limits - (8.4 - 8.25) / 100.).abs() < 1e-10);
-    crate::set_limits(&mut case, vec![least(8.25)]);
+    set_limits(&mut case, vec![least(8.25)]);
     let session = SchedulingProblem::new(&case).unwrap();
     let schedule = session.reconstruct(&controls).unwrap();
     assert!(schedule.validation.feasible);
@@ -272,10 +226,7 @@ fn pointwise_arrival_checks_a_trough_between_wave_knots() {
 fn exact_transport_bounded_search_verifies_on_its_own_representation() {
     let (case, _) = unaveraged_step(1400.);
     let session = SchedulingProblem::new(&case).unwrap();
-    let options = SolveOptions {
-        time_limit: 3.,
-        ..Default::default()
-    };
+    let options = within(3.);
     let report = session.bounded_report(&options, 1e-5).unwrap();
     let BoundedOutcome::Verified(result) = report.outcome else {
         panic!("no verified plan: {:?}", report.events);
@@ -283,11 +234,8 @@ fn exact_transport_bounded_search_verifies_on_its_own_representation() {
     let exact = 100. * 0.00981 * 0.9 * (6. * 80. + 40.);
     assert!((result.schedule.objective - exact).abs() < 1e-8);
     assert!(result.bound.upper_bound >= exact - 1e-8);
-    let (fine, error) = session
-        .validate_replay(&result.schedule, &options.time_accuracy)
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
-    assert_eq!(fine.transport_substeps, 1);
+    let fine = replay_finer(&session, &result.schedule);
+    assert!((fine.objective - exact).abs() < 1e-8);
 }
 
 #[test]
@@ -310,10 +258,7 @@ fn restart_preserves_polynomial_releases_and_water_already_in_transit() {
     assert_eq!(tail.history.values[0], [0., 3.]);
     let saved = serde_json::to_vec(&next).unwrap();
     let restored: ScheduleCase = serde_json::from_slice(&saved).unwrap();
-    let replayed = SchedulingProblem::new(&restored)
-        .unwrap()
-        .reconstruct(&suffix)
-        .unwrap();
+    let replayed = reconstruct(&restored, &suffix);
     assert!(replayed.validation.feasible);
     // Tail arrival is 3t², so the second half contains 3150 m³.
     assert!((replayed.river_arrival_volume[1].iter().sum::<f64>() - 3150.).abs() < 1e-8);
@@ -355,8 +300,8 @@ fn a_unit_without_enough_water_stays_off() {
             })
             .collect(),
     );
-    crate::set_inflow(&mut case, "Upper A", vec![9.; 24]);
-    crate::set_inflow(&mut case, "Upper B", vec![0.; 24]);
+    set_inflow(&mut case, "Upper A", vec![9.; 24]);
+    set_inflow(&mut case, "Upper B", vec![0.; 24]);
     let lake = &mut case.system.reservoirs[1];
     lake.storage.min = lake.initial_storage - 500.;
     let forebay = &mut case.system.reservoirs[2];
@@ -365,10 +310,7 @@ fn a_unit_without_enough_water_stays_off() {
     if let StorageCurve::Polynomial { slope, .. } = &mut forebay.level {
         *slope = 0.00125;
     }
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(3.);
     let session = SchedulingProblem::new(&case).unwrap();
     let report = session.bounded_report(&options, 0.05).unwrap();
     let BoundedOutcome::Verified(result) = report.outcome else {
@@ -377,10 +319,7 @@ fn a_unit_without_enough_water_stays_off() {
     assert!(session.schedule().is_none());
     assert_eq!(result.bound.scope, BoundScope::Case);
     assert!(result.bound.upper_bound >= result.schedule.objective);
-    let (fine, error) = session
-        .validate_replay(&result.schedule, &options.time_accuracy)
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    let fine = replay_finer(&session, &result.schedule);
     // B starts on but has only 500 m³ and no inflow. A single hour at
     // 5 m³/s would require 18,000 m³, so no running hour is feasible.
     assert!(case.system.units[1].history.on.last() == Some(1.));
@@ -388,28 +327,12 @@ fn a_unit_without_enough_water_stays_off() {
     assert!(fine.objective > 10_000., "{}", fine.objective);
 }
 
-fn solve(c: &ScheduleCase) -> Schedule {
-    let result = SchedulingProblem::new(c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 10.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(
-        result.validation.feasible,
-        "{:?}, status {:?}",
-        result.validation, result.solver_status
-    );
-    result
-}
-
 #[test]
 fn minimum_arrival_can_require_a_faster_response_than_at_zero_release() {
     let mut c = network(4);
     c.grid = vec![0., 1.];
     c.prices = Series::on_grid(&c.grid, vec![100.]);
-    crate::set_limits(&mut c, vec![]);
+    set_limits(&mut c, vec![]);
     c.transport_substeps = 1;
     c.system.rivers = vec![reach(
         "Tailrace",
@@ -525,7 +448,7 @@ fn invalid_delay_domains_probabilities_and_subdivisions_are_rejected() {
     assert!(DelayCurve::new(0., vec![0., 1.], vec![1., 0.1]).is_err());
     let mut c = network(4);
     c.transport_substeps = 0;
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
     c.transport_substeps = 1;
     c.system.rivers[0].transport = RiverTransport::Distributed {
         curves: vec![
@@ -533,7 +456,7 @@ fn invalid_delay_domains_probabilities_and_subdivisions_are_rejected() {
             DelayCurve::new(40., vec![0., 1.], vec![1.]).unwrap(),
         ],
     };
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 
 #[test]
@@ -572,7 +495,7 @@ fn global_bound_accounts_for_release_dependent_travel_time() {
     let mut case = network(4);
     case.grid = vec![0., 1.];
     case.prices = Series::on_grid(&case.grid, vec![0.]);
-    crate::set_limits(&mut case, vec![]);
+    set_limits(&mut case, vec![]);
     case.transport_substeps = 1;
     let mut pond = case.system.reservoirs[0].clone();
     pond.name = "Pond".into();
@@ -592,12 +515,8 @@ fn global_bound_accounts_for_release_dependent_travel_time() {
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .reconstruct(&Controls {
-            reserve_capacity: None,
-            head_guess: None,
-            commitment: vec![],
-            unit_flow: vec![],
-            tunnel_opening: vec![],
             river_withdrawal: vec![vec![10.]],
+            ..Default::default()
         })
         .unwrap();
     assert!(schedule.validation.feasible);
@@ -616,7 +535,7 @@ fn narrow_wave() -> (ScheduleCase, Controls) {
     let mut case = network(1);
     case.grid = vec![0., 1.];
     case.prices = Series::on_grid(&case.grid, vec![0.]);
-    crate::set_limits(&mut case, vec![]);
+    set_limits(&mut case, vec![]);
     let mut pond = case.system.reservoirs[0].clone();
     pond.name = "Pond".into();
     pond.storage = Bounds::new(0., 3200.);
@@ -634,12 +553,8 @@ fn narrow_wave() -> (ScheduleCase, Controls) {
     let outlet = reach("Outlet", "Pond", "Sea", RiverTransport::Fixed { delay: 0. });
     case.system.rivers = vec![wave, outlet];
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
-        commitment: vec![],
-        unit_flow: vec![],
-        tunnel_opening: vec![],
         river_withdrawal: vec![vec![0.], vec![1.]],
+        ..Default::default()
     };
     (case, controls)
 }
@@ -692,7 +607,7 @@ fn short_distributed_wave_cannot_hide_storage_or_level_violations_between_sample
             .between(0., hours)
             .max(most)
     };
-    crate::set_limits(&mut case, vec![range(1., 2.)]);
+    set_limits(&mut case, vec![range(1., 2.)]);
     let problem = SchedulingProblem::new(&case).unwrap();
     let coarse = problem.reconstruct(&controls).unwrap();
     let (fine, _) = problem
@@ -702,13 +617,13 @@ fn short_distributed_wave_cannot_hide_storage_or_level_violations_between_sample
     assert!(!coarse.validation.feasible && !fine.validation.feasible);
 
     // The same controls become physically admissible with a wider level range.
-    crate::set_limits(&mut case, vec![range(1., 4.)]);
+    set_limits(&mut case, vec![range(1., 4.)]);
     let problem = SchedulingProblem::new(&case).unwrap();
     assert!(problem.reconstruct(&controls).unwrap().validation.feasible);
 
     // Restart preserves the interior crest for a level window that remains open.
     case.grid.push(2.);
-    crate::set_limits(&mut case, vec![range(2., 4.)]);
+    set_limits(&mut case, vec![range(2., 4.)]);
     let mut controls = controls;
     for row in &mut controls.river_withdrawal {
         row.push(0.);
@@ -750,19 +665,11 @@ fn short_arrival_wave_enforces_the_interior_machine_power_limit() {
         Efficiency::constant(0.9),
     ));
     case.prices = Series::on_grid(&case.grid, vec![100.]);
-    crate::prescribe(&mut case, "Turbine", vec![true]);
+    prescribe(&mut case, "Turbine", vec![true]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })
-        .unwrap();
+    let schedule = problem.solve(&within(5.)).unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
-    let (fine, error) = problem
-        .validate_replay(&schedule, &TimeAccuracy::default())
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    replay_finer(&problem, &schedule);
     let q = schedule.controls().unwrap().unit_flow[0][0];
     // During the falling edge of the arrival wave, the peak is attained
     // when arrival equals discharge, at 0.26 - q/1000 hours.
@@ -798,19 +705,10 @@ fn refinement_repairs_a_distributed_peak_hidden_between_endpoints() {
     let initial = problem.reconstruct(&controls).unwrap();
     assert!(initial.storage[1].iter().all(|v| (0. ..=1000.).contains(v)));
     assert!(!initial.validation.feasible);
-    let options = SolveOptions {
-        time_limit: 3.,
-        ..Default::default()
-    };
+    let options = within(3.);
     let result = problem.refine(&controls, &options).unwrap();
-    let (fine, error) = problem
-        .validate_replay(&result, &options.time_accuracy)
-        .unwrap();
-    assert!(
-        result.validation.feasible && fine.validation.feasible && error.converged(),
-        "{:?}",
-        result.validation
-    );
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    replay_finer(&problem, &result);
     assert!(
         (result.objective - 386.0696).abs() < 0.01,
         "{}",
@@ -822,17 +720,9 @@ fn refinement_repairs_a_distributed_peak_hidden_between_endpoints() {
 fn active_storage_limit_on_a_short_wave_can_be_optimized() {
     let (case, _) = limited_pond_wave();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap();
+    let schedule = problem.solve(&within(3.)).unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
-    let (fine, error) = problem
-        .validate_replay(&schedule, &TimeAccuracy::default())
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    replay_finer(&problem, &schedule);
     // The peak is at t = 0.26 - q/150, where arrival equals
     // withdrawal q. The active storage bound gives 936q - 12q² = 40.
     // The optimal net increase in storage is 540 - 3600q = 386.0696 m³.
@@ -856,7 +746,7 @@ fn chained_flow_dependent_distributed_merge_and_fork_conserves_water_and_bounds(
     let mut case = network(4);
     case.grid = vec![0., 1., 2.];
     case.prices = Series::on_grid(&case.grid, vec![10., 40.]);
-    crate::set_limits(&mut case, vec![]);
+    set_limits(&mut case, vec![]);
     let mut upper_b = case.system.reservoirs[0].clone();
     upper_b.name = "Lake B".into();
     let mut forebay = case.system.reservoirs[0].clone();
@@ -931,10 +821,7 @@ fn chained_flow_dependent_distributed_merge_and_fork_conserves_water_and_bounds(
         .unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     assert!(schedule.validation.water_balance < 1e-6);
-    let (fine, error) = problem
-        .validate_replay(&schedule, &TimeAccuracy::default())
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    replay_finer(&problem, &schedule);
 
     let bound = problem
         .objective_bound(&schedule, BoundScope::Case, 5.)
@@ -952,7 +839,7 @@ fn dispersed_turbine_outfall_respects_a_shared_downstream_capacity() {
     let mut case = network(1);
     case.grid = vec![0., 1.];
     case.prices = Series::on_grid(&case.grid, vec![100.]);
-    crate::set_limits(&mut case, vec![]);
+    set_limits(&mut case, vec![]);
     let mut plant = Plant::new("Station", "Lake", "Sea");
     plant.discharge_river = Some("Tailrace".into());
     case.system.plants.push(plant);
@@ -965,7 +852,7 @@ fn dispersed_turbine_outfall_respects_a_shared_downstream_capacity() {
             Bounds::new(90., 110.),
             Efficiency::constant(0.9),
         ));
-        crate::prescribe(&mut case, name, vec![true]);
+        prescribe(&mut case, name, vec![true]);
     }
     let mut tailrace = reach(
         "Tailrace",
@@ -985,18 +872,12 @@ fn dispersed_turbine_outfall_respects_a_shared_downstream_capacity() {
         for cells in [1, 8, 32] {
             case.transport_substeps = cells;
             let mut problem = SchedulingProblem::new(&case).unwrap();
-            let options = SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            };
+            let options = within(3.);
             let result = problem.solve_with_gap(&options, 1e-5).unwrap();
             let exact = 100. * 0.00981 * 0.9 * 100. * optimum;
             assert!((result.schedule.objective - exact).abs() < 1e-4);
             assert!(result.bound.upper_bound >= exact - 1e-5);
-            let (fine, error) = problem
-                .validate_replay(&result.schedule, &options.time_accuracy)
-                .unwrap();
-            assert!(fine.validation.feasible && error.converged());
+            let fine = replay_finer(&problem, &result.schedule);
             assert!(
                 (fine.river_arrival_volume[1].iter().sum::<f64>() - 3600. * optimum).abs() < 1e-3
             );

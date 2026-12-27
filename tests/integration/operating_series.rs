@@ -1,26 +1,16 @@
+use crate::support::*;
 use openshop::*;
 
 fn case() -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
                 storage: Bounds::new(1e6, 4e6),
                 initial_storage: 3e6,
-                history: Default::default(),
                 water_value: 0.001,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 40.,
-                    slope: 20e-6,
-                    curvature: 0.,
-                },
+                ..lake("Lake", sloping(40., 20e-6))
             }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 20.0.into(),
-            }],
+            boundaries: vec![sea(20.)],
             plants: vec![Plant::new("Station", "Lake", "Sea")],
             units: vec![Unit::new(
                 "Unit",
@@ -36,23 +26,12 @@ fn case() -> ScheduleCase {
         vec![100., 100.],
     )
 }
-fn solve(c: &ScheduleCase) -> Schedule {
-    let result = SchedulingProblem::new(c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
-    result
-}
 #[test]
 fn requested_production_and_maintenance_control_commitment() {
     let mut c = case();
     c.grid = vec![0., 1., 2., 3.];
     c.prices = Series::on_grid(&c.grid, vec![100.; 3]);
-    crate::set_limits(
+    set_limits(
         &mut c,
         vec![
             Limit::new("Plan", Quantity::power("Unit"))
@@ -70,8 +49,8 @@ fn requested_production_and_maintenance_control_commitment() {
 #[test]
 fn changing_power_limits_are_enforced_in_nonlinear_dispatch() {
     let mut c = case();
-    crate::prescribe(&mut c, "Unit", vec![true; 2]);
-    crate::set_limits(
+    prescribe(&mut c, "Unit", vec![true; 2]);
+    set_limits(
         &mut c,
         vec![
             Limit::new("Limit", Quantity::power("Unit"))
@@ -96,10 +75,10 @@ fn changing_power_limits_are_enforced_in_nonlinear_dispatch() {
 #[test]
 fn ramp_rates_are_integrated_between_observation_midpoints() {
     let mut c = case();
-    crate::prescribe(&mut c, "Unit", vec![true; 2]);
+    prescribe(&mut c, "Unit", vec![true; 2]);
     c.system.units[0].history = UnitHistory::running(0., 1.);
     c.system.units[0].history.flow = History::steps(vec![-1., 0.], vec![5.]);
-    crate::set_limits(
+    set_limits(
         &mut c,
         vec![
             Limit::new("Limit", Quantity::flow("Unit"))
@@ -114,8 +93,8 @@ fn ramp_rates_are_integrated_between_observation_midpoints() {
 #[test]
 fn omitted_historical_output_does_not_invent_a_previous_average() {
     let mut c = case();
-    crate::prescribe(&mut c, "Unit", vec![true; 2]);
-    crate::set_limits(
+    prescribe(&mut c, "Unit", vec![true; 2]);
+    set_limits(
         &mut c,
         vec![
             Limit::new("Ramp", Quantity::flow("Unit"))
@@ -130,14 +109,14 @@ fn omitted_historical_output_does_not_invent_a_previous_average() {
 #[test]
 fn changing_storage_bounds_and_inflow_change_the_schedule() {
     let mut c = case();
-    crate::set_limits(
+    set_limits(
         &mut c,
         vec![
             Limit::new("Least storage", Quantity::storage("Lake"))
                 .min(Series::steps(vec![1.], vec![2.99e6])),
         ],
     );
-    crate::set_inflow(&mut c, "Lake", vec![0., 20.]);
+    set_inflow(&mut c, "Lake", vec![0., 20.]);
     let result = solve(&c);
     assert_eq!(result.commitment[0], vec![false, true]);
     assert!((result.unit_flow[0][1] - 20.).abs() < 1e-5);
@@ -146,11 +125,11 @@ fn changing_storage_bounds_and_inflow_change_the_schedule() {
 #[test]
 fn tabulated_vertex_levels_enforce_level_ramps() {
     let mut c = case();
-    crate::prescribe(&mut c, "Unit", vec![true; 2]);
+    prescribe(&mut c, "Unit", vec![true; 2]);
     c.system.reservoirs[0].level = StorageCurve::Table(
         TableCurve::new(vec![1e6, 2.8e6, 3.2e6, 4e6], vec![40., 96., 104., 120.]).unwrap(),
     );
-    crate::set_limits(
+    set_limits(
         &mut c,
         vec![
             Limit::new("Drawdown", Quantity::level("Lake"))
@@ -166,13 +145,8 @@ fn tabulated_vertex_levels_enforce_level_ramps() {
 #[test]
 fn scheduled_gate_closure_disconnects_heads() {
     let mut c = case();
-    crate::prescribe(&mut c, "Unit", vec![false; 2]);
-    c.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 120.,
-        slope: 0.,
-        curvature: 0.,
-    };
+    prescribe(&mut c, "Unit", vec![false; 2]);
+    c.system.reservoirs[0].level = flat(120.);
     c.system.tunnels.push(Tunnel::new(
         "Gate",
         "Lake",
@@ -195,20 +169,11 @@ fn river_inflows_follow_their_original_release_intervals() {
     c.system.units.clear();
     c.system.plants.clear();
     c.system.rivers.push(River {
-        minimum_flow: 0.,
-        switching: Default::default(),
-        name: "River".into(),
-        source: "Natural".into(),
-        target: "Sea".into(),
-        capacity: 10.,
         transport: RiverTransport::Fixed { delay: 0.5 },
-        allocation: 1.,
-        inflow: 0.0.into(),
-        water_value: 0.,
-        history: Default::default(),
+        ..river("River", "Natural", "Sea", 10.)
     });
     c.system.rivers[0].inflow = Series::steps(vec![0., 1.], vec![3., 7.]);
-    crate::set_limits(
+    set_limits(
         &mut c,
         vec![
             Limit::new("Capacity", Quantity::flow("River"))
@@ -224,7 +189,7 @@ fn river_inflows_follow_their_original_release_intervals() {
 #[test]
 fn inconsistent_states_and_unrepresented_operating_changes_are_rejected() {
     let mut c = case();
-    crate::set_limits(
+    set_limits(
         &mut c,
         vec![
             Limit::new("Limit", Quantity::power("Unit"))
@@ -232,21 +197,21 @@ fn inconsistent_states_and_unrepresented_operating_changes_are_rejected() {
                 .max(Series::steps(vec![0.5], vec![8.])),
         ],
     );
-    assert!(SchedulingProblem::new(&c).is_err());
-    crate::set_limits(
+    assert!(rejected(&c));
+    set_limits(
         &mut c,
         vec![
             Limit::new("Maintenance", Quantity::running("Unit")).max(0.),
             Limit::new("Plan", Quantity::power("Unit")).equal(8.),
         ],
     );
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 
 #[test]
 fn the_past_flow_and_power_of_a_plant_are_the_sums_over_its_units() {
     let mut c = case();
-    crate::prescribe(&mut c, "Unit", vec![true; 2]);
+    prescribe(&mut c, "Unit", vec![true; 2]);
     let unit = &mut c.system.units[0];
     unit.history = UnitHistory::running(0., 1.);
     unit.history.flow = History::steps(vec![-0.5, 0.], vec![5.]);
@@ -266,11 +231,11 @@ fn the_past_flow_and_power_of_a_plant_are_the_sums_over_its_units() {
 #[test]
 fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
     let mut c = case();
-    crate::prescribe(&mut c, "Unit", vec![false; 2]);
+    prescribe(&mut c, "Unit", vec![false; 2]);
     let unit = &mut c.system.units[0];
     unit.history = UnitHistory::running(0., 1.);
     unit.history.power = History::steps(vec![-1., 0.], vec![5.]);
-    crate::set_limits(
+    set_limits(
         &mut c,
         vec![
             Limit::new("Limit", Quantity::power("Unit"))
@@ -296,13 +261,10 @@ fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
 fn power_held_at_every_moment_is_not_replaced_by_its_mean() {
     let mut c = case();
     let power = || Limit::new("Power", Quantity::power("Unit")).equal(10.);
-    crate::set_limits(&mut c, vec![power()]);
+    set_limits(&mut c, vec![power()]);
     assert!((solve(&c).unit_power[0][0] - 10.).abs() < 1e-6);
-    crate::set_limits(&mut c, vec![power().always()]);
-    let options = SolveOptions {
-        time_limit: 3.,
-        ..Default::default()
-    };
+    set_limits(&mut c, vec![power().always()]);
+    let options = within(3.);
     let held = SchedulingProblem::new(&c).unwrap().solve(&options);
     assert!(!held.is_ok_and(|s| s.validation.feasible));
 }
@@ -310,7 +272,7 @@ fn power_held_at_every_moment_is_not_replaced_by_its_mean() {
 fn a_value_prescribed_while_running_does_not_start_the_unit() {
     for quantity in [Quantity::power("Unit"), Quantity::flow("Unit")] {
         let mut c = case();
-        crate::set_limits(
+        set_limits(
             &mut c,
             vec![
                 Limit::new("Output", quantity)
@@ -337,8 +299,8 @@ fn a_sum_counts_a_plant_or_its_units() {
         Quantity::flows(["Unit", "Station"]),
     ] {
         let mut c = case();
-        crate::set_limits(&mut c, vec![Limit::new("Sum", quantity)]);
-        assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+        set_limits(&mut c, vec![Limit::new("Sum", quantity)]);
+        assert!(rejected(&c));
     }
 }
 
@@ -359,7 +321,7 @@ fn a_plant_may_share_its_name_with_its_only_unit() {
     let mut second = c.system.units[0].clone();
     second.name = "Second".into();
     c.system.units.push(second);
-    assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+    assert!(rejected(&c));
 }
 
 /// Two units share the cost of starting their plant. Every plan of the three
@@ -385,7 +347,7 @@ fn a_plant_is_charged_when_its_first_unit_starts_and_its_last_one_stops() {
         let mut plan = c.clone();
         for (g, unit) in ["Unit", "Second"].into_iter().enumerate() {
             let on = (0..3).map(|t| bits >> (3 * g + t) & 1 == 1).collect();
-            crate::prescribe(&mut plan, unit, on);
+            prescribe(&mut plan, unit, on);
         }
         let mut problem = SchedulingProblem::new(&plan).unwrap();
         let schedule = problem.solve(&options).unwrap();

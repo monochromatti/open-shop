@@ -1,4 +1,5 @@
 //! Passages: tunnels, gates, weirs and orifices under one conductance law.
+use crate::support::*;
 use openshop::*;
 
 const GRAVITY: f64 = 9.81;
@@ -24,18 +25,17 @@ fn gated() -> Passage {
 /// Level `elevation + slope (V − 5e6)` in m for storage V in m³.
 fn lake(name: &str, elevation: f64, slope: f64) -> Reservoir {
     Reservoir {
-        inflow: Default::default(),
-        name: name.into(),
         storage: Bounds::new(0., 1e7),
         initial_storage: 5e6,
-        level: StorageCurve::Polynomial {
-            reference_volume: 5e6,
-            elevation,
-            slope,
-            curvature: 0.,
-        },
-        water_value: 0.,
-        history: Default::default(),
+        ..crate::support::lake(
+            name,
+            StorageCurve::Polynomial {
+                reference_volume: 5e6,
+                elevation,
+                slope,
+                curvature: 0.,
+            },
+        )
     }
 }
 fn case(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> ScheduleCase {
@@ -59,16 +59,13 @@ fn replay(c: &mut ScheduleCase, openings: &[f64]) -> Schedule {
     });
     let others = c.system.tunnels.len() - 1;
     let controls = Controls {
-        head_guess: None,
-        reserve_capacity: None,
-        commitment: vec![],
-        unit_flow: vec![],
         river_withdrawal: vec![vec![0.; openings.len()]; c.system.rivers.len()],
         tunnel_opening: [
             vec![openings.to_vec()],
             vec![vec![1.; openings.len()]; others],
         ]
         .concat(),
+        ..Default::default()
     };
     let problem = SchedulingProblem::new(c).unwrap();
     let s = problem.reconstruct(&controls).unwrap();
@@ -126,13 +123,13 @@ fn a_gate_passes_from_weir_to_sluice_without_a_switch() {
             jet,
             0.1,
         );
-        let drowned = 2. / 3. * height * WIDTH * (2. * GRAVITY).sqrt();
-        close(
-            gate.discharge(opening, 110. + 1., 110.).unwrap(),
-            drowned,
-            1e-9,
-        );
     }
+    let drowned = 2. / 3. * height * WIDTH * (2. * GRAVITY).sqrt();
+    close(
+        gate.discharge(opening, 110. + 1., 110.).unwrap(),
+        drowned,
+        1e-9,
+    );
     // No jump at the edge, and more water at every greater level and opening.
     let mut previous = 0.;
     for i in 1..=400 {
@@ -306,7 +303,7 @@ fn a_shallow_reservoir_drains_to_the_sill_and_refills_when_the_deep_one_rises() 
     let mut c = case(gated(), lake("A", 103., 1e-5), lake("B", 96., 1e-5), hours);
     let mut inflow = vec![0.; hours];
     inflow[30..40].fill(25.);
-    crate::set_inflow(&mut c, "B", inflow);
+    set_inflow(&mut c, "B", inflow);
     let s = replay(&mut c, &vec![1.; hours]);
     let q = &s.tunnel_flow[0];
     assert!(q[0] > 5. && q[..29].windows(2).all(|w| w[1] < w[0]));
@@ -384,11 +381,7 @@ fn replay_converges_in_time_through_the_transition() {
     let mut c = case(gated(), lake("A", 106., 2e-6), lake("B", 98., 2e-6), 24);
     let s = replay(&mut c, &[1.; 24]);
     assert!(s.head[0][0] > FLOOR + HEIGHT && s.head[0][23] < FLOOR + HEIGHT);
-    let (fine, error) = SchedulingProblem::new(&c)
-        .unwrap()
-        .validate_replay(&s, &TimeAccuracy::default())
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    replay_finer(&SchedulingProblem::new(&c).unwrap(), &s);
 }
 
 #[test]
@@ -499,22 +492,17 @@ fn plan(c: &ScheduleCase, openings: &[f64], flow: f64) -> Controls {
     let units = c.system.units.len();
     let others = c.system.tunnels.len() - 1;
     Controls {
-        head_guess: None,
-        reserve_capacity: None,
         commitment: vec![vec![true; n]; units],
         unit_flow: vec![vec![flow; n]; units],
-        river_withdrawal: vec![],
         tunnel_opening: [vec![openings.to_vec()], vec![vec![1.; n]; others]].concat(),
+        ..Default::default()
     }
 }
 /// The case with a continuous gate and a station from lake B to the sea.
 fn station(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> ScheduleCase {
     let mut c = case(passage, a, b, hours);
     c.system.tunnels[0].gate = Some(Gate::between(0.05, 1.));
-    c.system.boundaries.push(Boundary {
-        name: "Sea".into(),
-        head: 20.0.into(),
-    });
+    c.system.boundaries.push(sea(20.));
     c.system.plants.push(Plant::new("Station", "B", "Sea"));
     c.system.units.push(Unit::new(
         "Unit",
@@ -623,7 +611,7 @@ fn a_full_passage_earns_what_its_resistance_earns() {
         valued(lake("B", 118., 5e-7), 0.0085),
         hours,
     );
-    crate::set_inflow(&mut c, "A", vec![12.; hours]);
+    set_inflow(&mut c, "A", vec![12.; hours]);
     let mut law = c.clone();
     law.system.tunnels[0].passage = Element::loss_gate(resistance).into();
     let expected = refine(&law, 1., 40.).objective;
@@ -641,7 +629,7 @@ fn dispatch_passes_through_dry_filling_and_reversing_passages() {
         c.system.reservoirs[1].water_value = 0.0085;
         for (name, q) in ["A", "B"].into_iter().zip(inflow) {
             let half = [vec![q; hours / 2], vec![0.; hours / 2]];
-            crate::set_inflow(&mut c, name, half.concat());
+            set_inflow(&mut c, name, half.concat());
         }
         c
     };
@@ -689,15 +677,12 @@ fn dispatch_supplies_a_station_at_a_junction() {
 
 /// Solve the case and bound the result on its own steps.
 fn solve(c: &ScheduleCase) -> (Schedule, ObjectiveBound) {
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(2.);
     let mut problem = SchedulingProblem::new(c).unwrap();
     let s = problem.solve(&options).unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.time_error.as_ref().unwrap().converged());
-    let bound = problem.objective_bound(&s, BoundScope::Case, 5.).unwrap();
+    let bound = problem.objective_bound(&s, BoundScope::Case, 2.).unwrap();
     assert!(bound.upper_bound >= s.objective, "{bound:?}");
     (s, bound)
 }
@@ -770,8 +755,8 @@ fn the_search_finds_the_best_of_all_gate_plans() {
         gate.adjustment_cost = 3.;
         c.system.tunnels[0].gate = Some(gate);
         c.system.units[0].flow = Bounds::new(20., 20.001);
-        crate::free_units(&mut c);
-        crate::prescribe(&mut c, "Unit", vec![true; 4]);
+        free_units(&mut c);
+        prescribe(&mut c, "Unit", vec![true; 4]);
         let (s, bound) = solve(&c);
         let problem = SchedulingProblem::new(&c).unwrap();
         let mut best = f64::NEG_INFINITY;
@@ -835,7 +820,7 @@ fn check_inflow_values(c: &ScheduleCase) -> Schedule {
         for (t, &price) in prices.iter().enumerate() {
             let income = |volume: f64| {
                 let mut c = c.clone();
-                crate::add_inflow(&mut c, name, t, volume / 3600.);
+                add_inflow(&mut c, name, t, volume / 3600.);
                 solve(&c).objective
             };
             // Income is not quadratic in the volume where a dry passage fills.
@@ -850,9 +835,9 @@ fn valued_station(passage: Passage, a: f64, b: f64) -> ScheduleCase {
         .map(|(name, level, value)| valued(lake(name, level, 1e-5), value));
     let [a, b] = lakes;
     let mut c = station(passage, a, b, 3);
-    crate::prescribe(&mut c, "Unit", vec![true; 3]);
-    crate::set_inflow(&mut c, "A", vec![12.; 3]);
-    crate::set_inflow(&mut c, "B", vec![2.; 3]);
+    prescribe(&mut c, "Unit", vec![true; 3]);
+    set_inflow(&mut c, "A", vec![12.; 3]);
+    set_inflow(&mut c, "B", vec![2.; 3]);
     c.system.units[0].efficiency = Efficiency::Quadratic {
         peak: 0.92,
         best_flow: 25.,
@@ -896,17 +881,8 @@ fn an_outfall_through_an_inlet_crest_moves_water_once_through_a_river() {
     c.system.tunnels[0].target = "Tail".into();
     c.system.tunnels[0].discharge_river = Some("Reach".into());
     c.system.rivers.push(River {
-        minimum_flow: 0.,
-        switching: Default::default(),
-        name: "Reach".into(),
-        source: "Outfall".into(),
-        target: "B".into(),
-        capacity: 20.,
         transport: RiverTransport::Fixed { delay: 0.5 },
-        allocation: 1.,
-        inflow: 0.0.into(),
-        water_value: 0.,
-        history: Default::default(),
+        ..river("Reach", "Outfall", "B", 20.)
     });
     let s = replay(&mut c, &[1.; 3]);
     s.tunnel_flow[0].iter().for_each(|&q| close(q, 2., 1e-5));
@@ -926,10 +902,7 @@ fn flow_over_a_crest_is_bounded_by_its_passage() {
         ..lake(name, level, 1e-7)
     };
     let crest = |floor, width| Element::opening(floor, Section::channel(width).unwrap());
-    let options = SolveOptions {
-        time_limit: 10.,
-        ..Default::default()
-    };
+    let options = within(10.);
     for inlet in [None, Some(crest(99., 0.6))] {
         let elements = [inlet, Some(Element::loss(5.)), Some(crest(80., 60.))];
         let passage = Passage::new(elements.into_iter().flatten().collect());
@@ -961,10 +934,7 @@ fn the_bound_of_a_gated_passage_closes_to_a_hundredth_of_a_percent() {
 
 /// A bound below the income of a feasible plan is an error here.
 fn bound_without_a_plan(c: &ScheduleCase) -> f64 {
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let problem = SchedulingProblem::new(c).unwrap();
     match problem.bounded_report(&options, 1e-2).unwrap().outcome {
         BoundedOutcome::Verified(plan) => plan.bound.upper_bound,
@@ -1060,7 +1030,7 @@ fn a_gate_must_open_where_its_section_has_a_width() {
     assert!(gate.discharge(0.8, 105., 101.).unwrap() > 0.);
     let mut c = case(gate, lake("A", 105., 0.), lake("B", 101., 0.), 1);
     c.system.tunnels[0].gate = Some(Gate::fixed(0.3));
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 
 #[test]
@@ -1093,19 +1063,7 @@ fn an_outfall_whose_rating_starts_above_zero_is_bounded() {
             valued(lake("B", 20., 1e-6), 0.001),
             12,
         );
-        c.system.rivers = vec![River {
-            minimum_flow: 0.,
-            switching: Default::default(),
-            name: "Brook".into(),
-            source: "Below A".into(),
-            target: "B".into(),
-            capacity: 200.,
-            transport: RiverTransport::Fixed { delay: 0. },
-            allocation: 1.,
-            inflow: 0.0.into(),
-            water_value: 0.,
-            history: Default::default(),
-        }];
+        c.system.rivers = vec![river("Brook", "Below A", "B", 200.)];
         c.system.tunnels[0].target = "Brook".into();
         c.system.tunnels[0].capacity = 200.;
         let s = replay(&mut c.clone(), &[1.; 12]);

@@ -373,11 +373,20 @@ pub(crate) fn solve(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use oximo::prelude::*;
     use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, TNLP};
     use sqp::SqpProblem;
+
+    pub(super) fn solve_model(m: &Model, options: &SolveOptions) -> NlpSolution {
+        let problem = prepare(m, vec![]).unwrap();
+        solve(problem, options, Deadline::default(), 0., None).unwrap()
+    }
+    /// Position of a variable in the solution.
+    pub(super) fn index(variable: oximo::expr::Expr<'_, oximo::expr::Affine>) -> usize {
+        variable.var_id().unwrap().index()
+    }
 
     #[test]
     fn intersected_affine_limits_preserve_both_boundaries() {
@@ -390,16 +399,8 @@ mod tests {
             constraint!(m, -20. * upstream - 20. * downstream - 10. >= -70.);
             constraint!(m, upstream + downstream <= 4.);
             objective!(m, Min, sense * (upstream + downstream));
-            let point = solve(
-                prepare(&m, vec![]).unwrap(),
-                &SolveOptions::default(),
-                Deadline::default(),
-                0.,
-                None,
-            )
-            .unwrap();
-            let release = point.x[upstream.var_id().unwrap().index()]
-                + point.x[downstream.var_id().unwrap().index()];
+            let point = solve_model(&m, &SolveOptions::default());
+            let release = point.x[index(upstream)] + point.x[index(downstream)];
             let expected = if sense > 0. { 2. } else { 3. };
             assert!((release - expected).abs() < 1e-5);
         }
@@ -438,25 +439,21 @@ mod tests {
             }
             constraint!(m, head + flow.square() <= 4.);
             objective!(m, Max, head + 3. * flow + 7.);
-            let point = solve(
-                prepare(&m, vec![]).unwrap(),
+            let point = solve_model(
+                &m,
                 &SolveOptions {
                     time_limit: 3.,
                     ..Default::default()
                 },
-                Deadline::default(),
-                0.,
-                None,
-            )
-            .unwrap();
+            );
             let (q, h) = match fixed {
                 None => (1.5, 1.75),
                 Some((0, _)) => (1., 3.),
                 _ => (2., 0.),
             };
             assert!(point.status.converged());
-            assert!((point.x[flow.var_id().unwrap().index()] - q).abs() < 1e-5);
-            assert!((point.x[head.var_id().unwrap().index()] - h).abs() < 1e-5);
+            assert!((point.x[index(flow)] - q).abs() < 1e-5);
+            assert!((point.x[index(head)] - h).abs() < 1e-5);
         }
     }
 
@@ -467,19 +464,15 @@ mod tests {
         variable!(m,0.1<=y<=10.,initial=1.);
         constraint!(m, x * y >= 1.);
         objective!(m, Min, x + y);
-        let point = solve(
-            prepare(&m, vec![]).unwrap(),
+        let point = solve_model(
+            &m,
             &SolveOptions {
                 max_iterations: 1,
                 ..Default::default()
             },
-            Deadline::default(),
-            0.,
-            None,
-        )
-        .unwrap();
-        let a = point.x[x.var_id().unwrap().index()];
-        let b = point.x[y.var_id().unwrap().index()];
+        );
+        let a = point.x[index(x)];
+        let b = point.x[index(y)];
         assert!(a * b >= 1. - 1e-8);
         assert!(a + b <= 2. + 1e-8);
     }
@@ -491,20 +484,16 @@ mod tests {
         variable!(m, 0.1 <= y <= 10., initial = 0.2);
         constraint!(m, x * y >= 1.);
         objective!(m, Min, (x - 0.2).square() + (y - 0.2).square());
-        let result = solve(
-            prepare(&m, vec![]).unwrap(),
+        let result = solve_model(
+            &m,
             &SolveOptions {
                 time_limit: 3.,
                 ..Default::default()
             },
-            Deadline::default(),
-            0.,
-            None,
-        )
-        .unwrap();
+        );
         assert!(result.status.converged(), "{:?}", result.status);
-        let a = result.x[x.var_id().unwrap().index()];
-        let b = result.x[y.var_id().unwrap().index()];
+        let a = result.x[index(x)];
+        let b = result.x[index(y)];
         assert!(a * b >= 1. - 1e-8);
         assert!((a - 1.).abs() < 1e-4 && (b - 1.).abs() < 1e-4, "{a} {b}");
     }
@@ -625,21 +614,17 @@ mod tests {
             constraint!(m, fixed <= if consistent { 3. } else { 2. });
             constraint!(m, x + fixed <= 5.);
             objective!(m, Max, x);
-            let result = solve(
-                prepare(&m, vec![]).unwrap(),
+            let result = solve_model(
+                &m,
                 &SolveOptions {
                     time_limit: 3.,
                     ..Default::default()
                 },
-                Deadline::default(),
-                0.,
-                None,
-            )
-            .unwrap();
+            );
             let solved = result.status.converged();
             if consistent {
                 assert!(solved, "solver status {:?}", result.status);
-                assert!((result.x[x.var_id().unwrap().index()] - 2.).abs() < 1e-6);
+                assert!((result.x[index(x)] - 2.).abs() < 1e-6);
             } else {
                 assert!(!solved, "contradictory fixed constraint was accepted");
             }

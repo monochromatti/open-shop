@@ -1,5 +1,6 @@
 //! Physical parity fixtures (examples/data/parity) with an independent check
 //! of water conservation and of the signed objective from schedule arrays.
+use crate::support::*;
 use openshop::*;
 
 fn fixture(name: &str) -> ScheduleCase {
@@ -105,12 +106,7 @@ fn fixtures_solve_to_verified_schedules_with_independent_water_and_value() {
             case.grid.truncate(13);
         }
         let mut problem = SchedulingProblem::new(&case).unwrap();
-        let s = problem
-            .solve(&SolveOptions {
-                time_limit: 20.,
-                ..Default::default()
-            })
-            .unwrap();
+        let s = problem.solve(&within(20.)).unwrap();
         let error = s
             .time_error
             .as_ref()
@@ -139,12 +135,9 @@ fn a_transfer_changes_stored_value_by_the_difference_of_water_values() {
     let run = |q: f64| {
         let s = problem
             .reconstruct(&Controls {
-                head_guess: None,
-                reserve_capacity: None,
                 commitment: vec![vec![q > 0.; 24], vec![false; 24]],
                 unit_flow: vec![vec![q; 24], vec![0.; 24]],
-                river_withdrawal: vec![],
-                tunnel_opening: vec![],
+                ..Default::default()
             })
             .unwrap();
         assert!(s.validation.feasible, "{:?}", s.validation);
@@ -165,12 +158,10 @@ fn a_delayed_release_splits_into_arrivals_and_transit_inventory() {
     let problem = SchedulingProblem::new(&case).unwrap();
     let s = problem
         .reconstruct(&Controls {
-            head_guess: None,
-            reserve_capacity: None,
             commitment: vec![vec![false; 24]],
             unit_flow: vec![vec![0.; 24]],
             river_withdrawal: vec![vec![10.; 24]],
-            tunnel_opening: vec![],
+            ..Default::default()
         })
         .unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
