@@ -553,28 +553,22 @@ impl Improvement<'_, '_> {
     /// Keep an accepted schedule if it is the best. Returns whether more
     /// accurate solves have nothing to add.
     fn accept(&mut self, result: &Schedule, goal: Goal) -> bool {
-        // Value a plan first as accurately as time steps must be, then to the
-        // error that finer steps showed. Plans cannot be told apart below that
-        // error.
         let income = result.objective.abs().max(1.);
-        let accuracy = match (self.purpose, &result.time_error) {
-            (Purpose::Optimum, _) => 0.,
-            (Purpose::Value, Some(error)) => error.objective_difference / income,
-            (Purpose::Value, _) => self.options.time_accuracy.relative_objective,
-        };
         let gain = self
             .best
             .as_ref()
             .map_or(f64::INFINITY, |s| result.objective - s.objective);
-        // A repair costs income, so its result is not as accurate as the solve
-        // before it. Repeat both while that raises income.
-        let settled = result.solver_status == Some(nlp::SolverStatus::Optimal)
+        // A plan has its value once verified: the first solve was as accurate as
+        // the time steps must be. A repair costs income, so for the optimum
+        // repeat both while that raises income.
+        let settled = self.purpose == Purpose::Value
+            || result.solver_status == Some(nlp::SolverStatus::Optimal)
             || if goal == Goal::Limits {
-                gain <= accuracy.max(INCOME) * income
+                gain <= INCOME * income
             } else {
-                self.accuracy <= 2. * accuracy
+                self.accuracy == 0.
             };
-        self.accuracy = accuracy;
+        self.accuracy = 0.;
         self.excess = f64::INFINITY;
         if gain >= 0. {
             self.best = Some(result.clone());

@@ -185,6 +185,9 @@ fn better_plan(
         let Some(asked) = limit.or_else(|| near(None).map(|free| moved(&free))) else {
             break;
         };
+        if limit.is_none() && abandon() {
+            break;
+        }
         let Some(small) = near(Some(asked)) else {
             break;
         };
