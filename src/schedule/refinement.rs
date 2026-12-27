@@ -383,54 +383,7 @@ impl PreparedProblem<'_> {
                 }
             }
         }
-        // Predict the reduction in the squared local error when a cell is
-        // split. For the second-order hydraulic method, n equal substeps
-        // reduce a squared error indicator by n^4. Allocate additional cells
-        // by the reduction per added cell until the measured error is expected
-        // to reach the tolerance. The next replay, not this prediction,
-        // decides time convergence.
-        let maximum = defects.iter().flatten().copied().fold(0., f64::max);
-        if maximum == 0. {
-            return Ok(grids);
-        }
-        let mut subdivisions: Vec<_> = defects.iter().map(|row| vec![1usize; row.len()]).collect();
-        let mut priorities = std::collections::BinaryHeap::new();
-        let mut remaining = 0.;
-        let weight = |d: f64| {
-            if maximum.is_infinite() {
-                if d.is_infinite() { 1. } else { 0. }
-            } else {
-                (d / maximum).powi(2)
-            }
-        };
-        let reduction = |n: usize| (n as f64).powi(-4) - ((n + 1) as f64).powi(-4);
-        for (c, row) in defects.iter().enumerate() {
-            for (t, &d) in row.iter().enumerate() {
-                let w = weight(d);
-                if w > 0. {
-                    remaining += w;
-                    priorities.push(((w * reduction(1)).to_bits(), c, t));
-                }
-            }
-        }
-        let ratio = hydraulic_defect.max(2.);
-        let target = remaining / ratio.powi(2);
-        while remaining > target {
-            let Some((priority, c, t)) = priorities.pop() else {
-                break;
-            };
-            let n = subdivisions[c][t];
-            let gain = f64::from_bits(priority);
-            remaining -= gain;
-            subdivisions[c][t] = n + 1;
-            // Diminishing marginal reductions make this greedy allocation
-            // optimal for the separable predicted error and integer cell cost.
-            // Limit a single adaptation to eight substeps before re-estimating.
-            if n + 1 < 8 {
-                let next = weight(defects[c][t]) * reduction(n + 1);
-                priorities.push((next.to_bits(), c, t));
-            }
-        }
+        let subdivisions = subdivisions(&defects, hydraulic_defect);
         Ok(grids
             .iter()
             .zip(subdivisions)
@@ -774,10 +727,80 @@ impl PreparedProblem<'_> {
     }
 }
 
+/// Number of equal parts for each cell, given its error and the largest
+/// error over the tolerance.
+///
+/// Predict the reduction in the squared local error when a cell is
+/// split. For the second-order hydraulic method, n equal substeps
+/// reduce a squared error indicator by n^4. Allocate additional cells
+/// by the reduction per added cell until the measured error is expected
+/// to reach the tolerance. The next replay, not this prediction,
+/// decides time convergence.
+fn subdivisions(defects: &[Vec<f64>], hydraulic_defect: f64) -> Vec<Vec<usize>> {
+    let maximum = defects.iter().flatten().copied().fold(0., f64::max);
+    let mut subdivisions: Vec<_> = defects.iter().map(|row| vec![1; row.len()]).collect();
+    if maximum == 0. {
+        return subdivisions;
+    }
+    let mut priorities = std::collections::BinaryHeap::new();
+    let mut remaining = 0.;
+    let weight = |d: f64| {
+        if maximum.is_infinite() {
+            if d.is_infinite() { 1. } else { 0. }
+        } else {
+            (d / maximum).powi(2)
+        }
+    };
+    let reduction = |n: usize| (n as f64).powi(-4) - ((n + 1) as f64).powi(-4);
+    for (c, row) in defects.iter().enumerate() {
+        for (t, &d) in row.iter().enumerate() {
+            let w = weight(d);
+            if w > 0. {
+                remaining += w;
+                priorities.push(((w * reduction(1)).to_bits(), c, t));
+            }
+        }
+    }
+    // Eight parts reduce an error 64 times at most. A round that asked for
+    // more would divide every cell, also those without a notable error.
+    // Ask for what four parts give, and let the next replay decide.
+    let ratio = hydraulic_defect.clamp(2., 16.);
+    let target = remaining / ratio.powi(2);
+    while remaining > target {
+        let Some((priority, c, t)) = priorities.pop() else {
+            break;
+        };
+        let n = subdivisions[c][t];
+        let gain = f64::from_bits(priority);
+        remaining -= gain;
+        subdivisions[c][t] = n + 1;
+        // Diminishing marginal reductions make this greedy allocation
+        // optimal for the separable predicted error and integer cell cost.
+        // Limit a single adaptation to eight substeps before re-estimating.
+        if n + 1 < 8 {
+            let next = weight(defects[c][t]) * reduction(n + 1);
+            priorities.push((next.to_bits(), c, t));
+        }
+    }
+    subdivisions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::*;
+
+    #[test]
+    fn only_steps_with_a_notable_error_are_divided() {
+        // The first hour carries nearly all of the error, a thousand times
+        // too much. The others are accurate enough as they are.
+        let mut defects = vec![vec![1e-3; 48], vec![1e-3; 48]];
+        defects[0][0] = 1000.;
+        let parts = subdivisions(&defects, 1000.);
+        assert!(parts[0][0] >= 4);
+        assert_eq!(parts.iter().flatten().filter(|&&n| n > 1).count(), 1);
+        assert_eq!(subdivisions(&[vec![0.; 3]], 5.), [[1; 3]]);
+    }
 
     #[test]
     fn physical_storage_violation_is_not_transport_quadrature_error() {
