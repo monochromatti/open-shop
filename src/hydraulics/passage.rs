@@ -35,7 +35,8 @@
 //! function `T`, the integral of the series conductance `1 / Σ 1/G` with the
 //! gate wide open. Levels below the sill count as the sill, which makes the
 //! residual continuous where the flow reverses. `T` has slope one, in metres,
-//! when the passage is full. For `Q ≥ 0`, with `N` the level needed,
+//! when the passage is full, and in an open section above the height of its
+//! table of widths. For `Q ≥ 0`, with `N` the level needed,
 //!
 //! ```text
 //!   F = S − D,    S = T(H_source),    D = T(N(H_target, Q, b)),
@@ -52,6 +53,11 @@
 //!   Φ(h) = R(h)².
 //! ```
 //!
+//! Where the level needed is computed, `Φ` must have an inverse, so `R` rises
+//! strictly. Where water below can rise above the crest, `R` also starts at
+//! zero, and `dΦ/dh = 2 R R'` does not fall as a gate opens. The flow
+//! `Q² = Φ(H_a) − Φ(H_b)` then rises with the opening at all levels.
+//!
 //! A measured loss gives the drop `ℓ(Q, h)` directly, with `h` the level on one
 //! side. The level needed is `H + ℓ`, which solves `x = H + ℓ(Q, x)` where the
 //! table refers to the supplying side.
@@ -60,7 +66,7 @@
 //! discharge depends on the source level and the opening only. It solves
 //! `N(floor, Q, b) = H_source`; one element alone passes `Q = √Φ(H_source)`.
 
-use crate::numerics::accuracy::PHYSICAL;
+use crate::numerics::accuracy::{PHYSICAL, ROUNDING};
 use crate::numerics::curve::CurveFamily;
 use crate::operation::data::TunnelPosition;
 use crate::{Bounds, Error, PreparedProblem, TableCurve};
@@ -423,6 +429,21 @@ impl Element {
             _ => self.openings().is_some_and(|b| b.len() > 1),
         }
     }
+    /// Level above which the conductance is taken as that of a full element.
+    fn full_level(&self) -> f64 {
+        let last = |curves: &[TableCurve]| {
+            let ends = curves.iter().map(|c| c.coordinates()[c.values().len() - 1]);
+            ends.fold(f64::NEG_INFINITY, f64::max)
+        };
+        match self {
+            Self::Reach { floor, section, .. } | Self::Opening { floor, section, .. } => {
+                floor + section.height()
+            }
+            Self::Measured { conductance, .. } => last(conductance),
+            Self::Rating { discharge, .. } => last(discharge),
+            Self::Sill { .. } | Self::Loss { .. } | Self::MeasuredLoss { .. } => f64::NEG_INFINITY,
+        }
+    }
     /// Whether the flow can change without a change in the loss.
     fn sometimes_free(&self) -> bool {
         let loss = match self {
@@ -643,6 +664,41 @@ impl Element {
     }
 }
 
+/// Whether every curve rises strictly once it is positive.
+fn rise(discharge: &[TableCurve]) -> bool {
+    let mut steps = discharge.iter().flat_map(|c| c.values().windows(2));
+    steps.all(|r| r[1] > r[0] || r[1] == 0.)
+}
+
+/// Whether `R R'` rises with the opening at every level. Let `R` be linear
+/// between two openings, `R = R₀ + s D` with `D = R₁ − R₀`. Then
+///
+/// ```text
+///   d(R R')/ds = (R D)' = R' D + R D',
+/// ```
+///
+/// which is linear in `s`, and in the level between two data points. It has to
+/// be nonnegative at the ends of these ranges.
+fn rise_with_opening(discharge: &[TableCurve]) -> bool {
+    discharge.windows(2).all(|c| {
+        let mut levels = [c[0].coordinates(), c[1].coordinates()].concat();
+        levels.sort_by(f64::total_cmp);
+        levels.dedup();
+        levels.windows(2).all(|h| {
+            let [narrow, wide] = [&c[0], &c[1]].map(|c| at_ends(c, h));
+            let apart = [wide[0] - narrow[0], wide[1] - narrow[1]];
+            [narrow, wide].iter().all(|r| {
+                let rises = |i: usize| (r[1] - r[0]) * apart[i] + r[i] * (apart[1] - apart[0]);
+                let rounding = ROUNDING * wide[1] * wide[1];
+                rises(0) >= -rounding && rises(1) >= -rounding
+            })
+        })
+    })
+}
+fn at_ends(curve: &TableCurve, levels: &[f64]) -> [f64; 2] {
+    [rated(curve, levels[0]), rated(curve, levels[1])]
+}
+
 /// Passive elements in series, from source to target.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -675,7 +731,7 @@ impl Passage {
         if !source.is_finite() || !target.is_finite() {
             return Err(Error::Input("a passage needs finite water levels".into()));
         }
-        self.validate()
+        self.validate(false)
             .and_then(|()| self.validate_openings(Bounds::new(opening, opening)))
             .map_err(|e| Error::Input(e.into()))?;
         if opening == 0. {
@@ -690,14 +746,22 @@ impl Passage {
         if !source.is_finite() {
             return Err(Error::Input("a passage needs finite water levels".into()));
         }
-        self.validate()
+        self.validate(true)
             .and_then(|()| self.validate_openings(Bounds::new(opening, opening)))
-            .and_then(|()| self.validate_outfall())
             .map_err(|e| Error::Input(e.into()))?;
+        if self.rated_levels().is_some_and(|rated| source < rated.min) {
+            return Ok(0.);
+        }
         Ok(PreparedPassage::outfall(self).free_discharge(source, opening))
     }
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+    /// Check the passage of a tunnel. `falls` tells whether water falls freely
+    /// from its last element.
+    pub(crate) fn validate(&self, falls: bool) -> Result<(), &'static str> {
         self.validate_elements()?;
+        if falls {
+            self.validate_outfall()?;
+        }
+        self.validate_ratings(falls)?;
         if self.elements.iter().all(Element::sometimes_free) {
             return Err("a passage needs an element whose loss always rises with the flow");
         }
@@ -711,6 +775,34 @@ impl Passage {
         }
         Ok(())
     }
+    fn validate_ratings(&self, falls: bool) -> Result<(), &'static str> {
+        let last = self.elements.len() - 1;
+        if falls && last == 0 {
+            return Ok(());
+        }
+        for (i, element) in self.elements.iter().enumerate() {
+            let Element::Rating { discharge, .. } = element else {
+                continue;
+            };
+            if !rise(discharge) {
+                return Err(
+                    "a rating in series with other elements, or with water below it that can rise, must rise strictly once water passes",
+                );
+            }
+            if falls && i == last {
+                continue;
+            }
+            if discharge.iter().any(|c| c.values()[0] > 0.) {
+                return Err("a rating must start at zero discharge where water below it can rise");
+            }
+            if !rise_with_opening(discharge) {
+                return Err(
+                    "where water below a gate can rise, the slope of its squared discharge, dR²/dh, may not fall as the gate opens; a wider opening would pass less water",
+                );
+            }
+        }
+        Ok(())
+    }
     /// Check a passage behind turbines or pumps, which set the flow. It may be
     /// free of loss.
     pub(crate) fn validate_outlet(&self) -> Result<(), &'static str> {
@@ -718,6 +810,7 @@ impl Passage {
         if self.has_gate() {
             return Err("the outlet of a plant has no gate");
         }
+        self.validate_ratings(false)?;
         self.validate_openings(Bounds::new(1., 1.))
     }
     /// The highest elevation below which no water passes at rest, without a gate.
@@ -732,7 +825,7 @@ impl Passage {
         self.elements.iter().any(Element::movable)
     }
     /// Check that water can fall freely from the last element.
-    pub(crate) fn validate_outfall(&self) -> Result<(), &'static str> {
+    fn validate_outfall(&self) -> Result<(), &'static str> {
         let falls = |e: &Element| match e {
             Element::Sill { .. } => true,
             e => e.potential(1., 0.).is_some_and(|e| e.floor.is_some()),
@@ -777,15 +870,16 @@ impl Passage {
         let valid = match gate {
             None => open_or_shut,
             Some(_) if !(0. <= range.min && range.max <= 1.) => false,
-            Some(gate) if range.max > 0. && gate.openings().is_some() => {
-                let openings = gate.openings().unwrap();
-                openings[0] <= range.min
-                    && range.max <= openings[openings.len() - 1]
-                    && openings
+            Some(gate) if range.max > 0. => {
+                let measured = gate.openings().unwrap_or(&[0., 1.]);
+                let least = LEAST_OPENING.clamp(range.min, range.max);
+                measured[0] <= range.min
+                    && range.max <= measured[measured.len() - 1]
+                    && measured
                         .iter()
                         .copied()
                         .filter(|&b| range.min < b && b < range.max)
-                        .chain([range.min, range.max])
+                        .chain([range.min, least, range.max])
                         .all(|b| b == 0. || gate.potential(b, FILM).is_some())
             }
             Some(_) => true,
@@ -1161,7 +1255,7 @@ impl PreparedPassage {
             .reduce(f64::min);
         let base = lowest.map_or(sill, |floor| floor.max(sill));
         let open: Vec<_> = fixed().chain(positions.last()).collect();
-        let top = open.iter().map(|e| e.knots[e.knots.len() - 1][0]);
+        let top = passage.elements.iter().map(Element::full_level);
         let top = top.fold(f64::NEG_INFINITY, f64::max);
         let floor = base.is_finite().then_some(base);
         let base = floor.unwrap_or_else(|| {
@@ -1177,6 +1271,9 @@ impl PreparedPassage {
             .sum();
         // Any increasing function compares levels correctly. A few points
         // suffice to follow the conductance from the sill to the highest roof.
+        // An open section conducts ever more as it fills. Its loss is counted
+        // in metres from the height of its table on, so that the accuracy of
+        // the residual does not depend on how deep the section could be.
         let count = if top > base { 12 } else { 0 };
         let points: Vec<_> = (0..=count)
             .map(|i| {
@@ -1240,7 +1337,7 @@ impl PreparedPassage {
     /// The law at the least of several openings, or none if no water passes
     /// there or its discharge is approximated.
     pub fn least_law(&self, opening: f64) -> Option<PassageLaw<'_>> {
-        let approximate = opening < LEAST_OPENING && self.open_law(0.).is_none();
+        let approximate = self.falls && opening < LEAST_OPENING && self.open_law(0.).is_none();
         (!approximate).then(|| self.law(opening))
     }
     /// The discharge ratings by opening, if the passage consists of them.
@@ -1407,7 +1504,8 @@ impl PreparedPassage {
         let share = self.free_discharge(level, b) / b;
         [gradient[0], gradient[1].max(share), 0.]
     }
-    /// A level below which the last element of a free outfall lets no water in.
+    /// The highest level at which the last element of a free outfall lets no
+    /// water in, just below its floor. A rating can jump at the floor.
     pub fn outlet_floor(&self) -> f64 {
         let floor = |e: Potential| e.floor;
         match self.elements.last() {
@@ -1421,6 +1519,7 @@ impl PreparedPassage {
             _ => None,
         }
         .expect("a validated outfall has a floor")
+        .next_down()
     }
     /// Range of the flow between ranges of the end levels, over the openings in
     /// `range`. The flow rises with the source level and falls with the target
@@ -1573,7 +1672,8 @@ impl<K: Number> PassageLaw<'_, K> {
             (Some(Stage::Gate), Some(gate)) => gate.floor,
             _ => None,
         };
-        let floor = D::from(floor.expect("a validated outfall has a floor"));
+        // Just below the floor, where also a rating with a jump has `Φ = 0`.
+        let floor = D::from(floor.expect("a validated outfall has a floor").next_down());
         let order = (0..elements.len()).rev();
         order.fold(floor, |level, i| self.raised(level, flow, i))
     }

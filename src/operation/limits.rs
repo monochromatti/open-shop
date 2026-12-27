@@ -161,12 +161,17 @@ pub struct LimitValue {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a limit is a number, `times` with `values`, or a `value` with a `price` and possibly an `allowance`"
+)]
 enum LimitValueInput {
     Plain(Series),
     Priced {
         value: Series,
-        price: Series,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        price: Option<Series>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allowance: Option<f64>,
     },
@@ -181,7 +186,7 @@ impl From<LimitValueInput> for LimitValue {
                 allowance,
             } => Self {
                 value,
-                price: Some(price),
+                price,
                 allowance,
             },
         }
@@ -189,14 +194,18 @@ impl From<LimitValueInput> for LimitValue {
 }
 impl From<LimitValue> for LimitValueInput {
     fn from(limit: LimitValue) -> Self {
-        let (value, allowance) = (limit.value, limit.allowance);
-        match limit.price {
-            Some(price) => Self::Priced {
-                value,
-                price,
-                allowance,
-            },
-            None => Self::Plain(value),
+        let LimitValue {
+            value,
+            price,
+            allowance,
+        } = limit;
+        if price.is_none() && allowance.is_none() {
+            return Self::Plain(value);
+        }
+        Self::Priced {
+            value,
+            price,
+            allowance,
         }
     }
 }
@@ -759,12 +768,20 @@ fn validate_values(case: &ScheduleCase, limit: &Limit) -> Result<(), String> {
             {
                 return Err("periods need at least two ordered times".into());
             }
+            // A change of storage or level lies between the ends of one period.
+            let means = matches!(limit.quantity, Quantity::Flow { .. } | Quantity::Power(_));
+            if limit.measure == Measure::Change && means && times.len() < 3 {
+                return Err("a change of the mean needs two periods".into());
+            }
         }
         Some(Window::Rolling(hours)) if !hours.is_finite() || *hours <= 0. => {
             return Err("a rolling window needs a positive length".into());
         }
         Some(Window::At(time)) if !time.is_finite() => {
             return Err("the time must be finite".into());
+        }
+        Some(Window::At(time)) if time > case.grid.last().unwrap() => {
+            return Err("the time lies after the horizon".into());
         }
         _ => {}
     }
@@ -818,7 +835,8 @@ fn place(
                 .all(|(g, _)| !constant_speed(g)),
         } && matches!(measured, Measured::Flow { .. });
         let direct = match (limit.measure, window) {
-            (Rate, Intervals) => when.is_none(),
+            // The rate of an object starts from its own history.
+            (Rate, Intervals) => when.is_none() && limit.history.is_empty(),
             (Value, Always) => true,
             (Value, Intervals) => held || (limit.prescribes() && when.is_none()),
             _ => false,
@@ -910,7 +928,8 @@ fn place(
     }
 }
 
-/// Values that the quantity can take, from the physical data alone.
+/// Values that the quantity can take within the horizon, from the physical
+/// data alone.
 pub(crate) fn possible(case: &ScheduleCase, limit: &ResolvedLimit) -> Bounds {
     let s = &case.system;
     let units = |part: Part, value: &dyn Fn(&crate::Unit) -> f64| -> f64 {
@@ -927,7 +946,7 @@ pub(crate) fn possible(case: &ScheduleCase, limit: &ResolvedLimit) -> Bounds {
     };
     let add = |a: Bounds, b: Bounds| Bounds::new(a.min + b.min, a.max + b.max);
     let zero = Bounds::new(0., 0.);
-    let value = match &limit.measured {
+    match &limit.measured {
         Measured::Flow { through, arriving } => {
             let inflow = match &limit.input.quantity {
                 Quantity::Flow { inflow, .. } => inflow.values(),
@@ -973,10 +992,6 @@ pub(crate) fn possible(case: &ScheduleCase, limit: &ResolvedLimit) -> Bounds {
         }
         Measured::OpenGates(gates) => Bounds::new(0., gates.len() as f64),
         Measured::Opening(_) | Measured::Running(_) => Bounds::new(0., 1.),
-    };
-    match limit.input.measure {
-        Measure::Value => value,
-        _ => Bounds::new(value.min - value.max, value.max - value.min),
     }
 }
 

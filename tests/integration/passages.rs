@@ -940,3 +940,158 @@ fn flow_over_a_crest_is_bounded_by_its_passage() {
         assert!(result.is_ok(), "{:?}", result.err());
     }
 }
+
+/// A bound below the income of a feasible plan is an error here.
+fn bound_without_a_plan(c: &ScheduleCase) -> f64 {
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let problem = SchedulingProblem::new(c).unwrap();
+    match problem.bounded_report(&options, 1e-2).unwrap().outcome {
+        BoundedOutcome::Verified(plan) => plan.bound.upper_bound,
+        BoundedOutcome::Unverified { upper_bound, .. } => upper_bound,
+    }
+}
+
+#[test]
+fn flow_in_a_wide_channel_obeys_the_law_as_accurately_as_in_a_narrow_one() {
+    // The supplying level rises by half a millimetre each hour.
+    for width in [5., 50., 200.] {
+        let bed = Section::channel(width).unwrap();
+        let law = Passage::new(vec![Element::reach(FLOOR, bed, 1000., STRICKLER)]);
+        let a = Reservoir {
+            storage: Bounds::new(0., 1e13),
+            initial_storage: 5e12,
+            ..lake("A", 103., 0.)
+        };
+        let mut c = case(law.clone(), a, lake("B", 103., 0.), 4);
+        c.system.reservoirs.remove(0);
+        c.system.boundaries = vec![Boundary {
+            name: "A".into(),
+            head: Series::on_grid(&c.grid, vec![103., 103.0005, 103.001, 103.0015]),
+        }];
+        c.system.tunnels[0].capacity = 1e4;
+        let s = replay(&mut c, &[1.; 4]);
+        for t in 0..4 {
+            // Boundaries follow the reservoirs.
+            let flow = law.discharge(1., s.head[1][t], s.head[0][t]).unwrap();
+            // The accuracy of 10 µm, near rest, in this channel.
+            let accuracy = law.discharge(1., 103.00001, 103.).unwrap();
+            assert!((s.tunnel_flow[0][t] - flow).abs() < 0.1 * accuracy);
+        }
+    }
+}
+
+#[test]
+fn a_rating_that_water_below_can_hinder_needs_an_inverse() {
+    let table =
+        |x: &[f64], y: &[f64]| Element::rating(TableCurve::new(x.into(), y.into()).unwrap());
+    let rising = || table(&[99., 100., 102.], &[0., 0., 20.]);
+    let constant = || table(&[99., 100., 101., 102.], &[0., 0., 10., 10.]);
+    let jumping = || table(&[100., 102.], &[5., 20.]);
+    let hindered = |e| Passage::new(vec![Element::loss(1e-3), e]).discharge(1., 105., 99.);
+    assert!(hindered(rising()).is_ok());
+    assert!(hindered(constant()).is_err());
+    assert!(hindered(jumping()).is_err());
+    let falling = |elements| Passage::new(elements).free_discharge(1., 101.5);
+    close(falling(vec![constant()]).unwrap(), 10., 1e-12);
+    // A negligible loss leaves the rating as it is, also with a jump.
+    let alone = falling(vec![jumping()]).unwrap();
+    close(
+        falling(vec![Element::loss(1e-9), jumping()]).unwrap(),
+        alone,
+        1e-6,
+    );
+    assert!(falling(vec![Element::loss(1e-9), constant()]).is_err());
+    // No water passes below the table.
+    let below = Passage::new(vec![jumping()]).free_discharge(1., 99.);
+    assert_eq!(below.unwrap(), 0.);
+}
+
+#[test]
+fn a_rated_gate_with_water_below_passes_more_when_it_opens() {
+    let gate = |narrow: &[f64], wide: &[f64]| {
+        let table = |y: &[f64]| TableCurve::new(vec![100., 101., 102.], y.to_vec()).unwrap();
+        Passage::new(vec![Element::gate_with_rating(
+            vec![0.5, 1.],
+            vec![table(narrow), table(wide)],
+        )])
+    };
+    // Between 102 and 101 m these would pass 10 m³/s half open and 1.4 open.
+    let crossing = gate(&[0., 0., 10.], &[0., 9.9, 10.]);
+    assert!(crossing.discharge(1., 102., 101.).is_err());
+    // Water that falls freely depends on one level only.
+    assert!(crossing.free_discharge(1., 102.).is_ok());
+    let proportional = gate(&[0., 5., 15.], &[0., 10., 30.]);
+    for target in [99., 100.5, 101.5] {
+        let flow = |b| proportional.discharge(b, 101.8, target).unwrap();
+        assert!(flow(0.5) < flow(0.75) && flow(0.75) < flow(1.));
+    }
+}
+
+#[test]
+fn a_gate_must_open_where_its_section_has_a_width() {
+    let width = TableCurve::new(vec![0., 1., 2.], vec![0., 0., 3.]).unwrap();
+    let section = Section {
+        width,
+        open_top: false,
+    };
+    let gate = Passage::new(vec![Element::gate(FLOOR, section)]);
+    assert!(gate.discharge(0.3, 105., 101.).is_err());
+    assert!(gate.discharge(0.8, 105., 101.).unwrap() > 0.);
+    let mut c = case(gate, lake("A", 105., 0.), lake("B", 101., 0.), 1);
+    c.system.tunnels[0].gate = Some(Gate::fixed(0.3));
+    assert!(SchedulingProblem::new(&c).is_err());
+}
+
+#[test]
+fn a_gate_that_opens_by_a_hair_is_bounded() {
+    // Water has a value in A only, so the gate stays as narrow as it can.
+    let gate = Element::gate(98., Section::rectangle(4., 3.).unwrap());
+    let a = valued(lake("A", 105., 1e-6), 0.001);
+    let mut c = case(gate.into(), a, lake("B", 96., 1e-6), 2);
+    c.system.tunnels[0].capacity = 200.;
+    c.system.tunnels[0].gate = Some(Gate::between(5e-5, 1.));
+    let flow = c.system.tunnels[0].passage.discharge(5e-5, 105., 96.);
+    let lost = 0.001 * flow.unwrap() * 2. * 3600.;
+    assert!(bound_without_a_plan(&c) >= -1.01 * lost);
+}
+
+#[test]
+fn an_outfall_whose_rating_starts_above_zero_is_bounded() {
+    let rating = TableCurve::new(vec![100., 110.], vec![5., 80.]).unwrap();
+    for elements in [
+        vec![Element::rating(rating.clone())],
+        vec![Element::loss(1e-9), Element::rating(rating.clone())],
+    ] {
+        let upper = Reservoir {
+            initial_storage: 5e6,
+            ..lake("A", 105., 1e-6)
+        };
+        let mut c = case(
+            Passage::new(elements),
+            upper,
+            valued(lake("B", 20., 1e-6), 0.001),
+            12,
+        );
+        c.system.rivers = vec![River {
+            minimum_flow: 0.,
+            switching: Default::default(),
+            name: "Brook".into(),
+            source: "Below A".into(),
+            target: "B".into(),
+            capacity: 200.,
+            transport: RiverTransport::Fixed { delay: 0. },
+            allocation: 1.,
+            inflow: 0.0.into(),
+            water_value: 0.,
+            history: Default::default(),
+        }];
+        c.system.tunnels[0].target = "Brook".into();
+        c.system.tunnels[0].capacity = 200.;
+        let s = replay(&mut c.clone(), &[1.; 12]);
+        close(s.tunnel_flow[0][0], 42.5, 0.05);
+        assert!(bound_without_a_plan(&c) >= s.objective);
+    }
+}

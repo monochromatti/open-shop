@@ -19,7 +19,7 @@ use super::{
     history::{Previous, previous_sum},
     limits::{Measure, Measured, Part, Place, ResolvedLimit, State, Window, possible},
 };
-use crate::numerics::accuracy::{FLOW, HEAD};
+use crate::numerics::accuracy::{FLOW, HEAD, PHYSICAL};
 use crate::{
     Bounds, Error, History, RiverWave, ScheduleCase, TimeSide, model::time_layout::HydraulicLayout,
     numerics::LinearForm, optimization::nlp::linear_expression, river::Routing,
@@ -93,6 +93,22 @@ impl Sum {
     }
 }
 
+/// A mean, a state or a difference of two, with the values that it can take.
+struct Term {
+    sum: Sum,
+    possible: Bounds,
+}
+impl Term {
+    fn minus(mut self, before: &Self) -> Self {
+        self.sum.add(&before.sum, -1.);
+        self.possible = Bounds::new(
+            self.possible.min - before.possible.max,
+            self.possible.max - before.possible.min,
+        );
+        self
+    }
+}
+
 struct Observation {
     limit: usize,
     window: [f64; 2],
@@ -101,7 +117,7 @@ struct Observation {
     sides: [Option<Side>; 2],
     when: Option<(Part, usize)>,
     scale: f64,
-    /// Values that the measure can take.
+    /// Values that the measure can take, given the past.
     possible: Bounds,
     /// False if a narrower range of the object already imposes the limit.
     imposed: bool,
@@ -259,8 +275,13 @@ impl<'a> Integrals<'a> {
         known.iter().all(|h| !h.is_empty()).then_some(known)
     }
 
-    /// Mean flow or power from `a` to `b`.
-    fn mean(&self, limit: &'a ResolvedLimit, a: f64, b: f64) -> Result<Sum, Error> {
+    /// Mean flow or power from `a` to `b`. The past is known, and the rest of
+    /// the window can take any physical value:
+    ///
+    /// ```text
+    ///   mean ∈ ( ∫ₐ^start x_past dt + (b − start) [x_min, x_max] ) / (b − a)
+    /// ```
+    fn mean(&self, limit: &'a ResolvedLimit, a: f64, b: f64) -> Result<Term, Error> {
         let (case, layout, start) = (self.case, self.layout, self.start());
         let (from, to) = (a.max(start), b.min(self.end()));
         let mut sum = Sum::default();
@@ -315,8 +336,10 @@ impl<'a> Integrals<'a> {
                 _ => unreachable!("only flow and power have means"),
             }
         }
+        // Amount that passed before the start.
+        let mut past = 0.;
         if a < start {
-            let past = self
+            let courses = self
                 .past(limit)
                 .filter(|past| past.iter().all(|h| h.reaches(a)))
                 .ok_or_else(|| {
@@ -325,24 +348,44 @@ impl<'a> Integrals<'a> {
                         limit.input.name
                     ))
                 })?;
-            for history in past {
-                sum.flow.constant += history.integral(a, b.min(start))?;
+            for history in courses {
+                past += history.integral(a, b.min(start))?;
             }
         }
         if let crate::Quantity::Flow { inflow, .. } = &limit.input.quantity {
-            let from = if own_history { a.max(start) } else { a };
-            if b > from {
-                sum.flow.constant += inflow.integral(from, b).ok_or_else(|| {
+            let added = |a: f64, b: f64| {
+                if b <= a {
+                    return Ok(0.);
+                }
+                inflow.integral(a, b).ok_or_else(|| {
                     Error::Input(format!(
                         "{}: the added inflow needs a value throughout each window",
                         limit.input.name
                     ))
-                })?;
+                })
+            };
+            if !own_history {
+                past += added(a, b.min(start))?;
             }
+            sum.flow.constant += added(a.max(start), b)?;
         }
+        sum.flow.constant += past;
         let mut mean = Sum::default();
         mean.add(&sum, 1. / (b - a));
-        Ok(mean)
+        let mut range = possible(case, limit);
+        if a < start {
+            let past = past / (b - a);
+            let share = (to - from).max(0.) / (b - a);
+            range = if share > 0. {
+                Bounds::new(past + share * range.min, past + share * range.max)
+            } else {
+                Bounds::new(past, past)
+            };
+        }
+        Ok(Term {
+            sum: mean,
+            possible: range,
+        })
     }
 
     /// Operating boundaries, and the other times when the flow changes.
@@ -391,7 +434,7 @@ impl<'a> Integrals<'a> {
     }
 
     /// Storage or level at an operating boundary.
-    fn state(&self, limit: &ResolvedLimit, time: f64) -> Result<Sum, Error> {
+    fn state(&self, limit: &ResolvedLimit, time: f64) -> Result<Term, Error> {
         let k = self
             .case
             .grid
@@ -409,7 +452,10 @@ impl<'a> Integrals<'a> {
             Measured::Level(r) => sum.level.push((r, k, 1.)),
             _ => unreachable!("only storage and level have a state"),
         }
-        Ok(sum)
+        Ok(Term {
+            sum,
+            possible: possible(self.case, limit),
+        })
     }
 
     fn is_state(limit: &ResolvedLimit) -> bool {
@@ -420,7 +466,7 @@ impl<'a> Integrals<'a> {
 /// A window with its measure, and the times over which rates accumulate.
 struct Assessed {
     window: [f64; 2],
-    sum: Sum,
+    term: Term,
     rate: Option<[f64; 2]>,
 }
 
@@ -435,19 +481,13 @@ fn assessments<'a>(
     let measure = limit.input.measure;
     let state = Integrals::is_state(limit);
     let mut found = Vec::new();
-    let mut push = |window, sum, rate| found.push(Assessed { window, sum, rate });
-    let difference = |after: Sum, before: &Sum| {
-        let mut change = after;
-        change.add(before, -1.);
-        change
-    };
+    let mut push = |window, term, rate| found.push(Assessed { window, term, rate });
     match limit.input.observed() {
         Window::Intervals if state => {
             for w in grid.windows(2) {
-                let change = difference(
-                    integrals.state(limit, w[1])?,
-                    &integrals.state(limit, w[0])?,
-                );
+                let change = integrals
+                    .state(limit, w[1])?
+                    .minus(&integrals.state(limit, w[0])?);
                 push([w[0], w[1]], change, Some([w[0], w[1]]));
             }
         }
@@ -460,20 +500,20 @@ fn assessments<'a>(
             let mut before = previous.map(|p| {
                 let mut sum = Sum::default();
                 sum.flow.constant = p.mean;
-                (sum, start - p.hours / 2.)
+                let possible = Bounds::new(p.mean, p.mean);
+                (Term { sum, possible }, start - p.hours / 2.)
             });
             for w in grid.windows(2) {
-                let mean = integrals.mean(limit, w[0], w[1])?;
+                let mean = || integrals.mean(limit, w[0], w[1]);
                 let middle = w[0] + (w[1] - w[0]) / 2.;
                 if measure == Measure::Value {
-                    push([w[0], w[1]], mean, None);
+                    push([w[0], w[1]], mean()?, None);
                     continue;
                 }
                 if let Some((before, from)) = &before {
-                    let change = difference(mean.clone(), before);
-                    push([w[0], w[1]], change, Some([*from, middle]));
+                    push([w[0], w[1]], mean()?.minus(before), Some([*from, middle]));
                 }
-                before = Some((mean, middle));
+                before = Some((mean()?, middle));
             }
         }
         Window::At(time) => {
@@ -492,10 +532,7 @@ fn assessments<'a>(
                 } else {
                     a
                 };
-                if b <= start || (if state { a } else { first }) >= end {
-                    continue;
-                }
-                if measure == Measure::Change && !state && a >= end {
+                if b <= start {
                     continue;
                 }
                 if b > end {
@@ -514,14 +551,15 @@ fn assessments<'a>(
                     if a < start {
                         return Err(invalid("a change of state must begin within the horizon"));
                     }
-                    difference(integrals.state(limit, b)?, &integrals.state(limit, a)?)
+                    integrals
+                        .state(limit, b)?
+                        .minus(&integrals.state(limit, a)?)
                 } else if measure == Measure::Value {
                     integrals.mean(limit, a, b)?
                 } else {
-                    difference(
-                        integrals.mean(limit, a, b)?,
-                        &integrals.mean(limit, first, a)?,
-                    )
+                    integrals
+                        .mean(limit, a, b)?
+                        .minus(&integrals.mean(limit, first, a)?)
                 };
                 push([a, b], sum, None);
             }
@@ -561,7 +599,7 @@ fn assessments<'a>(
                 }
                 for k in intervals {
                     let mean = integrals.mean(limit, grid[k - 1], grid[k])?;
-                    push([time - hours, time], difference(mean, &average), None);
+                    push([time - hours, time], mean.minus(&average), None);
                 }
             }
         }
@@ -644,7 +682,6 @@ impl LimitEquations {
         imposed: bool,
     ) -> Result<(), Error> {
         let case = integrals.case;
-        let possible = possible(case, limit);
         let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
         let rate = limit.input.measure == Measure::Rate;
         let scale = match limit.measured {
@@ -657,6 +694,7 @@ impl LimitEquations {
         };
         for assessed in assessments(integrals, limit)? {
             let [a, b] = assessed.window;
+            let Term { sum, possible } = assessed.term;
             // A price applies to m³, MWh or a change.
             let amount = match (&limit.measured, limit.input.measure) {
                 (Measured::Flow { .. }, Measure::Value) => 3600. * (b - a),
@@ -682,9 +720,13 @@ impl LimitEquations {
                     None => mean(&side.value),
                 };
                 let Some(bound) = bound else { continue };
-                let price = side.price.as_ref().and_then(&mean).unwrap_or(0.);
+                let price = match &side.price {
+                    Some(price) => mean(price)
+                        .ok_or_else(|| invalid("a price needs a value throughout each window"))?,
+                    None => 0.,
+                };
                 let idle = [possible.min, possible.max][k];
-                let beyond = [bound > possible.max, bound < possible.min][k];
+                let beyond = [bound - possible.max, possible.min - bound][k] > PHYSICAL * scale;
                 if imposed
                     && beyond
                     && price == 0.
@@ -717,7 +759,7 @@ impl LimitEquations {
             self.observations.push(Observation {
                 limit: index,
                 window: assessed.window,
-                sum: assessed.sum,
+                sum,
                 sides,
                 when,
                 scale,
@@ -1138,7 +1180,8 @@ fn record(integrals: &Integrals<'_>, limit: &ResolvedLimit) -> Result<Option<Vec
                 .chain(knots.clone())
                 .collect()
         }
-        _ if limit.input.measure != Measure::Value => vec![],
+        // The given past must reach the new start, whether it is used or not.
+        _ if limit.input.measure != Measure::Value || !limit.input.history.is_empty() => vec![],
         _ => return Ok(None),
     };
     if derived && limit.input.history.is_empty() {
@@ -1153,7 +1196,7 @@ fn record(integrals: &Integrals<'_>, limit: &ResolvedLimit) -> Result<Option<Vec
         .map(|w| {
             Ok(Piece {
                 window: [w[0], w[1]],
-                mean: integrals.mean(limit, w[0], w[1])?.flow,
+                mean: integrals.mean(limit, w[0], w[1])?.sum.flow,
             })
         })
         .collect::<Result<_, _>>()

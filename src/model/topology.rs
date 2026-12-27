@@ -295,9 +295,9 @@ impl ScheduleCase {
                 }
             }
             let passage = &tunnel.passage;
-            if !passage.elements.is_empty() {
+            if fall.is_some() || !passage.elements.is_empty() {
                 passage
-                    .validate()
+                    .validate(fall.is_some())
                     .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
                 let measured = passage.measured_flows();
                 let least = if fall.is_some() { 0. } else { -tunnel.capacity };
@@ -315,8 +315,12 @@ impl ScheduleCase {
                 .or(fall.map(|_| source))
                 .ok_or_else(|| Error::Input(format!("{}: unknown target", tunnel.name)))?;
             if fall.is_some() {
-                s.validate_fall(tunnel)
-                    .map_err(|e| Error::Input(format!("{}: {e}", tunnel.name)))?;
+                if tunnel.discharge_river.is_some() {
+                    return Err(Error::Input(format!(
+                        "{}: a tunnel that ends in a river discharges there",
+                        tunnel.name
+                    )));
+                }
             } else if source == target {
                 return Err(Error::Input(format!(
                     "{}: identical tunnel endpoints",
@@ -412,17 +416,6 @@ impl ScheduleCase {
             unit_outfalls,
             outlets,
         })
-    }
-}
-
-impl super::HydroSystem {
-    /// Check a tunnel from which water falls freely into a river.
-    fn validate_fall(&self, tunnel: &super::Tunnel) -> Result<(), &'static str> {
-        let passage = &tunnel.passage;
-        if tunnel.discharge_river.is_some() {
-            return Err("a tunnel that ends in a river discharges there");
-        }
-        passage.validate_outfall()
     }
 }
 

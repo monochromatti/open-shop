@@ -341,3 +341,103 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     let (a, b) = (find(&full, "Demand"), find(&suffix, "Demand"));
     assert!((a.values[0] - b.values[0]).abs() < 1e-6 && (a.cost - b.cost).abs() < 1e-3);
 }
+
+/// A bound that a feasible plan exceeds is an error of `bounded_report`.
+fn best(c: &ScheduleCase) -> f64 {
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let problem = SchedulingProblem::new(c).unwrap();
+    match problem.bounded_report(&options, 1e-3).unwrap().outcome {
+        BoundedOutcome::Verified(plan) => plan.bound.upper_bound,
+        BoundedOutcome::Unverified { .. } => panic!("no plan within the gap"),
+    }
+}
+
+#[test]
+fn more_past_flow_than_a_unit_can_pass_today_leaves_the_plan_free() {
+    // The unit passes at most 20 m³/s now, but passed 60 m³/s. In a window of
+    // four past hours and one coming hour, the mean is 48 m³/s or more.
+    let mut c = case();
+    c.system.units[0].history.flow = History::steps(vec![-4., 0.], vec![60.]);
+    let window = || gauge().between(-4., 1.);
+    let free = solve(&c).objective;
+    let cheap = 1e-6;
+    c.limits.push(window().max(LimitValue::priced(15., cheap)));
+    let s = solve(&c);
+    let outcome = s.limits.last().unwrap();
+    assert!((outcome.values[0] - (4. * 60. + 20.) / 5.).abs() < 1e-6);
+    let cost = cheap * (outcome.values[0] - 15.) * 5. * 3600.;
+    assert!((s.objective - (free - cost)).abs() < 1e-3 * free);
+    assert!(best(&c) >= s.objective - 1e-6);
+
+    // Every plan meets this minimum, although 45 m³/s is not possible now.
+    *c.limits.last_mut().unwrap() = window().min(45.);
+    assert!((solve(&c).objective - free).abs() < 1e-3 * free);
+
+    // The first change from the flood is large but can be bought.
+    let change = gauge().measure(Measure::Change);
+    *c.limits.last_mut().unwrap() = change.equal(LimitValue::priced(0., 1.));
+    let s = solve(&c);
+    assert!(s.limits.last().unwrap().deviations[0] <= -40. + 1e-6);
+    assert!(best(&c) >= s.objective - 1e-6);
+}
+
+#[test]
+fn the_history_of_a_rate_limit_replaces_that_of_the_unit() {
+    let mut c = case();
+    c.system.units[0].history.flow = History::steps(vec![-1., 0.], vec![20.]);
+    let history = History::steps(vec![-1., 0.], vec![7.]);
+    let mut rate = gauge().measure(Measure::Rate).min(-2.).max(2.);
+    rate.history = history;
+    c.limits.push(rate);
+    let s = solve(&c);
+    assert!((s.unit_flow[0][0] - 9.).abs() < 1e-5, "{:?}", s.unit_flow);
+}
+
+#[test]
+fn a_limit_keeps_its_history_through_a_restart_when_no_window_needs_it() {
+    let history = History::steps(vec![-4., 0.], vec![7.]);
+    for always in [false, true] {
+        let mut c = case();
+        let mut limit = gauge().min(3.);
+        if always {
+            limit = limit.always();
+        }
+        limit.history = history.clone();
+        c.limits.push(limit);
+        let mut problem = SchedulingProblem::new(&c).unwrap();
+        problem.solve(&SolveOptions::default()).unwrap();
+        problem.advance(1.).unwrap();
+        let past = &problem.case().limits.last().unwrap().history;
+        assert_eq!(past.times.last(), Some(&1.));
+    }
+}
+
+#[test]
+fn limits_that_state_nothing_are_rejected() {
+    let error = |limit: Limit| {
+        let mut c = case();
+        c.system.units[0].history.flow = History::steps(vec![-4., 0.], vec![7.]);
+        c.limits.push(limit);
+        SchedulingProblem::new(&c).err().unwrap().to_string()
+    };
+    let storage = Limit::new("Storage", Quantity::storage("Lake"));
+    assert!(error(storage.at(240.).min(5e5)).contains("after the horizon"));
+    assert!(error(gauge().between(24., 48.).min(5.)).contains("within the horizon"));
+    let change = gauge().measure(Measure::Change);
+    assert!(error(change.between(0., 1.).max(5.)).contains("two periods"));
+    let late = Series::steps(vec![0.], vec![1.]);
+    let priced = gauge().between(-4., 1.).min(LimitValue::priced(30., late));
+    assert!(error(priced).contains("a price needs a value"));
+
+    let read = |min: &str| {
+        let text = format!(r#"{{"name":"L","quantity":{{"storage":"Lake"}},"min":{min}}}"#);
+        serde_json::from_str::<Limit>(&text)
+    };
+    assert!(read(r#"{"value":5,"price":1,"allowance":2}"#).is_ok());
+    assert!(read(r#"{"value":5,"price":1,"allowence":2}"#).is_err());
+    let unpriced = read(r#"{"value":5,"allowance":2}"#).unwrap();
+    assert!(error(unpriced).contains("an allowance needs a price"));
+}
