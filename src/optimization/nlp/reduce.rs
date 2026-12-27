@@ -11,7 +11,7 @@
 //! into box bounds, merges identical inequality rows, and recovers exact primal increments
 //! and original-coordinate KKT multipliers after solving the reduced QP.
 
-use super::piqp::CscMatrix;
+use super::quadratic::CscMatrix;
 use crate::numerics::accuracy::{LINEAR, ROUNDING};
 use std::collections::HashMap;
 
@@ -143,7 +143,7 @@ struct PivotStep {
     rhs: f64,
 }
 
-/// Reduced QP ready for PIQP, together with all maps needed for exact primal expansion
+/// Reduced QP ready for the solver, together with all maps needed for exact primal expansion
 /// and original-coordinate dual multiplier recovery.
 pub(crate) struct ReducedQp {
     pub n_orig: usize,
@@ -935,7 +935,7 @@ fn remaining_equalities(
     } = expansion;
     let n_red = *n_red;
     // Transform remaining un-eliminated equality rows from the ORIGINAL equations (zero drift),
-    // normalizing each row to unit infinity norm for numerical conditioning in PIQP.
+    // normalizing each row to unit infinity norm for numerical conditioning.
     let mut remaining_rows = Vec::new();
     let mut eq_row_scales = Vec::new();
     let mut a_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_red];
@@ -1344,7 +1344,7 @@ impl ReducedQp {
             let zl = z_l_red[r];
             let zu = z_u_red[r];
             // Normalized row is `orig_row / scale`.
-            // In PIQP stationarity: `G_norm^T (zu - zl) = orig_row^T ((zu - zl) / scale)`.
+            // In stationarity: `G_norm^T (zu - zl) = orig_row^T ((zu - zl) / scale)`.
             // For `scale > 0`: upper bound came from `upper_source` (`+zu / scale`), lower from `lower_source` (`-zl / scale`).
             // For `scale < 0`: `nlo = hi / scale`, `nhi = lo / scale`, so `zu` corresponds to lower bound of original row
             // (`+zu / scale < 0`) and `-zl` corresponds to upper bound of original row (`-zl / scale > 0`).
@@ -1512,13 +1512,13 @@ fn substitute_linear(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optimization::nlp::piqp::{PiqpConfig, PiqpSolver, PiqpStatus};
+    use crate::optimization::nlp::quadratic::{QpConfig, QpSolver, QpStatus};
 
     /// Solve the reduced problem, expand its solution and check that it
     /// satisfies the equations and the stationarity condition of the original:
     /// gradient + H d + Jᵀλ + box multipliers = 0.
     fn solve_and_check(qp: &QpProblem, reduced: &ReducedQp, tolerance: f64) -> ExpandedSolution {
-        let solution = PiqpSolver::new()
+        let solution = QpSolver::new()
             .solve_qp(
                 &reduced.p_upper,
                 &reduced.g_red,
@@ -1529,10 +1529,10 @@ mod tests {
                 &reduced.h_u,
                 &reduced.s_l,
                 &reduced.s_u,
-                PiqpConfig::default(),
+                QpConfig::default(),
             )
             .unwrap();
-        assert_eq!(solution.status, PiqpStatus::Solved);
+        assert_eq!(solution.status, QpStatus::Solved);
         let expanded = reduced.expand_and_recover_duals(
             qp,
             qp.equalities.len() + qp.inequalities.len(),
@@ -1666,10 +1666,10 @@ mod tests {
             let lin: f64 = reduced.g_red.iter().zip(s).map(|(g, x)| g * x).sum();
             let mut quad = 0.0;
             for col in 0..reduced.p_upper.ncols {
-                let start = reduced.p_upper.col_ptr[col] as usize;
-                let end = reduced.p_upper.col_ptr[col + 1] as usize;
+                let start = reduced.p_upper.col_ptr[col];
+                let end = reduced.p_upper.col_ptr[col + 1];
                 for idx in start..end {
-                    let row = reduced.p_upper.row_idx[idx] as usize;
+                    let row = reduced.p_upper.row_idx[idx];
                     let val = reduced.p_upper.values[idx];
                     quad += if row == col {
                         0.5 * val * s[col] * s[col]
@@ -1683,7 +1683,7 @@ mod tests {
         assert!((eval_orig(&reduced.expand_c) - reduced.offset).abs() < 1e-12);
         assert!((eval_orig(&d_test) - eval_red(&s_test) - reduced.offset).abs() < 1e-12);
 
-        // 2. Solve both reduced and full QPs with PIQP and compare the solutions.
+        // 2. Solve both reduced and full QPs and compare the solutions.
         let expanded = solve_and_check(&qp, &reduced, 1e-7);
 
         // Solve full unreduced QP directly for reference.
@@ -1713,7 +1713,7 @@ mod tests {
         );
         let hl_full: Vec<f64> = inequalities.iter().map(|&(_, _, lo, _)| lo).collect();
         let hu_full: Vec<f64> = inequalities.iter().map(|&(_, _, _, hi)| hi).collect();
-        let mut full_solver = PiqpSolver::new();
+        let mut full_solver = QpSolver::new();
         let full_sol = full_solver
             .solve_qp(
                 &p_full,
@@ -1725,10 +1725,10 @@ mod tests {
                 &hu_full,
                 &d_l,
                 &d_u,
-                PiqpConfig::default(),
+                QpConfig::default(),
             )
             .unwrap();
-        assert_eq!(full_sol.status, PiqpStatus::Solved);
+        assert_eq!(full_sol.status, QpStatus::Solved);
 
         for j in 0..n {
             assert!(

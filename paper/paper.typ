@@ -1290,8 +1290,6 @@ the dispatch solve, keeping the unit bounds on every original component
 of $d$. For example, if $d_2 = 100 d_1$, eliminating $d_2$ leaves
 $abs(d_1) <= 0.01$. Dropping that bound would overstate the available
 improvement by a factor of 100 for an objective proportional to $d_1$.
-For this linear program we eliminate the equality multipliers from
-PIQP's regularized Newton equations and recover them by substitution.
 We evaluate the residual after recovering the original multipliers.
 At a discharge knot it bounds first-order improvement from above, since
 $abs(min(d_q,0)) <= abs(d_q)$ and every physical direction in the box
@@ -1532,7 +1530,7 @@ in the linearized limits with linear and quadratic terms. An equation of the
 physics that holds at the current point has no slack, and taking no step always
 satisfies it. With a slack the program would break the power law, for example,
 to obey a power limit, and the simulation that follows would undo the step.
-PIQP~@piqp solves the resulting sparse quadratic program. Back-substitution
+Clarabel~@clarabel solves the resulting sparse quadratic program. Back-substitution
 recovers the full step and the multipliers of the eliminated equations.
 
 When every limit can be met within the radius we solve the program without
@@ -1625,7 +1623,7 @@ curvature of the constraints. It only provides them, and a second program at
 the same point gives the first step.
 A step that misses a bound or such a knot by no more than the error of the
 subproblem lands on it exactly.
-We reject steps for which PIQP reaches
+We reject steps for which Clarabel reaches
 its iteration limit. The first-order test checks primal feasibility,
 projected stationarity and the product of each inequality multiplier
 with its slack. A solve that ends without passing it is reported as acceptable,
@@ -2765,7 +2763,7 @@ assignment. Each interval contributes its upper endpoint for a positive
 price and its lower endpoint for a negative price, multiplied by that
 price. A zero price contributes zero even on an unbounded interval.
 
-We obtain prices from sparse PIQP~@piqp applied to the continuous
+We obtain prices by applying Clarabel~@clarabel to the continuous
 relaxation with zero quadratic term. We evaluate the inequality on
 the original affine rows with outward rounding, enclosing the reduced
 costs before maximizing over each variable interval. This charges for

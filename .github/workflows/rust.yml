@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: cachix/install-nix-action@v32.0.0
-      # Holds PIQP and the Rust toolchain, which cache.nixos.org does not serve.
+      # Holds the Rust toolchain, which cache.nixos.org does not serve.
       # Without the secret the cache is read-only.
       - uses: cachix/cachix-action@v18
         with:

@@ -14,7 +14,7 @@ use super::surface::{Plane, PowerSurface, Reach};
 use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL};
 use crate::{
     Bounds, StorageCurve,
-    optimization::nlp::piqp::{CscMatrix, PiqpSolver},
+    optimization::nlp::quadratic::{CscMatrix, QpSolver},
 };
 use oximo::expr::VarId;
 
@@ -510,7 +510,7 @@ fn covering_line(on: &[f64], cover: &[(usize, f64)]) -> (Vec<f64>, f64) {
     let mut low = vec![-limit; n + 1];
     low[n] = 0.;
     let target: Vec<f64> = cover.iter().map(|(_, v)| v / size).collect();
-    let mut line = PiqpSolver::new()
+    let mut line = QpSolver::new()
         .solve_qp(
             &CscMatrix::zeros(n + 1, n + 1),
             &cost,

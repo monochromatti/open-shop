@@ -4,7 +4,7 @@
 //! variable ordering. Linear conservation rows bypass automatic differentiation.
 
 mod dimensionless;
-pub(crate) mod piqp;
+pub(crate) mod quadratic;
 pub(crate) mod reduce;
 pub(crate) mod sqp;
 

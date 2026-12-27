@@ -298,4 +298,4 @@ are in m³, not million m³. `examples/market.py` uses both reserves and prices.
 - Not yet in Python: which cut decided the value of the remaining water, water values
   in currency per MWh, saving a case or a schedule, and progress during a solve.
 - There are no wheels. The package builds inside `nix develop`, which supplies
-  SCIP and PIQP. It needs Python 3.13.
+  SCIP. It needs Python 3.13.

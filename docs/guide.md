@@ -228,7 +228,7 @@ the schedule failed at least one check.
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
 the schedule and bounds the income of every schedule on the time steps of the
-case. With a verified plan and finite variable bounds, PIQP first
+case. With a verified plan and finite variable bounds, Clarabel first
 prices the continuous relaxation of the linear master. OpenSHOP recomputes
 an upper bound from those row prices, including the contribution from
 any residual in the dual equations. SCIP can tighten this bound within

@@ -168,7 +168,7 @@ impl Tangent {
         if r.detected_infeasible {
             return Err(Error::Model("inconsistent dispatch tangent".into()));
         }
-        let sol = PiqpSolver::new().solve_qp(
+        let sol = QpSolver::new().solve_qp(
             &r.p_upper,
             &r.g_red,
             &r.a_mat,
@@ -178,19 +178,19 @@ impl Tangent {
             &r.h_u,
             &r.s_l,
             &r.s_u,
-            PiqpConfig {
-                eps_abs: self.tolerance * 0.01,
-                eps_rel: self.tolerance * 0.01,
+            QpConfig {
+                residual: self.tolerance * 0.01,
                 max_iter: 1000,
-                ..PiqpConfig::default()
+                ..QpConfig::default()
             },
         )?;
         // Near a stationary schedule the least residual can lie above the
-        // tolerance of the program, which then runs to its iteration limit.
+        // tolerance of the program, which then stops short of it.
         // The residuals below hold for any multipliers, so they judge these.
         // A direction must be optimal as well.
-        let judged = change.is_none() && sol.status == PiqpStatus::MaxIterReached;
-        if sol.status != PiqpStatus::Solved && !judged {
+        let judged =
+            change.is_none() && matches!(sol.status, QpStatus::MaxIterReached | QpStatus::Numerics);
+        if sol.status != QpStatus::Solved && !judged {
             return Err(Error::Model(format!(
                 "no reliable dispatch sensitivity ({:?})",
                 sol.status

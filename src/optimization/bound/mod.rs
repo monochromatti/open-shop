@@ -5,7 +5,7 @@
 //! 1. relaxation   linear master (water balance, routing, commitment)
 //!                 + power per discharge over reachable heads   (master.rs)
 //!                 + priced target levels and economics          (relaxation.rs)
-//! 2. dual bound   with a verified value v: price the rows with PIQP
+//! 2. dual bound   with a verified value v: price the rows with Clarabel
 //!                 multipliers and evaluate the support function  (dual.rs);
 //!                 stop if (U − v) / max(1, |v|) meets the target
 //!                 the prices also limit the volumes that a better schedule

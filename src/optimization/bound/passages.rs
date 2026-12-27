@@ -46,7 +46,7 @@ use super::cuts::Cut;
 use crate::Bounds;
 use crate::hydraulics::passage::{PassageLaw, PreparedPassage};
 use crate::numerics::accuracy::PHYSICAL;
-use crate::optimization::nlp::piqp::{CscMatrix, PiqpSolver};
+use crate::optimization::nlp::quadratic::{CscMatrix, QpSolver};
 use oximo::expr::{LinearTerms, VarId};
 use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
 
@@ -517,7 +517,7 @@ impl<'a> Side<'a> {
             share,
         ];
         let flows: Vec<f64> = points.iter().map(|p| (p[2] - least) / scale).collect();
-        let solution = PiqpSolver::new()
+        let solution = QpSolver::new()
             .solve_qp(
                 &CscMatrix::zeros(3, 3),
                 &cost,

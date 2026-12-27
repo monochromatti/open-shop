@@ -10,10 +10,12 @@ rust-version = "1.98"
 license = "MIT"
 repository = "https://github.com/monochromatti/open-shop"
 readme = "README.md"
-include = ["/build.rs", "/src/**", "/tests/**", "/examples/*.rs", "/examples/data/**", "/README.md", "/LICENSE"]
+include = ["/src/**", "/tests/**", "/examples/*.rs", "/examples/data/**", "/README.md", "/LICENSE"]
 
 [dependencies]
 oximo = { version = "0.8", default-features = false, features = ["scip-system"] }
+# Without `serde` this version does not compile.
+clarabel = { version = "0.11.1", default-features = false, features = ["serde"] }
 rustc-hash = "2"
 pounce-nl = "=0.17.0"
 pounce-nlp = "=0.17.0"

@@ -10,7 +10,7 @@ use super::{
 use crate::{
     Bounds,
     numerics::accuracy::{LINEAR, PHYSICAL},
-    optimization::nlp::piqp::{CscMatrix, PiqpConfig, PiqpSolver, PiqpStatus, QUICK_PROOF},
+    optimization::nlp::quadratic::{CscMatrix, QUICK_PROOF, QpConfig, QpSolver, QpStatus},
 };
 use oximo::{Model, expr::extract_linear, prelude::VarId};
 
@@ -110,14 +110,14 @@ impl Program {
             let (solution, status) = self.solve(PHYSICAL, proof).ok_or(None)?;
             // Rounding can keep the solver from proving that a good point is
             // the optimum, so check the point itself.
-            if status == PiqpStatus::Solved || self.obeyed(&solution.point) {
+            if status == QpStatus::Solved || self.obeyed(&solution.point) {
                 return Ok(solution.point);
             }
             if let Some(row) = self.contradiction(&solution.prices) {
                 return Err(Some(row));
             }
             // Only a doubtful proof ends differently with a stricter one.
-            if status != PiqpStatus::PrimalInfeasible {
+            if status != QpStatus::PrimalInfeasible {
                 break;
             }
         }
@@ -212,7 +212,7 @@ impl Program {
     /// solver receives neither. Decisions can determine a column up to
     /// rounding, and stretching such a range to one would turn the rounding
     /// into a contradiction.
-    fn solve(&self, margin: f64, proof: f64) -> Option<(Solution, PiqpStatus)> {
+    fn solve(&self, margin: f64, proof: f64) -> Option<(Solution, QpStatus)> {
         let narrow = |l: f64, u: f64| {
             if u - l > 4. * margin {
                 (l + margin, u - margin)
@@ -270,11 +270,11 @@ impl Program {
         }
         let mut prices = vec![0.; self.rows.list.len()];
         if free.is_empty() {
-            return Some((Solution { point, prices }, PiqpStatus::Solved));
+            return Some((Solution { point, prices }, QpStatus::Solved));
         }
         let cost: Vec<_> = free.iter().map(|&j| self.cost[j] * width(j)).collect();
         let (lb, ub): (Vec<_>, Vec<_>) = free.iter().map(|_| narrow(0., 1.)).unzip();
-        let solution = PiqpSolver::new()
+        let solution = QpSolver::new()
             .solve_qp(
                 &CscMatrix::zeros(free.len(), free.len()),
                 &cost,
@@ -285,15 +285,14 @@ impl Program {
                 &upper,
                 &lb,
                 &ub,
-                PiqpConfig {
+                QpConfig {
                     // The bound holds for any multipliers, and dispatch solves
                     // the equations of a plan again. Rows need no more than
                     // the accuracy of the replay.
-                    eps_abs: PHYSICAL,
-                    eps_rel: PHYSICAL,
-                    eps_duality_gap_abs: PHYSICAL,
-                    eps_duality_gap_rel: self.accuracy,
-                    eps_infeasible: proof,
+                    residual: PHYSICAL,
+                    gap_abs: PHYSICAL,
+                    gap_rel: self.accuracy,
+                    infeasible: proof,
                     // Solves that converge need about 50. Others stop at
                     // rounding, and more iterations change nothing.
                     max_iter: 100,

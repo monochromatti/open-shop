@@ -1,4 +1,4 @@
-//! An upper bound before branch and bound. PIQP proposes row multipliers
+//! An upper bound before branch and bound. Clarabel proposes row multipliers
 //! for the continuous master. Only the support-function calculation below
 //! determines their value, independently of LP feasibility or convergence.
 

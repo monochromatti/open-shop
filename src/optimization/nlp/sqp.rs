@@ -46,7 +46,7 @@ use crate::{
     deadline::Deadline,
     optimization::nlp::{
         NlpSolution, Replay, SolverStatus,
-        piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus, QUICK_PROOF},
+        quadratic::{CscMatrix, QUICK_PROOF, QpConfig, QpSolution, QpSolver, QpStatus},
         reduce::{
             EqualityRow, InequalityRow, NEARBY, QpProblem, ReducedQp, ReductionHints, reduce_qp,
         },
@@ -308,11 +308,11 @@ fn add_diagonal(p: &CscMatrix, shift: f64) -> CscMatrix {
     let n = p.ncols;
     let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     for (col, col_entries) in cols.iter_mut().enumerate() {
-        let start = p.col_ptr[col] as usize;
-        let end = p.col_ptr[col + 1] as usize;
+        let start = p.col_ptr[col];
+        let end = p.col_ptr[col + 1];
         let mut has_diag = false;
         for idx in start..end {
-            let row = p.row_idx[idx] as usize;
+            let row = p.row_idx[idx];
             let mut val = p.values[idx];
             if row == col {
                 val += shift;
@@ -327,7 +327,7 @@ fn add_diagonal(p: &CscMatrix, shift: f64) -> CscMatrix {
     CscMatrix::from_columns_keep_pattern(n, cols)
 }
 
-/// PIQP uses upper minus lower multipliers. A nonzero multiplier must
+/// The solver uses upper minus lower multipliers. A nonzero multiplier must
 /// correspond to a finite bound; returns the complementarity product
 /// `|multiplier * (value - bound)|`, or `None` if the active bound is infinite.
 fn complementary_gap(value: f64, lower: f64, upper: f64, multiplier: f64) -> Option<f64> {
@@ -348,10 +348,10 @@ fn quad_form_upper(p: &CscMatrix, s: &[f64]) -> f64 {
         if sc == 0.0 {
             continue;
         }
-        let start = p.col_ptr[col] as usize;
-        let end = p.col_ptr[col + 1] as usize;
+        let start = p.col_ptr[col];
+        let end = p.col_ptr[col + 1];
         for idx in start..end {
-            let row = p.row_idx[idx] as usize;
+            let row = p.row_idx[idx];
             let val = p.values[idx];
             if row == col {
                 sum += 0.5 * val * sc * sc;
@@ -384,7 +384,7 @@ fn quad_form_upper(p: &CscMatrix, s: &[f64]) -> f64 {
 /// crosses another row, the rows close to their limit there are added. The
 /// result is the optimum for all rows.
 ///
-/// PIQP's symbolic factorization is reused while the rows stay the same.
+/// The symbolic factorization is reused while the rows stay the same.
 struct ElasticQp {
     active: Vec<bool>,
     ws_rows: Vec<usize>,
@@ -464,7 +464,7 @@ impl ElasticQp {
         };
         // An equation that holds without a step keeps holding. With a price,
         // the program would break a law of physics to obey a limit.
-        let violated = |&(row, _): &(usize, _)| reduced.b_red[row].abs() > model.qp.eps_abs;
+        let violated = |&(row, _): &(usize, _)| reduced.b_red[row].abs() > model.qp.residual;
         let scales = reduced.eq_row_scales.iter().enumerate();
         for (row, &scale) in scales.filter(violated) {
             for sign in [1., -1.] {
@@ -484,10 +484,10 @@ impl ElasticQp {
 
     fn solve(
         &mut self,
-        solver: &mut PiqpSolver,
+        solver: &mut QpSolver,
         reduced: &ReducedQp,
         model: &LocalModel,
-    ) -> Result<PiqpSolution, Error> {
+    ) -> Result<QpSolution, Error> {
         let (n_base, b_red, cfg) = (reduced.n_red, &reduced.b_red, model.qp);
         let (h_l, h_u) = (&reduced.h_l, &reduced.h_u);
         let m_g = h_l.len();
@@ -504,34 +504,33 @@ impl ElasticQp {
             let mut res = if let Some([p, a, g]) = matrices {
                 solver.solve_qp(&p, &cost, &a, b_red, &g, &hl_ws, &hu_ws, &x_l, &x_u, cfg)?
             } else {
-                let (x_l, x_u) = (Some(&x_l[..]), Some(&x_u[..]));
-                solver.solve_updated_rhs(&cost, b_red, &hl_ws, &hu_ws, x_l, x_u, cfg)?
+                solver.solve_updated_rhs(&cost, b_red, &hl_ws, &hu_ws, &x_l, &x_u, cfg)?
             };
             self.factored = true;
 
-            if res.status != PiqpStatus::Solved && !self.slack {
+            if res.status != QpStatus::Solved && !self.slack {
                 self.slack = true;
                 self.factored = false;
                 continue;
             }
             let n_ws = self.ws_rows.len();
 
-            if res.status == PiqpStatus::Solved {
+            if res.status == QpStatus::Solved {
                 self.g_s.fill(0.0);
                 for col in 0..n_base {
                     let sc = res.x[col];
                     if sc == 0.0 {
                         continue;
                     }
-                    let start = reduced.g_mat.col_ptr[col] as usize;
-                    let end = reduced.g_mat.col_ptr[col + 1] as usize;
+                    let start = reduced.g_mat.col_ptr[col];
+                    let end = reduced.g_mat.col_ptr[col + 1];
                     for idx in start..end {
-                        let r = reduced.g_mat.row_idx[idx] as usize;
+                        let r = reduced.g_mat.row_idx[idx];
                         self.g_s[r] += reduced.g_mat.values[idx] * sc;
                     }
                 }
                 let crossed = |r: usize| {
-                    self.g_s[r] < h_l[r] - cfg.eps_abs || self.g_s[r] > h_u[r] + cfg.eps_abs
+                    self.g_s[r] < h_l[r] - cfg.residual || self.g_s[r] > h_u[r] + cfg.residual
                 };
                 if (0..m_g).any(|r| !self.active[r] && crossed(r)) {
                     // The next optimum may cross rows close to this one.
@@ -575,8 +574,8 @@ const PROXIMAL: f64 = SHARE * INCOME;
 const PENALTY: f64 = 10.;
 /// Steps for which time is kept to land. Each about squares the violation.
 const LANDING_STEPS: f64 = 3.;
-/// PIQP iteration limit per subproblem.
-const QP_MAX_ITERATIONS: i32 = 250;
+/// Iteration limit per subproblem.
+const QP_MAX_ITERATIONS: u32 = 250;
 
 /// Current point `x` with objective `f`, constraint values `g = c(x)`, the
 /// ∞- and 1-norms of the bound and constraint violation, and the constraint
@@ -637,7 +636,7 @@ struct Merit {
 struct LocalModel {
     hessian: CscMatrix,
     penalty: f64,
-    qp: PiqpConfig,
+    qp: QpConfig,
 }
 
 /// Outcome of one trust-region step.
@@ -673,7 +672,7 @@ struct Sqp<'a, 'f> {
     definitions: Option<Definitions>,
     /// The last iterate that obeys every limit, in the simulation too.
     verified: Option<Iterate>,
-    qp_solver: PiqpSolver,
+    qp_solver: QpSolver,
     knots: Vec<(usize, f64)>,
     /// Inequalities that limited the last step.
     binding: HashSet<usize>,
@@ -839,7 +838,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 jac: vec![0.0; structure.jac_rows.len()],
                 physical: false,
             },
-            qp_solver: PiqpSolver::new(),
+            qp_solver: QpSolver::new(),
             iterations: 0,
             iteration_seconds: 0.0,
             iterate: Iterate {
@@ -1175,15 +1174,18 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 (SHARE * self.sufficient()).max(linear(self.tolerance)),
             )
         };
+        // The step also has to land on the limits that restrict it. It misses
+        // one with multiplier `λ` by up to `gap / λ`. The last iterations
+        // reduce the gap so fast that a hundredth costs hardly any time.
+        let gap = 0.01 * gap;
         LocalModel {
             hessian,
             penalty,
-            qp: PiqpConfig {
-                eps_abs: accuracy,
-                eps_rel: accuracy,
-                eps_duality_gap_abs: gap,
-                eps_duality_gap_rel: gap,
-                eps_infeasible: QUICK_PROOF,
+            qp: QpConfig {
+                residual: accuracy,
+                gap_abs: gap,
+                gap_rel: gap,
+                infeasible: QUICK_PROOF,
                 max_iter: QP_MAX_ITERATIONS,
             },
         }
@@ -1208,7 +1210,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
             reduced.limit_step(qp, self.trust_radius);
             let sol = elastic.solve(&mut self.qp_solver, reduced, &model)?;
-            if sol.status != PiqpStatus::Solved {
+            if sol.status != QpStatus::Solved {
                 self.trust_radius *= 0.5;
                 continue;
             }
