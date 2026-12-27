@@ -436,8 +436,7 @@ that is a `Series` must have a value throughout each window that it applies to.
 `schedule.limits` gives an outcome for each limit in input order: its `windows`, the
 `values` in them, per hour for a rate, the `deviations` (negative below a minimum)
 and the `cost`, which the objective already includes. A limit without bounds only
-reports its values. [Reading a schedule](guide.md#read-a-schedule) measures any
-quantity in the same way.
+reports its values, also [of a schedule](guide.md#read-a-schedule).
 Limits at every moment, on a head, a range, an opening or a state report no windows.
 Deviations are computed from the reconstructed flows, not copied from the solver.
 

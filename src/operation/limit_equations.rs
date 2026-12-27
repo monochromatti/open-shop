@@ -334,7 +334,7 @@ impl<'a> Integrals<'a> {
                 past += history.integral(a, b.min(start))?;
             }
         }
-        if let crate::Quantity::Flow { inflow, .. } = &limit.input.reading.quantity {
+        if let crate::Quantity::Flow { inflow, .. } = &limit.input.quantity {
             let added = |a: f64, b: f64| {
                 if b <= a {
                     return Ok(0.);
@@ -407,7 +407,7 @@ impl<'a> Integrals<'a> {
         let previous = previous_sum(past.into_iter(), self.case.previous_hours())?;
         Ok(previous.map(|mut p| {
             if limit.input.history.is_empty()
-                && let crate::Quantity::Flow { inflow, .. } = &limit.input.reading.quantity
+                && let crate::Quantity::Flow { inflow, .. } = &limit.input.quantity
             {
                 p.mean += inflow.before(self.start()).unwrap_or(0.);
             }
@@ -453,34 +453,30 @@ pub(crate) fn object_histories<'a>(
     measured: &Measured,
 ) -> Option<Vec<&'a History>> {
     let s = &case.system;
-    let members = |part: Part| match part {
-        Part::Unit(g) => vec![g],
-        Part::Plant(p) => plant_units[p].clone(),
-        _ => vec![],
-    };
-    let flow = matches!(measured, Measured::Flow { .. });
-    let units = |part: Part| -> Vec<&'a History> {
-        members(part)
-            .into_iter()
-            .map(|g| {
-                let history = &s.units[g].history;
-                if flow { &history.flow } else { &history.power }
-            })
-            .collect()
-    };
-    let known: Vec<&History> = match measured {
-        Measured::Flow { through, arriving } if arriving.is_empty() => through
-            .iter()
-            .map(|&part| match part {
-                Part::Tunnel(_) => None,
-                Part::River(r) => Some(vec![&s.rivers[r].history]),
-                _ => Some(units(part)),
-            })
-            .collect::<Option<Vec<_>>>()?
-            .concat(),
-        Measured::Power(parts) => parts.iter().flat_map(|&p| units(p)).collect(),
+    let (parts, flow) = match measured {
+        Measured::Flow { through, arriving } if arriving.is_empty() => (through, true),
+        Measured::Power(parts) => (parts, false),
         _ => return None,
     };
+    let mut known = Vec::new();
+    for &part in parts {
+        let units: &[usize] = match part {
+            Part::Tunnel(_) => return None,
+            Part::River(r) => {
+                known.push(&s.rivers[r].history);
+                &[]
+            }
+            Part::Unit(ref g) => std::slice::from_ref(g),
+            Part::Plant(p) => &plant_units[p],
+        };
+        let history = |g: &usize| &s.units[*g].history;
+        known.extend(
+            units
+                .iter()
+                .map(history)
+                .map(|h| if flow { &h.flow } else { &h.power }),
+        );
+    }
     known.iter().all(|h| !h.is_empty()).then_some(known)
 }
 
@@ -499,7 +495,7 @@ fn assessments<'a>(
     let grid = &integrals.case.grid;
     let (start, end) = (integrals.start(), integrals.end());
     let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
-    let measure = limit.input.reading.measure;
+    let measure = limit.input.measure;
     let state = Integrals::is_state(limit);
     let mut found = Vec::new();
     let mut push = |window, term, rate| found.push(Assessed { window, term, rate });
@@ -704,7 +700,7 @@ impl LimitEquations {
     ) -> Result<(), Error> {
         let case = integrals.case;
         let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
-        let rate = limit.input.reading.measure == Measure::Rate;
+        let rate = limit.input.measure == Measure::Rate;
         let scale = match limit.measured {
             Measured::Storage(r) => {
                 let range = case.system.reservoirs[r].storage;
@@ -717,7 +713,7 @@ impl LimitEquations {
             let [a, b] = assessed.window;
             let Term { sum, possible } = assessed.term;
             // A price applies to m³, MWh or a change.
-            let amount = match (&limit.measured, limit.input.reading.measure) {
+            let amount = match (&limit.measured, limit.input.measure) {
                 (Measured::Flow { .. }, Measure::Value) => 3600. * (b - a),
                 (Measured::Power(_), Measure::Value) => b - a,
                 _ => 1.,
@@ -753,7 +749,7 @@ impl LimitEquations {
                 if imposed
                     && beyond
                     && price == 0.
-                    && limit.input.reading.measure == Measure::Value
+                    && limit.input.measure == Measure::Value
                     && limit.when.is_none()
                 {
                     return Err(invalid("no possible value meets the limit"));
@@ -1212,7 +1208,7 @@ fn record(integrals: &Integrals<'_>, limit: &ResolvedLimit) -> Result<Option<Vec
                 .collect()
         }
         // The given past must reach the new start, whether it is used or not.
-        _ if limit.input.reading.measure != Measure::Value || !limit.input.history.is_empty() => {
+        _ if limit.input.measure != Measure::Value || !limit.input.history.is_empty() => {
             vec![]
         }
         _ => return Ok(None),

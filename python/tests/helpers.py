@@ -57,18 +57,6 @@ class Rows[T]:
         raise NotImplementedError
 
 
-def interval_means(trace: op.Series, windows: op.Series) -> list[float]:
-    """The mean of a trace of values at moments, joined by straight lines, in each window."""
-    points = list(zip(trace.times, trace, strict=True))
-    means = []
-    for a, b in zip(windows.times, windows.ends, strict=True):
-        inside = [(t, v) for t, v in points if a <= t <= b]
-        pieces = pairwise(inside)
-        area = sum((t1 - t0).total_seconds() * (v0 + v1) / 2 for (t0, v0), (t1, v1) in pieces)
-        means.append(area / (b - a).total_seconds())
-    return means
-
-
 class Course:
     """The past in JSON, with constant values."""
 

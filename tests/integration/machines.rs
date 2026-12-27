@@ -204,7 +204,7 @@ fn plant_caps_apply_to_parallel_units_and_share_the_outlet_level() {
     assert!(result.plant_flow[0][0] <= 25. + 1e-6);
     assert!((result.unit_head[0][0] - result.unit_head[1][0]).abs() < 1e-8);
     // A limit on the mean permits more power at the start of the interval.
-    case.limits[1].reading.window = None;
+    case.limits[1].window = None;
     let mean = solve(&case);
     assert!((mean.plant_power[0][0] - 55.).abs() < 1e-4);
     assert!(mean.objective > result.objective);

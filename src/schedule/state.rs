@@ -419,32 +419,28 @@ impl PreparedProblem<'_> {
                 }
             }
         }
-        next.limits
-            .retain_mut(|limit| match &mut limit.reading.window {
-                Some(Window::At(assessed)) => *assessed > time,
-                Some(Window::Periods(times)) => {
-                    // A change compares a period with the one before it.
-                    let earlier = usize::from(
-                        limit.reading.measure == Measure::Change
-                            && matches!(
-                                limit.reading.quantity,
-                                Quantity::Flow { .. } | Quantity::Power(_)
-                            ),
-                    );
-                    let ended = times[1..].iter().take_while(|t| **t <= time).count();
-                    times.drain(..ended.saturating_sub(earlier).min(times.len() - 1));
-                    times.last().is_some_and(|end| *end > time)
-                }
-                _ => true,
-            });
+        next.limits.retain_mut(|limit| match &mut limit.window {
+            Some(Window::At(assessed)) => *assessed > time,
+            Some(Window::Periods(times)) => {
+                // A change compares a period with the one before it.
+                let earlier = usize::from(
+                    limit.measure == Measure::Change
+                        && matches!(limit.quantity, Quantity::Flow { .. } | Quantity::Power(_)),
+                );
+                let ended = times[1..].iter().take_while(|t| **t <= time).count();
+                times.drain(..ended.saturating_sub(earlier).min(times.len() - 1));
+                times.last().is_some_and(|end| *end > time)
+            }
+            _ => true,
+        });
         Ok(next)
     }
 }
 
 /// Whether the limit observes the range of this level across `time`.
 fn crosses(limit: &Limit, reservoir: &str, time: f64) -> bool {
-    limit.reading.measure == Measure::Range
-        && matches!(&limit.reading.quantity, Quantity::Level(name) if name == reservoir)
-        && matches!(&limit.reading.window, Some(Window::Periods(times))
+    limit.measure == Measure::Range
+        && matches!(&limit.quantity, Quantity::Level(name) if name == reservoir)
+        && matches!(&limit.window, Some(Window::Periods(times))
             if times.windows(2).any(|w| w[0] < time && time < w[1]))
 }

@@ -377,6 +377,7 @@ class Schedule[T: Time = datetime]:
         key = (seen.key, json.dumps(window))
         if key not in self._read:
             reading = {
+                "name": repr(seen),
                 "quantity": self._case.quantity(seen),
                 "measure": seen.measure,
                 "window": window,

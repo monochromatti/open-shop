@@ -6,15 +6,14 @@ mod dispatch;
 mod inflow;
 pub use inflow::InflowValues;
 mod observe;
-pub use observe::Observed;
 pub(crate) mod refinement;
 mod state;
 pub(crate) mod trajectory;
 
 use crate::{
-    BoundScope, BoundedSchedule, Controls, Error, ObjectiveBound, ObjectiveComponents,
-    PreparedProblem, Reading, RiverReleaseHistory, Schedule, ScheduleCase, SolveOptions,
-    TimeAccuracy, TimeIntegrationError,
+    BoundScope, BoundedSchedule, Controls, Error, Limit, LimitOutcome, ObjectiveBound,
+    ObjectiveComponents, PreparedProblem, RiverReleaseHistory, Schedule, ScheduleCase,
+    SolveOptions, TimeAccuracy, TimeIntegrationError,
 };
 use std::borrow::Cow;
 
@@ -154,25 +153,23 @@ impl<'a> SchedulingProblem<'a> {
         self.problem.objective_components(schedule)
     }
 
-    /// Measure quantities on a schedule of this case. Each value is what the
-    /// bounds of a limit with the same reading are compared with. Without a
-    /// window, storage and level are read at every step of the schedule; in
-    /// operating intervals or periods, at the beginning of each.
+    /// What limits without bounds report of a schedule of this case, in the
+    /// unit of their bounds, for any measure and window within the horizon.
     pub fn observe(
         &self,
         schedule: &Schedule,
-        readings: &[Reading],
-    ) -> Result<Vec<Observed>, Error> {
+        limits: &[Limit],
+    ) -> Result<Vec<LimitOutcome>, Error> {
         let case = self.case();
         if schedule.operating_grid != case.grid {
             return Err(Error::Input(
-                "the schedule has a different operating grid".into(),
+                "the schedule has another operating grid".into(),
             ));
         }
         schedule.time.validate_schedule(schedule)?;
-        let plant_units = &self.problem.data.topology.plant_units;
-        (readings.iter())
-            .map(|reading| observe::observe(case, plant_units, schedule, reading))
+        let units = &self.problem.data.topology.plant_units;
+        (limits.iter())
+            .map(|l| observe::observe(case, units, schedule, l))
             .collect()
     }
 

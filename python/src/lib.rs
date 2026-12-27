@@ -1,12 +1,12 @@
 //! Native kernel of the Python package.
 //!
 //! The Python layer states a case in the serialized form of
-//! [`openshop::ScheduleCase`] and reads schedules with [`openshop::Reading`]s.
+//! [`openshop::ScheduleCase`] and reads schedules with limits without bounds.
 //! It owns the expressions, calendar time and tables; this module owns the
 //! prepared problem and its schedule. Times are hours in the clock of the case.
 
 use openshop::{
-    Controls, Error, InflowValues, ObjectiveBound, Reading, Schedule, ScheduleCase,
+    Controls, Error, InflowValues, Limit, ObjectiveBound, Schedule, ScheduleCase,
     SchedulingProblem, SolveOptions, TimeAccuracy,
 };
 use pyo3::prelude::*;
@@ -78,17 +78,17 @@ struct Solution {
 
 #[pymethods]
 impl Solution {
-    /// Measures of readings of the core, given as JSON, on the schedule.
-    fn observe(&self, readings: &str) -> PyResult<Vec<Measured>> {
-        let readings: Vec<Reading> = serde_json::from_str(readings).map_err(malformed)?;
-        let observed = (self.problem.observe(&self.schedule, &readings)).map_err(raise)?;
-        let pairs = |o: openshop::Observed| {
-            (
-                o.windows.into_iter().map(|[a, b]| (a, b)).collect(),
-                o.values,
-            )
+    /// What limits without bounds, given as JSON, report of the schedule.
+    fn observe(&self, limits: &str) -> PyResult<Vec<Measured>> {
+        let limits: Vec<Limit> = serde_json::from_str(limits).map_err(malformed)?;
+        let outcomes = self
+            .problem
+            .observe(&self.schedule, &limits)
+            .map_err(raise)?;
+        let pairs = |o: openshop::LimitOutcome| {
+            (o.windows.iter().map(|w| (w[0], w[1])).collect(), o.values)
         };
-        Ok(observed.into_iter().map(pairs).collect())
+        Ok(outcomes.into_iter().map(pairs).collect())
     }
 
     /// Everything except trajectories, as JSON.
