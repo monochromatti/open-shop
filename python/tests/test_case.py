@@ -9,6 +9,8 @@ import openshop as op
 from examples import cascade, market
 from examples import reservoir as example
 
+from .helpers import interval_means
+
 valley, base = example.valley, example.base
 lake, g1, station, sea = valley.lake, valley.g1, valley.station, valley.sea
 
@@ -94,8 +96,8 @@ def test_a_tide_changes_the_head() -> None:
     schedule = base.expect({sea.level: tide}).solve(time_limit="5s")
     assert list(schedule[sea.level]) == tide
     head = schedule[lake.level - sea.level]
-    levels = zip(schedule[lake.level], tide, strict=True)
-    assert list(head) == pytest.approx([a - b for a, b in levels])
+    means = interval_means(schedule.trace(lake.level), head)
+    assert list(head) == pytest.approx([m - low for m, low in zip(means, tide, strict=True)])
     assert set(base.solve(time_limit="5s")[sea.level]) == {20.0}
 
 

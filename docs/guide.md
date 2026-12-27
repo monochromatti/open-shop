@@ -197,6 +197,38 @@ column axis of every row. `net_power(&case)` gives interval-average net power
 on the decision grid. `schedule.controls()?` extracts held commands, with
 average fixed-speed-pump discharge used only as a starting guess.
 
+## Read a schedule
+
+A `Reading` is the quantity, measure and window of a limit without its bounds, and a
+`Limit` holds one. `problem.observe(&schedule, &readings)?` measures each reading on
+a schedule of the problem's case. Each value is what the bounds of a limit with the
+same reading are compared with, in the unit of the limit:
+
+```rust,ignore
+use openshop::{Measure, Quantity, Reading, Window};
+
+let power = Reading::new(Quantity::Power(vec!["Station".into()]))
+    .window(Window::Periods(vec![0., 12., 24.]));
+let ramp = Reading::new(Quantity::Storage("Lake".into())).measure(Measure::Rate);
+let [power, ramp] = problem.observe(&schedule, &[power, ramp])?.try_into().unwrap();
+// power.windows == [[0., 12.], [12., 24.]]; power.values are mean MW.
+```
+
+| Quantity | Value in a window |
+| --- | --- |
+| Flow, power | mean, m³/s or MW |
+| Storage, level, opening, running, open gates | at the beginning |
+| Head | mean level difference, as head limits compare it |
+
+A change is the end less the beginning for a state, and for a mean the mean less
+that of the window before; a rate is the change per hour, between interval middles
+for a mean. The first change of a flow or power counts where the histories of its
+objects give the interval before the start. A range is the greatest less the least
+value. `Window::Always`, and storage or level without a window, give the course on
+the schedule's own steps: values at moments for storage and level, held values for
+the rest. Unlike limits, readings accept any measure that has a meaning, such as
+the storage in each interval, a rolling mean of one unit, or the level of a boundary.
+
 Pressure-connected reservoirs, junctions, tunnels, level-difference channels
 and fixed-speed pumps share a partition. Held adjustable discharges do not
 couple instantaneous pressure equations. River feedback cycles share a

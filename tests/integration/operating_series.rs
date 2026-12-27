@@ -288,7 +288,7 @@ fn a_value_prescribed_while_running_does_not_start_the_unit() {
         );
         let result = solve(&c);
         assert_eq!(result.commitment[0], [false, true]);
-        let value = match c.limits[0].quantity {
+        let value = match c.limits[0].reading.quantity {
             Quantity::Power(_) => &result.unit_power,
             _ => &result.unit_flow,
         };

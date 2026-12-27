@@ -258,12 +258,10 @@ fn limits_nothing(side: &Option<LimitValue>) -> bool {
         .is_none_or(|side| matches!(side.value, Series::Constant(value) if value.is_infinite()))
 }
 
-/// Bounds on a measure of a quantity in windows of time. A limit without
-/// bounds only reports what it observes.
+/// A quantity, the measure taken of it, and the windows it is taken in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Limit {
-    pub name: String,
+pub struct Reading {
     pub quantity: Quantity,
     #[serde(default)]
     pub measure: Measure,
@@ -271,34 +269,142 @@ pub struct Limit {
     /// moment and any other quantity in each operating interval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<Window>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+}
+
+impl Reading {
+    pub fn new(quantity: Quantity) -> Self {
+        Self {
+            quantity,
+            measure: Measure::Value,
+            window: None,
+        }
+    }
+    pub fn measure(mut self, measure: Measure) -> Self {
+        self.measure = measure;
+        self
+    }
+    pub fn window(mut self, window: Window) -> Self {
+        self.window = Some(window);
+        self
+    }
+    /// The window that applies.
+    pub(crate) fn observed(&self) -> &Window {
+        self.window
+            .as_ref()
+            .unwrap_or(match (&self.quantity, self.measure) {
+                (
+                    Quantity::Storage(_) | Quantity::Level(_) | Quantity::Opening(_),
+                    Measure::Value,
+                ) => &Window::Always,
+                _ => &Window::Intervals,
+            })
+    }
+}
+
+/// Bounds on a reading. A limit without bounds only reports what it observes.
+/// JSON states the fields of the reading beside the others.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "LimitInput", into = "LimitInput")]
+pub struct Limit {
+    pub name: String,
+    pub reading: Reading,
     pub when: Option<When>,
+    pub min: Option<LimitValue>,
+    pub max: Option<LimitValue>,
+    /// Flow before the start, m³/s, for windows that begin earlier. It is
+    /// needed for tunnels and arrivals. Units, plants and rivers have histories
+    /// of their own, which count if this one is empty.
+    pub history: History,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitInput {
+    name: String,
+    quantity: Quantity,
+    #[serde(default)]
+    measure: Measure,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window: Option<Window>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    when: Option<When>,
     #[serde(
         default,
         deserialize_with = "minimum",
         skip_serializing_if = "limits_nothing"
     )]
-    pub min: Option<LimitValue>,
+    min: Option<LimitValue>,
     #[serde(
         default,
         deserialize_with = "maximum",
         skip_serializing_if = "limits_nothing"
     )]
-    pub max: Option<LimitValue>,
-    /// Flow before the start, m³/s, for windows that begin earlier. It is
-    /// needed for tunnels and arrivals. Units, plants and rivers have histories
-    /// of their own, which count if this one is empty.
+    max: Option<LimitValue>,
     #[serde(default, skip_serializing_if = "History::is_empty")]
-    pub history: History,
+    history: History,
+}
+
+impl From<LimitInput> for Limit {
+    fn from(l: LimitInput) -> Self {
+        let LimitInput {
+            name,
+            quantity,
+            measure,
+            window,
+            when,
+            min,
+            max,
+            history,
+        } = l;
+        let reading = Reading {
+            quantity,
+            measure,
+            window,
+        };
+        Self {
+            name,
+            reading,
+            when,
+            min,
+            max,
+            history,
+        }
+    }
+}
+
+impl From<Limit> for LimitInput {
+    fn from(l: Limit) -> Self {
+        let Limit {
+            name,
+            reading,
+            when,
+            min,
+            max,
+            history,
+        } = l;
+        let Reading {
+            quantity,
+            measure,
+            window,
+        } = reading;
+        Self {
+            name,
+            quantity,
+            measure,
+            window,
+            when,
+            min,
+            max,
+            history,
+        }
+    }
 }
 
 impl Limit {
     pub fn new(name: impl Into<String>, quantity: Quantity) -> Self {
         Self {
             name: name.into(),
-            quantity,
-            measure: Measure::Value,
-            window: None,
+            reading: Reading::new(quantity),
             when: None,
             min: None,
             max: None,
@@ -319,11 +425,11 @@ impl Limit {
         self.min(value.clone()).max(value)
     }
     pub fn measure(mut self, measure: Measure) -> Self {
-        self.measure = measure;
+        self.reading.measure = measure;
         self
     }
     pub fn window(mut self, window: Window) -> Self {
-        self.window = Some(window);
+        self.reading.window = Some(window);
         self
     }
     /// Assess one period, in hours.
@@ -347,15 +453,7 @@ impl Limit {
 
     /// The window that applies.
     pub(crate) fn observed(&self) -> &Window {
-        self.window
-            .as_ref()
-            .unwrap_or(match (&self.quantity, self.measure) {
-                (
-                    Quantity::Storage(_) | Quantity::Level(_) | Quantity::Opening(_),
-                    Measure::Value,
-                ) => &Window::Always,
-                _ => &Window::Intervals,
-            })
+        self.reading.observed()
     }
     pub(crate) fn sides(&self) -> [Option<&LimitValue>; 2] {
         [self.min.as_ref(), self.max.as_ref()]
@@ -369,7 +467,7 @@ impl Limit {
     }
     /// Names of the units and plants whose operation the limit observes.
     pub(crate) fn names(&self) -> Vec<&str> {
-        let list: &[String] = match &self.quantity {
+        let list: &[String] = match &self.reading.quantity {
             Quantity::Flow { through, .. } => through,
             Quantity::Power(names) => names,
             Quantity::Running(name) => std::slice::from_ref(name),
@@ -481,7 +579,9 @@ impl<'a> Narrowing<'a> {
             limits
                 .iter()
                 .filter(|l| {
-                    l.place == Place::Narrowing && l.input.measure == measure && select(&l.measured)
+                    l.place == Place::Narrowing
+                        && l.input.reading.measure == measure
+                        && select(&l.measured)
                 })
                 .collect(),
         )
@@ -643,7 +743,8 @@ fn distinct<T: std::hash::Hash + Eq + Copy>(
         .collect()
 }
 
-fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, String> {
+/// The objects of a quantity, by index.
+pub(crate) fn measured(case: &ScheduleCase, quantity: &Quantity) -> Result<Measured, String> {
     let s = &case.system;
     let reservoir = |name: &str| {
         position(s.reservoirs.iter().map(|x| &x.name), name)
@@ -656,7 +757,7 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
                 .ok_or_else(|| format!("no reservoir or boundary is named {name}"))
         })
     };
-    let measured = match &limit.quantity {
+    Ok(match quantity {
         Quantity::Flow {
             through,
             arriving,
@@ -706,7 +807,11 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
             Part::Tunnel(_) => return Err("a tunnel is neither started nor stopped".into()),
             p => Measured::Running(p),
         },
-    };
+    })
+}
+
+fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, String> {
+    let measured = measured(case, &limit.reading.quantity)?;
     let when = match &limit.when {
         None => None,
         Some(When::Running(name)) => match part(case, name)? {
@@ -761,7 +866,7 @@ fn validate_values(case: &ScheduleCase, limit: &Limit) -> Result<(), String> {
             return Err("an allowance needs a price".into());
         }
     }
-    if let Quantity::Flow { inflow, .. } = &limit.quantity {
+    if let Quantity::Flow { inflow, .. } = &limit.reading.quantity {
         check(inflow)?;
     }
     if let (Some(min), Some(max)) = (&limit.min, &limit.max) {
@@ -775,7 +880,7 @@ fn validate_values(case: &ScheduleCase, limit: &Limit) -> Result<(), String> {
             }
         }
     }
-    if limit.measure == Measure::Rate
+    if limit.reading.measure == Measure::Rate
         && (limit
             .min
             .iter()
@@ -789,7 +894,7 @@ fn validate_values(case: &ScheduleCase, limit: &Limit) -> Result<(), String> {
     {
         return Err("rates must permit an unchanged value".into());
     }
-    if limit.measure == Measure::Range
+    if limit.reading.measure == Measure::Range
         && limit
             .max
             .iter()
@@ -798,7 +903,22 @@ fn validate_values(case: &ScheduleCase, limit: &Limit) -> Result<(), String> {
     {
         return Err("a range is never negative".into());
     }
-    match &limit.window {
+    validate_window(case, &limit.reading)?;
+    if !limit.history.is_empty() {
+        if !matches!(limit.reading.quantity, Quantity::Flow { .. }) {
+            return Err("only a flow has a history here".into());
+        }
+        limit
+            .history
+            .validate("history", case.grid[0])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Check the window of a reading.
+pub(crate) fn validate_window(case: &ScheduleCase, reading: &Reading) -> Result<(), String> {
+    match &reading.window {
         Some(Window::Periods(times)) => {
             if times.len() < 2
                 || !times
@@ -808,8 +928,8 @@ fn validate_values(case: &ScheduleCase, limit: &Limit) -> Result<(), String> {
                 return Err("periods need at least two ordered times".into());
             }
             // A change of storage or level lies between the ends of one period.
-            let means = matches!(limit.quantity, Quantity::Flow { .. } | Quantity::Power(_));
-            if limit.measure == Measure::Change && means && times.len() < 3 {
+            let means = matches!(reading.quantity, Quantity::Flow { .. } | Quantity::Power(_));
+            if reading.measure == Measure::Change && means && times.len() < 3 {
                 return Err("a change of the mean needs two periods".into());
             }
         }
@@ -823,15 +943,6 @@ fn validate_values(case: &ScheduleCase, limit: &Limit) -> Result<(), String> {
             return Err("the time lies after the horizon".into());
         }
         _ => {}
-    }
-    if !limit.history.is_empty() {
-        if !matches!(limit.quantity, Quantity::Flow { .. }) {
-            return Err("only a flow has a history here".into());
-        }
-        limit
-            .history
-            .validate("history", case.grid[0])
-            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -856,7 +967,7 @@ fn place(
         Measured::Power(parts) => &parts[..],
         _ => &[],
     };
-    let added = matches!(&limit.quantity, Quantity::Flow { inflow, .. }
+    let added = matches!(&limit.reading.quantity, Quantity::Flow { inflow, .. }
         if inflow.values().iter().any(|q| *q > 0.));
     if let [part @ (Part::Unit(_) | Part::Plant(_))] = *single
         && !priced
@@ -873,7 +984,7 @@ fn place(
                 .filter(|(_, u)| matches!(part, Part::Plant(p) if u.plant == s.plants[p].name))
                 .all(|(g, _)| !constant_speed(g)),
         } && matches!(measured, Measured::Flow { .. });
-        let direct = match (limit.measure, window) {
+        let direct = match (limit.reading.measure, window) {
             // The rate of an object starts from its own history.
             (Rate, Intervals) => when.is_none() && limit.history.is_empty(),
             (Value, Always) => true,
@@ -887,7 +998,7 @@ fn place(
     let unsupported = |message: &str| Err(message.to_string());
     match measured {
         Measured::Head(..) => {
-            if priced || limit.measure != Value || !matches!(window, Intervals) {
+            if priced || limit.reading.measure != Value || !matches!(window, Intervals) {
                 return unsupported(
                     "a head difference has a value in each interval, without a price",
                 );
@@ -896,7 +1007,7 @@ fn place(
         }
         Measured::Level(n)
             if *n >= s.reservoirs.len()
-                && (priced || limit.measure != Value || *window != Always) =>
+                && (priced || limit.reading.measure != Value || *window != Always) =>
         {
             return unsupported(
                 "the head at a junction is limited at every moment, without a price",
@@ -908,7 +1019,7 @@ fn place(
         Measured::Opening(_) | Measured::Running(_) | Measured::OpenGates(_) => {
             if priced
                 || when.is_some()
-                || limit.measure != Value
+                || limit.reading.measure != Value
                 || !matches!(window, Always | Intervals)
             {
                 return unsupported(
@@ -925,12 +1036,14 @@ fn place(
     if when.is_some() && !matches!(window, Intervals) {
         return unsupported("a limit that depends on operation is assessed in operating intervals");
     }
-    if priced && (matches!(window, Always | Rolling(_)) || matches!(limit.measure, Rate | Range)) {
+    if priced
+        && (matches!(window, Always | Rolling(_)) || matches!(limit.reading.measure, Rate | Range))
+    {
         return unsupported(
             "a price needs a value or change in intervals, in periods or at a time",
         );
     }
-    match (measured, limit.measure, window) {
+    match (measured, limit.reading.measure, window) {
         (Measured::Storage(_) | Measured::Level(_), Value, Always) => {
             if when.is_some() {
                 return unsupported("a limit at every moment cannot depend on operation");
@@ -987,7 +1100,7 @@ pub(crate) fn possible(case: &ScheduleCase, limit: &ResolvedLimit) -> Bounds {
     let zero = Bounds::new(0., 0.);
     match &limit.measured {
         Measured::Flow { through, arriving } => {
-            let inflow = match &limit.input.quantity {
+            let inflow = match &limit.input.reading.quantity {
                 Quantity::Flow { inflow, .. } => inflow.values(),
                 _ => &[],
             };

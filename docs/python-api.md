@@ -207,8 +207,10 @@ that functions make have types such as `op.PriceableLimit`, which has `or_pay`.
 
 `schedule[...]` and `schedule.trace(...)` give a `Series`: a sequence of numbers
 that also has `times` and `ends`. `select` gives a `Table`, a `dict` of columns.
-Storage and level are read at the beginning of each interval, and at the end as
-`schedule[lake.level.at(schedule.end)]`. Cases, schedules and tables show themselves in a
+The core reads them as its limits do. Storage and level are read at the beginning of
+each interval, and at the end as `schedule[lake.level.at(schedule.end)]`; a head is its
+mean in each interval. The first rate or change of a flow or power counts where the case
+knows the interval before the start. Cases, schedules and tables show themselves in a
 notebook.
 
 `solve` returns a verified schedule or raises an error. A simulation may break limits, and

@@ -518,7 +518,7 @@ fn refining_decisions_preserves_existing_arrival_windows() {
     let refined = c.with_grid(grid.clone()).unwrap();
     assert_eq!(refined.prices, c.prices);
     assert_eq!(
-        refined.limits[0].window,
+        refined.limits[0].reading.window,
         Some(Window::Periods(c.grid.clone()))
     );
     let controls = exact.controls().unwrap().on_grid(&c.grid, &grid).unwrap();

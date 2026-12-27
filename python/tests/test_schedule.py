@@ -11,6 +11,8 @@ from examples import cascade, market
 from examples import reservoir as example
 from examples.cascade import c
 
+from .helpers import interval_means
+
 valley, base = example.valley, example.base
 lake, g1, station, sea = valley.lake, valley.g1, valley.station, valley.sea
 spot = valley.price
@@ -41,7 +43,8 @@ def test_expressions_read_what_they_limit(schedule: op.Schedule) -> None:
     end = schedule[lake.storage.at(schedule.end)][0]
     assert end == pytest.approx(3e6 + 3600 * (6.0 * 24 - sum(schedule[station.flow])), abs=1.0)
     head = schedule[lake.level - sea.level]
-    assert list(head) == pytest.approx([level - 20 for level in schedule[lake.level]])
+    means = interval_means(schedule.trace(lake.level), head)
+    assert list(head) == pytest.approx([level - 20 for level in means])
 
 
 def test_a_trace_has_its_own_times(schedule: op.Schedule) -> None:
@@ -205,7 +208,8 @@ def test_rates_are_per_hour_whatever_the_steps() -> None:
         )
         .simulate({g1.flow: flows})
     )
-    assert list(result[station.flow.rate()]) == pytest.approx(rates)
+    # The flow before the start is known, so the first change counts.
+    assert list(result[station.flow.rate()]) == pytest.approx([0.0, *rates])
     ramp = result.limits["ramp"]
     assert list(ramp.values) == pytest.approx([0.0, *rates])
     assert list(ramp.deviations) == pytest.approx([0.0, *(max(0.0, r - 3) for r in rates)])

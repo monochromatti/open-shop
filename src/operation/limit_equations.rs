@@ -37,9 +37,10 @@ pub struct LimitOutcome {
     pub name: String,
     /// Beginning and end of each window, hours.
     pub windows: Vec<[f64; 2]>,
-    /// Measure of the quantity in each window.
+    /// Measure of the quantity in each window, per hour for a rate.
     pub values: Vec<f64>,
-    /// Distance outside the limit, negative below the minimum.
+    /// Distance outside the limit, negative below the minimum, in the unit of
+    /// the values.
     pub deviations: Vec<f64>,
     /// Cost of the deviations, already subtracted from the objective.
     pub cost: f64,
@@ -115,6 +116,8 @@ impl Term {
 struct Observation {
     limit: usize,
     window: [f64; 2],
+    /// Hours over which a rate accumulates the change `sum`, otherwise 1.
+    hours: f64,
     sum: Sum,
     /// Minimum and maximum.
     sides: [Option<Side>; 2],
@@ -248,34 +251,10 @@ impl<'a> Integrals<'a> {
 
     /// Past courses whose sum is the past of the quantity, if they are known.
     fn past(&self, limit: &'a ResolvedLimit) -> Option<Vec<&'a History>> {
-        let s = &self.case.system;
         if !limit.input.history.is_empty() {
             return Some(vec![&limit.input.history]);
         }
-        let units = |part: Part| -> Vec<&'a History> {
-            let flow = matches!(limit.measured, Measured::Flow { .. });
-            self.members(part)
-                .into_iter()
-                .map(|g| {
-                    let history = &self.case.system.units[g].history;
-                    if flow { &history.flow } else { &history.power }
-                })
-                .collect()
-        };
-        let known: Vec<&History> = match &limit.measured {
-            Measured::Flow { through, arriving } if arriving.is_empty() => through
-                .iter()
-                .map(|&part| match part {
-                    Part::Tunnel(_) => None,
-                    Part::River(r) => Some(vec![&s.rivers[r].history]),
-                    _ => Some(units(part)),
-                })
-                .collect::<Option<Vec<_>>>()?
-                .concat(),
-            Measured::Power(parts) => parts.iter().flat_map(|&p| units(p)).collect(),
-            _ => return None,
-        };
-        known.iter().all(|h| !h.is_empty()).then_some(known)
+        object_histories(self.case, &self.topology.plant_units, &limit.measured)
     }
 
     /// Mean flow or power from `a` to `b`. The past is known, and the rest of
@@ -355,7 +334,7 @@ impl<'a> Integrals<'a> {
                 past += history.integral(a, b.min(start))?;
             }
         }
-        if let crate::Quantity::Flow { inflow, .. } = &limit.input.quantity {
+        if let crate::Quantity::Flow { inflow, .. } = &limit.input.reading.quantity {
             let added = |a: f64, b: f64| {
                 if b <= a {
                     return Ok(0.);
@@ -428,7 +407,7 @@ impl<'a> Integrals<'a> {
         let previous = previous_sum(past.into_iter(), self.case.previous_hours())?;
         Ok(previous.map(|mut p| {
             if limit.input.history.is_empty()
-                && let crate::Quantity::Flow { inflow, .. } = &limit.input.quantity
+                && let crate::Quantity::Flow { inflow, .. } = &limit.input.reading.quantity
             {
                 p.mean += inflow.before(self.start()).unwrap_or(0.);
             }
@@ -466,6 +445,45 @@ impl<'a> Integrals<'a> {
     }
 }
 
+/// Histories of the objects whose flow or power is the quantity, if all of
+/// them are known. Tunnels and arrivals have none.
+pub(crate) fn object_histories<'a>(
+    case: &'a ScheduleCase,
+    plant_units: &[Vec<usize>],
+    measured: &Measured,
+) -> Option<Vec<&'a History>> {
+    let s = &case.system;
+    let members = |part: Part| match part {
+        Part::Unit(g) => vec![g],
+        Part::Plant(p) => plant_units[p].clone(),
+        _ => vec![],
+    };
+    let flow = matches!(measured, Measured::Flow { .. });
+    let units = |part: Part| -> Vec<&'a History> {
+        members(part)
+            .into_iter()
+            .map(|g| {
+                let history = &s.units[g].history;
+                if flow { &history.flow } else { &history.power }
+            })
+            .collect()
+    };
+    let known: Vec<&History> = match measured {
+        Measured::Flow { through, arriving } if arriving.is_empty() => through
+            .iter()
+            .map(|&part| match part {
+                Part::Tunnel(_) => None,
+                Part::River(r) => Some(vec![&s.rivers[r].history]),
+                _ => Some(units(part)),
+            })
+            .collect::<Option<Vec<_>>>()?
+            .concat(),
+        Measured::Power(parts) => parts.iter().flat_map(|&p| units(p)).collect(),
+        _ => return None,
+    };
+    known.iter().all(|h| !h.is_empty()).then_some(known)
+}
+
 /// A window with its measure, and the times over which rates accumulate.
 struct Assessed {
     window: [f64; 2],
@@ -481,7 +499,7 @@ fn assessments<'a>(
     let grid = &integrals.case.grid;
     let (start, end) = (integrals.start(), integrals.end());
     let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
-    let measure = limit.input.measure;
+    let measure = limit.input.reading.measure;
     let state = Integrals::is_state(limit);
     let mut found = Vec::new();
     let mut push = |window, term, rate| found.push(Assessed { window, term, rate });
@@ -686,7 +704,7 @@ impl LimitEquations {
     ) -> Result<(), Error> {
         let case = integrals.case;
         let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
-        let rate = limit.input.measure == Measure::Rate;
+        let rate = limit.input.reading.measure == Measure::Rate;
         let scale = match limit.measured {
             Measured::Storage(r) => {
                 let range = case.system.reservoirs[r].storage;
@@ -699,7 +717,7 @@ impl LimitEquations {
             let [a, b] = assessed.window;
             let Term { sum, possible } = assessed.term;
             // A price applies to m³, MWh or a change.
-            let amount = match (&limit.measured, limit.input.measure) {
+            let amount = match (&limit.measured, limit.input.reading.measure) {
                 (Measured::Flow { .. }, Measure::Value) => 3600. * (b - a),
                 (Measured::Power(_), Measure::Value) => b - a,
                 _ => 1.,
@@ -735,7 +753,7 @@ impl LimitEquations {
                 if imposed
                     && beyond
                     && price == 0.
-                    && limit.input.measure == Measure::Value
+                    && limit.input.reading.measure == Measure::Value
                     && limit.when.is_none()
                 {
                     return Err(invalid("no possible value meets the limit"));
@@ -761,9 +779,14 @@ impl LimitEquations {
                 )),
                 _ => None,
             };
+            let hours = match assessed.rate.filter(|_| rate) {
+                Some([from, to]) => to - from,
+                None => 1.,
+            };
             self.observations.push(Observation {
                 limit: index,
                 window: assessed.window,
+                hours,
                 sum,
                 sides,
                 when,
@@ -1026,8 +1049,10 @@ impl LimitEquations {
                 excess = f64::INFINITY;
             }
             outcome.windows.push(o.window);
-            outcome.values.push(value);
-            outcome.deviations.push(distances[1] - distances[0]);
+            outcome.values.push(value / o.hours);
+            outcome
+                .deviations
+                .push((distances[1] - distances[0]) / o.hours);
         }
         (outcomes, excess)
     }
@@ -1052,6 +1077,7 @@ impl LimitEquations {
                 .get(o.limit)
                 .filter(|r| r.windows.get(k) == Some(&o.window))
                 .and_then(|r| r.values.get(k))
+                .map(|v| v * o.hours)
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| {
                     Error::Input(format!(
@@ -1060,7 +1086,7 @@ impl LimitEquations {
                     ))
                 })?;
             let on = o.applies(commitment, plant_units);
-            let distances = o.distances(*value, on);
+            let distances = o.distances(value, on);
             cost += (o.sides.iter().zip(distances))
                 .map(|(side, distance)| side.map_or(0., |s| s.cost * distance))
                 .sum::<f64>();
@@ -1186,7 +1212,9 @@ fn record(integrals: &Integrals<'_>, limit: &ResolvedLimit) -> Result<Option<Vec
                 .collect()
         }
         // The given past must reach the new start, whether it is used or not.
-        _ if limit.input.measure != Measure::Value || !limit.input.history.is_empty() => vec![],
+        _ if limit.input.reading.measure != Measure::Value || !limit.input.history.is_empty() => {
+            vec![]
+        }
         _ => return Ok(None),
     };
     if derived && limit.input.history.is_empty() {

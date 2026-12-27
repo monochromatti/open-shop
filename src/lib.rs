@@ -38,7 +38,7 @@ pub use operation::Switching;
 pub use operation::gate_interlocks::ClosureWait;
 pub use operation::history::{History, UnitHistory};
 pub use operation::limit_equations::LimitOutcome;
-pub use operation::limits::{Limit, LimitValue, Measure, Quantity, When, Window};
+pub use operation::limits::{Limit, LimitValue, Measure, Quantity, Reading, When, Window};
 pub use operation::series::Series;
 pub use optimization::bound::{BoundScope, BoundedSchedule, ObjectiveBound};
 pub use optimization::nlp::SolverStatus;
@@ -49,7 +49,8 @@ pub use river::wave::RiverWave;
 pub use schedule::refinement::{TimeAccuracy, TimeIntegrationError};
 pub use schedule::solution::{Controls, HeadGuess, Schedule, Validation};
 pub use schedule::{
-    BoundedReport, InflowValues, SchedulingProblem, SearchEvent, SearchStep, SolveReport, Trial,
+    BoundedReport, InflowValues, Observed, SchedulingProblem, SearchEvent, SearchStep, SolveReport,
+    Trial,
 };
 
 use serde::{Deserialize, Serialize};

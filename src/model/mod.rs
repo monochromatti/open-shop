@@ -666,14 +666,14 @@ impl ScheduleCase {
         // Mean arrivals keep the windows that they were assessed in.
         for limit in &mut case.limits {
             let arrives = matches!(
-                &limit.quantity,
+                &limit.reading.quantity,
                 crate::Quantity::Flow { arriving, .. } if !arriving.is_empty()
             );
             if arrives
-                && limit.measure == crate::Measure::Value
+                && limit.reading.measure == crate::Measure::Value
                 && *limit.observed() == crate::Window::Intervals
             {
-                limit.window = Some(crate::Window::Periods(self.grid.clone()));
+                limit.reading.window = Some(crate::Window::Periods(self.grid.clone()));
             }
         }
         case.previous_interval_hours = Some(self.previous_hours());

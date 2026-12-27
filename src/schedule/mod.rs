@@ -5,14 +5,16 @@ pub use bounded::BoundedReport;
 mod dispatch;
 mod inflow;
 pub use inflow::InflowValues;
+mod observe;
+pub use observe::Observed;
 pub(crate) mod refinement;
 mod state;
 pub(crate) mod trajectory;
 
 use crate::{
     BoundScope, BoundedSchedule, Controls, Error, ObjectiveBound, ObjectiveComponents,
-    PreparedProblem, RiverReleaseHistory, Schedule, ScheduleCase, SolveOptions, TimeAccuracy,
-    TimeIntegrationError,
+    PreparedProblem, Reading, RiverReleaseHistory, Schedule, ScheduleCase, SolveOptions,
+    TimeAccuracy, TimeIntegrationError,
 };
 use std::borrow::Cow;
 
@@ -150,6 +152,28 @@ impl<'a> SchedulingProblem<'a> {
     /// Compute the economic components of the schedule in the input currency.
     pub fn objective_components(&self, schedule: &Schedule) -> Result<ObjectiveComponents, Error> {
         self.problem.objective_components(schedule)
+    }
+
+    /// Measure quantities on a schedule of this case. Each value is what the
+    /// bounds of a limit with the same reading are compared with. Without a
+    /// window, storage and level are read at every step of the schedule; in
+    /// operating intervals or periods, at the beginning of each.
+    pub fn observe(
+        &self,
+        schedule: &Schedule,
+        readings: &[Reading],
+    ) -> Result<Vec<Observed>, Error> {
+        let case = self.case();
+        if schedule.operating_grid != case.grid {
+            return Err(Error::Input(
+                "the schedule has a different operating grid".into(),
+            ));
+        }
+        schedule.time.validate_schedule(schedule)?;
+        let plant_units = &self.problem.data.topology.plant_units;
+        (readings.iter())
+            .map(|reading| observe::observe(case, plant_units, schedule, reading))
+            .collect()
     }
 
     /// Include the supplied and reconstructed releases of a directed reach.
