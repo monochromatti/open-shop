@@ -324,11 +324,11 @@ class Schedule[T: Time = datetime]:
     def __getitem__(self, quantity: Readable) -> Series[T]:
         """One value for each window of the expression, or each interval of the case.
 
-        Flow, power and expected values are means over the interval, and storage, level and head
-        the values at its beginning. The value at the end is
-        `schedule[lake.level.at(schedule.end)]`. A change from before the start is left
-        out. Of a calendar period that is only partly in the schedule, that part counts,
-        unless it has `partial="drop"`.
+        Flow, power, head and expected values are means over the interval, and storage and
+        level the values at its beginning. The value at the end is
+        `schedule[lake.level.at(schedule.end)]`. A change from before the start counts where
+        the case knows it. Of a calendar period that is only partly in the schedule, that part
+        counts, unless it has `partial="drop"`.
         """
         return self._series(*self._observe(quantity))
 

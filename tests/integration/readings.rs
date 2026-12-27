@@ -87,6 +87,18 @@ fn a_course_is_read_on_the_steps_of_the_schedule() {
         .fold(f64::NEG_INFINITY, f64::max);
     let lowest = level.values.iter().copied().fold(f64::INFINITY, f64::min);
     assert!((range.values[0] - (highest - lowest)).abs() < 1e-9);
+    // A held state changes from one interval to the next, and not within one.
+    let running = read(Quantity::Running("A".into()));
+    let change = running.clone().measure(Measure::Change);
+    let still = running.clone().measure(Measure::Range);
+    let [running, change, still] = problem
+        .observe(&schedule, &[running, change, still])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(change.windows, running.windows[1..]);
+    let steps = running.values.windows(2).map(|v| v[1] - v[0]);
+    assert!(steps.eq(change.values) && still.values.iter().all(|v| *v == 0.));
     for limit in [
         read(Storage("Forebay".into())).between(0., 4.),
         read(Storage("Pond".into())),

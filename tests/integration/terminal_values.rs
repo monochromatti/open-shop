@@ -207,8 +207,7 @@ fn neighboring_prices_can_bind_at_different_storage_breakpoints() {
     let result = problem
         .solve_with_gap(&SolveOptions::default(), 1e-4)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-4);
     assert!((result.schedule.unit_flow[0][0] - 5.).abs() < 1e-4);
     assert_eq!(result.schedule.terminal_income[0].binding.len(), 2);
     let result = problem.solve(&SolveOptions::default()).unwrap().schedule;

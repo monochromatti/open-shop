@@ -913,8 +913,10 @@ fn flow_over_a_crest_is_bounded_by_its_passage() {
         let mut c = case(passage, lake("A", 100., 0.), lake("B", 20., 0.01), 60);
         c.system.tunnels[0].capacity = 20.;
         let mut problem = SchedulingProblem::new(&c).unwrap();
-        let result = problem.solve_with_gap(&options, 0.01);
-        assert!(result.is_ok(), "{:?}", result.err());
+        problem
+            .solve_with_gap(&options, 0.01)
+            .unwrap()
+            .reached(0.01);
     }
 }
 
@@ -932,7 +934,7 @@ fn the_bound_of_a_gated_passage_closes_to_a_hundredth_of_a_percent() {
     c.system.tunnels[0].gate = Some(Gate::positions(vec![0., 1.]));
     let mut problem = SchedulingProblem::new(&c).unwrap();
     let solution = problem.solve_with_gap(&SolveOptions::default(), 1e-4);
-    let solution = solution.unwrap().verified.unwrap();
+    let solution = solution.unwrap().reached(1e-4);
     assert_eq!(solution.schedule.tunnel_opening[0], [1., 1.]);
 }
 

@@ -30,14 +30,17 @@ impl Course {
     fn pointwise(&self) -> bool {
         self.edges.len() == self.values.len()
     }
-    fn at(&self, t: f64) -> f64 {
+    /// The value at `t`, held from `t` on, or held until `t` if `before`.
+    fn at(&self, t: f64, before: bool) -> f64 {
         let (e, v) = (&self.edges, &self.values);
-        let k = e.partition_point(|&x| x <= t).clamp(1, e.len() - 1) - 1;
+        let k = e.partition_point(|&x| x < t || (!before && x == t));
+        let k = k.clamp(1, e.len() - 1) - 1;
         if !self.pointwise() {
             return v[k];
         }
+        // Exact at both ends of a step.
         let share = ((t - e[k]) / (e[k + 1] - e[k])).clamp(0., 1.);
-        v[k] + share * (v[k + 1] - v[k])
+        (1. - share) * v[k] + share * v[k + 1]
     }
     /// `∫ₐᵇ x dt`, exact for held steps and straight lines.
     fn integral(&self, a: f64, b: f64) -> f64 {
@@ -45,7 +48,9 @@ impl Course {
         steps
             .map(|(w, k)| match (w[0].max(a), w[1].min(b)) {
                 (from, to) if to <= from => 0.,
-                (from, to) if self.pointwise() => (to - from) * (self.at(from) + self.at(to)) / 2.,
+                (from, to) if self.pointwise() => {
+                    (to - from) * (self.at(from, false) + self.at(to, false)) / 2.
+                }
                 (from, to) => (to - from) * self.values[k],
             })
             .sum()
@@ -56,13 +61,13 @@ impl Course {
 struct Sum(Vec<(f64, Course)>);
 
 impl Sum {
-    fn at(&self, t: f64) -> f64 {
-        self.0.iter().map(|(f, c)| f * c.at(t)).sum()
+    fn at(&self, t: f64, before: bool) -> f64 {
+        self.0.iter().map(|(f, c)| f * c.at(t, before)).sum()
     }
     fn mean(&self, a: f64, b: f64) -> f64 {
         let integral: f64 = self.0.iter().map(|(f, c)| f * c.integral(a, b)).sum();
         if a == b {
-            self.at(a)
+            self.at(a, false)
         } else {
             integral / (b - a)
         }
@@ -76,12 +81,22 @@ impl Sum {
     fn pointwise(&self) -> bool {
         self.0.iter().any(|(_, c)| c.pointwise())
     }
-    /// Greatest less least value at `a`, at the edges within and at `b`.
+    /// Greatest less least value on `[a, b]`: from `a`, on both sides of the
+    /// edges within, and until `b`. NaN if any value is.
     fn range(&self, a: f64, b: f64) -> f64 {
         let inside = self.edges().into_iter().filter(|t| a < *t && *t < b);
-        let values: Vec<f64> = inside.chain([a, b]).map(|t| self.at(t)).collect();
-        let high = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        high - values.iter().copied().fold(f64::INFINITY, f64::min)
+        let sides = inside.flat_map(|t| [self.at(t, true), self.at(t, false)]);
+        let values: Vec<f64> = sides.chain([self.at(a, false), self.at(b, true)]).collect();
+        let (low, high) = values
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| {
+                (l.min(v), h.max(v))
+            });
+        if values.iter().any(|v| v.is_nan()) {
+            f64::NAN
+        } else {
+            high - low
+        }
     }
 }
 
@@ -139,8 +154,11 @@ fn course(
                 terms.push((1., Course::new(edges, &rates)));
             }
             if let Quantity::Flow { inflow, .. } = &limit.quantity {
-                let mean = |w: &[f64]| inflow.integral(w[0], w[1]).unwrap_or(0.) / (w[1] - w[0]);
-                let means: Vec<f64> = grid.windows(2).map(mean).collect();
+                let mean = |w: &[f64]| Some(inflow.integral(w[0], w[1])? / (w[1] - w[0]));
+                let means: Option<Vec<f64>> = grid.windows(2).map(mean).collect();
+                let message = "the added inflow needs a value throughout the horizon";
+                let means =
+                    means.ok_or_else(|| Error::Input(format!("{}: {message}", limit.name)))?;
                 terms.push((1., Course::new(grid, &means)));
             }
             Ok(terms)
@@ -206,15 +224,21 @@ pub(crate) fn observe(
     if *window == Window::Always && limit.measure != Measure::Value {
         return Err(invalid("a course is read by its value".into()));
     }
+    // A held state changes from one window to the next, as a mean does.
     let means = matches!(found, Measured::Flow { .. } | Measured::Power(_));
+    let held = means || (!x.pointwise() && limit.measure != Measure::Value);
     let values = match limit.measure {
+        Measure::Value if *window == Window::Always => {
+            windows.iter().map(|w| x.at(w[0], false)).collect()
+        }
         Measure::Value if means || matches!(found, Measured::Head(..)) => {
             windows.iter().map(|&[a, b]| x.mean(a, b)).collect()
         }
-        Measure::Value => windows.iter().map(|w| x.at(w[0])).collect(),
+        Measure::Value => windows.iter().map(|w| x.at(w[0], false)).collect(),
         Measure::Range => windows.iter().map(|&[a, b]| x.range(a, b)).collect(),
-        _ if !means => {
-            let change = |[a, b]: [f64; 2]| (x.at(b) - x.at(a)) / if rate { b - a } else { 1. };
+        _ if !held => {
+            let change =
+                |[a, b]: [f64; 2]| (x.at(b, true) - x.at(a, false)) / if rate { b - a } else { 1. };
             windows.iter().copied().map(change).collect()
         }
         _ => {

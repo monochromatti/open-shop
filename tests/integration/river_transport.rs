@@ -876,8 +876,7 @@ fn dispersed_turbine_outfall_respects_a_shared_downstream_capacity() {
             let result = problem
                 .solve_with_gap(&options, 1e-5)
                 .unwrap()
-                .verified
-                .unwrap();
+                .reached(1e-5);
             let exact = 100. * 0.00981 * 0.9 * 100. * optimum;
             assert!((result.schedule.objective - exact).abs() < 1e-4);
             assert!(result.bound.upper_bound >= exact - 1e-5);

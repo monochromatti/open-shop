@@ -143,7 +143,7 @@ impl SchedulingProblem<'_> {
                 "advancing requires a verified schedule".into(),
             ));
         };
-        let case = self.problem.carry_out(schedule, time)?;
+        let case = self.problem.restart_case(schedule, time)?;
         let edge = self.case().grid.len() - case.grid.len();
         let mut next = Self::from_owned(case)?;
         if let Some(mut start) = self.plan.take() {
@@ -157,9 +157,10 @@ impl SchedulingProblem<'_> {
     /// Start the next solve from physical controls on this case's grid. They
     /// are reconstructed with the current inputs, on finer steps where a
     /// hydraulic step fails; if they cannot be simulated, the search begins
-    /// without them. Unit states and gate positions remain free wherever the
+    /// without them. Controls of another shape than the case are an error. Unit states and gate positions remain free wherever the
     /// case permits, and a better schedule replaces them.
-    pub fn start_from(&mut self, controls: Controls) {
+    pub fn start_from(&mut self, controls: Controls) -> Result<(), Error> {
+        controls.validate(&self.problem)?;
         self.schedule = None;
         self.plan = Some(Plan {
             controls,
@@ -167,6 +168,7 @@ impl SchedulingProblem<'_> {
             transport_substeps: self.problem.routing.transport_substeps,
             verified_with: None,
         });
+        Ok(())
     }
 
     /// Import a plan by independently reconstructing and replaying its controls.
@@ -263,15 +265,6 @@ impl PreparedProblem<'_> {
     /// At the end of the horizon nothing remains to be planned: the grid has a
     /// single time, and another horizon can follow.
     pub fn restart_case(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
-        let next = self.carry_out(schedule, time)?;
-        if next.grid.len() > 1 {
-            PreparedProblem::new(&next)?;
-        }
-        Ok(next)
-    }
-
-    /// The case whose histories hold what the schedule does until `time`.
-    pub(crate) fn carry_out(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
         let original = self.case();
         let edge = original
             .grid

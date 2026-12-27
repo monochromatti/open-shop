@@ -180,8 +180,7 @@ fn a_unit_runs_at_a_loss_only_while_stopping_costs_more() {
             .unwrap()
             .solve_with_gap(&SolveOptions::default(), 1e-4)
             .unwrap()
-            .verified
-            .unwrap();
+            .reached(1e-4);
         assert_eq!(result.schedule.commitment[0], [runs]);
         assert!((result.schedule.objective + lost).abs() < 1e-3);
         assert!((result.bound.upper_bound + lost).abs() < 1e-2);
@@ -337,7 +336,7 @@ fn commitment_search_can_improve_on_supplied_controls() {
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let initial = problem.reconstruct(&controls).unwrap();
     assert!(initial.validation.feasible);
-    problem.start_from(controls);
+    problem.start_from(controls).unwrap();
     let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(result.validation.feasible);
     assert!(result.objective > initial.objective);
@@ -357,7 +356,7 @@ fn starting_controls_are_checked_against_the_current_case() {
     let options = within(5.);
     let solve_from = |case: &ScheduleCase| {
         let mut problem = SchedulingProblem::new(case).unwrap();
-        problem.start_from(controls.clone());
+        problem.start_from(controls.clone()).unwrap();
         problem.solve(&options).unwrap().schedule
     };
     let feasible = solve_from(&case);

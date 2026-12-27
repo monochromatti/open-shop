@@ -35,8 +35,7 @@ fn full_grid_recovers_one_profitable_hour_with_limited_water() {
     let result = problem
         .solve_with_gap(&options, 1e-5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-5);
     assert_eq!(result.bound.scope, BoundScope::Case);
     assert!(result.bound.relative_gap <= 1e-5);
     let optimum = 100. * 0.00981 * 100. * 0.9 * 19_000. / 3600.;
@@ -83,8 +82,7 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
     let accepted = problem
         .solve_with_gap(&options, 1e-5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-5);
     let before = serde_json::to_value(&accepted.schedule).unwrap();
     let outside = problem.solve_with_gap(&options, 0.).unwrap().verified;
     assert!(outside.unwrap().bound.relative_gap > 0.);
@@ -187,8 +185,7 @@ fn a_bounded_search_without_time_keeps_the_saved_plan() {
     let result = session
         .solve_with_gap(&options, 1e-5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-5);
     options.time_limit = 1e-9;
     assert!(matches!(
         session.solve_with_gap(&options, 1e-5),

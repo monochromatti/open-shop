@@ -74,8 +74,7 @@ fn assert_the_gate_stays_closed(
         .unwrap()
         .solve_with_gap(&options, 1.5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1.5);
     assert!(result.schedule.validation.feasible);
     assert!(result.schedule.tunnel_flow[2][0].abs() < 1e-6);
 }

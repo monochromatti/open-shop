@@ -124,8 +124,7 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
         .unwrap()
         .solve_with_gap(&within(4.), 1e-5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-5);
     assert!((cold.schedule.objective - exact).abs() <= 1e-5 * exact);
     assert!(cold.bound.relative_gap <= 1e-5, "{:?}", cold.bound);
 }
@@ -263,8 +262,7 @@ fn single_penstock_bound_covers_drawdown_after_cold_projection() {
         let result = problem
             .solve_with_gap(&options, accuracy / exact)
             .unwrap()
-            .verified
-            .unwrap();
+            .reached(accuracy / exact);
         assert!(result.bound.upper_bound >= exact - 1e-4);
         assert!((result.schedule.objective - exact).abs() < accuracy);
         replay_finer(&problem, &result.schedule);
@@ -289,13 +287,11 @@ fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
     let cold = problem
         .solve_with_gap(&options, 0.05)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(0.05);
     let warm = problem
         .solve_with_gap(&options, 0.05)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(0.05);
     for result in [&cold, &warm] {
         assert!(result.bound.upper_bound >= exact - 1e-4);
         assert!(result.schedule.objective <= exact + 1e-4);
@@ -319,8 +315,7 @@ fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     let result = problem
         .solve_with_gap(&SolveOptions::default(), 1e-5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-5);
     assert!(result.schedule.validation.feasible);
     assert!((result.schedule.objective - exact).abs() < 1e-4);
     assert!((result.bound.upper_bound - exact).abs() < 1e-4);
@@ -349,8 +344,7 @@ fn parallel_penstocks_enclose_the_analytic_optimum() {
     let result = problem
         .solve_with_gap(&options, 1e-5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-5);
     assert!(result.bound.upper_bound >= exact - 1e-5);
 }
 
@@ -368,16 +362,14 @@ fn cold_dispatch_restores_the_minimum_head_at_a_binding_discharge() {
         .unwrap()
         .solve_with_gap(&within(4.), 0.6)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(0.6);
     assert!(projected.schedule.validation.feasible);
     assert!(projected.schedule.objective <= exact + 1e-4);
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(&within(4.), 1e-5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-5);
     assert!(result.schedule.validation.feasible);
     assert!(result.schedule.time_error.as_ref().unwrap().converged());
     assert!(
@@ -428,8 +420,7 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
     let result = problem
         .solve_with_gap(&options, 0.01)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(0.01);
     assert!(result.bound.upper_bound >= exact - 1e-5);
     assert!(result.bound.upper_bound <= factor * 91. + 1e-4);
 }
@@ -464,8 +455,7 @@ fn stored_energy_bounds_partial_load_over_unequal_steps() {
     let result = problem
         .solve_with_gap(&options, 1e-5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-5);
     assert!(result.bound.upper_bound >= exact - 1e-5);
     assert!(result.bound.upper_bound <= exact + 1e-3);
 }
@@ -665,8 +655,7 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
             .unwrap()
             .solve_with_gap(&options, 1e-4)
             .unwrap()
-            .verified
-            .unwrap();
+            .reached(1e-4);
         assert_eq!(result.schedule.commitment, [[false], [true]]);
         assert!((result.schedule.objective - full).abs() < 1e-4 * full);
     }
@@ -726,8 +715,7 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
         .unwrap()
         .solve_with_gap(&within(10.), 2.)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(2.);
     assert!(result.schedule.validation.feasible);
     let best = best_of_all_plans(&case, &SolveOptions::default()).0;
     assert!(result.bound.upper_bound >= best - 1e-6 * best.abs());
@@ -782,8 +770,7 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
         .unwrap()
         .solve_with_gap(&SolveOptions::default(), 1e-3)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-3);
     let best = best_of_all_plans(&case, &SolveOptions::default()).0;
     assert!(result.bound.upper_bound >= best - 1e-6 * best.abs());
     assert!(result.schedule.objective >= best - 1e-3 * best.abs());
@@ -939,11 +926,7 @@ fn the_bound_uses_the_head_that_balances_an_intake() {
     );
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = within(5.);
-    let result = problem
-        .solve_with_gap(&options, 1.)
-        .unwrap()
-        .verified
-        .unwrap();
+    let result = problem.solve_with_gap(&options, 1.).unwrap().reached(1.);
     assert!(!result.schedule.commitment[0].contains(&true));
 }
 
@@ -997,8 +980,7 @@ fn a_reserve_lasts_until_the_end_of_the_hour() {
     let schedule = problem
         .solve_with_gap(&options, 0.1)
         .unwrap()
-        .verified
-        .unwrap()
+        .reached(0.1)
         .schedule;
     assert!(schedule.reserves.unwrap().shortfall_cost < 1e-6);
 }
@@ -1029,8 +1011,7 @@ fn a_tiny_forebay_below_a_slow_river_gets_a_schedule() {
     let schedule = problem
         .solve_with_gap(&options, 0.03)
         .unwrap()
-        .verified
-        .unwrap()
+        .reached(0.03)
         .schedule;
     assert!(schedule.validation.feasible);
 }

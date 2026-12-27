@@ -440,8 +440,7 @@ fn a_river_keeps_each_state_for_its_least_time() {
     let result = problem
         .solve_with_gap(&options, 1e-3)
         .unwrap()
-        .verified
-        .unwrap()
+        .reached(1e-3)
         .schedule;
     for (q, wanted) in result.river_release[0].iter().zip([4., 0., 0., 4.]) {
         assert!((q - wanted).abs() < 1e-3, "{:?}", result.river_release);

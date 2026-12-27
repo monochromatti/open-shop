@@ -918,8 +918,7 @@ fn an_ideal_link_keeps_distinct_nodes_equal_heads_and_its_flow_cap() {
         .unwrap()
         .solve_with_gap(&SolveOptions::default(), 1e-4)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-4);
     assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
     assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs());
 }

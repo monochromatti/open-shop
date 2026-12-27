@@ -202,7 +202,7 @@ fn controls_follow_the_clock_and_the_names_of_a_later_case() {
         assert_eq!(row[..], [old[2], old[3], old[3]]);
     }
     let mut again = SchedulingProblem::new(&first).unwrap();
-    again.start_from(controls);
+    again.start_from(controls).unwrap();
     let report = again.solve(&options).unwrap();
     let start = &report.events[0].step;
     assert!(matches!(start, openshop::SearchStep::WarmStart(Some(trial)) if trial.verified));

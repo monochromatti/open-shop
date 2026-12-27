@@ -247,8 +247,7 @@ fn limits_of_every_form_hold_in_the_plan_and_its_bound() {
     let result = problem
         .solve_with_gap(&options, 1e-3)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-3);
     let s = result.schedule;
     assert!(s.validation.feasible, "{:?}", s.validation);
     let (unit, bypass) = (&s.unit_flow[0], &s.tunnel_flow[0]);

@@ -379,8 +379,7 @@ fn a_plant_is_charged_when_its_first_unit_starts_and_its_last_one_stops() {
         .unwrap()
         .solve_with_gap(&options, 1e-4)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-4);
     assert!((result.schedule.objective - best.0).abs() < 1e-3 * best.0.abs());
     assert!(result.bound.upper_bound >= best.0 - 1e-6);
     // The best plan starts the plant, and not in every hour.

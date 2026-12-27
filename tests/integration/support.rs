@@ -191,3 +191,15 @@ pub fn reservoir_case() -> ScheduleCase {
 pub fn rate(name: &str, quantity: Quantity) -> Limit {
     Limit::new(name, quantity).measure(Measure::Rate)
 }
+
+/// A solve with a gap that has to reach it, as `solve_with_gap` once required.
+pub trait Reached {
+    fn reached(self, gap: f64) -> BoundedSchedule;
+}
+impl Reached for BoundedReport {
+    fn reached(self, gap: f64) -> BoundedSchedule {
+        let result = self.verified.expect("a verified schedule");
+        assert!(result.bound.relative_gap <= gap, "{:?}", result.bound);
+        result
+    }
+}

@@ -194,8 +194,7 @@ fn plans_with_other_outlets_meet_their_equations_and_bounds() {
             .unwrap()
             .solve_with_gap(&SolveOptions::default(), GAP)
             .unwrap()
-            .verified
-            .unwrap();
+            .reached(GAP);
         let plan = &s.schedule;
         assert!(plan.validation.feasible, "{outlet:?}");
         let q = [plan.unit_flow[0][0], plan.unit_flow[1][0]];
@@ -246,8 +245,7 @@ fn optimized_dispatch_uses_the_receiving_level_slice() {
             .unwrap()
             .solve_with_gap(&SolveOptions::default(), 1e-4)
             .unwrap()
-            .verified
-            .unwrap();
+            .reached(1e-4);
         assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
         assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs());
     }

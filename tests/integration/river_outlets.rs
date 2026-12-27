@@ -165,8 +165,7 @@ fn a_sluice_gate_opens_as_far_as_the_required_release_needs() {
         .unwrap()
         .solve_with_gap(&options, 1e-3)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-3);
     let s = result.schedule;
     for t in 0..2 {
         let opening = s.tunnel_opening[0][t];
@@ -267,8 +266,7 @@ fn the_bound_charges_for_spill_forced_by_the_level() {
         .unwrap()
         .solve_with_gap(&options, 0.1)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(0.1);
     // The level falls so fast that the hourly steps of the bound miss part of
     // the income, so compare the bound with the plan on the same steps.
     let (bound, income) = (result.bound.upper_bound, result.bound.value_on_case_steps);
@@ -358,8 +356,7 @@ fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
         .unwrap()
         .solve_with_gap(&within(3.), 1e-5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-5);
     let withdrawn = &result.schedule.controls().unwrap().river_withdrawal[0];
     assert!((withdrawn[0] - 1.).abs() < 1e-4);
     assert!((withdrawn[1] - 4.).abs() < 1e-4);
@@ -534,8 +531,7 @@ fn the_optimized_opening_follows_the_intermediate_rating() {
             .unwrap()
             .solve_with_gap(&within(10.), 1e-4)
             .unwrap()
-            .verified
-            .unwrap();
+            .reached(1e-4);
         let upper = bounded.bound.upper_bound;
         assert!(
             upper >= s.objective - 1e-6 && upper - s.objective < 1e-2,
@@ -575,8 +571,7 @@ fn a_spillway_gate_can_have_listed_positions_and_a_cost() {
         .unwrap()
         .solve_with_gap(&options, 1e-4)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-4);
     let s = solved.schedule;
     assert_eq!(s.tunnel_opening[0], [0., 0.5]);
     // Half of 15 m³/s at 105 m for an hour, and half a movement.
@@ -610,8 +605,7 @@ fn water_can_fall_into_a_river_from_a_pressure_junction() {
         .unwrap()
         .solve_with_gap(&within(5.), 1e-3)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-3);
     let s = solved.schedule;
     let passage = Passage::new(vec![crest(90.)]);
     for t in 0..2 {

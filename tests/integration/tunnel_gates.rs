@@ -139,8 +139,7 @@ fn a_gate_can_combine_positions_and_ranges() {
             .unwrap()
             .solve_with_gap(&SolveOptions::default(), 1e-3)
             .unwrap()
-            .verified
-            .unwrap();
+            .reached(1e-3);
         assert!(result.bound.upper_bound >= s.objective - 1e-6);
     }
     // 1 m³/s lies between the positions.
@@ -183,8 +182,7 @@ fn closed_gate_does_not_transmit_a_head_bound() {
     let result = problem
         .solve_with_gap(&within(3.), 1e-5)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-5);
     assert_eq!(result.schedule.tunnel_opening[0], [0., 0.]);
     assert!(result.schedule.objective.abs() < 1e-6);
     assert!(result.bound.upper_bound.abs() < 1e-5);
@@ -233,8 +231,7 @@ fn a_continuous_gate_finds_an_interior_opening_for_a_required_flow() {
         .unwrap()
         .solve_with_gap(&within(10.), 1e-4)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-4);
     assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
     assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs().max(1.));
     // The gate takes R(b) = 80 / 9 − 1, and 1 / √R is linear in b between

@@ -264,8 +264,7 @@ fn an_electrical_efficiency_table_needs_only_the_on_state_power_range() {
         .unwrap()
         .solve_with_gap(&SolveOptions::default(), 1e-4)
         .unwrap()
-        .verified
-        .unwrap();
+        .reached(1e-4);
     assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
     assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs());
 }

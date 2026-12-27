@@ -192,7 +192,7 @@ fn solve(
     let (problem, solved, report) = interruptible(py, move || {
         let mut problem = SchedulingProblem::from_owned(case)?;
         if let Some(controls) = controls {
-            problem.start_from(controls);
+            problem.start_from(controls)?;
         }
         Ok(match gap {
             Some(gap) => {
