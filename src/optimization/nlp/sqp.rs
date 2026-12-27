@@ -372,21 +372,23 @@ fn quad_form_upper(p: &CscMatrix, s: &[f64]) -> f64 {
 /// `     h_l <= G s + r_{gl} - r_{gu} <= h_u`,
 /// `     s_l <= s <= s_u`, `r >= 0`.
 ///
-/// Equations that `s = 0` satisfies to the accuracy of the solver get no
-/// slack `r_a`.
+/// Equations and limits that `s = 0` satisfies to the accuracy of the solver
+/// get no slack. No step at all is thus always allowed.
 ///
 /// Limits exceeded by less than the step's reach can usually be obeyed at once.
 /// The program is then solved without the slacks, which return if it has no
 /// solution.
 ///
-/// Few rows of `G` limit a step. The solve starts from the rows close to
-/// their limit and those that limited the previous step. While the optimum
-/// crosses another row, the rows close to their limit there are added. The
-/// result is the optimum for all rows.
+/// Few limits of `G s` restrict a step. The solve starts from the limits close
+/// to the current point and those that restricted the previous step. While the
+/// optimum crosses another limit, the limits close to it there are added. The
+/// result is the optimum for all limits. The two limits of a row count
+/// separately, because the solver stores a row for each.
 ///
-/// The symbolic factorization is reused while the rows stay the same.
+/// The symbolic factorization is reused while the limits stay the same.
 struct ElasticQp {
-    active: Vec<bool>,
+    /// Lower and upper limits in the program.
+    active: [Vec<bool>; 2],
     ws_rows: Vec<usize>,
     row_map: Vec<usize>,
     slack_c: Vec<f64>,
@@ -408,20 +410,19 @@ impl ElasticQp {
         within_reach: bool,
     ) -> Self {
         let m_g = reduced.h_l.len();
-        let mut active = vec![false; m_g];
         let margin = NEARBY * trust_radius;
-        let mut n_active = 0usize;
-        for (r, is_active) in active.iter_mut().enumerate() {
-            if (reduced.h_l[r].is_finite() && reduced.h_l[r] > -margin)
-                || (reduced.h_u[r].is_finite() && reduced.h_u[r] < margin)
-                || reduced.origins(r).any(|row| previous.contains(&row))
-            {
-                *is_active = true;
-                n_active += 1;
-            }
-        }
+        let distance = |side: usize, r: usize| [-reduced.h_l[r], reduced.h_u[r]][side];
+        let mut active = [0, 1].map(|side| {
+            let restricts = |r| {
+                let nearer = distance(side, r) <= distance(1 - side, r);
+                let again = || reduced.origins(r).any(|row| previous.contains(&row));
+                distance(side, r) < margin || (nearer && again())
+            };
+            (0..m_g).map(restricts).collect::<Vec<_>>()
+        });
+        let n_active = (0..m_g).filter(|&r| active[0][r] || active[1][r]).count();
         if n_active >= (3 * m_g) / 4 {
-            active.fill(true);
+            active.iter_mut().for_each(|side| side.fill(true));
         }
         Self {
             active,
@@ -436,12 +437,12 @@ impl ElasticQp {
         }
     }
 
-    /// `P`, `A` and `G` for the active rows, with a column for each slack.
+    /// `P`, `A` and `G` for the active limits, with a column for each slack.
     fn assemble(&mut self, reduced: &ReducedQp, model: &LocalModel) -> [CscMatrix; 3] {
         let (mu, gamma) = (model.penalty, 2. * model.penalty);
         self.ws_rows.clear();
         self.row_map.fill(usize::MAX);
-        for r in (0..self.active.len()).filter(|&r| self.active[r]) {
+        for r in (0..self.row_map.len()).filter(|&r| self.active[0][r] || self.active[1][r]) {
             self.row_map[r] = self.ws_rows.len();
             self.ws_rows.push(r);
         }
@@ -462,20 +463,21 @@ impl ElasticQp {
             a.append_column(equality);
             g.append_column(inequality);
         };
-        // An equation that holds without a step keeps holding. With a price,
-        // the program would break a law of physics to obey a limit.
-        let violated = |&(row, _): &(usize, _)| reduced.b_red[row].abs() > model.qp.residual;
-        let scales = reduced.eq_row_scales.iter().enumerate();
-        for (row, &scale) in scales.filter(violated) {
-            for sign in [1., -1.] {
-                add_slack(scale, Some((row, sign)), None);
+        // What holds without a step keeps holding, so only the rest needs a
+        // slack. With a price on an equation, the program would break a law of
+        // physics to obey a limit.
+        let violated = |excess: f64| excess > model.qp.residual;
+        for (row, &scale) in reduced.eq_row_scales.iter().enumerate() {
+            if violated(reduced.b_red[row].abs()) {
+                for sign in [1., -1.] {
+                    add_slack(scale, Some((row, sign)), None);
+                }
             }
         }
         for (row, &r) in self.ws_rows.iter().enumerate() {
-            let scale = reduced.ineq_scales[r];
-            for (limit, sign) in [(reduced.h_l[r], 1.), (reduced.h_u[r], -1.)] {
-                if limit.is_finite() {
-                    add_slack(scale, None, Some((row, sign)));
+            for (side, excess, sign) in [(0, reduced.h_l[r], 1.), (1, -reduced.h_u[r], -1.)] {
+                if self.active[side][r] && violated(excess) {
+                    add_slack(reduced.ineq_scales[r], None, Some((row, sign)));
                 }
             }
         }
@@ -492,11 +494,15 @@ impl ElasticQp {
         let (h_l, h_u) = (&reduced.h_l, &reduced.h_u);
         let m_g = h_l.len();
 
-        // Each pass adds the slacks or a row, so the loop ends.
+        // Each pass adds the slacks or a limit, so the loop ends.
         loop {
             let matrices = (!self.factored).then(|| self.assemble(reduced, model));
-            let limits = |h: &[f64]| -> Vec<f64> { self.ws_rows.iter().map(|&r| h[r]).collect() };
-            let (hl_ws, hu_ws) = (limits(h_l), limits(h_u));
+            let limits = |side: usize, h: &[f64], none: f64| -> Vec<f64> {
+                let limit = |&r: &usize| if self.active[side][r] { h[r] } else { none };
+                self.ws_rows.iter().map(limit).collect()
+            };
+            let hl_ws = limits(0, h_l, f64::NEG_INFINITY);
+            let hu_ws = limits(1, h_u, f64::INFINITY);
             let cost = [&reduced.g_red[..], &self.slack_c].concat();
             let (mut x_l, mut x_u) = (reduced.s_l.clone(), reduced.s_u.clone());
             x_l.resize(cost.len(), 0.0);
@@ -529,14 +535,18 @@ impl ElasticQp {
                         self.g_s[r] += reduced.g_mat.values[idx] * sc;
                     }
                 }
-                let crossed = |r: usize| {
-                    self.g_s[r] < h_l[r] - cfg.residual || self.g_s[r] > h_u[r] + cfg.residual
+                let g_s = &self.g_s;
+                let distance = |side: usize, r: usize| [g_s[r] - h_l[r], h_u[r] - g_s[r]][side];
+                let crossed = |side: usize| {
+                    let mut rows = 0..m_g;
+                    rows.any(|r| !self.active[side][r] && distance(side, r) < -cfg.residual)
                 };
-                if (0..m_g).any(|r| !self.active[r] && crossed(r)) {
-                    // The next optimum may cross rows close to this one.
-                    for (r, active) in self.active.iter_mut().enumerate() {
-                        let distance = (self.g_s[r] - h_l[r]).min(h_u[r] - self.g_s[r]);
-                        *active |= distance < self.margin;
+                if crossed(0) || crossed(1) {
+                    // The next optimum may cross limits close to this one.
+                    for (side, active) in self.active.iter_mut().enumerate() {
+                        for (r, active) in active.iter_mut().enumerate() {
+                            *active |= distance(side, r) < self.margin;
+                        }
                     }
                     self.factored = false;
                     continue;
@@ -1187,6 +1197,8 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 gap_rel: gap,
                 infeasible: QUICK_PROOF,
                 max_iter: QP_MAX_ITERATIONS,
+                length: self.trust_radius,
+                price: penalty,
             },
         }
     }
@@ -1201,7 +1213,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         reduced: &mut ReducedQp,
     ) -> Result<Step, Error> {
         let tol = self.tolerance;
-        let model = self.local_model(reduced, derivatives);
+        let mut model = self.local_model(reduced, derivatives);
         let within_reach = self.iterate.v_inf <= self.trust_radius;
         let mut elastic = ElasticQp::new(reduced, self.trust_radius, &self.binding, within_reach);
         while self.trust_radius > linear(tol) {
@@ -1209,6 +1221,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 return Ok(Step::Stop(SolverStatus::TimeLimit));
             }
             reduced.limit_step(qp, self.trust_radius);
+            model.qp.length = self.trust_radius;
             let sol = elastic.solve(&mut self.qp_solver, reduced, &model)?;
             if sol.status != QpStatus::Solved {
                 self.trust_radius *= 0.5;

@@ -10,6 +10,23 @@
 //! ```text
 //! A x = b,   G x + s = h_u,   −G x + s = −h_l,   x + s = x_u,   −x + s = −x_l,   s ≥ 0
 //! ```
+//!
+//! **Fewer rows.** A limit of a column that follows from a row of `A` or `G`
+//! and the other columns' limits is left out (`drop_implied`).
+//!
+//! **Units.** The solver starts with every slack `s` and multiplier at one or
+//! more, and needs an iteration for each factor of about ten between that and
+//! the solution. Steps can be a thousand times shorter. With a unit `ℓ` of `x`
+//! and a unit `π` of its price `c`, the same program is
+//!
+//! ```text
+//! min ½ x'ᵀ(P/π) x' + (c/(π ℓ))ᵀx'   subject to   A x' = b/ℓ,   h_l/ℓ ≤ G x' ≤ h_u/ℓ,   …
+//! x = ℓ x',   multipliers = π ℓ (multipliers'),   objective = π ℓ² (objective')
+//! ```
+//!
+//! A residual `ε` of the rows is then `ε/ℓ`, and one of `π ε` in the gradient is
+//! `ε/ℓ` as well. Clarabel limits both by one number, so `π` sets how exact the
+//! gradient has to be.
 
 use crate::Error;
 use crate::numerics::accuracy::{EQUATION, LINEAR};
@@ -155,6 +172,28 @@ impl CscMatrix {
         }
     }
 
+    /// Assemble a CSC matrix from rows of `(column, value)`.
+    pub(crate) fn from_rows<'a>(
+        ncols: usize,
+        rows: impl ExactSizeIterator<Item = &'a [(usize, f64)]>,
+    ) -> Self {
+        let mut columns = vec![vec![]; ncols];
+        let nrows = rows.len();
+        for (i, row) in rows.enumerate() {
+            for &(j, value) in row {
+                columns[j].push((i, value));
+            }
+        }
+        Self::from_columns(nrows, columns)
+    }
+
+    /// Rows and nonzero values of a column.
+    fn column(&self, j: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        (self.col_ptr[j]..self.col_ptr[j + 1])
+            .map(|k| (self.row_idx[k], self.values[k]))
+            .filter(|&(_, a)| a != 0.)
+    }
+
     pub(crate) fn nnz(&self) -> usize {
         self.values.len()
     }
@@ -220,14 +259,19 @@ pub(crate) const QUICK_PROOF: f64 = 1e-4;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QpConfig {
-    /// Residual of the rows and of stationarity, relative to their largest
-    /// term if that exceeds one.
+    /// Residual of the rows, relative to their largest term if that exceeds
+    /// `length`, and of stationarity as a multiple of `price`.
     pub residual: f64,
     pub gap_abs: f64,
     pub gap_rel: f64,
     /// Error allowed in a proof that no point exists.
     pub infeasible: f64,
     pub max_iter: u32,
+    /// Unit of `x`: about the size of the solution and of its distance to the
+    /// limits.
+    pub length: f64,
+    /// Unit of the gradient of the objective.
+    pub price: f64,
 }
 
 impl Default for QpConfig {
@@ -238,31 +282,30 @@ impl Default for QpConfig {
             gap_rel: LINEAR,
             infeasible: QUICK_PROOF,
             max_iter: 250,
+            length: 1.,
+            price: 1.,
         }
     }
 }
 
 impl QpConfig {
-    /// `linear` if the program has no quadratic term.
-    fn settings(self, linear: bool) -> DefaultSettings<f64> {
+    fn settings(self) -> DefaultSettings<f64> {
+        let objective = self.price * self.length * self.length;
         DefaultSettings {
             verbose: false,
             max_threads: 1,
             max_iter: self.max_iter,
-            tol_feas: self.residual,
-            tol_gap_abs: self.gap_abs,
-            tol_gap_rel: self.gap_rel,
+            tol_feas: self.residual / self.length,
+            // Clarabel relates the gap to the objective or to one, whichever
+            // is larger. The one belongs to the units of the caller.
+            tol_gap_abs: self.gap_abs.max(self.gap_rel) / objective,
+            tol_gap_rel: self.gap_rel / objective.max(1.),
             tol_infeas_rel: self.infeasible,
             // Presolve would forbid new data in an existing factorization.
             presolve_enable: false,
-            // Large dispatch programs stall short of their accuracy without
-            // refined Newton steps. Linear programs reach theirs in as many
-            // iterations without them, with a smaller regularization, and
-            // take two thirds of the time.
-            iterative_refinement_enable: !linear,
-            iterative_refinement_reltol: 0.1 * LINEAR,
-            iterative_refinement_abstol: LINEAR,
-            static_regularization_constant: if linear { 1e-10 } else { 1e-8 },
+            // Refinement removes the error that the regularization leaves in a
+            // Newton step. The next Newton step removes it as well.
+            iterative_refinement_enable: false,
             ..Default::default()
         }
     }
@@ -318,8 +361,105 @@ impl Limits {
     }
 }
 
+/// Sum of the bounded terms of a row at one end of their ranges, and the
+/// number of unbounded ones.
+#[derive(Clone, Copy, Default)]
+struct End {
+    sum: f64,
+    unbounded: i32,
+}
+
+impl End {
+    fn replace(&mut self, old: f64, new: f64) {
+        for (value, count) in [(old, -1), (new, 1)] {
+            if value.is_finite() {
+                self.sum += f64::from(count) * value;
+            } else {
+                self.unbounded += count;
+            }
+        }
+    }
+}
+
+/// Least coefficient by which a row may stand in for a limit. The limit then
+/// has the error of the row divided by this.
+const SMALLEST: f64 = 0.1;
+
+/// Remove limits of the columns that follow, within `error`, from one row and
+/// the limits that remain on its other columns:
+///
+/// ```text
+/// Σ_k a_k x_k ≤ h   gives   x_j ≤ (h − Σ_{k≠j} min(a_k x_k)) / a_j   for a_j > 0
+/// ```
+///
+/// and likewise for the other signs. Limits go one after another, so no two
+/// rely on each other. `systems` are matrices with the limits of their rows,
+/// scaled to a largest coefficient near one.
+fn drop_implied(
+    systems: [(&CscMatrix, &[f64], &[f64]); 2],
+    lower: &mut [f64],
+    upper: &mut [f64],
+    error: f64,
+) {
+    let ends = |a: f64, l: f64, u: f64| [(a * l).min(a * u), (a * l).max(a * u)];
+    // Least and greatest value of each row.
+    let mut ranges = systems.map(|(matrix, ..)| {
+        let mut rows = vec![[End::default(); 2]; matrix.nrows];
+        for j in 0..matrix.ncols {
+            for (i, a) in matrix.column(j) {
+                for (end, value) in rows[i].iter_mut().zip(ends(a, lower[j], upper[j])) {
+                    end.replace(0., value);
+                }
+            }
+        }
+        rows
+    });
+    for j in 0..lower.len() {
+        for above in [true, false] {
+            let (l, u) = (lower[j], upper[j]);
+            let limit = if above { u } else { l };
+            let implies = |i: usize, a: f64, rows: &[[End; 2]], limits: (&[f64], &[f64])| {
+                let (side, end) = if (a > 0.) == above {
+                    (limits.1[i], 0)
+                } else {
+                    (limits.0[i], 1)
+                };
+                let mut others = rows[i][end];
+                others.replace(ends(a, l, u)[end], 0.);
+                let bound = (side - others.sum) / a;
+                let beyond = if above { bound - limit } else { limit - bound };
+                a.abs() >= SMALLEST && others.unbounded == 0 && beyond <= error
+            };
+            let implied = limit.is_finite()
+                && systems
+                    .iter()
+                    .zip(&ranges)
+                    .any(|(&(matrix, low, high), rows)| {
+                        let mut entries = matrix.column(j);
+                        entries.any(|(i, a)| implies(i, a, rows, (low, high)))
+                    });
+            if !implied {
+                continue;
+            }
+            if above {
+                upper[j] = f64::INFINITY;
+            } else {
+                lower[j] = f64::NEG_INFINITY;
+            }
+            for ((matrix, ..), rows) in systems.iter().zip(&mut ranges) {
+                for (i, a) in matrix.column(j) {
+                    let (old, new) = (ends(a, l, u), ends(a, lower[j], upper[j]));
+                    for (end, (old, new)) in rows[i].iter_mut().zip(old.into_iter().zip(new)) {
+                        end.replace(old, new);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A solver that keeps its symbolic factorization while the sparsity patterns
-/// of `P`, `A` and `G` and the set of finite limits stay the same.
+/// of `P`, `A` and `G` and the set of limits it receives stay the same.
 pub(crate) struct QpSolver {
     solver: Option<DefaultSolver<f64>>,
     p_mat: CscMatrix,
@@ -416,7 +556,10 @@ impl QpSolver {
                 z_bu: vec![],
             });
         }
-        let (rows, columns) = (Limits::finite(h_l, h_u), Limits::finite(x_l, x_u));
+        let (mut lower, mut upper) = (x_l.to_vec(), x_u.to_vec());
+        let systems = [(&self.a_mat, b, b), (&self.g_mat, h_l, h_u)];
+        drop_implied(systems, &mut lower, &mut upper, config.residual);
+        let (rows, columns) = (Limits::finite(h_l, h_u), Limits::finite(&lower, &upper));
         if (&rows, &columns) != (&self.rows, &self.columns) {
             self.solver = None;
             (self.rows, self.columns) = (rows, columns);
@@ -424,49 +567,51 @@ impl QpSolver {
         let mut right = b.to_vec();
         right.extend(self.rows.right_sides(h_l, h_u));
         right.extend(self.columns.right_sides(x_l, x_u));
+        let QpConfig { length, price, .. } = config;
+        right.iter_mut().for_each(|v| *v /= length);
+        let cost: Vec<f64> = c.iter().map(|v| v / (price * length)).collect();
+        let curvature: Vec<f64> = self.p_mat.values.iter().map(|v| v / price).collect();
 
         let failed = |e: &dyn std::fmt::Display| Error::Solver(format!("Clarabel: {e}"));
-        let settings = config.settings(self.p_mat.nnz() == 0);
+        let settings = config.settings();
         let solver = if let Some(solver) = &mut self.solver {
             solver.update_settings(settings).map_err(|e| failed(&e))?;
             if new_matrices {
                 let rows = stacked(&self.a_mat, &self.g_mat, &self.rows, &self.columns);
                 solver
-                    .update_P(&self.p_mat.values)
+                    .update_P(&curvature)
                     .and_then(|()| solver.update_A(&rows.nzval))
                     .map_err(|e| failed(&e))?;
             }
             solver
-                .update_q(&c.to_vec())
+                .update_q(&cost)
                 .and_then(|()| solver.update_b(&right))
                 .map_err(|e| failed(&e))?;
             solver
         } else {
             let CscMatrix {
-                col_ptr,
-                row_idx,
-                values,
-                ..
+                col_ptr, row_idx, ..
             } = self.p_mat.clone();
-            let quadratic = algebra::CscMatrix::new(n, n, col_ptr, row_idx, values);
+            let quadratic = algebra::CscMatrix::new(n, n, col_ptr, row_idx, curvature);
             let rows = stacked(&self.a_mat, &self.g_mat, &self.rows, &self.columns);
             let cones = [
                 SupportedConeT::ZeroConeT(p),
                 SupportedConeT::NonnegativeConeT(right.len() - p),
             ];
-            let solver = DefaultSolver::new(&quadratic, c, &rows, &right, &cones, settings);
+            let solver = DefaultSolver::new(&quadratic, &cost, &rows, &right, &cones, settings);
             self.solver.insert(solver.map_err(|e| failed(&e))?)
         };
         solver.solve();
 
         let solution = &solver.solution;
-        let (y, z) = solution.z.split_at(p);
+        let prices: Vec<f64> = solution.z.iter().map(|z| z * price * length).collect();
+        let (y, z) = prices.split_at(p);
         let (z_rows, z_columns) = z.split_at(self.rows.0.len());
         let (z_l, z_u) = self.rows.multipliers(m, z_rows);
         let (z_bl, z_bu) = self.columns.multipliers(n, z_columns);
         Ok(QpSolution {
             status: QpStatus::new(solution.status),
-            x: solution.x.clone(),
+            x: solution.x.iter().map(|x| x * length).collect(),
             y: y.to_vec(),
             z_l,
             z_u,
@@ -536,6 +681,56 @@ mod tests {
             let x = 1. / (1. + a * a);
             assert!((sol.x[0] - x).abs() < 1e-7);
             assert!((sol.x[1] - a * x).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn neither_units_nor_implied_limits_change_the_solution_or_its_multipliers() {
+        // A step of a thousandth in every direction. The balance x + y + z = 0
+        // implies some of the limits, and the row that pushes z down is worth
+        // a price.
+        let p = CscMatrix::from_triplets(3, 3, [(0, 0, 2.), (1, 1, 1.), (2, 2, 3.)]);
+        let a = CscMatrix::from_triplets(1, 3, [(0, 0, 1.), (0, 1, 1.), (0, 2, 1.)]);
+        let g = CscMatrix::from_triplets(1, 3, [(0, 0, 0.5), (0, 2, 1.)]);
+        let cost = [-40., 10., 3.];
+        let (lower, upper) = ([-1e-3, -1e-3, -2e-3], [1e-3, 1e-3, 2e-3]);
+        for (length, price) in [(1., 1.), (1e-3, 1.), (1e-3, 400.)] {
+            let config = QpConfig {
+                length,
+                price,
+                residual: 1e-10,
+                gap_abs: 1e-12,
+                gap_rel: 1e-12,
+                ..QpConfig::default()
+            };
+            let mut solver = QpSolver::new();
+            let sol = solver
+                .solve_qp(
+                    &p,
+                    &cost,
+                    &a,
+                    &[0.],
+                    &g,
+                    &[f64::NEG_INFINITY],
+                    &[2e-4],
+                    &lower,
+                    &upper,
+                    config,
+                )
+                .unwrap();
+            assert_eq!(sol.status, QpStatus::Solved);
+            assert!(solver.columns.0.len() < 6);
+            // x at its upper limit, z = 2e-4 − x/2, y = −x − z.
+            for (value, expected) in sol.x.iter().zip([1e-3, -7e-4, -3e-4]) {
+                assert!((value - expected).abs() < 1e-9, "{value} {expected}");
+            }
+            let row = sol.z_u[0] - sol.z_l[0];
+            for (j, coefficient) in [0.5, 0., 1.].into_iter().enumerate() {
+                let curvature = [2., 1., 3.][j] * sol.x[j];
+                let limits = sol.z_bu[j] - sol.z_bl[j];
+                let gradient = cost[j] + curvature + sol.y[0] + coefficient * row + limits;
+                assert!(gradient.abs() < 1e-6, "{gradient}");
+            }
         }
     }
 

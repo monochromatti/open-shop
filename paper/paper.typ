@@ -1526,12 +1526,29 @@ We use trust-region sequential quadratic programming (SQP)~@nocedal[ch. 18].
 At each iteration we eliminate fixed variables and use sparse defining
 equations to express dependent steps in the remaining coordinates.
 We bound the remaining step in the maximum norm and penalize slacks
-in the linearized limits with linear and quadratic terms. An equation of the
-physics that holds at the current point has no slack, and taking no step always
-satisfies it. With a slack the program would break the power law, for example,
-to obey a power limit, and the simulation that follows would undo the step.
+in the linearized limits with linear and quadratic terms. An equation or a
+limit that holds at the current point has no slack, and taking no step always
+satisfies it. With a slack in an equation the program would break the power law,
+for example, to obey a power limit, and the simulation that follows would undo the step.
 Clarabel~@clarabel solves the resulting sparse quadratic program. Back-substitution
 recovers the full step and the multipliers of the eliminated equations.
+
+Clarabel is an interior-point method. It stores a row for every finite limit,
+and it starts with a distance of at least one to each of them. An iteration
+reduces that distance by a factor of about ten at best. A step within the trust radius
+$Delta$ keeps distances of the order of $Delta$, so we pass the program for
+$x' = x slash Delta$. With the unit $pi$ of income per step, which is the
+penalty of a violation,
+$
+  min_(x') quad 1/2 x'^top P/pi x' + (c/(pi Delta))^top x' quad
+  "subject to" quad A x' = b/Delta, quad h_l/Delta <= G x' <= h_u/Delta,
+$ <eq:units-of-step>
+where the bounds of $x$ are divided by $Delta$ as well. The solution is
+$x = Delta x'$, and the multipliers are $pi Delta$ times those
+of @eq:units-of-step. An error $epsilon slash Delta$ of its rows and of its
+gradient is an error $epsilon$ of the original rows and $pi epsilon$ of the
+original gradient. We leave out a bound of a variable that follows from one row
+and the remaining bounds of the other variables in it. Its multiplier is zero.
 
 When every limit can be met within the radius we solve the program without
 slacks, and add them only if no solution is found. Few operating limits
@@ -2764,7 +2781,15 @@ price and its lower endpoint for a negative price, multiplied by that
 price. A zero price contributes zero even on an unbounded interval.
 
 We obtain prices by applying Clarabel~@clarabel to the continuous
-relaxation with zero quadratic term. We evaluate the inequality on
+relaxation with zero quadratic term. Many of its rows bound one flow $q$ by
+lines $q - k_i a^top x <= c_i$ around a curve, where $a^top x$ is the mean
+level over a step. The solver receives the level once, as a variable $u$ with
+$u = a^top x$, and the lines $q - k_i u <= c_i$. Those that are no edge of the
+polygon they bound in the plane of $q$ and $u$, within the ranges of both, are
+left out. This changes neither the feasible set nor the meaning of the prices of the
+other rows. A row left out has price zero.
+
+We evaluate the inequality on
 the original affine rows with outward rounding, enclosing the reduced
 costs before maximizing over each variable interval. This charges for
 stationarity error even at an incomplete iterate. We skip this calculation

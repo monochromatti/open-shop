@@ -335,6 +335,58 @@ an hour, or removing one short run or stop, raised the income of the best
 seven-day schedules in 10 of 68 trials, by 0.008% at most. Each trial took
 about ten seconds.
 
+## Clarabel instead of PIQP
+
+Both are interior-point solvers. PIQP stores a row `l ≤ g·x ≤ u` as one row and
+the limits of a variable as none. Clarabel stores a row for every finite limit.
+It got the same programs in a form that suits it better:
+
+| Change | Effect |
+| --- | --- |
+| Pass a step in units of the trust radius, with prices in units of the penalty | 8 instead of 17 iterations per quadratic program over seven days with a fixed tunnel, 11 instead of 18 with distributed flow. 148 programs that used to end without an optimum now reach it. No effect while the radius is one |
+| Store the level that many lines around a curve share as one variable, and leave out lines that are no edge | Up to 20% less time in linear programs |
+| Leave out limits of a variable that follow from a row | 10 to 17% less time in quadratic programs |
+| Count the lower and the upper limit of a row separately, with a slack only where the limit is violated | 6 and 24% less time in the first dispatch of two Tokke–Vinje weeks |
+| Ask for rows as exact as the optimum needs | 10% less time in linear programs |
+
+Time to the first verified schedule, with the two versions run in turn:
+
+| Watercourses | PIQP | Clarabel | Geometric mean of the ratios |
+| --- | --- | --- | --- |
+| Eight synthetic, 7 days | 7.6 s | 6.8 s | 1.01 |
+| Seven synthetic, 14 days | 9.6 s | 8.0 s | 0.92 |
+| Ten Tokke–Vinje weeks | 118.4 s | 145.0 s | 1.26 |
+
+The sums leave out a case in which one version found no schedule in time:
+neither did for `small-forebay-distributed` over 14 days, and only Clarabel did
+for March 2024. Each case ran once. Incomes differ by at most 0.5%, in both
+directions. The April 2020 week has the largest ratio, 2.2. PIQP returned a
+schedule from an early plan there, Clarabel from a later one.
+
+On Tokke–Vinje the linear programs take about as long as with PIQP. The first
+dispatch takes 1.5 to 1.6 times as long, with 6 to 8% more iterations. On
+recorded programs with equal iteration counts, one iteration takes 10.1 instead
+of 6.5 ms:
+
+| Part of an iteration | PIQP | Clarabel | Reason |
+| --- | --- | --- | --- |
+| Factorization | 3.1 ms | 4.0 ms | Each limit adds a row to the matrix |
+| Triangular solves | 0.9 ms | 1.7 ms | Three instead of two for each iteration, with longer vectors |
+| Vector operations | 2.5 ms | 4.4 ms | 27,000 to 33,000 limits, most of them of single variables, for about 12,000 variables |
+
+A dispatch step limits every variable to the trust region, so these rows belong
+to the problem. The solver could treat them without rows, but its published
+version has no such interface. These did not help:
+
+| Idea | Result |
+| --- | --- |
+| Start linear programs with few rows, or quadratic programs with few limits of variables | The extra rounds cost as much as they save, since an interior-point solver cannot start from the previous optimum |
+| Eliminate fewer equations | Slower |
+| The multithreaded factorization `faer` | 44.8 instead of 16.0 s for the Tokke–Vinje linear programs |
+| Other orders of rows and columns | 10% faster or slower, without a pattern |
+| Rescale linear programs | Slower |
+| Looser tolerances in quadratic programs | At most 15% on Tokke–Vinje, but stored volumes need the present ones |
+
 ## What did not help
 
 | Idea | Result |

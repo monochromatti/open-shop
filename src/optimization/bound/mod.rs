@@ -34,6 +34,7 @@ mod decisions;
 mod dispatcher;
 mod dual;
 mod energy;
+mod fans;
 mod gates;
 mod hydraulics;
 mod linearized;

@@ -5,11 +5,12 @@
 use super::{
     cuts::Cut,
     dual::Solution,
+    fans::{Line, compact},
     ranges::{Propagation, Row, Rows},
 };
 use crate::{
     Bounds,
-    numerics::accuracy::{LINEAR, PHYSICAL},
+    numerics::accuracy::{LINEAR, PHYSICAL, SHARE},
     optimization::nlp::quadratic::{CscMatrix, QUICK_PROOF, QpConfig, QpSolver, QpStatus},
 };
 use oximo::{Model, expr::extract_linear, prelude::VarId};
@@ -95,9 +96,17 @@ impl Program {
         (self.lb.clone(), self.ub.clone())
     }
 
+    /// Accuracy of the rows, by enough finer than that of the optimal value
+    /// that their errors do not show in it. The solver improves both together,
+    /// so exact rows would cost time even for a rough optimum.
+    fn residual(&self) -> f64 {
+        (SHARE * SHARE * self.accuracy).max(PHYSICAL)
+    }
+
     /// The continuous optimum, as near as the solver came.
     pub fn optimum(&self) -> Option<Solution> {
-        self.solve(0., QUICK_PROOF).map(|(solution, _)| solution)
+        let solution = self.solve(0., self.residual(), QUICK_PROOF);
+        solution.map(|(solution, _)| solution)
     }
 
     /// An optimum that keeps a distance above the solver's error from every
@@ -106,8 +115,8 @@ impl Program {
     pub fn point(&self) -> Result<Vec<f64>, Option<Row>> {
         // Small errors in every column can outweigh a contradiction, so a
         // quick proof need not hold.
-        for proof in [QUICK_PROOF, PHYSICAL] {
-            let (solution, status) = self.solve(PHYSICAL, proof).ok_or(None)?;
+        for (error, proof) in [(self.residual(), QUICK_PROOF), (PHYSICAL, PHYSICAL)] {
+            let (solution, status) = self.solve(error, error, proof).ok_or(None)?;
             // Rounding can keep the solver from proving that a good point is
             // the optimum, so check the point itself.
             if status == QpStatus::Solved || self.obeyed(&solution.point) {
@@ -192,10 +201,10 @@ impl Program {
         self.lb[column.index()] == self.ub[column.index()]
     }
 
-    /// Solve with every range narrowed by `margin` at both ends. Also says
-    /// whether the solver reached the optimum. Without one, the prices are
-    /// multipliers that may show why. `proof` is the error at which the solver
-    /// takes them for a proof.
+    /// Solve with every range narrowed by `margin` at both ends and rows that
+    /// hold to `residual`. Also says whether the solver reached the optimum.
+    /// Without one, the prices are multipliers that may show why. `proof` is
+    /// the error at which the solver takes them for a proof.
     ///
     /// Ranges differ by many orders of magnitude: a bypass can be a thousand
     /// times as wide as a turbine. The solver therefore works with each
@@ -211,8 +220,9 @@ impl Program {
     /// row that no point within the ranges can violate has zero price. The
     /// solver receives neither. Decisions can determine a column up to
     /// rounding, and stretching such a range to one would turn the rounding
-    /// into a contradiction.
-    fn solve(&self, margin: f64, proof: f64) -> Option<(Solution, QpStatus)> {
+    /// into a contradiction. Rows around one curve take their shortest form
+    /// (`fans.rs`).
+    fn solve(&self, margin: f64, residual: f64, proof: f64) -> Option<(Solution, QpStatus)> {
         let narrow = |l: f64, u: f64| {
             if u - l > 4. * margin {
                 (l + margin, u - margin)
@@ -233,11 +243,9 @@ impl Program {
                 point[j] = 0_f64.clamp(l, u);
             }
         }
-        let mut equalities = vec![vec![]; free.len()];
-        let mut inequalities = vec![vec![]; free.len()];
-        let (mut rhs, mut lower, mut upper) = (vec![], vec![], vec![]);
-        // Row and scale of each equality and inequality passed to the solver.
-        let (mut equal, mut ranged) = (vec![], vec![]);
+        // The rows passed to the solver, each with its number and scale.
+        let (mut equalities, mut equal) = (vec![], vec![]);
+        let (mut inequalities, mut ranged) = (vec![], vec![]);
         for (i, row) in self.rows.list.iter().enumerate() {
             if row.redundant(&self.lb, &self.ub)
                 || row.terms.iter().all(|&(j, _)| place[j].is_none())
@@ -245,62 +253,80 @@ impl Program {
                 continue;
             }
             let constant: f64 = row.terms.iter().map(|&(j, a)| a * point[j]).sum();
-            let terms = || {
-                let terms = row.terms.iter();
-                terms.filter_map(|&(j, a)| place[j].map(|c| (c, a * width(j))))
-            };
-            let scale = 1. / terms().fold(0., |largest: f64, (_, a)| largest.max(a.abs()));
-            let (columns, k) = if row.equality {
-                rhs.push((row.lower - constant) * scale);
+            let terms = row.terms.iter();
+            let terms = terms.filter_map(|&(j, a)| place[j].map(|c| (c, a * width(j))));
+            let mut terms: Vec<_> = terms.collect();
+            let scale = 1. / terms.iter().fold(0., |m: f64, (_, a)| m.max(a.abs()));
+            for (_, a) in &mut terms {
+                *a *= scale;
+            }
+            let [lower, upper] = [row.lower, row.upper].map(|limit| (limit - constant) * scale);
+            if row.equality {
+                equalities.push((terms, lower));
                 equal.push((i, scale));
-                (&mut equalities, rhs.len() - 1)
             } else {
-                let (l, u) = narrow(
-                    (row.lower - constant) * scale,
-                    (row.upper - constant) * scale,
-                );
-                lower.push(l);
-                upper.push(u);
+                let (lower, upper) = narrow(lower, upper);
+                inequalities.push(Line {
+                    terms,
+                    lower,
+                    upper,
+                });
                 ranged.push((i, scale));
-                (&mut inequalities, lower.len() - 1)
-            };
-            for (c, a) in terms() {
-                columns[c].push((k, a * scale));
             }
         }
         let mut prices = vec![0.; self.rows.list.len()];
         if free.is_empty() {
             return Some((Solution { point, prices }, QpStatus::Solved));
         }
-        let cost: Vec<_> = free.iter().map(|&j| self.cost[j] * width(j)).collect();
-        let (lb, ub): (Vec<_>, Vec<_>) = free.iter().map(|_| narrow(0., 1.)).unzip();
+        let sums = compact(&mut inequalities, free.len());
+        let count = free.len() + sums.len();
+        for (column, mut terms) in (free.len()..).zip(sums) {
+            terms.push((column, -1.));
+            equalities.push((terms, 0.));
+        }
+        let mut remain = inequalities.iter().map(Line::limits);
+        ranged.retain(|_| remain.next() == Some(true));
+        inequalities.retain(Line::limits);
+
+        let mut cost: Vec<_> = free.iter().map(|&j| self.cost[j] * width(j)).collect();
+        cost.resize(count, 0.);
+        let (low, high) = narrow(0., 1.);
+        let (mut lb, mut ub) = (vec![low; free.len()], vec![high; free.len()]);
+        lb.resize(count, f64::NEG_INFINITY);
+        ub.resize(count, f64::INFINITY);
+        let rhs: Vec<_> = equalities.iter().map(|&(_, value)| value).collect();
+        let limits = inequalities.iter().map(|line| (line.lower, line.upper));
+        let (lower, upper): (Vec<_>, Vec<_>) = limits.unzip();
         let solution = QpSolver::new()
             .solve_qp(
-                &CscMatrix::zeros(free.len(), free.len()),
+                &CscMatrix::zeros(count, count),
                 &cost,
-                &CscMatrix::from_columns(rhs.len(), equalities),
+                &CscMatrix::from_rows(count, equalities.iter().map(|(terms, _)| &terms[..])),
                 &rhs,
-                &CscMatrix::from_columns(lower.len(), inequalities),
+                &CscMatrix::from_rows(count, inequalities.iter().map(|line| &line.terms[..])),
                 &lower,
                 &upper,
                 &lb,
                 &ub,
                 QpConfig {
                     // The bound holds for any multipliers, and dispatch solves
-                    // the equations of a plan again. Rows need no more than
+                    // the equations of a plan again. Rows never need more than
                     // the accuracy of the replay.
-                    residual: PHYSICAL,
+                    residual,
                     gap_abs: PHYSICAL,
                     gap_rel: self.accuracy,
                     infeasible: proof,
                     // Solves that converge need about 50. Others stop at
                     // rounding, and more iterations change nothing.
                     max_iter: 100,
+                    ..QpConfig::default()
                 },
             )
             .ok()?;
         for (&j, y) in free.iter().zip(solution.x) {
-            point[j] += width(j) * y;
+            // A limit that the solver left out holds to a multiple of the
+            // residual.
+            point[j] = (point[j] + width(j) * y).clamp(self.lb[j], self.ub[j]);
         }
         for (&(i, scale), y) in equal.iter().zip(solution.y) {
             prices[i] = y * scale;
