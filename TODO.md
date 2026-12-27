@@ -11,9 +11,10 @@
   which thread finishes first. Compare versions over repeated runs.
 - The tree search does not get past its first linear program on week-long
   watercourses.
-- A solve can overrun its time limit by up to half a minute on fourteen days, since
-  a linear program cannot be interrupted. The first schedule takes 30 to 60 seconds
-  there. Shorten both.
+- The first schedule takes 30 to 60 seconds on fourteen days, most of it in linear
+  programs of 4 to 10 seconds each. Shorten this.
+- The dispatch threads are idle for 16 to 37% of a week-long or longer solve, since
+  the search has no new plans for them.
 - On real watercourses, a schedule on finer steps often misses a limit on the steps
   of the case, so its gap contains the error of the time steps. Separate the two.
 - Investigate conservative piecewise-linear transport of dispersed arrivals

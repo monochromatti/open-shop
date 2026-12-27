@@ -32,18 +32,18 @@ Results with the inputs that the repository now generates. The gap is that of
 
 | Case | Allowance (s) | Income | Gap | First schedule (s) | Elapsed (s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Tokke–Vinje, 15 April 2020, 7 days | 60 | 92,095 | 7.1% | 8 | 61 |
-| Tokke–Vinje, 15 April 2021, 7 days | 60 | 1,692,650 | 3.6% | 18 | 64 |
-| Tokke–Vinje, 10 October 2022, 7 days | 60 | 30,077,285 | 0.42% | 20 | 66 |
-| Tokke–Vinje, 5 June 2023, 7 days | 60 | 33,343,937 | 0.078% | 14 | 64 |
-| Tokke–Vinje, 15 March 2024, 7 days | 60 | 1,607,191 | 11% | 21 | 61 |
-| Tokke–Vinje, 1 September 2024, 7 days | 60 | 5,774,974 | 0.5% | 20 | 65 |
-| Tokke–Vinje, 15 April 2021, 14 days | 120 | 3,418,565 | 6.9% | 39 | 126 |
-| Tokke–Vinje, 22 November 2021, 14 days | 120 | 16,294,919 | 2.9% | 58 | 144 |
-| Tokke–Vinje, 10 October 2022, 14 days | 120 | 47,810,207 | 0.43% | 47 | 131 |
-| Tokke–Vinje, 5 June 2023, 14 days | 120 | 65,848,825 | 0.25% | 41 | 132 |
-| Tokke–Vinje, 15 March 2024, 14 days | 120 | 3,387,304 | 11% | 57 | 136 |
-| Tokke–Vinje, 1 September 2024, 14 days | 120 | 12,685,618 | 0.57% | 40 | 140 |
+| Tokke–Vinje, 15 April 2020, 7 days | 60 | 93,689 | 5.3% | 5 | 61 |
+| Tokke–Vinje, 15 April 2021, 7 days | 60 | 1,699,642 | 3.2% | 12 | 61 |
+| Tokke–Vinje, 10 October 2022, 7 days | 60 | 30,083,672 | 0.39% | 12 | 61 |
+| Tokke–Vinje, 5 June 2023, 7 days | 60 | 33,336,916 | 0.08% | 9 | 61 |
+| Tokke–Vinje, 15 March 2024, 7 days | 60 | 1,674,917 | 6.1% | 13 | 61 |
+| Tokke–Vinje, 1 September 2024, 7 days | 60 | 5,773,814 | 0.5% | 17 | 61 |
+| Tokke–Vinje, 15 April 2021, 14 days | 120 | 3,558,939 | 2.6% | 33 | 121 |
+| Tokke–Vinje, 22 November 2021, 14 days | 120 | 16,346,154 | 2.5% | 38 | 122 |
+| Tokke–Vinje, 10 October 2022, 14 days | 120 | 47,810,207 | 0.43% | 36 | 121 |
+| Tokke–Vinje, 5 June 2023, 14 days | 120 | 65,848,825 | 0.25% | 28 | 122 |
+| Tokke–Vinje, 15 March 2024, 14 days | 120 | 3,382,638 | 11% | 43 | 122 |
+| Tokke–Vinje, 1 September 2024, 14 days | 120 | 12,678,795 | 0.57% | 30 | 122 |
 
 The synthetic cases are from an earlier version:
 
@@ -58,9 +58,9 @@ The synthetic cases are from an earlier version:
 | `small-forebay`, 7 days | 15 | 435,542 | 4.24% | 0.5 |
 | `small-forebay-distributed`, 7 days | 15 | 447,428 | 6.67% | 4.1 |
 
-The gap is that of the time steps of the case, and six of the twelve schedules
-miss a limit on them, so there it contains the error of the time steps. The time
-limit is overrun by up to 24 seconds, since a linear program cannot be interrupted.
+The gap is that of the time steps of the case. The schedules of November 2021
+and of March 2024 over fourteen days miss a limit on them, so there it contains
+the error of the time steps.
 
 Runs vary. Income differed by 1.7% between two runs of April 2020 for seven days, and
 by 1.5% between two of April 2021 for fourteen: the threads finish in another order,
@@ -345,6 +345,9 @@ about ten seconds.
 | Keep all limits in every quadratic program | 7 to 9 seconds later over fourteen days |
 | Fewer initial rows for stored energy and unit power (−15%) | The first linear program takes as long as before |
 | Choose on/off plans from the multipliers of a dispatch | Promised 1%, but lowered income in 13 of 14 trials. A price holds for small changes of flow only |
+| Improve the plan of the best verified schedule on idle threads, with the laws near it | 0.3% more, 0.1% less and twice the same income in four weeks with 130 seconds |
+| Solve every plan again after it is verified, to the error of its time steps | Up to 0.15% more income in seven of eleven cases, but 2.2% less in the fourteen days of April 2021. A second solve took up to 75 seconds, in which no other plan was tried |
+| Another solver for the linear programs | [HiGHS](https://highs.dev) did not finish the first one of fourteen days in 60 seconds, by an interior-point or a simplex method. PIQP takes 4 to 10 |
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |
 | Keep every processor busy with new plans near the latest linear program | Up to 11% less income in the April 2020 week and 5% or more in two days of March 2024. The processors also solve these programs, and more plans leave less time for each |
 | Remember the dispatched plans when the search starts again on finer steps | The best plan of a small watercourse in 11 instead of 10 of 14 runs, which is within the variation between runs |
