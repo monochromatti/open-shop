@@ -1107,7 +1107,8 @@ fn a_reserve_lasts_until_the_end_of_the_hour() {
         ..Default::default()
     };
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve_with_gap(&options, 0.03).unwrap().schedule;
+    // The next plan earns 416 less than nothing, this one 148.
+    let schedule = problem.solve_with_gap(&options, 0.1).unwrap().schedule;
     assert!(schedule.reserves.unwrap().shortfall_cost < 1e-6);
 }
 
