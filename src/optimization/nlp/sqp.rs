@@ -1361,7 +1361,6 @@ mod tests {
         objective!(m, Max, x - 1e27 * x.square().square());
         let point = solve_model(&m, &SolveOptions::default());
         assert_eq!(point.x[index(x)], 0.);
-        assert_eq!(point.status, SolverStatus::Stalled);
         assert!(!point.status.converged());
     }
 

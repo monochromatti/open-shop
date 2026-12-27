@@ -29,30 +29,26 @@ fn case(transport: RiverTransport) -> ScheduleCase {
 }
 #[test]
 fn tunnel_outfall_keeps_pressure_reference_and_routes_water_only_once() {
-    for transport in [
-        RiverTransport::Fixed { delay: 0.5 },
-        RiverTransport::Distributed {
-            curves: vec![
-                DelayCurve::new(0., vec![0.25, 0.75], vec![1.]).unwrap(),
-                DelayCurve::new(10., vec![0., 0.5], vec![1.]).unwrap(),
-            ],
-        },
+    // At 4 m³/s the mean delays of 0.5 h at rest and 0.25 h at 10 m³/s give 0.4 h.
+    // The river was dry, so the first hour misses the water of that time.
+    for (transport, delay) in [
+        (RiverTransport::Fixed { delay: 0.5 }, 0.5),
+        (
+            RiverTransport::Distributed {
+                curves: vec![
+                    DelayCurve::new(0., vec![0.25, 0.75], vec![1.]).unwrap(),
+                    DelayCurve::new(10., vec![0., 0.5], vec![1.]).unwrap(),
+                ],
+            },
+            0.4,
+        ),
     ] {
         let c = case(transport);
         let s = solve(&c);
         for t in 0..2 {
             assert!((s.tunnel_flow[0][t] - 4.).abs() < 1e-6);
             assert!((s.river_release[0][t] - 4.).abs() < 1e-6);
-            let expected: f64 = c
-                .grid
-                .windows(2)
-                .map(|w| {
-                    c.system.rivers[0]
-                        .transport
-                        .arrival_volume((w[0], w[1]), 4., (c.grid[t], c.grid[t + 1]))
-                        .unwrap()
-                })
-                .sum();
+            let expected = 4. * 3600. * [1. - delay, 2.][t];
             assert!((s.river_arrival_volume[0][t] - expected).abs() < 0.01);
             let total = s.storage.iter().map(|v| v[t + 1]).sum::<f64>() + s.river_storage[0][t + 1];
             assert!((total - 6e5).abs() < 0.01);

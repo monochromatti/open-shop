@@ -160,6 +160,33 @@ fn initial_down_time_prevents_an_early_start() {
 }
 
 #[test]
+fn a_unit_runs_at_a_loss_only_while_stopping_costs_more() {
+    // An hour at the least flow of 5 m³/s earns 10 · 0.00981 · 5 · 80 · 0.9 and
+    // takes 18 000 m³ worth 0.01 each.
+    let loss = 180. - 10. * 0.00981 * 5. * 80. * 0.9;
+    for (cost, runs) in [(0.5 * loss, false), (2. * loss, true)] {
+        let mut case = reservoir_case();
+        case.limits.clear();
+        case.prices = 10.0.into();
+        let lake = &mut case.system.reservoirs[0];
+        lake.level = flat(100.);
+        lake.water_value = 0.01;
+        let unit = &mut case.system.units[0];
+        unit.flow.min = 5.;
+        unit.history = UnitHistory::running(0., 1.);
+        unit.switching.shutdown_cost = cost.into();
+        let lost = if runs { loss } else { cost };
+        let result = SchedulingProblem::new(&case)
+            .unwrap()
+            .solve_with_gap(&SolveOptions::default(), 1e-4)
+            .unwrap();
+        assert_eq!(result.schedule.commitment[0], [runs]);
+        assert!((result.schedule.objective + lost).abs() < 1e-3);
+        assert!((result.bound.upper_bound + lost).abs() < 1e-2);
+    }
+}
+
+#[test]
 fn shutdown_is_charged_once_and_prescribed_dwell_violations_are_rejected() {
     let mut case = reservoir_case();
     prescribe(&mut case, "Unit", vec![false]);
@@ -187,10 +214,6 @@ fn measured_storage_curve_optimizes_across_a_knot_with_exact_energy() {
         "{} vs {expected}",
         result.objective
     );
-    let after = result.storage[0][1];
-    let curve = &case.system.reservoirs[0].level;
-    let potential_change = curve.potential(3e6).unwrap() - curve.potential(after).unwrap();
-    assert!((potential_change - (3e6 - after) * result.head[0][0]).abs() < 1e-5);
 }
 
 #[test]
@@ -236,24 +259,23 @@ fn complete_reservoir_optimization() {
 }
 
 #[test]
-fn storage_head_is_energy_consistent_even_for_equal_volumes() {
+fn mean_level_integrates_the_storage_curve_even_for_equal_volumes() {
     let c = StorageCurve::Polynomial {
         reference_volume: 1e6,
         elevation: 75.,
         slope: 2e-5,
         curvature: 1e-11,
     };
-    for (a, b) in [(1e6, 2e6), (2e6, 1e6), (1e6, 1e6), (1e6, 1e6 + 1e-5)] {
-        let mean = c.mean_level(a, b).unwrap();
-        assert!(mean.is_finite());
-        if a == b {
-            assert_eq!(mean, c.level(a).unwrap());
-        } else {
-            assert!(
-                ((b - a) * mean - (c.potential(b).unwrap() - c.potential(a).unwrap())).abs()
-                    < 1e-7 * (1. + ((b - a) * mean).abs())
-            );
-        }
+    // Over x from 0 to 1 hm³ above the reference, 75 + 20 x + 10 x² has the
+    // mean 75 + 10 + 10/3.
+    let whole = 85. + 10. / 3.;
+    for (a, b, mean) in [
+        (1e6, 2e6, whole),
+        (2e6, 1e6, whole),
+        (2e6, 2e6, 105.),
+        (1e6, 1e6 + 1e-5, 75.),
+    ] {
+        assert!((c.mean_level(a, b).unwrap() - mean).abs() < 1e-9);
     }
 }
 

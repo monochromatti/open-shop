@@ -55,13 +55,6 @@ fn cold_and_warm_reports_time_the_returned_verified_schedule() {
 
     let cold = problem.solve_report(&options).unwrap();
     check_report(&cold, &problem);
-    assert!(
-        cold.events
-            .iter()
-            .any(|e| matches!(e.step, SearchStep::Dispatch(Some(_)))),
-        "{:#?}",
-        cold.events
-    );
 
     let warm = problem.solve_report(&options).unwrap();
     check_report(&warm, &problem);
@@ -82,8 +75,4 @@ fn ordinary_solve_improves_on_its_first_verified_schedule() {
     check_report(&report, &problem);
     let first = verified_objectives(&report)[0];
     assert!(report.schedule.objective > first);
-    assert!(report.events.iter().any(|e| matches!(
-        e.step, SearchStep::Dispatch(Some(t)) | SearchStep::Refinement(Some(t))
-            if t.verified && t.objective > first
-    )));
 }

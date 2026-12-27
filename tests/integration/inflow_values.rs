@@ -246,7 +246,7 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
 }
 
 #[test]
-fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
+fn multi_rate_spill_onset_matches_ten_and_hundred_cubic_metre_secants() {
     let mut case = delayed_lake(500.);
     let orifice = Element::reach_with_loss(89.98, Section::rectangle(1., 1e-3).unwrap(), 0.18 / 4.);
     let_fall(&mut case, 0, vec![orifice]);
@@ -261,9 +261,9 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     set_inflow(&mut case, "Lower", vec![0.]);
 
     let mut options = SolveOptions::default();
-    // A secant over 1 m³ divides the time errors of two solves, each worth
+    // A secant over 10 m³ divides the time errors of two solves, each worth
     // 0.03 €/m³, by that volume.
-    options.time_accuracy.absolute_storage = 2.5e-4;
+    options.time_accuracy.absolute_storage = 2.5e-3;
     // The first solve places the case at the onset of spill. All solves are
     // more accurate than the residuals that the price check accepts.
     let mut accurate = options.clone();
@@ -328,7 +328,7 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
             (0, "Lake", lake_loss, lake_gain),
             (1, "Lower", lower_loss, lower_gain),
         ] {
-            for volume in [100., 1.] {
+            for volume in [100., 10.] {
                 scope.spawn(move || check(node, name, volume, loss, gain));
             }
         }

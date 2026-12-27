@@ -677,12 +677,12 @@ fn dispatch_supplies_a_station_at_a_junction() {
 
 /// Solve the case and bound the result on its own steps.
 fn solve(c: &ScheduleCase) -> (Schedule, ObjectiveBound) {
-    let options = within(5.);
+    let options = within(2.);
     let mut problem = SchedulingProblem::new(c).unwrap();
     let s = problem.solve(&options).unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.time_error.as_ref().unwrap().converged());
-    let bound = problem.objective_bound(&s, BoundScope::Case, 5.).unwrap();
+    let bound = problem.objective_bound(&s, BoundScope::Case, 2.).unwrap();
     assert!(bound.upper_bound >= s.objective, "{bound:?}");
     (s, bound)
 }

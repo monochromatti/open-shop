@@ -350,13 +350,10 @@ fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
     assert!((s.river_withdrawal[0][0] - 1.).abs() < 1e-5);
     assert!((s.river_withdrawal[0][1] - 4.).abs() < 1e-5);
 
-    // The compact relaxation determines the withdrawal.
-    // No pressure model is needed, even with nonzero natural inflow.
     let result = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(&within(3.), 1e-5)
         .unwrap();
-    assert!(result.bound.coupled_upper_bound.is_none());
     let withdrawn = &result.schedule.controls().unwrap().river_withdrawal[0];
     assert!((withdrawn[0] - 1.).abs() < 1e-4);
     assert!((withdrawn[1] - 4.).abs() < 1e-4);

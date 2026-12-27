@@ -31,7 +31,7 @@ fn full_grid_recovers_one_profitable_hour_with_limited_water() {
     lake.water_value = 0.;
     lake.level = flat(120.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let options = within(5.);
+    let options = within(3.);
     let result = problem.solve_with_gap(&options, 1e-5).unwrap();
     assert_eq!(result.bound.scope, BoundScope::Case);
     assert!(result.bound.relative_gap <= 1e-5);

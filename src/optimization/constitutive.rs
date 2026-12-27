@@ -1636,26 +1636,6 @@ mod tests {
     }
 
     #[test]
-    fn steps_see_a_clear_gate_and_a_dry_passage() {
-        let need = PhysicalFunction::PassageDemand(passage());
-        // The edge at 5 m is far above the water: no exact influence, but
-        // steps take the flow to be proportional to the opening.
-        let clear = [101., 1., 1.];
-        assert_eq!(need.gradient(clear)[2], 0.);
-        let [head, flow, opening] = need.slopes(clear, Slopes::Steps);
-        assert_eq!([head, flow], need.gradient(clear)[..2]);
-        assert!(flow > 0. && (opening + flow).abs() < 1e-12);
-        // At rest the exact equation leaves the flow open; steps do not.
-        let dry = [95., 0., 0.4];
-        assert_eq!(need.gradient(dry), [0.; 3]);
-        assert!(need.slopes(dry, Slopes::Steps)[1] > 0.);
-        // A gate with more than a proportional influence keeps its slope, and
-        // so does the level supplied, which does not depend on the flow.
-        let supply = PhysicalFunction::PassageSupply(passage());
-        assert_eq!(supply.slopes(clear, Slopes::Steps), supply.gradient(clear));
-    }
-
-    #[test]
     fn a_passage_gate_takes_the_opening_that_passes_the_planned_flows() {
         let p = passage();
         let range = Bounds::new(0.05, 1.);

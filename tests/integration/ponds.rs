@@ -117,10 +117,14 @@ fn measured_forebay_curve_integrates_the_complete_delayed_storage_path() {
     let result = solve(&case);
     let middle = result.storage[1][1] + 1800. * (result.unit_flow[0][0] - result.unit_flow[1][1]);
     assert!((-0.01..=1000.01).contains(&middle));
-    let curve = &case.system.reservoirs[1].level;
+    let level = |v: f64| match v {
+        v if v < 400. => 45. + 3. * v / 400.,
+        v if v < 600. => 48. + 3. * (v - 400.) / 200.,
+        v => 51. + 4. * (v - 600.) / 400.,
+    };
     let mean = |a: f64, b: f64| {
         if a == b {
-            return curve.trial_level(a);
+            return level(a);
         }
         let (lo, hi) = (a.min(b), a.max(b));
         let mut knots = vec![lo];
@@ -128,7 +132,7 @@ fn measured_forebay_curve_integrates_the_complete_delayed_storage_path() {
         knots.push(hi);
         knots
             .windows(2)
-            .map(|w| (w[1] - w[0]) * (curve.trial_level(w[0]) + curve.trial_level(w[1])) / 2.)
+            .map(|w| (w[1] - w[0]) * (level(w[0]) + level(w[1])) / 2.)
             .sum::<f64>()
             / (hi - lo)
     };

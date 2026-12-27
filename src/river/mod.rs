@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn small_regulating_basins_refine_without_refining_the_upstream_reservoir() {
+    fn basins_with_steps_of_their_own_conserve_water_and_survive_a_restart() {
         let mut incoming = reach("Supply", "Lake", "Upper", 0.);
         incoming.transport = crate::RiverTransport::Distributed {
             curves: vec![
@@ -649,6 +649,7 @@ mod tests {
             resolved.validation, resolved.time_error
         );
         assert!(resolved.time_error.as_ref().unwrap().converged());
+        // The basins need finer steps than the lake above them.
         assert!(resolved.time.node(1).len() > resolved.time.node(0).len());
         // Verify physical conservation over the entire watercourse, including
         // both the incoming historical water and the outlet's water in transit.
@@ -1011,7 +1012,6 @@ mod tests {
                 .sum();
             assert!((volume + inventory - 18000.).abs() < 1e-8);
             assert!(error < 1e-8, "{n}: {error}");
-            assert!(!routing.has_projection);
         }
     }
 

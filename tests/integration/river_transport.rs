@@ -235,7 +235,7 @@ fn exact_transport_bounded_search_verifies_on_its_own_representation() {
     assert!((result.schedule.objective - exact).abs() < 1e-8);
     assert!(result.bound.upper_bound >= exact - 1e-8);
     let fine = replay_finer(&session, &result.schedule);
-    assert_eq!(fine.transport_substeps, 1);
+    assert!((fine.objective - exact).abs() < 1e-8);
 }
 
 #[test]
@@ -310,7 +310,7 @@ fn a_unit_without_enough_water_stays_off() {
     if let StorageCurve::Polynomial { slope, .. } = &mut forebay.level {
         *slope = 0.00125;
     }
-    let options = within(5.);
+    let options = within(3.);
     let session = SchedulingProblem::new(&case).unwrap();
     let report = session.bounded_report(&options, 0.05).unwrap();
     let BoundedOutcome::Verified(result) = report.outcome else {

@@ -66,7 +66,8 @@ fn global_bound_encloses_the_reconstructed_tabulated_network() {
         .objective_bound(&schedule, BoundScope::Case, 1.)
         .unwrap();
     assert!((bound.feasible_value - schedule.objective).abs() < 1e-5);
-    assert!(bound.absolute_gap >= 0. && bound.relative_gap.is_finite());
+    assert!(bound.upper_bound >= schedule.objective);
+    assert!(bound.relative_gap < 0.1, "{bound:?}");
 }
 
 fn penstock_case() -> ScheduleCase {
@@ -117,7 +118,6 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
     let exact = 100. * 0.00981 * 0.9 * 10. * (100. - 0.2 * 100.);
     assert!(bound.upper_bound >= exact - 1e-4, "{bound:?}");
     assert!(bound.upper_bound <= exact + 1e-2, "{bound:?}");
-    assert!(bound.coupled_upper_bound.is_some());
 
     // Without a schedule, the search must close the gap by itself.
     let cold = SchedulingProblem::new(&case)
@@ -185,7 +185,6 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
     let bound = problem
         .objective_bound(&schedule, BoundScope::Case, 4.)
         .unwrap();
-    assert!(bound.coupled_upper_bound.is_some(), "{bound:?}");
     assert!(bound.absolute_gap < 1e-2, "{bound:?}");
 }
 
@@ -306,7 +305,6 @@ fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     let result = problem
         .solve_with_gap(&SolveOptions::default(), 1e-5)
         .unwrap();
-    assert!(result.bound.coupled_upper_bound.is_none());
     assert!(result.schedule.validation.feasible);
     assert!((result.schedule.objective - exact).abs() < 1e-4);
     assert!((result.bound.upper_bound - exact).abs() < 1e-4);
@@ -334,7 +332,6 @@ fn parallel_penstocks_enclose_the_analytic_optimum() {
         .unwrap();
     let result = problem.solve_with_gap(&options, 1e-5).unwrap();
     assert!(result.bound.upper_bound >= exact - 1e-5);
-    assert!(result.bound.coupled_upper_bound.is_none());
 }
 
 #[test]
@@ -352,7 +349,6 @@ fn cold_dispatch_restores_the_minimum_head_at_a_binding_discharge() {
         .solve_with_gap(&within(4.), 0.6)
         .unwrap();
     assert!(projected.schedule.validation.feasible);
-    assert!(projected.bound.coupled_upper_bound.is_none());
     assert!(projected.schedule.objective <= exact + 1e-4);
     let result = SchedulingProblem::new(&case)
         .unwrap()
@@ -408,7 +404,6 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
     let result = problem.solve_with_gap(&options, 0.01).unwrap();
     assert!(result.bound.upper_bound >= exact - 1e-5);
     assert!(result.bound.upper_bound <= factor * 91. + 1e-4);
-    assert!(result.bound.coupled_upper_bound.is_none());
 }
 
 #[test]
@@ -441,7 +436,6 @@ fn stored_energy_bounds_partial_load_over_unequal_steps() {
     let result = problem.solve_with_gap(&options, 1e-5).unwrap();
     assert!(result.bound.upper_bound >= exact - 1e-5);
     assert!(result.bound.upper_bound <= exact + 1e-3);
-    assert!(result.bound.coupled_upper_bound.is_none());
 }
 
 /// A small lake whose level falls markedly as it is used, a shared tunnel and
@@ -492,25 +486,34 @@ fn shallow_lake_case() -> ScheduleCase {
     case
 }
 
-#[test]
-fn no_commitment_exceeds_the_reported_bound() {
-    let case = shallow_lake_case();
-    let options = SolveOptions::default();
+/// The highest income over every on/off plan, each solved by itself, and the
+/// number of plans that can run.
+fn best_of_all_plans(case: &ScheduleCase, options: &SolveOptions) -> (f64, usize) {
     let intervals = case.grid.len() - 1;
     let mut best = f64::NEG_INFINITY;
     let mut solved = 0;
-    for plan in 0_u32..1 << (2 * intervals) {
+    for plan in 0_u32..1 << (case.system.units.len() * intervals) {
         let mut fixed = case.clone();
         for (g, unit) in case.system.units.iter().enumerate() {
             let on = (0..intervals).map(|j| plan >> (g * intervals + j) & 1 == 1);
             prescribe(&mut fixed, &unit.name, on.collect());
         }
-        if let Ok(schedule) = SchedulingProblem::new(&fixed).unwrap().solve(&options) {
-            assert!(schedule.validation.feasible);
+        let schedule = SchedulingProblem::new(&fixed).unwrap().solve(options);
+        if let Ok(schedule) = schedule
+            && schedule.validation.feasible
+        {
             best = best.max(schedule.objective);
             solved += 1;
         }
     }
+    (best, solved)
+}
+
+#[test]
+fn no_commitment_exceeds_the_reported_bound() {
+    let case = shallow_lake_case();
+    let options = SolveOptions::default();
+    let (best, solved) = best_of_all_plans(&case, &options);
     assert!(solved > 32, "only {solved} plans can run");
     for gap in [1e-2, 1e-4] {
         let result = SchedulingProblem::new(&case)
@@ -694,6 +697,8 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
         .solve_with_gap(&within(10.), 2.)
         .unwrap();
     assert!(result.schedule.validation.feasible);
+    let best = best_of_all_plans(&case, &SolveOptions::default()).0;
+    assert!(result.bound.upper_bound >= best - 1e-6 * best.abs());
 }
 
 /// Three equal units at a fixed discharge, of which one holds reserve. SCIP
@@ -745,7 +750,9 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
         .unwrap()
         .solve_with_gap(&SolveOptions::default(), 1e-3)
         .unwrap();
-    assert!(result.bound.upper_bound >= result.schedule.objective);
+    let best = best_of_all_plans(&case, &SolveOptions::default()).0;
+    assert!(result.bound.upper_bound >= best - 1e-6 * best.abs());
+    assert!(result.schedule.objective >= best - 1e-3 * best.abs());
 }
 
 /// Emptying a lake through its bypass wastes more water than any better
@@ -974,7 +981,7 @@ fn a_tiny_forebay_below_a_slow_river_gets_a_schedule() {
     });
     case.system.reservoirs[0].inflow = 9.0.into();
     case.system.reservoirs[1].inflow = 6.0.into();
-    let options = within(4.);
+    let options = within(2.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve_with_gap(&options, 0.03).unwrap().schedule;
     assert!(schedule.validation.feasible);
@@ -1027,7 +1034,7 @@ fn a_pond_too_small_for_a_pause_keeps_the_unit_above_it_running() {
         }
     }))
     .unwrap();
-    let options = within(5.);
+    let options = within(2.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&options).unwrap();
     assert!(schedule.validation.feasible);

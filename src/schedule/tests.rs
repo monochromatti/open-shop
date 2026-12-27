@@ -687,6 +687,35 @@ fn delayed_forebay_case() -> ScheduleCase {
 }
 
 #[test]
+fn validation_finds_lost_water_and_flow_through_a_closed_gate() {
+    let mut case = reservoir_case();
+    prescribe(&mut case, "Unit", vec![false]);
+    case.system.tunnels = vec![crate::Tunnel {
+        gate: Some(crate::Gate::fixed(0.)),
+        ..crate::Tunnel::new("Gate", "Lake", "Sea", 50., crate::Element::loss_gate(1.))
+    }];
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let result = problem.solve(&SolveOptions::default()).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    let check = |change: &dyn Fn(&mut Schedule)| {
+        let mut changed = result.clone();
+        change(&mut changed);
+        crate::schedule::trajectory::evaluate(&problem.problem, changed, vec![], None, 1e-7)
+            .unwrap()
+            .validation
+    };
+    // 36 m³ vanish within the hour.
+    let lost = check(&|s| s.storage[0][1] -= 36.);
+    assert!(!lost.feasible && (lost.water_balance - 0.01).abs() < 1e-8);
+    // The same water leaves through the closed gate.
+    let leak = check(&|s| {
+        s.storage[0][1] -= 36.;
+        s.tunnel_flow[0][0] += 0.01;
+    });
+    assert!(!leak.feasible && leak.water_balance < 1e-8);
+}
+
+#[test]
 fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
     let mut case = reservoir_case();
     prescribe(&mut case, "Unit", vec![false]);
@@ -754,7 +783,6 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         )
         .unwrap();
     assert_eq!(interrupted.upper_bound, bound.upper_bound);
-    assert!(interrupted.coupled_upper_bound.is_none());
     // A first pass has no prior dual, even with a verified primal schedule.
     assert!(matches!(
         problem.solve_relaxation(
