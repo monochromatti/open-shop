@@ -243,7 +243,8 @@ impl Default for QpConfig {
 }
 
 impl QpConfig {
-    fn settings(self) -> DefaultSettings<f64> {
+    /// `linear` if the program has no quadratic term.
+    fn settings(self, linear: bool) -> DefaultSettings<f64> {
         DefaultSettings {
             verbose: false,
             max_threads: 1,
@@ -254,11 +255,14 @@ impl QpConfig {
             tol_infeas_rel: self.infeasible,
             // Presolve would forbid new data in an existing factorization.
             presolve_enable: false,
-            // The programs reach their accuracy in as many iterations without
-            // refined Newton steps, which cost half as much again. A smaller
-            // regularization makes up for the missing refinement.
-            iterative_refinement_enable: false,
-            static_regularization_constant: 1e-10,
+            // Large dispatch programs stall short of their accuracy without
+            // refined Newton steps. Linear programs reach theirs in as many
+            // iterations without them, with a smaller regularization, and
+            // take two thirds of the time.
+            iterative_refinement_enable: !linear,
+            iterative_refinement_reltol: 0.1 * LINEAR,
+            iterative_refinement_abstol: LINEAR,
+            static_regularization_constant: if linear { 1e-10 } else { 1e-8 },
             ..Default::default()
         }
     }
@@ -422,7 +426,7 @@ impl QpSolver {
         right.extend(self.columns.right_sides(x_l, x_u));
 
         let failed = |e: &dyn std::fmt::Display| Error::Solver(format!("Clarabel: {e}"));
-        let settings = config.settings();
+        let settings = config.settings(self.p_mat.nnz() == 0);
         let solver = if let Some(solver) = &mut self.solver {
             solver.update_settings(settings).map_err(|e| failed(&e))?;
             if new_matrices {
