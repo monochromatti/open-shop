@@ -60,7 +60,7 @@ the feasible reservoir and tunnel trajectories during actual reserve activation.
 - A complete plan and its nonlinear dispatch stationary point are not global
   bounds.
   The separate objective-bound calculation compares a reconstructed value with
-  a numerical SCIP upper bound on a specified common finite time grid.
+  a numerical upper bound on the time steps of the case.
 
 The [Lean proof project](../formal/README.md) checks selected real-arithmetic
 identities and counterexamples. Floating-point evaluation, solver behavior

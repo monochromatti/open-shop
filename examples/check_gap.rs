@@ -25,23 +25,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let report = problem.bounded_report(&options, gap)?;
     let elapsed = start.elapsed().as_secs_f64();
     let first = report
-        .timings
         .first_verified
         .map_or_else(|| "none".into(), |t| format!("{:.3}s", t.as_secs_f64()));
-    let timing = format!(
-        "first_verified={first} bounding={:.3}s reconstruction={:.3}s replay={:.3}s dispatch={:.3}s search={:.3}s elapsed={elapsed:.3}s",
-        report.timings.bounding.as_secs_f64(),
-        report.timings.reconstruction.as_secs_f64(),
-        report.timings.replay.as_secs_f64(),
-        report.timings.dispatch.as_secs_f64(),
-        report.timings.elapsed.as_secs_f64()
-    );
+    let timing = format!("first_verified={first} elapsed={elapsed:.3}s");
     match report.outcome {
         BoundedOutcome::Verified(result) => {
             let bound = result.bound;
             println!(
-                "objective={:.2} upper={:.2} gap={:.3}% {timing}",
+                "objective={:.2} on_case_steps={:.2} upper={:.2} gap={:.3}% {timing}",
                 bound.feasible_value,
+                bound.value_on_case_steps.unwrap_or(f64::NAN),
                 bound.upper_bound,
                 100. * bound.relative_gap
             );
@@ -49,7 +42,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Err("verified schedule outside requested gap".into());
             }
         }
-        BoundedOutcome::Unverified { upper_bound, .. } => {
+        BoundedOutcome::Unverified { upper_bound } => {
             println!("objective=none upper={upper_bound:.2} gap=none {timing}");
             return Err("no verified schedule".into());
         }

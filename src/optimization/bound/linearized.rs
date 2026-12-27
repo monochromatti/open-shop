@@ -245,7 +245,7 @@ impl<'p> LocalLaws<'p> {
         network: &Network<'_, '_>,
         gates: &Gates<'_>,
         heads: &'p [Vec<Bounds>],
-        deadline: Deadline<'_>,
+        deadline: Deadline,
     ) -> Option<Self> {
         let terms = |x: Expr<'_>| extract_linear(&model.arena(), x.id).map(LinearTerms::into_owned);
         let mean = |r: usize| move |t: usize| terms(network.mean_volume(problem, r, t));

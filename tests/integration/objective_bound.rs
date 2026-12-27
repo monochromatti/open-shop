@@ -95,8 +95,6 @@ fn global_bound_encloses_the_reconstructed_tabulated_network() {
     let bound = problem
         .objective_bound(&schedule, BoundScope::Case, 1.)
         .unwrap();
-    assert_eq!(bound.hydraulic_grid, schedule.grid);
-    assert_eq!(bound.transport_substeps, schedule.transport_substeps);
     assert!((bound.feasible_value - schedule.objective).abs() < 1e-5);
     assert!(bound.absolute_gap >= 0. && bound.relative_gap.is_finite());
 }
@@ -341,7 +339,6 @@ fn single_penstock_bound_covers_drawdown_after_cold_projection() {
         let result = problem.solve_with_gap(&options, accuracy / exact).unwrap();
         assert!(result.bound.upper_bound >= exact - 1e-4);
         assert!((result.schedule.objective - exact).abs() < accuracy);
-        assert_eq!(result.schedule.grid, result.bound.hydraulic_grid);
         let (fine, error) = problem
             .validate_replay(&result.schedule, &options.time_accuracy)
             .unwrap();
@@ -658,7 +655,7 @@ fn no_commitment_exceeds_the_reported_bound() {
 }
 
 #[test]
-fn a_plan_with_finer_steps_than_the_case_is_bounded_on_its_own_steps() {
+fn a_plan_with_finer_steps_than_the_case_is_compared_on_both() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     // A thousandth of the default errors needs steps that the case lacks.
@@ -675,11 +672,13 @@ fn a_plan_with_finer_steps_than_the_case_is_bounded_on_its_own_steps() {
     let problem = SchedulingProblem::new(&case).unwrap();
     let report = problem.bounded_report(&options, 1.).unwrap();
     let BoundedOutcome::Verified(result) = report.outcome else {
-        panic!("no verified schedule: {:?}", report.timings);
+        panic!("no verified schedule: {:?}", report.events);
     };
     assert!(result.schedule.grid.len() > case.grid.len());
-    assert_eq!(result.schedule.grid, result.bound.hydraulic_grid);
     assert!(result.bound.upper_bound >= result.schedule.objective);
+    let coarse = problem.reconstruct(&result.schedule.controls().unwrap());
+    let value = result.bound.value_on_case_steps.unwrap();
+    assert!((value - coarse.unwrap().objective).abs() < 1e-6 * value.abs());
     let (fine, error) = problem
         .validate_replay(&result.schedule, &options.time_accuracy)
         .unwrap();
@@ -1006,7 +1005,7 @@ fn joined_case(
 }
 
 /// A schedule can come with steps too coarse for the accuracy asked of the
-/// bound. The common steps are divided until they resolve it.
+/// solve. They are divided until they resolve it.
 #[test]
 fn a_bound_divides_the_steps_that_are_too_coarse_for_its_accuracy() {
     let case = joined_case(

@@ -516,7 +516,11 @@ impl PreparedProblem<'_> {
         deadline: Deadline,
         mode: ReplayMode,
     ) -> Result<Schedule, Error> {
-        let mut problem = None;
+        let own_steps = schedule.time == self.layout.schedule_time(&self.data.topology)
+            && schedule.transport_substeps == self.routing.transport_substeps;
+        let mut problem = (!own_steps)
+            .then(|| self.on_time_before(&schedule.time, schedule.transport_substeps, deadline))
+            .transpose()?;
         loop {
             if deadline.check().is_err() {
                 schedule.validation.feasible = false;

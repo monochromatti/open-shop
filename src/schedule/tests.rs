@@ -2153,36 +2153,25 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
             "{optimum} {bound:?}"
         );
         assert!(bound.relative_gap <= 1e-5);
-        assert_eq!(bound.hydraulic_grid, result.schedule.grid);
-        assert!(report.timings.first_verified.unwrap() <= report.timings.elapsed);
-        assert!(report.timings.bounding <= report.timings.elapsed);
+        assert!(report.first_verified.unwrap() <= report.elapsed);
         assert!(problem.schedule().is_none());
     }
 }
 
 #[test]
-fn expired_bounded_search_does_not_restart_the_clock_for_a_saved_plan() {
-    use std::time::{Duration, Instant};
+fn a_bounded_search_without_time_keeps_the_saved_plan() {
     let case = reservoir_case();
     let mut session = SchedulingProblem::new(&case).unwrap();
-    let options = SolveOptions {
+    let mut options = SolveOptions {
         time_limit: 2.,
         ..Default::default()
     };
     let result = session.solve_with_gap(&options, 1e-5).unwrap();
-    let mut timings = super::BoundedTimings::default();
-    let expired = Instant::now() - Duration::from_secs(3);
+    options.time_limit = 1e-9;
     assert!(matches!(
-        session.problem.solve_bounded_case(
-            Some(&result.schedule),
-            &options,
-            1e-5,
-            expired,
-            &mut timings,
-        ),
+        session.solve_with_gap(&options, 1e-5),
         Err(Error::TimeLimit)
     ));
-    assert_eq!(timings.bounding, Duration::ZERO);
     assert_eq!(
         session.schedule().unwrap().objective,
         result.schedule.objective
@@ -2374,10 +2363,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         .solve_with_gap(&SolveOptions::default(), 1e-5)
         .unwrap();
     let bound = result.bound;
-    let problem = session
-        .problem
-        .on_mesh(&bound.hydraulic_grid, bound.transport_substeps)
-        .unwrap();
+    let problem = &session.problem;
     let schedule = &result.schedule;
     // An expired allowance must not discard a prior same-grid bound.
     let expired = Deadline::after(Instant::now(), 0.);
@@ -2430,4 +2416,37 @@ fn no_water_passes_a_dry_mouth() {
     assert!(schedule.validation.feasible);
     let inflow = 3600. * (1.88 + 3.93) * 0.0046;
     assert!((schedule.objective - inflow).abs() < 1e-6 * inflow);
+}
+
+#[test]
+fn an_open_tunnel_that_must_exceed_its_capacity_leaves_no_schedule() {
+    // The lake stays tens of metres above the pond, which drives far more water
+    // through the crest than the tunnel may carry.
+    let case: ScheduleCase = serde_json::from_value(serde_json::json!({
+        "grid": [0., 1.],
+        "prices": 50.,
+        "system": {
+            "reservoirs": [
+                lake_json("Lake", [60., 1.9e-4], 2.5e5, 2.4e5, 0.003, &[10.]),
+                lake_json("Pond", [62.4, 1.3e-4], 1.4e5, 7.9e3, 0.007, &[0.]),
+            ],
+            "boundaries": [{"name": "Sea", "head": 0.}],
+            "tunnels": [
+                {"name": "Supply", "source": "Lake", "target": "Intake", "capacity": 60.,
+                    "passage": passage_json([None; 2], 0.005, false)},
+                {"name": "Link", "source": "Pond", "target": "Lake", "capacity": 7.7,
+                    "passage": passage_json([None, Some([60.3, 8.3])], 0.0049, false)},
+            ],
+            "plants": [{"name": "Plant", "source": "Intake", "target": "Sea"}],
+            "units": [{"name": "Unit", "plant": "Plant", "flow": {"min": 5., "max": 15.},
+                "power": {"min": 0., "max": 30.}, "head": {"min": 5., "max": 300.},
+                "efficiency": {"kind": "quadratic", "peak": 0.9, "best_flow": 12.,
+                    "flow_curvature": 0.}}],
+        },
+    }))
+    .unwrap();
+    let report = SchedulingProblem::new(&case)
+        .unwrap()
+        .bounded_report(&SolveOptions::default(), 0.);
+    assert!(matches!(report, Err(Error::Infeasible(_))), "{report:?}");
 }

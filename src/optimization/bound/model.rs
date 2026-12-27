@@ -81,7 +81,7 @@ impl PreparedProblem<'_> {
     pub(crate) fn solve_relaxation(
         &self,
         search: Search<'_>,
-        deadline: Deadline<'_>,
+        deadline: Deadline,
         max_relative_gap: f64,
         dispatch: &Dispatch<'_>,
     ) -> Result<Relaxation, Error> {
@@ -93,7 +93,7 @@ impl PreparedProblem<'_> {
     fn relax(
         &self,
         search: Search<'_>,
-        deadline: Deadline<'_>,
+        deadline: Deadline,
         max_relative_gap: f64,
         dispatch: &Dispatch<'_>,
         known: Option<Known>,
@@ -150,7 +150,7 @@ impl PreparedProblem<'_> {
         let prior = match search {
             Search::Tighten(_, bound) => Some(bound),
             Search::Bound(..) => None,
-            Search::Cold | Search::First | Search::Improve(..) => {
+            Search::Cold | Search::Improve(..) => {
                 let columns = master.command_columns(
                     self,
                     &gates,
@@ -165,15 +165,13 @@ impl PreparedProblem<'_> {
                     let trajectory = self.reconstruct_before(controls, deadline);
                     local.as_ref()?.near(&trajectory.ok()?).ok()
                 };
-                let aim = match search {
-                    Search::First => Aim::AnyPlan,
-                    Search::Improve(plan, _) => {
-                        Aim::Better(Box::new(Candidate::from_schedule(self, plan)?))
-                    }
-                    _ => Aim::Best,
+                // A verified plan may still have better flows.
+                let first = match search {
+                    Search::Improve(plan, _) => Some(Candidate::from_schedule(self, plan)?),
+                    _ => None,
                 };
                 let upper_bound =
-                    cuts.search_plans(columns, dispatch, &laws, deadline, known, aim)?;
+                    cuts.search_plans(columns, dispatch, &laws, deadline, known, first)?;
                 return Ok(Relaxation {
                     upper_bound,
                     coupled_upper_bound: None,
@@ -184,7 +182,7 @@ impl PreparedProblem<'_> {
         // Without plans to dispatch, SCIP may solve the relaxation alone and
         // branch on heads and flows of the coupled equations.
         let remaining = || Duration::from_secs_f64(deadline.remaining());
-        let linear = cuts.tighten(deadline, |_| Ok(false))?;
+        let linear = cuts.tighten(deadline, |_| ())?;
         let mut upper_bound = smallest(smallest(prior, known), linear);
         let mut coupled_upper_bound = None;
         let closed = |bound: Option<f64>| matches!((bound, feasible), (Some(b), Some(v)) if relative_gap(b, v) <= max_relative_gap);
@@ -227,14 +225,6 @@ fn smallest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     a.into_iter().chain(b).reduce(f64::min)
 }
 
-/// What a search for plans is after.
-enum Aim {
-    AnyPlan,
-    Best,
-    /// A better plan than this verified one, which may still have better flows.
-    Better(Box<Candidate>),
-}
-
 /// The linear relaxation, to which each solution adds the energy laws it
 /// violates.
 struct Cuts<'a> {
@@ -274,12 +264,8 @@ impl Cuts<'_> {
 
     /// Solve and cut until no law is violated by more than the gap allows or
     /// the bound settles. `visit` receives each linear program with its
-    /// solution and says whether to stop. Returns the smallest bound.
-    fn tighten(
-        &self,
-        limit: Deadline<'_>,
-        mut visit: impl FnMut(Start) -> Result<bool, Error>,
-    ) -> Result<Option<f64>, Error> {
+    /// solution. Returns the smallest bound.
+    fn tighten(&self, limit: Deadline, mut visit: impl FnMut(Start)) -> Result<Option<f64>, Error> {
         let mut smallest = None;
         let mut last = f64::INFINITY;
         // A linear program between cuts only shows where to cut and which
@@ -299,7 +285,7 @@ impl Cuts<'_> {
                 break;
             };
             let bound = solution.bound(self.model, &program.ranges());
-            let stop = visit(Box::new((program, solution.point.clone())))?;
+            visit(Box::new((program, solution.point.clone())));
             let Some(bound) = objective_upper_bound(bound, self.income_unit) else {
                 break;
             };
@@ -309,7 +295,7 @@ impl Cuts<'_> {
             let allowed = budget(self.gap, self.feasible.unwrap_or(bound));
             let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
             let settled = rows.is_empty() || (last - bound).abs() <= allowed;
-            if stop || (accuracy <= finest && settled) {
+            if accuracy <= finest && settled {
                 break;
             }
             self.add(rows);
@@ -326,9 +312,9 @@ impl Cuts<'_> {
         columns: CommandColumns,
         dispatch: &'d Dispatch<'d>,
         laws: &'d Laws<'d>,
-        deadline: Deadline<'d>,
+        deadline: Deadline,
         known: Option<f64>,
-        aim: Aim,
+        first: Option<Candidate>,
     ) -> Result<f64, Error> {
         order_equal_units(self.model, &columns);
         let bound = std::thread::scope(|scope| {
@@ -341,10 +327,8 @@ impl Cuts<'_> {
                 self.feasible,
                 self.income_unit,
             );
-            // Any plan will do, so try them one by one.
-            let one_by_one = matches!(aim, Aim::AnyPlan);
-            if let Aim::Better(plan) = aim {
-                dispatcher.submit(*plan);
+            if let Some(plan) = first {
+                dispatcher.submit(plan);
             }
             // The tree continues these cuts, so leave it half of the time.
             let half = deadline.within(Instant::now(), deadline.remaining() / 2.);
@@ -356,10 +340,6 @@ impl Cuts<'_> {
                 } else {
                     waiting = Some(start);
                 }
-                if one_by_one {
-                    dispatcher.finish()?;
-                }
-                Ok(deadline.stopped())
             })?;
             if let Some(start) = waiting {
                 dispatcher.complete(start);

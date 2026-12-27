@@ -2215,9 +2215,8 @@ continuous physical time.
 
 How much further could a different commitment improve the schedule?
 To answer this question we compare the reconstructed value $L$ with an
-upper bound $U$ on the same finite model. We take the common refinement
-of the local hydraulic partitions and reconstruct the controls on this
-grid. We then relax the hydraulic equations to obtain a mixed-integer
+upper bound $U$ on the time steps of the case. We relax the hydraulic
+equations on these steps to obtain a mixed-integer
 linear problem whose feasible set contains every physical solution on
 that grid.
 
@@ -2450,7 +2449,7 @@ times the release, as in @eq:arrival.
 
 For a requested relative gap $epsilon >= 0$, the optional bounded
 solve requires a verified objective $L$ and a numerical upper bound $U$
-over all case-permitted commitments on the same common hydraulic grid.
+over all case-permitted commitments on the time steps of the case.
 We require $0 <= U-L <= epsilon max(1, abs(L))$. Failure to establish
 this inequality leaves the saved plan unchanged. This comparison applies
 to the finite model and is subject to the solver's numerical tolerances.
@@ -2817,24 +2816,19 @@ reservoir level.
 These openings are starting values. Dispatch optimizes the opening held in
 each interval.
 
-A bound holds for one hydraulic grid only, and a plan can need finer steps
-than the operating grid. A search with a requested gap therefore first finds
-one verified schedule. Its steps form the common grid for the search and the
-bound. Hydraulic systems can have separate steps, and their errors then add up
-on the common ones. We divide the common steps until the replay with finer steps
-agrees with the schedule to the stated accuracy.
+The bound $U$ holds for the time steps of the case. A plan can need finer steps
+to pass replay. Dispatch divides only the steps that carry the error, separately
+in each hydraulic system, and the schedule keeps them. The search and its linear
+programs stay on the steps of the case.
 
-Where dispatch refines the grid of a later plan, we reconstruct
-its controls on the common grid and check them by finer replay. A plan can fail
-there and still be verified on finer common steps, with income $z'$. Let $z$ be
-the best income on the present ones. Let $epsilon$ be the requested relative
-gap, or the relative accuracy of income on the time steps if that is larger.
-If $z' - z > epsilon max(1, abs(z))$, a bound on the present steps says too
-little about the best schedule. The search then starts again from the better
-plan on its steps. Every such start raises the verified income by more than
-$epsilon$, and income is bounded, so there are finitely many. If time runs
-out before the finer steps have a bound, the last pair of schedule and bound
-on the same steps is returned.
+Let $L$ be the income of the schedule on its own steps, and $L_0$ the
+income of the same controls on the steps of the case. The difference $L-L_0$ is the
+error of the coarser steps, and $L$ can exceed $U$ by it. If the controls meet all
+limits on the steps of the case, they are a feasible point of the model that $U$
+bounds. Then $L_0 <= U$, and we report the gap $(U-L_0)\/max(1, abs(L_0))$. If they
+miss a limit there, we compare $U$ with $L$ instead. The gap then
+contains the error of the time steps and is no strict statement about
+either model.
 
 #block(breakable: false)[
   #bibliography("references.bib", style: "ieee", title: "References")

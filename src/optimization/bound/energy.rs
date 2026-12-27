@@ -701,6 +701,14 @@ impl<'a, 'm> Account<'a, 'm> {
                 range.min.max(level[step.t].min),
                 range.max.min(level[step.t].max),
             );
+            // The level cannot fall fast enough for the capacity of a tunnel.
+            if range.min > range.max {
+                let name = &self.problem.case().system.reservoirs[n].name;
+                return Err(Error::Infeasible(format!(
+                    "no reachable level of {name} in hydraulic step {}",
+                    step.t
+                )));
+            }
         }
         Ok(End {
             above: linear(step.head[n].above)?,

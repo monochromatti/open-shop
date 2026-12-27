@@ -86,20 +86,10 @@ impl<'a> PreparedProblem<'a> {
 
     #[cfg(test)]
     pub fn on_mesh(&self, grid: &[f64], transport_substeps: usize) -> Result<Self, Error> {
-        self.on_mesh_before(grid, transport_substeps, Deadline::default())
-    }
-
-    pub fn on_mesh_before(
-        &self,
-        grid: &[f64],
-        transport_substeps: usize,
-        deadline: Deadline,
-    ) -> Result<Self, Error> {
-        deadline.check()?;
         let case = self.case();
         let mesh = TimeDiscretization::new(&case.grid, grid)?;
         let layout = HydraulicLayout::common(case, &self.data.topology, &mesh)?;
-        self.on_layout_before(mesh, layout, transport_substeps, deadline)
+        self.on_layout_before(mesh, layout, transport_substeps, Deadline::default())
     }
 
     /// Every time in the operating grid and in the given ones.
