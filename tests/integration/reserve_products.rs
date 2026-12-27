@@ -1,5 +1,6 @@
 //! FCR-N, FCR-D, aFRR and mFRR obligations as generic reserve groups on two
 //! units that share one tailrace. See docs/reserves.md for the product rules.
+use crate::support::*;
 use openshop::*;
 
 const GROUPS: [&str; 4] = ["FCR-N", "FCR-D up", "aFRR", "mFRR up"];
@@ -39,23 +40,10 @@ fn case() -> ScheduleCase {
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
                 water_value: 0.0021,
-                history: Default::default(),
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 0.,
-                    curvature: 0.,
-                },
+                ..lake("Lake", flat(100.))
             }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            boundaries: vec![sea(0.)],
             plants: vec![plant],
             units: vec![unit("A"), unit("B")],
             ..Default::default()
@@ -89,12 +77,7 @@ fn per_unit(case: &ScheduleCase, capacity: &ReserveCapacity) -> [[f64; 2]; 2] {
 fn simultaneous_products_share_headroom_once_and_activate_within_unit_limits() {
     let case = case();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let s = problem
-        .solve(&SolveOptions {
-            time_limit: 10.,
-            ..Default::default()
-        })
-        .unwrap();
+    let s = problem.solve(&within(10.)).unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
     let reserve = s.reserves.as_ref().unwrap();
     // Every obligation is met in total; FCR-N symmetrically.
@@ -158,11 +141,9 @@ fn prescribed(up: [[f64; 2]; 4], down: [[f64; 2]; 4]) -> Controls {
             up: members(up),
             down: members(down),
         }),
-        head_guess: None,
         commitment: vec![vec![true], vec![true]],
         unit_flow: vec![vec![8.], vec![8.]],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     }
 }
 
@@ -203,10 +184,7 @@ fn allocations_valid_only_without_shared_headroom_symmetry_or_qualification_are_
     );
     let mut priced = case.clone();
     priced.reserve_groups[0].shortfall_cost = Some(50.);
-    let s = SchedulingProblem::new(&priced)
-        .unwrap()
-        .reconstruct(&prescribed(up, asymmetric))
-        .unwrap();
+    let s = reconstruct(&priced, &prescribed(up, asymmetric));
     assert!(s.validation.feasible);
     let reserve = s.reserves.unwrap();
     assert!((reserve.down_shortfall[0][0] - 2.).abs() < 1e-9);

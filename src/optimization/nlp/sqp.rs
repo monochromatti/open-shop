@@ -1318,8 +1318,14 @@ impl<'a, 'f> Sqp<'a, 'f> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optimization::nlp::{Replayed, prepare, solve as solve_nlp};
+    use crate::optimization::nlp::tests::{index, solve_model};
+    use crate::optimization::nlp::{NlpSolution, Replay, Replayed, prepare, solve as solve_nlp};
     use oximo::prelude::*;
+
+    fn solve_with_replay(m: &Model, options: &SolveOptions, replay: &mut Replay) -> NlpSolution {
+        let problem = prepare(m, vec![]).unwrap();
+        solve_nlp(problem, options, Deadline::default(), 0., Some(replay)).unwrap()
+    }
 
     #[test]
     fn signed_multipliers_require_the_corresponding_active_bound() {
@@ -1341,15 +1347,8 @@ mod tests {
         let margin = 1.0 - 4.0 * x.square();
         constraint!(m, margin.square().square() >= 0.75_f64.powi(4));
         objective!(m, Max, x);
-        let point = solve_nlp(
-            prepare(&m, vec![]).unwrap(),
-            &SolveOptions::default(),
-            Deadline::default(),
-            0.,
-            None,
-        )
-        .unwrap();
-        let flow = point.x[x.var_id().unwrap().index()];
+        let point = solve_model(&m, &SolveOptions::default());
+        let flow = point.x[index(x)];
         assert!((flow - 0.25).abs() < 1e-7, "{flow} {:?}", point.status);
     }
 
@@ -1360,15 +1359,8 @@ mod tests {
         let m = Model::new("narrow profitable interval");
         variable!(m, 0.0 <= x <= 1.0, initial = 0.0);
         objective!(m, Max, x - 1e27 * x.square().square());
-        let point = solve_nlp(
-            prepare(&m, vec![]).unwrap(),
-            &SolveOptions::default(),
-            Deadline::default(),
-            0.,
-            None,
-        )
-        .unwrap();
-        assert_eq!(point.x[x.var_id().unwrap().index()], 0.);
+        let point = solve_model(&m, &SolveOptions::default());
+        assert_eq!(point.x[index(x)], 0.);
         assert_eq!(point.status, SolverStatus::Stalled);
         assert!(!point.status.converged());
     }
@@ -1382,20 +1374,16 @@ mod tests {
         variable!(m, 0.0 <= y <= 1.0, initial = 0.0);
         constraint!(m, 0.001 * x.square() <= 0.001 * y);
         objective!(m, Max, x - 16.0 * x.square().square() - 8.0 * y);
-        let point = solve_nlp(
-            prepare(&m, vec![]).unwrap(),
+        let point = solve_model(
+            &m,
             &SolveOptions {
                 max_iterations: 5,
                 tolerance: 1e-11,
                 ..Default::default()
             },
-            Deadline::default(),
-            0.,
-            None,
-        )
-        .unwrap();
-        let u = point.x[x.var_id().unwrap().index()];
-        let v = point.x[y.var_id().unwrap().index()];
+        );
+        let u = point.x[index(x)];
+        let v = point.x[index(y)];
         assert!(u * u <= v + 1e-8);
         assert!(
             u - 16.0 * u.powi(4) - 8.0 * v > 0.03,
@@ -1414,16 +1402,9 @@ mod tests {
         variable!(m, 0.0 <= y <= 1.0, initial = 0.0);
         constraint!(m, x.square() <= y);
         objective!(m, Max, x - 2.0 * y);
-        let point = solve_nlp(
-            prepare(&m, vec![]).unwrap(),
-            &SolveOptions::default(),
-            Deadline::default(),
-            0.,
-            None,
-        )
-        .unwrap();
-        let u = point.x[x.var_id().unwrap().index()];
-        let cost = point.x[y.var_id().unwrap().index()];
+        let point = solve_model(&m, &SolveOptions::default());
+        let u = point.x[index(x)];
+        let cost = point.x[index(y)];
         assert!(u * u <= cost + 1e-8);
         assert!(
             (u - 2. * cost - 0.125).abs() < 1e-6,
@@ -1440,21 +1421,14 @@ mod tests {
         variable!(m, 0.0 <= y <= 1.0, initial = 1.0);
         constraint!(m, x.square() + y.square() <= 1.0);
         objective!(m, Max, x + 0.1 * y);
-        let ix = x.var_id().unwrap().index();
+        let ix = index(x);
         let mut replay = |x: &[f64]| {
             Some(Replayed {
                 feasible: x[ix] <= 0.5,
                 states: vec![(ix, x[ix])],
             })
         };
-        let point = solve_nlp(
-            prepare(&m, vec![]).unwrap(),
-            &SolveOptions::default(),
-            Deadline::default(),
-            0.,
-            Some(&mut replay),
-        )
-        .unwrap();
+        let point = solve_with_replay(&m, &SolveOptions::default(), &mut replay);
         assert_eq!(point.status, SolverStatus::Acceptable);
         assert!(
             point.x[ix] > 0.5,
@@ -1478,24 +1452,21 @@ mod tests {
             constraint!(m, h + a.square() == 3.0);
             constraint!(m, h + b.square() == 2.0);
             objective!(m, Max, 2.0 * q - 0.5 * q.square());
-            let [iq, ia, ib, ih] = [q, a, b, h].map(|v| v.var_id().unwrap().index());
+            let [iq, ia, ib, ih] = [q, a, b, h].map(|v| index(v));
             let mut replay = |x: &[f64]| {
                 Some(Replayed {
                     feasible: true,
                     states: vec![(iq, x[iq])],
                 })
             };
-            let point = solve_nlp(
-                prepare(&m, vec![]).unwrap(),
+            let point = solve_with_replay(
+                &m,
                 &SolveOptions {
                     max_iterations: 10,
                     ..Default::default()
                 },
-                Deadline::default(),
-                0.,
-                Some(&mut replay),
-            )
-            .unwrap();
+                &mut replay,
+            );
             let [q, a, b, h] = [iq, ia, ib, ih].map(|i| point.x[i]);
             assert!((q - 2.).abs() < 1e-3, "{q} {:?}", point.status);
             assert!((a + b - q).abs() < 1e-7);
@@ -1525,8 +1496,7 @@ mod tests {
             value = value + price * outflow[t] - 2.5 * inflow[t];
         }
         objective!(m, Max, value);
-        let index =
-            |t: usize| [inflow[t], outflow[t], volume[t]].map(|v| v.var_id().unwrap().index());
+        let index = |t: usize| [inflow[t], outflow[t], volume[t]].map(|v| index(v));
         let hours: Vec<_> = (0..4).map(index).collect();
         let mut replay = |x: &[f64]| {
             let mut volume = 0.5;
@@ -1538,17 +1508,14 @@ mod tests {
             let feasible = states.iter().all(|(_, v)| (-1e-7..=1. + 1e-7).contains(v));
             Some(Replayed { feasible, states })
         };
-        let point = solve_nlp(
-            prepare(&m, vec![]).unwrap(),
+        let point = solve_with_replay(
+            &m,
             &SolveOptions {
                 max_iterations: 10,
                 ..Default::default()
             },
-            Deadline::default(),
-            0.,
-            Some(&mut replay),
-        )
-        .unwrap();
+            &mut replay,
+        );
         // The pond holds next to nothing, so the inflow runs at its most
         // where the price exceeds its cost, and at its least elsewhere.
         for (&[inflow, outflow, _], best) in hours.iter().zip([0.2, 1., 0.2, 1.]) {
@@ -1571,21 +1538,14 @@ mod tests {
             Min,
             (1.0 - x).square() + 10.0 * (y - x.square()).square()
         );
-        let ix = x.var_id().unwrap().index();
-        let iy = y.var_id().unwrap().index();
+        let ix = index(x);
+        let iy = index(y);
         let opts = SolveOptions {
             time_limit: 5.0,
             tolerance: 1e-8,
             ..Default::default()
         };
-        let sol = solve_nlp(
-            prepare(&m, vec![]).unwrap(),
-            &opts,
-            Deadline::default(),
-            0.,
-            None,
-        )
-        .unwrap();
+        let sol = solve_model(&m, &opts);
 
         assert_eq!(sol.status, SolverStatus::Optimal);
         let (xs, ys) = (sol.x[ix], sol.x[iy]);
@@ -1627,21 +1587,17 @@ mod tests {
         constraint!(m, q + 0.2 * s_end <= 0.95);
         objective!(m, Max, p + 0.5 * s_end);
 
-        let iq = q.var_id().unwrap().index();
-        let is = s_end.var_id().unwrap().index();
-        let ip = p.var_id().unwrap().index();
-        let sol = solve_nlp(
-            prepare(&m, vec![]).unwrap(),
+        let iq = index(q);
+        let is = index(s_end);
+        let ip = index(p);
+        let sol = solve_model(
+            &m,
             &SolveOptions {
                 time_limit: 5.0,
                 tolerance: 1e-8,
                 ..Default::default()
             },
-            Deadline::default(),
-            0.,
-            None,
-        )
-        .unwrap();
+        );
 
         assert_eq!(sol.status, SolverStatus::Optimal);
         let (qv, sv, pv) = (sol.x[iq], sol.x[is], sol.x[ip]);

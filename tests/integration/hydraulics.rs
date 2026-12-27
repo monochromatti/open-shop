@@ -1,26 +1,11 @@
+use crate::support::*;
 use openshop::*;
 
 fn pressure_loop() -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
-            reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                water_value: 0.,
-                history: Default::default(),
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 1e-4,
-                    curvature: 0.,
-                },
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            reservoirs: vec![lake("Lake", sloping(100., 1e-4))],
+            boundaries: vec![sea(0.)],
             plants: vec![Plant::new("Station", "Intake", "Sea")],
             units: vec![Unit::new(
                 "Unit",
@@ -45,17 +30,12 @@ fn pressure_loop() -> ScheduleCase {
 fn prescribed_controls_reconstruct_pressure_loops_energy_and_reversed_flows() {
     let case = pressure_loop();
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
     };
-    let schedule = SchedulingProblem::new(&case)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let schedule = reconstruct(&case, &controls);
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     for t in 0..2 {
         assert!((schedule.tunnel_flow[0][t] - 20.).abs() < 1e-8);
@@ -83,24 +63,12 @@ fn prescribed_head_tunnel_checks_peak_discharge_between_mean_steps() {
     let reservoir = &mut case.system.reservoirs[0];
     reservoir.storage = Bounds::new(0., 2000.);
     reservoir.initial_storage = 1000.;
-    reservoir.level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 0.,
-        slope: 0.01,
-        curvature: 0.,
-    };
+    reservoir.level = sloping(0., 0.01);
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
-        commitment: vec![],
-        unit_flow: vec![],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.]],
+        ..Default::default()
     };
-    let result = SchedulingProblem::new(&case)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let result = reconstruct(&case, &controls);
     // The mean discharge respects the capacity, but the initial head
     // gives sqrt(10) m³/s. The observation must not clip that peak.
     assert!(result.tunnel_flow[0][0] < 3.1);
@@ -115,17 +83,12 @@ fn reconstruction_reports_overdraw_instead_of_clipping_storage() {
     case.system.reservoirs[0].storage = Bounds::new(0., 1000.);
     case.system.reservoirs[0].initial_storage = 500.;
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
     };
-    let schedule = SchedulingProblem::new(&case)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let schedule = reconstruct(&case, &controls);
     assert!(!schedule.validation.feasible);
     assert!((schedule.storage[0][2] + 161500.).abs() < 1e-6);
     assert!(schedule.validation.water_balance < 1e-8);
@@ -138,12 +101,10 @@ fn inconsistent_injection_at_a_disconnected_junction_cannot_be_hidden_by_a_press
         tunnel.gate = Some(Gate::fixed(0.));
     }
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![1.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![0.; 2]; 2],
+        ..Default::default()
     };
     let result = SchedulingProblem::new(&case)
         .unwrap()
@@ -159,13 +120,17 @@ fn optimized_storage_and_transport_agree_with_independent_reconstruction() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let solution = problem
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })
-        .unwrap();
+    let solution = problem.solve(&within(5.)).unwrap();
     assert!(solution.validation.feasible, "{:?}", solution.validation);
+    // Count every parcel once: in a reservoir or in transit through a reach.
+    for (t, w) in case.grid.windows(2).enumerate() {
+        let rows = solution.storage.iter().chain(&solution.river_storage);
+        let gained: f64 = rows.map(|row| row[t + 1] - row[t]).sum();
+        let lakes = case.system.reservoirs.iter();
+        let natural: f64 = lakes.map(|r| r.inflow.at(w[0]).unwrap()).sum();
+        let exported = solution.unit_flow[2][t];
+        assert!((gained - 3600. * (w[1] - w[0]) * (natural - exported)).abs() < 0.01);
+    }
     let reconstructed = problem.reconstruct(&solution.controls().unwrap()).unwrap();
     assert!(
         reconstructed.validation.feasible,
@@ -196,12 +161,10 @@ fn invalid_axes_and_off_unit_flows_are_rejected_before_reconstruction() {
     let case = pressure_loop();
     let problem = SchedulingProblem::new(&case).unwrap();
     let mut controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
     };
     controls.commitment[0][0] = false;
     assert!(matches!(
@@ -221,17 +184,12 @@ fn average_power_below_a_limit_does_not_hide_an_initial_power_peak() {
     let mut case = pressure_loop();
     case.system.units[0].power.max = 13.1;
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![10.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
     };
-    let physical = SchedulingProblem::new(&case)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let physical = reconstruct(&case, &controls);
     assert!(physical.unit_power[0][0] < 13.1);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.001);
@@ -241,14 +199,9 @@ fn average_power_below_a_limit_does_not_hide_an_initial_power_peak() {
 fn optimization_respects_instantaneous_power_as_well_as_interval_average_power() {
     let mut case = pressure_loop();
     case.system.units[0].power.max = 13.1;
-    crate::prescribe(&mut case, "Unit", vec![true; 2]);
+    prescribe(&mut case, "Unit", vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let solution = problem
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })
-        .unwrap();
+    let solution = problem.solve(&within(5.)).unwrap();
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     let q = solution.unit_flow[0][0];
     let first_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
@@ -272,14 +225,9 @@ fn electrical_efficiency_does_not_hide_an_instantaneous_power_limit() {
     unit.electrical_efficiency = TableCurve::new(vec![0., 12.], vec![0.85, 0.96])
         .unwrap()
         .into();
-    crate::prescribe(&mut case, "Unit", vec![true; 2]);
+    prescribe(&mut case, "Unit", vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let result = problem
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })
-        .unwrap();
+    let result = problem.solve(&within(5.)).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     let q = result.controls().unwrap().unit_flow[0][0];
     let initial_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
@@ -297,12 +245,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
     case.prices = Series::on_grid(&case.grid, vec![100.]);
     let reservoir = &mut case.system.reservoirs[0];
     reservoir.initial_storage = 36000.;
-    reservoir.level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 130.,
-        slope: 100. / 36000.,
-        curvature: 0.,
-    };
+    reservoir.level = sloping(130., 100. / 36000.);
     let unit = &mut case.system.units[0];
     unit.power.max = 11.;
     unit.head = Bounds::new(100., 300.);
@@ -321,15 +264,12 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
         )
         .unwrap(),
     );
-    crate::prescribe(&mut case, "Unit", vec![true]);
+    prescribe(&mut case, "Unit", vec![true]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true]],
         unit_flow: vec![vec![10.]],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
     let physical = problem.reconstruct(&controls).unwrap();
     // Both endpoint powers and the mean-step power lie below eleven MW.
@@ -339,12 +279,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
     assert!(physical.unit_power[0][0] < 11.);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.003);
-    let solution = problem
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })
-        .unwrap();
+    let solution = problem.solve(&within(5.)).unwrap();
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     let peak = case.system.units[0]
         .power(solution.unit_flow[0][0], 150.)
@@ -356,22 +291,10 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
 #[test]
 fn fixed_power_limits_allow_a_constant_head_operating_schedule() {
     let mut case = pressure_loop();
-    case.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 150.,
-        slope: 0.,
-        curvature: 0.,
-    };
+    case.system.reservoirs[0].level = flat(150.);
     case.system.units[0].power = Bounds::new(10., 10.);
-    crate::prescribe(&mut case, "Unit", vec![true; 2]);
-    let solution = SchedulingProblem::new(&case)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(solution.validation.feasible, "{:?}", solution.validation);
+    prescribe(&mut case, "Unit", vec![true; 2]);
+    let solution = solve(&case);
     assert!(
         solution.unit_power[0]
             .iter()
@@ -417,30 +340,19 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
     ));
     case.grid = vec![0., 1.];
     case.prices = Series::on_grid(&case.grid, vec![100.]);
-    crate::prescribe(&mut case, "Unit", vec![true]);
-    crate::prescribe(&mut case, "Downstream unit", vec![true]);
+    prescribe(&mut case, "Unit", vec![true]);
+    prescribe(&mut case, "Downstream unit", vec![true]);
     let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![10.], vec![20.]],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
     let physical = problem.reconstruct(&controls).unwrap();
     assert!(physical.unit_power[0][0] < 12.);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.1);
-    let solution = problem
-        .refine(
-            &controls,
-            &SolveOptions {
-                time_limit: 10.,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let solution = problem.refine(&controls, &within(10.)).unwrap();
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     assert!((solution.unit_flow[0][0] - 12. / (0.00981 * 150. * 0.9)).abs() < 1e-5);
     assert!(
@@ -479,17 +391,10 @@ fn floating_pressure_reference_respects_absolute_bounds_without_changing_flow() 
         Limit::new("B", Quantity::level("B")).min(45.).max(55.),
     ]);
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
-        commitment: vec![],
-        unit_flow: vec![],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![0.; 2], vec![0.; 2], vec![1.; 2]],
+        ..Default::default()
     };
-    let physical = SchedulingProblem::new(&case)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let physical = reconstruct(&case, &controls);
     assert!(physical.validation.feasible, "{:?}", physical.validation);
     for t in 0..2 {
         assert!(physical.head[1][t] >= 45. && physical.head[1][t] <= 50.);
@@ -503,20 +408,10 @@ fn outlet_floor_case() -> (ScheduleCase, Controls) {
     case.system.tunnels.clear();
     let lake = &mut case.system.reservoirs[0];
     lake.initial_storage = 72000.;
-    lake.level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 100.,
-        slope: 50. / 36000.,
-        curvature: 0.,
-    };
+    lake.level = sloping(100., 50. / 36000.);
     let mut lower = lake.clone();
     lower.name = "Lower".into();
-    lower.level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: -80.,
-        slope: 100. / 36000.,
-        curvature: 0.,
-    };
+    lower.level = sloping(-80., 100. / 36000.);
     case.system.reservoirs.push(lower);
     case.system.plants[0] = Plant::new("Station", "Lake", "Lower");
     case.system.plants[0].outlet = Some(Passage::new(vec![Element::Sill { level: 100. }]));
@@ -534,15 +429,12 @@ fn outlet_floor_case() -> (ScheduleCase, Controls) {
     ));
     case.grid = vec![0., 1.];
     case.prices = Series::on_grid(&case.grid, vec![100.]);
-    crate::prescribe(&mut case, "Unit", vec![true]);
-    crate::prescribe(&mut case, "Downstream unit", vec![true]);
+    prescribe(&mut case, "Unit", vec![true]);
+    prescribe(&mut case, "Downstream unit", vec![true]);
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![10.], vec![20.]],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
     (case, controls)
 }
@@ -553,7 +445,7 @@ fn inflow_changes_the_time_of_peak_power() {
     // that instant net head rises, then it falls with the upper lake.
     let at_limit = |extra: f64| {
         let (mut case, mut controls) = outlet_floor_case();
-        crate::set_inflow(&mut case, "Lower", vec![0.1 + extra / 3600.]);
+        set_inflow(&mut case, "Lower", vec![0.1 + extra / 3600.]);
         // Solve the scalar power limit independently of dispatch.
         let (mut lo, mut hi) = (8., 10.);
         for _ in 0..52 {
@@ -567,10 +459,7 @@ fn inflow_changes_the_time_of_peak_power() {
             }
         }
         controls.unit_flow[0][0] = lo;
-        let schedule = SchedulingProblem::new(&case)
-            .unwrap()
-            .reconstruct(&controls)
-            .unwrap();
+        let schedule = reconstruct(&case, &controls);
         assert!(schedule.validation.feasible, "{:?}", schedule.validation);
         (case, schedule)
     };
@@ -602,7 +491,7 @@ fn roundoff_at_full_storage_does_not_create_a_moving_level_crossing() {
     lower.level = StorageCurve::Table(
         TableCurve::new(vec![0., 72_000., 80_000.], vec![90., 120., 125.]).unwrap(),
     );
-    crate::set_inflow(&mut case, "Lower", vec![10.]);
+    set_inflow(&mut case, "Lower", vec![10.]);
     let problem = SchedulingProblem::new(&case).unwrap();
     let mut schedule = problem.reconstruct(&controls).unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
@@ -632,12 +521,7 @@ fn crossing_an_outlet_sill_cannot_hide_an_interior_power_peak() {
     assert!(physical.unit_power[0][0] < 7.2);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.1);
-    let solution = problem
-        .solve(&SolveOptions {
-            time_limit: 10.,
-            ..Default::default()
-        })
-        .unwrap();
+    let solution = problem.solve(&within(10.)).unwrap();
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     let q = solution.unit_flow[0][0];
     let fraction = 2. / (20. - q);
@@ -654,19 +538,14 @@ fn crossing_an_outlet_sill_cannot_hide_an_interior_power_peak() {
 #[test]
 fn reconstruction_checks_prescribed_commitment_in_addition_to_water_and_pressure() {
     let mut case = pressure_loop();
-    crate::prescribe(&mut case, "Unit", vec![true; 2]);
+    prescribe(&mut case, "Unit", vec![true; 2]);
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
     };
-    let physical = SchedulingProblem::new(&case)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let physical = reconstruct(&case, &controls);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.water_balance < 1e-8);
     assert!(physical.validation.pressure_balance < 1e-8);
@@ -678,17 +557,12 @@ fn a_committed_idle_unit_can_have_negative_head_without_transferring_water_uphil
     let mut case = pressure_loop();
     case.system.tunnels.clear();
     case.system.plants[0].source = "Lake".into();
-    case.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: -10.,
-        slope: 0.,
-        curvature: 0.,
-    };
+    case.system.reservoirs[0].level = flat(-10.);
     let u = &mut case.system.units[0];
     u.flow = Bounds::new(0., 20.);
     u.power = Bounds::new(0., 20.);
     u.head = Bounds::new(-20., 20.);
-    crate::prescribe(&mut case, "Unit", vec![true; 2]);
+    prescribe(&mut case, "Unit", vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let solution = problem
         .solve(&SolveOptions {
@@ -709,12 +583,7 @@ fn zero_efficiency_cannot_hide_uphill_transfer_through_a_generating_unit() {
     let mut case = pressure_loop();
     case.system.tunnels.clear();
     case.system.plants[0].source = "Lake".into();
-    case.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: -10.,
-        slope: 0.,
-        curvature: 0.,
-    };
+    case.system.reservoirs[0].level = flat(-10.);
     let u = &mut case.system.units[0];
     u.flow = Bounds::new(0., 20.);
     u.power = Bounds::new(0., 20.);
@@ -726,14 +595,11 @@ fn zero_efficiency_cannot_hide_uphill_transfer_through_a_generating_unit() {
         best_head: 100.,
         head_curvature: 0.,
     };
-    crate::prescribe(&mut case, "Unit", vec![true; 2]);
+    prescribe(&mut case, "Unit", vec![true; 2]);
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![20.; 2]],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
     let problem = SchedulingProblem::new(&case).unwrap();
     let physical = problem.reconstruct(&controls).unwrap();
@@ -748,24 +614,14 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
     let case = pressure_loop();
     let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![2.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
     };
     let initial = problem.reconstruct(&controls).unwrap();
     assert!(initial.validation.feasible);
-    let result = problem
-        .refine(
-            &controls,
-            &SolveOptions {
-                time_limit: 5.,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let result = problem.refine(&controls, &within(5.)).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     assert!(result.objective > initial.objective + 100.);
     assert_eq!(result.commitment, controls.commitment);
@@ -789,22 +645,14 @@ fn continuous_refinement_cannot_remove_a_commitment_time_restriction() {
     let mut case = pressure_loop();
     case.system.units[0].switching.minimum_up_time = 2.;
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true, false]],
         unit_flow: vec![vec![5., 0.]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
     };
     let result = SchedulingProblem::new(&case)
         .unwrap()
-        .refine(
-            &controls,
-            &SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            },
-        )
+        .refine(&controls, &within(3.))
         .unwrap();
     assert!(!result.validation.feasible);
     assert_eq!(result.commitment, controls.commitment);
@@ -815,24 +663,14 @@ fn continuous_refinement_restores_infeasible_flows_before_improving_revenue() {
     let mut case = pressure_loop();
     case.system.units[0].power = Bounds::new(10., 20.);
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![40.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
     };
     let problem = SchedulingProblem::new(&case).unwrap();
     assert!(!problem.reconstruct(&controls).unwrap().validation.feasible);
-    let result = problem
-        .refine(
-            &controls,
-            &SolveOptions {
-                time_limit: 5.,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let result = problem.refine(&controls, &within(5.)).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     assert!(
         result.unit_power[0]
@@ -848,12 +686,7 @@ fn serial_turbines() -> ScheduleCase {
     let mut c = pressure_loop();
     c.grid = vec![0., 1.];
     c.prices = Series::on_grid(&c.grid, vec![100.]);
-    c.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 100.,
-        slope: 0.,
-        curvature: 0.,
-    };
+    c.system.reservoirs[0].level = flat(100.);
     c.system.boundaries[0].head = 20.0.into();
     c.system.tunnels.clear();
     c.system.plants = vec![
@@ -874,9 +707,9 @@ fn serial_turbines() -> ScheduleCase {
             )
         })
         .collect();
-    crate::free_units(&mut c);
-    crate::prescribe(&mut c, "Upper", vec![true]);
-    crate::prescribe(&mut c, "Lower", vec![true]);
+    free_units(&mut c);
+    prescribe(&mut c, "Upper", vec![true]);
+    prescribe(&mut c, "Lower", vec![true]);
     c
 }
 
@@ -884,12 +717,7 @@ fn serial_turbines() -> ScheduleCase {
 fn optimized_serial_turbines_retain_their_pressure_allocation_during_reconstruction() {
     let c = serial_turbines();
     let mut p = SchedulingProblem::new(&c).unwrap();
-    let s = p
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap();
+    let s = p.solve(&within(3.)).unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
     // A metre of head produces more power in the upper, more efficient machine.
     let expected = 100. * 0.00981 * 20. * (79. * 0.9 + 0.8);
@@ -910,17 +738,11 @@ fn specified_intermediate_pressure_is_retained_when_series_discharge_does_not_de
         c.limits
             .push(Limit::new("Pressure", Quantity::level("Intermediate")).equal(pressure));
         let input = Controls {
-            reserve_capacity: None,
-            head_guess: None,
             commitment: vec![vec![true]; 2],
             unit_flow: vec![vec![20.]; 2],
-            river_withdrawal: vec![],
-            tunnel_opening: vec![],
+            ..Default::default()
         };
-        let s = SchedulingProblem::new(&c)
-            .unwrap()
-            .reconstruct(&input)
-            .unwrap();
+        let s = reconstruct(&c, &input);
         assert!(s.validation.feasible, "{:?}", s.validation);
         assert!((s.head[1][0] - pressure).abs() < 1e-9);
         let expected = 100. * 0.00981 * 20. * ((100. - pressure) * 0.9 + (pressure - 20.) * 0.8);
@@ -932,20 +754,15 @@ fn specified_intermediate_pressure_is_retained_when_series_discharge_does_not_de
 fn pressure_guesses_select_a_free_allocation_without_overriding_fixed_heads() {
     let c = serial_turbines();
     let input = Controls {
-        reserve_capacity: None,
         head_guess: Some(HeadGuess {
             grid: c.grid.clone(),
             head: vec![vec![999.], vec![40.], vec![-999.]],
         }),
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![20.]; 2],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
-    let s = SchedulingProblem::new(&c)
-        .unwrap()
-        .reconstruct(&input)
-        .unwrap();
+    let s = reconstruct(&c, &input);
     assert!(s.validation.feasible);
     assert!((s.head[0][0] - 100.).abs() < 1e-9 && (s.head[2][0] - 20.).abs() < 1e-9);
     assert!((s.objective - 100. * 0.00981 * 20. * (60. * 0.9 + 20. * 0.8)).abs() < 1e-8);
@@ -955,20 +772,16 @@ fn pressure_guesses_select_a_free_allocation_without_overriding_fixed_heads() {
 fn an_incorrect_pressure_guess_cannot_replace_an_anchored_tunnel_pressure_equation() {
     let c = pressure_loop();
     let input = Controls {
-        reserve_capacity: None,
         head_guess: Some(HeadGuess {
             grid: c.grid.clone(),
             head: vec![vec![1000.; 2]; 3],
         }),
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
     };
-    let s = SchedulingProblem::new(&c)
-        .unwrap()
-        .reconstruct(&input)
-        .unwrap();
+    let s = reconstruct(&c, &input);
     assert!(s.validation.feasible, "{:?}", s.validation);
     let r = &c.system.reservoirs[0];
     for t in 0..2 {
@@ -981,10 +794,7 @@ fn an_incorrect_pressure_guess_cannot_replace_an_anchored_tunnel_pressure_equati
     let mut incompatible = c.clone();
     let low = Limit::new("Low", Quantity::level("Intake")).max(10.);
     incompatible.limits.push(low);
-    let outside = SchedulingProblem::new(&incompatible)
-        .unwrap()
-        .reconstruct(&input)
-        .unwrap();
+    let outside = reconstruct(&incompatible, &input);
     assert!(!outside.validation.feasible);
     assert!(
         outside.head[1][0] > 10.,
@@ -1002,39 +812,26 @@ fn an_incorrect_pressure_guess_cannot_replace_an_anchored_tunnel_pressure_equati
 fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
     let c = pressure_loop();
     let coarse_controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
     };
-    let coarse = SchedulingProblem::new(&c)
-        .unwrap()
-        .reconstruct(&coarse_controls)
-        .unwrap();
+    let coarse = reconstruct(&c, &coarse_controls);
     let mut fine_case = c.clone();
     fine_case.grid = vec![0., 0.25, 1., 1.25, 1.5];
     fine_case.prices = Series::on_grid(&fine_case.grid, vec![100., 100., 20., 20.]);
     let fine_controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 4]],
         unit_flow: vec![vec![30.; 4]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 4]; 2],
+        ..Default::default()
     };
-    let mut fine = SchedulingProblem::new(&fine_case)
-        .unwrap()
-        .reconstruct(&fine_controls)
-        .unwrap();
+    let mut fine = reconstruct(&fine_case, &fine_controls);
     assert!(coarse.validation.feasible && fine.validation.feasible);
     fine.operating_grid = c.grid.clone();
     let controls = fine.controls().unwrap();
-    let replay = SchedulingProblem::new(&c)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let replay = reconstruct(&c, &controls);
     assert!(replay.validation.feasible);
     assert!((replay.objective - coarse.objective).abs() < 1e-7);
     let mean_power = fine.net_power(&c).unwrap();
@@ -1068,19 +865,17 @@ fn head_starting_profiles_use_time_window_means_on_different_partitions() {
     let mut c = serial_turbines();
     c.grid = vec![0., 0.5, 1.];
     c.prices = Series::on_grid(&c.grid, vec![100.; 2]);
-    crate::free_units(&mut c);
-    crate::prescribe(&mut c, "Upper", vec![true; 2]);
-    crate::prescribe(&mut c, "Lower", vec![true; 2]);
+    free_units(&mut c);
+    prescribe(&mut c, "Upper", vec![true; 2]);
+    prescribe(&mut c, "Lower", vec![true; 2]);
     let mut input = Controls {
-        reserve_capacity: None,
         head_guess: Some(HeadGuess {
             grid: vec![0., 0.25, 1.],
             head: vec![vec![100.; 2], vec![21., 73.], vec![20.; 2]],
         }),
         commitment: vec![vec![true; 2]; 2],
         unit_flow: vec![vec![20.; 2]; 2],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
     let p = SchedulingProblem::new(&c).unwrap();
     let s = p.reconstruct(&input).unwrap();
@@ -1098,13 +893,8 @@ fn ideal_intake() -> ScheduleCase {
     let mut link = Tunnel::new("Link", "Lake", "Intake", 15., Passage::default());
     link.gate = Some(Gate::positions([0., 1.]));
     c.system.tunnels = vec![link];
-    c.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 100.,
-        slope: 0.,
-        curvature: 0.,
-    };
-    crate::set_limits(&mut c, vec![Limit::new("Meter", Quantity::flow("Link"))]);
+    c.system.reservoirs[0].level = flat(100.);
+    set_limits(&mut c, vec![Limit::new("Meter", Quantity::flow("Link"))]);
     c
 }
 
@@ -1122,10 +912,7 @@ fn an_ideal_link_keeps_distinct_nodes_equal_heads_and_its_flow_cap() {
         assert!((s.limits[0].values[t] - 15.).abs() < 1e-6);
         assert!((s.unit_power[0][t] - 0.00981 * 15. * 100. * 0.9).abs() < 1e-6);
     }
-    let (fine, error) = problem
-        .validate_replay(&s, &TimeAccuracy::default())
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    replay_finer(&problem, &s);
     let bounded = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(&SolveOptions::default(), 1e-4)
@@ -1137,19 +924,14 @@ fn an_ideal_link_keeps_distinct_nodes_equal_heads_and_its_flow_cap() {
 #[test]
 fn a_shut_ideal_link_carries_no_flow_and_does_not_tie_heads() {
     let mut c = ideal_intake();
-    crate::prescribe(&mut c, "Unit", vec![false; 2]);
+    prescribe(&mut c, "Unit", vec![false; 2]);
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![0.; 2]],
+        ..Default::default()
     };
-    let s = SchedulingProblem::new(&c)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let s = reconstruct(&c, &controls);
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.tunnel_flow[0].iter().all(|q| *q == 0.));
     assert!(s.storage[0].iter().all(|v| (*v - 5e5).abs() < 1e-9));
@@ -1167,19 +949,7 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
     // An ideal outfall leaves the target balance, so its flow is free.
     let mut c = ideal_intake();
     c.system.tunnels[0].discharge_river = Some("Spill".into());
-    c.system.rivers.push(River {
-        minimum_flow: 0.,
-        switching: Default::default(),
-        name: "Spill".into(),
-        source: "Outfall".into(),
-        target: "Sea".into(),
-        capacity: 20.,
-        transport: RiverTransport::Fixed { delay: 0. },
-        allocation: 1.,
-        inflow: 0.0.into(),
-        water_value: 0.,
-        history: Default::default(),
-    });
+    c.system.rivers.push(river("Spill", "Outfall", "Sea", 20.));
     let error = SchedulingProblem::new(&c).err().unwrap().to_string();
     assert!(error.contains("zero-resistance"), "{error}");
     // Parallel ideal links between the same nodes form a loop.
@@ -1191,7 +961,7 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
         15.,
         Passage::default(),
     ));
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
     // A path of ideal links between two fixed heads.
     let mut c = ideal_intake();
     c.system.tunnels.push(Tunnel::new(
@@ -1201,7 +971,7 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
         15.,
         Passage::default(),
     ));
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
     // A positive gate resistance keeps the link non-ideal; a loop is then fine.
     let mut c = ideal_intake();
     let gate = Element::gate_with_loss(vec![0.1, 1.], vec![0.1, 0.01]).unwrap();
@@ -1244,17 +1014,12 @@ fn a_pump_raises_the_head_at_a_junction_above_every_lake() {
         Element::loss(0.1),
     )];
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]],
+        ..Default::default()
     };
-    let s = SchedulingProblem::new(&c)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let s = reconstruct(&c, &controls);
     assert!((s.head[1][0] - s.head[0][0] - 0.1 * 30. * 30.).abs() < 1e-8);
     assert_eq!(s.validation.operating_limits, 0., "{:?}", s.validation);
 }
@@ -1263,21 +1028,12 @@ fn a_pump_raises_the_head_at_a_junction_above_every_lake() {
 fn a_level_limit_at_a_junction_restricts_the_flow_to_it() {
     // The tunnels share the draw q, which lowers the intake by q² / 225.
     let mut c = pressure_loop();
-    crate::free_units(&mut c);
-    c.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 100.,
-        slope: 0.,
-        curvature: 0.,
-    };
+    free_units(&mut c);
+    c.system.reservoirs[0].level = flat(100.);
     let limit = Limit::new("Submerged", Quantity::level("Intake"));
     c.limits
         .push(limit.min(Series::steps(vec![0., 1.], vec![99., 0.])));
-    let s = SchedulingProblem::new(&c)
-        .unwrap()
-        .solve(&SolveOptions::default())
-        .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
+    let s = solve(&c);
     assert!((s.unit_flow[0][0] - 15.).abs() < 1e-3, "{:?}", s.unit_flow);
     assert!((s.unit_flow[0][1] - 40.).abs() < 1e-3);
 }

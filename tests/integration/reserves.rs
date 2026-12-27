@@ -1,3 +1,4 @@
+use crate::support::*;
 use openshop::*;
 
 fn case() -> ScheduleCase {
@@ -13,24 +14,8 @@ fn case() -> ScheduleCase {
     unit.reserve.down_energy = Some(2.);
     let mut case = ScheduleCase::new(
         HydroSystem {
-            reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                water_value: 0.,
-                history: Default::default(),
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 0.,
-                    curvature: 0.,
-                },
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            reservoirs: vec![lake("Lake", flat(100.))],
+            boundaries: vec![sea(0.)],
             plants: vec![Plant::new("Station", "Lake", "Sea")],
             units: vec![unit],
             ..Default::default()
@@ -64,12 +49,7 @@ fn case() -> ScheduleCase {
 fn cold_solve_co_optimizes_energy_and_spinning_capacity() {
     let case = case();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem
-        .solve(&SolveOptions {
-            time_limit: 8.,
-            ..Default::default()
-        })
-        .unwrap();
+    let schedule = problem.solve(&within(8.)).unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     let reserve = schedule.reserves.as_ref().unwrap();
     assert!((reserve.capacity.up[0][0][0] - 3.5).abs() < 1e-5);
@@ -98,12 +78,7 @@ fn unavailable_unit_includes_shortfall_cost_without_spinning_capacity() {
     case.reserve_groups[0].shortfall_cost = Some(7.);
     case.system.units[0].reserve.available = 0.0.into();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem
-        .solve(&SolveOptions {
-            time_limit: 8.,
-            ..Default::default()
-        })
-        .unwrap();
+    let schedule = problem.solve(&within(8.)).unwrap();
     assert!(schedule.validation.feasible);
     let reserve = schedule.reserves.unwrap();
     assert!(reserve.revenue.abs() < 1e-7);
@@ -126,11 +101,9 @@ fn reserve_reconstruction_uses_station_tailwater_even_for_a_nonprovider() {
             up: vec![vec![vec![1.]]],
             down: vec![vec![vec![0.]]],
         }),
-        head_guess: None,
         commitment: vec![vec![true], vec![true]],
         unit_flow: vec![vec![5.], vec![5.]],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.reconstruct(&controls).unwrap();
@@ -161,11 +134,9 @@ fn overlapping_reserves_share_response_energy_and_restart_preserves_qualificatio
             up: vec![vec![vec![1.5; 2]], vec![vec![2.; 2]]],
             down: vec![vec![vec![1.; 2]], vec![vec![0.; 2]]],
         }),
-        head_guess: None,
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![10.; 2]],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
     let full = p.reconstruct(&controls).unwrap();
     assert!(full.validation.feasible);
@@ -187,10 +158,7 @@ fn overlapping_reserves_share_response_energy_and_restart_preserves_qualificatio
     for hours in reserve.up.iter_mut().chain(&mut reserve.down).flatten() {
         hours.drain(..1);
     }
-    let continued = SchedulingProblem::new(&suffix_case)
-        .unwrap()
-        .reconstruct(&suffix)
-        .unwrap();
+    let continued = reconstruct(&suffix_case, &suffix);
     assert!(continued.validation.feasible);
     assert!(
         (continued.reserves.unwrap().revenue - full.reserves.as_ref().unwrap().revenue / 2.).abs()
@@ -214,12 +182,9 @@ fn spatial_bound_limits_reserve_by_activated_discharge() {
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .reconstruct(&Controls {
-            reserve_capacity: None,
-            head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![5.]],
-            river_withdrawal: vec![],
-            tunnel_opening: vec![],
+            ..Default::default()
         })
         .unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);

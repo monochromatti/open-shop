@@ -1514,6 +1514,62 @@ mod tests {
     use super::*;
     use crate::optimization::nlp::piqp::{PiqpConfig, PiqpSolver, PiqpStatus};
 
+    /// Solve the reduced problem, expand its solution and check that it
+    /// satisfies the equations and the stationarity condition of the original:
+    /// gradient + H d + Jᵀλ + box multipliers = 0.
+    fn solve_and_check(qp: &QpProblem, reduced: &ReducedQp, tolerance: f64) -> ExpandedSolution {
+        let solution = PiqpSolver::new()
+            .solve_qp(
+                &reduced.p_upper,
+                &reduced.g_red,
+                &reduced.a_mat,
+                &reduced.b_red,
+                &reduced.g_mat,
+                &reduced.h_l,
+                &reduced.h_u,
+                &reduced.s_l,
+                &reduced.s_u,
+                PiqpConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(solution.status, PiqpStatus::Solved);
+        let expanded = reduced.expand_and_recover_duals(
+            qp,
+            qp.equalities.len() + qp.inequalities.len(),
+            &solution.x,
+            &solution.y,
+            &solution.z_l,
+            &solution.z_u,
+            &solution.z_bl,
+            &solution.z_bu,
+        );
+        for (_, entries, rhs) in qp.equalities {
+            let lhs: f64 = entries.iter().map(|&(v, c)| c * expanded.d[v]).sum();
+            assert!((lhs - rhs).abs() < tolerance, "{lhs} vs {rhs}");
+        }
+        let mut stationarity = qp.grad.to_vec();
+        for &(i, j, value) in qp.hessian {
+            stationarity[i] += value * expanded.d[j];
+            if i != j {
+                stationarity[j] += value * expanded.d[i];
+            }
+        }
+        let equalities = qp.equalities.iter().map(|(row, entries, _)| (row, entries));
+        let inequalities = qp
+            .inequalities
+            .iter()
+            .map(|(row, entries, ..)| (row, entries));
+        for (&row, entries) in equalities.chain(inequalities) {
+            for &(v, c) in entries {
+                stationarity[v] += c * expanded.lambda[row];
+            }
+        }
+        for (v, (s, z)) in stationarity.iter().zip(&expanded.z_box).enumerate() {
+            assert!((s + z).abs() < tolerance, "variable {v}: {}", s + z);
+        }
+        expanded
+    }
+
     #[test]
     fn reduced_qp_matches_full_qp_primal_objective_and_kkt_multipliers() {
         // 6 variables:
@@ -1609,33 +1665,8 @@ mod tests {
         assert!((eval_orig(&reduced.expand_c) - reduced.offset).abs() < 1e-12);
         assert!((eval_orig(&d_test) - eval_red(&s_test) - reduced.offset).abs() < 1e-12);
 
-        // 2. Solve both reduced and full QPs with PIQP and compare primal & full KKT stationarity.
-        let mut solver = PiqpSolver::new();
-        let red_sol = solver
-            .solve_qp(
-                &reduced.p_upper,
-                &reduced.g_red,
-                &reduced.a_mat,
-                &reduced.b_red,
-                &reduced.g_mat,
-                &reduced.h_l,
-                &reduced.h_u,
-                &reduced.s_l,
-                &reduced.s_u,
-                PiqpConfig::default(),
-            )
-            .unwrap();
-        assert_eq!(red_sol.status, PiqpStatus::Solved);
-        let expanded = reduced.expand_and_recover_duals(
-            &qp,
-            6,
-            &red_sol.x,
-            &red_sol.y,
-            &red_sol.z_l,
-            &red_sol.z_u,
-            &red_sol.z_bl,
-            &red_sol.z_bu,
-        );
+        // 2. Solve both reduced and full QPs with PIQP and compare the solutions.
+        let expanded = solve_and_check(&qp, &reduced, 1e-7);
 
         // Solve full unreduced QP directly for reference.
         let p_full = CscMatrix::from_triplets(
@@ -1687,35 +1718,6 @@ mod tests {
                 "primal mismatch at {j}: {} vs {}",
                 expanded.d[j],
                 full_sol.x[j]
-            );
-        }
-
-        // Verify full KKT stationarity: grad + H d + J^T lambda + z_box = 0
-        let mut stat = grad.to_vec();
-        for &(i, j, val) in &hessian {
-            if i == j {
-                stat[i] += val * expanded.d[i];
-            } else {
-                stat[i] += val * expanded.d[j];
-                stat[j] += val * expanded.d[i];
-            }
-        }
-        for &(orig_con, ref entries, _) in &equalities {
-            for &(v, c) in entries {
-                stat[v] += c * expanded.lambda[orig_con];
-            }
-        }
-        for &(orig_con, ref entries, _, _) in &inequalities {
-            for &(v, c) in entries {
-                stat[v] += c * expanded.lambda[orig_con];
-            }
-        }
-        for (j, sj) in stat.iter_mut().enumerate().take(n) {
-            *sj += expanded.z_box[j];
-            assert!(
-                sj.abs() < 1e-7,
-                "KKT stationarity violation at var {j}: {}",
-                *sj
             );
         }
     }
@@ -1785,65 +1787,7 @@ mod tests {
             "unreachable 1e9 bound should be pruned"
         );
 
-        let mut solver = PiqpSolver::new();
-        let red_sol = solver
-            .solve_qp(
-                &reduced.p_upper,
-                &reduced.g_red,
-                &reduced.a_mat,
-                &reduced.b_red,
-                &reduced.g_mat,
-                &reduced.h_l,
-                &reduced.h_u,
-                &reduced.s_l,
-                &reduced.s_u,
-                PiqpConfig::default(),
-            )
-            .unwrap();
-        assert_eq!(red_sol.status, PiqpStatus::Solved);
-        let expanded = reduced.expand_and_recover_duals(
-            &qp,
-            11,
-            &red_sol.x,
-            &red_sol.y,
-            &red_sol.z_l,
-            &red_sol.z_u,
-            &red_sol.z_bl,
-            &red_sol.z_bu,
-        );
-
-        // Verify original equalities and KKT stationarity including high-scale pre-normalized rows.
-        for &(_, ref entries, rhs) in &equalities {
-            let lhs: f64 = entries.iter().map(|&(v, c)| c * expanded.d[v]).sum();
-            assert!((lhs - rhs).abs() < 1e-6, "eq mismatch: {lhs} vs {rhs}");
-        }
-        let mut stat = grad.to_vec();
-        for &(i, j, val) in &hessian {
-            if i == j {
-                stat[i] += val * expanded.d[i];
-            } else {
-                stat[i] += val * expanded.d[j];
-                stat[j] += val * expanded.d[i];
-            }
-        }
-        for &(orig_con, ref entries, _) in &equalities {
-            for &(v, c) in entries {
-                stat[v] += c * expanded.lambda[orig_con];
-            }
-        }
-        for &(orig_con, ref entries, _, _) in &inequalities {
-            for &(v, c) in entries {
-                stat[v] += c * expanded.lambda[orig_con];
-            }
-        }
-        for (j, sj) in stat.iter_mut().enumerate().take(n) {
-            *sj += expanded.z_box[j];
-            assert!(
-                sj.abs() < 1e-6,
-                "KKT stationarity violation at var {j}: {}",
-                *sj
-            );
-        }
+        solve_and_check(&qp, &reduced, 1e-6);
     }
 
     #[test]
@@ -1904,58 +1848,11 @@ mod tests {
         assert_eq!(reduced.retained_vars, vec![0, 1, 5, 12]);
         assert_eq!(reduced.remaining_rows.len(), 1);
 
-        let mut solver = PiqpSolver::new();
-        let red_sol = solver
-            .solve_qp(
-                &reduced.p_upper,
-                &reduced.g_red,
-                &reduced.a_mat,
-                &reduced.b_red,
-                &reduced.g_mat,
-                &reduced.h_l,
-                &reduced.h_u,
-                &reduced.s_l,
-                &reduced.s_u,
-                PiqpConfig::default(),
-            )
-            .unwrap();
-        assert_eq!(red_sol.status, PiqpStatus::Solved);
-
-        let expanded = reduced.expand_and_recover_duals(
-            &qp,
-            10,
-            &red_sol.x,
-            &red_sol.y,
-            &red_sol.z_l,
-            &red_sol.z_u,
-            &red_sol.z_bl,
-            &red_sol.z_bu,
-        );
+        let expanded = solve_and_check(&qp, &reduced, 1e-6);
         assert!(
             expanded.d[9] <= 0.08 + 1e-7,
             "interior substep bound violated: {}",
             expanded.d[9]
         );
-        for &(_, ref entries, rhs) in &equalities {
-            let lhs: f64 = entries.iter().map(|&(v, c)| c * expanded.d[v]).sum();
-            assert!((lhs - rhs).abs() < 1e-6, "eq mismatch: {lhs} vs {rhs}");
-        }
-        let mut stat = grad.to_vec();
-        for &(i, _, val) in &hessian {
-            stat[i] += val * expanded.d[i];
-        }
-        for &(orig_con, ref entries, _) in &equalities {
-            for &(v, c) in entries {
-                stat[v] += c * expanded.lambda[orig_con];
-            }
-        }
-        for (j, sj) in stat.iter_mut().enumerate().take(n) {
-            *sj += expanded.z_box[j];
-            assert!(
-                sj.abs() < 1e-6,
-                "KKT stationarity violation at var {j}: {}",
-                *sj
-            );
-        }
     }
 }

@@ -1,27 +1,12 @@
+use crate::support::*;
 use openshop::*;
 
 #[test]
 fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
     let case = ScheduleCase::new(
         HydroSystem {
-            reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                water_value: 0.,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 0.,
-                    curvature: 0.,
-                },
-                history: Default::default(),
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            reservoirs: vec![lake("Lake", flat(100.))],
+            boundaries: vec![sea(0.)],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![Unit::new(
                 "Unit",
@@ -38,12 +23,9 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
     );
     let problem = SchedulingProblem::new(&case).unwrap();
     let mut controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![false]],
         unit_flow: vec![vec![0.]],
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
     let schedule = problem.reconstruct(&controls).unwrap();
     let free = problem
@@ -57,14 +39,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
         .unwrap();
     assert!(fixed.absolute_gap < 1e-6);
     let improved = problem
-        .improve_with_bound(
-            &schedule,
-            BoundScope::Case,
-            &SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            },
-        )
+        .improve_with_bound(&schedule, BoundScope::Case, &within(3.))
         .unwrap();
     assert!(improved.schedule.validation.feasible);
     assert!((improved.schedule.objective - analytic).abs() < 1e-4);
@@ -85,12 +60,7 @@ fn global_bound_encloses_the_reconstructed_tabulated_network() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem
-        .solve(&SolveOptions {
-            time_limit: 4.,
-            ..Default::default()
-        })
-        .unwrap();
+    let schedule = problem.solve(&within(4.)).unwrap();
     assert!(schedule.validation.feasible);
     let bound = problem
         .objective_bound(&schedule, BoundScope::Case, 1.)
@@ -110,24 +80,8 @@ fn penstock_case() -> ScheduleCase {
     );
     ScheduleCase::new(
         HydroSystem {
-            reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                water_value: 0.,
-                history: Default::default(),
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 0.,
-                    curvature: 0.,
-                },
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            reservoirs: vec![lake("Lake", flat(100.))],
+            boundaries: vec![sea(0.)],
             tunnels: vec![Tunnel::new(
                 "Penstock",
                 "Lake",
@@ -149,12 +103,10 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
     let case = penstock_case();
     let problem = SchedulingProblem::new(&case).unwrap();
     let controls = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![true]],
         unit_flow: vec![vec![5.]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.]],
+        ..Default::default()
     };
     let schedule = problem.reconstruct(&controls).unwrap();
     assert!(schedule.validation.feasible);
@@ -170,13 +122,7 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
     // Without a schedule, the search must close the gap by itself.
     let cold = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(
-            &SolveOptions {
-                time_limit: 4.,
-                ..Default::default()
-            },
-            1e-5,
-        )
+        .solve_with_gap(&within(4.), 1e-5)
         .unwrap();
     assert!((cold.schedule.objective - exact).abs() <= 1e-5 * exact);
     assert!(cold.bound.relative_gap <= 1e-5, "{:?}", cold.bound);
@@ -201,20 +147,16 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
                 storage: Bounds::new(0., 100_000.),
                 initial_storage: 100_000.,
-                water_value: 0.,
-                history: Default::default(),
-                level: StorageCurve::Table(
-                    TableCurve::new(vec![0., 80_000., 100_000.], vec![80., 92., 110.]).unwrap(),
-                ),
+                ..lake(
+                    "Lake",
+                    StorageCurve::Table(
+                        TableCurve::new(vec![0., 80_000., 100_000.], vec![80., 92., 110.]).unwrap(),
+                    ),
+                )
             }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            boundaries: vec![sea(0.)],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![Unit::new(
                 "Unit",
@@ -234,12 +176,9 @@ fn spatial_bound_preserves_the_measured_mean_and_cubic_efficiency() {
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .reconstruct(&Controls {
-            reserve_capacity: None,
-            head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![10.]],
-            river_withdrawal: vec![],
-            tunnel_opening: vec![],
+            ..Default::default()
         })
         .unwrap();
     assert!(schedule.validation.feasible);
@@ -261,24 +200,8 @@ fn parallel_case() -> ScheduleCase {
     .unwrap();
     ScheduleCase::new(
         HydroSystem {
-            reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                water_value: 0.,
-                history: Default::default(),
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 0.,
-                    curvature: 0.,
-                },
-            }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            reservoirs: vec![lake("Lake", flat(100.))],
+            boundaries: vec![sea(0.)],
             tunnels: vec![
                 Tunnel::new("Supply", "Lake", "Fork", 12., Element::loss(0.05)),
                 Tunnel::new("Left", "Fork", "A", 8., Element::loss(0.2)),
@@ -339,10 +262,7 @@ fn single_penstock_bound_covers_drawdown_after_cold_projection() {
         let result = problem.solve_with_gap(&options, accuracy / exact).unwrap();
         assert!(result.bound.upper_bound >= exact - 1e-4);
         assert!((result.schedule.objective - exact).abs() < accuracy);
-        let (fine, error) = problem
-            .validate_replay(&result.schedule, &options.time_accuracy)
-            .unwrap();
-        assert!(fine.validation.feasible && error.converged());
+        replay_finer(&problem, &result.schedule);
     }
 }
 
@@ -377,7 +297,7 @@ fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     case.system.tunnels[0].passage = Passage::default();
     case.system.tunnels[2].capacity = 12.;
     case.system.plants[1].outlet = Some(Passage::new(vec![Element::Sill { level: 5. }]));
-    crate::prescribe(&mut case, "One", vec![false]);
+    prescribe(&mut case, "One", vec![false]);
     // The lossless supply can deliver 12. At that reference flow the
     // minimum-loss split is (4, 8). The left plant is off, so only the
     // tangent for the right branch contributes, exactly at its optimum.
@@ -400,12 +320,10 @@ fn parallel_penstocks_enclose_the_analytic_optimum() {
     // Total power then increases up to the supply capacity of 12 m³/s.
     let schedule = problem
         .reconstruct(&Controls {
-            reserve_capacity: None,
-            head_guess: None,
             commitment: vec![vec![true]; 2],
             unit_flow: vec![vec![4.], vec![8.]],
-            river_withdrawal: vec![],
             tunnel_opening: vec![vec![1.]; 3],
+            ..Default::default()
         })
         .unwrap();
     let exact = 100. * 0.00981 * 0.9 * 12. * (100. - 7.2 - 3.2);
@@ -431,26 +349,14 @@ fn cold_dispatch_restores_the_minimum_head_at_a_binding_discharge() {
     // request must continue until the physical gap closes.
     let projected = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(
-            &SolveOptions {
-                time_limit: 4.,
-                ..Default::default()
-            },
-            0.6,
-        )
+        .solve_with_gap(&within(4.), 0.6)
         .unwrap();
     assert!(projected.schedule.validation.feasible);
     assert!(projected.bound.coupled_upper_bound.is_none());
     assert!(projected.schedule.objective <= exact + 1e-4);
     let result = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(
-            &SolveOptions {
-                time_limit: 4.,
-                ..Default::default()
-            },
-            1e-5,
-        )
+        .solve_with_gap(&within(4.), 1e-5)
         .unwrap();
     assert!(result.schedule.validation.feasible);
     assert!(result.schedule.time_error.as_ref().unwrap().converged());
@@ -484,12 +390,10 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .reconstruct(&Controls {
-            reserve_capacity: None,
-            head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![10.]],
-            river_withdrawal: vec![],
             tunnel_opening: vec![vec![1.]; 2],
+            ..Default::default()
         })
         .unwrap();
     // Mean reservoir level is 100 - 0.9 q. Both the physical power and
@@ -497,10 +401,7 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
     let factor = 100. * 0.00981 * 0.9 * 10.;
     let exact = factor * (91. - 100. / 150.);
     assert!((schedule.objective - exact).abs() < 1e-4);
-    let options = SolveOptions {
-        time_limit: 2.,
-        ..Default::default()
-    };
+    let options = within(2.);
     problem
         .set_schedule(&schedule, &options.time_accuracy)
         .unwrap();
@@ -520,31 +421,20 @@ fn stored_energy_bounds_partial_load_over_unequal_steps() {
     let lake = &mut case.system.reservoirs[0];
     lake.storage = Bounds::new(0., 36_000.);
     lake.initial_storage = lake.storage.max;
-    lake.level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 64.,
-        slope: 0.001,
-        curvature: 0.,
-    };
+    lake.level = sloping(64., 0.001);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
         .reconstruct(&Controls {
-            reserve_capacity: None,
-            head_guess: None,
             commitment: vec![vec![true; 2]],
             unit_flow: vec![vec![5.; 2]],
-            river_withdrawal: vec![],
-            tunnel_opening: vec![],
+            ..Default::default()
         })
         .unwrap();
     // All water passes the turbine. Integral H(V) dV = 36,000 * 82,
     // regardless of how discharge is split between the two steps.
     let exact = 100. * 0.00981 * 0.9 * (36_000. / 3600.) * 82.;
     assert!((schedule.objective - exact).abs() < 1e-5);
-    let options = SolveOptions {
-        time_limit: 2.,
-        ..Default::default()
-    };
+    let options = within(2.);
     problem
         .set_schedule(&schedule, &options.time_accuracy)
         .unwrap();
@@ -578,23 +468,12 @@ fn shallow_lake_case() -> ScheduleCase {
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
                 storage: Bounds::new(0., 3e5),
                 initial_storage: 2.4e5,
                 water_value: 0.006,
-                history: Default::default(),
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 60.,
-                    slope: 1.5e-4,
-                    curvature: 0.,
-                },
+                ..lake("Lake", sloping(60., 1.5e-4))
             }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            boundaries: vec![sea(0.)],
             tunnels: vec![Tunnel::new(
                 "Headrace",
                 "Lake",
@@ -609,7 +488,7 @@ fn shallow_lake_case() -> ScheduleCase {
         vec![0., 1., 2., 3.],
         vec![42., 60., 45.],
     );
-    crate::set_inflow(&mut case, "Lake", vec![4.; 3]);
+    set_inflow(&mut case, "Lake", vec![4.; 3]);
     case
 }
 
@@ -624,7 +503,7 @@ fn no_commitment_exceeds_the_reported_bound() {
         let mut fixed = case.clone();
         for (g, unit) in case.system.units.iter().enumerate() {
             let on = (0..intervals).map(|j| plan >> (g * intervals + j) & 1 == 1);
-            crate::prescribe(&mut fixed, &unit.name, on.collect());
+            prescribe(&mut fixed, &unit.name, on.collect());
         }
         if let Ok(schedule) = SchedulingProblem::new(&fixed).unwrap().solve(&options) {
             assert!(schedule.validation.feasible);
@@ -679,10 +558,7 @@ fn a_plan_with_finer_steps_than_the_case_is_compared_on_both() {
     let coarse = problem.reconstruct(&result.schedule.controls().unwrap());
     let value = result.bound.value_on_case_steps.unwrap();
     assert!((value - coarse.unwrap().objective).abs() < 1e-6 * value.abs());
-    let (fine, error) = problem
-        .validate_replay(&result.schedule, &options.time_accuracy)
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    replay_finer(&problem, &result.schedule);
 }
 
 /// Two equal units at a lake with a constant level of 100 m and enough water
@@ -703,23 +579,11 @@ fn equal_units_case() -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
                 storage: Bounds::new(0., 1e5),
                 initial_storage: 3.6e4,
-                water_value: 0.,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 0.,
-                    curvature: 0.,
-                },
-                history: Default::default(),
+                ..lake("Lake", flat(100.))
             }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            boundaries: vec![sea(0.)],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![unit("First"), unit("Second")],
             ..Default::default()
@@ -733,22 +597,16 @@ fn equal_units_case() -> ScheduleCase {
 /// plan that concerns only the second one must still be possible.
 #[test]
 fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let full = 100. * 0.00981 * 100. * 0.9 * 10. - 10.;
 
     let free = equal_units_case();
     let problem = SchedulingProblem::new(&free).unwrap();
     let plan = problem
         .reconstruct(&Controls {
-            reserve_capacity: None,
-            head_guess: None,
             commitment: vec![vec![false], vec![true]],
             unit_flow: vec![vec![0.], vec![5.]],
-            river_withdrawal: vec![],
-            tunnel_opening: vec![],
+            ..Default::default()
         })
         .unwrap();
     let improved = problem
@@ -770,7 +628,7 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
     let limit = serde_json::json!({
         "name": "Cooling", "quantity": { "flow": { "through": ["Second"] } }, "min": 4.
     });
-    crate::set_limits(&mut flow, vec![serde_json::from_value(limit).unwrap()]);
+    set_limits(&mut flow, vec![serde_json::from_value(limit).unwrap()]);
     for case in [reserve, flow] {
         let result = SchedulingProblem::new(&case)
             .unwrap()
@@ -830,16 +688,10 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
         }
     }))
     .unwrap();
-    crate::set_inflow(&mut case, "Lake", vec![10.5, 13., 2.4]);
+    set_inflow(&mut case, "Lake", vec![10.5, 13., 2.4]);
     let result = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(
-            &SolveOptions {
-                time_limit: 10.,
-                ..Default::default()
-            },
-            2.,
-        )
+        .solve_with_gap(&within(10.), 2.)
         .unwrap();
     assert!(result.schedule.validation.feasible);
 }
@@ -888,7 +740,7 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
         }
     }))
     .unwrap();
-    crate::set_inflow(&mut case, "Lake", vec![14., 3.]);
+    set_inflow(&mut case, "Lake", vec![14., 3.]);
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(&SolveOptions::default(), 1e-3)
@@ -1045,10 +897,7 @@ fn the_bound_uses_the_head_that_balances_an_intake() {
         vec![50.; 2],
     );
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let result = problem.solve_with_gap(&options, 1.).unwrap();
     assert!(!result.schedule.commitment[0].contains(&true));
 }
@@ -1067,18 +916,13 @@ fn a_better_plan_may_need_finer_steps_than_the_known_one() {
     case.system.tunnels[1].passage = Element::loss(0.04).into();
     let problem = SchedulingProblem::new(&case).unwrap();
     let idle = Controls {
-        reserve_capacity: None,
-        head_guess: None,
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 2]; 2],
-    };
-    let idle = problem.reconstruct(&idle).unwrap();
-    let options = SolveOptions {
-        time_limit: 4.,
         ..Default::default()
     };
+    let idle = problem.reconstruct(&idle).unwrap();
+    let options = within(4.);
     let better = problem
         .improve_with_bound(&idle, BoundScope::Case, &options)
         .unwrap();
@@ -1102,10 +946,7 @@ fn a_reserve_lasts_until_the_end_of_the_hour() {
         "response_hours": 0.25, "shortfall_cost": 1000.
     }]))
     .unwrap();
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     // The next plan earns 416 less than nothing, this one 148.
     let schedule = problem.solve_with_gap(&options, 0.1).unwrap().schedule;
@@ -1133,10 +974,7 @@ fn a_tiny_forebay_below_a_slow_river_gets_a_schedule() {
     });
     case.system.reservoirs[0].inflow = 9.0.into();
     case.system.reservoirs[1].inflow = 6.0.into();
-    let options = SolveOptions {
-        time_limit: 4.,
-        ..Default::default()
-    };
+    let options = within(4.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve_with_gap(&options, 0.03).unwrap().schedule;
     assert!(schedule.validation.feasible);
@@ -1189,10 +1027,7 @@ fn a_pond_too_small_for_a_pause_keeps_the_unit_above_it_running() {
         }
     }))
     .unwrap();
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&options).unwrap();
     assert!(schedule.validation.feasible);

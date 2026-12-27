@@ -95,6 +95,8 @@ the application must enforce a gap before saving a plan.
 `Schedule::controls()` extracts operating decisions and head guesses. In
 `Controls`, a fixed-speed pump's discharge is a guess; its characteristic
 determines flow. Only junction entries of `HeadGuess` initialize pressure.
+A case without units, rivers or tunnels leaves their rows empty, as does
+`Controls::default()`.
 Guesses choose a pressure allocation when underdetermined; they do not override
 physical equations. See the [paper](../paper/paper.pdf) for the solution method
 and [model scope](model-validity.md) for assumptions and limits.

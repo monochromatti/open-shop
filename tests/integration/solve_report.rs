@@ -1,3 +1,4 @@
+use crate::support::*;
 use openshop::{ScheduleCase, SchedulingProblem, SearchStep, SolveOptions, SolveReport};
 
 fn cascade() -> ScheduleCase {
@@ -17,13 +18,10 @@ fn verified_objectives(report: &SolveReport) -> Vec<f64> {
         .collect()
 }
 
-fn check_report(report: &SolveReport, options: &SolveOptions, problem: &SchedulingProblem<'_>) {
+fn check_report(report: &SolveReport, problem: &SchedulingProblem<'_>) {
     let schedule = &report.schedule;
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
-    let (fine, error) = problem
-        .validate_replay(schedule, &options.time_accuracy)
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    replay_finer(problem, schedule);
 
     let first = report
         .first_verified
@@ -51,15 +49,12 @@ fn check_report(report: &SolveReport, options: &SolveOptions, problem: &Scheduli
 
 #[test]
 fn cold_and_warm_reports_time_the_returned_verified_schedule() {
-    let options = SolveOptions {
-        time_limit: 10.,
-        ..Default::default()
-    };
+    let options = within(10.);
     let case = cascade();
     let mut problem = SchedulingProblem::new(&case).unwrap();
 
     let cold = problem.solve_report(&options).unwrap();
-    check_report(&cold, &options, &problem);
+    check_report(&cold, &problem);
     assert!(
         cold.events
             .iter()
@@ -69,7 +64,7 @@ fn cold_and_warm_reports_time_the_returned_verified_schedule() {
     );
 
     let warm = problem.solve_report(&options).unwrap();
-    check_report(&warm, &options, &problem);
+    check_report(&warm, &problem);
     assert!(
         matches!(warm.events[0].step, SearchStep::WarmStart(Some(t)) if t.verified),
         "{:#?}",
@@ -84,7 +79,7 @@ fn ordinary_solve_improves_on_its_first_verified_schedule() {
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions::default();
     let report = problem.solve_report(&options).unwrap();
-    check_report(&report, &options, &problem);
+    check_report(&report, &problem);
     let first = verified_objectives(&report)[0];
     assert!(report.schedule.objective > first);
     assert!(report.events.iter().any(|e| matches!(

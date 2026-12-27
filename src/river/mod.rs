@@ -519,6 +519,7 @@ fn reference_fluxes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::numerics::time_grid::bisect;
     use crate::{Boundary, Bounds, HydroSystem, Reservoir, River, Series, StorageCurve};
 
     fn reach(name: &str, source: &str, target: &str, delay: f64) -> River {
@@ -624,12 +625,9 @@ mod tests {
             lake.inflow = Series::on_grid(&c.grid, rates.clone());
         }
         let controls = crate::Controls {
-            head_guess: None,
-            reserve_capacity: None,
-            commitment: vec![],
-            unit_flow: vec![],
             river_withdrawal: vec![vec![8., 8.5, 9., 8.], vec![0.; 4]],
             tunnel_opening: vec![vec![1.; 4]; 2],
+            ..Default::default()
         };
         let mut p = crate::SchedulingProblem::new(&c).unwrap();
         let coarse = p
@@ -752,14 +750,11 @@ mod tests {
         c.system.reservoirs[0].inflow = Series::on_grid(&c.grid, vec![8., 12., 9.]);
         let p = crate::PreparedProblem::new(&c).unwrap();
         let controls = crate::Controls {
-            head_guess: None,
-            reserve_capacity: None,
-            commitment: vec![],
-            unit_flow: vec![],
             tunnel_opening: vec![vec![1.; 3]],
             river_withdrawal: vec![vec![0.; 3], vec![2., 4., 7.]],
+            ..Default::default()
         };
-        let fine = crate::numerics::time_grid::bisect(&crate::numerics::time_grid::bisect(&c.grid));
+        let fine = bisect(&bisect(&c.grid));
         for grids in [
             vec![fine.clone(), c.grid.clone()],
             vec![c.grid.clone(), fine.clone()],
@@ -835,20 +830,22 @@ mod tests {
         let mut river = reach("River", "Lake", "Sea", 0.75);
         river.history = crate::History::steps(vec![-1., 0.], vec![2.]);
         let case = case(vec![river]);
-        let routing = prepare_routing(&case).unwrap();
-        let flow = [4., 8., 0.];
-        let arrivals: Vec<_> = routing.arrivals[0]
-            .iter()
-            .enumerate()
-            .map(|(t, a)| a.value(&flow) * 3600. * (case.grid[t + 1] - case.grid[t]))
-            .collect();
-        for (&actual, expected) in arrivals.iter().zip([3600., 16200., 21600.]) {
-            assert!((actual - expected).abs() < 1e-9);
+        let topology = case.topology().unwrap();
+        let operating = crate::operation::data::OperatingData::new(&case, &topology).unwrap();
+        for steps in [case.grid.clone(), bisect(&case.grid)] {
+            let mesh = TimeDiscretization::new(&case.grid, &steps).unwrap();
+            let routing = Routing::new(&case, &topology, &operating, &mesh, 1).unwrap();
+            let flow = mesh.hold(&[vec![4., 8., 0.]]).unwrap().concat();
+            let rates = routing.arrivals[0].iter().map(|a| a.value(&flow)).collect();
+            let rates = mesh.means(&[rates], 0.).unwrap();
+            for (t, expected) in [3600., 16200., 21600.].into_iter().enumerate() {
+                let hours = case.grid[t + 1] - case.grid[t];
+                assert!((rates[0][t] * 3600. * hours - expected).abs() < 1e-8);
+            }
+            let transit = |k: usize| routing.inventory[0][k].value(&flow);
+            assert!((transit(0) - 5400.).abs() < 1e-9);
+            assert!(transit(steps.len() - 1).abs() < 1e-8);
         }
-        let initial = routing.inventory[0][0].value(&flow);
-        let terminal = routing.inventory[0][3].value(&flow);
-        assert!((initial - 5400.).abs() < 1e-9);
-        assert!((initial + 36000. - arrivals.iter().sum::<f64>() - terminal).abs() < 1e-9);
     }
 
     #[test]
@@ -1020,15 +1017,20 @@ mod tests {
 
     #[test]
     fn invalid_splits_and_river_cycles_are_rejected() {
-        let mut a = reach("A", "Fork", "Sea", 1.);
-        a.allocation = 0.4;
-        let case = case(vec![a]);
-        assert!(matches!(prepare_routing(&case), Err(Error::Input(_))));
-        let case = super::tests::case(vec![
+        let split = |share: f64| {
+            let mut left = reach("Left", "Fork", "Sea", 1.);
+            left.allocation = 0.4;
+            let mut right = reach("Right", "Fork", "Sea", 1.);
+            right.allocation = share;
+            case(vec![reach("Supply", "Lake", "Fork", 1.), left, right])
+        };
+        assert!(prepare_routing(&split(0.6)).is_ok());
+        assert!(matches!(prepare_routing(&split(0.5)), Err(Error::Input(_))));
+        let cycle = case(vec![
             reach("A", "One", "Two", 1.),
             reach("B", "Two", "One", 1.),
         ]);
-        assert!(matches!(prepare_routing(&case), Err(Error::Input(_))));
+        assert!(matches!(prepare_routing(&cycle), Err(Error::Input(_))));
     }
 
     #[test]
@@ -1042,44 +1044,6 @@ mod tests {
             assert!(row.value(&[4., 7., 2.]).abs() < 1e-12);
         }
     }
-    #[test]
-    fn hydraulic_refinement_preserves_delayed_history_and_terminal_transit() {
-        let mut river = reach("River", "Lake", "Sea", 0.75);
-        river.history = crate::History::steps(vec![-1., 0.], vec![2.]);
-        let c = case(vec![river]);
-        let topology = c.topology().unwrap();
-        let operating = crate::operation::data::OperatingData::new(&c, &topology).unwrap();
-        let mut refined = Vec::new();
-        for w in c.grid.windows(2) {
-            refined.extend([w[0], w[0] + (w[1] - w[0]) * 0.5]);
-        }
-        refined.push(*c.grid.last().unwrap());
-        let original = TimeDiscretization::new(&c.grid, &c.grid).unwrap();
-        let fine = TimeDiscretization::new(&c.grid, &refined).unwrap();
-        let calculate = |mesh: &TimeDiscretization| {
-            let routing =
-                Routing::new(&c, &topology, &operating, mesh, c.transport_substeps).unwrap();
-            let mut values: Vec<_> = mesh
-                .hold(&[vec![4., 8., 0.]])
-                .unwrap()
-                .into_iter()
-                .flatten()
-                .collect();
-            routing.complete_columns(&mut values);
-            let volume: f64 = routing.arrivals[0]
-                .iter()
-                .zip(&mesh.dt)
-                .map(|(q, dt)| q.value(&values) * 3600. * dt)
-                .sum();
-            (volume, routing.inventory[0].last().unwrap().value(&values))
-        };
-        let (arrived, transit) = calculate(&original);
-        let (fine_arrived, fine_transit) = calculate(&fine);
-        assert!((arrived - fine_arrived).abs() < 1e-8);
-        assert!((transit - fine_transit).abs() < 1e-8);
-        assert!((5400. + 36000. - fine_arrived - fine_transit).abs() < 1e-8);
-    }
-
     #[test]
     fn split_merge_transport_retains_volume_when_only_hydraulic_cells_are_refined() {
         for distributed in [false, true] {
@@ -1113,11 +1077,7 @@ mod tests {
             let topology = c.topology().unwrap();
             let operating = crate::operation::data::OperatingData::new(&c, &topology).unwrap();
             let source = vec![vec![4., 8., 0.], vec![3., 0., 6.]];
-            let mut refined = Vec::new();
-            for w in c.grid.windows(2) {
-                refined.extend([w[0], w[0] + (w[1] - w[0]) * 0.5]);
-            }
-            refined.push(*c.grid.last().unwrap());
+            let refined = bisect(&c.grid);
             let calculate = |grid: &[f64]| {
                 let mesh = TimeDiscretization::new(&c.grid, grid).unwrap();
                 // Projection counts are tied to operating intervals, not

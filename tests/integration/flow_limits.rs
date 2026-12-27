@@ -1,27 +1,12 @@
+use crate::support::*;
 use openshop::*;
 fn case() -> ScheduleCase {
     ScheduleCase {
-        limits: vec![crate::held("Unit", true)],
+        limits: vec![held("Unit", true)],
         ..ScheduleCase::new(
             HydroSystem {
-                reservoirs: vec![Reservoir {
-                    inflow: Default::default(),
-                    name: "Lake".into(),
-                    storage: Bounds::new(0., 1e6),
-                    initial_storage: 5e5,
-                    level: StorageCurve::Polynomial {
-                        reference_volume: 0.,
-                        elevation: 100.,
-                        slope: 0.,
-                        curvature: 0.,
-                    },
-                    water_value: 0.,
-                    history: Default::default(),
-                }],
-                boundaries: vec![Boundary {
-                    name: "Sea".into(),
-                    head: 0.0.into(),
-                }],
+                reservoirs: vec![lake("Lake", flat(100.))],
+                boundaries: vec![sea(0.)],
                 plants: vec![Plant::new("Station", "Lake", "Sea")],
                 units: vec![Unit::new(
                     "Unit",
@@ -41,23 +26,12 @@ fn case() -> ScheduleCase {
 fn gauge() -> Limit {
     Limit::new("Gauge", Quantity::flow("Unit"))
 }
-fn solve(c: &ScheduleCase) -> Schedule {
-    let s = SchedulingProblem::new(c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
-    s
-}
 #[test]
 fn rate_and_total_volume_limits_preserve_previously_counted_water() {
     let mut c = case();
     // 5000 m³ in the hour before the start, and at most 86000 m³ in all.
     let past = History::steps(vec![-1., 0.], vec![5000. / 3600.]);
-    crate::set_limits(
+    set_limits(
         &mut c,
         vec![
             gauge().max(8.),
@@ -133,7 +107,7 @@ fn observations_retain_signed_tunnel_flow() {
     let mut c = case();
     c.system.units.clear();
     c.system.plants.clear();
-    crate::free_units(&mut c);
+    free_units(&mut c);
     c.system
         .tunnels
         .push(Tunnel::new("Link", "Sea", "Lake", 10., Element::loss(6.25)));
@@ -188,7 +162,7 @@ fn a_rolling_mean_limits_every_window_of_its_length() {
     let mut c = case();
     c.grid = vec![0., 1., 2., 3., 4.];
     c.prices = Series::on_grid(&c.grid, vec![100., 90., 10., 80.]);
-    crate::prescribe(&mut c, "Unit", vec![true; 4]);
+    prescribe(&mut c, "Unit", vec![true; 4]);
     c.system.units[0].history = UnitHistory::running(0., 2.);
     c.system.units[0].history.flow = History::steps(vec![-2., 0.], vec![6.]);
     c.limits.push(gauge().window(Window::Rolling(2.)).max(8.));
@@ -205,7 +179,7 @@ fn a_limit_on_one_object_can_depend_on_the_operation_of_another() {
     // At least 6 m³/s passes the gate while the unit runs, and none otherwise
     // because the water has a value.
     let mut c = case();
-    crate::free_units(&mut c);
+    free_units(&mut c);
     c.prices = Series::on_grid(&c.grid, vec![100., -100.]);
     c.system.reservoirs[0].water_value = 0.001;
     let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., Element::loss_gate(1.));
@@ -229,14 +203,9 @@ fn a_limit_on_one_object_can_depend_on_the_operation_of_another() {
 /// The unit and a bypass gate under limits of every form.
 fn limited_case() -> ScheduleCase {
     let mut c = case();
-    crate::free_units(&mut c);
+    free_units(&mut c);
     c.prices = Series::on_grid(&c.grid, vec![100., 60.]);
-    c.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 90.,
-        slope: 2e-5,
-        curvature: 0.,
-    };
+    c.system.reservoirs[0].level = sloping(90., 2e-5);
     c.system.reservoirs[0].water_value = 0.004;
     c.system.units[0].head = Bounds::new(80., 115.);
     c.system.units[0].history = UnitHistory::running(0., 1.);
@@ -244,7 +213,7 @@ fn limited_case() -> ScheduleCase {
     let mut gate = Tunnel::new("Bypass", "Lake", "Sea", 10., Element::loss_gate(1.));
     gate.gate = Some(Gate::between(0.05, 1.).or_shut());
     c.system.tunnels.push(gate);
-    crate::set_limits(&mut c, serde_json::from_value(serde_json::json!([
+    set_limits(&mut c, serde_json::from_value(serde_json::json!([
         { "name": "Bypass", "quantity": { "flow": { "through": ["Bypass"] } },
           "min": 2., "when": { "running": "Station" } },
         { "name": "Ramp", "quantity": { "flow": { "through": ["Unit"] } },
@@ -274,10 +243,7 @@ fn limits_of_every_form_hold_in_the_plan_and_its_bound() {
     let text = serde_json::to_string(&c.limits).unwrap();
     assert_eq!(serde_json::from_str::<Vec<Limit>>(&text).unwrap(), c.limits);
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let options = SolveOptions {
-        time_limit: 10.,
-        ..Default::default()
-    };
+    let options = within(10.);
     let result = problem.solve_with_gap(&options, 1e-3).unwrap();
     let s = result.schedule;
     assert!(s.validation.feasible, "{:?}", s.validation);
@@ -306,10 +272,7 @@ fn limits_of_every_form_hold_in_the_plan_and_its_bound() {
 fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     let c = limited_case();
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let full = problem.solve(&options).unwrap();
     // The change of storage since the start is unknown to the later case.
     assert!(
@@ -325,17 +288,15 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     let next = problem.restart_case(&full, 1.).unwrap();
     let all = full.controls().unwrap();
     let last = |rows: &[Vec<f64>]| rows.iter().map(|row| vec![row[1]]).collect::<Vec<_>>();
-    let suffix = SchedulingProblem::new(&next)
-        .unwrap()
-        .reconstruct(&Controls {
-            head_guess: None,
-            reserve_capacity: None,
+    let suffix = reconstruct(
+        &next,
+        &Controls {
             commitment: vec![vec![all.commitment[0][1]]],
             unit_flow: last(&all.unit_flow),
-            river_withdrawal: vec![],
             tunnel_opening: last(&all.tunnel_opening),
-        })
-        .unwrap();
+            ..Default::default()
+        },
+    );
     assert!(suffix.validation.feasible, "{:?}", suffix.validation);
     let find = |s: &Schedule, name: &str| s.limits.iter().find(|l| l.name == name).unwrap().clone();
     let (a, b) = (find(&full, "Demand"), find(&suffix, "Demand"));
@@ -384,7 +345,7 @@ fn limits_that_pause_all_the_time_leave_the_schedule_free() {
 fn a_pause_lifts_a_limit_from_its_time_on_and_from_the_window_that_holds_it() {
     let mut c = free_case();
     let through = serde_json::json!({ "flow": { "through": ["Unit", "Bypass"] } });
-    crate::set_limits(
+    set_limits(
         &mut c,
         serde_json::from_value(serde_json::json!([
             { "name": "First", "quantity": through,
@@ -404,12 +365,12 @@ fn a_pause_lifts_a_limit_from_its_time_on_and_from_the_window_that_holds_it() {
 #[test]
 fn infinity_has_one_direction_and_prices_have_no_pause() {
     let mut c = free_case();
-    crate::set_limits(&mut c, vec![gauge().min(f64::INFINITY)]);
-    assert!(SchedulingProblem::new(&c).is_err());
+    set_limits(&mut c, vec![gauge().min(f64::INFINITY)]);
+    assert!(rejected(&c));
     c.limits.clear();
     assert!(SchedulingProblem::new(&c).is_ok());
     c.prices = serde_json::from_str(r#"{ "times": [0, 1], "values": [50, null] }"#).unwrap();
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 
 #[test]
@@ -426,7 +387,7 @@ fn a_pause_lifts_a_level_range_from_its_whole_period() {
             .measure(Measure::Range)
             .between(0., 3.)
             .max(LimitValue::from(max));
-        crate::set_limits(&mut c, vec![range]);
+        set_limits(&mut c, vec![range]);
         solve(&c).objective
     };
     let (free, held) = (earned(1e3.into()), earned(0.9.into()));
@@ -465,10 +426,7 @@ fn json_leaves_out_a_side_that_never_limits() {
 
 /// A bound that a feasible plan exceeds is an error of `bounded_report`.
 fn best(c: &ScheduleCase) -> f64 {
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let problem = SchedulingProblem::new(c).unwrap();
     match problem.bounded_report(&options, 1e-3).unwrap().outcome {
         BoundedOutcome::Verified(plan) => plan.bound.upper_bound,

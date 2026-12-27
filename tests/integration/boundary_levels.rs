@@ -1,22 +1,22 @@
 //! Boundaries whose water level changes over time, such as a tide.
+use crate::support::*;
 use openshop::*;
 
 const TIDE: [f64; 4] = [2., -2., 3., -1.];
 
 fn lake(level: f64) -> Reservoir {
     Reservoir {
-        name: "Lake".into(),
         storage: Bounds::new(1e6, 4e6),
         initial_storage: 3e6,
-        inflow: Default::default(),
-        history: Default::default(),
-        water_value: 0.,
-        level: StorageCurve::Polynomial {
-            reference_volume: 3e6,
-            elevation: level,
-            slope: 1e-6,
-            curvature: 0.,
-        },
+        ..crate::support::lake(
+            "Lake",
+            StorageCurve::Polynomial {
+                reference_volume: 3e6,
+                elevation: level,
+                slope: 1e-6,
+                curvature: 0.,
+            },
+        )
     }
 }
 
@@ -70,15 +70,13 @@ fn strait(level: f64) -> ScheduleCase {
 
 fn controls(flow: Vec<Vec<f64>>, tunnels: usize) -> Controls {
     Controls {
-        reserve_capacity: None,
         commitment: flow
             .iter()
             .map(|row| row.iter().map(|q| *q > 0.).collect())
             .collect(),
         unit_flow: flow,
-        river_withdrawal: vec![],
         tunnel_opening: vec![vec![1.; 4]; tunnels],
-        head_guess: None,
+        ..Default::default()
     }
 }
 
@@ -114,10 +112,7 @@ fn power_follows_the_tide() {
 #[test]
 fn a_tunnel_reverses_when_the_sea_rises_above_the_lake() {
     let case = strait(0.);
-    let schedule = SchedulingProblem::new(&case)
-        .unwrap()
-        .reconstruct(&controls(vec![], 1))
-        .unwrap();
+    let schedule = reconstruct(&case, &controls(vec![], 1));
     assert!(schedule.validation.feasible);
     let edges = schedule.time.tunnel(0);
     for (hour, tide) in TIDE.into_iter().enumerate() {
@@ -139,10 +134,7 @@ fn the_plan_runs_at_low_tide_and_the_bound_holds() {
     let mut case = station();
     // Enough water for two hours at full discharge.
     case.system.reservoirs[0].storage.min = 3e6 - 2. * 20. * 3600.;
-    let options = SolveOptions {
-        time_limit: 20.,
-        ..Default::default()
-    };
+    let options = within(20.);
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(&options, 0.02)
@@ -165,11 +157,7 @@ fn a_limit_on_the_head_sees_the_tide() {
             .min(12.)
             .while_running("Unit"),
     ];
-    let schedule = SchedulingProblem::new(&case)
-        .unwrap()
-        .solve(&SolveOptions::default())
-        .unwrap();
-    assert!(schedule.validation.feasible);
+    let schedule = solve(&case);
     assert_eq!(schedule.commitment[0], [false, true, false, true]);
 }
 
@@ -181,10 +169,7 @@ fn a_restart_and_a_finer_grid_keep_the_tide() {
     let whole = problem.reconstruct(&plan).unwrap();
     let rest = problem.restart_case(&whole, 2.).unwrap();
     let tail = controls(vec![vec![10.; 2]], 0);
-    let tail = SchedulingProblem::new(&rest)
-        .unwrap()
-        .reconstruct(&tail)
-        .unwrap();
+    let tail = reconstruct(&rest, &tail);
     for (hour, power) in [(2, tail.unit_power[0][0]), (3, tail.unit_power[0][1])] {
         assert!((power - whole.unit_power[0][hour]).abs() < 1e-9);
     }
@@ -206,9 +191,6 @@ fn a_level_must_cover_the_horizon_on_its_grid() {
     ] {
         let mut case = station();
         case.system.boundaries[0].head = head;
-        assert!(matches!(
-            SchedulingProblem::new(&case),
-            Err(Error::Input(_))
-        ));
+        assert!(rejected(&case));
     }
 }

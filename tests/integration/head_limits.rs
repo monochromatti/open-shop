@@ -1,3 +1,4 @@
+use crate::support::*;
 use openshop::*;
 fn case() -> ScheduleCase {
     let mut unit = Unit::new(
@@ -10,27 +11,11 @@ fn case() -> ScheduleCase {
     );
     unit.loss_factor = 0.01;
     ScheduleCase {
-        limits: vec![crate::held("Unit", true)],
+        limits: vec![held("Unit", true)],
         ..ScheduleCase::new(
             HydroSystem {
-                reservoirs: vec![Reservoir {
-                    inflow: Default::default(),
-                    name: "Lake".into(),
-                    storage: Bounds::new(0., 1e6),
-                    initial_storage: 5e5,
-                    level: StorageCurve::Polynomial {
-                        reference_volume: 0.,
-                        elevation: 90.,
-                        slope: 1e-4,
-                        curvature: 0.,
-                    },
-                    water_value: 0.,
-                    history: Default::default(),
-                }],
-                boundaries: vec![Boundary {
-                    name: "Sea".into(),
-                    head: 20.0.into(),
-                }],
+                reservoirs: vec![lake("Lake", sloping(90., 1e-4))],
+                boundaries: vec![sea(20.)],
                 plants: vec![Plant::new("Station", "Lake", "Sea")],
                 units: vec![unit],
                 ..Default::default()
@@ -43,21 +28,11 @@ fn case() -> ScheduleCase {
 fn gross_head() -> Limit {
     Limit::new("Gross head", Quantity::head("Lake", "Sea"))
 }
-fn solve(c: &ScheduleCase) -> Schedule {
-    SchedulingProblem::new(c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap()
-}
 #[test]
 fn running_gross_head_uses_surface_levels_before_machine_losses() {
     let mut c = case();
     c.limits.push(gross_head().min(118.).while_running("Unit"));
     let s = solve(&c);
-    assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_flow[0][0] - 100. / 9.).abs() < 1e-4);
     assert!((s.head[0][0] - s.head[1][0] - 118.).abs() < 1e-5);
     assert!(s.unit_head[0][0] < 117.);
@@ -73,11 +48,10 @@ fn startup_head_uses_the_actual_starting_surface_instead_of_the_interval_mean() 
         }
         c.limits.push(gross_head().min(120.).when_starting("Unit"));
         let s = solve(&c);
-        assert!(s.validation.feasible, "{:?}", s.validation);
         assert!(s.unit_flow[0][0] > 19.99);
         assert!(s.head[0][0] - s.head[1][0] < 120.);
         c.limits[1].min = Some(120.1.into());
-        assert!(!solve(&c).validation.feasible);
+        assert!(!try_solve(&c).unwrap().validation.feasible);
     }
 }
 #[test]
@@ -95,20 +69,14 @@ fn a_head_limit_may_refer_to_other_levels_than_those_of_the_machine() {
     };
     c.limits.push(limit("UpperGauge"));
     let s = solve(&c);
-    assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.unit_flow[0][0] > 19.99);
     c.limits[1] = limit("Unknown");
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 #[test]
 fn minimum_efficiency_restricts_dispatch_instead_of_clipping_the_curve() {
     let mut c = case();
-    c.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 120.,
-        slope: 0.,
-        curvature: 0.,
-    };
+    c.system.reservoirs[0].level = flat(120.);
     let u = &mut c.system.units[0];
     u.loss_factor = 0.;
     u.minimum_efficiency = 0.88;
@@ -120,7 +88,6 @@ fn minimum_efficiency_restricts_dispatch_instead_of_clipping_the_curve() {
         head_curvature: 0.,
     };
     let s = solve(&c);
-    assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_flow[0][0] - 15.).abs() < 1e-4);
     assert!(
         (c.system.units[0]
@@ -135,7 +102,7 @@ fn minimum_efficiency_restricts_dispatch_instead_of_clipping_the_curve() {
 #[test]
 fn changing_gross_head_limits_control_commitment() {
     let mut c = case();
-    crate::free_units(&mut c);
+    free_units(&mut c);
     c.grid = vec![0., 1., 2.];
     c.prices = Series::on_grid(&c.grid, vec![100.; 2]);
     c.limits.push(
@@ -144,19 +111,13 @@ fn changing_gross_head_limits_control_commitment() {
             .while_running("Unit"),
     );
     let s = solve(&c);
-    assert!(s.validation.feasible, "{:?}", s.validation);
     assert_eq!(s.commitment[0], vec![false, true]);
 }
 
 #[test]
 fn head_dependent_flow_limits_can_exclude_part_of_a_units_declared_head_range() {
     let mut c = case();
-    c.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 140.,
-        slope: 0.,
-        curvature: 0.,
-    };
+    c.system.reservoirs[0].level = flat(140.);
     let u = &mut c.system.units[0];
     u.flow = Bounds::new(5., 20.);
     u.efficiency = Efficiency::Table(
@@ -172,25 +133,14 @@ fn head_dependent_flow_limits_can_exclude_part_of_a_units_declared_head_range() 
         .unwrap(),
     );
     let s = solve(&c);
-    assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_flow[0][0] - 20.).abs() < 1e-4);
-    c.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 100.,
-        slope: 0.,
-        curvature: 0.,
-    };
-    assert!(!solve(&c).validation.feasible);
+    c.system.reservoirs[0].level = flat(100.);
+    assert!(!try_solve(&c).unwrap().validation.feasible);
 }
 #[test]
 fn efficiency_bounds_exclude_nonphysical_extrapolated_points_without_rejecting_the_table() {
     let mut c = case();
-    c.system.reservoirs[0].level = StorageCurve::Polynomial {
-        reference_volume: 0.,
-        elevation: 420.,
-        slope: 0.,
-        curvature: 0.,
-    };
+    c.system.reservoirs[0].level = flat(420.);
     let u = &mut c.system.units[0];
     u.flow = Bounds::new(1., 10.);
     u.head = Bounds::new(100., 400.);
@@ -218,17 +168,13 @@ fn efficiency_bounds_exclude_nonphysical_extrapolated_points_without_rejecting_t
     let problem = SchedulingProblem::new(&c).unwrap();
     let invalid = problem
         .reconstruct(&Controls {
-            reserve_capacity: None,
-            head_guess: None,
             commitment: vec![vec![true]],
             unit_flow: vec![vec![5.]],
-            river_withdrawal: vec![],
-            tunnel_opening: vec![],
+            ..Default::default()
         })
         .unwrap();
     assert!(!invalid.validation.feasible);
     c.limits[1] = plan(10.);
     let s = solve(&c);
-    assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.unit_power[0][0] - 15.696).abs() < 1e-4);
 }

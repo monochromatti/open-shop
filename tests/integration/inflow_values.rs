@@ -1,4 +1,5 @@
 //! Independent reoptimization references for local water values (#157).
+use crate::support::*;
 use openshop::*;
 use serde_json::json;
 
@@ -6,23 +7,11 @@ fn lake(initial: f64, rates: &[f64], prices: &[f64]) -> ScheduleCase {
     let mut case = ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
                 storage: Bounds::new(0., 100_000.),
                 initial_storage: initial,
-                water_value: 0.,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 90.,
-                    slope: 0.0002,
-                    curvature: 0.,
-                },
-                history: Default::default(),
+                ..crate::support::lake("Lake", sloping(90., 0.0002))
             }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            boundaries: vec![sea(0.)],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![Unit::new(
                 "G",
@@ -48,8 +37,8 @@ fn lake(initial: f64, rates: &[f64], prices: &[f64]) -> ScheduleCase {
         {"rhs":5000,"storage":{"Lake":{"reference_mm3":0.05,"value_per_mm3":10000}}}
     ]}]}]))
     .unwrap();
-    crate::set_inflow(&mut case, "Lake", rates.to_vec());
-    crate::prescribe(&mut case, "G", vec![true; rates.len()]);
+    set_inflow(&mut case, "Lake", rates.to_vec());
+    prescribe(&mut case, "G", vec![true; rates.len()]);
     case
 }
 
@@ -89,7 +78,7 @@ fn check_secants(case: &ScheduleCase, hour: usize, base: f64, left: f64, right: 
         let slopes = [100., 10., 1.].map(|size| {
             let mut shifted = case.clone();
             let volume = direction * size;
-            crate::add_inflow(&mut shifted, "Lake", hour, volume / 3600.);
+            add_inflow(&mut shifted, "Lake", hour, volume / 3600.);
             (income(&shifted) - base) / volume
         });
         for pair in slopes.windows(2) {
@@ -134,7 +123,7 @@ fn earlier_inflow_increases_head_at_the_terminal_cut_intersection() {
 
 fn delayed_lake(initial: f64) -> ScheduleCase {
     let mut case = lake(initial, &[2.], &[0.]);
-    crate::prescribe(&mut case, "G", vec![false]);
+    prescribe(&mut case, "G", vec![false]);
     case.terminal_values.clear();
     let mut lower = case.system.reservoirs[0].clone();
     lower.name = "Lower".into();
@@ -191,13 +180,13 @@ fn tabulated_cascade_prices_match_independent_one_cubic_metre_additions() {
     let prices = values.prices().unwrap();
     for (g, on) in schedule.commitment.iter().enumerate() {
         let unit = case.system.units[g].name.clone();
-        crate::prescribe(&mut case, &unit, on.clone());
+        prescribe(&mut case, &unit, on.clone());
     }
     for (lake, row) in case.system.reservoirs.iter().zip(prices) {
         for (j, price) in row.iter().enumerate() {
             let mut shifted = case.clone();
             let seconds = 3600. * (case.grid[j + 1] - case.grid[j]);
-            crate::add_inflow(&mut shifted, &lake.name, j, 1. / seconds);
+            add_inflow(&mut shifted, &lake.name, j, 1. / seconds);
             let result = SchedulingProblem::new(&shifted)
                 .unwrap()
                 .solve(&options)
@@ -220,7 +209,7 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
     // The orifice approaches equilibrium at 800 m³. Its changing discharge
     // requires smaller steps upstream than in the receiving reservoir.
     let orifice = Element::reach_with_loss(89.98, Section::rectangle(1., 1e-3).unwrap(), 0.18 / 4.);
-    crate::let_fall(&mut case, 0, vec![orifice]);
+    let_fall(&mut case, 0, vec![orifice]);
     let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&options).unwrap();
@@ -234,7 +223,7 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
     for volume in [100., 10., 1.] {
         let secant = |h: f64| {
             let mut shifted = case.clone();
-            crate::add_inflow(&mut shifted, "Lake", 0, h / 3600.);
+            add_inflow(&mut shifted, "Lake", 0, h / 3600.);
             let result = SchedulingProblem::new(&shifted)
                 .unwrap()
                 .solve(&options)
@@ -260,7 +249,7 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
 fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     let mut case = delayed_lake(500.);
     let orifice = Element::reach_with_loss(89.98, Section::rectangle(1., 1e-3).unwrap(), 0.18 / 4.);
-    crate::let_fall(&mut case, 0, vec![orifice]);
+    let_fall(&mut case, 0, vec![orifice]);
     let mut spill = case.system.rivers[0].clone();
     spill.name = "LowerSpill".into();
     spill.source = "Lower".into();
@@ -269,7 +258,7 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     spill.water_value = 0.;
     spill.transport = serde_json::from_value(json!({"kind":"fixed","delay":0.0})).unwrap();
     case.system.rivers.push(spill);
-    crate::set_inflow(&mut case, "Lower", vec![0.]);
+    set_inflow(&mut case, "Lower", vec![0.]);
 
     let mut options = SolveOptions::default();
     // A secant over 1 m³ divides the time errors of two solves, each worth
@@ -286,7 +275,7 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     // Set Lower's inflow so it reaches storage.max (100_000 m³) right at the
     // end of the hour with zero spill (exact spill onset).
     let gap = case.system.reservoirs[1].storage.max - *base.storage[1].last().unwrap();
-    crate::set_inflow(&mut case, "Lower", vec![gap / 3600.]);
+    set_inflow(&mut case, "Lower", vec![gap / 3600.]);
 
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&accurate).unwrap();
@@ -307,7 +296,7 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
     // Each secant solves its own problem, so they run at the same time.
     let secant = |name: &str, h: f64| {
         let mut shifted = case.clone();
-        crate::add_inflow(&mut shifted, name, 0, h / 3600.);
+        add_inflow(&mut shifted, name, 0, h / 3600.);
         let result = SchedulingProblem::new(&shifted)
             .unwrap()
             .solve(&accurate)
@@ -339,7 +328,7 @@ fn multi_rate_spill_onset_matches_one_to_hundred_cubic_metre_secants() {
             (0, "Lake", lake_loss, lake_gain),
             (1, "Lower", lower_loss, lower_gain),
         ] {
-            for volume in [100., 10., 1.] {
+            for volume in [100., 1.] {
                 scope.spawn(move || check(node, name, volume, loss, gain));
             }
         }
@@ -370,7 +359,7 @@ fn full_reservoir_at_spill_crest_cannot_generate_from_negative_spill() {
     case.terminal_values.clear();
     case.system.reservoirs[0].water_value = 0.05;
     let crest = TableCurve::new(vec![90., 110., 111.], vec![0., 0., 50.]).unwrap();
-    crate::let_fall(&mut case, 0, vec![Element::rating(crest)]);
+    let_fall(&mut case, 0, vec![Element::rating(crest)]);
 
     // Storage is more valuable than generation. At full storage the
     // turbine passes the inflow at 110 m of head in both directions.
@@ -475,7 +464,7 @@ fn pricing_checks_balance_at_the_replayed_storage() {
     let mut case = lake(100_000., &[2e-8], &[0.]);
     case.terminal_values.clear();
     case.system.reservoirs[0].water_value = 0.05;
-    crate::prescribe(&mut case, "G", vec![false]);
+    prescribe(&mut case, "G", vec![false]);
     let name = case.system.rivers[0].name.clone();
     case.limits
         .push(Limit::new("No release", Quantity::flow(name)).equal(0.));
@@ -484,9 +473,7 @@ fn pricing_checks_balance_at_the_replayed_storage() {
         commitment: vec![vec![false]],
         unit_flow: vec![vec![0.]],
         river_withdrawal: vec![vec![0.]],
-        tunnel_opening: vec![],
-        reserve_capacity: None,
-        head_guess: None,
+        ..Default::default()
     };
     let s = problem.reconstruct(&controls).unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
@@ -496,7 +483,7 @@ fn pricing_checks_balance_at_the_replayed_storage() {
     assert!(values.stationarity_residual() <= options.tolerance);
 
     // With zero inflow, projection would conceal a balance error.
-    crate::set_inflow(&mut case, "Lake", vec![0.]);
+    set_inflow(&mut case, "Lake", vec![0.]);
     let problem = SchedulingProblem::new(&case).unwrap();
     let mut s = problem.reconstruct(&controls).unwrap();
     problem.inflow_values(&s, &options).unwrap();

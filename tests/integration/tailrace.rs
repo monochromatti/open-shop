@@ -1,19 +1,11 @@
+use crate::support::*;
 use openshop::*;
 
 fn reservoir(name: &str, level: f64) -> Reservoir {
     Reservoir {
-        inflow: Default::default(),
-        history: Default::default(),
-        name: name.into(),
         storage: Bounds::new(0., 1e8),
         initial_storage: 5e7,
-        level: StorageCurve::Polynomial {
-            reference_volume: 0.,
-            elevation: level,
-            slope: 0.,
-            curvature: 0.,
-        },
-        water_value: 0.,
+        ..lake(name, flat(level))
     }
 }
 
@@ -62,19 +54,13 @@ fn plant_with(outlet: Vec<Element>) -> Plant {
     p
 }
 
-fn reconstruct(c: &ScheduleCase, flows: [f64; 2]) -> Schedule {
+fn run(c: &ScheduleCase, flows: [f64; 2]) -> Schedule {
     let controls = Controls {
-        head_guess: None,
-        reserve_capacity: None,
         commitment: vec![vec![true]; 2],
         unit_flow: flows.iter().map(|&q| vec![q]).collect(),
-        river_withdrawal: vec![],
-        tunnel_opening: vec![],
+        ..Default::default()
     };
-    let s = SchedulingProblem::new(c)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let s = reconstruct(c, &controls);
     assert!(s.validation.feasible, "{:?}", s.validation);
     s
 }
@@ -92,7 +78,7 @@ fn loss_interpolates_between_receiving_levels_on_independent_discharge_knots() {
         (30., 90., 1.),
     ] {
         let flow = [total / 3., total / 1.5];
-        let s = reconstruct(&case(receiving, plant_with(vec![loss()])), flow);
+        let s = run(&case(receiving, plant_with(vec![loss()])), flow);
         let head = 300. - receiving - expected - 0.01 * flow[0] * flow[0];
         assert!((s.unit_head[0][0] - head).abs() < 1e-9);
     }
@@ -123,7 +109,7 @@ fn the_common_loss_depends_on_total_discharge_and_receiving_level_once() {
     for (receiving, expected) in [(100., 1.), (105., 1.625), (110., 2.25)] {
         let c = case(receiving, plant_with(vec![loss()]));
         for flows in [[10., 20.], [20., 10.]] {
-            let s = reconstruct(&c, flows);
+            let s = run(&c, flows);
             let mut plant_power = 0.;
             for g in 0..2 {
                 let k = [0.01, 0.02][g];
@@ -253,10 +239,7 @@ fn optimized_dispatch_uses_the_receiving_level_slice() {
             let head = 300. - receiving - tail - k * flows[g] * flows[g];
             assert!((s.unit_head[g][0] - head).abs() < 1e-6);
         }
-        let (fine, error) = problem
-            .validate_replay(&s, &TimeAccuracy::default())
-            .unwrap();
-        assert!(fine.validation.feasible && error.converged());
+        replay_finer(&problem, &s);
         let bounded = SchedulingProblem::new(&c)
             .unwrap()
             .solve_with_gap(&SolveOptions::default(), 1e-4)

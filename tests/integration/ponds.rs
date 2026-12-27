@@ -1,0 +1,275 @@
+//! Ponds that the flow through them can fill or empty within an hour.
+use crate::support::*;
+use openshop::*;
+
+fn delayed_forebay_case() -> ScheduleCase {
+    let mut case = reservoir_case();
+    case.system.reservoirs.push(Reservoir {
+        storage: Bounds::new(0., 1000.),
+        initial_storage: 500.,
+        ..lake("Forebay", sloping(45., 0.01))
+    });
+    case.system.boundaries.push(Boundary {
+        name: "Tailwater".into(),
+        head: 60.0.into(),
+    });
+    case.system.plants[0].target = "Tailwater".into();
+    case.system.units[0].head = Bounds::new(1., 120.);
+    case.system.plants[0].discharge_river = Some("River".into());
+    let mut lower = case.system.units[0].clone();
+    lower.name = "Lower".into();
+    lower.plant = "Downstream".into();
+    case.system
+        .plants
+        .push(Plant::new("Downstream", "Forebay", "Sea"));
+    case.system.units.push(lower);
+    let mut river = River {
+        transport: RiverTransport::Fixed { delay: 0.5 },
+        ..river("River", "Outfall", "Forebay", 30.)
+    };
+    river.history = History::steps(vec![-1., 0.], vec![5.]);
+    case.system.rivers.push(river);
+    case.grid = vec![0., 0.5, 1.5];
+    case.prices = Series::on_grid(&case.grid, vec![-100., 150.]);
+    free_units(&mut case);
+    prescribe(&mut case, "Unit", vec![true, true]);
+    prescribe(&mut case, "Lower", vec![true, true]);
+    case
+}
+
+#[test]
+fn moving_storage_knot_constraints_limit_actual_peak_generation() {
+    let mut case = reservoir_case();
+    case.grid = vec![0., 0.05];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
+    let upper = &mut case.system.reservoirs[0];
+    upper.storage = Bounds::new(0., 1000.);
+    upper.initial_storage = 1000.;
+    upper.water_value = 0.;
+    upper.level =
+        StorageCurve::Table(TableCurve::new(vec![0., 600., 1000.], vec![30., 90., 92.]).unwrap());
+    case.system.reservoirs.push(Reservoir {
+        storage: Bounds::new(0., 1000.),
+        initial_storage: 1000.,
+        ..lake("Lower lake", sloping(20., 0.03))
+    });
+    case.system.plants[0].target = "Lower lake".into();
+    case.system
+        .plants
+        .push(Plant::new("Lower station", "Lower lake", "Sea"));
+    let unit = &mut case.system.units[0];
+    unit.flow = Bounds::new(2., 5.);
+    unit.power = Bounds::new(0., 1.6);
+    unit.head = Bounds::new(1., 100.);
+    case.system.units.push(Unit::new(
+        "Lower unit",
+        "Lower station",
+        Bounds::new(6., 6.),
+        Bounds::new(0., 10.),
+        Bounds::new(1., 100.),
+        Efficiency::constant(0.9),
+    ));
+    prescribe(&mut case, "Lower unit", vec![true]);
+    let mut controls = Controls {
+        commitment: vec![vec![true]; 2],
+        unit_flow: vec![vec![4.2], vec![6.]],
+        ..Default::default()
+    };
+    let p = SchedulingProblem::new(&case).unwrap();
+    // Both interval endpoints obey the upper machine's power limit, but
+    // its working head peaks when the upper storage crosses 600 m³.
+    let physical = p.reconstruct(&controls).unwrap();
+    for k in [0, physical.grid.len() - 1] {
+        let head = case.system.reservoirs[0]
+            .level
+            .level(physical.storage[0][k])
+            .unwrap()
+            - case.system.reservoirs[1]
+                .level
+                .level(physical.storage[1][k])
+                .unwrap();
+        assert!(
+            case.system.units[0]
+                .power(controls.unit_flow[0][0], head)
+                .unwrap()
+                < case.system.units[0].power.max
+        );
+    }
+    assert!(!physical.validation.feasible);
+    controls.unit_flow[0][0] = 3.;
+    let result = p.refine(&controls, &within(3.)).unwrap();
+    assert!(result.validation.feasible, "{:?}", result.validation);
+    let q = result.controls().unwrap().unit_flow[0][0];
+    // At the moving crossing, t=400/Q seconds and Q*H=28Q+72.
+    let optimum = (1.6 / (0.00981 * 0.9) - 72.) / 28.;
+    let peak_power = 0.00981 * 0.9 * (28. * q + 72.);
+    assert!(peak_power <= 1.6 + 1e-6, "{peak_power}");
+    assert!((q - optimum).abs() < 1e-3, "Q={q}, expected {optimum}");
+    replay_finer(&p, &result);
+}
+
+#[test]
+fn measured_forebay_curve_integrates_the_complete_delayed_storage_path() {
+    let mut case = delayed_forebay_case();
+    case.system.reservoirs[1].level = StorageCurve::Table(
+        TableCurve::new(vec![0., 400., 600., 1000.], vec![45., 48., 51., 55.]).unwrap(),
+    );
+    let result = solve(&case);
+    let middle = result.storage[1][1] + 1800. * (result.unit_flow[0][0] - result.unit_flow[1][1]);
+    assert!((-0.01..=1000.01).contains(&middle));
+    let curve = &case.system.reservoirs[1].level;
+    let mean = |a: f64, b: f64| {
+        if a == b {
+            return curve.trial_level(a);
+        }
+        let (lo, hi) = (a.min(b), a.max(b));
+        let mut knots = vec![lo];
+        knots.extend([400., 600.].into_iter().filter(|&v| lo < v && v < hi));
+        knots.push(hi);
+        knots
+            .windows(2)
+            .map(|w| (w[1] - w[0]) * (curve.trial_level(w[0]) + curve.trial_level(w[1])) / 2.)
+            .sum::<f64>()
+            / (hi - lo)
+    };
+    let expected = 0.5 * (mean(result.storage[1][1], middle) + mean(middle, result.storage[1][2]));
+    assert!((result.head[1][1] - expected).abs() < 1e-7);
+}
+
+/// The income that dispatch reaches does not depend on its start, even if the
+/// simulated volume of a small pond is far beyond its limits there.
+#[test]
+fn dispatch_reaches_the_same_income_from_flows_that_a_pond_cannot_hold() {
+    let hours = 24;
+    let mut case = delayed_forebay_case();
+    case.grid = (0..=hours).map(f64::from).collect();
+    case.prices = Series::on_grid(
+        &case.grid,
+        (0..hours).map(|t| 40. + f64::from(t % 24)).collect(),
+    );
+    prescribe(&mut case, "Unit", vec![true; hours as usize]);
+    prescribe(&mut case, "Lower", vec![true; hours as usize]);
+    for reservoir in &mut case.system.reservoirs {
+        reservoir.water_value = 0.;
+    }
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let flows = case.system.units[0].flow;
+    let income = [
+        [flows.max, flows.min],
+        [flows.min, flows.max],
+        [flows.max; 2],
+    ]
+    .map(|start| {
+        let controls = Controls {
+            commitment: vec![vec![true; hours as usize]; 2],
+            unit_flow: start.map(|q| vec![q; hours as usize]).to_vec(),
+            river_withdrawal: vec![vec![0.; hours as usize]],
+            ..Default::default()
+        };
+        let options = within(20.);
+        let result = problem.refine(&controls, &options).unwrap();
+        assert!(result.validation.feasible, "{:?}", result.validation);
+        result.objective
+    });
+    for other in &income[1..] {
+        assert!((other - income[0]).abs() < 1e-3 * income[0], "{income:?}");
+    }
+}
+
+#[test]
+fn dispersed_forebay_integrates_polynomial_head_without_hydraulic_subdivision() {
+    let mut case = delayed_forebay_case();
+    case.grid = vec![0., 1.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
+    prescribe(&mut case, "Unit", vec![true]);
+    prescribe(&mut case, "Lower", vec![true]);
+    case.system.rivers[0].history.values = vec![vec![6.]];
+    case.system.rivers[0].transport = RiverTransport::Distributed {
+        curves: vec![DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
+    };
+    let controls = Controls {
+        commitment: vec![vec![true]; 2],
+        unit_flow: vec![vec![5.], vec![5.5]],
+        river_withdrawal: vec![vec![0.]],
+        ..Default::default()
+    };
+    // Arrival 6-t gives V(t)=500+1800t(1-t), peaking at 950 m³.
+    // The two endpoint volumes coincide. The mean of V-500 is 300,
+    // while the mean of (V-500)² is 1800²/30.
+    for curvature in [0., 1e-6] {
+        case.system.reservoirs[1].level = StorageCurve::Polynomial {
+            reference_volume: 500.,
+            elevation: 50.,
+            slope: 0.01,
+            curvature,
+        };
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let schedule = problem.reconstruct(&controls).unwrap();
+        let expected = 53. + 108000. * curvature;
+        assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+        assert_eq!(schedule.head[1].len(), 1);
+        assert!((schedule.head[1][0] - expected).abs() < 1e-9);
+        let fine = replay_finer(&problem, &schedule);
+        assert!((fine.objective - schedule.objective).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn delayed_arrival_forces_generation_only_when_the_forebay_is_too_small() {
+    let mut case = delayed_forebay_case();
+    case.grid = vec![0., 1.];
+    case.prices = Series::on_grid(&case.grid, vec![-100.]);
+    free_units(&mut case);
+    case.system.units[1].flow.min = 2.5;
+    case.system.units[1].power.min = 0.;
+    for (lake, elevation) in case.system.reservoirs.iter_mut().zip([100., 50.]) {
+        lake.water_value = 0.;
+        lake.level = flat(elevation);
+    }
+    // History supplies 5 m³/s in the first half-hour. With the upper unit
+    // off, the second half is dry. An empty forebay needs at least 4500 m³
+    // to pass this wave at constant discharge. Equality permits shutdown.
+    // Uniform travel times on [0,1] instead give a linear arrival ramp.
+    // With shutdown the volume is 9000 t (1-t), peaking at 2250 m³.
+    for (transport, threshold) in [
+        (RiverTransport::Fixed { delay: 0.5 }, 4500.),
+        (
+            RiverTransport::Distributed {
+                curves: vec![DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
+            },
+            2250.,
+        ),
+    ] {
+        case.system.rivers[0].transport = transport;
+        for (capacity, upstream, downstream) in [(1000., 5., 17000. / 3600.), (threshold, 0., 2.5)]
+        {
+            let forebay = &mut case.system.reservoirs[1];
+            forebay.initial_storage = 0.;
+            forebay.storage.max = capacity;
+            let mut problem = SchedulingProblem::new(&case).unwrap();
+            let options = within(3.);
+            let gap = 1e-5;
+            let result = problem.solve_with_gap(&options, gap).unwrap();
+            let exact: f64 = -100. * 0.00981 * 0.9 * (40. * upstream + 30. * downstream);
+            assert_eq!(result.schedule.commitment[0][0], upstream > 0.);
+            assert!((result.schedule.objective - exact).abs() < gap * exact.abs());
+            assert!(result.bound.upper_bound >= exact - 1e-5);
+            replay_finer(&problem, &result.schedule);
+        }
+    }
+}
+
+#[test]
+fn endpoint_balance_cannot_hide_overflow_between_control_times() {
+    let mut case = delayed_forebay_case();
+    case.grid = vec![0., 1.];
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
+    case.system.rivers[0].history.values = vec![vec![20.]];
+    free_units(&mut case);
+    prescribe(&mut case, "Unit", vec![false]);
+    prescribe(&mut case, "Lower", vec![true]);
+    let result = try_solve(&case).unwrap();
+    // Half an hour of 20 m³/s followed by zero cannot be buffered in 1000 m³
+    // with a single constant downstream flow, although endpoint balance can.
+    assert!(!result.validation.feasible);
+}

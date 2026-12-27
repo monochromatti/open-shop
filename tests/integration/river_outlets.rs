@@ -1,43 +1,28 @@
+use crate::support::*;
 use openshop::*;
 fn reservoir(name: &str, head: f64, volume: f64, slope: f64) -> Reservoir {
     Reservoir {
-        inflow: Default::default(),
-        name: name.into(),
         storage: Bounds::new(0., 2e6),
         initial_storage: volume,
-        level: StorageCurve::Polynomial {
-            reference_volume: volume,
-            elevation: head,
-            slope,
-            curvature: 0.,
-        },
-        water_value: 0.,
-        history: Default::default(),
+        ..lake(
+            name,
+            StorageCurve::Polynomial {
+                reference_volume: volume,
+                elevation: head,
+                slope,
+                curvature: 0.,
+            },
+        )
     }
 }
 fn river(source: &str, target: &str) -> River {
-    River {
-        minimum_flow: 0.,
-        switching: Default::default(),
-        name: "Reach".into(),
-        source: source.into(),
-        target: target.into(),
-        capacity: 100.,
-        transport: RiverTransport::Fixed { delay: 0. },
-        allocation: 1.,
-        inflow: 0.0.into(),
-        water_value: 0.,
-        history: Default::default(),
-    }
+    crate::support::river("Reach", source, target, 100.)
 }
 fn case(reservoirs: Vec<Reservoir>, r: River) -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs,
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            boundaries: vec![sea(0.)],
             rivers: vec![r],
             ..Default::default()
         },
@@ -61,21 +46,6 @@ fn outlet_case(reservoirs: Vec<Reservoir>, (tunnel, river): (Tunnel, River)) -> 
     let mut c = case(reservoirs, river);
     c.system.tunnels.push(tunnel);
     c
-}
-fn solve(c: &ScheduleCase) -> Schedule {
-    let s = SchedulingProblem::new(c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(
-        s.validation.feasible,
-        "{:?}, status {:?}",
-        s.validation, s.solver_status
-    );
-    s
 }
 /// Let the gate follow a course. Without a passage the withdrawal is this share
 /// of the capacity left by an inflow of 3 m³/s.
@@ -190,10 +160,7 @@ fn a_sluice_gate_opens_as_far_as_the_required_release_needs() {
     c.system.reservoirs[0].water_value = 0.001;
     c.limits
         .push(Limit::new("Least release", Quantity::flow("Reach")).min(8.));
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let result = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(&options, 1e-3)
@@ -259,7 +226,7 @@ fn a_cheap_outlet_opens_before_the_lake_spills() {
         ];
         c.grid = (0..=hours).map(f64::from).collect();
         c.prices = Series::on_grid(&c.grid, vec![0.; hours as usize]);
-        crate::set_inflow(&mut c, "Lake", vec![30.; hours as usize]);
+        set_inflow(&mut c, "Lake", vec![30.; hours as usize]);
         let s = solve(&c);
         // Released volumes in m³/s·h.
         let [bypassed, spilled] = [&s.river_withdrawal[0], &s.tunnel_flow[0]].map(|flow| {
@@ -293,10 +260,7 @@ fn the_bound_charges_for_spill_forced_by_the_level() {
     let mut c = outlet_case(vec![reservoir("Lake", 101.5, 1.95e6, 1e-5)], spillway);
     c.limits = vec![charge("Reach", 1000. / 3600.)];
     c.grid = vec![0., 1., 2.];
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let result = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(&options, 0.1)
@@ -390,13 +354,7 @@ fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
     // No pressure model is needed, even with nonzero natural inflow.
     let result = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(
-            &SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            },
-            1e-5,
-        )
+        .solve_with_gap(&within(3.), 1e-5)
         .unwrap();
     assert!(result.bound.coupled_upper_bound.is_none());
     let withdrawn = &result.schedule.controls().unwrap().river_withdrawal[0];
@@ -421,14 +379,10 @@ fn priced_release_deficits_trade_missing_volume_against_stored_water() {
     assert!((schedule.limits[0].cost - 0.36).abs() < 1e-4);
     let expected = -0.36 - 0.001 * 2. * (c.grid[2] - c.grid[1]) * 3600.;
     assert!((schedule.objective - expected).abs() < 1e-4);
-    let (fine, error) = SchedulingProblem::new(&c)
-        .unwrap()
-        .validate_replay(&schedule, &TimeAccuracy::default())
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    let fine = replay_finer(&SchedulingProblem::new(&c).unwrap(), &schedule);
     assert!((fine.limits[0].cost - schedule.limits[0].cost).abs() < 1e-8);
     c.limits[0] = least(-0.01);
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 
 #[test]
@@ -456,7 +410,7 @@ fn a_river_junction_release_minimum_is_an_interval_average() {
     assert!(s.river_withdrawal[0][1].abs() < 1e-5);
     assert!((s.river_release[1][0] - 2.).abs() < 1e-5);
     c.limits[0].min = Some(11.0.into());
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 
 /// A gate that rises from the sill, so a higher gate lets less water over it.
@@ -551,11 +505,7 @@ fn a_closed_gate_keeps_its_overflow_rating_and_water_moves_once_between_reservoi
         .map(|t| s.tunnel_flow[0][t] * 3600. * (c.grid[t + 1] - c.grid[t]))
         .sum();
     assert!((released - withdrawn).abs() < 1e-3);
-    let (fine, error) = SchedulingProblem::new(&c)
-        .unwrap()
-        .validate_replay(&s, &TimeAccuracy::default())
-        .unwrap();
-    assert!(fine.validation.feasible && error.converged());
+    replay_finer(&SchedulingProblem::new(&c).unwrap(), &s);
 }
 
 #[test]
@@ -572,24 +522,14 @@ fn the_optimized_opening_follows_the_intermediate_rating() {
         c.limits
             .push(Limit::new("Least release", Quantity::flow("Reach")).min(15.));
         let s = solve(&c);
-        let (fine, error) = SchedulingProblem::new(&c)
-            .unwrap()
-            .validate_replay(&s, &TimeAccuracy::default())
-            .unwrap();
-        assert!(fine.validation.feasible && error.converged());
+        replay_finer(&SchedulingProblem::new(&c).unwrap(), &s);
         for t in 0..2 {
             assert!((s.river_release[0][t] - 15.).abs() < 1e-5);
         }
         // The objective bound reads the same rating family.
         let bounded = SchedulingProblem::new(&c)
             .unwrap()
-            .solve_with_gap(
-                &SolveOptions {
-                    time_limit: 10.,
-                    ..Default::default()
-                },
-                1e-4,
-            )
+            .solve_with_gap(&within(10.), 1e-4)
             .unwrap();
         let upper = bounded.bound.upper_bound;
         assert!(
@@ -625,10 +565,7 @@ fn a_spillway_gate_can_have_listed_positions_and_a_cost() {
     let least = Series::steps(vec![0., 0.5], vec![0., 5.]);
     c.limits
         .push(Limit::new("Least release", Quantity::flow("Reach")).min(least));
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let solved = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(&options, 1e-4)
@@ -646,7 +583,7 @@ fn a_spillway_gate_can_have_listed_positions_and_a_cost() {
     c.limits = vec![Limit::new("One open", Quantity::OpenGates(vec!["Outlet".into()])).max(1.)];
     assert!(SchedulingProblem::new(&c).is_ok());
     c.system.tunnels[0].gate = Some(Gate::between(0., 1.));
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
 }
 
 /// A lake feeds a junction through a tunnel, and water leaves the junction over
@@ -664,13 +601,7 @@ fn water_can_fall_into_a_river_from_a_pressure_junction() {
     ));
     let solved = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(
-            &SolveOptions {
-                time_limit: 5.,
-                ..Default::default()
-            },
-            1e-3,
-        )
+        .solve_with_gap(&within(5.), 1e-3)
         .unwrap();
     let s = solved.schedule;
     let passage = Passage::new(vec![crest(90.)]);

@@ -1,5 +1,6 @@
 //! Storage, tunnel flow and pressure depend on the time steps while discharge
 //! is held. A schedule at one of their limits must keep it on finer steps too.
+use crate::support::*;
 use openshop::*;
 use serde_json::json;
 
@@ -35,18 +36,8 @@ fn joined_lakes(start: f64, tunnel_capacity: f64, intake_min: f64) -> ScheduleCa
 
 /// Verified schedule, replayed independently on finer steps.
 fn solve(case: &ScheduleCase) -> Schedule {
-    let options = SolveOptions {
-        time_limit: 10.,
-        ..Default::default()
-    };
-    let mut problem = SchedulingProblem::new(case).unwrap();
-    let schedule = problem.solve(&options).unwrap();
-    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
-    let (fine, error) = problem
-        .validate_replay(&schedule, &options.time_accuracy)
-        .unwrap();
-    assert!(fine.validation.feasible, "{:?}", fine.validation);
-    assert!(error.converged());
+    let schedule = crate::support::solve(case);
+    replay_finer(&SchedulingProblem::new(case).unwrap(), &schedule);
     schedule
 }
 

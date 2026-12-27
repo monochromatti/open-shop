@@ -160,7 +160,7 @@ impl HeadGuess {
 /// operating intervals as columns.
 /// Adjustable unit discharge is in m³/s. For a running fixed-speed pump its
 /// discharge entry is only an initial guess; the characteristic determines flow.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Controls {
     /// Optional time-dependent head guesses, metres; None uses the hydraulic

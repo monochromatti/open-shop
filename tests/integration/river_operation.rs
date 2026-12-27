@@ -1,38 +1,18 @@
+use crate::support::*;
 use openshop::*;
 
 fn case(transport: RiverTransport) -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
-                inflow: Default::default(),
-                name: "Lake".into(),
-                storage: Bounds::new(0., 1e6),
-                initial_storage: 5e5,
-                level: StorageCurve::Polynomial {
-                    reference_volume: 0.,
-                    elevation: 100.,
-                    slope: 0.,
-                    curvature: 0.,
-                },
                 water_value: 1.,
-                history: Default::default(),
+                ..lake("Lake", flat(100.))
             }],
-            boundaries: vec![Boundary {
-                name: "Sea".into(),
-                head: 0.0.into(),
-            }],
+            boundaries: vec![sea(0.)],
             rivers: vec![River {
-                name: "Reach".into(),
-                source: "Lake".into(),
-                target: "Sea".into(),
-                capacity: 20.,
                 transport,
-                allocation: 1.,
-                inflow: 0.0.into(),
-                water_value: 0.,
                 history: openshop::History::steps(vec![-2., 0.], vec![0.]),
-                minimum_flow: 0.,
-                switching: Default::default(),
+                ..river("Reach", "Lake", "Sea", 20.)
             }],
             ..Default::default()
         },
@@ -64,12 +44,8 @@ fn change_cost(price: impl Into<Series>) -> Limit {
 
 fn controls(withdrawal: Vec<f64>) -> Controls {
     Controls {
-        reserve_capacity: None,
-        head_guess: None,
-        commitment: vec![],
-        unit_flow: vec![],
         river_withdrawal: vec![withdrawal],
-        tunnel_opening: vec![],
+        ..Default::default()
     }
 }
 
@@ -137,20 +113,13 @@ fn interval_minima_do_not_imply_an_instantaneous_minimum() {
     let mut c = case(RiverTransport::Fixed { delay: 0.5 });
     c.limits = least_arrival(Window::Intervals, 3.);
     let u = controls(vec![8., 0.]);
-    let average = SchedulingProblem::new(&c).unwrap().reconstruct(&u).unwrap();
+    let average = reconstruct(&c, &u);
     assert!(average.validation.feasible, "{:?}", average.validation);
     for volume in &average.river_arrival_volume[0] {
         assert!((volume / 3600. - 4.).abs() < 1e-8);
     }
     c.limits = least_arrival(Window::Always, 3.);
-    assert!(
-        !SchedulingProblem::new(&c)
-            .unwrap()
-            .reconstruct(&u)
-            .unwrap()
-            .validation
-            .feasible
-    );
+    assert!(!reconstruct(&c, &u).validation.feasible);
 }
 
 #[test]
@@ -161,42 +130,18 @@ fn arrival_windows_integrate_the_wave_instead_of_rebinning_control_means() {
     let u = controls(vec![8., 0.]);
     // The first window contains 0.25 h at 8 m³/s: its mean is 8/3,
     // although the first full control interval has a mean of 4 m³/s.
-    assert!(
-        !SchedulingProblem::new(&c)
-            .unwrap()
-            .reconstruct(&u)
-            .unwrap()
-            .validation
-            .feasible
-    );
+    assert!(!reconstruct(&c, &u).validation.feasible);
     c.limits = least_arrival(periods, 2.5);
-    assert!(
-        SchedulingProblem::new(&c)
-            .unwrap()
-            .reconstruct(&u)
-            .unwrap()
-            .validation
-            .feasible
-    );
+    assert!(reconstruct(&c, &u).validation.feasible);
 }
 
 #[test]
 fn both_sides_of_a_requirement_change_use_their_own_minimum() {
     let mut c = case(RiverTransport::Fixed { delay: 0. });
     c.limits = least_arrival(Window::Always, Series::steps(vec![0., 1.], vec![3., 8.]));
-    let schedule = SchedulingProblem::new(&c)
-        .unwrap()
-        .reconstruct(&controls(vec![3., 8.]))
-        .unwrap();
+    let schedule = reconstruct(&c, &controls(vec![3., 8.]));
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
-    assert!(
-        !SchedulingProblem::new(&c)
-            .unwrap()
-            .reconstruct(&controls(vec![3., 6.]))
-            .unwrap()
-            .validation
-            .feasible
-    );
+    assert!(!reconstruct(&c, &controls(vec![3., 6.])).validation.feasible);
 }
 
 #[test]
@@ -214,12 +159,7 @@ fn optimized_pointwise_minima_include_history_and_flow_dependent_delay_blends() 
         c.system.rivers[0].history.values = vec![vec![3.]];
         c.limits = least_arrival(Window::Always, 3.);
         let mut p = SchedulingProblem::new(&c).unwrap();
-        let result = p
-            .solve(&SolveOptions {
-                time_limit: 5.,
-                ..Default::default()
-            })
-            .unwrap();
+        let result = p.solve(&within(5.)).unwrap();
         assert!(result.validation.feasible, "{:?}", result.validation);
         let r = &c.system.rivers[0];
         for j in 0..=200 {
@@ -256,7 +196,7 @@ fn invalid_arrival_inputs_are_rejected_before_optimization() {
     ] {
         let mut c = case(RiverTransport::default());
         c.limits = least_arrival(Window::Periods(periods), 3.);
-        assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+        assert!(rejected(&c));
     }
 }
 
@@ -274,14 +214,7 @@ fn release_ramps_use_unequal_interval_midpoints_and_the_declared_history_window(
             History::steps(vec![-0.5, 0.], vec![10.])
         };
         c.limits = vec![release().measure(Measure::Rate).min(-4.).max(2.)];
-        let result = SchedulingProblem::new(&c)
-            .unwrap()
-            .solve(&SolveOptions {
-                time_limit: 5.,
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(result.validation.feasible, "{:?}", result.validation);
+        let result = solve(&c);
         assert!((result.river_release[0][0] - 7.).abs() < 1e-5);
         assert!((result.river_release[0][1] - 1.).abs() < 1e-5);
     }
@@ -312,10 +245,7 @@ fn river_change_cost_is_total_variation_without_duration_weights() {
             false => History::default(),
         };
         c.limits = vec![change_cost(Series::steps(vec![0., 0.5], vec![2., 3.]))];
-        let physical = SchedulingProblem::new(&c)
-            .unwrap()
-            .reconstruct(&controls(vec![8., 2.]))
-            .unwrap();
+        let physical = reconstruct(&c, &controls(vec![8., 2.]));
         let water_value = -3600. * (8. * 0.5 + 2. * 1.5);
         let cost = if history { 2. * 3. + 3. * 6. } else { 3. * 6. };
         assert!(physical.validation.feasible, "{:?}", physical.validation);
@@ -329,29 +259,15 @@ fn high_variation_cost_makes_steady_release_preferable_to_depleting_it() {
     c.system.reservoirs[0].water_value = 0.0001;
     c.system.rivers[0].history = History::steps(vec![-1., 0.], vec![8.]);
     c.limits = vec![change_cost(10.)];
-    let result = SchedulingProblem::new(&c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    let result = solve(&c);
     assert!(
         result.river_release[0]
             .iter()
             .all(|q| (q - 8.).abs() < 1e-5)
     );
     assert!((result.objective + 5.76).abs() < 1e-5);
-    crate::set_limits(&mut c, vec![]);
-    let without = SchedulingProblem::new(&c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(without.validation.feasible, "{:?}", without.validation);
+    set_limits(&mut c, vec![]);
+    let without = solve(&c);
     assert!(without.river_release[0].iter().all(|q| q.abs() < 1e-5));
 }
 
@@ -368,15 +284,15 @@ fn invalid_release_history_and_ramp_data_return_input_errors() {
         History::line(vec![-1., 0.], &[2., -1.]),
     ] {
         c.system.rivers[0].history = history;
-        assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+        assert!(rejected(&c));
     }
     let mut c = case(RiverTransport::default());
     c.previous_interval_hours = Some(0.);
-    assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+    assert!(rejected(&c));
     for limit in [release().measure(Measure::Rate).min(1.), change_cost(-1.)] {
         let mut c = case(RiverTransport::default());
         c.limits = vec![limit];
-        assert!(matches!(SchedulingProblem::new(&c), Err(Error::Input(_))));
+        assert!(rejected(&c));
     }
 }
 
@@ -406,10 +322,7 @@ fn river_transitions_charge_time_dependent_start_and_stop_costs() {
         shutdown_cost: Series::steps(vec![0., 1.], vec![7., 9.]),
         ..Default::default()
     };
-    let s = SchedulingProblem::new(&c)
-        .unwrap()
-        .reconstruct(&controls(vec![4., 0.]))
-        .unwrap();
+    let s = reconstruct(&c, &controls(vec![4., 0.]));
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.objective - (-4. * 3600. - 12. - 9.)).abs() < 1e-8);
 }
@@ -424,10 +337,7 @@ fn river_commitment_is_searched_and_refinement_holds_the_selected_states() {
     };
     c.limits = vec![release().min(Series::steps(vec![0., 1.], vec![3., 0.]))];
     let mut p = SchedulingProblem::new(&c).unwrap();
-    let options = SolveOptions {
-        time_limit: 5.,
-        ..Default::default()
-    };
+    let options = within(5.);
     let solved = p.solve(&options).unwrap();
     let refined = p.refine(&controls(vec![8., 0.]), &options).unwrap();
     for s in [solved, refined] {
@@ -442,14 +352,7 @@ fn river_commitment_is_searched_and_refinement_holds_the_selected_states() {
 fn natural_inflow_cannot_be_erased_by_an_off_river_state() {
     let mut c = dry_or_four();
     c.system.rivers[0].inflow = 2.0.into();
-    let s = SchedulingProblem::new(&c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
+    let s = solve(&c);
     for t in 0..2 {
         assert!((s.river_release[0][t] - 4.).abs() < 1e-5);
         assert!((s.river_withdrawal[0][t] - 2.).abs() < 1e-5);
@@ -463,14 +366,7 @@ fn startup_cost_can_make_remaining_open_optimal() {
     c.system.rivers[0].history = History::steps(vec![-1., 0.], vec![4.]);
     c.system.rivers[0].switching.startup_cost = 10.0.into();
     c.limits = vec![release().min(Series::steps(vec![0., 1.], vec![0., 4.]))];
-    let s = SchedulingProblem::new(&c)
-        .unwrap()
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
+    let s = solve(&c);
     assert!(s.river_release[0].iter().all(|q| (q - 4.).abs() < 1e-5));
     assert!((s.objective + 2.88).abs() < 1e-5);
 }
@@ -547,10 +443,7 @@ fn a_river_keeps_each_state_for_its_least_time() {
     }
     let next = problem.restart_case(&result, 2.).unwrap();
     assert!(
-        !SchedulingProblem::new(&next)
-            .unwrap()
-            .reconstruct(&controls(vec![0., 0.]))
-            .unwrap()
+        !reconstruct(&next, &controls(vec![0., 0.]))
             .validation
             .feasible
     );
@@ -598,15 +491,12 @@ fn restart_keeps_a_forebay_at_its_closed_storage_limit() {
     let reservoir = &mut c.system.reservoirs[0];
     reservoir.storage.max = 1000.;
     reservoir.initial_storage = 100.;
-    crate::set_inflow(&mut c, "Lake", vec![(900. + 5e-12) / 3600., 0.]);
+    set_inflow(&mut c, "Lake", vec![(900. + 5e-12) / 3600., 0.]);
     let problem = SchedulingProblem::new(&c).unwrap();
     let schedule = problem.reconstruct(&controls(vec![0., 0.])).unwrap();
     assert!(schedule.validation.feasible);
     let next = problem.restart_case(&schedule, 1.).unwrap();
-    let suffix = SchedulingProblem::new(&next)
-        .unwrap()
-        .reconstruct(&controls(vec![0.]))
-        .unwrap();
+    let suffix = reconstruct(&next, &controls(vec![0.]));
     assert!(suffix.validation.feasible);
     assert!((suffix.storage[0][0] - 1000.).abs() < 1e-10);
 }
@@ -615,13 +505,10 @@ fn restart_keeps_a_forebay_at_its_closed_storage_limit() {
 fn refining_decisions_preserves_existing_arrival_windows() {
     let mut c = case(RiverTransport::Fixed { delay: 0.5 });
     c.prices = Series::on_grid(&c.grid, vec![100., 25.]);
-    crate::set_inflow(&mut c, "Lake", vec![1., 3.]);
+    set_inflow(&mut c, "Lake", vec![1., 3.]);
     c.system.rivers[0].history.values[0] = vec![4.];
     c.limits = least_arrival(Window::Intervals, 3.);
-    let exact = SchedulingProblem::new(&c)
-        .unwrap()
-        .reconstruct(&controls(vec![4., 4.]))
-        .unwrap();
+    let exact = reconstruct(&c, &controls(vec![4., 4.]));
     let grid = vec![0., 0.25, 1., 1.75, 2.];
     let refined = c.with_grid(grid.clone()).unwrap();
     assert_eq!(refined.prices, c.prices);
@@ -630,10 +517,7 @@ fn refining_decisions_preserves_existing_arrival_windows() {
         Some(Window::Periods(c.grid.clone()))
     );
     let controls = exact.controls().unwrap().on_grid(&c.grid, &grid).unwrap();
-    let replay = SchedulingProblem::new(&refined)
-        .unwrap()
-        .reconstruct(&controls)
-        .unwrap();
+    let replay = reconstruct(&refined, &controls);
     assert!(replay.validation.feasible);
     assert!(
         (exact.river_arrival_volume[0].iter().sum::<f64>()
@@ -667,7 +551,7 @@ fn a_rolling_mean_of_arrivals_sees_waves_between_control_times() {
     };
     c.limits = most(8.);
     // The half hour before the start is needed.
-    assert!(SchedulingProblem::new(&c).is_err());
+    assert!(rejected(&c));
     c.limits[0].history = History::steps(vec![-1., 0.], vec![0.]);
     assert!(feasible(&c, vec![8., 0., 0.]));
     assert!(!feasible(&c, vec![8.2, 0., 0.]));

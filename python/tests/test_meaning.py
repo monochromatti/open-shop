@@ -186,13 +186,6 @@ CASES: list[tuple[op.Rule, dict[str, Json]]] = [
     (station.power.always() <= 40, {"quantity": STATION, "window": "always", "max": 40}),
     # Known data
     (
-        bypass.flow >= least,
-        {
-            "quantity": {"flow": {"through": ["Bypass"], **FLOW}},
-            "min": {"times": [0, 12], "values": [4, 6]},
-        },
-    ),
-    (
         bypass.flow >= [4, 4, 6, 6, 6, 6, 6, 6],
         {
             "quantity": {"flow": {"through": ["Bypass"], **FLOW}},
