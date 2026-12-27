@@ -1,6 +1,7 @@
 """Why a call failed."""
 
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from difflib import get_close_matches
 
 
@@ -35,6 +36,15 @@ class GapNotReachedError(NoSolutionError):
 
 class NumericalError(OpenShopError):
     """An equation or a solver library failed."""
+
+
+@contextmanager
+def about(name: object) -> Generator[None]:
+    """Say which object an error concerns."""
+    try:
+        yield
+    except InputError as error:
+        raise InputError(f"{name}: {error}") from None
 
 
 def choices(given: str, valid: Iterable[str]) -> str:

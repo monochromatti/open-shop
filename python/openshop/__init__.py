@@ -39,9 +39,17 @@ from ._errors import (
     OpenShopError,
     TimeLimitError,
 )
-from ._limits import Limit, Rule, at_most_one, wait_after_closing
+from ._limits import (
+    ConditionalLimit,
+    Limit,
+    OperatingLimit,
+    PriceableLimit,
+    Rule,
+    at_most_one,
+    wait_after_closing,
+)
 from ._past import Past
-from .case import Accuracy, Case
+from .case import Accuracy, Case, Decision, Expectable
 from .components import (
     Boundary,
     Component,
@@ -77,7 +85,7 @@ from .hydraulics import (
     Strickler,
 )
 from .quantities import TerminalValue, by_price, last_week, minimum, sum
-from .schedule import Bound, Income, Outcome, Schedule, Violation
+from .schedule import Bound, Income, Outcome, Readable, Schedule, Violation
 from .tables import Series, Table
 from .watercourse import Watercourse
 
@@ -89,10 +97,13 @@ __all__ = [
     "Channel",
     "Column",
     "Component",
+    "ConditionalLimit",
     "Curve",
     "Data",
+    "Decision",
     "Delay",
     "Duration",
+    "Expectable",
     "Expected",
     "GapNotReachedError",
     "Gate",
@@ -107,17 +118,20 @@ __all__ = [
     "NoSolutionError",
     "NumericalError",
     "OpenShopError",
+    "OperatingLimit",
     "Orifice",
     "Outcome",
     "Passage",
     "Past",
     "Plant",
     "Polynomial",
+    "PriceableLimit",
     "Pump",
     "PumpCurve",
     "Quadratic",
     "Rating",
     "Reach",
+    "Readable",
     "Reserve",
     "Reservoir",
     "River",

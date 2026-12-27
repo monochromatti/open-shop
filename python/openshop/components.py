@@ -88,10 +88,12 @@ class Reservoir(Named):
 
     @property
     def storage(self) -> Storage:
+        """Water in the reservoir, m³."""
         return Storage((Part("reservoir", self.name),))
 
     @property
     def level(self) -> Level:
+        """Water level, m."""
         return Level(Part("reservoir", self.name))
 
     @property
@@ -138,18 +140,12 @@ class Reservoir(Named):
         }
 
 
-class OutsideLevel(WaterLevel):
+class OutsideLevel(Expected, WaterLevel):
     """A water level that is known beforehand, m."""
 
     def __init__(self, part: Part, usual: Dated) -> None:
-        super().__init__(part)
-        self._expected = Expected(repr(self), usual)
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, OutsideLevel) and self._part == other._part
-
-    def __hash__(self) -> int:
-        return hash(self._part)
+        WaterLevel.__init__(self, part)
+        Expected.__init__(self, f"{part.name}.level", usual)
 
 
 class Boundary(Named):
@@ -165,10 +161,11 @@ class Boundary(Named):
 
     @property
     def level(self) -> OutsideLevel:
+        """Water level, m. It is the one given here unless a case expects another."""
         return OutsideLevel(Part("boundary", self.name), self._level)
 
     def _json(self, resolve: Resolve) -> dict[str, Json]:
-        return {"name": self.name, "head": resolve(self.level._expected)}
+        return {"name": self.name, "head": resolve(self.level)}
 
 
 class Junction(Named):

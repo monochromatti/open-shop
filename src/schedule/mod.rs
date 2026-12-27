@@ -205,7 +205,6 @@ impl<'a> SchedulingProblem<'a> {
 
     /// Continue at an interior operating boundary, preserving executed controls
     /// as physical history. Time remains absolute.
-    /// Arrival averaging windows and priced targets may not straddle the boundary.
     pub fn restart_case(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
         self.problem.restart_case(schedule, time)
     }

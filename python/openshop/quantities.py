@@ -27,7 +27,8 @@ from ._limits import (
     PriceableLimit,
     ReserveLimit,
 )
-from .expected import Data, Expected, Inflow, is_data, negative
+from .expected import Data, Expected, Inflow, is_data
+from .hydraulics import By
 
 if TYPE_CHECKING:
     from .components import Turbine
@@ -53,6 +54,10 @@ class Part:
     """Of a reserve."""
     member: str | None = None
     """The unit whose part of a reserve this is."""
+
+
+type Observable = tuple[Kind, Part]
+"""One quantity of one object."""
 
 
 @dataclass(frozen=True)
@@ -110,6 +115,11 @@ class Subject:
     def key(self) -> tuple[Subject, tuple[int, ...]]:
         """Equal for equal subjects. Known data is told by identity."""
         return (self, tuple(id(data) for data in self.added))
+
+    @property
+    def itself(self) -> bool:
+        """Whether this is the quantity at any time, and not a measure or window of it."""
+        return self.measure == "value" and isinstance(self.window, (Always, type(None)))
 
     def __repr__(self) -> str:
         if self.kind == "head":
@@ -175,8 +185,7 @@ class Observation[L: Limit]:
         if isinstance(other, Observation):
             return self._subject.key == other._subject.key
         if is_data(other):
-            value = cast(Data, other)
-            return self._limit(self._subject, value, value)
+            return self._limit(self._subject, other, other)
         return NotImplemented
 
     def __hash__(self) -> int:
@@ -197,9 +206,7 @@ class AtMost[L: Limit]:
         self._both = both
 
     def __le__(self, bound: Data) -> L:
-        if self._both:
-            return self._observation.between(negative(bound), bound)
-        return self._observation <= bound
+        return replace(self._observation <= bound, both=self._both)
 
     def __repr__(self) -> str:
         return f"{self._observation!r}.abs()" if self._both else repr(self._observation)
@@ -634,7 +641,7 @@ class TerminalSum:
     __radd__ = __add__
 
 
-type TerminalValue = WaterValue | JointValue | TerminalSum
+type TerminalValue = WaterValue | LeastValue | PricedValue | TerminalSum
 """Income after the horizon from the water that is left."""
 
 
@@ -649,7 +656,9 @@ def minimum(*cuts: WaterValue, transit: Transits | None = None) -> LeastValue:
 
 
 def by_price(
-    levels: Mapping[float, WaterValue | LeastValue], *, transit: Transits | None = None
+    levels: By[WaterValue] | By[LeastValue] | By[WaterValue | LeastValue],
+    *,
+    transit: Transits | None = None,
 ) -> PricedValue:
     """A water value that depends on the price of electricity.
 

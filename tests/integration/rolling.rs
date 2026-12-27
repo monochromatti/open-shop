@@ -198,3 +198,31 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
     };
     assert!(problem.solve(&options).unwrap().validation.feasible);
 }
+
+#[test]
+fn controls_follow_the_clock_and_the_names_of_a_later_case() {
+    let first = cascade();
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let schedule = SchedulingProblem::new(&first)
+        .unwrap()
+        .solve(&options)
+        .unwrap();
+    // The clock of the later case starts at hour 1, and it lists units in reverse.
+    let mut later = first.clone();
+    later.grid = vec![0., 1., 2., 3.];
+    later.system.units.reverse();
+    let controls = schedule.controls().unwrap();
+    let moved = controls.for_case(&first, &later, -1.).unwrap();
+    for (row, old) in moved.unit_flow.iter().rev().zip(&controls.unit_flow) {
+        assert_eq!(row[..], [old[2], old[3], old[3]]);
+    }
+    let mut again = SchedulingProblem::new(&first).unwrap();
+    again.start_from(controls);
+    let report = again.solve_report(&options).unwrap();
+    let start = &report.events[0].step;
+    assert!(matches!(start, openshop::SearchStep::WarmStart(Some(trial)) if trial.verified));
+    assert!(report.schedule.objective >= schedule.objective - 1e-6 * schedule.objective.abs());
+}

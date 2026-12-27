@@ -1,5 +1,8 @@
 """Native kernel. Cases, controls and accuracies are JSON; times are hours."""
 
+from typing import final
+
+@final
 class Solution:
     def trajectory(self, kind: str, name: str) -> tuple[list[float], list[float]]: ...
     def summary(self) -> str: ...

@@ -4,13 +4,15 @@ import json
 import math
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
 import openshop as op
 from openshop._json import Json
 from openshop.quantities import TerminalValue
+
+from .helpers import lowered
 
 lake = op.Reservoir(storage=(1e6, 4e6), level={1e6: 60.0, 4e6: 120.0}, name="Lake")
 upper = op.Reservoir(storage=(1e6, 4e6), level={1e6: 160.0, 4e6: 220.0}, name="Upper")
@@ -32,7 +34,7 @@ COMPONENTS: list[op.Component] = [station, bypass, brook, gate, side]
 least = {0.0: 4.0, 12.0: 6.0}
 
 
-def case(*components: op.Component) -> op.Case:
+def case(*components: op.Component) -> op.Case[float]:
     valley = op.Watercourse([*COMPONENTS, *components])
     return (
         valley.case(0, 48, every="6h")
@@ -50,7 +52,7 @@ def case(*components: op.Component) -> op.Case:
     )
 
 
-def valued(value: TerminalValue, *, upper_value: float) -> op.Case:
+def valued(value: TerminalValue, *, upper_value: float) -> op.Case[float]:
     """The case with a joint value for the lake below."""
     valley = op.Watercourse(COMPONENTS)
     return (
@@ -59,10 +61,6 @@ def valued(value: TerminalValue, *, upper_value: float) -> op.Case:
         .expect({valley.price: 50.0, lake.inflow: 0.0, upper.inflow: 0.0})
         .expect({valley.future_income: value, upper.water_value: upper_value})
     )
-
-
-def lowered(stated: op.Case) -> dict[str, Any]:
-    return cast(dict[str, Any], json.loads(json.dumps(stated._for_core()[0])))
 
 
 def stated(limit: op.Rule | Iterable[op.Rule]) -> dict[str, Json]:

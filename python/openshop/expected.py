@@ -12,12 +12,12 @@ They may also stand in a limit, as in `river.flow >= lake.inflow`.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import date, datetime
 from itertools import pairwise
 from numbers import Integral, Real
-from typing import Literal, Protocol, cast
+from typing import Literal, Protocol, TypeGuard, cast
 
 from ._clock import HOUR, Clock, Time, instant, moment
 from ._errors import InputError
@@ -27,14 +27,19 @@ A_YEAR = 8760.0
 """Hours for which a constant past reaches back."""
 
 
-class Column(Protocol):
-    """Numbers in order: a list, a `Series`, a NumPy array or a column of any table.
-
-    `None` and not-a-number mean that a value is missing, which is an error.
-    """
+class Array(Protocol):
+    """A column of NumPy, pandas, polars or another library."""
 
     def __len__(self) -> int: ...
     def __iter__(self) -> Iterator[float | None]: ...
+    def __array__(self) -> object: ...
+
+
+type Column = Sequence[float | None] | Array
+"""Numbers in order: a list, a `Series`, a NumPy array or a column of any table.
+
+`None` and not-a-number mean that a value is missing, which is an error.
+"""
 
 
 class DatedColumn(Protocol):
@@ -52,7 +57,7 @@ type Steps = (
 )
 """Values that each hold from their time on, such as `{0.0: 4.0, 12.0: 6.0}`."""
 
-type Dated = float | Steps | Series
+type Dated = float | Steps | Series[Time]
 """A constant, or values with times of their own."""
 
 type Values = Dated | Column
@@ -122,30 +127,9 @@ type Data = Values | Expected
 """What a quantity can be compared with."""
 
 
-class Negative(Expected):
-    """The other bound where a limit counts up and down."""
-
-    def __init__(self, positive: Expected) -> None:
-        super().__init__(f"-{positive!r}")
-        self.positive = positive
-
-
-def is_data(value: object) -> bool:
+def is_data(value: object) -> TypeGuard[Data]:
     """Whether a value has the form of `Data`."""
     return isinstance(value, (Real, Expected, Iterable)) and not isinstance(value, str)
-
-
-def negative(data: Data) -> Data:
-    if isinstance(data, Expected):
-        return Negative(data)
-    if isinstance(data, Real):
-        return -float(data)
-    if (known := points(data)) is None:
-        return [-number(v) for v in cast(Column, data)]
-    if isinstance(data, Mapping):
-        return cast(Data, {t: -v for t, v in known})
-    series = data if isinstance(data, Series) else _dated_rows(known)
-    return Series(series.times, series.ends, tuple(-v for v in series.values))
 
 
 def number(value: object) -> float:
@@ -196,7 +180,7 @@ def anchored(data: Data, times: Sequence[Time], end: Time) -> Data:
         return data
     if isinstance(data, Real):
         return float(data)
-    if isinstance(data, str) or not isinstance(data, Iterable):
+    if isinstance(data, (str, Set)) or not isinstance(data, Iterable):  # A set has no order.
         raise InputError(f"{data!r} is not a number, a column or a mapping from times to values")
     if (known := points(data)) is not None:
         return cast(Data, dict(known)) if isinstance(data, Mapping) else _dated_rows(known)
@@ -206,11 +190,13 @@ def anchored(data: Data, times: Sequence[Time], end: Time) -> Data:
     return Series(tuple(times), (*times[1:], end), tuple(column))
 
 
-def _dated_rows(known: Sequence[tuple[Time, float]]) -> Series:
+def _dated_rows(known: Sequence[tuple[Time, float]]) -> Series[Time]:
     """A dated series, each value of which lasts until the next row.
 
-    The last one lasts as long as the one before it. Where a step is longer than those
-    around it, rows are missing, and the value before them lasts as long as usual.
+    The last one lasts as long as the one before it. Where a step is more than half as
+    long again as the steps just before and after it, rows are missing, and the value
+    before them lasts as long as the longer of the two. A series may thus go from
+    quarters to hours and back, but two equal gaps in a row pass for a coarser part.
     """
     rows = sorted(cast("Sequence[tuple[datetime, float]]", known), key=lambda row: instant(row[0]))
     if len(rows) < 2:
@@ -224,11 +210,9 @@ def _dated_rows(known: Sequence[tuple[Time, float]]) -> Series:
         raise InputError(f"there are two values at {dates[steps.index(0)]}")
     ends: list[Time] = list(dates[1:])
     for k, step in enumerate(steps):
-        finer = [min(s) for s in (steps[:k], steps[k + 1 :]) if s]
-        if k in (0, len(steps) - 1):  # At the edge there is one neighbour to compare with.
-            finer = [steps[1] if k == 0 else steps[k - 1]] if len(steps) > 1 else []
-        if finer and all(step > 1.5 * usual for usual in finer):
-            steps[k] = max(finer)
+        beside = [*steps[max(k - 1, 0) : k], *steps[k + 1 : k + 2]]
+        if beside and step > 1.5 * max(beside):
+            steps[k] = max(beside)
             ends[k] = Clock(dates[k]).time(steps[k])
     # In a time zone, a day has 23 or 25 hours when clocks change.
     wall = dates[-1].replace(tzinfo=None) - dates[-2].replace(tzinfo=None)

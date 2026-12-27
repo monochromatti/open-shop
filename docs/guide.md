@@ -323,8 +323,11 @@ let next = restored.solve(&options)?;
 A rejected update leaves the previous problem intact. Compatible control axes
 retain the previous start. `problem.schedule()` returns the latest verified
 schedule for the current inputs; `set_schedule` imports a plan after
-reconstruction and replay. Serde saves inputs, executed history, controls and
-time partitions, not a live solver session. Use durable application storage.
+reconstruction and replay. `start_from` only suggests controls for the next solve, such as
+those that `controls.for_case(&old_case, &new_case, shift)` takes from another horizon.
+
+Serde saves inputs, executed history, controls and time partitions, not a live solver
+session. Use durable application storage.
 
 Advance at an interior operating boundary. The elapsed prefix becomes storage,
 release, unit and gate history. Times remain absolute. A limit over a period that
@@ -718,8 +721,8 @@ the mean can be slightly greater between these times.
 
 A limit whose bound is a [`Series`](#values-over-time) begins at its first time. If
 the bound changes within a window, its mean over the window counts. For a `Range`,
-the bound at the beginning of the period counts, unless it pauses within it. To limit the first change, the
-bound needs a value before the start.
+the bound at the beginning of the period counts, unless it pauses within it. To limit
+the first change, the bound needs a value before the start.
 
 A bound can also pause. Where a maximum is `f64::INFINITY`, or a minimum
 `f64::NEG_INFINITY`, nothing is limited, nor in any window that includes such a time.

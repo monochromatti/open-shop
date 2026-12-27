@@ -16,22 +16,9 @@ impl PreparedProblem<'_> {
     /// part counts through the histories. Periods that have ended are dropped.
     /// The new objective measures changes in water value from the restart state.
     pub fn restart_case(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
-        let next = self.remaining_case(schedule, time)?;
+        let next = self.carry_out(schedule, time)?;
         PreparedProblem::new(&next)?;
         Ok(next)
-    }
-
-    pub(crate) fn remaining_case(
-        &self,
-        schedule: &Schedule,
-        time: f64,
-    ) -> Result<ScheduleCase, Error> {
-        if self.case().grid.last() == Some(&time) {
-            return Err(Error::Input(
-                "restart time must be an interior operating boundary".into(),
-            ));
-        }
-        self.carry_out(schedule, time)
     }
 
     /// The case whose histories hold what the schedule does until `time`, an

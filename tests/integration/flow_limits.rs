@@ -342,21 +342,15 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     assert!((a.values[0] - b.values[0]).abs() < 1e-6 && (a.cost - b.cost).abs() < 1e-3);
 }
 
-#[test]
-fn a_limit_pauses_where_it_is_infinite() {
-    let free = {
-        let mut c = limited_case();
-        c.limits.clear();
-        c
-    };
-    let schedule = |c: &ScheduleCase| {
-        let options = SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        };
-        SchedulingProblem::new(c).unwrap().solve(&options).unwrap()
-    };
-    // Limits of every form that never apply leave the schedule free.
+/// `limited_case` without its limits.
+fn free_case() -> ScheduleCase {
+    let mut c = limited_case();
+    c.limits.clear();
+    c
+}
+
+/// `limited_case` with limits of every form that never apply.
+fn paused_case() -> ScheduleCase {
     let mut paused = limited_case();
     for limit in &mut paused.limits {
         for (side, infinity) in [
@@ -368,19 +362,27 @@ fn a_limit_pauses_where_it_is_infinite() {
             }
         }
     }
-    let text = serde_json::to_string(&paused.limits).unwrap();
+    paused
+}
+
+#[test]
+fn json_writes_a_pause_as_null() {
+    let limits = paused_case().limits;
+    let text = serde_json::to_string(&limits).unwrap();
     assert!(text.contains("null"));
-    assert_eq!(
-        serde_json::from_str::<Vec<Limit>>(&text).unwrap(),
-        paused.limits
-    );
-    let (a, b) = (schedule(&free), schedule(&paused));
-    assert!(b.validation.feasible);
+    assert_eq!(serde_json::from_str::<Vec<Limit>>(&text).unwrap(), limits);
+}
+
+#[test]
+fn limits_that_pause_all_the_time_leave_the_schedule_free() {
+    let (a, b) = (solve(&free_case()), solve(&paused_case()));
     assert!((a.objective - b.objective).abs() < 1e-3 * a.objective.abs());
     assert!(b.limits.iter().all(|l| l.cost == 0.));
+}
 
-    // A maximum of the first interval only, and a period that includes a pause.
-    let mut c = free.clone();
+#[test]
+fn a_pause_lifts_a_limit_from_its_time_on_and_from_the_window_that_holds_it() {
+    let mut c = free_case();
     let through = serde_json::json!({ "flow": { "through": ["Unit", "Bypass"] } });
     crate::set_limits(
         &mut c,
@@ -392,16 +394,20 @@ fn a_limit_pauses_where_it_is_infinite() {
         ]))
         .unwrap(),
     );
-    let s = schedule(&c);
+    let s = solve(&c);
     let total = |t: usize| s.unit_flow[0][t] + s.tunnel_flow[0][t];
     assert!(total(0) <= 6. + 1e-5);
     assert!(total(1) > 6.5);
     assert_eq!(s.limits[1].cost, 0.);
+}
 
-    // Infinity has one direction, and nothing else may be missing.
-    c.limits[0].min = Some(f64::INFINITY.into());
+#[test]
+fn infinity_has_one_direction_and_prices_have_no_pause() {
+    let mut c = free_case();
+    crate::set_limits(&mut c, vec![gauge().min(f64::INFINITY)]);
     assert!(SchedulingProblem::new(&c).is_err());
-    c.limits[0].min = None;
+    c.limits.clear();
+    assert!(SchedulingProblem::new(&c).is_ok());
     c.prices = serde_json::from_str(r#"{ "times": [0, 1], "values": [50, null] }"#).unwrap();
     assert!(SchedulingProblem::new(&c).is_err());
 }

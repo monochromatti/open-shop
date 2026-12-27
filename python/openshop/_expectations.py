@@ -8,8 +8,8 @@ from itertools import pairwise
 from typing import cast
 
 from ._clock import Clock, Time
-from ._errors import InputError
-from .expected import Data, Dated, Expected, Held, Negative, held
+from ._errors import InputError, about
+from .expected import Data, Dated, Expected, Held, held
 from .tables import Series
 
 
@@ -23,12 +23,10 @@ class Expectations:
         self.grid = [*self.starts, self.end]
         self._values: dict[Expected, Held] = {}
         for key, numbers in values.items():
-            try:
+            with about(key):
                 self._values[key] = self._on_grid(held(numbers, self.clock))
-            except InputError as error:
-                raise InputError(f"{key!r}: {error}") from None
 
-    def __getitem__(self, data: Expected) -> Series:
+    def __getitem__(self, data: Expected) -> Series[Time]:
         """Mean in each interval."""
         windows = list(pairwise(self.grid))
         known = self.held(data)
@@ -42,8 +40,6 @@ class Expectations:
 
     def held(self, data: Data) -> Held:
         """Known data as steps over time."""
-        if isinstance(data, Negative):
-            return self.held(data.positive).scaled(-1.0)
         if isinstance(data, Expected):
             if data in self._values:
                 return self._values[data]

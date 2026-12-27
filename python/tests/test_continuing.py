@@ -1,7 +1,7 @@
 """What a case remembers of the schedule before it."""
 
 import json
-from datetime import datetime, timedelta
+from datetime import timedelta
 from itertools import pairwise
 from typing import Any
 
@@ -10,13 +10,7 @@ import pytest
 import openshop as op
 from openshop import _native
 
-from .test_time import Course, bypass, case, g1, lake, lowered, station, valley
-
-START = datetime(2026, 1, 1)
-
-
-def hour(h: float) -> datetime:
-    return START + timedelta(hours=h)
+from .helpers import START, Course, bypass, case, g1, hour, lake, lowered, station, valley
 
 
 def dry(hours: int = 24) -> op.Case:
@@ -39,7 +33,7 @@ def test_a_day_follows_the_schedule_of_the_day_before(day: op.Schedule) -> None:
     power = Course(stated["system"]["units"][0]["history"]["power"])
     assert power.total(-24, 0) == pytest.approx(sum(day[station.power]))
     change = station.power.change(every="1d").abs()
-    second = tomorrow.limit(change=change <= 0.5).solve(time_limit="2s")
+    second = tomorrow.limit(change=change <= 0.5).solve(time_limit="1s")
     means = [sum(schedule[station.power]) / 24 for schedule in (day, second)]
     assert abs(means[1] - means[0]) <= 0.5 + 1e-3
     assert second.limits["change"].values[0] == pytest.approx(means[1] - means[0], abs=1e-6)
@@ -73,7 +67,7 @@ def test_a_range_counts_the_level_of_the_morning() -> None:
         .limit(day=lake.level.range(every="1d") <= 6.0)
     )
     assert lowered(known)["limits"][0]["window"] == {"periods": [-12, 12]}
-    assert min(known.solve(time_limit="2s").trace(lake.level)) >= 98 - 1e-3
+    assert min(known.solve(time_limit="1s").trace(lake.level)) >= 98 - 1e-3
 
 
 def test_a_range_counts_what_the_schedule_did(day: op.Schedule) -> None:
@@ -218,3 +212,16 @@ def test_schedules_of_other_watercourses_are_refused(day: op.Schedule) -> None:
     with pytest.raises(op.InputError, match="another watercourse"):
         known.continue_from(day)
     assert valley.case(START, hour(24), every="1h").continue_from(day)
+
+
+def test_errors_name_the_quantity(day: op.Schedule) -> None:
+    noon = dry().continue_from(day, at=hour(12))
+    with pytest.raises(op.InputError, match=r"Bypass\.arrival: the past needs a time"):
+        noon.observe({bypass.arrival: {hour(20): 1.0}})
+
+
+def test_times_read_from_a_schedule_are_dates(day: op.Schedule) -> None:
+    """A type checker knows it, so that they can be moved and compared."""
+    tomorrow = valley.case(day.end, day.end + timedelta(days=1), every="1h")
+    assert tomorrow.start.hour == 0
+    assert (day[station.power].times[3] - day.start) == timedelta(hours=3)

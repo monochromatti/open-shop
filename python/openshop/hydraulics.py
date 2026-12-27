@@ -31,13 +31,20 @@ class Polynomial:
         }
 
 
-type Curve = Mapping[float, float] | Mapping[int, float]
+type By[V] = Mapping[float, V] | Mapping[int, V]
+"""Values by number. The key of a mapping is invariant, so whole numbers need their own."""
+
+type Curve = By[float]
 """Measured points `{x: y}`, joined by straight lines."""
 
 
+def ordered[V](values: By[V]) -> list[tuple[float, V]]:
+    return sorted(values.items(), key=lambda row: row[0])
+
+
 def curve(points: Curve) -> dict[str, Json]:
-    ordered = sorted(points.items())
-    return {"x": [x for x, _ in ordered], "y": [y for _, y in ordered]}
+    rows = ordered(points)
+    return {"x": [x for x, _ in rows], "y": [y for _, y in rows]}
 
 
 @dataclass(frozen=True)
@@ -136,7 +143,7 @@ class Orifice:
 class Rating:
     """Measured free discharge, m³/s by level in m. A gate has one curve per opening."""
 
-    discharge: Curve | Mapping[float, Curve]
+    discharge: Curve | By[Curve]
 
     def _json(self) -> Json:
         by_opening: dict[float, Curve] = {}
@@ -157,12 +164,13 @@ class Rating:
 class Channel:
     """Measured flow, m³/s by level difference in m, one curve per level on one side."""
 
-    flow: Mapping[float, Curve]
+    flow: By[Curve]
     levels: Literal["upstream", "downstream"] = "downstream"
 
     def _json(self) -> Json:
-        levels = sorted(self.flow)
-        loss = [curve({q: h for h, q in self.flow[level].items()}) for level in levels]
+        rows = ordered(self.flow)
+        levels = [level for level, _ in rows]
+        loss = [curve({q: h for h, q in flows.items()}) for _, flows in rows]
         return {"kind": "measured_loss", "reference": self.levels, "levels": levels, "loss": loss}
 
 
@@ -217,20 +225,22 @@ class Quadratic:
 class Hill:
     """Measured efficiency by discharge in m³/s, one curve for each net head in m."""
 
-    efficiency: Mapping[float, Curve]
-    flow: Mapping[float, tuple[float, float]] | None = None
+    efficiency: By[Curve]
+    flow: By[tuple[float, float]] | None = None
     """Range of discharge at each head. By default, that of the curve."""
     interpolation: Literal["linear", "pchip"] = "linear"
     extrapolate_head: Literal["error", "linear", "constant"] = "error"
     extrapolate_flow: Literal["error", "linear"] = "error"
 
     def _json(self) -> Json:
-        heads = sorted(self.efficiency)
-        ranges = self.flow or {h: (min(c), max(c)) for h, c in self.efficiency.items()}
+        curves = ordered(self.efficiency)
+        heads = [h for h, _ in curves]
+        given = dict(ordered(self.flow)) if self.flow is not None else {}
+        ranges = given or {h: (min(c), max(c)) for h, c in curves}
         return {
             "kind": "table",
             "heads": heads,
-            "curves": [curve(self.efficiency[h]) for h in heads],
+            "curves": [curve(c) for _, c in curves],
             "flow": [{"min": ranges[h][0], "max": ranges[h][1]} for h in heads],
             "options": {
                 "interpolation": self.interpolation,
@@ -244,15 +254,16 @@ class Hill:
 class PumpCurve:
     """A fixed-speed pump: `{lift in m: (discharge in m³/s, efficiency)}`."""
 
-    points: Mapping[float, tuple[float, float]]
+    points: By[tuple[float, float]]
 
     def _json(self) -> Json:
-        heads = sorted(self.points)
+        points = ordered(self.points)
+        heads = [h for h, _ in points]
         extrapolation = "constant" if len(heads) == 1 else "error"
         return {
             "heads": heads,
-            "discharge": [self.points[h][0] for h in heads],
-            "efficiency": [self.points[h][1] for h in heads],
+            "discharge": [q for _, (q, _) in points],
+            "efficiency": [e for _, (_, e) in points],
             "head_extrapolation": extrapolation,
         }
 
@@ -269,7 +280,7 @@ class Spread:
         return {"reference_flow": flow, "edges": edges, "weights": list(self.shares)}
 
 
-type Delay = Duration | Spread | Mapping[float, Spread]
+type Delay = Duration | Spread | By[Spread]
 """Travel time: fixed, spread out, or spread out differently at each flow in m³/s."""
 
 

@@ -13,7 +13,7 @@ from ._clock import Time
 
 
 @dataclass(frozen=True, repr=False)
-class Series(Sequence[float]):
+class Series[T: Time = datetime](Sequence[float]):
     """Numbers over time. It works wherever a sequence of numbers does.
 
     ```python
@@ -24,9 +24,9 @@ class Series(Sequence[float]):
     repeats in autumn are equal, so one of them would be lost.
     """
 
-    times: tuple[Time, ...]
+    times: tuple[T, ...]
     """The moment of each value, or the beginning of the window that it is for."""
-    ends: tuple[Time, ...]
+    ends: tuple[T, ...]
     """The end of each window. A value at a moment has the same time here."""
     values: tuple[float, ...]
 
@@ -36,8 +36,8 @@ class Series(Sequence[float]):
     @overload
     def __getitem__(self, index: int) -> float: ...
     @overload
-    def __getitem__(self, index: slice) -> Series: ...
-    def __getitem__(self, index: int | slice) -> float | Series:
+    def __getitem__(self, index: slice) -> Series[T]: ...
+    def __getitem__(self, index: int | slice) -> float | Series[T]:
         if isinstance(index, slice):
             return Series(self.times[index], self.ends[index], self.values[index])
         return self.values[index]

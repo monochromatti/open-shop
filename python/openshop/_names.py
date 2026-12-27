@@ -44,6 +44,8 @@ class Named:
     def _with(self, **settings: object) -> Self:
         """A copy with other settings, the attributes with an underscore."""
         other = copy.copy(self)
+        if unknown := [key for key in settings if not hasattr(self, f"_{key}")]:
+            raise AttributeError(f"{type(self).__name__} has no setting {', '.join(unknown)}")
         vars(other).update({f"_{key}": value for key, value in settings.items()})
         return other
 

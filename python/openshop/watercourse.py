@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from datetime import datetime
 
-from ._clock import Duration, Time
+from ._clock import Duration
 from ._core_case import Network
 from ._errors import InputError
-from ._limits import AtMostOne, Limit, WaitAfterClosing
+from ._limits import Rule
 from ._names import Named
 from .case import Case
 from .components import (
@@ -26,7 +27,6 @@ from .components import (
 from .expected import PRICE, Expected, FutureIncome
 
 _COMPONENTS = (Reservoir, Boundary, Junction, RiverJunction, River, Tunnel, Plant, Reserve)
-_LIMITS = (Limit, AtMostOne, WaitAfterClosing)
 
 
 class Watercourse:
@@ -50,7 +50,7 @@ class Watercourse:
 
     def __init_subclass__(cls) -> None:
         for name, value in vars(cls).items():
-            if isinstance(value, _LIMITS):
+            if isinstance(value, Rule):
                 raise TypeError(f"{cls.__name__}.{name} is a limit: give it to a case, limit(...)")
             items = value if isinstance(value, (list, tuple)) else ()
             for i, item in enumerate(items):
@@ -67,7 +67,7 @@ class Watercourse:
         members = [*_members(type(self)), *components]
         self._network = Network.of(m for m in members if isinstance(m, _COMPONENTS))
         machines = [m for m in members if isinstance(m, (Turbine, Pump))]
-        housed = {unit.name: unit for plant in self._network.plants for unit in plant.units}
+        housed = {unit.name: unit for unit in self._network.units}
         if idle := [m.name for m in machines if housed.get(m.name) is not m]:
             raise InputError(f"{', '.join(idle)}: a machine must belong to a plant")
         for reserve in self._network.reserves:
@@ -92,18 +92,20 @@ class Watercourse:
     def parts[C: Component | Turbine | Pump](self, kind: type[C]) -> tuple[C, ...]:
         """All components of one kind, such as `parts(Turbine)`."""
         w = self._network
-        units = [unit for plant in w.plants for unit in plant.units]
-        found = (*w.reservoirs, *w.boundaries, *w.rivers, *w.tunnels, *w.plants, *w.reserves)
-        return tuple(c for c in (*found, *units) if isinstance(c, kind))
+        nodes = (*w.reservoirs, *w.boundaries, *w.junctions)
+        found = (*nodes, *w.rivers, *w.tunnels, *w.plants, *w.units, *w.reserves)
+        return tuple(c for c in found if isinstance(c, kind))
 
-    def case(self, start: Time, end: Time, *, every: Duration | Mapping[Time, Duration]) -> Case:
+    def case[T: (datetime, float)](
+        self, start: T, end: T, *, every: Duration | Mapping[T, Duration]
+    ) -> Case[T]:
         """Some hours of operation, to be described and then solved.
 
         Args:
             every: Time between decisions, such as `"1h"`. It can change on the way:
                 `{start: "15m", tomorrow: "1h"}`.
         """
-        return Case._of(self._network, start, end, every)
+        return Case[T]._of(self._network, start, end, every)
 
     def __repr__(self) -> str:
         w = self._network

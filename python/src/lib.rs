@@ -6,8 +6,8 @@
 //! prepared problem and its schedule. Times are hours in the clock of the case.
 
 use openshop::{
-    Controls, Error, HydroSystem, InflowValues, ObjectiveBound, Schedule, ScheduleCase,
-    SchedulingProblem, SolveOptions, TimeAccuracy,
+    Controls, Error, InflowValues, ObjectiveBound, Schedule, ScheduleCase, SchedulingProblem,
+    SolveOptions, TimeAccuracy,
 };
 use pyo3::prelude::*;
 use serde_json::json;
@@ -79,155 +79,70 @@ struct Solution {
     bound: Option<ObjectiveBound>,
 }
 
-fn row<'a>(mut names: impl Iterator<Item = &'a String>, name: &str) -> PyResult<usize> {
-    names
-        .position(|n| n == name)
-        .ok_or_else(|| InputError::new_err(format!("the schedule has no object named {name}")))
-}
-
 impl Solution {
+    /// Course of a quantity, such as `unit.flow`, of the object with this name.
     fn course(&self, kind: &str, name: &str) -> PyResult<Course> {
-        let (system, s, time) = (
-            &self.problem.case().system,
-            &self.schedule,
-            &self.schedule.time,
-        );
-        let object = |group: &str| match group {
-            "unit" => row(system.units.iter().map(|x| &x.name), name),
-            "plant" => row(system.plants.iter().map(|x| &x.name), name),
-            "tunnel" => row(system.tunnels.iter().map(|x| &x.name), name),
-            "river" => row(system.rivers.iter().map(|x| &x.name), name),
-            _ => row(system.reservoirs.iter().map(|x| &x.name), name),
+        let (system, s) = (&self.problem.case().system, &self.schedule);
+        let time = &s.time;
+        let (group, quantity) = kind.split_once('.').unwrap_or((kind, ""));
+        let names: Vec<&str> = match group {
+            "unit" => system.units.iter().map(|x| x.name.as_str()).collect(),
+            "plant" => system.plants.iter().map(|x| x.name.as_str()).collect(),
+            "tunnel" => system.tunnels.iter().map(|x| x.name.as_str()).collect(),
+            "river" => system.rivers.iter().map(|x| x.name.as_str()).collect(),
+            "reservoir" => system.reservoirs.iter().map(|x| x.name.as_str()).collect(),
+            "boundary" => system.boundaries.iter().map(|x| x.name.as_str()).collect(),
+            "junction" => system.junctions(),
+            _ => vec![],
         };
-        let held = |row: Vec<f64>| (s.operating_grid.clone(), row);
-        Ok(match kind {
-            "unit.flow" => {
-                let g = object("unit")?;
-                (time.unit_flow(g).into(), s.unit_flow[g].clone())
+        let i = (names.iter().position(|n| *n == name))
+            .ok_or_else(|| InputError::new_err(format!("the schedule has no {group} {name}")))?;
+        let intervals = s.operating_grid.windows(2);
+        let held = |values: Vec<f64>| (s.operating_grid.clone(), values);
+        let running = |on: &dyn Fn(usize) -> bool| {
+            let states = s.controls().map_err(raise)?.commitment;
+            let members: Vec<_> = (0..states.len()).filter(|&g| on(g)).collect();
+            let any = |t| f64::from(members.iter().any(|&g: &usize| states[g][t]));
+            Ok::<_, PyErr>((0..intervals.len()).map(any).collect())
+        };
+        Ok(match (group, quantity) {
+            ("unit", "flow") => (time.unit_flow(i).into(), s.unit_flow[i].clone()),
+            ("unit", "power") => (time.unit_power(i).into(), s.unit_power[i].clone()),
+            ("unit", "running") => held(running(&|g| g == i)?),
+            ("plant", "flow") => (time.plant(i).into(), s.plant_flow[i].clone()),
+            ("plant", "power") => (time.plant(i).into(), s.plant_power[i].clone()),
+            ("plant", "running") => held(running(&|g| system.units[g].plant == name)?),
+            ("tunnel", "flow") => (time.tunnel(i).into(), s.tunnel_flow[i].clone()),
+            ("tunnel", "opening") => {
+                held(s.controls().map_err(raise)?.tunnel_opening.swap_remove(i))
             }
-            "unit.power" => {
-                let g = object("unit")?;
-                (time.unit_power(g).into(), s.unit_power[g].clone())
-            }
-            "plant.flow" => {
-                let p = object("plant")?;
-                (time.plant(p).into(), s.plant_flow[p].clone())
-            }
-            "plant.power" => {
-                let p = object("plant")?;
-                (time.plant(p).into(), s.plant_power[p].clone())
-            }
-            "tunnel.flow" => {
-                let e = object("tunnel")?;
-                (time.tunnel(e).into(), s.tunnel_flow[e].clone())
-            }
-            "river.flow" => {
-                let r = object("river")?;
-                (time.river_arrival(r).into(), s.river_release[r].clone())
-            }
-            "river.arrival" => {
-                let r = object("river")?;
-                let edges = time.river_arrival(r);
-                let volumes = s.river_arrival_volume[r].iter().zip(edges.windows(2));
+            ("river", "flow") => (time.river_arrival(i).into(), s.river_release[i].clone()),
+            ("river", "arrival") => {
+                let edges = time.river_arrival(i);
+                let volumes = s.river_arrival_volume[i].iter().zip(edges.windows(2));
                 let rates = volumes.map(|(v, t)| v / (3600. * (t[1] - t[0])));
                 (edges.into(), rates.collect())
             }
-            "river.storage" => {
-                let r = object("river")?;
-                (time.river_arrival(r).into(), s.river_storage[r].clone())
-            }
-            "reservoir.storage" => {
-                let r = object("reservoir")?;
-                (time.node(r).into(), s.storage[r].clone())
-            }
-            "reservoir.level" => {
-                let r = object("reservoir")?;
+            ("reservoir", "storage") => (time.node(i).into(), s.storage[i].clone()),
+            ("reservoir", "level") => {
                 // A simulation can empty a reservoir below its level curve.
-                let level = |v: &f64| system.reservoirs[r].level.trial_level(*v);
+                let level = |v: &f64| system.reservoirs[i].level.trial_level(*v);
                 (
-                    time.node(r).into(),
-                    s.storage[r].iter().map(level).collect(),
+                    time.node(i).into(),
+                    s.storage[i].iter().map(level).collect(),
                 )
             }
-            "junction.level" => {
-                let j = (system.junctions().iter())
-                    .position(|n| *n == name)
-                    .ok_or_else(|| InputError::new_err(format!("no junction {name}")))?;
-                let node = system.reservoirs.len() + j;
+            ("junction", "level") => {
+                let node = system.reservoirs.len() + i;
                 (time.node(node).into(), s.head[node].clone())
             }
-            "boundary.level" => {
-                let b = row(system.boundaries.iter().map(|x| &x.name), name)?;
-                let level = |t: &f64| system.boundaries[b].head.at(*t).unwrap_or(f64::NAN);
-                let starts = &s.operating_grid[..s.operating_grid.len() - 1];
-                held(starts.iter().map(level).collect())
-            }
-            "unit.running" | "plant.running" => {
-                let states = s.controls().map_err(raise)?.commitment;
-                let members = |g: &usize| {
-                    let unit = &system.units[*g];
-                    (if kind == "unit.running" {
-                        &unit.name
-                    } else {
-                        &unit.plant
-                    }) == name
-                };
-                let members: Vec<usize> = (0..system.units.len()).filter(members).collect();
-                let on = |t: usize| members.iter().any(|&g| states[g][t]);
-                let intervals = s.operating_grid.len() - 1;
-                held((0..intervals).map(|t| f64::from(u8::from(on(t)))).collect())
-            }
-            "tunnel.opening" => {
-                let e = object("tunnel")?;
-                held(s.controls().map_err(raise)?.tunnel_opening.swap_remove(e))
+            ("boundary", "level") => {
+                let level = |w: &[f64]| system.boundaries[i].head.at(w[0]).unwrap_or(f64::NAN);
+                held(intervals.map(level).collect())
             }
             _ => return Err(InputError::new_err(format!("unknown quantity {kind}"))),
         })
     }
-
-    /// The remaining controls on the operating grid of another case. Beyond the
-    /// end of this schedule its last decisions are held.
-    fn controls_on(&self, case: &ScheduleCase, shift: f64) -> Result<Controls, Error> {
-        let (old, from, to) = (
-            self.schedule.controls()?,
-            &self.problem.case().system,
-            &case.system,
-        );
-        let edges = &self.schedule.operating_grid;
-        let columns: Vec<usize> = (case.grid[..case.grid.len() - 1].iter())
-            .map(|t| {
-                let k = edges.partition_point(|e| e + shift <= *t);
-                k.saturating_sub(1).min(edges.len() - 2)
-            })
-            .collect();
-        let units = |s: &HydroSystem| s.units.iter().map(|x| x.name.clone()).collect();
-        let rivers = |s: &HydroSystem| s.rivers.iter().map(|x| x.name.clone()).collect();
-        let tunnels = |s: &HydroSystem| s.tunnels.iter().map(|x| x.name.clone()).collect();
-        Ok(Controls {
-            head_guess: None,
-            reserve_capacity: None,
-            commitment: map_rows(&old.commitment, units(from), units(to), &columns)?,
-            unit_flow: map_rows(&old.unit_flow, units(from), units(to), &columns)?,
-            river_withdrawal: map_rows(&old.river_withdrawal, rivers(from), rivers(to), &columns)?,
-            tunnel_opening: map_rows(&old.tunnel_opening, tunnels(from), tunnels(to), &columns)?,
-        })
-    }
-}
-
-/// Select rows by name and columns by index.
-fn map_rows<T: Copy>(
-    rows: &[Vec<T>],
-    from: Vec<String>,
-    to: Vec<String>,
-    columns: &[usize],
-) -> Result<Vec<Vec<T>>, Error> {
-    to.iter()
-        .map(|name| {
-            let row = (from.iter().position(|n| n == name))
-                .ok_or_else(|| Error::Input(format!("the starting schedule has no {name}")))?;
-            Ok(columns.iter().map(|&k| rows[row][k]).collect())
-        })
-        .collect()
 }
 
 #[pymethods]
@@ -328,23 +243,23 @@ fn solve(
         time_accuracy,
         ..Default::default()
     };
-    let controls = start.map(|s| s.get().controls_on(&case, shift));
+    let controls = start.map(|s| {
+        let start = s.get();
+        let controls = start.schedule.controls()?;
+        controls.for_case(start.problem.case(), &case, shift)
+    });
     let controls = controls.transpose().map_err(raise)?;
     interruptible(py, move || {
         let mut problem = SchedulingProblem::from_owned(case)?;
-        // A start that cannot be simulated with the new inputs is no help.
-        let simulated = controls.and_then(|c| problem.reconstruct(&c).ok().map(|s| (c, s)));
-        let (schedule, bound) = match (gap, simulated) {
-            (Some(gap), start) => {
-                if let Some((_, schedule)) = start {
-                    // Only a verified plan can start this search.
-                    problem.set_schedule(&schedule, &options.time_accuracy).ok();
-                }
+        if let Some(controls) = controls {
+            problem.start_from(controls);
+        }
+        let (schedule, bound) = match gap {
+            Some(gap) => {
                 let result = problem.solve_with_gap(&options, gap)?;
                 (result.schedule, Some(result.bound))
             }
-            (None, Some((controls, _))) => (problem.solve_from(&controls, &options)?, None),
-            (None, None) => (problem.solve(&options)?, None),
+            None => (problem.solve(&options)?, None),
         };
         Ok(Solution {
             problem,

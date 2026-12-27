@@ -3,44 +3,54 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import pairwise
 
 from ._clock import hours
-from ._errors import InputError
+from ._errors import InputError, about
 from ._expectations import Expectations
 from ._json import Json
-from ._limits import AtMostOne, Limit, Rule
+from ._limits import AtMostOne, Limit, Rule, WaitAfterClosing
 from ._past import Histories, History, summed
 from .components import (
     Boundary,
     Component,
+    Junction,
+    Machine,
     Plant,
     Reserve,
     Reservoir,
     River,
+    RiverJunction,
     Tunnel,
 )
-from .expected import Data, Held, total
+from .expected import PRICE, Data, Held, total
 from .quantities import (
+    Allocation,
     Always,
     At,
     Between,
     Every,
+    Flow,
     JointValue,
     LeastValue,
+    Opening,
     Part,
+    Power,
     PricedValue,
     Rolling,
     Running,
+    Storage,
     Subject,
     TerminalSum,
-    TerminalValue,
     WaterValue,
 )
 
 CUBIC_METRES_PER_MM3 = 1e6
+
+type Decision = Flow | Running | Opening | Allocation
+"""What a simulation can be told."""
 
 
 @dataclass(frozen=True)
@@ -49,6 +59,7 @@ class Network:
 
     reservoirs: tuple[Reservoir, ...]
     boundaries: tuple[Boundary, ...]
+    junctions: tuple[Junction | RiverJunction, ...]
     rivers: tuple[River, ...]
     tunnels: tuple[Tunnel, ...]
     plants: tuple[Plant, ...]
@@ -83,11 +94,16 @@ class Network:
         return cls(
             every(Reservoir),
             every(Boundary),
+            (*every(Junction), *every(RiverJunction)),
             every(River),
             every(Tunnel),
             every(Plant),
             every(Reserve),
         )
+
+    @property
+    def units(self) -> tuple[Machine, ...]:
+        return tuple(unit for plant in self.plants for unit in plant.units)
 
     def units_of(self, part: Part) -> list[Part]:
         """The units of a plant, which hold its past."""
@@ -97,14 +113,6 @@ class Network:
         return [part]
 
 
-def explain[T](name: str, state: Callable[[], T]) -> T:
-    """Say which object an error concerns."""
-    try:
-        return state()
-    except InputError as error:
-        raise InputError(f"{name}: {error}") from None
-
-
 @dataclass(frozen=True)
 class CoreCase:
     """Knows everything that turns expressions into numbers on the clock of a case."""
@@ -112,8 +120,11 @@ class CoreCase:
     network: Network
     expected: Expectations
     past: Histories
-    names: dict[Limit, str] = field(default_factory=dict)
-    """The name under which the core reports each limit."""
+    rules: tuple[Rule, ...]
+
+    @property
+    def limits(self) -> list[Limit]:
+        return [rule for rule in self.rules if isinstance(rule, Limit)]
 
     @property
     def start(self) -> float:
@@ -123,21 +134,18 @@ class CoreCase:
     def end(self) -> float:
         return self.expected.end
 
-    def json(
-        self, price: Data, rules: Sequence[Rule], terminal: TerminalValue | None
-    ) -> dict[str, Json]:
-        stated = [rule for rule in rules if isinstance(rule, Limit)]
-        reserved = [limit for limit in stated if limit.subject.kind == "reserve"]
-        limits = [limit for limit in stated if limit.subject.kind != "reserve"]
-        system = self.system(rules)
-        groups = self.terminal(terminal, system) if terminal is not None else []
+    def json(self, terminal: TerminalSum) -> dict[str, Json]:
+        system = self.system()
+        groups = self.terminal(terminal, system)
+        with about(PRICE):
+            prices = self.values(PRICE)
         case: dict[str, Json] = {
             "system": system,
             "grid": self.expected.grid,
-            "prices": explain("price", lambda: self.values(price)),
-            "limits": self.limits(limits),
+            "prices": prices,
+            "limits": self.stated_limits(),
             "terminal_values": groups,
-            "reserve_groups": self.reserves(reserved),
+            "reserve_groups": self.reserves(),
         }
         if self.past.state.previous_hours is not None:
             case["previous_interval_hours"] = self.past.state.previous_hours
@@ -146,8 +154,16 @@ class CoreCase:
     def values(self, data: Data) -> Json:
         return finite(self.expected.held(data)).json()
 
+    def bounds(self, limit: Limit) -> tuple[Held | None, Held | None]:
+        """The least and the greatest value of a limit, in its own unit."""
+        lower, upper = (
+            None if data is None else self.bound(data, least=least)
+            for data, least in ((limit.lower, True), (limit.upper, False))
+        )
+        return (upper.scaled(-1.0) if limit.both and upper else lower), upper
+
     def bound(self, data: Data, *, least: bool) -> Held:
-        """The value of a limit, in its own unit. Infinity says that nothing is limited."""
+        """One value of a limit. Infinity says that nothing is limited."""
         known = self.expected.held(data)
         nothing = -math.inf if least else math.inf
         if any(math.isinf(v) and v != nothing for v in known.values):
@@ -166,61 +182,53 @@ class CoreCase:
         values = tuple(whole if math.isinf(v) else v for v in known.values)
         return Held(known.times, values).json()
 
-    def system(self, rules: Sequence[Rule]) -> dict[str, list[dict[str, Json]]]:
+    def system(self) -> dict[str, list[dict[str, Json]]]:
         w, past, values = self.network, self.past, self.values
 
         def stated(
             component: Reservoir | Boundary | River | Tunnel | Plant,
         ) -> dict[str, Json]:
-            return explain(component.name, lambda: component._json(values))
+            with about(component.name):
+                return component._json(values)
 
         ranges = {
-            rule.subject.parts[0]
-            for rule in rules
-            if isinstance(rule, Limit) and rule.subject.measure == "range"
+            limit.subject.parts[0] for limit in self.limits if limit.subject.measure == "range"
         }
         reservoirs = []
         for lake in w.reservoirs:
-            part = Part("reservoir", lake.name)
-            row = {**stated(lake), "initial_storage": past.storage(part)}
-            if part in ranges:  # Nothing else looks back on storage.
-                row["history"] = past.get("storage", part).json()
+            row = {**stated(lake), "initial_storage": past.storage(lake.storage)}
+            if lake.level._part in ranges:  # Nothing else looks back on storage.
+                row["history"] = past.get(lake.storage).json()
             reservoirs.append(row)
         units = []
         for plant in w.plants:
             for unit in plant.units:
-                part = Part("unit", unit.name)
                 history = {
-                    "on": past.get("running", part).json(),
-                    "flow": past.get("flow", part).json(),
-                    "power": past.get("power", part).json(),
+                    "on": past.get(unit.running).json(),
+                    "flow": past.get(unit.flow).json(),
+                    "power": past.get(unit.power).json(),
                 }
-                units.append(
-                    {
-                        **explain(unit.name, lambda u=unit, p=plant: u._json(p.name, values)),
-                        "history": history,
-                    }
-                )
+                with about(unit.name):
+                    units.append({**unit._json(plant.name, values), "history": history})
         tunnels = []
         for tunnel in w.tunnels:
             data = stated(tunnel)
             if tunnel._gate:
-                opening = past.get("opening", Part("tunnel", tunnel.name))
+                opening = past.get(tunnel.opening)
                 data["gate"] = {**tunnel._gate._json(), "history": opening.json()}
             tunnels.append(data)
         rivers = []
         for river in w.rivers:
-            flow = past.get("flow", Part("river", river.name))
-            rivers.append({**stated(river), "history": flow.json()})
+            rivers.append({**stated(river), "history": past.get(river.flow).json()})
         exclusions, waits = [], []
-        for rule in rules:
+        for rule in self.rules:
             if isinstance(rule, AtMostOne):
                 if any(isinstance(unit, Plant) for group in rule.groups for unit in group):
                     raise InputError(f"{rule.label}: at_most_one takes units, not plants")
                 groups = [[unit.name for unit in group] for group in rule.groups]
                 name = rule.label or f"at most one of {groups}"
                 exclusions.append({"name": name, "groups": groups})
-            elif not isinstance(rule, Limit):
+            elif isinstance(rule, WaitAfterClosing):
                 waits.append(
                     {
                         "tunnels": [gate.name for gate in rule.gates],
@@ -241,13 +249,11 @@ class CoreCase:
 
     # Water values
 
-    def terminal(
-        self, value: TerminalValue, system: dict[str, list[dict[str, Json]]]
-    ) -> list[Json]:
+    def terminal(self, value: TerminalSum, system: dict[str, list[dict[str, Json]]]) -> list[Json]:
         """Slopes of single storages go to their components, and cuts to groups."""
         groups: list[Json] = []
         valued: set[Part] = set()
-        for term in value.terms if isinstance(value, TerminalSum) else (value,):
+        for term in value.terms:
             priced = levels(term)
             slopes = [cut.slopes for _, cuts in priced for cut in cuts]
             parts = list(dict.fromkeys(part for cut in slopes for part, _ in cut))
@@ -299,29 +305,28 @@ class CoreCase:
 
     # Reserves
 
-    def reserves(self, limits: Sequence[Limit]) -> list[Json]:
+    def reserves(self) -> list[Json]:
         """Reserves with their obligations and greatest offers."""
-        rows = {
-            r.name: explain(r.name, lambda r=r: r._json(self.values)) for r in self.network.reserves
-        }
-        for limit in limits:
+        rows: dict[str, dict[str, Json]] = {}
+        for reserve in self.network.reserves:
+            with about(reserve.name):
+                rows[reserve.name] = reserve._json(self.values)
+        for limit in self.limits:
+            if limit.subject.kind != "reserve":
+                continue
             part = limit.subject.parts[0]
             if part.name not in rows:
                 raise InputError(f"{limit.name}: the watercourse has no reserve {part.name}")
             row = rows[part.name]
-            self.names[limit] = limit.name
             for bound, key in ((limit.lower, "requirement"), (limit.upper, "max")):
                 if bound is None:
                     continue
                 if f"{part.direction}_{key}" in row:
                     raise InputError(f"{limit.name}: {limit.subject!r} already has such a limit")
-                least = key == "requirement"
-                row[f"{part.direction}_{key}"] = explain(
-                    limit.name,
-                    lambda limit=limit, b=bound, least=least: self.reserve_bound(
-                        limit, b, least=least
-                    ),
-                )
+                with about(limit.name):
+                    row[f"{part.direction}_{key}"] = self.reserve_bound(
+                        limit, bound, least=key == "requirement"
+                    )
             if limit.lower is None:
                 if limit.price is not None:
                     raise InputError(f"{limit.name}: only a missing reserve can have a price")
@@ -334,23 +339,67 @@ class CoreCase:
                 )
         return [*rows.values()]
 
+    # Decisions
+
+    def controls(self, stated: Mapping[Decision, Sequence[float]]) -> dict[str, Json]:
+        """Decisions in each interval, for a simulation."""
+        w, left = self.network, dict(stated)
+        idle = [0.0] * len(self.expected.starts)
+
+        def take(quantity: Decision) -> Sequence[float]:
+            if quantity not in left:
+                raise InputError(f"a simulation needs {quantity!r}")
+            return left.pop(quantity)
+
+        def released(river: River) -> Sequence[float]:
+            """What is let out of the reservoir, beside the natural inflow."""
+            if not isinstance(river.source, Reservoir):
+                return idle
+            inflow = self.expected[river.inflow]
+            out = [q - own for q, own in zip(take(river.flow), inflow, strict=True)]
+            if min(out) < -1e-6:
+                raise InputError(f"{river.name}.flow is less than its natural inflow")
+            return [max(0.0, q) for q in out]
+
+        flows = [take(unit.flow) for unit in w.units]
+        running = [left.pop(u.running, flow) for u, flow in zip(w.units, flows, strict=True)]
+        controls: dict[str, Json] = {
+            "unit_flow": flows,
+            "commitment": [[v > 0 for v in row] for row in running],
+            "river_withdrawal": [released(river) for river in w.rivers],
+            "tunnel_opening": [
+                take(t.opening) if t._gate else [1.0] * len(idle) for t in w.tunnels
+            ],
+        }
+        if w.reserves:
+            controls["reserve_capacity"] = {
+                "up": [[left.pop(r.up.on(u), idle) for u in r.units] for r in w.reserves],
+                "down": [[left.pop(r.down.on(u), idle) for u in r.units] for r in w.reserves],
+            }
+        if left:
+            names = ", ".join(map(repr, left))
+            raise InputError(f"{names} cannot be prescribed: it follows from the other decisions")
+        return controls
+
     # Limits
 
-    def limits(self, limits: Sequence[Limit]) -> list[Json]:
+    def stated_limits(self) -> list[Json]:
         stated: list[Json] = []
-        for limit in limits:
-            name = limit.name
-            row = explain(name, lambda limit=limit, name=name: self.limit(limit, name))
-            self.names[limit] = name
+        for limit in self.limits:
+            if limit.subject.kind == "reserve":
+                continue
+            with about(limit.name):
+                row = self.limit(limit)
             if row is not None:
                 stated.append(row)
         return stated
 
-    def limit(self, limit: Limit, name: str) -> Json:
+    def limit(self, limit: Limit) -> Json:
+        """None if nothing of the limit lies in the case."""
         seen = limit.subject
         clock = self.expected.clock
         row: dict[str, Json] = {
-            "name": name,
+            "name": limit.name,
             "quantity": self.quantity(seen),
             "measure": seen.measure,
         }
@@ -365,7 +414,7 @@ class CoreCase:
                 row["window"] = "always"
             case At(time):
                 at = clock.hours(time)
-                if at <= self.start and self.past.state.continued:
+                if at <= self.start and self.past.state.previous_hours is not None:
                     return None  # It has passed.
                 row["window"] = {"at": at}
             case Rolling(length):
@@ -382,9 +431,8 @@ class CoreCase:
             row["window"] = {"periods": assessed}
             looks_back |= assessed[0] < self.start
 
-        def known(data: Data) -> Held:
+        def known(value: Held) -> Held:
             """A value at the start that has a past to be compared with holds in it too."""
-            value = self.expected.held(data)
             return value.from_long_ago(self.start) if looks_back else value
 
         # An amount in m³ or MWh is a mean of m³/s or MW over the window.
@@ -393,10 +441,9 @@ class CoreCase:
         allowance = limit.allowance
         if allowance is not None and edges is not None:
             allowance *= unit / max(b - a for a, b in pairwise(edges))
-        for side, bound in (("min", limit.lower), ("max", limit.upper)):
+        for side, bound in zip(("min", "max"), self.bounds(limit), strict=True):
             if bound is None:
                 continue
-            self.bound(bound, least=side == "min")
             value = known(bound)
             if value.constant and math.isinf(value.values[0]):
                 continue
@@ -412,7 +459,10 @@ class CoreCase:
                 value = value.per_hour(edges).scaled(unit)
             row[side] = value.json()
             if limit.price is not None:
-                price = {"value": value.json(), "price": finite(known(limit.price)).json()}
+                price = {
+                    "value": value.json(),
+                    "price": finite(known(self.expected.held(limit.price))).json(),
+                }
                 row[side] = price if allowance is None else {**price, "allowance": allowance}
         if limit.condition is not None:
             if isinstance(limit.condition, Running):
@@ -430,7 +480,7 @@ class CoreCase:
         part = seen.parts[0]
         if seen.kind not in ("storage", "level") or part.group != "reservoir":
             return
-        observed = self.past.storage(part)
+        observed = self.past.storage(Storage((part,)))
         if seen.kind == "level":
             lake = next(r for r in self.network.reservoirs if r.name == part.name)
             observed = lake._level_at(observed)
@@ -471,7 +521,7 @@ class CoreCase:
         edges = list(full)
         if seen.measure == "range":
             # What is known of the level before the start counts too.
-            past = self.past.get("storage", Part("reservoir", seen.parts[0].name))
+            past = self.past.get(Storage(seen.parts))
             first = past.times[0] if past.times else self.start
             edges[0] = max(edges[0], first)
             return full, edges
@@ -498,9 +548,10 @@ class CoreCase:
         return full, edges
 
     def terms(self, seen: Subject) -> list[History]:
-        """The past of each object in a sum. A plant has those of its units."""
+        """The past of each flow or power in a sum. A plant has those of its units."""
+        kind = Flow if seen.kind == "flow" else Power
         parts = [unit for part in seen.parts for unit in self.network.units_of(part)]
-        return [self.past.get(seen.kind, part) for part in parts]
+        return [self.past.get(kind((part,))) for part in parts]
 
     def known(self, seen: Subject, time: float) -> bool:
         """Whether the past of a flow or power is known from `time` on."""

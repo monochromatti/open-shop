@@ -2,7 +2,8 @@
 
 Build a competitive open-source Rust hydropower scheduling library. The Rust API
 is a primary interface, and `python/` holds a typed Python API over it, with its
-design in [docs/python-api.md](docs/python-api.md). Read
+guide in [docs/python-api.md](docs/python-api.md) and design in
+[docs/python-design.md](docs/python-design.md). Read
 [CONTRIBUTING.md](CONTRIBUTING.md) for the module structure and local checks.
 
 ## Code and language

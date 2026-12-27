@@ -1,15 +1,8 @@
 # Python API
 
-This page states the design of the `openshop` Python package in `python/`, the
-alternatives it was compared with, and what remains to be done. The package
-solves, simulates, bounds and continues schedules with the Rust core.
-
-```sh
-nix develop
-cd python && uv sync && . .venv/bin/activate
-maturin develop --release
-pytest && ty check && ruff check
-```
+This page shows how to use the `openshop` Python package in `python/`, which solves,
+simulates, bounds and continues schedules with the Rust core. [CONTRIBUTING](../CONTRIBUTING.md)
+says how to build it, and [the design notes](python-design.md) why it looks as it does.
 
 The package has no dependencies. It takes numbers from, and gives them to, any
 library for arrays or tables.
@@ -135,8 +128,8 @@ index has dates. Numbers with times are placed by their times:
 
 - **A series must cover the case, or the period that a limit concerns.** It may be longer.
   If it begins late, ends early or lacks rows, that is an error, since a missing row says
-  nothing. Rows are missing where a step is more than half as long again as those on both
-  sides of it. The last value lasts as long as the one before it.
+  nothing. Rows are missing where a step is more than half as long again as the one before
+  it and the one after it. The last value lasts as long as the one before it.
 - **A mapping states steps**, and each value holds until the next, the last one for ever.
   Values that are stored only when they change are such steps: `dict(series)`. A limit
   begins with its first step. What a case expects must be known from the start, and a
@@ -181,9 +174,10 @@ limit how it may be.** Without a limit, the solver may start the unit again at n
 ```python
 tripped.limit(outage=g1.running <= {noon: 0, evening: 1})
 ```
- As a number, `running` or `opening` says
-how it is just now, for the last second before the start. Any other number, and the
-level or storage of a reservoir, replaces the whole past of its quantity. If somebody has
+
+A plain number for `running` or `opening` says how it is just now, for the last second
+before the start. Any other plain number, and the level or storage of a reservoir, replaces
+the whole past of its quantity. If somebody has
 started a unit that the schedule left stopped, its flow and power become unknown, unless
 they are observed too. The rates of change over the start then compare with the time
 since the unit changed, for every unit.
@@ -205,6 +199,11 @@ tomorrow = valley.case(end, end + day, every="1h").expect(...).continue_from(tod
 
 A case remembers what each quantity did, and not what each limit saw. A new limit has
 the same past as one that was there before.
+
+Times in a case and its schedule are dates, or hours as numbers if the case was made with
+numbers, `valley.case(0, 24, every="1h")`. A type checker knows which: `op.Case` and
+`op.Schedule` have dates, and `op.Case[float]` and `op.Schedule[float]` have numbers. Limits
+that functions make have types such as `op.PriceableLimit`, which has `or_pay`.
 
 `schedule[...]` and `schedule.trace(...)` give a `Series`: a sequence of numbers
 that also has `times` and `ends`. `select` gives a `Table`, a `dict` of columns.
@@ -286,100 +285,6 @@ A reservoir with both is an error. `last_week` and `transit` follow the core, se
 [coupled terminal water values](guide.md#coupled-terminal-water-values). All amounts
 are in m³, not million m³. `examples/market.py` uses both reserves and prices.
 
-## Alternatives
-
-### Where the model lives
-
-| Design | Judgement |
-| --- | --- |
-| `op.Problem([station], price=..., limits=[...])`, after cvxpy | Gave every name twice, `lake = op.Reservoir("Lake")`, and put limits without names in a list. |
-| `op.solve(parts, forecast, state, price=, limits=, terminal_value=)` | `solve`, `simulate` and `validate` all repeat the same arguments. |
-| An object that is filled, `valley.limit(...)`, after gurobipy | Each cell of a notebook changes it, and a second run adds everything twice. |
-| A class with components, price and limits, and studies as subclasses | Built first. Reads well when limits are written in code, but they come from a database, and then need inputs that are declared, used and given in three places. |
-| **A class of components, and cases made step by step** | Chosen. |
-
-### How a case is told
-
-At first, forecasts, states and inputs were classes of their own. A user had to
-learn when each was needed, and to combine them with `|`. In a case they are the
-verbs `expect` and `observe`, and the quantities themselves are the keys.
-
-The first version with steps mixed nouns and verbs, `case.forecast(...).price(...)`.
-A price is as much an expectation as an inflow, and so is the value of water after
-the case, so all of them go into `expect`.
-
-From Altair come settings that are chained, objects that show themselves in a notebook,
-and errors that list what is possible. Its strings, `"price:Q"`, were left out, since no
-type checker can read them, and so were its operators that combine charts.
-
-### How a limit is written
-
-Three rivals were sketched as typed stubs and given the same ten mistakes, such
-as a misspelt name, a lower bound on a range, or a priced limit that the solver
-cannot price. The count is how many `ty` reports before the program runs. These
-sketches were ours, so take the counts as an indication.
-
-| Design | Found | Why not |
-| --- | --- | --- |
-| Rust structures mirrored as dataclasses, objects linked by name | 2 of 10 | Verbose, and every name is an unchecked string. |
-| cvxpy: one `Expression` class, `Problem(Maximize(...), constraints)` | 6 of 10 | Suggests that any convex expression is accepted. The core has fixed physical laws and one form of limit. |
-| Names as strings, `op.col("Station.power").mean("1d")` | 3 of 10 | Reads well, but nothing knows that a lake has no power. |
-| **Typed quantities of components** | each equivalent is reported | Chosen. |
-
-Taken from cvxpy: comparisons that make limits, a list of them, and a problem
-that is solved more than once. Left out: `Maximize`, because the objective is
-always income; `Parameter` and `.value`, because solving should not change the
-model that was solved. Also rejected on paper: `lake >> station >> sea`, which
-cannot name the river of an outfall; a network with `add(...)`, which can be
-incomplete at any time; and tables of components, which lose types.
-
-### What a result is
-
-NumPy arrays would be a dependency, and lose their times. Plain lists lose
-them as well. The Arrow interface would avoid copies, but a schedule is small and
-the interface takes much code. A read-only mapping looked right, but pandas reads
-it as one row of text without an error, so `Table` is a true `dict`.
-
-## Choices worth questioning
-
-- `==` between a quantity and data makes a limit, and between two quantities it
-  compares them, so that quantities can be dictionary keys.
-- Every reservoir needs an inflow, even 0, since a forgotten inflow would give a
-  plausible but wrong schedule. A river has none unless expected.
-- `expect` refuses what the watercourse lacks, which finds mistakes, so one mapping
-  cannot serve several watercourses.
-- Expected quantities have no arithmetic. `1.1 * price` is done on the numbers.
-- `-20 <= flow <= 20` cannot work in Python, which would drop one side. It is an
-  error for `ty` and when run; use `flow.between(-20, 20)`.
-- A quantity stands best on the left of a comparison. A column of polars or pandas
-  on the left claims the operator, and is refused when run. A NumPy array is not.
-
-## Checks
-
-- The limits in the [user guide](guide.md#limits), written in Python, give the
-  same JSON, and `examples/cascade.py` gives the case in
-  `examples/data/cascade.json` and the same income as the Rust example.
-- `tests/typing_mistakes.py` holds 55 wrong lines that `ty` must reject. The
-  whole package passes with every `ty` rule but one set to an error.
-- Prescribing the decisions of a schedule with reserves earns the same, units keep
-  reserves within their range, and the value of the remaining water equals a separate
-  calculation from the cut table.
-- Three rolled horizons balance water, and `continue_from` keeps what the core's own
-  `restart_case` keeps. A corrected level leaves units, rivers and the start as they were.
-- Limits of `math.inf` leave the income of a schedule unchanged. A unit that trips keeps
-  the flow and power before it, also in a limit on flow and arrivals together.
-- The past of arrivals that Python keeps for each river equals the one that the core keeps
-  for each limit.
-- The day in autumn with 25 hours keeps 25 prices, inflows and limits.
-- The value of inflow equals what one more m³/s earns when the case is solved again.
-
-## Structure
-
-The Python layer is plain Python without dependencies. It writes a `ScheduleCase` as
-JSON and reads trajectories by name. The Rust module `_native` has four functions,
-`solve`, `simulate`, `check` and `circle`, and one class, `Solution`. The interpreter
-lock is released during a solve, so threads can solve in parallel.
-
 ## Known limits
 
 - After Ctrl-C the `KeyboardInterrupt` comes at once, but the solver thread runs
@@ -393,24 +298,4 @@ lock is released during a solve, so threads can solve in parallel.
 - Not yet in Python: which cut decided the value of the remaining water, water values
   in currency per MWh, saving a case or a schedule, and progress during a solve.
 - There are no wheels. The package builds inside `nix develop`, which supplies
-  SCIP and PIQP, and CI does not run its tests.
-
-## Proposed changes to the core
-
-In order of value to Python:
-
-1. **Separate the watercourse from what is observed and expected in `ScheduleCase`.**
-   Python already does so. The core would then prepare the topology once for a
-   rolling horizon.
-2. **Cancellation.** Let `SolveOptions` carry a stop flag into `Deadline`, which
-   already accepts one. This removes the first limit above and allows progress
-   reports.
-3. **`observe(schedule, quantity, measure, window)`.** Python repeats the means,
-   changes and ranges that the core uses for limits. One definition is safer.
-4. **Start from a schedule on a shifted horizon.** `controls_on` in
-   `python/src/lib.rs` maps controls by name and time, and belongs in the core.
-5. **Past arrivals from past releases**, computed by the river equations.
-6. **Limits on reserves in the one form of `Limit`.** Requirements, maxima and
-   shortfall prices would then be ordinary limits, with a price for each direction.
-7. **Errors that name the limit or object as data**, not only in the message, also
-   when no schedule is feasible.
+  SCIP and PIQP. It needs Python 3.13.

@@ -1,7 +1,7 @@
 """Series from a database: where their values belong, and what is refused."""
 
 import math
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 from typing import Any, cast
@@ -10,26 +10,7 @@ import pytest
 
 import openshop as op
 
-from .test_time import OSLO, bypass, case, g1, lake, lowered, sea, station, valley
-
-START = datetime(2026, 1, 1)
-
-
-def hour(h: float) -> datetime:
-    return START + timedelta(hours=h)
-
-
-class Rows[T]:
-    """As a series of pandas: values with an index."""
-
-    def __init__(self, values: Iterable[T], index: Iterable[object]) -> None:
-        self.values, self.index = list(values), list(index)
-
-    def __len__(self) -> int:
-        return len(self.values)
-
-    def __iter__(self) -> Iterator[T]:
-        return iter(self.values)
+from .helpers import OSLO, START, Rows, bypass, case, g1, hour, lake, lowered, sea, station, valley
 
 
 def autumn(hours: int = 25) -> list[datetime]:
@@ -166,14 +147,14 @@ def test_a_bound_for_each_interval_holds_for_the_change_into_the_first() -> None
     """Its values begin at the start, but the first change is one from before it."""
     known = case(START, 6).observe({g1.running: 1, g1.flow: 5.0, g1.power: 5.0})
     for bound in (3.0, [3.0] * 6):
-        ramped = known.limit(ramp=station.power.rate().abs() <= bound).solve(time_limit="2s")
+        ramped = known.limit(ramp=station.power.rate().abs() <= bound).solve(time_limit="1s")
         assert ramped[station.power][0] <= 8.0 + 1e-3
 
 
 def test_a_bound_for_each_interval_holds_for_a_period_that_has_begun() -> None:
     known = case(hour(6), 18).observe({g1.power: {START: 0.0}})
     for bound in (4.0, [4.0] * 18):
-        schedule = known.limit(cap=station.power.mean(every="1d") <= bound).solve(time_limit="2s")
+        schedule = known.limit(cap=station.power.mean(every="1d") <= bound).solve(time_limit="1s")
         assert sum(schedule[station.power]) / 24 <= 4.0 + 1e-3
 
 
@@ -211,3 +192,16 @@ def test_mistakes_are_explained() -> None:
     with pytest.raises(op.InputError, match="G1 is not the unit of that name"):
         op.Watercourse([station, op.Reserve([g1.start_cost(9)], response="30s", name="FCR")])
     assert sea.level != lake.level
+
+
+def test_a_series_may_go_from_quarters_to_hours_and_back() -> None:
+    hours = [*(h / 4 for h in range(8)), *range(2, 20), *(20 + h / 4 for h in range(16))]
+    known = valley.case(START, hour(24), every="15m").observe({lake.storage: 3e6})
+    prices = Rows(hours, map(hour, hours))
+    known.expect({valley.price: prices, lake.inflow: 6.0, lake.water_value: 0.01}).validate()
+
+
+def test_a_set_has_no_order() -> None:
+    for values in ({9.0, 2.0}, {5.0: 1, 7.0: 2}.keys()):
+        with pytest.raises(op.InputError, match="not a number, a column or a mapping"):
+            case(START, 2).expect({valley.price: values})  # ty: ignore[invalid-argument-type]

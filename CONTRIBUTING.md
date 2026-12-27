@@ -15,7 +15,7 @@ For the Python package, continue in the same shell:
 
 ```sh
 cd python && uv sync && . .venv/bin/activate
-maturin develop --release
+maturin develop
 ruff format --check && ruff check && ty check && pytest
 ```
 

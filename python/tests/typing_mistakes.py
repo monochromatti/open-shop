@@ -5,6 +5,8 @@ Every line below is wrong, and `ty` must say so: an ignore comment that nothing
 needs is itself an error.
 """
 
+from datetime import datetime
+
 import openshop as op
 
 lake = op.Reservoir(storage=(1, 2), level={1: 60, 2: 120}, name="Lake")
@@ -86,6 +88,10 @@ def cases() -> None:
     course.case(0, 24)  # ty: ignore[missing-argument]
     course.case(0, 24, every=1)  # ty: ignore[invalid-argument-type]
     course.case("2026-01-01", 24, every="1h")  # ty: ignore[invalid-argument-type]
+    course.case(0, datetime(2026, 1, 1), every="1h")  # ty: ignore[invalid-argument-type]
+    case.continue_from(case.solve(), at=datetime(2026, 1, 1))  # ty: ignore[invalid-argument-type]
+    case.expect({price: {9.0, 2.0}})  # ty: ignore[invalid-argument-type]
+    case.expect({price: {0.0: "a"}})  # ty: ignore[invalid-argument-type]
     case.expect({prise: 3.0})  # ty: ignore[unresolved-reference]
     case.expect({"price": 3.0})  # ty: ignore[invalid-argument-type]
     case.expect({station.power: 3.0})  # ty: ignore[invalid-argument-type]

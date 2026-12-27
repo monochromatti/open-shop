@@ -30,8 +30,8 @@ def test_limits_are_added_replaced_and_dropped_by_name() -> None:
     )
     schedule = wider.solve(time_limit="5s")
     assert list(schedule.limits) == ["ramp", "firm", "available[g1]"]
-    assert "[-20, 20]" in repr(wider)
-    assert "[-12, 12]" in repr(base)
+    assert ".abs() <= 20" in repr(wider)
+    assert ".abs() <= 12" in repr(base)
     fewer = repr(wider.drop("available", "ramp"))
     assert "firm" in fewer
     assert "ramp" not in fewer
@@ -77,11 +77,11 @@ def test_an_infinite_limit_changes_nothing(limit: op.Rule) -> None:
 
 
 def test_a_level_states_the_storage() -> None:
-    schedule = base.observe({lake.level: 97.5}).solve(time_limit="3s")
+    schedule = base.observe({lake.level: 97.5}).solve(time_limit="1s")
     assert schedule[lake.storage][0] == pytest.approx(2.875e6)
     assert schedule[lake.level][0] == pytest.approx(97.5)
     upper = cascade.c.upper_a  # A polynomial, 500 m at 5 Mm³
-    stored = cascade.case.observe({upper.level: 500.0}).solve(time_limit="2s")[upper.storage][0]
+    stored = cascade.case.observe({upper.level: 500.0}).solve(time_limit="1s")[upper.storage][0]
     assert stored == pytest.approx(5e6)
     with pytest.raises(op.InputError, match=r"lake.level: 300 m lies outside 60 to 120 m"):
         base.observe({lake.level: 300.0})
@@ -101,10 +101,10 @@ def test_a_tide_changes_the_head() -> None:
 
 def test_reserves_follow_their_price() -> None:
     fcr = market.market.fcr
-    free = market.case.expect({fcr.up.price: 0.0}).drop("owed").solve(time_limit="2s")
+    free = market.case.expect({fcr.up.price: 0.0}).drop("owed").solve(time_limit="1s")
     assert free.income.reserves == 0
     first, second = market.market.units
-    alone = market.case.expect({first.reserve_available: 0}).solve(time_limit="2s")
+    alone = market.case.expect({first.reserve_available: 0}).solve(time_limit="1s")
     assert max(alone[fcr.up.on(first)]) <= 1e-6
     assert max(alone[fcr.up.on(second)]) > 1
 
@@ -124,8 +124,8 @@ def test_water_has_exactly_one_value() -> None:
     with pytest.raises(op.InputError, match="only future_income can depend on storage"):
         base.expect({lake.water_value: 0.009 * lake.storage})
     # A single slope is the same as a water value.
-    same = bare.expect({valley.future_income: 0.009 * lake.storage}).solve(time_limit="3s")
-    value = bare.expect({lake.water_value: 0.009}).solve(time_limit="3s")
+    same = bare.expect({valley.future_income: 0.009 * lake.storage}).solve(time_limit="1s")
+    value = bare.expect({lake.water_value: 0.009}).solve(time_limit="1s")
     assert same.objective == pytest.approx(value.objective)
 
 
@@ -175,15 +175,15 @@ def test_a_case_shows_itself() -> None:
 
 
 def test_a_schedule_shows_itself() -> None:
-    schedule = base.solve(time_limit="3s")
+    schedule = base.solve(time_limit="1s")
     page = schedule._repr_html_()
     for part in ("energy", "station.power", "lake.level", "price"):
         assert part in page
 
 
 def test_a_case_can_continue_itself_before_anything_is_done() -> None:
-    schedule = base.solve(time_limit="3s")
-    again = base.continue_from(schedule).solve(time_limit="3s")
+    schedule = base.solve(time_limit="1s")
+    again = base.continue_from(schedule).solve(time_limit="1s")
     assert again.start == example.start
     assert again.objective >= schedule.objective - 1e-3
     assert base.continue_from(schedule, at=example.noon).end == example.start + timedelta(days=1)

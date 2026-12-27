@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 from ._clock import Clock
-from ._errors import InputError
+from ._errors import InputError, about
 from ._json import Json
-from .expected import A_YEAR, Dated, DatedColumn, Expected, Held, by_hour, points
-from .quantities import Observation, Part
+from ._limits import Limit
+from .expected import A_YEAR, Dated, DatedColumn, Held, by_hour, points
+from .quantities import Flow, Observation, Opening, Power, Running, Storage
 
 type Past = Dated | DatedColumn
 """The course of a quantity until the start.
@@ -25,21 +26,6 @@ type Past = Dated | DatedColumn
 
 _JUST_NOW = 1 / 3600
 """Hours for which a state has lasted that is observed at the start: one second."""
-
-
-def observed(quantity: object) -> tuple[str, Part]:
-    """What is observed of which object."""
-    if isinstance(quantity, Observation):
-        seen = quantity._subject
-        if seen.window is None and seen.measure == "value" and not seen.added:
-            if len(seen.parts) == 1:
-                return seen.kind, seen.parts[0]
-    elif isinstance(quantity, Expected):
-        raise InputError(f"{quantity!r} comes from outside: use expect")
-    raise InputError(
-        "one can observe the storage, level, flow, arrival, power, running or opening "
-        f"of one object, not {quantity!r}"
-    )
 
 
 @dataclass(frozen=True)
@@ -169,62 +155,57 @@ class Observed:
 
     def __init__(
         self,
-        values: Mapping[tuple[str, Part], Past | Record] | None = None,
+        values: Mapping[Observation[Limit], Past | Record] | None = None,
         previous_hours: float | None = None,
-        *,
-        continued: bool = False,
     ) -> None:
         self.values = dict(values or {})
         self.previous_hours = previous_hours
-        """Length of the last operating interval before the start."""
-        self.continued = continued
-        """Whether a schedule has been carried out before the start."""
+        """Length of the last operating interval of a schedule before the start, if any."""
 
     def described(self) -> list[tuple[str, str]]:
         rows = []
-        for (kind, part), past in self.values.items():
-            name = f"{part.name}.{'arrival' if part.arriving else kind}"
+        for quantity, past in self.values.items():
+            name = repr(quantity)
             if not isinstance(past, Record):
                 rows.append((name, _latest(past)))
             elif past.corrected:
                 since = past.clock.time(past.history.times[-2])
                 last = _last(past.history)
                 rows.append((name, f"as scheduled, then {last:g} from {since}"))
-            elif kind == "storage":
+            elif isinstance(quantity, Storage):
                 rows.append((name, f"{_last(past.history):g}"))
-        return [*rows, ("all else", "as scheduled")] if self.continued else rows
+        return [*rows, ("all else", "as scheduled")] if self.previous_hours is not None else rows
 
-    def corrected(self, observations: Mapping[tuple[str, Part], Past]) -> Observed:
+    def corrected(self, observations: Mapping[Observation[Limit], Past]) -> Observed:
         """Observations replace the past of their quantities, or its end after a schedule."""
         known = dict(self.values)
         previous = self.previous_hours
-        for (kind, part), course in observations.items():
-            past = known.get((kind, part))
-            state = kind in ("running", "opening")
+        for quantity, course in observations.items():
+            past = known.get(quantity)
+            state = isinstance(quantity, (Running, Opening))
             constant = isinstance(course, (int, float)) and not state
-            if not isinstance(past, Record) or kind == "storage" or constant:
-                known[kind, part] = course
+            if not isinstance(past, Record) or isinstance(quantity, Storage) or constant:
+                known[quantity] = course
                 continue
-            try:
+            with about(quantity):
                 after = past.then(course)
-            except InputError as error:
-                raise InputError(f"{part.name}.{kind}: {error}") from None
-            known[kind, part] = after
-            if kind != "running" or after is past:
+            known[quantity] = after
+            if not isinstance(quantity, Running) or after is past:
                 continue
             # A change within the last interval shortens it: its means limit the rates.
             since = after.history.times[-1] - after.history.times[-2]
             previous = since if previous is None else min(previous, since)
-            for other in ("flow", "power"):
-                output = known.get((other, part))
-                if (other, part) in observations or not isinstance(output, Record):
+            unit = quantity._subject.parts
+            for other in (Flow(unit), Power(unit)):
+                output = known.get(other)
+                if other in observations or not isinstance(output, Record):
                     continue
                 done = output_while(output.history, past.history, after.history)
                 if done is None:
-                    del known[other, part]
+                    del known[other]
                 elif done != output.history:
-                    known[other, part] = Record(output.clock, done, corrected=True)
-        return Observed(known, previous, continued=self.continued)
+                    known[other] = Record(output.clock, done, corrected=True)
+        return Observed(known, previous)
 
 
 def _last(history: History) -> float:
@@ -249,40 +230,37 @@ class Histories:
     def __init__(self, state: Observed, clock: Clock, start: float) -> None:
         self.state, self.clock, self.start = state, clock, start
 
-    def get(self, kind: str, part: Part) -> History:
+    def get(self, quantity: Observation[Limit]) -> History:
         """The past of a quantity: steps, or straight lines for a storage."""
-        past = self.state.values.get((kind, part))
+        past = self.state.values.get(quantity)
         if past is None:
             return History()
         if isinstance(past, Record):
             origin = past.clock.origin
             shift = self.clock.hours(origin) if origin is not None else 0.0
             return past.history.shifted(shift, self.start)
+        lines = isinstance(quantity, Storage)
         if isinstance(past, (int, float)):
-            if kind == "storage":
+            if lines:
                 return History()
             return History((self.start - A_YEAR, self.start), (float(past),))
-        lines = kind == "storage"
-        name = f"{part.name}.{kind}"
-        try:
+        with about(quantity):
             known = by_hour(past, self.clock)
-        except InputError as error:
-            raise InputError(f"{name}: {error}") from None
         known = {t: v for t, v in known.items() if t < self.start or (lines and t == self.start)}
         if not known:
-            raise InputError(f"{name}: the past needs a time before the start")
+            raise InputError(f"{quantity!r}: the past needs a time before the start")
         if not lines:
             return History.steps(known, self.start)
         # The last level measured is that at the start.
         known[self.start] = list(known.values())[-1]
         return History.lines(known) if len(known) > 1 else History()
 
-    def storage(self, part: Part) -> float:
+    def storage(self, quantity: Storage) -> float:
         """Storage at the start, m³."""
-        past = self.state.values[("storage", part)]
+        past = self.state.values[quantity]
         if isinstance(past, (int, float)):
             return float(past)
-        history = self.get("storage", part)
+        history = self.get(quantity)
         if history.times:
             return _last(history)
         assert not isinstance(past, Record)
