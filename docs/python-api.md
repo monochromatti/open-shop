@@ -282,7 +282,7 @@ case.expect(
 ```
 
 A reservoir with both is an error. `last_week` and `transit` follow the core, see
-[coupled terminal water values](guide.md#coupled-terminal-water-values). All amounts
+[terminal water values](watercourse.md#terminal-water-values). All amounts
 are in m³, not million m³. `examples/market.py` uses both reserves and prices.
 
 ## Known limits

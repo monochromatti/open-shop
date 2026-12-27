@@ -37,7 +37,8 @@ guide and design in [docs/python-api.md](docs/python-api.md). Read
   `nix develop`.
 - When formal statements change, build the Lean project with `lake build --wfail`
   and run `lake env lean CheckAxioms.lean`. State proof assumptions and limits.
-- Update the user guide for API changes and the paper for mathematical changes.
+- Update the user guide (`docs/guide.md`, `docs/watercourse.md`) for API changes
+  and the paper for mathematical changes.
 - Benchmark realistic mixed pressure-tunnel and delayed-river watercourses.
   Use seven-day horizons first, fourteen days for scaling, and shorter cases
   to isolate numerical costs. Report time to first verified schedule, actual
