@@ -2472,9 +2472,9 @@ $ m(Delta_0) <= (Delta_0) / Delta m(Delta), $
 and no more than $m(Delta)$ if the radius did not limit the step. A solve stops
 when this bound falls to a requested share of income. It bounds the gain of the
 local model, not of the nonlinear problem. During the search over commitments,
-a plan is first solved to the accuracy required of the time steps. If finer
-steps then show a smaller error, a second solve goes to that error. Below it,
-two plans cannot be told apart. The best plan found is last solved to the
+a plan is solved to the accuracy required of the time steps, and its first
+verified schedule gives its value. In the time left after the search, the best
+plan found is solved to the
 first-order conditions. A repair can cost income, so we repeat it and the solve
 while that raises income.
 
