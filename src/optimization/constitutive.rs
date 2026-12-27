@@ -843,7 +843,9 @@ impl Nlp {
     fn position_gates(&self, x: &mut [f64], lower: &[f64], upper: &[f64]) {
         let mut gates = BTreeMap::<usize, (f64, f64, f64)>::new();
         let mut passages = BTreeMap::<usize, (&PreparedPassage, Vec<[f64; 3]>)>::new();
-        for equation in &self.equations {
+        // An inequality compares with the flow at a limit, not with a planned one.
+        let laws = self.equations.iter();
+        for equation in laws.filter(|law| law.bounds.min == law.bounds.max) {
             if let [drive, loss] = equation.terms.as_slice()
                 && let PhysicalFunction::GateDrive(loss_factor) = drive.function
                 && let [(position, _)] = drive.inputs[1].coefficients[..]
