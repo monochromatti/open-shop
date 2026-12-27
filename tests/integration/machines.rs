@@ -1,10 +1,10 @@
 use openshop::*;
-use std::collections::BTreeMap;
 
 fn pumped_case() -> ScheduleCase {
     let reservoirs = vec![
         Reservoir {
-            operation: Default::default(),
+            inflow: Default::default(),
+            history: Default::default(),
             name: "Upper".into(),
             storage: Bounds::new(1e6, 20e6),
             initial_storage: 5e6,
@@ -17,7 +17,8 @@ fn pumped_case() -> ScheduleCase {
             water_value: 0.018,
         },
         Reservoir {
-            operation: Default::default(),
+            inflow: Default::default(),
+            history: Default::default(),
             name: "Lower".into(),
             storage: Bounds::new(1e6, 20e6),
             initial_storage: 15e6,
@@ -38,7 +39,7 @@ fn pumped_case() -> ScheduleCase {
         Bounds::new(200., 300.),
         Efficiency::constant(0.91),
     );
-    turbine.operation.startup_cost = 10.;
+    turbine.switching.startup_cost = 10.0.into();
     let mut pump = Unit::new(
         "Pump",
         "Pumping",
@@ -48,35 +49,30 @@ fn pumped_case() -> ScheduleCase {
         Efficiency::constant(0.88),
     );
     pump.mode = UnitMode::Pump;
-    pump.motor_efficiency = 0.96;
-    pump.operation.startup_cost = 10.;
+    pump.electrical_efficiency = 0.96.into();
+    pump.switching.startup_cost = 10.0.into();
     ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: Default::default(),
-        system: HydroSystem {
-            reservoirs,
-            plants: vec![
-                Plant::new("Generating", "Upper", "Lower"),
-                Plant::new("Pumping", "Lower", "Upper"),
-            ],
-            units: vec![turbine, pump],
-            commitment_exclusions: vec![CommitmentExclusion {
-                name: "Reversible".into(),
-                groups: vec![vec!["Turbine".into()], vec!["Pump".into()]],
-            }],
-            ..Default::default()
-        },
-        grid: vec![0., 1., 2., 3., 4.],
-        prices: vec![10., 15., 110., 120.],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::from([
-            ("Turbine".into(), vec![false, false, true, true]),
-            ("Pump".into(), vec![true, true, false, false]),
-        ]),
+        limits: vec![
+            crate::held("Turbine", true).equal(Series::steps(vec![0., 2.], vec![0., 1.])),
+            crate::held("Pump", true).equal(Series::steps(vec![0., 2.], vec![1., 0.])),
+        ],
+        ..ScheduleCase::new(
+            HydroSystem {
+                reservoirs,
+                plants: vec![
+                    Plant::new("Generating", "Upper", "Lower"),
+                    Plant::new("Pumping", "Lower", "Upper"),
+                ],
+                units: vec![turbine, pump],
+                commitment_exclusions: vec![CommitmentExclusion {
+                    name: "Reversible".into(),
+                    groups: vec![vec!["Turbine".into()], vec!["Pump".into()]],
+                }],
+                ..Default::default()
+            },
+            vec![0., 1., 2., 3., 4.],
+            vec![10., 15., 110., 120.],
+        )
     }
 }
 #[test]
@@ -109,12 +105,12 @@ fn pumped_cycle_conserves_water_and_pays_for_electrical_input() {
         if t < 2 {
             let p = 0.00981 * 20. * head / (0.88 * 0.96);
             assert!((result.unit_power[1][t] - p).abs() < 1e-7);
-            value -= case.prices[t] * p;
+            value -= case.prices.at(case.grid[t]).unwrap() * p;
             consumed += p;
         } else {
             let p = 0.00981 * 20. * head * 0.91;
             assert!((result.unit_power[0][t] - p).abs() < 1e-7);
-            value += case.prices[t] * p;
+            value += case.prices.at(case.grid[t]).unwrap() * p;
             produced += p;
         }
     }
@@ -126,7 +122,7 @@ fn pumped_cycle_conserves_water_and_pays_for_electrical_input() {
 #[test]
 fn commitment_search_can_choose_pumping_then_generation() {
     let mut case = pumped_case();
-    case.commitment.clear();
+    crate::free_units(&mut case);
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve(&SolveOptions {
@@ -158,13 +154,14 @@ fn fixed_speed_pump_flow_follows_storage_and_shared_tailwater() {
         slope: 1e-6,
         curvature: 0.,
     };
-    case.system.plants[0].tailwater_curve =
-        Some(TableCurve::new(vec![0., 20.], vec![0., 1.]).unwrap());
+    case.system.plants[0].outlet = Some(Passage::new(vec![Element::measured_loss(
+        TableCurve::new(vec![0., 20.], vec![0., 1.]).unwrap(),
+    )]));
     let pump = &mut case.system.units[0];
     pump.flow = Bounds::new(9., 11.);
     pump.power = Bounds::new(1., 20.);
     pump.head = Bounds::new(90., 110.);
-    pump.motor_efficiency = 0.95;
+    pump.electrical_efficiency = 0.95.into();
     pump.pump_characteristic = Some(
         PumpCharacteristic::new(
             vec![90., 100., 110.],
@@ -175,8 +172,9 @@ fn fixed_speed_pump_flow_follows_storage_and_shared_tailwater() {
         .unwrap(),
     );
     case.grid = vec![0., 0.5, 1.25, 2.];
-    case.prices = vec![-50., 20., -50.];
-    case.commitment = BTreeMap::from([("Pump".into(), vec![true, false, true])]);
+    case.prices = Series::on_grid(&case.grid, vec![-50., 20., -50.]);
+    crate::free_units(&mut case);
+    crate::prescribe(&mut case, "Pump", vec![true, false, true]);
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve(&SolveOptions::default())
@@ -211,12 +209,21 @@ fn plant_caps_apply_to_parallel_units_and_share_the_outlet_level() {
     case.system.plants.remove(1);
     case.system.commitment_exclusions.clear();
     case.grid = vec![0., 1.];
-    case.prices = vec![100.];
-    case.commitment.clear();
-    case.system.plants[0].flow_max = Some(25.);
-    case.system.plants[0].power_max = Some(55.);
-    case.system.plants[0].tailwater_curve =
-        Some(TableCurve::new(vec![0., 40.], vec![0., 4.]).unwrap());
+    case.prices = Series::on_grid(&case.grid, vec![100.]);
+    crate::free_units(&mut case);
+    let station = case.system.plants[0].name.clone();
+    crate::set_limits(
+        &mut case,
+        vec![
+            Limit::new("Station flow", Quantity::flow(&station)).max(25.),
+            Limit::new("Station power", Quantity::power(&station))
+                .always()
+                .max(55.),
+        ],
+    );
+    case.system.plants[0].outlet = Some(Passage::new(vec![Element::measured_loss(
+        TableCurve::new(vec![0., 40.], vec![0., 4.]).unwrap(),
+    )]));
     let unit = &mut case.system.units[0];
     unit.flow = Bounds::new(5., 20.);
     unit.power = Bounds::new(1., 60.);
@@ -243,15 +250,20 @@ fn plant_caps_apply_to_parallel_units_and_share_the_outlet_level() {
     assert!(result.plant_power[0][0] < initial_power);
     assert!(result.plant_flow[0][0] <= 25. + 1e-6);
     assert!((result.unit_head[0][0] - result.unit_head[1][0]).abs() < 1e-8);
+    // A limit on the mean permits more power at the start of the interval.
+    case.limits[1].window = None;
+    let mean = SchedulingProblem::new(&case)
+        .unwrap()
+        .solve(&SolveOptions::default())
+        .unwrap();
+    assert!(mean.validation.feasible, "{:?}", mean.validation);
+    assert!((mean.plant_power[0][0] - 55.).abs() < 1e-4);
+    assert!(mean.objective > result.objective);
 }
 #[test]
 fn invalid_modes_and_conflicting_prescribed_commitments_are_rejected() {
     let mut case = pumped_case();
-    case.commitment.insert("Turbine".into(), vec![true; 4]);
-    assert!(SchedulingProblem::new(&case).is_err());
-    let mut case = pumped_case();
-    case.system.units[1].generator_efficiency_curve =
-        Some(TableCurve::new(vec![0., 65.], vec![0.9, 0.95]).unwrap());
+    crate::prescribe(&mut case, "Turbine", vec![true; 4]);
     assert!(SchedulingProblem::new(&case).is_err());
 }
 
@@ -266,17 +278,12 @@ fn minimum_power_case(table: TableCurve) -> ScheduleCase {
         Bounds::new(50., 150.),
         Efficiency::constant(0.9),
     );
-    unit.generator_efficiency_curve = Some(table);
-    ScheduleCase {
-        terminal_values: vec![],
-        soft_constraints: vec![],
-        reserve_groups: vec![],
-        flow_requirements: vec![],
-        transport_substeps: 1,
-        operations: Default::default(),
-        system: HydroSystem {
+    unit.electrical_efficiency = table.into();
+    ScheduleCase::new(
+        HydroSystem {
             reservoirs: vec![Reservoir {
-                operation: Default::default(),
+                inflow: Default::default(),
+                history: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
@@ -290,17 +297,15 @@ fn minimum_power_case(table: TableCurve) -> ScheduleCase {
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![unit],
             ..Default::default()
         },
-        grid: vec![0., 1., 2.],
-        prices: vec![1., 100.],
-        inflows: BTreeMap::new(),
-        commitment: BTreeMap::new(),
-    }
+        vec![0., 1., 2.],
+        vec![1., 100.],
+    )
 }
 
 #[test]
@@ -376,8 +381,7 @@ fn motor_curve_case(motor: TableCurve) -> ScheduleCase {
     pump.flow = Bounds::new(9., 11.);
     pump.power = Bounds::new(1., 20.);
     pump.head = Bounds::new(90., 110.);
-    pump.motor_efficiency = 1.;
-    pump.generator_efficiency_curve = Some(motor);
+    pump.electrical_efficiency = motor.into();
     pump.pump_characteristic = Some(
         PumpCharacteristic::new(
             vec![90., 100., 110.],
@@ -388,8 +392,9 @@ fn motor_curve_case(motor: TableCurve) -> ScheduleCase {
         .unwrap(),
     );
     case.grid = vec![0., 0.5, 1.25, 2.];
-    case.prices = vec![-50., 20., -50.];
-    case.commitment = BTreeMap::from([("Pump".into(), vec![true, false, true])]);
+    case.prices = Series::on_grid(&case.grid, vec![-50., 20., -50.]);
+    crate::free_units(&mut case);
+    crate::prescribe(&mut case, "Pump", vec![true, false, true]);
     case
 }
 
@@ -449,7 +454,7 @@ fn a_pump_motor_table_sets_electrical_input_without_changing_the_water() {
     let case = motor_curve_case(TableCurve::new(vec![1., 20.], vec![0.9, 0.96]).unwrap());
     let change: f64 = (0..3)
         .map(|t| {
-            -case.prices[t]
+            -case.prices.at(case.grid[t]).unwrap()
                 * (case.grid[t + 1] - case.grid[t])
                 * (schedules[1].unit_power[0][t] - schedules[0].unit_power[0][t])
         })
@@ -462,10 +467,9 @@ fn pump_motor_tables_are_validated_and_work_with_generation_exclusion() {
     // P η(P) falls near full input: a + 2bP < 0 at 20 MW.
     let falling = TableCurve::new(vec![1., 20.], vec![0.9, 0.01]).unwrap();
     assert!(SchedulingProblem::new(&motor_curve_case(falling)).is_err());
-    // A table and a constant motor efficiency are ambiguous together.
     let table = TableCurve::new(vec![1., 20.], vec![0.9, 0.96]).unwrap();
     let mut case = motor_curve_case(table.clone());
-    case.system.units[0].motor_efficiency = 0.95;
+    case.system.units[0].electrical_efficiency = 1.05.into();
     assert!(SchedulingProblem::new(&case).is_err());
     // A table starting above p_min leaves part of the on-state range uncovered.
     let short = TableCurve::new(vec![2., 20.], vec![0.9, 0.96]).unwrap();
@@ -476,10 +480,10 @@ fn pump_motor_tables_are_validated_and_work_with_generation_exclusion() {
 
     // Reversible pumped storage with a motor table on the pump.
     let mut case = pumped_case();
-    case.commitment.clear();
-    case.system.units[1].motor_efficiency = 1.;
-    case.system.units[1].generator_efficiency_curve =
-        Some(TableCurve::new(vec![50., 65.], vec![0.95, 0.97]).unwrap());
+    crate::free_units(&mut case);
+    case.system.units[1].electrical_efficiency = TableCurve::new(vec![50., 65.], vec![0.95, 0.97])
+        .unwrap()
+        .into();
     let s = SchedulingProblem::new(&case)
         .unwrap()
         .solve(&SolveOptions {
@@ -494,4 +498,35 @@ fn pump_motor_tables_are_validated_and_work_with_generation_exclusion() {
         assert!(!(s.commitment[0][t] && s.commitment[1][t]));
         assert!((s.storage[0][t] + s.storage[1][t] - 20e6).abs() < 1e-4);
     }
+}
+
+#[test]
+fn a_constant_electrical_efficiency_equals_a_flat_curve_in_both_modes() {
+    let solve = |case: &ScheduleCase| {
+        let s = SchedulingProblem::new(case)
+            .unwrap()
+            .solve(&SolveOptions {
+                time_limit: 4.,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(s.validation.feasible, "{:?}", s.validation);
+        s
+    };
+    let flat = |a, b| TableCurve::new(vec![a, b], vec![0.93; 2]).unwrap();
+    let mut constant = minimum_power_case(flat(5., 10.));
+    let curve = solve(&constant);
+    constant.system.units[0].electrical_efficiency = 0.93.into();
+    let schedule = solve(&constant);
+    assert!((schedule.objective - curve.objective).abs() < 1e-3);
+    for (t, &q) in schedule.unit_flow[0].iter().enumerate() {
+        let power = 0.93 * 0.9 * 0.00981 * q * 100.;
+        assert!((schedule.unit_power[0][t] - power).abs() < 1e-6);
+    }
+
+    let mut constant = motor_curve_case(flat(1., 20.));
+    let curve = solve(&constant);
+    constant.system.units[0].electrical_efficiency = 0.93.into();
+    let schedule = solve(&constant);
+    assert!((schedule.objective - curve.objective).abs() < 1e-3);
 }

@@ -17,10 +17,11 @@ MEAN_PRICE = 60.0
 
 
 def prices(hours):
-    return [
+    values = [
         MEAN_PRICE + 45 * math.sin((t - 8) * math.pi / 12) + 12 * math.sin(t * math.pi / 6)
         for t in range(hours)
     ]
+    return {"times": list(range(hours)), "values": values}
 
 
 def water_value(*heads, efficiency=0.9):
@@ -28,11 +29,11 @@ def water_value(*heads, efficiency=0.9):
     return round(MEAN_PRICE * 9.81 * efficiency * sum(heads) / 3600 / 1000, 5)
 
 
-def lake(name, low, high, bottom, top, start, value):
+def lake(name, low, high, bottom, top, start, value, inflow=0.0):
     """A lake whose level rises linearly from `bottom` to `top`."""
     return {
         "name": name, "storage": {"min": low, "max": high}, "initial_storage": start,
-        "water_value": value,
+        "water_value": value, "inflow": inflow,
         "level": {"kind": "polynomial", "reference_volume": low, "elevation": bottom,
                   "slope": (top - bottom) / (high - low), "curvature": 0.0},
     }
@@ -48,25 +49,36 @@ def unit(name, plant, flow, head, startup, peak=0.92):
         # Loses 0.1 of efficiency between best flow and minimum flow.
         "efficiency": {"kind": "quadratic", "peak": peak, "best_flow": best,
                        "flow_curvature": 0.1 / (best - 0.4 * flow) ** 2},
-        "operation": {"startup_cost": startup, "initial_on": False},
+        "switching": {"startup_cost": startup},
+        "history": {"on": {"times": [-1.0, 0.0], "values": [0]}},
     }
 
 
-def tunnel(name, source, target, capacity, loss_factor, **fields):
+def tunnel(name, source, target, capacity, loss_factor, **gate):
+    """A tunnel full of water, with an adjustable gate if `gate` describes one."""
+    passage = [{"kind": "loss", "factor": loss_factor, "movable": bool(gate)}]
+    fields = {"gate": gate} if gate else {}
     return {"name": name, "source": source, "target": target, "capacity": capacity,
-            "loss_factor": loss_factor, "opening": 1.0, **fields}
+            "passage": passage, **fields}
 
 
 def spillway(name, source, target, crest, width):
-    """A broad-crested overflow with coefficient 1.7 per metre of width."""
-    return {"name": name, "source": source, "target": target, "capacity": 200.0,
-            "law": {"kind": "weir", "coefficient": 1.7 * width, "crest": crest,
-                    "allow_dry": True}}
+    """A broad crest, and the river into which water falls over it."""
+    section = {"width": {"x": [0.0, 1.0], "y": [width, width]}, "open_top": True}
+    return (
+        {"name": f"{name} crest", "source": source, "target": name, "capacity": 200.0,
+         "passage": [{"kind": "opening", "floor": crest, "section": section}]},
+        {"name": name, "source": f"Below {name} crest", "target": target, "capacity": 200.0},
+    )
 
 
-def case(hours, inflows, **system):
+def least_level(junction, level):
+    return {"name": f"{junction} level", "quantity": {"level": junction}, "min": level}
+
+
+def case(hours, limits=(), **system):
     return {"system": system, "grid": list(range(hours + 1)), "prices": prices(hours),
-            "inflows": {name: [rate] * hours for name, rate in inflows.items()}}
+            "limits": list(limits)}
 
 
 def cascade(hours, distributed=False):
@@ -74,7 +86,9 @@ def cascade(hours, distributed=False):
     data = json.loads((DATA / "cascade.json").read_text())
     data["grid"] = list(range(hours + 1))
     data["prices"] = prices(hours)
-    data["inflows"] = {"Upper A": [9] * hours, "Upper B": [6] * hours}
+    inflows = {"Upper A": 9.0, "Upper B": 6.0}
+    for reservoir in data["system"]["reservoirs"]:
+        reservoir["inflow"] = inflows.get(reservoir["name"], 0.0)
     if distributed:
         for river in data["system"]["rivers"]:
             if "transport" not in river:
@@ -104,6 +118,7 @@ def small_forebay(hours, distributed=False):
     forebay.update(storage={"min": 0.0, "max": 1000.0}, initial_storage=500.0)
     del forebay["water_value"]
     forebay["level"]["slope"] = 0.01
+    system["tunnels"] = [t for t in system["tunnels"] if t["target"] != "Forebay spillway"]
     system["rivers"] = [r for r in system["rivers"] if r["name"] != "Forebay spillway"]
     for river in system["rivers"]:
         river["water_value"] = 0.002 if river["target"] == "Forebay" else 0.0
@@ -114,9 +129,9 @@ def joined_lakes(hours):
     """Two lakes joined by an open tunnel; the plant draws from the drier one."""
     value = water_value(200)
     return case(
-        hours, {"West": 3.0, "East": 14.0},
-        reservoirs=[lake("West", 0.0, 4e6, 290.0, 300.0, 2.5e6, value),
-                    lake("East", 0.0, 8e6, 290.0, 300.0, 5e6, value)],
+        hours,
+        reservoirs=[lake("West", 0.0, 4e6, 290.0, 300.0, 2.5e6, value, inflow=3.0),
+                    lake("East", 0.0, 8e6, 290.0, 300.0, 5e6, value, inflow=14.0)],
         boundaries=[{"name": "Fjord", "head": 95.0}],
         tunnels=[tunnel("Link", "East", "West", 60.0, 0.004)],
         plants=[{"name": "Station", "source": "West", "target": "Fjord"}],
@@ -128,10 +143,10 @@ def joined_lakes(hours):
 def shared_tunnel(hours):
     """One lake, one headrace tunnel and four units that share its friction."""
     return case(
-        hours, {"Lake": 22.0},
-        reservoirs=[lake("Lake", 0.0, 12e6, 480.0, 500.0, 8e6, water_value(280))],
-        junctions=[{"name": "Surge chamber", "head": {"min": 440.0, "max": 500.0}}],
+        hours,
+        reservoirs=[lake("Lake", 0.0, 12e6, 480.0, 500.0, 8e6, water_value(280), inflow=22.0)],
         boundaries=[{"name": "Fjord", "head": 205.0}],
+        limits=[least_level("Surge chamber", 440.0)],
         # 16 m of friction at the full 80 m³/s.
         tunnels=[tunnel("Headrace", "Lake", "Surge chamber", 80.0, 0.0025)],
         plants=[{"name": "Station", "source": "Surge chamber", "target": "Fjord"}],
@@ -148,14 +163,19 @@ def river_lakes(hours):
     def reach(name, source, target, delay, release, value):
         return {"name": name, "source": source, "target": target, "capacity": 60.0,
                 "transport": {"kind": "fixed", "delay": delay}, "water_value": value,
-                "history_grid": [-4.0, 0.0], "history_release": [release]}
+                "history": {"times": [-4.0, 0.0], "values": [release]}}
 
     middle, low = water_value(100, 60), water_value(60)
+    # Crests lie below the highest level, so floods can leave.
+    crests, floods = zip(
+        spillway("Middle spillway", "Middle", "Bottom", 251.0, 20.0),
+        spillway("Bottom spillway", "Bottom", "Sea", 101.0, 20.0),
+    )
     return case(
-        hours, {"Top": 10.0, "Middle": 4.0, "Bottom": 3.0},
-        reservoirs=[lake("Top", 0.0, 8e6, 440.0, 455.0, 5e6, water_value(140, 100, 60)),
-                    lake("Middle", 0.0, 2e6, 245.0, 252.0, 1.2e6, middle),
-                    lake("Bottom", 0.0, 1e6, 98.0, 102.0, 0.6e6, low)],
+        hours,
+        reservoirs=[lake("Top", 0.0, 8e6, 440.0, 455.0, 5e6, water_value(140, 100, 60), inflow=10.0),
+                    lake("Middle", 0.0, 2e6, 245.0, 252.0, 1.2e6, middle, inflow=4.0),
+                    lake("Bottom", 0.0, 1e6, 98.0, 102.0, 0.6e6, low, inflow=3.0)],
         boundaries=[{"name": "Top tail", "head": 305.0}, {"name": "Middle tail", "head": 150.0},
                     {"name": "Sea", "head": 40.0}],
         plants=[{"name": "P1", "source": "Top", "target": "Top tail", "discharge_river": "Upper river"},
@@ -164,23 +184,21 @@ def river_lakes(hours):
         units=[unit("U1", "P1", 25.0, 140.0, 120.0), unit("U2", "P2", 32.0, 100.0, 110.0),
                unit("U3a", "P3", 20.0, 60.0, 60.0), unit("U3b", "P3", 20.0, 60.0, 60.0)],
         rivers=[reach("Upper river", "Outfall 1", "Middle", 0.75, 10.0, middle),
-                reach("Lower river", "Outfall 2", "Bottom", 1.5, 14.0, low),
-                # Crests lie below the highest level, so floods can leave.
-                spillway("Middle spillway", "Middle", "Bottom", 251.0, 20.0),
-                spillway("Bottom spillway", "Bottom", "Sea", 101.0, 20.0)],
+                reach("Lower river", "Outfall 2", "Bottom", 1.5, 14.0, low), *floods],
+        tunnels=list(crests),
     )
 
 
 def adjustable_gates(hours):
     """Two lakes at different levels feed one plant through adjustable gates."""
-    gate = {"continuous_opening": {"min": 0.1, "max": 1.0}, "gate_positions": [0.0]}
+    gate = {"openings": [0.0, {"min": 0.1, "max": 1.0}]}
     value = water_value(215)
     return case(
-        hours, {"High": 12.0, "Low": 9.0},
-        reservoirs=[lake("High", 0.0, 6e6, 340.0, 355.0, 4e6, value),
-                    lake("Low", 0.0, 5e6, 332.0, 344.0, 3e6, value)],
-        junctions=[{"name": "Fork", "head": {"min": 300.0, "max": 355.0}}],
+        hours,
+        reservoirs=[lake("High", 0.0, 6e6, 340.0, 355.0, 4e6, value, inflow=12.0),
+                    lake("Low", 0.0, 5e6, 332.0, 344.0, 3e6, value, inflow=9.0)],
         boundaries=[{"name": "Fjord", "head": 125.0}],
+        limits=[least_level("Fork", 300.0)],
         tunnels=[tunnel("High gate", "High", "Fork", 50.0, 0.008, **gate),
                  tunnel("Low gate", "Low", "Fork", 50.0, 0.005, **gate)],
         plants=[{"name": "Station", "source": "Fork", "target": "Fjord"}],

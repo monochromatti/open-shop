@@ -77,7 +77,8 @@ impl State {
         } else if !self.dispatcher.found() {
             f64::NEG_INFINITY
         } else {
-            best + self.gap * best.abs()
+            // Slightly inside the gap, which is computed again in other units.
+            best + (1. - PHYSICAL) * self.gap * best.abs()
         }
     }
 

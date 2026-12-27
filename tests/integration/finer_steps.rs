@@ -14,13 +14,12 @@ fn joined_lakes(start: f64, tunnel_capacity: f64, intake_min: f64) -> ScheduleCa
     serde_json::from_value(json!({
         "system": {
             "reservoirs": [lake("Upper", 4e5, 3e5, 100., 2e-5), lake("Lower", 2e5, start, 98., 4e-5)],
-            "junctions": [{"name": "Intake", "head": {"min": intake_min, "max": 120.}}],
             "boundaries": [{"name": "Sea", "head": 0.}],
             "tunnels": [
                 {"name": "Link", "source": "Upper", "target": "Lower", "capacity": tunnel_capacity,
-                 "loss_factor": 0.02, "opening": 1.},
+                 "passage": [{"kind": "loss", "factor": 0.02}]},
                 {"name": "Headrace", "source": "Lower", "target": "Intake", "capacity": 60.,
-                 "loss_factor": 0.002, "opening": 1.}],
+                 "passage": [{"kind": "loss", "factor": 0.002}]}],
             "plants": [{"name": "Plant", "source": "Intake", "target": "Sea"}],
             "units": [{"name": "Unit", "plant": "Plant", "flow": {"min": 2., "max": 40.},
                        "power": {"min": 0., "max": 60.}, "head": {"min": 10., "max": 130.},
@@ -28,7 +27,8 @@ fn joined_lakes(start: f64, tunnel_capacity: f64, intake_min: f64) -> ScheduleCa
                                       "flow_curvature": 1e-4}}]
         },
         "grid": [0., 1., 2., 3., 4.],
-        "prices": [80., 60., 40., 30.]
+        "prices": {"times": [0., 1., 2., 3.], "values": [80., 60., 40., 30.]},
+        "limits": [{"name": "Intake head", "quantity": {"level": "Intake"}, "min": intake_min}]
     }))
     .unwrap()
 }

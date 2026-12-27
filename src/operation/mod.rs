@@ -2,126 +2,112 @@
 
 pub(crate) mod data;
 pub(crate) mod equations;
-pub(crate) mod flow_requirements;
 pub(crate) mod gate_interlocks;
+pub(crate) mod history;
 pub(crate) mod level_windows;
+pub(crate) mod limit_equations;
+pub(crate) mod limits;
 pub(crate) mod points;
-pub(crate) mod soft_constraints;
+pub(crate) mod series;
 
 use crate::Error;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+/// How a unit, a plant or a river changes between running and standing still.
+/// A plant runs while any of its units runs, and a river while it carries at
+/// least its smallest flow.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct RampRates {
-    /// Rate increase per hour; None leaves that direction unrestricted.
-    pub up: Option<f64>,
-    pub down: Option<f64>,
+pub struct Switching {
+    /// Least time from a start to the next stop, hours.
+    pub minimum_up_time: f64,
+    /// Least time from a stop to the next start, hours.
+    pub minimum_down_time: f64,
+    /// Cost of each start and each stop, in the currency of the case.
+    pub startup_cost: crate::Series,
+    pub shutdown_cost: crate::Series,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct UnitOperation {
-    pub initial_on: bool,
-    /// Time already spent in the initial state, hours.
-    pub initial_duration: f64,
-    pub minimum_up_time: f64,
-    pub minimum_down_time: f64,
-    pub startup_cost: f64,
-    pub shutdown_cost: f64,
-    /// Previous interval-average discharge, m³/s. An initially off unit has zero flow.
-    pub initial_flow: Option<f64>,
-    /// Previous interval-average generation, MW. An initially off unit has zero power.
-    pub initial_power: Option<f64>,
-    /// Duration of the preceding observation interval, hours.
-    pub initial_interval_hours: f64,
-    /// Restrictions on changes between interval-average discharges, (m³/s)/hour.
-    pub flow_ramp: RampRates,
-    /// MW/hour, with minimum-power startup/shutdown allowances.
-    pub power_ramp: RampRates,
-}
-impl Default for UnitOperation {
-    fn default() -> Self {
-        Self {
-            initial_on: false,
-            initial_duration: 0.,
-            minimum_up_time: 0.,
-            minimum_down_time: 0.,
-            startup_cost: 0.,
-            shutdown_cost: 0.,
-            initial_flow: None,
-            initial_power: None,
-            initial_interval_hours: 1.,
-            flow_ramp: RampRates::default(),
-            power_ramp: RampRates::default(),
-        }
+impl Switching {
+    pub(crate) fn is_free(&self) -> bool {
+        let costs = self.startup_cost.values().iter();
+        self.minimum_up_time == 0.
+            && self.minimum_down_time == 0.
+            && costs.chain(self.shutdown_cost.values()).all(|c| *c == 0.)
     }
 }
 
-/// Aggregate operating history and restrictions. Initial on/off state follows
-/// the member units; explicit output history overrides their aggregate.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PlantOperation {
-    pub minimum_up_time: f64,
-    pub minimum_down_time: f64,
-    pub initial_duration: Option<f64>,
-    pub initial_flow: Option<f64>,
-    pub initial_power: Option<f64>,
-    pub initial_interval_hours: f64,
-    pub flow_ramp: RampRates,
-    pub power_ramp: RampRates,
+/// The states xₜ ∈ {0, 1} of one object over the operating intervals:
+///
+/// ```text
+///   xₜ − xₜ₋₁ = yₜ − zₜ         start yₜ and stop zₜ, never both
+///   cost = Σₜ (aₜ yₜ + bₜ zₜ)
+/// ```
+///
+/// and linear inequalities on x that hold each state for its least time.
+#[derive(Clone)]
+pub(crate) struct States {
+    pub initial: history::InitialState,
+    pub least_times: Vec<CommitmentInequality>,
+    pub startup_cost: Vec<f64>,
+    pub shutdown_cost: Vec<f64>,
 }
-impl Default for PlantOperation {
-    fn default() -> Self {
-        Self {
-            minimum_up_time: 0.,
-            minimum_down_time: 0.,
-            initial_duration: None,
-            initial_flow: None,
-            initial_power: None,
-            initial_interval_hours: 1.,
-            flow_ramp: Default::default(),
-            power_ramp: Default::default(),
-        }
-    }
-}
-impl PlantOperation {
-    pub(crate) fn resolve(
-        &self,
-        members: &[&crate::Unit],
+
+impl States {
+    pub fn new(
         name: &str,
-    ) -> Result<UnitOperation, Error> {
-        let initial_on = members.iter().any(|g| g.operation.initial_on);
-        let duration = self.initial_duration.unwrap_or_else(|| {
-            let ages = members
-                .iter()
-                .filter(|g| g.operation.initial_on == initial_on)
-                .map(|g| g.operation.initial_duration);
-            if initial_on {
-                ages.fold(0., f64::max)
-            } else {
-                ages.fold(f64::INFINITY, f64::min)
-            }
-        });
-        let operation = UnitOperation {
-            initial_on,
-            initial_duration: duration,
-            minimum_up_time: self.minimum_up_time,
-            minimum_down_time: self.minimum_down_time,
-            initial_flow: self.initial_flow,
-            initial_power: self.initial_power,
-            initial_interval_hours: self.initial_interval_hours,
-            flow_ramp: self.flow_ramp.clone(),
-            power_ramp: self.power_ramp.clone(),
-            ..Default::default()
-        };
-        operation.validate(name)?;
-        Ok(operation)
+        switching: &Switching,
+        initial: history::InitialState,
+        grid: &[f64],
+    ) -> Result<Self, Error> {
+        let (up, down) = (switching.minimum_up_time, switching.minimum_down_time);
+        if ![up, down].iter().all(|v| v.is_finite() && *v >= 0.) {
+            return Err(Error::Input(format!(
+                "{name}: least operating times must be finite and nonnegative"
+            )));
+        }
+        let cost = |series: &crate::Series| series.intervals(name, grid, |v| v >= 0.);
+        Ok(Self {
+            initial,
+            least_times: commitment_inequalities(initial, up, down, grid),
+            startup_cost: cost(&switching.startup_cost)?,
+            shutdown_cost: cost(&switching.shutdown_cost)?,
+        })
+    }
+
+    /// Whether the object starts, and whether it stops, at the beginning of
+    /// interval `t`.
+    pub fn transitions(&self, on: &[bool], t: usize) -> (bool, bool) {
+        let previous = if t == 0 { self.initial.on } else { on[t - 1] };
+        (on[t] && !previous, previous && !on[t])
+    }
+
+    /// Costs of all starts and of all stops.
+    pub fn costs(&self, on: &[bool]) -> [f64; 2] {
+        let mut costs = [0.; 2];
+        for t in 0..on.len() {
+            let (start, stop) = self.transitions(on, t);
+            costs[0] += if start { self.startup_cost[t] } else { 0. };
+            costs[1] += if stop { self.shutdown_cost[t] } else { 0. };
+        }
+        costs
+    }
+
+    /// Whether any change of state costs something.
+    pub fn priced(&self) -> bool {
+        let costs = self.startup_cost.iter().chain(&self.shutdown_cost);
+        costs.into_iter().any(|c| *c > 0.)
+    }
+
+    /// Greatest violation of the least times, 0 if they are kept.
+    pub fn residual(&self, on: &[bool]) -> f64 {
+        let rows = self.least_times.iter();
+        rows.map(|row| row.residual(on)).fold(0., f64::max)
     }
 }
 
 /// Sum of the indexed on/off states times their coefficients must be >= rhs.
+#[derive(Clone)]
 pub(crate) struct CommitmentInequality {
     pub coefficients: Vec<(usize, f64)>,
     pub rhs: f64,
@@ -136,91 +122,55 @@ impl CommitmentInequality {
                 .sum::<f64>()
     }
 }
-impl UnitOperation {
-    pub(crate) fn validate(&self, name: &str) -> Result<(), Error> {
-        if ![
-            self.initial_duration,
-            self.minimum_up_time,
-            self.minimum_down_time,
-            self.startup_cost,
-            self.shutdown_cost,
-        ]
-        .iter()
-        .all(|v| v.is_finite() && *v >= 0.)
-            || !self.initial_interval_hours.is_finite()
-            || self.initial_interval_hours <= 0.
-            || !self
-                .initial_flow
-                .iter()
-                .chain(self.initial_power.iter())
-                .chain(self.power_ramp.up.iter())
-                .chain(self.power_ramp.down.iter())
-                .chain(self.flow_ramp.up.iter())
-                .chain(self.flow_ramp.down.iter())
-                .all(|v| v.is_finite() && *v >= 0.)
-            || (!self.initial_on
-                && (self.initial_flow.is_some_and(|q| q != 0.)
-                    || self.initial_power.is_some_and(|p| p != 0.)))
-        {
-            return Err(Error::Input(format!(
-                "{name}: invalid unit operating restrictions or initial state"
-            )));
+/// Inequalities on the on/off states that hold a state for its minimum time,
+/// including the time still to run from before the start.
+fn commitment_inequalities(
+    initial: history::InitialState,
+    minimum_up_time: f64,
+    minimum_down_time: f64,
+    grid: &[f64],
+) -> Vec<CommitmentInequality> {
+    let nt = grid.len() - 1;
+    let mut rows = Vec::new();
+    let minimum = if initial.on {
+        minimum_up_time
+    } else {
+        minimum_down_time
+    };
+    for t in 0..nt {
+        if grid[t] - grid[0] + initial.hours < minimum {
+            rows.push(CommitmentInequality {
+                coefficients: vec![(t, if initial.on { 1. } else { -1. })],
+                rhs: if initial.on { 1. } else { 0. },
+            });
         }
-        Ok(())
-    }
-    pub(crate) fn commitment_inequalities(&self, grid: &[f64]) -> Vec<CommitmentInequality> {
-        let nt = grid.len() - 1;
-        let mut rows = Vec::new();
-        let minimum = if self.initial_on {
-            self.minimum_up_time
-        } else {
-            self.minimum_down_time
-        };
-        for t in 0..nt {
-            if grid[t] - grid[0] + self.initial_duration < minimum {
-                rows.push(CommitmentInequality {
-                    coefficients: vec![(t, if self.initial_on { 1. } else { -1. })],
-                    rhs: if self.initial_on { 1. } else { 0. },
-                });
+        for k in t + 1..nt {
+            if grid[k] - grid[t] >= minimum_up_time.max(minimum_down_time) {
+                break;
             }
-            for k in t + 1..nt {
-                if grid[k] - grid[t] >= self.minimum_up_time.max(self.minimum_down_time) {
-                    break;
-                }
-                if grid[k] - grid[t] < self.minimum_up_time {
-                    let mut coefficients = vec![(k, 1.), (t, -1.)];
-                    let rhs = if t == 0 {
-                        if self.initial_on { -1. } else { 0. }
-                    } else {
-                        coefficients.push((t - 1, 1.));
-                        0.
-                    };
-                    rows.push(CommitmentInequality { coefficients, rhs });
-                }
-                if grid[k] - grid[t] < self.minimum_down_time {
-                    let mut coefficients = vec![(k, -1.), (t, 1.)];
-                    let rhs = if t == 0 {
-                        if self.initial_on { 0. } else { -1. }
-                    } else {
-                        coefficients.push((t - 1, -1.));
-                        -1.
-                    };
-                    rows.push(CommitmentInequality { coefficients, rhs });
-                }
+            if grid[k] - grid[t] < minimum_up_time {
+                let mut coefficients = vec![(k, 1.), (t, -1.)];
+                let rhs = if t == 0 {
+                    if initial.on { -1. } else { 0. }
+                } else {
+                    coefficients.push((t - 1, 1.));
+                    0.
+                };
+                rows.push(CommitmentInequality { coefficients, rhs });
+            }
+            if grid[k] - grid[t] < minimum_down_time {
+                let mut coefficients = vec![(k, -1.), (t, 1.)];
+                let rhs = if t == 0 {
+                    if initial.on { 0. } else { -1. }
+                } else {
+                    coefficients.push((t - 1, -1.));
+                    -1.
+                };
+                rows.push(CommitmentInequality { coefficients, rhs });
             }
         }
-        rows
     }
-    pub(crate) fn previous_power(&self) -> Option<f64> {
-        self.initial_power
-    }
-    pub(crate) fn previous_flow(&self) -> Option<f64> {
-        self.initial_flow
-    }
-    pub(crate) fn transitions(&self, on: &[bool], t: usize) -> (bool, bool) {
-        let previous = if t == 0 { self.initial_on } else { on[t - 1] };
-        (on[t] && !previous, previous && !on[t])
-    }
+    rows
 }
 
 #[cfg(test)]
@@ -231,14 +181,12 @@ mod tests {
         let grid = [0., 0.25, 0.75, 1.5, 2.5, 4., 5.];
         for initial_on in [false, true] {
             for initial_duration in [0., 0.5, 3.] {
-                let op = UnitOperation {
-                    initial_on,
-                    initial_duration,
-                    minimum_up_time: 1.5,
-                    minimum_down_time: 1.,
-                    ..Default::default()
+                let (up, down) = (1.5, 1.);
+                let initial = history::InitialState {
+                    on: initial_on,
+                    hours: initial_duration,
                 };
-                let rows = op.commitment_inequalities(&grid);
+                let rows = commitment_inequalities(initial, up, down, &grid);
                 for bits in 0..64 {
                     let on: Vec<_> = (0..6).map(|t| bits & (1 << t) != 0).collect();
                     let mut state = initial_on;
@@ -246,11 +194,7 @@ mod tests {
                     let mut physically_allowed = true;
                     for t in 0..6 {
                         if state != on[t] {
-                            let required = if state {
-                                op.minimum_up_time
-                            } else {
-                                op.minimum_down_time
-                            };
+                            let required = if state { up } else { down };
                             physically_allowed &= grid[t] - changed >= required;
                             state = on[t];
                             changed = grid[t];

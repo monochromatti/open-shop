@@ -25,9 +25,13 @@ fn volume(rates: &[f64], grid: &[f64]) -> f64 {
 /// inventory plus its releases equals its arrivals plus final inventory.
 fn check_water(case: &ScheduleCase, s: &Schedule) -> Result<(), String> {
     let sys = &case.system;
+    let rates = |q: &Series| -> Vec<f64> {
+        let hours = &case.grid[..case.grid.len() - 1];
+        hours.iter().map(|&t| q.at(t).unwrap()).collect()
+    };
     for (r, reservoir) in sys.reservoirs.iter().enumerate() {
         let name = &reservoir.name;
-        let mut expected = case.inflows.get(name).map_or(0., |q| volume(q, &case.grid));
+        let mut expected = volume(&rates(&reservoir.inflow), &case.grid);
         for (g, unit) in sys.units.iter().enumerate() {
             let plant = sys.plants.iter().find(|p| p.name == unit.plant).unwrap();
             let moved = volume(&s.unit_flow[g], s.time.unit_flow(g));
@@ -79,9 +83,8 @@ fn recompute_objective(case: &ScheduleCase, s: &Schedule) -> f64 {
         let grid = s.time.unit_power(g);
         for (k, p) in s.unit_power[g].iter().enumerate() {
             let middle = (grid[k] + grid[k + 1]) / 2.;
-            let t = case.grid.partition_point(|&v| v <= middle) - 1;
             let sign = if unit.mode == UnitMode::Pump { -1. } else { 1. };
-            value += sign * case.prices[t] * p * (grid[k + 1] - grid[k]);
+            value += sign * case.prices.at(middle).unwrap() * p * (grid[k + 1] - grid[k]);
         }
     }
     for (r, reservoir) in sys.reservoirs.iter().enumerate() {
@@ -100,7 +103,6 @@ fn fixtures_solve_to_verified_schedules_with_independent_water_and_value() {
         if name == "pump_gate_network" {
             // The full day only lengthens the unit commitment search.
             case.grid.truncate(13);
-            case.prices.truncate(12);
         }
         let mut problem = SchedulingProblem::new(&case).unwrap();
         let s = problem
@@ -141,7 +143,7 @@ fn a_transfer_changes_stored_value_by_the_difference_of_water_values() {
                 reserve_capacity: None,
                 commitment: vec![vec![q > 0.; 24], vec![false; 24]],
                 unit_flow: vec![vec![q; 24], vec![0.; 24]],
-                river_opening: vec![],
+                river_withdrawal: vec![],
                 tunnel_opening: vec![],
             })
             .unwrap();
@@ -167,7 +169,7 @@ fn a_delayed_release_splits_into_arrivals_and_transit_inventory() {
             reserve_capacity: None,
             commitment: vec![vec![false; 24]],
             unit_flow: vec![vec![0.; 24]],
-            river_opening: vec![vec![0.4; 24]],
+            river_withdrawal: vec![vec![10.; 24]],
             tunnel_opening: vec![],
         })
         .unwrap();

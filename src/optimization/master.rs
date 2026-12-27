@@ -78,6 +78,22 @@ pub(crate) struct Generation<'m> {
 }
 
 impl<'m> Master<'m> {
+    /// Stored volume at each operating boundary, m³.
+    pub(crate) fn vertex_volumes(&self, problem: &PreparedProblem<'_>) -> Vec<Vec<Expr<'m>>> {
+        let reservoirs = &problem.case().system.reservoirs;
+        reservoirs
+            .iter()
+            .enumerate()
+            .map(|(r, reservoir)| {
+                let width = reservoir.storage.max - reservoir.storage.min;
+                let vertices = problem.mesh.vertices.iter();
+                vertices
+                    .map(|&t| (self.storage[[r, t]] * width + reservoir.storage.min).into())
+                    .collect()
+            })
+            .collect()
+    }
+
     pub(crate) fn inventory_value(
         &self,
         problem: &PreparedProblem<'_>,
@@ -108,7 +124,7 @@ impl<'m> Master<'m> {
         let nr = system.reservoirs.len();
         let nu = system.units.len();
         let nt = problem.mesh.dt.len();
-        let nc = problem.case().prices.len();
+        let nc = problem.case().intervals();
         variable!(model, 0. <= storage[r in 0..nr,t in 0..=nt] <= 1.);
         variable!(model, flow[g in 0..nu,t in 0..nt] >= 0.);
         variable!(model, power[g in 0..nu,t in 0..nt] >= 0.);
@@ -162,7 +178,7 @@ impl<'m> Master<'m> {
             &problem.data.operating,
             &problem.mesh,
         );
-        let nc = case.prices.len();
+        let nc = case.intervals();
         let nt = mesh.dt.len();
         let mut value = zero;
         let mut energy = zero;
@@ -180,20 +196,20 @@ impl<'m> Master<'m> {
             for j in 0..nc {
                 let state = on[[g, j]];
                 let previous = if j == 0 {
-                    zero + f64::from(unit.operation.initial_on)
+                    zero + f64::from(operating.unit_states[g].initial.on)
                 } else {
                     on[[g, j - 1]].into()
                 };
                 let started = start[[g, j]];
                 let stopped = commitment::transition(model, state, previous, started);
                 let limits = &operating.units[g][j];
-                let fixed = fixed_unit_commitment
-                    .map(|u| u[g][j])
-                    .or_else(|| case.commitment.get(&unit.name).map(|u| u[j]));
+                let fixed = fixed_unit_commitment.map(|u| u[g][j]).or(limits.forced);
                 if let Some(fixed) = fixed {
                     model.fix(state, f64::from(fixed))?;
                 }
-                value = value - started * limits.startup_cost - stopped * limits.shutdown_cost;
+                let states = &operating.unit_states[g];
+                value =
+                    value - started * states.startup_cost[j] - stopped * states.shutdown_cost[j];
                 starts.push(started.into());
                 stops.push(stopped);
             }
@@ -229,7 +245,7 @@ impl<'m> Master<'m> {
                 unit_flow.push((q * flow_scale).into());
                 unit_power.push((p * power_scale).into());
                 energy = energy
-                    + p * (power_scale * unit.mode.power_sign() * case.prices[j] * mesh.dt[t]);
+                    + p * (power_scale * unit.mode.power_sign() * operating.prices[j] * mesh.dt[t]);
             }
             all_power.push(unit_power);
             all_flow.push(unit_flow);
@@ -256,6 +272,25 @@ impl<'m> Master<'m> {
                     .collect()
             })
             .collect();
+        // A plant starts with its first unit and stops with its last one.
+        let priced: Vec<_> = (0..system.plants.len())
+            .filter(|&p| operating.plant_states[p].priced())
+            .collect();
+        variable!(model, 0. <= plant_start[k in 0..priced.len(),j in 0..nc] <= 1.);
+        for (k, &p) in priced.iter().enumerate() {
+            let states = &operating.plant_states[p];
+            for j in 0..nc {
+                let previous = if j == 0 {
+                    zero + f64::from(states.initial.on)
+                } else {
+                    plant_on[[p, j - 1]].into()
+                };
+                let started = plant_start[[k, j]];
+                let stopped = commitment::transition(model, plant_on[[p, j]], previous, started);
+                value =
+                    value - started * states.startup_cost[j] - stopped * states.shutdown_cost[j];
+            }
+        }
         let reserve = if problem.data.reserves.groups.is_empty() {
             None
         } else {
@@ -306,7 +341,6 @@ impl<'m> Master<'m> {
             ..
         } = self;
         let (zero, flow_scale) = (self.zero, self.flow_scale);
-        let system = &problem.case().system;
         let (topology, operating, mesh, routing) = (
             &problem.data.topology,
             &problem.data.operating,
@@ -319,34 +353,11 @@ impl<'m> Master<'m> {
             for t in 0..nt {
                 let j = mesh.interval[t];
                 let interval = &intervals[j];
-                let capacity = Bounds::new(
-                    if topology.tunnel_outfalls[e].is_some() {
-                        0.
-                    } else {
-                        -interval.capacity
-                    },
-                    interval.capacity,
+                let (source, target) = (
+                    problem.node_head_bounds(a, j),
+                    problem.node_head_bounds(b, j),
                 );
-                let source = problem.node_head_bounds(a, j);
-                let target = problem.node_head_bounds(b, j);
-                let bounds = interval
-                    .positions
-                    .iter()
-                    .map(|gate| {
-                        if gate.opening == 0. {
-                            Bounds::new(0., 0.)
-                        } else {
-                            gate.discharge_bounds(
-                                &problem.case().system.tunnels[e],
-                                source,
-                                target,
-                                capacity,
-                            )
-                        }
-                    })
-                    .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |a, b| {
-                        Bounds::new(a.min.min(b.min), a.max.max(b.max))
-                    });
+                let bounds = problem.tunnel_flows(e, j, source, target, interval.flows());
                 model.set_bounds(
                     tunnel[[e, t]],
                     bounds.min / flow_scale,
@@ -357,22 +368,14 @@ impl<'m> Master<'m> {
             }
         }
         for (e, &r) in routing.outlets.iter().enumerate() {
-            let law = &system.rivers[r].law;
             for (t, &j) in mesh.interval.iter().enumerate() {
-                let capacity = operating.river_capacity[r][j];
-                let bounds = if matches!(law, crate::RiverLaw::Controlled) {
-                    // Only the controllable portion is withdrawn from storage.
-                    let net = capacity - operating.river_inflow[r][j];
-                    let gate = operating.river_gate[r][j];
-                    // A single gate command is held across hydraulic steps.
-                    let first = mesh.cells[j].start;
-                    if t != first {
-                        constraint!(model, withdrawal[[e, t]] == withdrawal[[e, first]]);
-                    }
-                    Bounds::new(net * gate.min, net * gate.max)
-                } else {
-                    Bounds::new(if law.is_delta() { -capacity } else { 0. }, capacity)
-                };
+                // Only the controllable portion is withdrawn from storage.
+                // A single command is held across hydraulic steps.
+                let first = mesh.cells[j].start;
+                if t != first {
+                    constraint!(model, withdrawal[[e, t]] == withdrawal[[e, first]]);
+                }
+                let bounds = Bounds::new(0., operating.greatest_withdrawal(r, j));
                 model.set_bounds(
                     withdrawal[[e, t]],
                     bounds.min / flow_scale,
@@ -537,7 +540,7 @@ impl<'m> Master<'m> {
             &problem.routing,
         );
         let nr = system.reservoirs.len();
-        let nc = case.prices.len();
+        let nc = case.intervals();
         let nt = mesh.dt.len();
         let storage_domains = StorageDomains::new(problem, column_bounds, volumes)?;
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
@@ -551,18 +554,8 @@ impl<'m> Master<'m> {
                 )?;
             }
             model.fix(storage[[r, 0]], (reservoir.initial_storage - base) / range)?;
-            for (j, vertices) in mesh.vertices.windows(2).enumerate() {
-                let change = storage[[r, vertices[1]]] - storage[[r, vertices[0]]];
-                let limit = operating.reservoirs[r].volume_change[j];
-                if let Some(up) = limit.up {
-                    constraint!(model, change <= up / range);
-                }
-                if let Some(down) = limit.down {
-                    constraint!(model, -change <= down / range);
-                }
-            }
         }
-        for node in 0..nr + system.junctions.len() {
+        for node in 0..nr + topology.junctions.len() {
             for t in 0..nt {
                 let mut net = zero;
                 for &(g, sign) in &topology.incidence[node] {
@@ -602,7 +595,6 @@ impl<'m> Master<'m> {
             }
         }
         for (r, release) in routing.releases.iter().enumerate() {
-            let signed = system.rivers[r].law.is_delta();
             for (t, rate) in release.rates.iter().enumerate() {
                 let interval = case
                     .grid
@@ -613,15 +605,12 @@ impl<'m> Master<'m> {
                 // upstream releases. Omit only rows implied by their domains.
                 let capacity = operating.river_capacity[r][interval];
                 let domain = rate.bounds(column_bounds);
-                if domain.max <= capacity && (!signed || domain.min >= -capacity) {
+                if domain.max <= capacity {
                     continue;
                 }
                 let limit = capacity / flow_scale;
                 let rate = linear_expression(rate, columns, zero) / flow_scale;
                 constraint!(model, rate <= limit);
-                if signed {
-                    constraint!(model, rate >= -limit);
-                }
             }
         }
         Ok(storage_domains)

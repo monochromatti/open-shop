@@ -5,6 +5,7 @@ fn lake() -> ScheduleCase {
     ScheduleCase::new(
         HydroSystem {
             reservoirs: vec![Reservoir {
+                inflow: Default::default(),
                 name: "Lake".into(),
                 storage: Bounds::new(0., 1e6),
                 initial_storage: 5e5,
@@ -15,11 +16,11 @@ fn lake() -> ScheduleCase {
                     slope: 0.,
                     curvature: 0.,
                 },
-                operation: Default::default(),
+                history: Default::default(),
             }],
             boundaries: vec![Boundary {
                 name: "Sea".into(),
-                head: 0.,
+                head: 0.0.into(),
             }],
             plants: vec![Plant::new("Plant", "Lake", "Sea")],
             units: vec![Unit::new(
@@ -43,7 +44,7 @@ fn controls(flow: f64) -> Controls {
         head_guess: None,
         commitment: vec![vec![true]],
         unit_flow: vec![vec![flow]],
-        river_opening: vec![],
+        river_withdrawal: vec![],
         tunnel_opening: vec![],
     }
 }
@@ -98,11 +99,11 @@ fn dispatch_and_bound_agree_at_terminal_cut_switch() {
 fn interpolate_independent_envelopes_with_last_week_inflows() {
     let mut case = lake();
     case.grid = vec![0., 20., 104., 188.];
-    case.prices = vec![901., 25., 75.];
-    case.inflows.insert("Lake".into(), vec![0., 0.5, 0.5]);
+    case.prices = Series::on_grid(&case.grid, vec![901., 25., 75.]);
     let mut lower = case.system.reservoirs[0].clone();
     lower.name = "Lower".into();
     case.system.reservoirs.push(lower);
+    crate::set_inflow(&mut case, "Lake", vec![0., 0.5, 0.5]);
     case.terminal_values=serde_json::from_value(json!([{"name":"joint","slices":[
         {"price":40.,"cuts":[
             {"rhs":9000.,"storage":{"Lake":{"value_per_mm3":0.},"Lower":{"value_per_mm3":0.}}},
@@ -158,14 +159,14 @@ fn a_delayed_release_uses_the_initial_cut_and_short_week_scaling() {
         }))
         .unwrap(),
     );
-    case.inflows.insert("Lake".into(), vec![1.]);
+    crate::set_inflow(&mut case, "Lake", vec![1.]);
     case.terminal_values=serde_json::from_value(json!([{"name":"valley","transit_to":{"reach":"Lake"},"slices":[{"cuts":[
       {"rhs":0.,"storage":{"Lake":{"reference_mm3":0.501,"value_per_mm3":20000.}},"inflow_per_mm3":{"Lake":1000.}},
       {"rhs":0.,"storage":{"Lake":{"reference_mm3":0.501,"value_per_mm3":5000.}},"inflow_per_mm3":{"Lake":1000.}}
     ]}]}])).unwrap();
     let mut c = controls(0.);
     c.commitment[0][0] = false;
-    c.river_opening = vec![vec![1.]];
+    c.river_withdrawal = vec![vec![5.]];
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.reconstruct(&c).unwrap();
     let parts = problem.objective_components(&schedule).unwrap();
@@ -190,8 +191,8 @@ fn a_single_cut_matches_scalar_valuation_at_both_price_extremes() {
         {"price":80.,"cuts":[{"rhs":900.,"storage":{"Lake":{"value_per_mm3":10000.}}}]}
     ]}]))
     .unwrap();
-    for price in [0., 10., 80., 100.] {
-        case.prices[0] = price;
+    for price in [0_f64, 10., 80., 100.] {
+        case.prices = price.into();
         let s = SchedulingProblem::new(&case)
             .unwrap()
             .reconstruct(&controls(7.))

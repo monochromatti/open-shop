@@ -40,7 +40,7 @@ impl Plan {
         for row in controls
             .unit_flow
             .iter_mut()
-            .chain(&mut controls.river_opening)
+            .chain(&mut controls.river_withdrawal)
             .chain(&mut controls.tunnel_opening)
         {
             row.drain(..edge);
@@ -82,10 +82,7 @@ fn same_control_axes(a: &ScheduleCase, b: &ScheduleCase) -> bool {
             .iter()
             .map(|v| &v.name)
             .eq(y.reservoirs.iter().map(|v| &v.name))
-        && x.junctions
-            .iter()
-            .map(|v| &v.name)
-            .eq(y.junctions.iter().map(|v| &v.name))
+        && x.junctions() == y.junctions()
         && x.boundaries
             .iter()
             .map(|v| &v.name)

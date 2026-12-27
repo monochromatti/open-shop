@@ -133,6 +133,148 @@ impl PumpCharacteristic {
     }
 }
 
+/// Efficiency η(P) of the electrical machine at its electrical power P in MW,
+/// the output of a generator or the input of a motor:
+///
+/// ```text
+///   generator   P = η(P) · shaft power
+///   motor       shaft power = η(P) · P
+/// ```
+///
+/// A curve must cover the power range of the running unit, where shaft power
+/// must increase with P. JSON states a constant as a plain number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ElectricalEfficiency {
+    Constant(f64),
+    Curve(TableCurve),
+}
+impl Default for ElectricalEfficiency {
+    fn default() -> Self {
+        Self::Constant(1.)
+    }
+}
+impl From<f64> for ElectricalEfficiency {
+    fn from(value: f64) -> Self {
+        Self::Constant(value)
+    }
+}
+impl From<TableCurve> for ElectricalEfficiency {
+    fn from(curve: TableCurve) -> Self {
+        Self::Curve(curve)
+    }
+}
+
+impl ElectricalEfficiency {
+    pub(crate) fn at<D: DualNum<Primitive = f64> + Copy>(&self, power: D) -> D {
+        match self {
+            Self::Constant(value) => D::from(*value),
+            Self::Curve(curve) => table_value(curve, power),
+        }
+    }
+
+    /// Shaft power of a generator at the end `power` of its range.
+    pub(crate) fn generator_shaft(&self, power: f64) -> f64 {
+        power / self.at(power)
+    }
+
+    /// Least and greatest value while the unit runs.
+    pub(crate) fn range(&self, on: Bounds) -> Bounds {
+        match self {
+            Self::Constant(value) => Bounds::new(*value, *value),
+            Self::Curve(curve) => curve
+                .coordinates()
+                .iter()
+                .copied()
+                .filter(|p| on.min < *p && *p < on.max)
+                .chain([on.min, on.max])
+                .map(|p| self.at(p))
+                .fold(Bounds::new(f64::INFINITY, 0.), |range, value| {
+                    Bounds::new(range.min.min(value), range.max.max(value))
+                }),
+        }
+    }
+
+    /// Electrical input `P` (MW) of a pump motor that delivers shaft power `S`:
+    /// the root of `P η(P) = S`. On a segment `η = a + b P` this is a quadratic.
+    pub(crate) fn motor_input(&self, on: Bounds, shaft: f64) -> Result<f64, Error> {
+        let c = match self {
+            Self::Constant(value) => return Ok(shaft / value),
+            Self::Curve(curve) => curve,
+        };
+        if shaft == 0. {
+            return Ok(0.);
+        }
+        let (x, y) = (c.coordinates(), c.values());
+        let i = on_state_segment(x, on, |k| x[k] * y[k] >= shaft);
+        let b = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+        let a = y[i] - b * x[i];
+        let discriminant = a * a + 4. * b * shaft;
+        if !shaft.is_finite() || discriminant < 0. {
+            return Err(Error::Input(
+                "motor efficiency extension has no real input power".into(),
+            ));
+        }
+        // Stable root of b P² + a P − S = 0 with P η(P) increasing (a + 2bP > 0).
+        let p = 2. * shaft / (a + discriminant.sqrt());
+        if !p.is_finite() || p <= 0. {
+            return Err(Error::Input(
+                "motor efficiency extension has no positive input power".into(),
+            ));
+        }
+        Ok(p)
+    }
+
+    /// Output `P` (MW) of a generator that receives shaft power `S`: the root of
+    /// `P = S η(P)`. On a segment `η = a + b P` this is `P = a S / (1 − b S)`.
+    pub(crate) fn generator_output(&self, on: Bounds, shaft: f64) -> Result<f64, Error> {
+        let c = match self {
+            Self::Constant(value) => return Ok(shaft * value),
+            Self::Curve(curve) => curve,
+        };
+        if shaft == 0. {
+            return Ok(0.);
+        }
+        let x = c.coordinates();
+        let y = c.values();
+        let i = on_state_segment(x, on, |k| x[k] / y[k] >= shaft);
+        let slope = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+        let intercept = y[i] - slope * x[i];
+        let denominator = 1. - shaft * slope;
+        if !shaft.is_finite() || denominator <= 0. {
+            return Err(Error::Input(
+                "generator efficiency extension has no finite positive root".into(),
+            ));
+        }
+        Ok(shaft * intercept / denominator)
+    }
+
+    fn validate(&self, mode: UnitMode, on: Bounds) -> bool {
+        let physical = |e: f64| e > 0. && e <= 1.;
+        let curve = match self {
+            Self::Constant(value) => return physical(*value),
+            Self::Curve(curve) => curve,
+        };
+        let (x, y) = (curve.coordinates(), curve.values());
+        x[0] <= on.min
+            && on.max <= *x.last().unwrap()
+            && on_state(x, on).all(|i| {
+                // On η = a + b P, the shaft power of a generator P / (a + b P)
+                // increases exactly when a > 0. That of a motor, P (a + b P),
+                // has the linear derivative a + 2 b P, so the ends suffice.
+                let b = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+                let a = y[i] - x[i] * b;
+                let (lo, hi) = (x[i].max(on.min), x[i + 1].min(on.max));
+                physical(y[i])
+                    && physical(y[i + 1])
+                    && match mode {
+                        UnitMode::Generate => a > 0.,
+                        UnitMode::Pump => [lo, hi].iter().all(|p| a + 2. * b * p > 0.),
+                    }
+            })
+    }
+}
+
 pub(crate) fn table_value<D: DualNum<Primitive = f64> + Copy>(c: &TableCurve, x: D) -> D {
     let coordinates = c.coordinates();
     let values = c.values();
@@ -142,6 +284,41 @@ pub(crate) fn table_value<D: DualNum<Primitive = f64> + Copy>(c: &TableCurve, x:
         .min(coordinates.len() - 2);
     (x - coordinates[i]) * ((values[i + 1] - values[i]) / (coordinates[i + 1] - coordinates[i]))
         + values[i]
+}
+
+/// How far a unit that does or does not run lies outside its limits on
+/// discharge `q`, power `p` and efficiency at the net head `h`, relative to
+/// the scale of each. Its head range is left to the caller.
+pub(crate) fn machine_excess(
+    u: &Unit,
+    limits: &crate::operation::data::OutputInterval,
+    on: bool,
+    q: f64,
+    p: f64,
+    h: f64,
+) -> f64 {
+    let (flow_scale, power_scale) = (u.flow.max.max(1.), u.power.max.max(1.));
+    let still = Bounds::new(0., 0.);
+    if !on {
+        return still
+            .excess(q, flow_scale)
+            .max(still.excess(p, power_scale));
+    }
+    let admitted = match (&u.pump_characteristic, &u.efficiency) {
+        (Some(pump), _) => (q - pump.trial_discharge(h)).abs() / flow_scale,
+        (None, Efficiency::Table(table)) => {
+            let [least, most] = [false, true].map(|upper| table.envelope_data(h, upper).value);
+            Bounds::new(least, most).excess(q, flow_scale)
+        }
+        _ => 0.,
+    };
+    let efficiency = Bounds::new(u.minimum_efficiency, 1.);
+    (limits.flow.excess(q, flow_scale))
+        .max(limits.power.excess(p, power_scale))
+        .max(admitted)
+        // Water does no work against a negative head.
+        .max((-q * h).max(0.) / (flow_scale * crate::numerics::accuracy::HEAD))
+        .max(efficiency.excess(hydraulic_efficiency(u, q, h), 1.))
 }
 
 pub(crate) fn hydraulic_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, h: D) -> D {
@@ -179,10 +356,11 @@ impl crate::PreparedProblem<'_> {
                 curve.trial_level(storage.min),
                 curve.trial_level(storage.max),
             )
-        } else if node < s.reservoirs.len() + s.junctions.len() {
-            s.junctions[node - s.reservoirs.len()].head
+        } else if node < s.reservoirs.len() + self.data.topology.junctions.len() {
+            self.data.operating.junctions[node - s.reservoirs.len()][interval]
         } else {
-            let head = s.boundaries[node - s.reservoirs.len() - s.junctions.len()].head;
+            let boundary = node - s.reservoirs.len() - self.data.topology.junctions.len();
+            let head = self.data.operating.boundaries[boundary][interval];
             Bounds::new(head, head)
         }
     }
@@ -220,47 +398,36 @@ impl crate::PreparedProblem<'_> {
         let s = &self.case().system;
         let unit = &s.units[g];
         let p = self.data.topology.unit_plants[g];
-        let plant = &s.plants[p];
-        let floor = plant.outlet_head_floor.unwrap_or(f64::NEG_INFINITY);
-        let outlet = Bounds::new(outlet.min.max(floor), outlet.max.max(floor));
-        let tailwater =
-            self.data.topology.tailwater[p]
-                .as_ref()
-                .map_or(Bounds::new(0., 0.), |curve| {
-                    let mut max_flow: f64 = self.data.topology.plant_units[p]
-                        .iter()
-                        .map(|&j| self.data.operating.units[j][interval].flow.max)
-                        .sum();
-                    // Generating discharges are held over the operating interval.
-                    // Fixed-speed pumps can exceed the interval-average plant flow.
-                    if unit.mode == UnitMode::Generate {
-                        max_flow = max_flow.min(self.data.operating.plants[p][interval].flow.max);
-                    }
-                    curve.range(0., max_flow)
-                });
+        let mut max_flow: f64 = self.data.topology.plant_units[p]
+            .iter()
+            .map(|&j| self.data.operating.units[j][interval].flow.max)
+            .sum();
+        // Generating discharges are held over the operating interval.
+        // Fixed-speed pumps can exceed the interval-average plant flow.
+        if unit.mode == UnitMode::Generate {
+            max_flow = max_flow.min(self.data.operating.plants[p][interval].flow.max);
+        }
+        let topology = &self.data.topology;
+        let outlet = topology.outlet_levels(p, Bounds::new(0., max_flow), outlet);
         net_head_bounds(
             unit,
             source,
             outlet,
-            tailwater,
             self.data.operating.units[g][interval].flow,
         )
     }
 }
 
-/// Net head over the elevation, tailwater and discharge boxes of an operating
-/// interval. The outlet box already includes any minimum outlet level.
+/// Net head over the elevation and discharge boxes of an operating interval.
+/// The outlet box holds the level behind the machines.
 pub(crate) fn net_head_bounds(
     unit: &Unit,
     source: Bounds,
     outlet: Bounds,
-    tailwater: Bounds,
     discharge: Bounds,
 ) -> Bounds {
-    let low =
-        source.min - outlet.max - tailwater.max - unit.loss_factor * discharge.max * discharge.max;
-    let high =
-        source.max - outlet.min - tailwater.min - unit.loss_factor * discharge.min * discharge.min;
+    let low = source.min - outlet.max - unit.loss_factor * discharge.max * discharge.max;
+    let high = source.max - outlet.min - unit.loss_factor * discharge.min * discharge.min;
     let (low, high) = match unit.mode {
         UnitMode::Generate => (low, high),
         UnitMode::Pump => (-high, -low),
@@ -317,26 +484,16 @@ pub(crate) fn power_per_discharge_bounds(u: &Unit, flow: Bounds, head: Bounds) -
     } else {
         1.
     };
+    let electrical = u.electrical_efficiency.range(u.power);
     match u.mode {
-        UnitMode::Generate => {
-            let (electrical_min, electrical_max) =
-                u.generator_efficiency_curve
-                    .as_ref()
-                    .map_or((1., 1.), |curve| {
-                        curve
-                            .values()
-                            .iter()
-                            .fold((1_f64, 0_f64), |(lo, hi), &v| (lo.min(v), hi.max(v)))
-                    });
-            Bounds::new(
-                hydraulic_min * efficiency_min * electrical_min,
-                hydraulic_max * efficiency_max * electrical_max,
-            )
-        }
+        UnitMode::Generate => Bounds::new(
+            hydraulic_min * efficiency_min * electrical.min,
+            hydraulic_max * efficiency_max * electrical.max,
+        ),
         UnitMode::Pump => Bounds::new(
-            hydraulic_min / (efficiency_max * motor_efficiency_range(u).max),
+            hydraulic_min / (efficiency_max * electrical.max),
             if efficiency_min > 0. {
-                hydraulic_max / (efficiency_min * motor_efficiency_range(u).min)
+                hydraulic_max / (efficiency_min * electrical.min)
             } else {
                 f64::INFINITY
             },
@@ -355,71 +512,9 @@ pub(crate) fn power_balance<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, 
     let hydraulic = q * h * 0.00981;
     let eta = hydraulic_efficiency(u, q, h);
     match u.mode {
-        UnitMode::Pump => hydraulic - p * eta * motor_efficiency(u, p),
-        UnitMode::Generate => hydraulic * eta * generator_efficiency(u, p) - p,
+        UnitMode::Pump => hydraulic - p * eta * u.electrical_efficiency.at(p),
+        UnitMode::Generate => hydraulic * eta * u.electrical_efficiency.at(p) - p,
     }
-}
-
-pub(crate) fn generator_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit, p: D) -> D {
-    u.generator_efficiency_curve
-        .as_ref()
-        .map_or(D::from(1.), |c| table_value(c, p))
-}
-
-/// Pump motor efficiency at electrical input `p` (MW): the tabulated
-/// `generator_efficiency_curve` when given, else the constant `motor_efficiency`.
-pub(crate) fn motor_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit, p: D) -> D {
-    u.generator_efficiency_curve
-        .as_ref()
-        .map_or(D::from(u.motor_efficiency), |c| table_value(c, p))
-}
-
-/// Smallest and largest pump motor efficiency over the on-state input range.
-pub(crate) fn motor_efficiency_range(u: &Unit) -> Bounds {
-    u.generator_efficiency_curve.as_ref().map_or(
-        Bounds::new(u.motor_efficiency, u.motor_efficiency),
-        |c| {
-            let x = c.coordinates();
-            let values = x
-                .iter()
-                .zip(c.values())
-                .filter(|(p, _)| u.power.min < **p && **p < u.power.max)
-                .map(|(_, e)| *e)
-                .chain([u.power.min, u.power.max].map(|p| c.extended_value(p)));
-            values.fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |b, e| {
-                Bounds::new(b.min.min(e), b.max.max(e))
-            })
-        },
-    )
-}
-
-/// Electrical input `P` (MW) of a pump motor that delivers shaft power `S`:
-/// the root of `P η(P) = S`. On a segment `η = a + b P` this is a quadratic.
-pub(crate) fn motor_input(u: &Unit, shaft: f64) -> Result<f64, Error> {
-    let Some(c) = &u.generator_efficiency_curve else {
-        return Ok(shaft / u.motor_efficiency);
-    };
-    if shaft == 0. {
-        return Ok(0.);
-    }
-    let (x, y) = (c.coordinates(), c.values());
-    let i = on_state_segment(x, u.power, |k| x[k] * y[k] >= shaft);
-    let b = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-    let a = y[i] - b * x[i];
-    let discriminant = a * a + 4. * b * shaft;
-    if !shaft.is_finite() || discriminant < 0. {
-        return Err(Error::Input(
-            "motor efficiency extension has no real input power".into(),
-        ));
-    }
-    // Stable root of b P² + a P − S = 0 with P η(P) increasing (a + 2bP > 0).
-    let p = 2. * shaft / (a + discriminant.sqrt());
-    if !p.is_finite() || p <= 0. {
-        return Err(Error::Input(
-            "motor efficiency extension has no positive input power".into(),
-        ));
-    }
-    Ok(p)
 }
 
 /// The table segment that holds the inversion: the first on-state segment
@@ -435,28 +530,6 @@ fn on_state_segment(x: &[f64], on: crate::Bounds, reaches: impl Fn(usize) -> boo
     (first..=last).find(|&i| reaches(i + 1)).unwrap_or(last)
 }
 
-pub(crate) fn electrical_power(
-    c: &TableCurve,
-    on: crate::Bounds,
-    shaft: f64,
-) -> Result<f64, Error> {
-    if shaft == 0. {
-        return Ok(0.);
-    }
-    let x = c.coordinates();
-    let y = c.values();
-    let i = on_state_segment(x, on, |k| x[k] / y[k] >= shaft);
-    let slope = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-    let intercept = y[i] - slope * x[i];
-    let denominator = 1. - shaft * slope;
-    if !shaft.is_finite() || denominator <= 0. {
-        return Err(Error::Input(
-            "generator efficiency extension has no finite positive root".into(),
-        ));
-    }
-    Ok(shaft * intercept / denominator)
-}
-
 /// Table segments that overlap the on-state power range.
 fn on_state(x: &[f64], on: crate::Bounds) -> impl Iterator<Item = usize> + '_ {
     (0..x.len() - 1).filter(move |&i| x[i + 1] > on.min && x[i] < on.max)
@@ -464,42 +537,16 @@ fn on_state(x: &[f64], on: crate::Bounds) -> impl Iterator<Item = usize> + '_ {
 
 pub(crate) fn validate_unit(u: &Unit) -> Result<(), Error> {
     let invalid = |message: &str| Error::Input(format!("{}: {message}", u.name));
-    if !u.motor_efficiency.is_finite() || !(0. < u.motor_efficiency && u.motor_efficiency <= 1.) {
-        return Err(invalid("motor efficiency must be in (0,1]"));
+    if u.mode == UnitMode::Pump && u.head.min <= 0. {
+        return Err(invalid("pumping needs positive head"));
     }
-    match u.mode {
-        UnitMode::Pump => {
-            if u.head.min <= 0. {
-                return Err(invalid("pumping needs positive head"));
-            }
-            if let Some(c) = &u.generator_efficiency_curve {
-                // Shaft power P η(P) must increase with electrical input:
-                // on η = a + b P its derivative a + 2 b P is linear, so the
-                // ends of each segment within [p_min, p_max] suffice.
-                let (x, y) = (c.coordinates(), c.values());
-                if u.motor_efficiency != 1.
-                    || x[0] > u.power.min
-                    || *x.last().unwrap() < u.power.max
-                    || on_state(x, u.power)
-                        .any(|i| [y[i], y[i + 1]].iter().any(|e| *e <= 0. || *e > 1.))
-                    || (0..x.len() - 1).any(|i| {
-                        let b = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-                        let a = y[i] - b * x[i];
-                        let (lo, hi) = (x[i].max(u.power.min), x[i + 1].min(u.power.max));
-                        lo < hi && [lo, hi].iter().any(|p| a + 2. * b * p <= 0.)
-                    })
-                {
-                    return Err(invalid(
-                        "a pump motor curve replaces motor_efficiency, must cover [p_min,p_max] and give increasing shaft power",
-                    ));
-                }
-            }
-        }
-        UnitMode::Generate => {
-            if u.motor_efficiency != 1. || u.pump_characteristic.is_some() {
-                return Err(invalid("pump parameters cannot apply to a generating unit"));
-            }
-        }
+    if u.mode == UnitMode::Generate && u.pump_characteristic.is_some() {
+        return Err(invalid("a generating unit has no pump characteristic"));
+    }
+    if !u.electrical_efficiency.validate(u.mode, u.power) {
+        return Err(invalid(
+            "electrical efficiency must lie in (0,1], cover [p_min,p_max] and give increasing shaft power",
+        ));
     }
     if let Some(c) = &u.pump_characteristic {
         if matches!(u.efficiency, crate::Efficiency::Table(_)) {
@@ -523,23 +570,6 @@ pub(crate) fn validate_unit(u: &Unit) -> Result<(), Error> {
                     "extended pump characteristic has invalid flow or efficiency",
                 ));
             }
-        }
-    }
-    // The table describes the on state [p_min, p_max]; the off state is exact
-    // zero work and needs no lookup. On a segment with efficiency a + b P, the
-    // shaft power P / (a + b P) increases exactly when the intercept a > 0.
-    if let (UnitMode::Generate, Some(c)) = (u.mode, &u.generator_efficiency_curve) {
-        let (x, y) = (c.coordinates(), c.values());
-        if x[0] > u.power.min
-            || *x.last().unwrap() < u.power.max
-            || on_state(x, u.power).any(|i| {
-                let b = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-                [y[i], y[i + 1]].iter().any(|e| *e <= 0. || *e > 1.) || y[i] - x[i] * b <= 0.
-            })
-        {
-            return Err(invalid(
-                "electrical efficiency must cover [p_min,p_max] and give increasing required shaft power",
-            ));
         }
     }
     Ok(())
@@ -569,11 +599,11 @@ mod tests {
         );
         for mode in [UnitMode::Generate, UnitMode::Pump] {
             unit.mode = mode;
-            unit.motor_efficiency = if mode == UnitMode::Pump { 0.95 } else { 1. };
-            unit.generator_efficiency_curve = if mode == UnitMode::Generate {
-                Some(TableCurve::new(vec![0., 15., 30.], vec![0.85, 0.94, 0.97]).unwrap())
-            } else {
-                None
+            unit.electrical_efficiency = match mode {
+                UnitMode::Pump => 0.95.into(),
+                UnitMode::Generate => TableCurve::new(vec![0., 15., 30.], vec![0.85, 0.94, 0.97])
+                    .unwrap()
+                    .into(),
             };
             for point in [[7.0_f64, 93., 8.], [15., 107., 22.]] {
                 let (value, gradient, h) = hessian(

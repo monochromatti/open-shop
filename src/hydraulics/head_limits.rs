@@ -354,20 +354,16 @@ impl HeadEnvelope {
                         left,
                         right,
                     );
-                    let electrical = |p| {
-                        u.generator_efficiency_curve
-                            .as_ref()
-                            .map_or(1., |c| c.extended_value(p))
-                    };
+                    let shaft = |p| u.electrical_efficiency.generator_shaft(p);
                     (
-                        maximum - self.power.max / electrical(self.power.max),
-                        D::from(self.power.min / electrical(self.power.min)) - minimum,
+                        maximum - shaft(self.power.max),
+                        D::from(shaft(self.power.min)) - minimum,
                         at_max,
                         at_min,
                     )
                 }
                 UnitMode::Pump => {
-                    let shaft = |p: f64| p * super::machine::motor_efficiency(u, p);
+                    let shaft = |p: f64| p * u.electrical_efficiency.at(p);
                     let up = shaft(self.power.max);
                     let down = shaft(self.power.min);
                     let (_, maximum, _, at_max) = cubic_range(

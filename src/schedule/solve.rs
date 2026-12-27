@@ -159,9 +159,9 @@ impl PreparedProblem<'_> {
             Search::Improve(plan, crate::BoundScope::Case)
         });
         let (relaxation, found) = self.search_plans_adaptively(search, options, trace, deadline);
-        match relaxation {
-            Err(e) if !e.failed_attempt() => return Err(e),
-            _ => {}
+        let failure = relaxation.err();
+        if failure.as_ref().is_some_and(|e| !e.failed_attempt()) {
+            return Err(failure.unwrap());
         }
         if let Some(plan) = found
             && best.as_ref().is_none_or(|b| plan.objective > b.objective)
@@ -180,9 +180,10 @@ impl PreparedProblem<'_> {
             trace.record(SearchStep::Dispatch(result.as_ref().ok().map(Trial::of)));
             return result;
         }
-        let result = best
-            .or(reference)
-            .ok_or_else(|| Error::NoSolution("no nonlinear dispatch point found".into()))?;
+        let result = best.or(reference).ok_or_else(|| match failure {
+            Some(error @ Error::Infeasible(_)) => error,
+            _ => Error::NoSolution("no plan passed the hydraulic equations and limits".into()),
+        })?;
         // The search values plans only as accurately as it needs to compare them.
         self.refine_final(result, options, trace, deadline)
     }
@@ -284,30 +285,15 @@ impl PreparedProblem<'_> {
     }
 
     /// Discrete controls when the input fixes every one of them: unit states
-    /// by commitment or forced intervals, single-position gates, and no river
+    /// by limits, single-position gates, and no river
     /// operating states.
     fn prescribed_controls(&self) -> Option<DiscreteControls> {
-        if !self.observations.domains.is_empty() {
+        if !self.limits.rivers.is_empty() {
             return None;
         }
-        let case = self.case();
-        let unit_on = case
-            .system
-            .units
-            .iter()
-            .zip(&self.data.operating.units)
-            .map(|(unit, intervals)| {
-                intervals
-                    .iter()
-                    .enumerate()
-                    .map(|(t, interval)| {
-                        case.commitment
-                            .get(&unit.name)
-                            .map(|on| on[t])
-                            .or(interval.forced)
-                    })
-                    .collect()
-            })
+        let units = self.data.operating.units.iter();
+        let unit_on = units
+            .map(|intervals| intervals.iter().map(|interval| interval.forced).collect())
             .collect::<Option<_>>()?;
         let gate_position = self
             .data

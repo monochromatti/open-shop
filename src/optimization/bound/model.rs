@@ -13,7 +13,7 @@ use super::{
     relative_gap,
     search::{order_equal_units, search},
 };
-use crate::numerics::accuracy::{PHYSICAL, SHARE, budget};
+use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
 use crate::optimization::{commitment, master::Master};
 use crate::{Bounds, Controls, Error, PreparedProblem, deadline::Deadline};
 use oximo::{ScipOptions, prelude::*, solvers::Scip};
@@ -46,6 +46,9 @@ fn solver_options(
         // Presolving after a restart reports a dual bound below the optimum,
         // which the limit below would accept.
         .int_param("presolving/maxrestarts", 0)
+        // Its presolver counts on rows holding within this tolerance. The
+        // reachable volumes can be a narrow part of a column's unit.
+        .real_param("numerics/feastol", LINEAR)
         .heuristics(oximo::ScipSetting::Off)
         .verbose(false);
     // SCIP's relative MIP gap uses its own primal solution. Here
@@ -69,7 +72,7 @@ fn solver_options(
 impl PreparedProblem<'_> {
     /// Currency per unit of the objective in the models here.
     pub(super) fn income_unit(&self) -> f64 {
-        let unit = commitment::income_unit(self.case());
+        let unit = commitment::income_unit(self);
         if unit > 0. { unit } else { 1. }
     }
 
@@ -104,13 +107,8 @@ impl PreparedProblem<'_> {
         let generation = master.commitment(self, &model, fixed.as_deref())?;
         master.routing(self, &model)?;
         let storage = master.water_balance(self, &model, known.as_ref().map(|k| &k.volumes[..]))?;
-        let (zero, flows) = (master.zero, &master.columns);
-        self.observations.constrain(&model, flows, zero);
         let mut value =
-            generation.energy + generation.value + master.inventory_value(self, &model)?
-                - self
-                    .observations
-                    .cost(&model, flows, Some(&master.column_bounds), zero, None)?;
+            generation.energy + generation.value + master.inventory_value(self, &model)?;
 
         // Heads, energy and gate positions.
         let rows = hydraulics::MasterRows::new(self, &master);
@@ -122,8 +120,10 @@ impl PreparedProblem<'_> {
         let energy = network.conserve_energy(self, &model, &master, &mut gates, &heads)?;
         network.force_spill(self, &model);
         let target_levels = network.constrain_target_levels(self, &model, &storage)?;
-        let (economics, river_on) = network.constrain_economics(self, &model, &target_levels)?;
-        value = value - economics;
+        let volumes = master.vertex_volumes(self);
+        let (limit_cost, river_on) =
+            network.constrain_limits(self, &model, &volumes, &target_levels)?;
+        value = value - limit_cost;
         objective!(model, Max, (value - gates.cost) / income_unit);
 
         let cuts = Cuts {
@@ -382,7 +382,9 @@ impl Cuts<'_> {
         } else if deadline.check().is_err() {
             Err(Error::TimeLimit)
         } else {
-            Err(Error::NoSolution("no plan satisfies the relaxation".into()))
+            Err(Error::Infeasible(
+                "limits, water balances and operating ranges contradict each other".into(),
+            ))
         }
     }
 }

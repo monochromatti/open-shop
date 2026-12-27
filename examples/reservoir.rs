@@ -14,10 +14,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Bounds::new(35., 105.),
         Efficiency::constant(0.9),
     );
-    unit.operation.startup_cost = 100.;
+    unit.switching.startup_cost = 100.0.into();
     let system = HydroSystem {
         reservoirs: vec![Reservoir {
-            operation: Default::default(),
+            inflow: Default::default(),
+            history: Default::default(),
             name: "Lake".into(),
             storage: Bounds::new(1e6, 4e6),
             initial_storage: 3e6,
@@ -31,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }],
         boundaries: vec![Boundary {
             name: "Sea".into(),
-            head: 20.,
+            head: 20.0.into(),
         }],
         plants: vec![Plant::new("Station", "Lake", "Sea")],
         units: vec![unit],

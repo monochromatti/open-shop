@@ -44,10 +44,8 @@ class Watercourses(unittest.TestCase):
                 case = build(48)
                 system = case["system"]
                 self.assertEqual(case["grid"], list(range(49)))
-                self.assertEqual(len(case["prices"]), 48)
+                self.assertEqual(len(case["prices"]["values"]), 48)
                 lakes = {r["name"]: r for r in system["reservoirs"]}
-                self.assertLessEqual(set(case["inflows"]), set(lakes))
-                self.assertTrue(all(len(q) == 48 for q in case["inflows"].values()))
                 for lake in lakes.values():
                     self.assertLessEqual(lake["storage"]["min"], lake["initial_storage"])
                     self.assertLessEqual(lake["initial_storage"], lake["storage"]["max"])

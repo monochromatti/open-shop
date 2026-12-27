@@ -34,12 +34,15 @@ pub(super) struct Branch<'m> {
     pub flow_scale: f64,
     /// Lost energy flux, once the network has such a column.
     pub loss: Option<VarId>,
+    /// The tunnel's total flow and the energy flux entering with it, above the
+    /// elevation given last.
+    pub entering: Option<(VarId, VarId, f64)>,
     /// Index of the position in its interval.
     pub position: usize,
     pub chosen: Option<VarId>,
     /// Least resistance over the position's range.
     pub resistance: f64,
-    /// Greatest resistance over the position's range.
+    /// Greatest resistance over the position's range, infinite for a passage.
     pub resistance_max: f64,
     /// Discharge this position can carry over the reachable heads, m³/s.
     pub range: Bounds,
@@ -90,14 +93,11 @@ impl<'m> Gates<'m> {
             let mut positions = Vec::new();
             let mut branches = Vec::new();
             let mut open_row = Vec::new();
-            let mut previous = zero + tunnel.initial_opening.unwrap_or(tunnel.opening);
+            let mut previous = tunnel.previous_opening().map(|b| zero + b);
+            let price = tunnel.movement_cost();
             for (j, interval) in intervals.iter().enumerate() {
                 let choice = interval.positions.len() > 1;
-                let lower = if topology.tunnel_outfalls[e].is_some() {
-                    0.
-                } else {
-                    -interval.capacity
-                };
+                let rated = interval.flows();
                 let (mut total, mut open, mut opening) = (zero, zero, zero);
                 let mut row = Vec::new();
                 let mut choices = Vec::new();
@@ -108,7 +108,7 @@ impl<'m> Gates<'m> {
                     if gate.opening > 0. {
                         open = open + weight;
                     }
-                    if gate.continuous() && tunnel.gate_adjustment_cost > 0. {
+                    if gate.continuous() && price > 0. {
                         let b = column(Bounds::new(gate.range.min.min(0.), gate.range.max))?;
                         constraint!(model, b >= weight * gate.range.min);
                         constraint!(model, b <= weight * gate.range.max);
@@ -129,32 +129,28 @@ impl<'m> Gates<'m> {
                 if choice {
                     constraint!(model, total == 1.);
                 }
-                if tunnel.gate_adjustment_cost > 0. {
+                if let Some(previous) = previous.filter(|_| price > 0.) {
                     let movement = column(Bounds::new(0., 1.))?;
                     constraint!(model, movement >= opening - previous);
                     constraint!(model, movement >= previous - opening);
-                    result.cost = result.cost + movement * tunnel.gate_adjustment_cost;
+                    result.cost = result.cost + movement * price;
                 }
-                previous = opening;
-                choices.retain(|(_, gate, _)| gate.opening > 0.);
+                previous = Some(opening);
+                choices.retain(|(_, gate, _)| gate.open);
                 for t in mesh.cells[j].clone() {
                     let discharge = master.tunnel[[e, t]];
                     let mut sum = zero;
                     let mut step = Vec::new();
                     for (position, gate, chosen) in &choices {
                         let flow = if choices.len() > 1 {
-                            column(Bounds::new(
-                                lower.min(0.) / scale,
-                                interval.capacity / scale,
-                            ))?
+                            column(Bounds::new(rated.min / scale, rated.max / scale))?
                         } else {
                             discharge.into()
                         };
                         let discharge_range = |capacity| {
                             let (a, b) = (domains[t][source], domains[t][target]);
-                            gate.discharge_bounds(tunnel, a, b, capacity)
+                            problem.tunnel_flow_range(e, gate, a, b, capacity)
                         };
-                        let rated = Bounds::new(lower, interval.capacity);
                         let range = discharge_range(rated);
                         if let Some(w) = *chosen {
                             // The level difference alone may drive more water
@@ -167,10 +163,14 @@ impl<'m> Gates<'m> {
                             constraint!(model, flow >= w * (range.min / scale));
                             constraint!(model, flow <= w * (range.max / scale));
                         }
+                        if choices.len() == 1 && chosen.is_none() {
+                            model.set_bounds(discharge, range.min / scale, range.max / scale)?;
+                        }
                         sum = sum + flow;
                         step.push(Branch {
                             flow,
                             loss: None,
+                            entering: None,
                             flow_scale: scale,
                             position: *position,
                             chosen: chosen.map(id),
@@ -194,7 +194,7 @@ impl<'m> Gates<'m> {
         problem
             .data
             .interlocks
-            .constrain(model, unit_on, &open_rows, zero, case.prices.len());
+            .constrain(model, unit_on, &open_rows, zero, case.intervals());
         Ok(result)
     }
 }

@@ -29,7 +29,7 @@ reference and short-budget schedules when available, and process diagnostics.
 
 With `--replan`, each seed additionally executes the first half of the
 reference schedule and compares cold and warm replanning after a forecast
-change, unit outage, or new reservoir ceiling. A case with a fixed commitment
+change, unit outage, or new reservoir ceiling. A case with prescribed unit states
 or a window that crosses the restart boundary may require different
 replanning inputs. A new operating restriction can make the restarted case
 infeasible. The campaign saves that case with the executed reservoir and river

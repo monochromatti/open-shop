@@ -202,11 +202,6 @@ impl<'a> SchedulingProblem<'a> {
         self.problem.objective_components(schedule)
     }
 
-    /// Effective economic penalty limits and coefficients.
-    pub fn penalty_settings(&self) -> crate::PenaltySettings {
-        self.problem.penalty_settings()
-    }
-
     /// Include the supplied and reconstructed releases of a directed reach.
     pub fn river_release_history(
         &self,

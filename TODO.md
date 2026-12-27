@@ -7,6 +7,9 @@
   in the March 2024 week (most of 3.8% of its 6.4% gap). The lines above the
   tunnel law are loose while the levels can range over metres. See
   `docs/solver-experiments.md`.
+- In winter weeks, income depends on whether the search meets a plan that needs finer
+  time steps: 1,613,330 against 1,681,180 in the March 2024 week. Make the search for
+  such plans reliable. See `docs/solver-experiments.md`.
 - Within a few seconds, small watercourses can miss their best plan, depending on
   which thread finishes first. A better plan on finer time steps starts the search
   again on larger linear programs. Compare versions over repeated runs.

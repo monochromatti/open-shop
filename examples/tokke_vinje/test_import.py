@@ -115,7 +115,6 @@ class RuleTests(unittest.TestCase):
             self.assertEqual(case["generators"], before["generators"])
             storage = next(x for x in case["operations"] if x["object"] == "Totak")
             self.assertEqual(storage["values"], [10.0, 2.0])
-            self.assertNotIn("flow_requirements", case)
             minimum = next(
                 x
                 for x in case["operations"]
@@ -125,6 +124,40 @@ class RuleTests(unittest.TestCase):
             self.assertEqual(minimum["values"], [6, 9])
             self.assertFalse(any(z["object"] == IMPORTER.VEST_NAME and
                 z["attribute"] == "inflow" for z in case["operations"]))
+
+    def test_values_over_time_and_limits(self):
+        series = {"times": [0.0, 1.0], "values": [2.0, 3.0]}
+        case = {name: [] for name in (
+            "generators", "boundaries", "junctions", "tunnels")}
+        case |= {
+            "grid": [0.0, 1.0, 2.0, 3.0], "prices": [10.0] * 3,
+            "reservoirs": [{
+                "name": "Lake", "vmin": 1.0, "vmax": 5.0, "v0": 3.0, "water_value": 9.0,
+                "regulated_max": 4.0, "level_curve": {"x": [1.0, 5.0], "y": [10.0, 20.0]},
+            }],
+            "plants": [{"name": "P", "source": "Lake", "target": "Sea", "pmax": 7.0,
+                        "outlet_level": 1.0}],
+            "rivers": [{
+                "name": "Bypass", "source": "Lake", "target": "Sea", "law": "controlled",
+                "capacity": 10.0, "deterministic_delay": 0.0, "water_value": 0.0,
+                "flow_cost": 36.0,
+            }],
+            "operations": [
+                {"object": "Lake", "attribute": "inflow", **series},
+                {"object": "Lake", "attribute": "vmin", **series},
+                {"object": "Bypass", "attribute": "inflow", **series},
+                {"object": "Bypass", "attribute": "min_release", **series},
+            ],
+        }
+        output = IMPORTER.schedule_case(case)
+        self.assertEqual(output["system"]["reservoirs"][0]["inflow"], series)
+        self.assertEqual(output["prices"], {"times": [0.0, 1.0, 2.0], "values": [10.0] * 3})
+        self.assertEqual(output["system"]["rivers"][0]["inflow"], series)
+        limits = {x["name"]: x for x in output["limits"]}
+        self.assertEqual(limits["P power"]["max"], 7.0)
+        self.assertEqual(limits["Lake least storage"]["min"]["values"], [2e6, 3e6])
+        self.assertEqual(limits["Bypass least release"]["min"], series)
+        self.assertEqual(limits["Bypass use"]["max"], {"value": 0.0, "price": 0.01})
 
     def test_invalid_initial_state_is_rejected_without_clipping(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -167,7 +200,7 @@ class RuleTests(unittest.TestCase):
 
     def test_mouth_width_reproduces_the_tunnel_friction(self):
         tunnel = {"length": 8688, "loss_factor": 0.001555}
-        diameter = IMPORTER.mouth_weir_coefficient(tunnel) / 1.7
+        diameter = IMPORTER.mouth_width(tunnel)
         area = 3.141592653589793 * diameter**2 / 4
         # Manning: head loss per (m3/s)^2 of a full circular tunnel.
         loss = (0.033 / (area * (diameter / 4) ** (2 / 3))) ** 2 * tunnel["length"]
@@ -200,15 +233,17 @@ class ExternalInputTests(unittest.TestCase):
                 )
                 system = IMPORTER.schedule_case(case)["system"]
                 lakes = {r["name"]: r for r in system["reservoirs"]}
-                mouths = {t["target"]: t["target_mouth"] for t in system["tunnels"]
-                          if "target_mouth" in t}
+                # A sill at the end of a tunnel's passage.
+                mouths = {t["target"]: t["passage"][-1]["level"] for t in system["tunnels"]
+                          if t["passage"] and t["passage"][-1]["kind"] == "sill"}
                 self.assertEqual(set(mouths), dry)
-                self.assertFalse(any("source_mouth" in t for t in system["tunnels"]))
+                self.assertFalse(any(t["passage"] and t["passage"][0]["kind"] == "opening"
+                                     for t in system["tunnels"]))
                 for name in ("Foersvatn", "Vaamarvatn"):
                     self.assertEqual(lakes[name]["storage"]["min"] == 0, name in dry)
                 if dry:
-                    self.assertEqual(mouths["Foersvatn"]["elevation"], 852)
-                    self.assertEqual(mouths["Vaamarvatn"]["elevation"], 680)
+                    self.assertEqual(mouths["Foersvatn"], 852)
+                    self.assertEqual(mouths["Vaamarvatn"], 680)
 
     def test_scaled_inflow_keeps_the_published_annual_volume(self):
         if SOURCE is None:
@@ -244,7 +279,6 @@ class ExternalInputTests(unittest.TestCase):
                 )
                 self.assertEqual(case["reservoirs"], before["reservoirs"])
                 self.assertEqual(len(coverage), 9)
-                self.assertNotIn("flow_requirements", case)
                 self.assertEqual(len(case["generators"]), 14)
                 self.assertEqual(len(case["reservoirs"]), 17)
                 # Holding water in Bandak earns only what Hogga can produce.
@@ -278,17 +312,19 @@ class ExternalInputTests(unittest.TestCase):
                 output = IMPORTER.schedule_case(case)
                 rust_vest = next(r for r in output["system"]["rivers"]
                                  if r["name"] == IMPORTER.VEST_NAME)
-                self.assertEqual(rust_vest["inflow"], inflows[IMPORTER.VEST_NAME][0])
+                self.assertEqual(rust_vest["inflow"]["values"],
+                                 inflows[IMPORTER.VEST_NAME][:hours])
                 self.assertEqual({r["name"] for r in output["system"]["rivers"]
                                   if r["target"] == rust_vest["source"]},
                                  set(IMPORTER.VEST_RIVERS))
                 rust_bandak = next(r for r in output["system"]["reservoirs"]
                                    if r["name"] == "Bandak")
+                self.assertEqual(rust_bandak["inflow"]["values"], inflows["Bandak"][:hours])
                 self.assertAlmostEqual(rust_bandak["initial_storage"], bandak["v0"] * 1e6)
                 original_minimums = [op["values"] for op in case["operations"]
                                      if op["attribute"] == "vmin"]
-                rust_minimums = [op["values"] for op in output["operations"]
-                                 if op["attribute"] == "storage_min"]
+                rust_minimums = [x["min"]["values"] for x in output["limits"]
+                                 if x["name"].endswith("least storage")]
                 self.assertEqual(rust_minimums, [[v * 1e6 for v in values]
                                                 for values in original_minimums])
 

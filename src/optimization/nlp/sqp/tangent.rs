@@ -26,6 +26,7 @@ impl Tangent {
         problem: &mut crate::optimization::constitutive::Nlp,
         tol: f64,
     ) -> Result<(Self, Vec<f64>), Error> {
+        problem.slopes = crate::optimization::constitutive::Slopes::Sensitivity;
         let income_unit = problem.income_unit();
         let mut scaled = Dimensionless::new(problem, income_unit)?;
         let model = &mut scaled;
@@ -184,7 +185,12 @@ impl Tangent {
                 ..PiqpConfig::default()
             },
         )?;
-        if sol.status != PiqpStatus::Solved {
+        // Near a stationary schedule the least residual can lie above the
+        // tolerance of the program, which then runs to its iteration limit.
+        // The residuals below hold for any multipliers, so they judge these.
+        // A direction must be optimal as well.
+        let judged = change.is_none() && sol.status == PiqpStatus::MaxIterReached;
+        if sol.status != PiqpStatus::Solved && !judged {
             return Err(Error::Model(format!(
                 "no reliable dispatch sensitivity ({:?})",
                 sol.status

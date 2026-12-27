@@ -7,8 +7,8 @@ use crate::{
     model::{Topology, time_layout::HydraulicLayout},
     numerics::{LinearForm, time_grid::TimeDiscretization},
     operation::{
-        data::OperatingData, flow_requirements::FlowEquations, gate_interlocks::GateInterlocks,
-        level_windows::LevelEquations, points::OperatingPoints, soft_constraints::SoftLimits,
+        data::OperatingData, gate_interlocks::GateInterlocks, level_windows::LevelEquations,
+        limit_equations::LimitEquations, points::OperatingPoints,
     },
     reserves::ReserveData,
     river::Routing,
@@ -22,7 +22,6 @@ pub(crate) struct PreparedCase<'a> {
     pub topology: Arc<Topology>,
     pub operating: OperatingData,
     pub interlocks: Arc<GateInterlocks>,
-    pub soft_limits: Arc<SoftLimits>,
     pub reserves: Arc<ReserveData>,
     pub terminal: Arc<crate::terminal::TerminalValues>,
 }
@@ -33,7 +32,7 @@ pub(crate) struct PreparedProblem<'a> {
     pub mesh: TimeDiscretization,
     pub layout: HydraulicLayout,
     pub routing: Routing,
-    pub observations: FlowEquations,
+    pub limits: LimitEquations,
     pub level_windows: LevelEquations,
     pub operating_points: OperatingPoints,
     pub water_value: LinearForm,
@@ -47,8 +46,8 @@ impl<'a> PreparedProblem<'a> {
         s.reservoirs
             .iter()
             .map(|r| r.level.trial_level(r.initial_storage))
-            .chain(s.junctions.iter().map(|j| (j.head.min + j.head.max) / 2.))
-            .chain(s.boundaries.iter().map(|b| b.head))
+            .chain((self.data.operating.junctions.iter()).map(|j| (j[0].min + j[0].max) / 2.))
+            .chain(self.data.operating.boundary_heads(0))
             .collect()
     }
 
@@ -59,20 +58,18 @@ impl<'a> PreparedProblem<'a> {
     pub fn prepare(case: Cow<'a, ScheduleCase>) -> Result<Self, Error> {
         let topology = case.topology()?;
         let mesh = TimeDiscretization::new(&case.grid, &case.grid)?;
-        let soft_limits = SoftLimits::new(&case, &topology)?;
         let operating = OperatingData::new(&case, &topology)?;
         let terminal = crate::terminal::TerminalValues::new(&case, &operating)?;
         let reserves = ReserveData::new(&case, &topology)?;
         let layout = HydraulicLayout::common(&case, &topology, &mesh)?;
         let substeps = case.transport_substeps;
-        let interlocks = GateInterlocks::new(&case, &topology)?;
+        let interlocks = GateInterlocks::new(&case, &topology, &operating.limits)?;
         Self::discretize(
             Arc::new(PreparedCase {
                 case: Arc::new(case),
                 topology: Arc::new(topology),
                 operating,
                 interlocks: Arc::new(interlocks),
-                soft_limits: Arc::new(soft_limits),
                 reserves: Arc::new(reserves),
                 terminal: Arc::new(terminal),
             }),
@@ -189,8 +186,8 @@ impl<'a> PreparedProblem<'a> {
             deadline,
         )?;
         deadline.check()?;
-        let observations = FlowEquations::new(case, &routing, operating, &layout)?;
-        let level_windows = LevelEquations::new(case, &routing, &layout)?;
+        let limits = LimitEquations::new(case, &routing, topology, operating, &layout)?;
+        let level_windows = LevelEquations::new(case, &operating.limits, &routing, &layout)?;
         let operating_points = OperatingPoints::new(case, &routing, &mesh, &layout, topology);
         let water_value =
             water_value_change(topology, &routing, operating, &layout, &data.terminal);
@@ -199,7 +196,7 @@ impl<'a> PreparedProblem<'a> {
             mesh,
             layout,
             routing,
-            observations,
+            limits,
             level_windows,
             operating_points,
             water_value,

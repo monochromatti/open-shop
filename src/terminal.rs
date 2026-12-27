@@ -208,7 +208,7 @@ impl TerminalValues {
                 .sum::<f64>()
                 / (end - start)
         };
-        let price = mean(&case.prices);
+        let price = mean(&operating.prices);
         let lakes: BTreeMap<_, _> = reservoirs
             .iter()
             .enumerate()

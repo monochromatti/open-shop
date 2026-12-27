@@ -65,38 +65,57 @@ use oximo::prelude::VarId;
 const MOVE: f64 = 0.3;
 
 /// A plan with its continuous solution, in the program that completed it.
-pub(super) struct Completion<'p> {
+pub(super) struct Completion {
     program: Program,
-    laws: Option<Linearization<'p>>,
+    laws: Option<Linearization>,
     states: Vec<Alternatives>,
     plan: Vec<f64>,
 }
 
-impl<'p> Completion<'p> {
+impl Completion {
     /// Complete a point of `program`. `laws` simulates the flows of the point
     /// and returns the laws near that trajectory. `abandon` is asked before
     /// each solve.
+    ///
+    /// The point obeys `program`, which only bounds the flow of a tunnel. If it
+    /// counts on more water than the tunnel can carry, the simulation empties
+    /// the lake below, and no plan may obey laws written there. The solution
+    /// that obeys these laws has possible flows. If the plan nearest to the
+    /// point breaks the laws, write them again near that solution.
     pub fn near(
-        mut program: Program,
+        program: Program,
         mut point: Vec<f64>,
         columns: &CommandColumns,
-        laws: impl FnOnce(&Controls) -> Option<Linearization<'p>>,
+        laws: impl Fn(&Controls) -> Option<Linearization>,
         mut abandon: impl FnMut() -> bool,
     ) -> Option<Self> {
-        let laws = laws(&columns.unrounded(|v| point[v.index()]));
-        if let Some(laws) = &laws {
-            program.impose(&laws.columns, &laws.rows);
-            // The added columns are changes from the trajectory.
-            point.resize(point.len() + laws.columns.len(), 0.);
-        }
         let states: Vec<_> = columns.alternatives().collect();
-        let plan = nearest_plan(&program, point, &states, &mut abandon)?;
-        Some(Self {
-            program,
-            laws,
-            states,
-            plan,
-        })
+        let size = point.len();
+        let mut again = false;
+        loop {
+            let laws = laws(&columns.unrounded(|v| point[v.index()]));
+            let mut program = program.clone();
+            if let Some(laws) = &laws {
+                program.impose(&laws.columns, &laws.rows);
+                // The added columns are changes from the trajectory.
+                point.resize(size, 0.);
+                point.resize(size + laws.columns.len(), 0.);
+            }
+            let last = again || laws.is_none();
+            if let Some(plan) = nearest_plan(&program, point, &states, last, &mut abandon) {
+                return Some(Self {
+                    program,
+                    laws,
+                    states,
+                    plan,
+                });
+            }
+            if last || abandon() {
+                return None;
+            }
+            point = program.optimum()?.point;
+            again = true;
+        }
     }
 
     pub fn candidate(&self, columns: &CommandColumns) -> Candidate {
@@ -114,11 +133,13 @@ impl<'p> Completion<'p> {
     }
 }
 
-/// The solution of `program` for a plan near `point`.
+/// The solution of `program` for a plan near `point`. Unless `restart`, give up at
+/// the first complete plan without a solution.
 fn nearest_plan(
     program: &Program,
     mut point: Vec<f64>,
     states: &[Alternatives],
+    restart: bool,
     abandon: &mut impl FnMut() -> bool,
 ) -> Option<Vec<f64>> {
     let mut decisions = Decisions::new(program.clone());
@@ -137,7 +158,8 @@ fn nearest_plan(
         }
         match decisions.solve(&wanted)? {
             Outcome::Plan(point) => return Some(point),
-            Outcome::Restart(nearest) => point = nearest,
+            Outcome::Restart(nearest) if restart => point = nearest,
+            Outcome::Restart(_) => return None,
         }
     }
 }
@@ -176,7 +198,7 @@ fn better_plan(
             let j = v.index();
             target[j] += (small[j] - plan[j]) / MOVE;
         }
-        let Some(next) = nearest_plan(program, target, states, abandon) else {
+        let Some(next) = nearest_plan(program, target, states, true, abandon) else {
             break;
         };
         let change = program.income(&next) - income;
@@ -222,7 +244,7 @@ mod tests {
         for t in [0, 2, 4] {
             start[t] = 1.;
         }
-        let first = nearest_plan(&program, start, &states, &mut || false).unwrap();
+        let first = nearest_plan(&program, start, &states, true, &mut || false).unwrap();
         assert!((program.income(&first) - (6. - 4.5)).abs() < 1e-3);
         let better = better_plan(&program, first, &states, &mut || false);
         let on: Vec<_> = better[..6].iter().map(|x| x.round()).collect();
@@ -243,7 +265,7 @@ mod tests {
         let states: Vec<_> = (0..3).map(state).collect();
         let point = vec![0.9, 0.6, 0.2];
         let mut plans = std::collections::BTreeSet::new();
-        while let Some(plan) = nearest_plan(&program, point.clone(), &states, &mut || false) {
+        while let Some(plan) = nearest_plan(&program, point.clone(), &states, true, &mut || false) {
             let on: Vec<_> = plan.iter().map(|x| *x > 0.5).collect();
             let others = (0..3).map(|t| (VarId(t), if on[t as usize] { 1. } else { -1. }));
             program.exclude(Cut {

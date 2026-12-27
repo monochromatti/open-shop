@@ -1,6 +1,6 @@
 use openshop::{
-    Attribute, Boundary, Bounds, Efficiency, HydroSystem, Object, OperationalSeries, Plant,
-    Reservoir, ScheduleCase, SchedulingProblem, SolveOptions, StorageCurve, Unit,
+    Boundary, Bounds, Efficiency, HydroSystem, Limit, Plant, Quantity, Reservoir, ScheduleCase,
+    SchedulingProblem, Series, SolveOptions, StorageCurve, Unit,
 };
 
 fn cascade() -> ScheduleCase {
@@ -57,16 +57,17 @@ fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
         assert!((r.initial_storage - volume).abs() < 1e-6);
     }
     assert!(restored.case().system.rivers.iter().any(|river| {
-        river.history_grid.last() == Some(&time) && river.history_release.iter().any(|&q| q > 0.)
+        river.history.times.last() == Some(&time)
+            && river.history.values.iter().flatten().any(|&q| q > 0.)
     }));
 
     restored
-        .update(|forecast| forecast.prices.fill(80.))
+        .update(|forecast| forecast.prices = 80.0.into())
         .unwrap();
     let mut restored = resume(&restored);
     assert!(restored.schedule().is_none());
     assert!(restored.advance(1.).is_err());
-    assert!(restored.case().prices.iter().all(|&price| price == 80.));
+    assert_eq!(restored.case().prices, 80.0.into());
     let second = restored.solve(&options).unwrap();
     assert!(second.validation.feasible, "{:?}", second.validation);
     restored.advance(1.).unwrap();
@@ -83,10 +84,11 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     };
     let system = HydroSystem {
         reservoirs: vec![Reservoir {
+            inflow: Default::default(),
             name: "Lake".into(),
             storage: Bounds::new(1e6, 4e6),
             initial_storage: 3e6,
-            operation: Default::default(),
+            history: Default::default(),
             level: StorageCurve::Polynomial {
                 reference_volume: 0.,
                 elevation: 100.,
@@ -97,7 +99,7 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
         }],
         boundaries: vec![Boundary {
             name: "Tailwater".into(),
-            head: 20.,
+            head: 20.0.into(),
         }],
         plants: vec![Plant::new("Station", "Lake", "Tailwater")],
         units: vec![Unit::new(
@@ -114,25 +116,21 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let original = problem.solve(&options).unwrap();
     assert!(original.validation.feasible);
-    assert!(problem.update(|f| f.prices[0] = f64::NAN).is_err());
+    assert!(problem.update(|f| f.prices = f64::NAN.into()).is_err());
     assert_eq!(problem.schedule().unwrap().objective, original.objective);
 
-    problem.update(|case| case.prices.fill(200.)).unwrap();
+    problem.update(|case| case.prices = 200.0.into()).unwrap();
     let repriced = problem.solve(&options).unwrap();
     assert!(repriced.validation.feasible);
     assert!((repriced.objective - 2. * original.objective).abs() < 1e-6);
 
     let unit = original.commitment.iter().position(|row| row[0]).unwrap();
-    let object = Object::Unit(problem.case().system.units[unit].name.clone());
+    let name = problem.case().system.units[unit].name.clone();
     problem
         .update(|f| {
-            f.prices[0] = 400.;
-            f.operations.push(OperationalSeries {
-                object,
-                attribute: Attribute::Maintenance,
-                times: vec![0.],
-                values: vec![1.],
-            });
+            f.prices = Series::steps(vec![0., 1.], vec![400., 200.]);
+            f.limits
+                .push(Limit::new("Maintenance", Quantity::running(name)).max(0.));
         })
         .unwrap();
     // Too short for any search step on any machine.
@@ -142,7 +140,7 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     };
     let outcome = problem.solve(&interrupted);
     let mut problem = resume(&problem);
-    assert_eq!(problem.case().prices[0], 400.);
+    assert_eq!(problem.case().prices.at(0.), Some(400.));
     assert!(outcome.is_err() || !outcome.unwrap().validation.feasible);
     assert!(problem.schedule().is_none());
     let replacement = problem.solve(&options).unwrap();
