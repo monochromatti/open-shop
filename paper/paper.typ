@@ -2036,7 +2036,14 @@ $ -R C^2 <= H_a-H_b <= R C^2. $
 
 For a forward-only tunnel the lower bound is zero; a closed tunnel imposes
 no pressure relation. No separate instantaneous discharge variable is needed
-when neither endpoint is a pressure junction. Each side of a control change
+when neither endpoint is a pressure junction. The same holds for an adjustable gate
+at opening $b$, where $H_a-H_b <= K_e (b) C^2$, and for a passage. Its supply level
+rises with the flow, so by @eq:passage-residual it carries at most $C$ if
+
+$ T(H_a) <= T(H_0 (H_b, C, b)). $
+
+We add these limits where the reachable heads can drive more than $C$ through the
+widest opening. Each side of a control change
 uses its own controls. These observations advance no time and contribute no
 energy to the objective.
 

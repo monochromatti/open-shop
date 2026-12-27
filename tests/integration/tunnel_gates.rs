@@ -122,9 +122,9 @@ fn unlisted_openings_and_malformed_gates_are_rejected() {
         c.limits = limits;
         SchedulingProblem::new(&c).is_err()
     };
-    let half = || vec![Limit::new("Half", Quantity::opening("Link")).equal(0.5)];
-    assert!(!rejected(Some(Gate::between(0.2, 1.)), half()));
-    assert!(rejected(None, half()));
+    let between = || vec![Limit::new("Half", Quantity::opening("Link")).equal(0.5)];
+    assert!(!rejected(Some(Gate::between(0.2, 1.)), between()));
+    assert!(rejected(None, between()));
     assert!(rejected(Some(Gate::positions([])), vec![]));
     assert!(rejected(Some(Gate::positions([1., 0.])), vec![]));
     assert!(rejected(Some(Gate::fixed(1.5)), vec![]));
@@ -347,4 +347,67 @@ fn continuous_gate_inputs_are_validated() {
     let s = solve(&c);
     assert!(s.tunnel_opening[0].iter().all(|b| *b == 0.25));
     assert!(s.tunnel_flow[0].iter().all(|q| (q - 2.).abs() < 1e-6));
+}
+
+#[test]
+fn an_adjustable_gate_that_could_exceed_the_capacity_passes_as_much_as_it_may() {
+    // Fully open, each gate would pass more than the 15 m³/s that the tunnel may
+    // carry. The upper lake falls, so the gate has to open further each hour.
+    let sluice = || Element::gate(90., Section::rectangle(4., 3.).unwrap());
+    let crest = Element::opening(92., Section::channel(4.).unwrap());
+    let between = |least: f64| Gate::between(least, 1.);
+    let or_shut: Gate =
+        serde_json::from_str(r#"{"openings": [0, {"min": 0.2, "max": 1}]}"#).unwrap();
+    let cases = [
+        (vec![Element::loss_gate(0.3)], between(0.2), "Lower"),
+        (vec![Element::loss_gate(0.3)], or_shut, "Lower"),
+        (vec![crest, Element::loss_gate(0.3)], between(0.2), "Lower"),
+        (vec![sluice()], between(0.05), "Lower"),
+        (vec![sluice()], between(0.), "Brook"),
+    ];
+    for (elements, gate, target) in cases {
+        let lake = |name: &str, bottom: f64, value: f64| Reservoir {
+            storage: Bounds::new(0., 6e6),
+            level: StorageCurve::Polynomial {
+                reference_volume: 0.,
+                elevation: bottom,
+                slope: 1e-5 / 3.,
+                curvature: 0.,
+            },
+            ..lake(name, bottom, 3e6, value)
+        };
+        let mut tunnel = Tunnel::new("Link", "Upper", target, 15., Passage::new(elements));
+        tunnel.gate = Some(gate);
+        let brook = River {
+            minimum_flow: 0.,
+            switching: Default::default(),
+            name: "Brook".into(),
+            source: "Below".into(),
+            target: "Lower".into(),
+            capacity: 200.,
+            transport: RiverTransport::Fixed { delay: 0. },
+            allocation: 1.,
+            inflow: 0.0.into(),
+            water_value: 0.,
+            history: Default::default(),
+        };
+        let c = ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![lake("Upper", 90., 0.), lake("Lower", 5., 0.01)],
+                tunnels: vec![tunnel],
+                rivers: if target == "Brook" {
+                    vec![brook]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            },
+            (0..=4).map(f64::from).collect(),
+            vec![0.; 4],
+        );
+        let s = solve(&c);
+        for &q in &s.tunnel_flow[0] {
+            assert!(q > 14.9 && q <= 15.000_01, "{:?}", s.tunnel_flow);
+        }
+    }
 }

@@ -848,7 +848,7 @@ impl OperatingPoints {
         };
         // At prescribed reservoir volumes, affine level laws are already
         // explicit. A tunnel between two prescribed heads needs no discharge
-        // unknown: monotonicity of R Q |Q| makes its capacity a head bound.
+        // unknown: its law at the capacity limits the heads and the opening.
         let lifted_head = |n: usize| {
             n >= nr
                 || (!matches!(
@@ -1223,24 +1223,47 @@ impl OperatingPoints {
                 }
                 let interval = &p.data.operating.tunnels[e][operating_t];
                 let law = &interval.positions[controls.gate_position[e][operating_t]];
+                let limits = interval.flow(law);
+                let opening = || {
+                    let form = gate[e][operating_t].map(|b| nlp::linear_form(m, b));
+                    form.transpose()
+                };
                 if !lifted_tunnel(e) {
-                    // A dry passage does not link the heads at its ends.
-                    let free = p.data.topology.passages[e].is_some();
-                    if law.open && !free {
-                        let drop = law.resistance_max * interval.capacity.powi(2);
-                        let lower = if interval.one_way { 0. } else { -drop };
+                    if !law.open {
+                        continue;
+                    }
+                    if p.data.topology.passages[e].is_none() && !law.continuous() {
+                        let drop = |q: f64| law.resistance * q * q.abs();
                         let difference = head[a] - head[b];
-                        if lower.is_finite() {
-                            constraint!(m, difference >= lower);
+                        if drop(limits.min).is_finite() {
+                            constraint!(m, difference >= drop(limits.min));
                         }
-                        if drop.is_finite() {
-                            constraint!(m, difference <= drop);
+                        if drop(limits.max).is_finite() {
+                            constraint!(m, difference <= drop(limits.max));
                         }
+                        continue;
+                    }
+                    // The residual of the law at a limit has the sign of the
+                    // flow in excess of it. Omit limits that no heads can reach.
+                    let [source, target] = [a, b].map(|n| p.node_head_bounds(n, operating_t));
+                    let any = Bounds::new(f64::NEG_INFINITY, f64::INFINITY);
+                    let flow = p.tunnel_flow_range(e, law, source, target, any);
+                    let below = (limits.max, Bounds::new(f64::NEG_INFINITY, 0.));
+                    let above = (limits.min, Bounds::new(0., f64::INFINITY));
+                    let below = (flow.max > limits.max).then_some(below);
+                    let above = (flow.min < limits.min).then_some(above);
+                    for (limit, bounds) in below.into_iter().chain(above) {
+                        let heads = [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?];
+                        let limit = LinearForm {
+                            constant: limit,
+                            ..Default::default()
+                        };
+                        let residual = Equation::tunnel(p, e, law, heads, limit, opening()?);
+                        laws.extend(residual.map(|law| Equation { bounds, ..law }));
                     }
                     continue;
                 }
                 let scale = s.tunnels[e].capacity.max(1.);
-                let limits = interval.flow(law);
                 let flow = tq_flat[[tq[k][e].unwrap()]];
                 m.set_bounds(flow, limits.min / scale, limits.max / scale)?;
                 let guess = initial.as_ref().map(|v| v.tunnel_flow[e]).or_else(|| {
@@ -1248,14 +1271,13 @@ impl OperatingPoints {
                 });
                 let guess = guess.unwrap_or(0.).clamp(limits.min, limits.max);
                 m.set_initial(flow, guess / scale)?;
-                let opening = gate[e][operating_t].map(|b| nlp::linear_form(m, b));
                 laws.extend(Equation::tunnel(
                     p,
                     e,
                     law,
                     [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?],
                     LinearForm::variable(flow.var_id().unwrap().index(), scale),
-                    opening.transpose()?,
+                    opening()?,
                 ));
             }
             for node in nr..nr + nj {

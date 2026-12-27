@@ -1,6 +1,7 @@
 use openshop::{
-    Boundary, Bounds, Efficiency, HydroSystem, Limit, Plant, Quantity, Reservoir, ScheduleCase,
-    SchedulingProblem, Series, SolveOptions, StorageCurve, Unit,
+    Boundary, Bounds, Efficiency, Element, HydroSystem, Limit, Plant, Quantity, Reservoir,
+    ScheduleCase, SchedulingProblem, Series, SolveOptions, StorageCurve, TimeAccuracy, Tunnel,
+    Unit,
 };
 
 fn cascade() -> ScheduleCase {
@@ -146,4 +147,54 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     let replacement = problem.solve(&options).unwrap();
     assert!(replacement.validation.feasible);
     assert!(replacement.commitment[unit].iter().all(|&on| !on));
+}
+
+#[test]
+fn a_plan_with_its_own_time_steps_can_be_solved_again() {
+    // The lakes level out within hours, so the plan needs finer steps than the
+    // operating grid. New input or accuracy meets the plan on those steps.
+    let lake = |name: &str, elevation: f64, initial_storage: f64| Reservoir {
+        name: name.into(),
+        storage: Bounds::new(0., 4e5),
+        initial_storage,
+        level: StorageCurve::Polynomial {
+            reference_volume: 0.,
+            elevation,
+            slope: 2e-5,
+            curvature: 0.,
+        },
+        inflow: Default::default(),
+        water_value: 0.,
+        history: Default::default(),
+    };
+    let case = ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![lake("A", 105., 1e5), lake("B", 100., 2e5)],
+            tunnels: vec![Tunnel::new("Link", "A", "B", 60., Element::loss(0.002))],
+            ..Default::default()
+        },
+        (0..=6).map(f64::from).collect(),
+        vec![0.; 6],
+    );
+    let mut options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let first = problem.solve(&options).unwrap();
+    assert!(first.time.node(0).len() > case.grid.len());
+    problem
+        .update(|c| {
+            let inflow = vec![0., 0., 0., 30., 0., 0.];
+            c.system.reservoirs[0].inflow = Series::on_grid(&c.grid, inflow);
+        })
+        .unwrap();
+    assert!(problem.solve(&options).unwrap().validation.feasible);
+    options.time_accuracy = TimeAccuracy {
+        absolute_storage: 20.,
+        relative_storage: 1e-4,
+        level: 1e-3,
+        relative_objective: 1e-3,
+    };
+    assert!(problem.solve(&options).unwrap().validation.feasible);
 }
