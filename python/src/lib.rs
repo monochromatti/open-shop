@@ -26,9 +26,6 @@ fn raise(error: Error) -> PyErr {
         Error::Input(message) => InputError::new_err(message),
         Error::Infeasible(message) => InfeasibleError::new_err(message),
         Error::NoSolution(_) => NoSolutionError::new_err(message),
-        Error::GapNotReached {
-            gap, upper_bound, ..
-        } => GapNotReachedError::new_err((message, gap, upper_bound)),
         Error::TimeLimit => TimeLimitError::new_err(message),
         _ => NumericalError::new_err(message),
     }
@@ -249,23 +246,51 @@ fn solve(
         controls.for_case(start.problem.case(), &case, shift)
     });
     let controls = controls.transpose().map_err(raise)?;
-    interruptible(py, move || {
+    // An ordinary solve gives a schedule, a solve with a gap a report.
+    let (problem, solved, report) = interruptible(py, move || {
         let mut problem = SchedulingProblem::from_owned(case)?;
         if let Some(controls) = controls {
             problem.start_from(controls);
         }
-        let (schedule, bound) = match gap {
+        Ok(match gap {
             Some(gap) => {
-                let result = problem.solve_with_gap(&options, gap)?;
-                (result.schedule, Some(result.bound))
+                let report = problem.solve_with_gap(&options, gap)?;
+                (problem, None, Some(report))
             }
-            None => (problem.solve(&options)?, None),
-        };
-        Ok(Solution {
-            problem,
-            schedule,
-            bound,
+            None => {
+                let schedule = problem.solve(&options)?.schedule;
+                (problem, Some(schedule), None)
+            }
         })
+    })?;
+    let (schedule, bound) = match (solved, report) {
+        (Some(schedule), _) => (schedule, None),
+        (None, None) => unreachable!("every solve returns a schedule or a report"),
+        (None, Some(report)) => {
+            let gap = gap.unwrap_or_default();
+            let Some(result) = report.verified else {
+                let message = format!(
+                    "no verified schedule for upper bound {}",
+                    report.upper_bound
+                );
+                return Err(NoSolutionError::new_err(message));
+            };
+            let found = result.bound.relative_gap;
+            if found.is_nan() || found > gap {
+                let message = format!("objective gap {found} exceeds requested {gap}");
+                return Err(GapNotReachedError::new_err((
+                    message,
+                    found,
+                    report.upper_bound,
+                )));
+            }
+            (result.schedule, Some(result.bound))
+        }
+    };
+    Ok(Solution {
+        problem,
+        schedule,
+        bound,
     })
 }
 

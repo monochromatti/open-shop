@@ -60,6 +60,8 @@ fn dispatch_and_bound_agree_at_terminal_cut_switch() {
         }
         let result = problem
             .solve_with_gap(&SolveOptions::default(), 3e-5) // 0.008 of `expected`
+            .unwrap()
+            .verified
             .unwrap();
         assert!(
             (result.schedule.objective - expected).abs() < 0.01,
@@ -68,7 +70,7 @@ fn dispatch_and_bound_agree_at_terminal_cut_switch() {
         );
         assert!((result.bound.upper_bound - expected).abs() < 0.01);
         assert!((result.schedule.unit_flow[0][0] - 5.).abs() < 1e-4);
-        let schedule = problem.solve(&SolveOptions::default()).unwrap();
+        let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
         assert!(
             (schedule.objective - expected).abs() < 0.02,
             "{}",
@@ -204,9 +206,11 @@ fn neighboring_prices_can_bind_at_different_storage_breakpoints() {
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let result = problem
         .solve_with_gap(&SolveOptions::default(), 1e-4)
+        .unwrap()
+        .verified
         .unwrap();
     assert!((result.schedule.unit_flow[0][0] - 5.).abs() < 1e-4);
     assert_eq!(result.schedule.terminal_income[0].binding.len(), 2);
-    let result = problem.solve(&SolveOptions::default()).unwrap();
+    let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!((result.objective - 261.45).abs() < 0.02);
 }

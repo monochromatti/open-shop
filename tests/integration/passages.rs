@@ -679,7 +679,7 @@ fn dispatch_supplies_a_station_at_a_junction() {
 fn solve(c: &ScheduleCase) -> (Schedule, ObjectiveBound) {
     let options = within(2.);
     let mut problem = SchedulingProblem::new(c).unwrap();
-    let s = problem.solve(&options).unwrap();
+    let s = problem.solve(&options).unwrap().schedule;
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.time_error.as_ref().unwrap().converged());
     let bound = problem.objective_bound(&s, BoundScope::Case, 2.).unwrap();
@@ -805,7 +805,11 @@ fn check_inflow_values(c: &ScheduleCase) -> Schedule {
             tolerance: 1e-9,
             ..Default::default()
         };
-        let s = SchedulingProblem::new(c).unwrap().solve(&options).unwrap();
+        let s = SchedulingProblem::new(c)
+            .unwrap()
+            .solve(&options)
+            .unwrap()
+            .schedule;
         assert!(s.validation.feasible, "{:?}", s.validation);
         s
     };
@@ -928,18 +932,17 @@ fn the_bound_of_a_gated_passage_closes_to_a_hundredth_of_a_percent() {
     c.system.tunnels[0].gate = Some(Gate::positions(vec![0., 1.]));
     let mut problem = SchedulingProblem::new(&c).unwrap();
     let solution = problem.solve_with_gap(&SolveOptions::default(), 1e-4);
-    let solution = solution.unwrap();
+    let solution = solution.unwrap().verified.unwrap();
     assert_eq!(solution.schedule.tunnel_opening[0], [1., 1.]);
 }
 
 /// A bound below the income of a feasible plan is an error here.
 fn bound_without_a_plan(c: &ScheduleCase) -> f64 {
-    let options = within(5.);
-    let problem = SchedulingProblem::new(c).unwrap();
-    match problem.bounded_report(&options, 1e-2).unwrap().outcome {
-        BoundedOutcome::Verified(plan) => plan.bound.upper_bound,
-        BoundedOutcome::Unverified { upper_bound, .. } => upper_bound,
-    }
+    let mut problem = SchedulingProblem::new(c).unwrap();
+    problem
+        .solve_with_gap(&within(5.), 1e-2)
+        .unwrap()
+        .upper_bound
 }
 
 #[test]

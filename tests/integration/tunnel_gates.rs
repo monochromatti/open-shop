@@ -138,13 +138,18 @@ fn a_gate_can_combine_positions_and_ranges() {
         let result = SchedulingProblem::new(&c)
             .unwrap()
             .solve_with_gap(&SolveOptions::default(), 1e-3)
+            .unwrap()
+            .verified
             .unwrap();
         assert!(result.bound.upper_bound >= s.objective - 1e-6);
     }
     // 1 m³/s lies between the positions.
     let mut c = continuous(None, vec![1.; 2]);
     gate(&mut c).openings = vec![Opening::At(0.1), Opening::Between(Bounds::new(0.3, 0.6))];
-    let refused = SchedulingProblem::new(&c).unwrap().solve(&within(3.));
+    let refused = SchedulingProblem::new(&c)
+        .unwrap()
+        .solve(&within(3.))
+        .map(|r| r.schedule);
     assert!(refused.map_or(true, |s| !s.validation.feasible));
 }
 
@@ -175,7 +180,11 @@ fn closed_gate_does_not_transmit_a_head_bound() {
     link.capacity = 1.;
     link.gate = Some(Gate::positions([0., 1.]));
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let result = problem.solve_with_gap(&within(3.), 1e-5).unwrap();
+    let result = problem
+        .solve_with_gap(&within(3.), 1e-5)
+        .unwrap()
+        .verified
+        .unwrap();
     assert_eq!(result.schedule.tunnel_opening[0], [0., 0.]);
     assert!(result.schedule.objective.abs() < 1e-6);
     assert!(result.bound.upper_bound.abs() < 1e-5);
@@ -223,6 +232,8 @@ fn a_continuous_gate_finds_an_interior_opening_for_a_required_flow() {
     let bounded = SchedulingProblem::new(&continuous(None, vec![3., 3.]))
         .unwrap()
         .solve_with_gap(&within(10.), 1e-4)
+        .unwrap()
+        .verified
         .unwrap();
     assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
     assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs().max(1.));

@@ -10,7 +10,7 @@ use crate::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,7 +24,9 @@ struct State<C, P> {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
     pub(crate) controls: Controls,
-    pub(crate) time: crate::ScheduleTime,
+    /// Time partitions of the controls. Absent for controls supplied by the
+    /// caller, which are reconstructed on the steps of the case.
+    pub(crate) time: Option<crate::ScheduleTime>,
     pub(crate) transport_substeps: usize,
     verified_with: Option<TimeAccuracy>,
 }
@@ -33,7 +35,7 @@ impl Plan {
     fn verified(schedule: &Schedule, controls: Controls, accuracy: &TimeAccuracy) -> Self {
         Self {
             controls,
-            time: schedule.time.clone(),
+            time: Some(schedule.time.clone()),
             transport_substeps: schedule.transport_substeps,
             verified_with: Some(accuracy.clone()),
         }
@@ -64,7 +66,9 @@ impl Plan {
                 row.drain(..first);
             }
         }
-        self.time.advance(time);
+        if let Some(partitions) = &mut self.time {
+            partitions.advance(time);
+        }
         self.verified_with = None;
     }
 }
@@ -117,11 +121,11 @@ impl SchedulingProblem<'_> {
         let mut next = Self::from_owned(case)?;
         if retain_start && let Some(mut start) = self.plan.take() {
             start.verified_with = None;
-            if self.problem.layout.components.node != next.problem.layout.components.node {
-                start.time = next
-                    .problem
-                    .layout
-                    .schedule_time(&next.problem.data.topology);
+            if self.problem.layout.components.node != next.problem.layout.components.node
+                && start.time.is_some()
+            {
+                let problem = &next.problem;
+                start.time = Some(problem.layout.schedule_time(&problem.data.topology));
             }
             next.plan = Some(start);
         }
@@ -150,15 +154,17 @@ impl SchedulingProblem<'_> {
         Ok(())
     }
 
-    /// Start the next solve from these controls. If they cannot be simulated
-    /// with the current inputs, the search begins without them.
+    /// Start the next solve from physical controls on this case's grid. They
+    /// are reconstructed with the current inputs, on finer steps where a
+    /// hydraulic step fails; if they cannot be simulated, the search begins
+    /// without them. Unit states and gate positions remain free wherever the
+    /// case permits, and a better schedule replaces them.
     pub fn start_from(&mut self, controls: Controls) {
-        let problem = &self.problem;
         self.schedule = None;
         self.plan = Some(Plan {
             controls,
-            time: problem.layout.schedule_time(&problem.data.topology),
-            transport_substeps: problem.routing.transport_substeps,
+            time: None,
+            transport_substeps: self.problem.routing.transport_substeps,
             verified_with: None,
         });
     }
@@ -193,13 +199,13 @@ impl SchedulingProblem<'_> {
     }
 
     fn restore_schedule(&self, plan: &Plan) -> Result<Option<Schedule>, Error> {
-        let Some(accuracy) = &plan.verified_with else {
+        let (Some(accuracy), Some(time)) = (&plan.verified_with, &plan.time) else {
             return Ok(None);
         };
         let mut physical = self
             .problem
             .on_time_before(
-                &plan.time,
+                time,
                 plan.transport_substeps,
                 crate::deadline::Deadline::default(),
             )?

@@ -252,7 +252,8 @@ fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
     let result = SchedulingProblem::new(&c)
         .unwrap()
         .solve(&SolveOptions::default())
-        .unwrap();
+        .unwrap()
+        .schedule;
     assert!(!result.validation.feasible);
 }
 /// The level falls while the unit runs, so one discharge cannot give the same
@@ -265,7 +266,10 @@ fn power_held_at_every_moment_is_not_replaced_by_its_mean() {
     assert!((solve(&c).unit_power[0][0] - 10.).abs() < 1e-6);
     set_limits(&mut c, vec![power().always()]);
     let options = within(3.);
-    let held = SchedulingProblem::new(&c).unwrap().solve(&options);
+    let held = SchedulingProblem::new(&c)
+        .unwrap()
+        .solve(&options)
+        .map(|r| r.schedule);
     assert!(!held.is_ok_and(|s| s.validation.feasible));
 }
 #[test]
@@ -350,7 +354,7 @@ fn a_plant_is_charged_when_its_first_unit_starts_and_its_last_one_stops() {
             prescribe(&mut plan, unit, on);
         }
         let mut problem = SchedulingProblem::new(&plan).unwrap();
-        let schedule = problem.solve(&options).unwrap();
+        let schedule = problem.solve(&options).unwrap().schedule;
         if !schedule.validation.feasible {
             continue;
         }
@@ -374,6 +378,8 @@ fn a_plant_is_charged_when_its_first_unit_starts_and_its_last_one_stops() {
     let result = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(&options, 1e-4)
+        .unwrap()
+        .verified
         .unwrap();
     assert!((result.schedule.objective - best.0).abs() < 1e-3 * best.0.abs());
     assert!(result.bound.upper_bound >= best.0 - 1e-6);

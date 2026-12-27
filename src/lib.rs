@@ -49,8 +49,7 @@ pub use river::wave::RiverWave;
 pub use schedule::refinement::{TimeAccuracy, TimeIntegrationError};
 pub use schedule::solution::{Controls, HeadGuess, Schedule, Validation};
 pub use schedule::{
-    BoundedOutcome, BoundedReport, InflowValues, SchedulingProblem, SearchEvent, SearchStep,
-    SolveReport, Trial,
+    BoundedReport, InflowValues, SchedulingProblem, SearchEvent, SearchStep, SolveReport, Trial,
 };
 
 use serde::{Deserialize, Serialize};
@@ -82,17 +81,6 @@ pub enum Error {
     /// still exist.
     #[error("no solution: {0}")]
     NoSolution(String),
-    /// A verified schedule was found, but its bound is not tight enough.
-    /// The gap is `(upper_bound - verified) / max(1, |verified|)`.
-    #[error(
-        "case objective gap {gap} exceeds requested {requested} (verified {verified}, upper bound {upper_bound})"
-    )]
-    GapNotReached {
-        gap: f64,
-        requested: f64,
-        verified: f64,
-        upper_bound: f64,
-    },
     /// The time allowance in `SolveOptions` ran out before a result was found.
     #[error("solve time allowance expired")]
     TimeLimit,

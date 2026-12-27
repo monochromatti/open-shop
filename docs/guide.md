@@ -15,7 +15,7 @@ use openshop::{ScheduleCase, SchedulingProblem, SolveOptions};
 
 fn optimize(case: &ScheduleCase) -> Result<(), openshop::Error> {
     let mut problem = SchedulingProblem::new(case)?;
-    let schedule = problem.solve(&SolveOptions::default())?;
+    let schedule = problem.solve(&SolveOptions::default())?.schedule;
     if schedule.validation.feasible {
         println!("Objective: {}", schedule.objective);
     }
@@ -33,11 +33,9 @@ nix develop -c cargo run --release -p openshop --example schedule -- case.json 6
 
 | Method | Purpose |
 | --- | --- |
-| `solve(&options)` | Search over discrete choices and nonlinear dispatch. Reuse compatible retained controls. |
-| `solve_report(&options)` | Solve as `solve` and return the timed search steps. |
-| `bounded_report(&options, gap)` | Inspect a case-wide search without modifying the saved plan. |
-| `solve_with_gap(&options, gap)` | Save only a replayed plan within a numerical case-wide objective gap. |
-| `solve_from(&controls, &options)` | Start the same search from supplied controls. |
+| `solve(&options)` | Search over discrete choices and nonlinear dispatch, starting from saved controls. Returns the schedule and the timed search steps. |
+| `solve_with_gap(&options, gap)` | The same search, until a case-wide objective bound is within `gap`. Saves the schedule only then. |
+| `start_from(controls)` | Start the next solve from supplied controls. |
 | `refine(&controls, &options)` | Improve continuous dispatch with discrete choices fixed. Retain a better verified starting schedule. |
 | `reconstruct(&controls)` | Solve the hydraulic equations for prescribed controls, without optimization. |
 | `validate_replay(&schedule, &accuracy)` | Independently reconstruct on finer time partitions and compare integration error. |
@@ -51,7 +49,6 @@ allowance, iteration limit, nonlinear tolerance and time accuracy.
 | Error | Meaning |
 | --- | --- |
 | `TimeLimit` | The allowance ran out before any result. |
-| `GapNotReached` | `solve_with_gap` found a verified schedule, but the bound is too loose. Carries both values. |
 | `Infeasible` | No schedule keeps every limit at the times where the operating grid allows changes. A small pond without a spillway is a common cause: it must hold a release that arrives or stops within an interval. |
 | `NoSolution` | The search ended without a verified candidate. |
 | `Numerical` | A singular or nonfinite evaluation. |
@@ -63,9 +60,9 @@ of any length helped), `iteration_limit`, `local_infeasibility`, `time_limit` or
 `evaluation_error`. Only the first two count as `converged()`. Check physical
 validation separately.
 
-`solve_report` adds `first_verified`, when a schedule first passed
-reconstruction and finer replay, and `elapsed`, both measured after case
-preparation. `report.events` lists each finished `WarmStart`, `Dispatch` and
+The `SolveReport` of `solve` holds the `schedule`, `first_verified`, when a
+schedule first passed reconstruction and finer replay, and `elapsed`, both
+measured after case preparation. `report.events` lists each finished `WarmStart`, `Dispatch` and
 `Refinement` step; a step with a schedule carries a `Trial` with `verified`,
 objective, iterations and `solver_status`. The JSON example prints these to
 standard error.
@@ -229,21 +226,23 @@ To require a gap before saving a plan:
 
 ```rust,ignore
 let options = openshop::SolveOptions { time_limit: 30., ..Default::default() };
-let schedule = problem.solve_with_gap(&options, 0.05)?.schedule;
+let report = problem.solve_with_gap(&options, 0.05)?;
+match report.verified {
+    Some(result) if result.bound.relative_gap <= 0.05 => save(result.schedule),
+    Some(result) => println!("gap {} too wide", result.bound.relative_gap),
+    None => println!("no verified schedule below {}", report.upper_bound),
+}
 ```
 
 The gap is `(upper_bound - feasible_value) / max(1, abs(feasible_value))`,
-checked after reconstruction and finer replay. An error leaves the saved plan
-unchanged. All stages share one cooperative allowance: model translation and
-native solver calls may finish after it.
-
-`problem.bounded_report(&options, 0.05)?` runs the same search without saving
-anything, and tightens the bound in the time that is left. Its `outcome` is
-`BoundedOutcome::Verified(result)`, with the schedule and its bound even when
-the gap exceeds the target, or `BoundedOutcome::Unverified` with only the upper
-bound, which does not prove infeasibility. Invalid inputs, failed solver calls
-and the absence of any finite bound are errors. `first_verified` includes
-rechecking a saved plan.
+checked after reconstruction and finer replay. The report holds the best
+verified schedule with its bound even when the gap exceeds the target, and the
+search tightens the bound in the time that is left, but only a schedule within
+the target becomes the saved plan. `verified` is absent if no schedule passed,
+which does not prove infeasibility. Invalid inputs, failed solver calls and the
+absence of any finite bound are errors. All stages share one cooperative
+allowance: model translation and native solver calls may finish after it.
+`first_verified` includes rechecking a saved plan.
 
 The bound covers all permitted commitments, whichever plans were tried, but
 only on the time steps of the case, not finer steps or continuous time. A
@@ -263,21 +262,23 @@ Reuse the same problem after input changes or execution of a schedule:
 
 ```rust,ignore
 let mut problem = SchedulingProblem::new(&case)?;
-let first = problem.solve(&options)?;
+let first = problem.solve(&options)?.schedule;
 problem.advance(executed_through)?;
 problem.update(|inputs| inputs.prices = new_prices)?;
-let next = problem.solve(&options)?;
+let next = problem.solve(&options)?.schedule;
 
 let checkpoint = serde_json::to_vec(&problem)?;
 let mut restored: SchedulingProblem<'static> = serde_json::from_slice(&checkpoint)?;
-let next = restored.solve(&options)?;
+let next = restored.solve(&options)?.schedule;
 ```
 
 A rejected update leaves the previous problem intact. Compatible control axes
 retain the previous start. `problem.schedule()` returns the latest verified
 schedule for the current inputs; `set_schedule` imports a plan after
-reconstruction and replay. `start_from` only suggests controls for the next solve, such as
-those that `controls.for_case(&old_case, &new_case, shift)` takes from another horizon.
+reconstruction and replay. `start_from` only suggests controls for the next solve, such as those that
+`controls.for_case(&old_case, &new_case, shift)` takes from another horizon. They
+are reconstructed on the steps of the case, refined where a hydraulic step fails,
+and dropped if they cannot be simulated.
 
 Serde saves inputs, executed history, controls and time partitions, not a live solver
 session. Use durable application storage.

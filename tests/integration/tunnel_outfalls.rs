@@ -78,9 +78,9 @@ fn a_directed_outfall_cannot_create_reverse_river_release() {
     let mut c = case(RiverTransport::Fixed { delay: 0.5 });
     c.system.tunnels[0].source = "Tail".into();
     c.system.tunnels[0].target = "Upper".into();
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let mut problem = SchedulingProblem::new(&c).unwrap();
     assert!(matches!(
-        problem.bounded_report(&SolveOptions::default(), 0.05),
+        problem.solve_with_gap(&SolveOptions::default(), 0.05),
         Err(Error::Infeasible(_))
     ));
     assert!(!try_solve(&c).unwrap().validation.feasible);

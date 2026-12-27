@@ -138,6 +138,8 @@ fn the_plan_runs_at_low_tide_and_the_bound_holds() {
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(&options, 0.02)
+        .unwrap()
+        .verified
         .unwrap();
     let schedule = result.schedule;
     assert!(schedule.validation.feasible);

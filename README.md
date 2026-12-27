@@ -22,7 +22,7 @@ In Rust, prepare a `ScheduleCase` and solve it:
 
 ```rust,ignore
 let mut problem = openshop::SchedulingProblem::new(&case)?;
-let schedule = problem.solve(&openshop::SolveOptions::default())?;
+let schedule = problem.solve(&openshop::SolveOptions::default())?.schedule;
 ```
 
 Check `schedule.validation.feasible` before using the result.

@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         serde_json::from_str(include_str!("data/tabulated_cascade.json"))?
     };
-    let report = SchedulingProblem::new(&case)?.solve_report(&SolveOptions {
+    let report = SchedulingProblem::new(&case)?.solve(&SolveOptions {
         time_limit: seconds,
         ..Default::default()
     })?;

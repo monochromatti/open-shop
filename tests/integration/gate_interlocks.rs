@@ -176,7 +176,8 @@ fn prescribed_units_cannot_bypass_a_gate_closure_wait() {
     let s = SchedulingProblem::new(&c)
         .unwrap()
         .solve(&within(3.))
-        .unwrap();
+        .unwrap()
+        .schedule;
     assert!(!s.validation.feasible);
 }
 

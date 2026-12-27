@@ -13,21 +13,16 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
-/// Outcome of a case-wide search, independent of whether the requested gap was met.
-#[derive(Debug)]
-pub enum BoundedOutcome {
-    /// Reconstructed and checked by finer replay.
-    Verified(Box<BoundedSchedule>),
-    /// No feasible value to compare with this numerical upper bound.
-    /// This does not establish infeasibility.
-    Unverified { upper_bound: f64 },
-}
-
-/// A bounded search can produce a useful incumbent even outside the target.
-/// Times start after case preparation and include rechecking a saved schedule.
+/// A case-wide search, whether or not it met the requested gap. Times start
+/// after case preparation and include rechecking a saved schedule.
 #[derive(Debug)]
 pub struct BoundedReport {
-    pub outcome: BoundedOutcome,
+    /// The best schedule that passed reconstruction and finer replay, with its
+    /// bound. Absent if none did, which does not establish infeasibility.
+    pub verified: Option<BoundedSchedule>,
+    /// Numerical upper bound on the income of every schedule on the time steps
+    /// of the case.
+    pub upper_bound: f64,
     /// When a schedule first passed reconstruction and finer replay.
     pub first_verified: Option<Duration>,
     pub elapsed: Duration,
@@ -72,12 +67,9 @@ impl PreparedProblem<'_> {
         let (controls, time) = (start.controls()?, (&start.time, start.transport_substeps));
         let start = Some((&controls, Some(time)));
         let found = self.search_schedule(options, start, scope, 0., &mut trace)?;
-        match self.compare(found, scope)? {
-            BoundedOutcome::Verified(result) => Ok(*result),
-            BoundedOutcome::Unverified { .. } => Err(Error::NoSolution(
-                "the supplied schedule failed finer replay".into(),
-            )),
-        }
+        self.compare(found, scope)?
+            .0
+            .ok_or_else(|| Error::NoSolution("the supplied schedule failed finer replay".into()))
     }
 
     /// Search all plans of the case until the gap is met, starting from a saved
@@ -110,25 +102,30 @@ impl PreparedProblem<'_> {
                 found.relaxation = Ok(tighter);
             }
         }
-        let outcome = self.compare(found, BoundScope::Case)?;
+        let (verified, upper_bound) = self.compare(found, BoundScope::Case)?;
         Ok(BoundedReport {
-            outcome,
+            verified,
+            upper_bound,
             first_verified: trace.first_verified,
             elapsed: trace.started.elapsed(),
             events: trace.events,
         })
     }
 
-    fn compare(&self, found: Found, scope: BoundScope) -> Result<BoundedOutcome, Error> {
+    /// The verified schedule with its bound, and the upper bound.
+    fn compare(
+        &self,
+        found: Found,
+        scope: BoundScope,
+    ) -> Result<(Option<BoundedSchedule>, f64), Error> {
         let relaxation = found.relaxation?;
         Ok(match found.schedule {
             Some(schedule) if schedule.validation.feasible => {
                 let bound = ObjectiveBound::new(self, &schedule, scope, &relaxation)?;
-                BoundedOutcome::Verified(Box::new(BoundedSchedule { schedule, bound }))
+                let upper_bound = bound.upper_bound;
+                (Some(BoundedSchedule { schedule, bound }), upper_bound)
             }
-            _ => BoundedOutcome::Unverified {
-                upper_bound: relaxation.upper_bound,
-            },
+            _ => (None, relaxation.upper_bound),
         })
     }
 

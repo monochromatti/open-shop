@@ -193,6 +193,8 @@ fn plans_with_other_outlets_meet_their_equations_and_bounds() {
         let s = SchedulingProblem::new(&c)
             .unwrap()
             .solve_with_gap(&SolveOptions::default(), GAP)
+            .unwrap()
+            .verified
             .unwrap();
         let plan = &s.schedule;
         assert!(plan.validation.feasible, "{outlet:?}");
@@ -223,7 +225,7 @@ fn optimized_dispatch_uses_the_receiving_level_slice() {
             curvature: 0.,
         };
         let mut problem = SchedulingProblem::new(&c).unwrap();
-        let s = problem.solve(&SolveOptions::default()).unwrap();
+        let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
         assert!(s.validation.feasible, "{:?}", s.validation);
         let flows = [s.unit_flow[0][0], s.unit_flow[1][0]];
         let initial = receiving;
@@ -243,6 +245,8 @@ fn optimized_dispatch_uses_the_receiving_level_slice() {
         let bounded = SchedulingProblem::new(&c)
             .unwrap()
             .solve_with_gap(&SolveOptions::default(), 1e-4)
+            .unwrap()
+            .verified
             .unwrap();
         assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
         assert!(bounded.bound.upper_bound - s.objective < 1e-3 * s.objective.abs());

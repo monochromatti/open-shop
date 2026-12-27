@@ -76,7 +76,9 @@ pub fn solve(case: &ScheduleCase) -> Schedule {
 
 /// What the solver returns, whether or not it is feasible.
 pub fn try_solve(case: &ScheduleCase) -> Result<Schedule, Error> {
-    SchedulingProblem::new(case)?.solve(&within(10.))
+    SchedulingProblem::new(case)?
+        .solve(&within(10.))
+        .map(|r| r.schedule)
 }
 
 /// The physical response of the case to prescribed controls.

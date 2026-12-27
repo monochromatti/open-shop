@@ -15,7 +15,7 @@ fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
     let options = within(8.);
     let case = cascade();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let first = problem.solve(&options).unwrap();
+    let first = problem.solve(&options).unwrap().schedule;
     assert!(first.validation.feasible, "{:?}", first.validation);
     let (mut finer, _) = problem
         .validate_replay(&first, &options.time_accuracy)
@@ -63,10 +63,10 @@ fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
     assert!(restored.schedule().is_none());
     assert!(restored.advance(1.).is_err());
     assert_eq!(restored.case().prices, 80.0.into());
-    let second = restored.solve(&options).unwrap();
+    let second = restored.solve(&options).unwrap().schedule;
     assert!(second.validation.feasible, "{:?}", second.validation);
     restored.advance(1.).unwrap();
-    let third = restored.solve(&options).unwrap();
+    let third = restored.solve(&options).unwrap().schedule;
     assert!(third.validation.feasible, "{:?}", third.validation);
     assert_eq!(third.operating_grid, vec![1., 2., 3.]);
 }
@@ -97,13 +97,13 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     };
     let case = ScheduleCase::new(system, vec![0., 1., 2.], vec![100., 100.]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let original = problem.solve(&options).unwrap();
+    let original = problem.solve(&options).unwrap().schedule;
     assert!(original.validation.feasible);
     assert!(problem.update(|f| f.prices = f64::NAN.into()).is_err());
     assert_eq!(problem.schedule().unwrap().objective, original.objective);
 
     problem.update(|case| case.prices = 200.0.into()).unwrap();
-    let repriced = problem.solve(&options).unwrap();
+    let repriced = problem.solve(&options).unwrap().schedule;
     assert!(repriced.validation.feasible);
     assert!((repriced.objective - 2. * original.objective).abs() < 1e-6);
 
@@ -121,12 +121,12 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
         time_limit: 1e-9,
         ..options.clone()
     };
-    let outcome = problem.solve(&interrupted);
+    let outcome = problem.solve(&interrupted).map(|r| r.schedule);
     let mut problem = resume(&problem);
     assert_eq!(problem.case().prices.at(0.), Some(400.));
     assert!(outcome.is_err() || !outcome.unwrap().validation.feasible);
     assert!(problem.schedule().is_none());
-    let replacement = problem.solve(&options).unwrap();
+    let replacement = problem.solve(&options).unwrap().schedule;
     assert!(replacement.validation.feasible);
     assert!(replacement.commitment[unit].iter().all(|&on| !on));
 }
@@ -151,7 +151,7 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
     );
     let mut options = within(5.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let first = problem.solve(&options).unwrap();
+    let first = problem.solve(&options).unwrap().schedule;
     assert!(first.time.node(0).len() > case.grid.len());
     problem
         .update(|c| {
@@ -159,14 +159,28 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
             c.system.reservoirs[0].inflow = Series::on_grid(&c.grid, inflow);
         })
         .unwrap();
-    assert!(problem.solve(&options).unwrap().validation.feasible);
+    assert!(
+        problem
+            .solve(&options)
+            .unwrap()
+            .schedule
+            .validation
+            .feasible
+    );
     options.time_accuracy = TimeAccuracy {
         absolute_storage: 20.,
         relative_storage: 1e-4,
         level: 1e-3,
         relative_objective: 1e-3,
     };
-    assert!(problem.solve(&options).unwrap().validation.feasible);
+    assert!(
+        problem
+            .solve(&options)
+            .unwrap()
+            .schedule
+            .validation
+            .feasible
+    );
 }
 
 #[test]
@@ -176,7 +190,8 @@ fn controls_follow_the_clock_and_the_names_of_a_later_case() {
     let schedule = SchedulingProblem::new(&first)
         .unwrap()
         .solve(&options)
-        .unwrap();
+        .unwrap()
+        .schedule;
     // The clock of the later case starts at hour 1, and it lists units in reverse.
     let mut later = first.clone();
     later.grid = vec![0., 1., 2., 3.];
@@ -188,7 +203,7 @@ fn controls_follow_the_clock_and_the_names_of_a_later_case() {
     }
     let mut again = SchedulingProblem::new(&first).unwrap();
     again.start_from(controls);
-    let report = again.solve_report(&options).unwrap();
+    let report = again.solve(&options).unwrap();
     let start = &report.events[0].step;
     assert!(matches!(start, openshop::SearchStep::WarmStart(Some(trial)) if trial.verified));
     assert!(report.schedule.objective >= schedule.objective - 1e-6 * schedule.objective.abs());
