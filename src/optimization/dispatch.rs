@@ -43,8 +43,8 @@ use super::{
     commitment, nlp,
     start::{DiscreteControls, StartingPoint},
 };
-use crate::operation::equations::OperatingExpressions;
 use crate::operation::limit_equations::LimitVariables;
+use crate::operation::limit_equations::OperatingExpressions;
 use crate::operation::limits::{Part, State};
 use crate::operation::points::OperatingPoints;
 use crate::{
@@ -244,7 +244,7 @@ pub(crate) fn assemble(
         flow: operating_flow,
         ..units
     };
-    crate::operation::equations::constrain(
+    crate::operation::limit_equations::constrain(
         &m,
         case,
         &problem.data.topology,

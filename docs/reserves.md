@@ -42,14 +42,6 @@ upward (or downward) activation must be deliverable at once.
 - **Hard or priced.** Without `shortfall_cost`, requirements are hard; with
   it, unserved MW is priced and reported in `ReserveSchedule`.
 
-## Hydraulics
-
-Each station's up and down operating points use the scheduled node heads,
-their own total discharge through the plant's `outlet`, and the unit conversion
-laws. Holding node heads fixed during the response is an approximation:
-activation routing, reservoir level changes and pressure transients during the
-activation are not modeled.
-
 ## What the groups do not encode
 
 - **Per-unit symmetry** (#148). FCR-N symmetry is enforced on the group totals, not
@@ -57,8 +49,9 @@ activation are not modeled.
 - **Droop and frequency-proportional activation** (#149). Capacity is a MW band. The
   regulating-strength (MW/Hz) characteristic and the shape of the FCR-D
   activation curve are not represented.
-- **Activation-dependent hydraulics** (#150). See above: heads stay at their
-  scheduled values.
+- **Activation-dependent hydraulics** (#150). Each station's operating points
+  use the scheduled node heads; activation routing, level changes and pressure
+  transients are not modeled.
 
 The test suite checks that a dispatch meeting all four obligations does not
 assign the same headroom twice. It also rejects allocations that are feasible

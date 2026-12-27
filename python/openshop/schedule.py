@@ -528,7 +528,7 @@ class Schedule[T: Time = datetime]:
         tunnels, which only limits look back on, follows from the simulation.
         """
         clock, end = self._clock, self._clock.hours(time)
-        case = json.loads(self._solution.carry_out(end))
+        case = json.loads(self._solution.restart_case(end))
         system = case["system"]
         values: dict[Observation[Limit], Record] = {}
 

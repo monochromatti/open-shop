@@ -167,6 +167,5 @@ fn restarting_preserves_delayed_arrivals_and_counted_observation_water() {
             "{whole:?} {continued:?}"
         );
         assert!(problem.restart_case(&full, 0.5).is_err());
-        assert!(problem.restart_case(&full, 3.).is_err());
     }
 }

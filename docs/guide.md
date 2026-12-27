@@ -42,64 +42,51 @@ nix develop -c cargo run --release -p openshop --example schedule -- case.json 6
 | `reconstruct(&controls)` | Solve the hydraulic equations for prescribed controls, without optimization. |
 | `validate_replay(&schedule, &accuracy)` | Independently reconstruct on finer time partitions and compare integration error. |
 
-For an optimized result, require `schedule.validation.feasible`. A reconstruction
-alone checks feasibility on its own grid. When checking replay yourself, require
-both `fine.validation.feasible` and `error.converged()`. Neither establishes
-global optimality or a rigorous continuous-time error bound. `SolveOptions`
-controls time allowance, iteration limit, nonlinear tolerance and time accuracy.
-A solve that runs out of time before it has a result returns `Error::TimeLimit`. `solve_with_gap`
-returns `Error::GapNotReached` with the verified value and upper bound when
-the bound is too loose. `Error::Infeasible` means that no schedule can keep every
-limit at the times where the operating grid allows changes. A small pond without a
-spillway is a common cause: if a release arrives or stops in the middle of an
-interval, the pond must hold the difference until the interval ends. `Error::NoSolution`
-means a search ended without a verified candidate, and `Error::Numerical` a singular or nonfinite evaluation.
-`solver_status` reports how the nonlinear dispatch stopped (`optimal`,
-`acceptable`, `stalled`, `iteration_limit`, `local_infeasibility`, `time_limit` or
-`evaluation_error`). An `acceptable` stop means that no small change raises
-income by more than the accuracy asked for, or that the solve only returned
-to its limits. It leaves stationarity unverified. At a `stalled` point within
-the limits no step of any length helped. Only `optimal` and `acceptable`
-return true from `SolverStatus::converged()`. Check
-physical validation separately.
+Use a result only if `schedule.validation.feasible`. A reconstruction checks
+feasibility on its own grid; when checking replay yourself, require both
+`fine.validation.feasible` and `error.converged()`. Neither establishes global
+optimality or a continuous-time error bound. `SolveOptions` sets the time
+allowance, iteration limit, nonlinear tolerance and time accuracy.
 
-`solve_report` returns the same schedule in `report.schedule`, with
-`first_verified`, the time at which a step first produced a schedule that
-passed reconstruction and finer replay, and `elapsed`. Both start after case
-preparation. `report.events` lists each finished step with its elapsed time:
-`WarmStart`, `Dispatch` and `Refinement`. A step
-without a schedule carries `None`; otherwise a `Trial` gives `verified`,
-objective, iterations and `solver_status`. Use the verified schedule for
-income and the case-wide bound for a numerical gap.
-The JSON example prints these steps and a
-`solve first_verified=… elapsed=… objective=…` line to standard error.
+| Error | Meaning |
+| --- | --- |
+| `TimeLimit` | The allowance ran out before any result. |
+| `GapNotReached` | `solve_with_gap` found a verified schedule, but the bound is too loose. Carries both values. |
+| `Infeasible` | No schedule keeps every limit at the times where the operating grid allows changes. A small pond without a spillway is a common cause: it must hold a release that arrives or stops within an interval. |
+| `NoSolution` | The search ended without a verified candidate. |
+| `Numerical` | A singular or nonfinite evaluation. |
 
-A single `solve` call chooses commitments, restores hydraulic feasibility and
-refines income. One search tree covers unit states, listed gate positions
-and river operating states. Its relaxation conserves energy through
-reservoirs, tunnels and units, so it accounts for friction and falling
-levels. Nonlinear dispatch and replay value several complete plans at once, one
-on each processor besides the one that searches. A saved schedule sets the
-value to exceed.
-The search stops at a gap of `time_accuracy.relative_objective`, since time
-steps resolve income no further.
-There is no need to call `refine` separately. That method is for studies
-where the supplied discrete decisions must remain fixed.
+`solver_status` reports how the nonlinear dispatch stopped: `optimal`,
+`acceptable` (no small change raises income by more than the accuracy, or the
+solve only returned to its limits; stationarity unverified), `stalled` (no step
+of any length helped), `iteration_limit`, `local_infeasibility`, `time_limit` or
+`evaluation_error`. Only the first two count as `converged()`. Check physical
+validation separately.
 
-The commitment search keeps every operating interval available for
-switching. The case can impose minimum run times and other restrictions.
-An ordinary solve searches for a good feasible schedule and gives no
-optimality guarantee. Use [objective bounds](#objective-bounds) when
-the application must enforce a gap before saving a plan.
+`solve_report` adds `first_verified`, when a schedule first passed
+reconstruction and finer replay, and `elapsed`, both measured after case
+preparation. `report.events` lists each finished `WarmStart`, `Dispatch` and
+`Refinement` step; a step with a schedule carries a `Trial` with `verified`,
+objective, iterations and `solver_status`. The JSON example prints these to
+standard error.
 
-`Schedule::controls()` extracts operating decisions and head guesses. In
-`Controls`, a fixed-speed pump's discharge is a guess; its characteristic
-determines flow. Only junction entries of `HeadGuess` initialize pressure.
-A case without units, rivers or tunnels leaves their rows empty, as does
-`Controls::default()`.
-Guesses choose a pressure allocation when underdetermined; they do not override
-physical equations. See the [paper](../paper/paper.pdf) for the solution method
-and [model scope](model-validity.md) for assumptions and limits.
+One `solve` call chooses commitments, restores hydraulic feasibility and
+refines income. One search tree covers unit states, listed gate positions and
+river operating states, and every operating interval is available for
+switching. Nonlinear dispatch and replay value complete plans in parallel, and
+a saved schedule sets the value to exceed. The search stops at a gap of
+`time_accuracy.relative_objective`, since time steps resolve income no further,
+and gives no optimality guarantee; use [objective bounds](#objective-bounds) to
+enforce one. Call `refine` only when the supplied discrete decisions must stay
+fixed.
+
+`Schedule::controls()` extracts operating decisions and head guesses. A
+fixed-speed pump's discharge in `Controls` is a guess, since its characteristic
+determines flow, and only junction entries of `HeadGuess` initialize pressure.
+Guesses choose a pressure allocation when it is underdetermined; they do not
+override physical equations. Absent units, rivers or tunnels leave their rows
+empty, as in `Controls::default()`. See the [paper](../paper/paper.pdf) for the
+method and [model scope](model-validity.md) for assumptions and limits.
 
 ## Economic accounting
 
@@ -228,83 +215,47 @@ the schedule failed at least one check.
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
 the schedule and bounds the income of every schedule on the time steps of the
-case. With a verified plan and finite variable bounds, PIQP first
-prices the continuous relaxation of the linear master. OpenSHOP recomputes
-an upper bound from those row prices, including the contribution from
-any residual in the dual equations. SCIP can tighten this bound within
-the remaining allowance. Model construction and individual solver calls can overrun the allowance.
+case. With a verified plan and finite variable bounds, PIQP first prices the
+continuous relaxation of the linear master, and OpenSHOP recomputes an upper
+bound from those row prices, including any residual in the dual equations.
+SCIP can tighten it within the remaining allowance.
 `BoundScope::ScheduleUnitCommitment` fixes the supplied unit states; both scopes
-enforce case prescriptions. The report gives the reconstructed value, best
-available numerical upper bound, and absolute and relative gaps.
-`coupled_upper_bound` is the nonlinear-pass bound when available.
+enforce case prescriptions. The report gives the reconstructed value, the best
+upper bound, absolute and relative gaps, and `coupled_upper_bound` from the
+nonlinear pass when available. `improve_with_bound(&schedule, scope, &options)`
+improves the schedule with the ordinary search and returns it with its bound.
 
-The bound applies to that finite model, not to other time steps or the
-continuous-time problem. `improve_with_bound(&schedule, scope, &options)`
-improves the schedule with the ordinary search and returns the result with its
-bound.
-
-To require a numerical gap before saving a plan, give the search and
-continuous dispatch a single time allowance in seconds.
+To require a gap before saving a plan:
 
 ```rust,ignore
-let options = openshop::SolveOptions {
-    time_limit: 30.,
-    ..Default::default()
-};
-let result = problem.solve_with_gap(&options, 0.05)?;
-let schedule = result.schedule;
+let options = openshop::SolveOptions { time_limit: 30., ..Default::default() };
+let schedule = problem.solve_with_gap(&options, 0.05)?.schedule;
 ```
 
-The second argument is a fraction. A value of 0.05 requires a 5% gap or
-better, measured as `(upper_bound - feasible_value) / max(1, abs(feasible_value))`.
-The solver checks this condition after reconstruction and finer replay.
-An error leaves the saved plan unchanged. Reconstruction, finer
-replay, model construction and the solver share one allowance. The limit is
-cooperative: model translation and native solver calls may finish after it.
+The gap is `(upper_bound - feasible_value) / max(1, abs(feasible_value))`,
+checked after reconstruction and finer replay. An error leaves the saved plan
+unchanged. All stages share one cooperative allowance: model translation and
+native solver calls may finish after it.
 
-Use `problem.bounded_report(&options, 0.05)?` to inspect the same search
-without saving anything. Match on `report.outcome`.
+`problem.bounded_report(&options, 0.05)?` runs the same search without saving
+anything, and tightens the bound in the time that is left. Its `outcome` is
+`BoundedOutcome::Verified(result)`, with the schedule and its bound even when
+the gap exceeds the target, or `BoundedOutcome::Unverified` with only the upper
+bound, which does not prove infeasibility. Invalid inputs, failed solver calls
+and the absence of any finite bound are errors. `first_verified` includes
+rechecking a saved plan.
 
-- `BoundedOutcome::Verified(result)` includes the schedule and its case-wide
-  bound, even when `result.bound.relative_gap` exceeds the requested target.
-  Verification concerns the physical schedule. Check the gap separately.
-- `BoundedOutcome::Unverified` gives only the upper bound. No schedule passed
-  verification within the search. This does not prove infeasibility.
-
-If an optional tightening pass times out before finding a finite dual bound,
-the search retains its earlier upper bound.
-Invalid inputs, failed solver calls and absence of any finite upper bound
-still return errors. The report times start at the search, after case preparation.
-`first_verified` includes rechecking a saved plan and is absent if no plan was
-verified.
-
-`bounded_report` and `solve` run the same search. They differ in the gap at which
-they stop, and `bounded_report` tightens the bound in the time that is left.
-
-The bound concerns the time steps of the case. A schedule can need finer steps to
-pass replay, and each hydraulic system then keeps its own. The bound is therefore
-compared with the income of the same controls on the steps of the case,
-`bound.value_on_case_steps`. It differs from `bound.feasible_value`, the income of
-the schedule on its own steps, by the error of the coarser steps. This value is
-`None` if the controls miss a limit on the steps of the case. The gap then uses
-`feasible_value`, and finer steps can account for part of it.
-
-The search stops by the income of the schedule on its own steps. Ask for a gap no
-smaller than the error of the time steps, or the final comparison can miss it.
-
-One search tree decides unit states, listed gate positions and river
-operating states, and dispatches each plan it finds. An existing plan sets
-the value to exceed. Adjustable gates need no decision of their own: the
-search chooses their discharge, and the opening follows from the discharge
-and the levels. Dispatch then optimizes the opening held in each interval.
-
-The upper bound covers all permitted commitments, whichever plans were tried. A
-failure to find a plan within the allowance does not establish infeasibility.
-
-The gap is numerical and applies only to the time steps of the case.
-A loose upper bound alone says little about actual lost revenue.
-The [benchmark notes](solver-experiments.md) show how to run a cold
-check and how to check a saved schedule.
+The bound covers all permitted commitments, whichever plans were tried, but
+only on the time steps of the case, not finer steps or continuous time. A
+schedule that needs finer steps to pass replay is therefore compared through
+`bound.value_on_case_steps`, the income of its controls on the case's steps.
+This differs from `bound.feasible_value` by the time-step error, and is `None`
+if those controls miss a limit on the case's steps; the gap then uses
+`feasible_value`. Ask for a gap no smaller than the time-step error. Adjustable
+gates need no decision of their own: the search chooses their discharge, and
+dispatch optimizes the opening held in each interval. The
+[benchmark notes](solver-experiments.md) show how to check a cold search or a
+saved schedule.
 
 ## Update, continue and save a problem
 
@@ -331,12 +282,13 @@ those that `controls.for_case(&old_case, &new_case, shift)` takes from another h
 Serde saves inputs, executed history, controls and time partitions, not a live solver
 session. Use durable application storage.
 
-Advance at an interior operating boundary. The elapsed prefix becomes storage,
+Advance at an operating boundary after the start with
+`problem.restart_case(&schedule, time)`. The elapsed prefix becomes storage,
 release, unit and gate history. Times remain absolute. A limit over a period that
 has begun keeps its value and price, and the executed part counts through the
 histories. Periods that have ended are dropped. A change of storage or level over a
-period cannot continue after a restart within it. `problem.carry_out(&schedule, time)`
-gives the same histories, also at the end of the horizon, where a new grid can follow.
+period cannot continue after a restart within it. At the end of the horizon the
+returned grid has a single time, and a new grid can follow.
 
 `case.with_grid(refined_grid)` adds decision times without moving existing
 boundaries or the windows of arrival limits. Map existing controls using

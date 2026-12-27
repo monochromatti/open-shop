@@ -404,8 +404,7 @@ fn a_horizon_can_follow_the_end_of_another() {
     let problem = SchedulingProblem::new(&c).unwrap();
     let day = solve(&c);
     let end = *c.grid.last().unwrap();
-    assert!(problem.restart_case(&day, end).is_err());
-    let mut next = problem.carry_out(&day, end).unwrap();
+    let mut next = problem.restart_case(&day, end).unwrap();
     assert_eq!(next.grid, [end]);
     let lake = &next.system.reservoirs[0];
     assert_eq!(lake.initial_storage, *day.storage[0].last().unwrap());

@@ -81,7 +81,7 @@ def test_a_schedule_continues_as_the_core_continues_it() -> None:
         least=bypass.flow >= 2,
     )
     first = base.solve(time_limit="1s")
-    core = json.loads(first._solution.carry_out(7.0))
+    core = json.loads(first._solution.restart_case(7.0))
     ours = lowered(base.continue_from(first, at=start + timedelta(hours=7)))
 
     def shifted(history: dict[str, list[float]]) -> tuple[list[float], list[float]]:

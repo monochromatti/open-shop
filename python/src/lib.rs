@@ -186,10 +186,10 @@ impl Solution {
     }
 
     /// The case after carrying out the schedule until an operating boundary, as JSON.
-    fn carry_out(slf: Py<Self>, py: Python<'_>, time: f64) -> PyResult<String> {
+    fn restart_case(slf: Py<Self>, py: Python<'_>, time: f64) -> PyResult<String> {
         let case = interruptible(py, move || {
             let solution = slf.get();
-            solution.problem.carry_out(&solution.schedule, time)
+            solution.problem.restart_case(&solution.schedule, time)
         })?;
         serde_json::to_string(&case).map_err(malformed)
     }

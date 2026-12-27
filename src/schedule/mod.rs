@@ -6,7 +6,6 @@ mod dispatch;
 mod inflow;
 pub use inflow::InflowValues;
 pub(crate) mod refinement;
-mod restart;
 mod state;
 pub(crate) mod trajectory;
 
@@ -203,17 +202,10 @@ impl<'a> SchedulingProblem<'a> {
         self.problem.river_release_history(schedule, river)
     }
 
-    /// Continue at an interior operating boundary, preserving executed controls
-    /// as physical history. Time remains absolute.
+    /// Continue at an operating boundary after the start, preserving executed
+    /// controls as physical history. Time remains absolute. At the end of the
+    /// horizon the grid of the result has a single time.
     pub fn restart_case(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
         self.problem.restart_case(schedule, time)
-    }
-
-    /// The case whose histories hold what the schedule does until `time`. As
-    /// [`Self::restart_case`], but `time` may also be the end of the horizon,
-    /// where the grid of the result has a single time and another horizon can
-    /// follow.
-    pub fn carry_out(&self, schedule: &Schedule, time: f64) -> Result<ScheduleCase, Error> {
-        self.problem.carry_out(schedule, time)
     }
 }

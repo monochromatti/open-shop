@@ -49,7 +49,7 @@ def test_the_past_of_arrivals_is_that_of_the_core(day: op.Schedule) -> None:
         )
     )
     schedule = known.solve(time_limit="1s")
-    core = json.loads(schedule._solution.carry_out(12.0))["limits"][1]["history"]
+    core = json.loads(schedule._solution.restart_case(12.0))["limits"][1]["history"]
     ours = lowered(known.continue_from(schedule, at=hour(12)))["limits"][1]["history"]
     core["times"] = [t - 12 for t in core["times"]]
     for a, b in pairwise(range(-12, 1)):
