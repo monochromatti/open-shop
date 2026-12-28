@@ -478,6 +478,9 @@ impl ElasticQp {
             program.x_upper[..reduced.n_red].copy_from_slice(&reduced.s_u);
             let mut res = quadratic::solve_similar(solver, &program, model.settings)?;
 
+            if res.status == Status::TimeLimit {
+                return Ok(res);
+            }
             if res.status != Status::Solved && !self.slack {
                 self.slack = true;
                 continue;
@@ -1144,6 +1147,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 eps_gap_abs: gap,
                 eps_gap_rel: gap,
                 max_iter: QP_MAX_ITERATIONS,
+                deadline: self.deadline.instant(),
                 ..quadratic::settings()
             },
         })
@@ -1168,6 +1172,9 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
             reduced.limit_step(qp, self.trust_radius);
             let sol = elastic.solve(&mut self.qp_solver, reduced, &model)?;
+            if sol.status == Status::TimeLimit {
+                return Ok(Step::Stop(SolverStatus::TimeLimit));
+            }
             if sol.status != Status::Solved {
                 self.trust_radius *= 0.5;
                 continue;

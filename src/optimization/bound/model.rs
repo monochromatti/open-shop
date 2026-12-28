@@ -139,7 +139,7 @@ impl PreparedProblem<'_> {
         cuts.add(cuts.energy.initial());
         if known.is_none()
             && deadline.remaining() > 0.
-            && let Some((upper_bound, columns, budget)) = cuts.priced()
+            && let Some((upper_bound, columns, budget)) = cuts.priced(deadline)
         {
             let volumes = master.affordable_volumes(self, &model, &columns, budget);
             let known = Some(Known {
@@ -186,7 +186,7 @@ impl PreparedProblem<'_> {
         // Without plans to dispatch, SCIP may solve the relaxation alone and
         // branch on heads and flows of the coupled equations.
         let remaining = || Duration::from_secs_f64(deadline.remaining());
-        let linear = cuts.tighten(deadline, |_| ())?;
+        let linear = cuts.tighten(deadline, deadline, |_| ())?;
         let mut upper_bound = smallest(smallest(prior, known), linear);
         let mut coupled_upper_bound = None;
         let closed = |bound: Option<f64>| matches!((bound, feasible), (Some(b), Some(v)) if relative_gap(b, v) <= max_relative_gap);
@@ -257,10 +257,12 @@ impl Cuts<'_> {
     /// A bound from a rough solution, the income that each column loses away
     /// from its best end, and the income that a schedule better than the
     /// verified one can lose, in units of the objective.
-    fn priced(&self) -> Option<(f64, Vec<Priced>, f64)> {
+    fn priced(&self, deadline: Deadline) -> Option<(f64, Vec<Priced>, f64)> {
         let value = self.feasible?;
         let program = Program::new(self.model, self.implied_upper, SHARE * SHARE)?;
-        let (bound, columns) = program.optimum()?.priced(self.model, &program.ranges())?;
+        let (bound, columns) = program
+            .optimum(deadline)?
+            .priced(self.model, &program.ranges())?;
         let upper = objective_upper_bound(Some(bound), self.income_unit)?;
         let budget = (upper - value + bound_margin(value)).max(0.) / self.income_unit;
         Some((upper.max(value), columns, budget))
@@ -269,7 +271,12 @@ impl Cuts<'_> {
     /// Solve and cut until no law is violated by more than the gap allows or
     /// the bound settles. `visit` receives each linear program with its
     /// solution. Returns the smallest bound.
-    fn tighten(&self, limit: Deadline, mut visit: impl FnMut(Start)) -> Result<Option<f64>, Error> {
+    fn tighten(
+        &self,
+        limit: Deadline,
+        hard_limit: Deadline,
+        mut visit: impl FnMut(Start),
+    ) -> Result<Option<f64>, Error> {
         let mut smallest = None;
         let mut last = f64::INFINITY;
         // A linear program between cuts only shows where to cut and which
@@ -282,8 +289,13 @@ impl Cuts<'_> {
                 break;
             }
             let program = Program::new(self.model, self.implied_upper, accuracy.max(finest));
+            let solve_limit = if smallest.is_none() {
+                hard_limit
+            } else {
+                limit
+            };
             let Some((program, solution)) = program.and_then(|p| {
-                let solution = p.optimum()?;
+                let solution = p.optimum(solve_limit)?;
                 Some((p, solution))
             }) else {
                 break;
@@ -337,7 +349,7 @@ impl Cuts<'_> {
             // The tree continues these cuts, so leave it half of the time.
             let half = deadline.within(Instant::now(), deadline.remaining() / 2.);
             let mut waiting = None;
-            let upper = self.tighten(half, |start| {
+            let upper = self.tighten(half, deadline, |start| {
                 if dispatcher.idle() {
                     dispatcher.complete(start);
                     waiting = None;

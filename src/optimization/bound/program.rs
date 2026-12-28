@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     Bounds,
+    deadline::Deadline,
     numerics::accuracy::{LINEAR, PHYSICAL},
     optimization::nlp::quadratic::{self, QUICK_PROOF},
 };
@@ -97,18 +98,19 @@ impl Program {
     }
 
     /// The continuous optimum, as near as the solver came.
-    pub fn optimum(&self) -> Option<Solution> {
-        self.solve(0., QUICK_PROOF).map(|(solution, _)| solution)
+    pub fn optimum(&self, deadline: Deadline) -> Option<Solution> {
+        self.solve(0., QUICK_PROOF, deadline)
+            .map(|(solution, _)| solution)
     }
 
     /// An optimum that keeps a distance above the solver's error from every
     /// limit, so that the resulting schedule respects them. If the ranges leave
     /// no point, the error is a row that shows it, when the solver found one.
-    pub fn point(&self) -> Result<Vec<f64>, Option<Row>> {
+    pub fn point(&self, deadline: Deadline) -> Result<Vec<f64>, Option<Row>> {
         // Small errors in every column can outweigh a contradiction, so a
         // quick proof need not hold.
         for proof in [QUICK_PROOF, PHYSICAL] {
-            let (solution, status) = self.solve(PHYSICAL, proof).ok_or(None)?;
+            let (solution, status) = self.solve(PHYSICAL, proof, deadline).ok_or(None)?;
             // Rounding can keep the solver from proving that a good point is
             // the optimum, so check the point itself.
             if status == Status::Solved || self.obeyed(&solution.point) {
@@ -134,13 +136,13 @@ impl Program {
 
     /// The point with states nearest to those of a plan,
     /// `min Σ_{on} (1 − x) + Σ_{off} x`.
-    pub fn nearest(&mut self, plan: &[(VarId, f64)]) -> Option<Vec<f64>> {
+    pub fn nearest(&mut self, plan: &[(VarId, f64)], deadline: Deadline) -> Option<Vec<f64>> {
         let mut distance = vec![0.; self.cost.len()];
         for &(state, value) in plan {
             distance[state.index()] = 1. - 2. * value;
         }
         let cost = std::mem::replace(&mut self.cost, distance);
-        let nearest = self.optimum();
+        let nearest = self.optimum(deadline);
         self.cost = cost;
         let nearest = nearest?;
         let possible = self.contradiction(&nearest.prices).is_none();
@@ -165,6 +167,7 @@ impl Program {
         plan: &[f64],
         reach: f64,
         switches: Option<f64>,
+        deadline: Deadline,
     ) -> Option<Vec<f64>> {
         let mut near = self.clone();
         near.rows.whole.fill(false);
@@ -186,7 +189,7 @@ impl Program {
         near.rows
             .propagate(all, &mut near.lb, &mut near.ub, &mut work)
             .ok()?;
-        near.optimum().map(|solution| solution.point)
+        near.optimum(deadline).map(|solution| solution.point)
     }
 
     pub fn fixed(&self, column: VarId) -> bool {
@@ -213,7 +216,8 @@ impl Program {
     /// solver receives neither. Decisions can determine a column up to
     /// rounding, and stretching such a range to one would turn the rounding
     /// into a contradiction.
-    fn solve(&self, margin: f64, proof: f64) -> Option<(Solution, Status)> {
+    fn solve(&self, margin: f64, proof: f64, deadline: Deadline) -> Option<(Solution, Status)> {
+        deadline.check().ok()?;
         let narrow = |l: f64, u: f64| {
             if u - l > 4. * margin {
                 (l + margin, u - margin)
@@ -293,9 +297,13 @@ impl Program {
             // Solves that converge need about 50. Others stop at rounding, and
             // more iterations change nothing.
             max_iter: 100,
+            deadline: deadline.instant(),
             ..quadratic::settings()
         };
         let solution = quadratic::solve(&program, settings).ok()?;
+        if solution.status == Status::TimeLimit {
+            return None;
+        }
         for (&j, y) in free.iter().zip(solution.x) {
             point[j] += width(j) * y;
         }
@@ -340,6 +348,7 @@ impl Program {
 mod tests {
     use super::*;
     use oximo::prelude::*;
+    use std::time::Instant;
 
     #[test]
     fn continuous_bound_prices_equalities_and_both_inequality_sides() {
@@ -352,7 +361,7 @@ mod tests {
         constraint!(model, z >= -1.);
         objective!(model, Max, 2. * x - z + 5.);
         let program = Program::new(&model, &[], PHYSICAL).unwrap();
-        let optimum = program.optimum().unwrap();
+        let optimum = program.optimum(Deadline::default()).unwrap();
         let bound = optimum.bound(&model, &program.ranges()).unwrap();
         assert!((7.5..7.50001).contains(&bound), "{bound}");
     }
@@ -369,7 +378,7 @@ mod tests {
         objective!(model, Max, flow);
         let mut program = Program::new(&model, &[], PHYSICAL).unwrap();
         (program.lb[1], program.ub[1]) = (0.5, 0.5 + 1e-8);
-        let point = program.point().ok().unwrap();
+        let point = program.point(Deadline::default()).ok().unwrap();
         assert!((point[0] - 0.5).abs() < 1e-5);
     }
 
@@ -380,5 +389,19 @@ mod tests {
         constraint!(model, x <= 1.);
         objective!(model, Max, x);
         assert!(Program::new(&model, &[], 0.).is_none());
+    }
+
+    #[test]
+    fn an_expired_deadline_stops_a_program_solve() {
+        let model = Model::new("timed");
+        variable!(model, 0. <= x <= 1.);
+        constraint!(model, x <= 0.5);
+        objective!(model, Max, x);
+        let program = Program::new(&model, &[], PHYSICAL).unwrap();
+        assert!(
+            program
+                .optimum(Deadline::after(Instant::now(), 0.))
+                .is_none()
+        );
     }
 }

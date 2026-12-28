@@ -5,8 +5,8 @@ keeps the smaller points that have no issue.
 
 ## Solver
 
-- Find a first schedule sooner and return on time, above all on fourteen days and
-  with spread-out river arrivals into a small forebay
+- Find a first schedule sooner, above all on fourteen days and with spread-out
+  river arrivals into a small forebay
   ([#111](https://github.com/monochromatti/straum/issues/111)).
 - Return the verified schedule when time runs out before the first upper bound
   ([#136](https://github.com/monochromatti/straum/issues/136)).

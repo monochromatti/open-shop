@@ -58,7 +58,7 @@ use super::{
     master::{Alternatives, Candidate, CommandColumns},
     program::Program,
 };
-use crate::Controls;
+use crate::{Controls, deadline::Deadline};
 use oximo::prelude::VarId;
 
 /// `Δ`, less than the half at which a state counts as switched.
@@ -87,6 +87,7 @@ impl Completion {
         mut point: Vec<f64>,
         columns: &CommandColumns,
         laws: impl Fn(&Controls) -> Option<Linearization>,
+        deadline: Deadline,
         mut abandon: impl FnMut() -> bool,
     ) -> Option<Self> {
         let states: Vec<_> = columns.alternatives().collect();
@@ -102,7 +103,8 @@ impl Completion {
                 point.resize(size + laws.columns.len(), 0.);
             }
             let last = again || laws.is_none();
-            if let Some(plan) = nearest_plan(&program, point, &states, last, &mut abandon) {
+            if let Some(plan) = nearest_plan(&program, point, &states, last, deadline, &mut abandon)
+            {
                 return Some(Self {
                     program,
                     laws,
@@ -113,7 +115,7 @@ impl Completion {
             if last || abandon() {
                 return None;
             }
-            point = program.optimum()?.point;
+            point = program.optimum(deadline)?.point;
             again = true;
         }
     }
@@ -127,9 +129,9 @@ impl Completion {
     }
 
     /// Switch states that raise income until none does.
-    pub fn improve(&mut self, mut abandon: impl FnMut() -> bool) {
+    pub fn improve(&mut self, deadline: Deadline, mut abandon: impl FnMut() -> bool) {
         let plan = std::mem::take(&mut self.plan);
-        self.plan = better_plan(&self.program, plan, &self.states, &mut abandon);
+        self.plan = better_plan(&self.program, plan, &self.states, deadline, &mut abandon);
     }
 }
 
@@ -140,6 +142,7 @@ fn nearest_plan(
     mut point: Vec<f64>,
     states: &[Alternatives],
     restart: bool,
+    deadline: Deadline,
     abandon: &mut impl FnMut() -> bool,
 ) -> Option<Vec<f64>> {
     let mut decisions = Decisions::new(program.clone());
@@ -156,7 +159,7 @@ fn nearest_plan(
         if abandon() {
             return None;
         }
-        match decisions.solve(&wanted)? {
+        match decisions.solve(&wanted, deadline)? {
             Outcome::Plan(point) => return Some(point),
             Outcome::Restart(nearest) if restart => point = nearest,
             Outcome::Restart(_) => return None,
@@ -169,13 +172,14 @@ fn better_plan(
     program: &Program,
     mut plan: Vec<f64>,
     states: &[Alternatives],
+    deadline: Deadline,
     abandon: &mut impl FnMut() -> bool,
 ) -> Vec<f64> {
     let columns: Vec<_> = states.iter().flat_map(|g| &g.columns).copied().collect();
     let mut income = program.income(&plan);
     let mut limit = None;
     while !abandon() {
-        let near = |limit| program.near(&columns, &plan, MOVE, limit);
+        let near = |limit| program.near(&columns, &plan, MOVE, limit, deadline);
         let moved = |x: &[f64]| -> f64 {
             let moves = columns
                 .iter()
@@ -198,7 +202,7 @@ fn better_plan(
             let j = v.index();
             target[j] += (small[j] - plan[j]) / MOVE;
         }
-        let Some(next) = nearest_plan(program, target, states, true, abandon) else {
+        let Some(next) = nearest_plan(program, target, states, true, deadline, abandon) else {
             break;
         };
         let change = program.income(&next) - income;
@@ -244,9 +248,17 @@ mod tests {
         for t in [0, 2, 4] {
             start[t] = 1.;
         }
-        let first = nearest_plan(&program, start, &states, true, &mut || false).unwrap();
+        let first = nearest_plan(
+            &program,
+            start,
+            &states,
+            true,
+            Deadline::default(),
+            &mut || false,
+        )
+        .unwrap();
         assert!((program.income(&first) - (6. - 4.5)).abs() < 1e-3);
-        let better = better_plan(&program, first, &states, &mut || false);
+        let better = better_plan(&program, first, &states, Deadline::default(), &mut || false);
         let on: Vec<_> = better[..6].iter().map(|x| x.round()).collect();
         assert_eq!(on, [0., 1., 0., 1., 0., 1.]);
     }
@@ -265,7 +277,14 @@ mod tests {
         let states: Vec<_> = (0..3).map(state).collect();
         let point = vec![0.9, 0.6, 0.2];
         let mut plans = std::collections::BTreeSet::new();
-        while let Some(plan) = nearest_plan(&program, point.clone(), &states, true, &mut || false) {
+        while let Some(plan) = nearest_plan(
+            &program,
+            point.clone(),
+            &states,
+            true,
+            Deadline::default(),
+            &mut || false,
+        ) {
             let on: Vec<_> = plan.iter().map(|x| *x > 0.5).collect();
             let others = (0..3).map(|t| (VarId(t), if on[t as usize] { 1. } else { -1. }));
             program.exclude(Cut {
@@ -307,7 +326,13 @@ mod tests {
             asked += 1;
             asked > 10_000
         };
-        let plan = better_plan(&program, vec![0.; 20], &states, &mut abandon);
+        let plan = better_plan(
+            &program,
+            vec![0.; 20],
+            &states,
+            Deadline::default(),
+            &mut abandon,
+        );
         assert_eq!(plan, [0.; 20]);
         assert!(asked < 1000, "{asked}");
     }

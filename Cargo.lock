@@ -916,7 +916,7 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 [[package]]
 name = "piqp"
 version = "0.1.0"
-source = "git+https://github.com/monochromatti/piqp-rs?rev=aca3a7b7967a8e0cd9f9291c22e654f1d9c3458e#aca3a7b7967a8e0cd9f9291c22e654f1d9c3458e"
+source = "git+https://github.com/monochromatti/piqp-rs?rev=6174528a1bbf15f78cd8cd53c4957b32539f655a#6174528a1bbf15f78cd8cd53c4957b32539f655a"
 dependencies = [
  "faer",
  "thiserror 2.0.21",

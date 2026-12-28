@@ -158,7 +158,7 @@ impl Dispatcher {
                             let abandon = || work.plan_waits() || deadline.check().is_err();
                             let near = |laws| {
                                 let (program, point) = (program.clone(), point.clone());
-                                Completion::near(program, point, &columns, laws, abandon)
+                                Completion::near(program, point, &columns, laws, deadline, abandon)
                             };
                             // The laws hold near one trajectory. Plans that
                             // contradict them can be far from it.
@@ -169,7 +169,7 @@ impl Dispatcher {
                                 if !found.load(Ordering::Relaxed) {
                                     value(plan.candidate(&columns));
                                 }
-                                plan.improve(abandon);
+                                plan.improve(deadline, abandon);
                                 value(plan.candidate(&columns));
                             }
                         }
