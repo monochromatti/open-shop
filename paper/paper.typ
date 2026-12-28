@@ -2635,8 +2635,8 @@ one cubic metre uniformly over the interval and reoptimized with the
 original unit commitment. In all twelve cases the change in income
 agreed with the local price to within $10^(-6)$ currency units.
 The forebay and inflow experiments are reproducible with the
-#link("https://github.com/monochromatti/open-shop/blob/930583d1c803dc03c0e5ccdd2b37dcc0c3a95ca6/src/schedule/tests.rs")[schedule tests]
-and the #link("https://github.com/monochromatti/open-shop/blob/930583d1c803dc03c0e5ccdd2b37dcc0c3a95ca6/tests/inflow_values.rs")[inflow tests].
+#link("https://github.com/monochromatti/straum/blob/930583d1c803dc03c0e5ccdd2b37dcc0c3a95ca6/src/schedule/tests.rs")[schedule tests]
+and the #link("https://github.com/monochromatti/straum/blob/930583d1c803dc03c0e5ccdd2b37dcc0c3a95ca6/tests/inflow_values.rs")[inflow tests].
 
 = Discussion
 
