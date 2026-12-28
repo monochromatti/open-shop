@@ -135,6 +135,7 @@ impl PreparedProblem<'_> {
             income_unit,
             feasible,
             gap: max_relative_gap,
+            deadline,
         };
         cuts.add(cuts.energy.initial());
         if known.is_none()
@@ -172,8 +173,7 @@ impl PreparedProblem<'_> {
                     Search::Improve(plan, _) => Some(Candidate::from_schedule(self, plan)?),
                     _ => None,
                 };
-                let upper_bound =
-                    cuts.search_plans(columns, dispatch, &laws, deadline, known, first)?;
+                let upper_bound = cuts.search_plans(columns, dispatch, &laws, known, first)?;
                 return Ok(Relaxation {
                     upper_bound,
                     coupled_upper_bound: None,
@@ -237,6 +237,8 @@ struct Cuts<'a> {
     /// Verified objective.
     feasible: Option<f64>,
     gap: f64,
+    /// End of the whole solve, at which a running linear program stops.
+    deadline: Deadline,
 }
 
 impl Cuts<'_> {
@@ -257,7 +259,7 @@ impl Cuts<'_> {
     /// verified one can lose, in units of the objective.
     fn priced(&self) -> Option<(f64, Vec<Priced>, f64)> {
         let value = self.feasible?;
-        let program = Program::new(self.model, self.implied_upper, SHARE * SHARE)?;
+        let program = Program::new(self.model, self.implied_upper, SHARE * SHARE, self.deadline)?;
         let (bound, columns) = program.optimum()?.priced(self.model, &program.ranges())?;
         let upper = objective_upper_bound(Some(bound), self.income_unit)?;
         let budget = (upper - value + bound_margin(value)).max(0.) / self.income_unit;
@@ -279,7 +281,12 @@ impl Cuts<'_> {
             if limit.check().is_err() {
                 break;
             }
-            let program = Program::new(self.model, self.implied_upper, accuracy.max(finest));
+            let program = Program::new(
+                self.model,
+                self.implied_upper,
+                accuracy.max(finest),
+                self.deadline,
+            );
             let Some((program, solution)) = program.and_then(|p| {
                 let solution = p.optimum()?;
                 Some((p, solution))
@@ -314,10 +321,10 @@ impl Cuts<'_> {
         columns: CommandColumns,
         dispatch: &'d Dispatch<'d>,
         laws: &'d Laws<'d>,
-        deadline: Deadline,
         known: Option<f64>,
         first: Option<Candidate>,
     ) -> Result<f64, Error> {
+        let deadline = self.deadline;
         order_equal_units(self.model, &columns);
         let bound = std::thread::scope(|scope| {
             let mut dispatcher = Dispatcher::start(
@@ -347,7 +354,7 @@ impl Cuts<'_> {
                 dispatcher.complete(start);
             }
             let accuracy = SHARE * budget(self.gap, 1.);
-            let program = Program::new(self.model, self.implied_upper, accuracy);
+            let program = Program::new(self.model, self.implied_upper, accuracy, self.deadline);
             search(
                 self.model,
                 self.energy,

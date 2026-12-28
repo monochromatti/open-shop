@@ -218,6 +218,7 @@ fn better_plan(
 #[cfg(test)]
 mod tests {
     use super::{super::cuts::Cut, *};
+    use crate::deadline::Deadline;
     use oximo::prelude::*;
 
     /// Water for three of six intervals, and a cost of running in each. The
@@ -235,7 +236,7 @@ mod tests {
             Max,
             sum!(price[t] * flow[t] - 1.5 * on[t] for t in 0..6usize)
         );
-        let program = Program::new(&model, &[], 1e-6).unwrap();
+        let program = Program::new(&model, &[], 1e-6, Deadline::default()).unwrap();
         let state = |t| Alternatives {
             columns: vec![VarId(t)],
         };
@@ -258,7 +259,7 @@ mod tests {
         variable!(model, on[t in 0..3usize], Bin);
         constraint!(model, sum!(on[t] for t in 0..3usize) <= 2.);
         objective!(model, Max, sum!(on[t] for t in 0..3usize));
-        let mut program = Program::new(&model, &[], 1e-6).unwrap();
+        let mut program = Program::new(&model, &[], 1e-6, Deadline::default()).unwrap();
         let state = |t| Alternatives {
             columns: vec![VarId(t)],
         };
@@ -297,7 +298,7 @@ mod tests {
             Max,
             sum!(price[g] * flow[g] - 4. * on[(g, 0)] for g in 0..4usize)
         );
-        let program = Program::new(&model, &[], 1e-6).unwrap();
+        let program = Program::new(&model, &[], 1e-6, Deadline::default()).unwrap();
         let state = |i| Alternatives {
             columns: vec![VarId(i)],
         };

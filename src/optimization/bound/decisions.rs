@@ -343,6 +343,7 @@ fn excluded<'c>(changes: impl Iterator<Item = &'c Change>) -> Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deadline::Deadline;
     use oximo::prelude::*;
 
     /// Three states share a little water, and two of them need the third.
@@ -368,7 +369,8 @@ mod tests {
         assert!(!plans.is_empty());
         // Ask for every combination in turn, most of which are impossible.
         for wanted in 0..16_u32 {
-            let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
+            let mut decisions =
+                Decisions::new(Program::new(&model, &[], 1e-6, Deadline::default()).unwrap());
             let wish = |&v: &VarId| (v, f64::from(wanted >> v.index() & 1));
             let states: Vec<_> = ids.iter().map(wish).collect();
             let found = loop {
@@ -405,7 +407,8 @@ mod tests {
         constraint!(model, d + g >= 1.);
         constraint!(model, x - 6. * d >= 0.);
         objective!(model, Max, x);
-        let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
+        let mut decisions =
+            Decisions::new(Program::new(&model, &[], 1e-6, Deadline::default()).unwrap());
         for state in 0..3 {
             assert!(decisions.decide(VarId(state), 1.));
         }
@@ -429,7 +432,8 @@ mod tests {
             constraint!(model, x[i] + x[j] == 1.);
         }
         objective!(model, Max, x[0]);
-        let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
+        let mut decisions =
+            Decisions::new(Program::new(&model, &[], 1e-6, Deadline::default()).unwrap());
         assert!(!decisions.decide(VarId(0), 1.));
     }
 }

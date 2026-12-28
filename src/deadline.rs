@@ -21,6 +21,11 @@ impl Deadline {
         Self { end }
     }
 
+    /// The instant itself, for solvers that check it on their own.
+    pub fn end(self) -> Option<Instant> {
+        self.end
+    }
+
     pub fn remaining(self) -> f64 {
         self.end.map_or(f64::INFINITY, |end| {
             end.saturating_duration_since(Instant::now()).as_secs_f64()

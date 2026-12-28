@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     Bounds,
+    deadline::Deadline,
     numerics::accuracy::{LINEAR, PHYSICAL},
     optimization::nlp::quadratic::{self, QUICK_PROOF},
 };
@@ -24,13 +25,20 @@ pub(super) struct Program {
     pub ub: Vec<f64>,
     /// Relative accuracy of the optimal value.
     accuracy: f64,
+    /// When a solve gives up and returns the point it has reached.
+    deadline: Deadline,
 }
 
 impl Program {
     /// A program solved to relative accuracy `accuracy`.
     /// `None` if the model has an unbounded column, a nonlinear row or
     /// inconsistent rows.
-    pub fn new(model: &Model, implied_upper: &[(usize, f64)], accuracy: f64) -> Option<Self> {
+    pub fn new(
+        model: &Model,
+        implied_upper: &[(usize, f64)],
+        accuracy: f64,
+        deadline: Deadline,
+    ) -> Option<Self> {
         let vars = model.resolved_variables();
         let n = vars.len();
         let (mut lb, mut ub): (Vec<_>, Vec<_>) = vars.iter().map(|v| (v.lb, v.ub)).unzip();
@@ -69,6 +77,7 @@ impl Program {
             lb,
             ub,
             accuracy,
+            deadline,
         })
     }
 
@@ -293,6 +302,7 @@ impl Program {
             // Solves that converge need about 50. Others stop at rounding, and
             // more iterations change nothing.
             max_iter: 100,
+            deadline: self.deadline.end(),
             ..quadratic::settings()
         };
         let solution = quadratic::solve(&program, settings).ok()?;
@@ -351,10 +361,17 @@ mod tests {
         constraint!(model, 2. * x == y);
         constraint!(model, z >= -1.);
         objective!(model, Max, 2. * x - z + 5.);
-        let program = Program::new(&model, &[], PHYSICAL).unwrap();
+        let program = Program::new(&model, &[], PHYSICAL, Deadline::default()).unwrap();
         let optimum = program.optimum().unwrap();
         let bound = optimum.bound(&model, &program.ranges()).unwrap();
         assert!((7.5..7.50001).contains(&bound), "{bound}");
+
+        // A solve that runs out of time still gives a valid bound.
+        let expired = Deadline::after(std::time::Instant::now(), 0.);
+        let program = Program::new(&model, &[], PHYSICAL, expired).unwrap();
+        let reached = program.optimum().unwrap();
+        let bound = reached.bound(&model, &program.ranges()).unwrap();
+        assert!(bound > 7.5 - 1e-9, "{bound}");
     }
 
     #[test]
@@ -367,7 +384,7 @@ mod tests {
         constraint!(model, 10. * head == 5. + 2e-8);
         constraint!(model, 16. * head == 8. + 1e-7);
         objective!(model, Max, flow);
-        let mut program = Program::new(&model, &[], PHYSICAL).unwrap();
+        let mut program = Program::new(&model, &[], PHYSICAL, Deadline::default()).unwrap();
         (program.lb[1], program.ub[1]) = (0.5, 0.5 + 1e-8);
         let point = program.point().ok().unwrap();
         assert!((point[0] - 0.5).abs() < 1e-5);
@@ -379,6 +396,6 @@ mod tests {
         variable!(model, x >= 0.);
         constraint!(model, x <= 1.);
         objective!(model, Max, x);
-        assert!(Program::new(&model, &[], 0.).is_none());
+        assert!(Program::new(&model, &[], 0., Deadline::default()).is_none());
     }
 }
