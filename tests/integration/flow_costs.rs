@@ -1,6 +1,6 @@
 //! Prices of released water, of changes and of deviations from flow targets.
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
     Reservoir {

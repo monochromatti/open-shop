@@ -1,7 +1,7 @@
 # Describing a watercourse
 
 The components, operating limits and market inputs of a `ScheduleCase`, and how
-OpenSHOP treats each. The [user guide](guide.md) shows how to solve a case and use
+Straum treats each. The [user guide](guide.md) shows how to solve a case and use
 the result. Units are as there: m³, m³/s, metres, hours, MW and currency/MWh.
 
 ## Values over time
@@ -11,7 +11,7 @@ requirements can all change over time. Each is a `Series`: one number, or values
 that hold from their times on.
 
 ```rust
-use openshop::{Boundary, ScheduleCase, Series};
+use straum::{Boundary, ScheduleCase, Series};
 
 fn forecast(case: &mut ScheduleCase) {
     // Currency/MWh, from hour 0, 6 and 22.
@@ -98,7 +98,7 @@ discharge grids. The envelope is independent of the efficiency knots and adds
 to the unit's static discharge limits.
 
 ```rust,no_run
-use openshop::{Bounds, DischargeInterpolation, TableCurve, TurbineOptions, TurbineTable};
+use straum::{Bounds, DischargeInterpolation, TableCurve, TurbineOptions, TurbineTable};
 let table = TurbineTable::new(
     vec![80.0, 120.0],
     vec![
@@ -108,7 +108,7 @@ let table = TurbineTable::new(
     vec![Bounds::new(5.0, 15.0), Bounds::new(5.0, 20.0)],
     TurbineOptions { interpolation: DischargeInterpolation::Pchip, ..Default::default() },
 )?;
-# Ok::<(), openshop::Error>(())
+# Ok::<(), straum::Error>(())
 ```
 
 Interpolation in discharge is linear or shape-preserving cubic Hermite (PCHIP),
@@ -149,7 +149,7 @@ The machines set the flow, so an outlet has no gate, and the level behind them
 follows from the total discharge and the level of the target.
 
 ```rust
-use openshop::{Element, Error, Passage, Plant, Section, TableCurve};
+use straum::{Element, Error, Passage, Plant, Section, TableCurve};
 
 fn outlets() -> Result<[Plant; 3], Error> {
     let station = |outlet| Plant {
@@ -214,7 +214,7 @@ or is dry. All three have the same `switching`:
 | `startup_cost`, `shutdown_cost` | Cost of each start and stop, which may change over time |
 
 ```rust
-use openshop::{HydroSystem, Series, Switching};
+use straum::{HydroSystem, Series, Switching};
 
 fn switching(system: &mut HydroSystem) {
     system.units[0].switching.startup_cost = 100.0.into();
@@ -247,7 +247,7 @@ exceeding one. All have the same form: a quantity, observed in windows of time,
 lies between a minimum and a maximum.
 
 ```rust
-use openshop::{Limit, LimitValue, Measure, Quantity, Series, Window};
+use straum::{Limit, LimitValue, Measure, Quantity, Series, Window};
 
 fn limits() -> Vec<Limit> {
     vec![
@@ -373,7 +373,7 @@ A known plan is a limit too. This one keeps a unit running until hour 6 and stop
 from then on. `solve` optimizes the flows and all states that remain free:
 
 ```rust
-use openshop::{Limit, Quantity, Series};
+use straum::{Limit, Quantity, Series};
 
 fn plan() -> Limit {
     Limit::new("Plan", Quantity::running("Unit 1"))
@@ -386,7 +386,7 @@ without it forces the unit to run. `when_starting(unit)` applies to a head
 difference at the moments when the unit starts:
 
 ```rust
-use openshop::{Limit, Quantity};
+use straum::{Limit, Quantity};
 
 fn heads() -> [Limit; 2] {
     let head = || Quantity::head("Lake", "Fjord");
@@ -415,7 +415,7 @@ Without an `allowance`, any deviation can be bought. The physical ranges of
 reservoirs, machines and rivers always hold. Two common costs need no other form:
 
 ```rust
-use openshop::{Limit, LimitValue, Measure, Quantity};
+use straum::{Limit, LimitValue, Measure, Quantity};
 
 fn costs() -> [Limit; 2] {
     [
@@ -471,13 +471,13 @@ that volume.
 For a joint value, include every participating reservoir in each cut's
 `storage` map. Set absent slopes explicitly to zero. Groups must be disjoint.
 Convert inputs to [SHOP's cut table conventions](https://docs.shop.sintef.energy/examples/water-values/water-values)
-before loading JSON. OpenSHOP accepts normalized tables. It does not parse
+before loading JSON. Straum accepts normalized tables. It does not parse
 native ProdRisk files. Use the income sign for `rhs` and actual volumes in
 million cubic metres for `reference_mm3`. Omit references already included
 in the constant. Storage in the rest of the case remains in m³.
 
 For price dependence, set `price` in currency/MWh on every slice in
-strictly increasing order. OpenSHOP computes a duration-weighted mean
+strictly increasing order. Straum computes a duration-weighted mean
 over the last 168 hours, or the whole horizon when shorter. It interpolates
 the two neighboring minimum incomes. Each can have a different binding cut
 and number of cuts. Outside the price grid the nearest slice applies.
@@ -507,7 +507,7 @@ therefore leaves both the schedule objective and gap unchanged.
 the whole passage. A tunnel that always runs full has one known loss:
 
 ```rust
-use openshop::{Element, Gate, Passage, Tunnel};
+use straum::{Element, Gate, Passage, Tunnel};
 
 fn tunnels() -> [Tunnel; 3] {
     // Loses 0.015 Q|Q| metres at the signed discharge Q.
@@ -540,7 +540,7 @@ split and is rejected; contract such nodes, or give a link resistance.
 open.
 
 ```rust
-use openshop::{Gate, History, Limit, Quantity, Series, Tunnel};
+use straum::{Gate, History, Limit, Quantity, Series, Tunnel};
 
 fn gates(tunnel: &mut Tunnel) -> Limit {
     // One of three positions; anywhere in a range, or shut; or always half open.
@@ -575,7 +575,7 @@ target. The same law covers full, partly full and dry tunnels, gates, weirs and
 orifices:
 
 ```rust
-use openshop::{Element, Error, Passage, Section, Tunnel};
+use straum::{Element, Error, Passage, Section, Tunnel};
 
 fn link() -> Result<Tunnel, Error> {
     let section = Section::rectangle(5., 5.)?;
@@ -627,7 +627,7 @@ water falls freely into a lake below the other one. SHOP applies the weir only
 where water enters the tunnel; `Element::Sill` states an end without it:
 
 ```rust
-use openshop::{Element, Error, Passage, Section};
+use straum::{Element, Error, Passage, Section};
 
 fn between_inlets() -> Result<Passage, Error> {
     let crest = |floor| Ok::<_, Error>(Element::opening(floor, Section::channel(5.)?));
@@ -674,7 +674,7 @@ tunnels without a gate, and the greatest head of pumps. A limit on the level
 narrows it, for example to keep the roof of a tunnel submerged:
 
 ```rust
-use openshop::{Limit, Quantity};
+use straum::{Limit, Quantity};
 
 fn submerged() -> Limit {
     Limit::new("Submerged", Quantity::level("Intake")).min(939.)
@@ -708,7 +708,7 @@ needs a floor, and the flow depends only on the level at the source. Without a
 [gate](#gates), as on a spillway, the passage is always open.
 
 ```rust
-use openshop::{Element, Error, Gate, Section, TableCurve, Tunnel};
+use straum::{Element, Error, Gate, Section, TableCurve, Tunnel};
 
 fn outlets() -> Result<[Tunnel; 2], Error> {
     // A bottom gate 2 m wide and 1.5 m high at 96 m.
@@ -766,7 +766,7 @@ level minus the target level (m) to the flow (m³/s), and applies at one water l
 on the `reference` side:
 
 ```rust
-use openshop::{Element, Error, ReferenceLevel, TableCurve, Tunnel};
+use straum::{Element, Error, ReferenceLevel, TableCurve, Tunnel};
 
 fn channel() -> Result<Tunnel, Error> {
     let flow = [
@@ -835,7 +835,7 @@ For example, a single-unit group with a hard upward requirement can be
 attached to a case as follows.
 
 ```rust
-let mut spinning = openshop::ReserveGroup::new("Spinning", vec!["Unit".into()], 0.25);
+let mut spinning = straum::ReserveGroup::new("Spinning", vec!["Unit".into()], 0.25);
 spinning.up_requirement = 3.0.into();
 spinning.up_price = 25.0.into();
 case.reserve_groups.push(spinning);

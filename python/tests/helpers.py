@@ -7,8 +7,8 @@ from itertools import pairwise
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
-import openshop as op
-from openshop._clock import Clock
+import straum as op
+from straum._clock import Clock
 
 OSLO = ZoneInfo("Europe/Oslo")
 START = datetime(2026, 1, 1)

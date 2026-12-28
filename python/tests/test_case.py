@@ -6,7 +6,7 @@ from itertools import pairwise
 
 import pytest
 
-import openshop as op
+import straum as op
 from examples import cascade, market
 from examples import reservoir as example
 

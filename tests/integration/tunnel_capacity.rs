@@ -1,6 +1,6 @@
 //! Tunnels with crests at their mouths that run dry or reach their capacity.
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 /// A polynomial lake for a JSON case.
 fn lake_json(

@@ -1,7 +1,7 @@
 //! FCR-N, FCR-D, aFRR and mFRR obligations as generic reserve groups on two
 //! units that share one tailrace. See docs/reserves.md for the product rules.
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 const GROUPS: [&str; 4] = ["FCR-N", "FCR-D up", "aFRR", "mFRR up"];
 

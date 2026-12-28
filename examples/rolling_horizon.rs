@@ -1,8 +1,8 @@
 //! Compare cold and warm replanning after executing a feasible schedule prefix.
 
-use openshop::{Limit, Quantity, Schedule, ScheduleCase, SchedulingProblem, Series, SolveOptions};
 use serde_json::json;
 use std::{fs::File, time::Instant};
+use straum::{Limit, Quantity, Schedule, ScheduleCase, SchedulingProblem, Series, SolveOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "outage" => {
             let mut units = problem.case().system.units.iter();
             let unit = units
-                .find(|unit| unit.mode == openshop::UnitMode::Generate)
+                .find(|unit| unit.mode == straum::UnitMode::Generate)
                 .ok_or("expected a generating unit")?;
             let outage = Limit::new("Outage", Quantity::running(&unit.name));
             problem.update(|forecast| forecast.limits.push(outage.max(0.)))?;
@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let warm = problem.solve(&options).map(|r| r.schedule);
     let warm_seconds = start.elapsed().as_secs_f64();
-    let outcome = |schedule: Result<Schedule, openshop::Error>, elapsed| match schedule {
+    let outcome = |schedule: Result<Schedule, straum::Error>, elapsed| match schedule {
         Ok(schedule) => json!({
             "feasible": schedule.validation.feasible, "objective": schedule.objective, "seconds": elapsed,
         }),

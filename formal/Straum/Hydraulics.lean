@@ -2,7 +2,7 @@ import Mathlib
 
 /-! Real-arithmetic identities for the declared discrete hydraulic model.
 These theorems do not verify program implementations or floating-point evaluation. -/
-namespace OpenSHOP
+namespace Straum
 
 /-- The four linear bounds on hydraulic head times discharge. Both coordinates
 must lie in the stated physical box. -/
@@ -477,4 +477,4 @@ theorem serial_machine_lower_pressure_maximizes_power
     efficiencyUp efficiencyDown head lower] at gain
   linarith
 
-end OpenSHOP
+end Straum

@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import pytest
 
-import openshop as op
+import straum as op
 
 from .helpers import OSLO, START, Rows, bypass, case, g1, hour, lake, lowered, sea, station, valley
 

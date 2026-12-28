@@ -1,6 +1,6 @@
 //! Boundaries whose water level changes over time, such as a tide.
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 const TIDE: [f64; 4] = [2., -2., 3., -1.];
 

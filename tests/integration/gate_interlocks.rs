@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::*;
+use straum::*;
 fn case() -> ScheduleCase {
     let e = Tunnel::new("Link", "Lake", "Sea", 10., Element::loss_gate(5.));
     ScheduleCase::new(

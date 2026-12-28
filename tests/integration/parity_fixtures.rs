@@ -1,7 +1,7 @@
 //! Physical parity fixtures (examples/data/parity) with an independent check
 //! of water conservation and of the signed objective from schedule arrays.
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 fn fixture(name: &str) -> ScheduleCase {
     let path = format!(

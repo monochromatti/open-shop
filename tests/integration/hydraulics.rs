@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 fn pressure_loop() -> ScheduleCase {
     ScheduleCase::new(

@@ -8,8 +8,8 @@ import Mathlib.Tactic.FieldSimp
    Its cumulative arrival volume is 43200(t+t²) m³.
    The reservoir starts at 2000 m³, with limits 400 and 3600 m³.
    These statements concern this explicit mass-balance trajectory, not the
-   complete OpenSHOP model, a solver, or any benchmark's infeasibility. -/
-namespace OpenSHOP.StoragePaths
+   complete Straum model, a solver, or any benchmark's infeasibility. -/
+namespace Straum.StoragePaths
 
 /-- Integrating an affine net rate gives a quadratic storage path. The step
 includes the conversion from flow units to volume units. -/
@@ -67,4 +67,4 @@ theorem following_release_within_flow_limits (t : ℝ)
     2 ≤ 12 + 24 * t ∧ 12 + 24 * t ≤ 64 := by
   constructor <;> linarith
 
-end OpenSHOP.StoragePaths
+end Straum.StoragePaths

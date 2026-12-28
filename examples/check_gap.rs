@@ -1,6 +1,6 @@
 //! Solve from scratch or check a saved schedule against a case-wide objective bound.
-use openshop::{Schedule, ScheduleCase, SchedulingProblem, SolveOptions};
 use std::{env, error::Error, fs::File, time::Instant};
+use straum::{Schedule, ScheduleCase, SchedulingProblem, SolveOptions};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);

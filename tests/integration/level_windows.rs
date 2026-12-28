@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::*;
+use straum::*;
 fn case() -> ScheduleCase {
     ScheduleCase {
         limits: vec![held("Unit", true)],
@@ -87,7 +87,7 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
     c.system.rivers.push(River {
         transport: RiverTransport::Fixed { delay: 0.5 },
         inflow: 0.1.into(),
-        history: openshop::History::steps(vec![-0.5, -0.25, 0.], vec![1., 0.]),
+        history: straum::History::steps(vec![-0.5, -0.25, 0.], vec![1., 0.]),
         ..river("Pulse", "Upstream", "Lake", 2.)
     });
     let s = solve(&c);

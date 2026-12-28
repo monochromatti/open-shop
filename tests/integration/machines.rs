@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 fn pumped_case() -> ScheduleCase {
     let reservoirs = vec![

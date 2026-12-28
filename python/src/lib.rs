@@ -1,24 +1,24 @@
 //! Native kernel of the Python package.
 //!
 //! The Python layer states a case in the serialized form of
-//! [`openshop::ScheduleCase`] and reads schedules with limits without bounds.
+//! [`straum::ScheduleCase`] and reads schedules with limits without bounds.
 //! It owns the expressions, calendar time and tables; this module owns the
 //! prepared problem and its schedule. Times are hours in the clock of the case.
 
-use openshop::{
-    Controls, Error, InflowValues, Limit, ObjectiveBound, Schedule, ScheduleCase,
-    SchedulingProblem, SolveOptions, TimeAccuracy,
-};
 use pyo3::prelude::*;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::mpsc, thread, time::Duration};
+use straum::{
+    Controls, Error, InflowValues, Limit, ObjectiveBound, Schedule, ScheduleCase,
+    SchedulingProblem, SolveOptions, TimeAccuracy,
+};
 
-pyo3::import_exception!(openshop._errors, InputError);
-pyo3::import_exception!(openshop._errors, InfeasibleError);
-pyo3::import_exception!(openshop._errors, NoSolutionError);
-pyo3::import_exception!(openshop._errors, GapNotReachedError);
-pyo3::import_exception!(openshop._errors, TimeLimitError);
-pyo3::import_exception!(openshop._errors, NumericalError);
+pyo3::import_exception!(straum._errors, InputError);
+pyo3::import_exception!(straum._errors, InfeasibleError);
+pyo3::import_exception!(straum._errors, NoSolutionError);
+pyo3::import_exception!(straum._errors, GapNotReachedError);
+pyo3::import_exception!(straum._errors, TimeLimitError);
+pyo3::import_exception!(straum._errors, NumericalError);
 
 fn raise(error: Error) -> PyErr {
     let message = error.to_string();
@@ -43,7 +43,7 @@ fn interruptible<T: Send + 'static>(
 ) -> PyResult<T> {
     let (sender, receiver) = mpsc::channel();
     thread::Builder::new()
-        .name("openshop".into())
+        .name("straum".into())
         .stack_size(16 << 20)
         .spawn(move || sender.send(work()).ok())?;
     let receiver = std::sync::Mutex::new(receiver);
@@ -69,7 +69,7 @@ type Measured = (Vec<(f64, f64)>, Vec<f64>);
 type Prices = BTreeMap<String, Vec<f64>>;
 
 /// A schedule with the problem that it solves.
-#[pyclass(frozen, module = "openshop._native")]
+#[pyclass(frozen, module = "straum._native")]
 struct Solution {
     problem: SchedulingProblem<'static>,
     schedule: Schedule,
@@ -85,9 +85,8 @@ impl Solution {
             .problem
             .observe(&self.schedule, &limits)
             .map_err(raise)?;
-        let pairs = |o: openshop::LimitOutcome| {
-            (o.windows.iter().map(|w| (w[0], w[1])).collect(), o.values)
-        };
+        let pairs =
+            |o: straum::LimitOutcome| (o.windows.iter().map(|w| (w[0], w[1])).collect(), o.values);
         Ok(outcomes.into_iter().map(pairs).collect())
     }
 
@@ -265,7 +264,7 @@ fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
 /// Hydraulic data of a section, as JSON.
 #[pyfunction]
 fn circle(diameter: f64) -> PyResult<String> {
-    let section = openshop::Section::circle(diameter).map_err(raise)?;
+    let section = straum::Section::circle(diameter).map_err(raise)?;
     serde_json::to_string(&section).map_err(malformed)
 }
 

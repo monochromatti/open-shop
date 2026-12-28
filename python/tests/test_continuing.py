@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-import openshop as op
-from openshop import _native
+import straum as op
+from straum import _native
 
 from .helpers import START, Course, bypass, case, g1, hour, lake, lowered, station, valley
 

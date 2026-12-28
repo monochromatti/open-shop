@@ -2,7 +2,7 @@
 members = ["python"]
 
 [package]
-name = "openshop"
+name = "straum"
 description = "Nonlinear hydropower scheduling on connected watercourses"
 version = "0.9.0"
 edition = "2024"

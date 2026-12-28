@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::*;
+use straum::*;
 fn lake(name: &str, head: f64, volume: f64, value: f64) -> Reservoir {
     Reservoir {
         initial_storage: volume,

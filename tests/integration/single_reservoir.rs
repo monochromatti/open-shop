@@ -1,7 +1,7 @@
 //! One unit between a lake and the sea: energy, ramps, switching and gates
 //! against values worked out by hand.
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 #[test]
 fn infeasible_start_is_reallocated_to_the_more_valuable_hour() {

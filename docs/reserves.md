@@ -1,6 +1,6 @@
 # Reserve products as generic groups
 
-OpenSHOP schedules spinning reserve capacity with generic `ReserveGroup`s.
+Straum schedules spinning reserve capacity with generic `ReserveGroup`s.
 This note states how the Nordic balancing products used with SHOP map onto
 those groups, what the mapping enforces, and what it does not. The executable
 reference is `tests/integration/reserve_products.rs`. Market bidding and settlement are out

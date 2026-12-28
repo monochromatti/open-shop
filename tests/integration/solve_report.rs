@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::{ScheduleCase, SchedulingProblem, SearchStep, SolveOptions, SolveReport};
+use straum::{ScheduleCase, SchedulingProblem, SearchStep, SolveOptions, SolveReport};
 
 fn cascade() -> ScheduleCase {
     serde_json::from_str(include_str!("../../examples/data/cascade.json")).unwrap()

@@ -1,5 +1,5 @@
 {
-  description = "OpenSHOP hydropower scheduling library";
+  description = "Straum hydropower scheduling library";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/419fe0f449b3fbe3bdd53d9840288db4509ec32e";
   inputs.rust-overlay = {
     url = "github:oxalica/rust-overlay";
@@ -58,8 +58,8 @@
         src = r.craneLib.cleanCargoSource ./.;
       });
     in rec {
-      openshop = r.craneLib.buildPackage (common // { inherit cargoArtifacts; });
-      default = openshop;
+      straum = r.craneLib.buildPackage (common // { inherit cargoArtifacts; });
+      default = straum;
     });
   };
 }

@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::*;
+use straum::*;
 fn reservoir(name: &str, head: f64, volume: f64, slope: f64) -> Reservoir {
     Reservoir {
         storage: Bounds::new(0., 2e6),

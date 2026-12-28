@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::*;
+use straum::*;
 fn case() -> ScheduleCase {
     ScheduleCase {
         limits: vec![held("Unit", true)],

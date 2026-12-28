@@ -1,8 +1,8 @@
 //! Storage, tunnel flow and pressure depend on the time steps while discharge
 //! is held. A schedule at one of their limits must keep it on finer steps too.
 use crate::support::*;
-use openshop::*;
 use serde_json::json;
+use straum::*;
 
 /// An upper lake feeds a lower one through an open tunnel. Water left at the
 /// end is worthless, so the unit empties the lower lake as far as it may.

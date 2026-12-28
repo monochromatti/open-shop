@@ -1,6 +1,6 @@
 import Mathlib
 
-namespace OpenSHOP
+namespace Straum
 
 /-- The difference from an affine slope on one release-reference interval is
 a quadratic. Its extremum on the interval occurs at an endpoint or at the
@@ -246,4 +246,4 @@ theorem arrival_zero_bound_redundant {I : Type*} [Fintype I]
     exact add_nonneg nonnegativeHistory
       (Finset.sum_nonneg fun i _ => mul_nonneg (nonnegativeWeight i) (nonnegativeRelease i))
 
-end OpenSHOP
+end Straum

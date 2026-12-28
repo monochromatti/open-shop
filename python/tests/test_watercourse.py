@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-import openshop as op
+import straum as op
 from examples.reservoir import Valley, valley
 
 from .helpers import lowered

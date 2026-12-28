@@ -1,6 +1,6 @@
 use crate::support::*;
-use openshop::*;
 use serde_json::json;
+use straum::*;
 
 fn case() -> ScheduleCase {
     ScheduleCase::new(

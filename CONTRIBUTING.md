@@ -6,9 +6,9 @@ Run the checks from the repository root:
 nix develop
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo nextest run -p openshop
-cargo run -p openshop --example reservoir
-cargo run -p openshop --example schedule -- examples/data/tabulated_cascade.json
+cargo nextest run -p straum
+cargo run -p straum --example reservoir
+cargo run -p straum --example schedule -- examples/data/tabulated_cascade.json
 ```
 
 For the Python package, continue in the same shell:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a documented OpenSHOP case from SINTEF's public data.
+"""Build a documented Straum case from SINTEF's public data.
 
 This independent importer reads facts and literal notebook configuration; it
 never imports or executes upstream Python/pySHOP. Upstream files stay external.

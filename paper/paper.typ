@@ -14,7 +14,7 @@
   shared tunnels and the time it takes to reach downstream plants by river.
   We distinguish the times at which operators can change a schedule
   from the time steps needed to resolve its hydraulic effects.
-  In OpenSHOP, this separation lets us refine the calculation locally
+  In Straum, this separation lets us refine the calculation locally
   while preserving water balance across the network. We show how a
   schedule can violate storage limits between operating decisions and
   why, at the onset of spill, the loss from removing water can exceed
@@ -67,7 +67,7 @@ and electricity prices, with a terminal value for water remaining in storage or
 in transit.
 Starting from the water balance in @sec:water, we derive the hydraulic
 equations, operating constraints and economic objective. @sec:solution
-describes how OpenSHOP searches over unit commitments and optimizes
+describes how Straum searches over unit commitments and optimizes
 dispatch. @sec:examples examines feasibility and marginal water values.
 The appendix derives bounds on the objective of the discretized model.
 
@@ -1240,7 +1240,7 @@ A constant value per cubic metre ignores that the reservoirs of a watercourse
 compete for the same future prices, and that a cubic metre is worth less when
 the reservoir is nearly full. Long-term hydro planning commonly represents
 future operating costs by a family of affine cuts~@pereira. In a revenue maximization model
-the corresponding continuation income is concave. OpenSHOP accepts
+the corresponding continuation income is concave. Straum accepts
 the cut coefficients as inputs, following the price-dependent convention
 in the SHOP documentation~@shop. The short-term solve takes these
 coefficients as given throughout the horizon.
@@ -1384,7 +1384,7 @@ a local optimum does not show how much a better plan could earn. The number of
 plans also grows exponentially with the number of units and intervals. We
 therefore divide the work into three parts.
 
-OpenSHOP searches the discrete decisions by branch and bound. SCIP~@scip
+Straum searches the discrete decisions by branch and bound. SCIP~@scip
 manages a tree over unit states, river states and tunnel gate positions.
 A linear relaxation that conserves energy bounds the income of each
 subtree, so that whole sets of plans can be discarded without dispatching any
@@ -2588,7 +2588,7 @@ metres, the two balances give
 $ V(0.5) = 500 + 1800(20-q), quad V(1) = 500 + 3600(10-q). $
 The upper limit at the half-hour requires $q >= 20-500/1800$, whereas
 nonnegative final storage requires $q <= 10+500/3600$. Thus no constant
-discharge is feasible. OpenSHOP rejects the schedule. Checking the final
+discharge is feasible. Straum rejects the schedule. Checking the final
 volume alone would have admitted $q=10$.
 
 This calculation also explains why refining the decision grid can give
@@ -2629,7 +2629,7 @@ With respective terminal values of 0.03 and 0.01 per cubic metre, the
 marginal income is $0.75 times 0.03 + 0.25 times 0.01 = 0.025$.
 The directional programs recover this value from both sides.
 
-We also perturbed the tabulated cascade distributed with OpenSHOP.
+We also perturbed the tabulated cascade distributed with Straum.
 For each of three reservoirs and four operating intervals, we added
 one cubic metre uniformly over the interval and reoptimized with the
 original unit commitment. In all twelve cases the change in income

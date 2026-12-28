@@ -1,6 +1,6 @@
 //! Cases and checks that the test modules share. A module states only what
 //! differs from these defaults, so that a test shows the values it depends on.
-use openshop::*;
+use straum::*;
 
 /// Level of a lake that does not change with its storage, m.
 pub fn flat(elevation: f64) -> StorageCurve {

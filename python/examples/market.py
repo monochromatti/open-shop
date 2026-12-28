@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 
-import openshop as op
+import straum as op
 
 
 class Market(op.Watercourse):
