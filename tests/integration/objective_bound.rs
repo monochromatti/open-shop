@@ -542,7 +542,10 @@ fn best_of_all_plans(case: &ScheduleCase, options: &SolveOptions) -> (f64, usize
             prescribe(&mut fixed, &unit.name, on.collect());
         }
         let schedule = SchedulingProblem::new(&fixed).unwrap().solve(options);
-        if let Ok(straum::SolveReport { schedule, .. }) = schedule
+        if let Ok(straum::SolveReport {
+            schedule: Some(schedule),
+            ..
+        }) = schedule
             && schedule.validation.feasible
         {
             best = best.max(schedule.objective);

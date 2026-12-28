@@ -124,7 +124,7 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     let outcome = problem.solve(&interrupted).map(|r| r.schedule);
     let mut problem = resume(&problem);
     assert_eq!(problem.case().prices.at(0.), Some(400.));
-    assert!(outcome.is_err() || !outcome.unwrap().validation.feasible);
+    assert!(outcome.is_err() || outcome.unwrap().is_none());
     assert!(problem.schedule().is_none());
     let replacement = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(replacement.validation.feasible);

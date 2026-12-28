@@ -149,7 +149,7 @@ fn a_gate_can_combine_positions_and_ranges() {
         .unwrap()
         .solve(&SolveOptions::default())
         .map(|r| r.schedule);
-    assert!(refused.map_or(true, |s| !s.validation.feasible));
+    assert!(refused.map_or(true, |s| s.is_none()));
 }
 
 #[test]

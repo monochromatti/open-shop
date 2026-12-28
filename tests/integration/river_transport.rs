@@ -929,7 +929,7 @@ fn a_pond_too_small_for_an_arrival_that_stops_makes_the_case_infeasible() {
             .map(|r| r.schedule)
     };
     assert!(matches!(solve(&case, 1780.), Err(Error::Infeasible(_))));
-    assert!(solve(&case, 1820.).unwrap().validation.feasible);
+    assert!(solve(&case, 1820.).unwrap().unwrap().validation.feasible);
     case.grid = vec![0., 0.5, 1., 1.5, 1.75, 2., 3.];
-    assert!(solve(&case, 1000.).unwrap().validation.feasible);
+    assert!(solve(&case, 1000.).unwrap().unwrap().validation.feasible);
 }

@@ -780,7 +780,7 @@ fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
     assert!(schedule.validation.feasible);
 
     // Verified schedule with no time left for the first bound is kept without a bound.
-    let (verified, bound, upper_bound) = session
+    let compared = session
         .problem
         .compare(
             Found {
@@ -791,10 +791,10 @@ fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
             true,
         )
         .unwrap();
-    let result = verified.expect("a verified schedule");
+    let result = compared.schedule.expect("a verified schedule");
     assert_eq!(result.objective, schedule.objective);
-    assert!(bound.is_none());
-    assert!(upper_bound.is_none());
+    assert!(compared.bound.is_none());
+    assert!(compared.upper_bound.is_none());
 
     // Without a verified schedule, a time limit stays an error.
     assert!(matches!(

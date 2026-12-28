@@ -13,6 +13,12 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+pub(super) struct Compared {
+    pub schedule: Option<Schedule>,
+    pub bound: Option<ObjectiveBound>,
+    pub upper_bound: Option<f64>,
+}
+
 impl PreparedProblem<'_> {
     /// Bound the objective on the time steps of the case, and compare the
     /// supplied schedule, reconstructed on its own steps. The bound does not
@@ -75,12 +81,11 @@ impl PreparedProblem<'_> {
                 found.relaxation = Ok(tighter);
             }
         }
-        let (schedule, bound, upper_bound) =
-            self.compare(found, options.scope, options.max_relative_gap.is_some())?;
+        let compared = self.compare(found, options.scope, options.max_relative_gap.is_some())?;
         Ok(SolveReport {
-            schedule,
-            bound,
-            upper_bound,
+            schedule: compared.schedule,
+            bound: compared.bound,
+            upper_bound: compared.upper_bound,
             first_verified: trace.first_verified,
             elapsed: trace.started.elapsed(),
             events: trace.events,
@@ -96,17 +101,33 @@ impl PreparedProblem<'_> {
         found: Found,
         scope: BoundScope,
         require_bound: bool,
-    ) -> Result<(Option<Schedule>, Option<ObjectiveBound>, Option<f64>), Error> {
+    ) -> Result<Compared, Error> {
         let verified = found.schedule.filter(|s| s.validation.feasible);
         match (verified, found.relaxation) {
             (Some(schedule), Ok(relaxation)) => {
                 let bound = ObjectiveBound::new(self, &schedule, scope, &relaxation)?;
                 let upper_bound = bound.upper_bound;
-                Ok((Some(schedule), Some(bound), Some(upper_bound)))
+                Ok(Compared {
+                    schedule: Some(schedule),
+                    bound: Some(bound),
+                    upper_bound: Some(upper_bound),
+                })
             }
-            (Some(schedule), Err(Error::TimeLimit)) => Ok((Some(schedule), None, None)),
-            (Some(schedule), Err(_)) if !require_bound => Ok((Some(schedule), None, None)),
-            (None, Ok(relaxation)) => Ok((None, None, Some(relaxation.upper_bound))),
+            (Some(schedule), Err(Error::TimeLimit)) => Ok(Compared {
+                schedule: Some(schedule),
+                bound: None,
+                upper_bound: None,
+            }),
+            (Some(schedule), Err(_)) if !require_bound => Ok(Compared {
+                schedule: Some(schedule),
+                bound: None,
+                upper_bound: None,
+            }),
+            (None, Ok(relaxation)) => Ok(Compared {
+                schedule: None,
+                bound: None,
+                upper_bound: Some(relaxation.upper_bound),
+            }),
             (_, Err(error)) => Err(error),
         }
     }

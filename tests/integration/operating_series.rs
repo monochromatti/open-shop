@@ -271,7 +271,7 @@ fn power_held_at_every_moment_is_not_replaced_by_its_mean() {
         .unwrap()
         .solve(&options)
         .map(|r| r.schedule);
-    assert!(!held.is_ok_and(|s| s.validation.feasible));
+    assert!(!held.is_ok_and(|s| s.is_some_and(|s| s.validation.feasible)));
 }
 #[test]
 fn a_value_prescribed_while_running_does_not_start_the_unit() {
