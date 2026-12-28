@@ -1327,12 +1327,22 @@ fixed commitment. Neither enters search pruning.
 = Solving the model and checking a schedule
 <sec:solution>
 
+The model mixes discrete decisions, such as which units run, with nonlinear
+laws of pressure and power. With the decisions fixed, the laws are smooth and a
+local method finds a good dispatch quickly. The laws are not convex, however, so
+a local optimum does not show how much a better plan could earn. The number of
+plans also grows exponentially with the number of units and intervals. We
+therefore divide the work into three parts.
+
 OpenSHOP searches the discrete decisions by branch and bound. SCIP~@scip
 manages a tree over unit states, river states and tunnel gate positions.
 A linear relaxation that conserves energy bounds the income of each
-subtree. Nonlinear dispatch values each complete plan: it holds the
+subtree, so that whole sets of plans can be discarded without dispatching any
+of them. Nonlinear dispatch values each complete plan: it holds the
 discrete choices fixed and adjusts flows, outlet openings and reserve
-allocations. Independent integration then checks the
+allocations. Its equations use the time steps of the solve, between which a
+schedule can still cross a limit (@sec:examples). Independent integration
+on finer steps therefore checks the
 controls against the physical limits and estimates the time discretization
 error. Only a schedule that passes both checks counts as verified.
 
@@ -1525,25 +1535,95 @@ dispatched to optimality from its reconstructed controls.
 
 == Nonlinear dispatch
 
-We use trust-region sequential quadratic programming (SQP)~@nocedal[ch. 18].
-At each iteration we eliminate fixed variables and use sparse defining
-equations to express dependent steps in the remaining coordinates.
-We bound the remaining step in the maximum norm and penalize slacks
-in the linearized limits with linear and quadratic terms. An equation of the
-physics that holds at the current point has no slack, and taking no step always
-satisfies it. With a slack the program would break the power law, for example,
-to obey a power limit, and the simulation that follows would undo the step.
-PIQP~@piqp solves the resulting sparse quadratic program, for the reasons given
-in @sec:quadratic-solver. Back-substitution
-recovers the full step and the multipliers of the eliminated equations.
+Once the on/off states, river states and gate positions are fixed, the model is
+smooth. What remains is to choose the flows, openings and reserve allocations
+that earn the most within the limits. This nonlinear program has many variables
+but few couplings: each law relates a few quantities at nearby times. We solve
+it by trust-region sequential quadratic programming (SQP)~@nocedal[ch. 18]. At
+each point we linearize the laws and limits, find the step that a quadratic
+model of income recommends within a trust region, simulate that step and judge
+the result. Three requirements lead to this method.
 
-When every limit can be met within the radius we solve the program without
-slacks, and add them only if no solution is found. Few operating limits
-restrict a step. The solve starts from the limits near the current point and
-those that restricted the previous step. While its solution crosses another
-limit, we add the limits near that solution and solve again. A solution that
-crosses no omitted limit is optimal for the program with all of them, because
-omitting limits can only enlarge the set of allowed steps.
+_Every point must be a schedule._ A solve that runs out of time must still
+return the best schedule it has found. A method that treats the whole program
+at once, such as an interior-point method, usually meets the equations only as
+it converges, so a solve stopped early has no schedule to return. A sequential
+method takes separate steps, and we replace each by the trajectory that its
+controls produce (@sec:simulated-steps). Every point that the solve compares is
+then a physical schedule, and the last one within the limits can be returned
+when time runs out.
+
+_A linearization holds only nearby._ The laws are linearized at the current
+point, and their error grows with the square of the step. The trust region
+states how far a step may go before that error is checked: each quantity may
+move by at most $Delta$ of its range. In the maximum norm this region is a box,
+which the quadratic program treats as bounds on its variables at almost no cost
+(@sec:quadratic-solver). The income that the simulated step realizes, compared
+with the income that the model predicted, decides whether we accept the step
+and how $Delta$ changes (@sec:income-limits).
+
+_Returns diminish._ With a linear model of income each step would be a linear
+program. Its solution lies at a corner: in every direction that no limit fixes
+and income favours, the step runs to the edge of the trust region, and the
+radius alone decides how much water moves. The physics gives a better answer. Friction in a tunnel and
+losses in a machine grow with the square of the flow, and turbine efficiency
+falls on either side of its best point, so each further cubic metre through the
+same path earns less. The curvature of these laws, weighted by their
+multipliers, ends the step where moving more water stops paying. Without
+curvature the radius has to find that distance by trial, and each rejected trial
+costs a simulation. How much this matters depends on the number of directions
+that the limits leave free. Where few limits bind, curvature decides nearly every
+step. Where storage, flow and power limits fix most flows, a linear program
+gives nearly the same step.
+
+Curvature also tells a solve when to stop. Dispatch optimizes income only as
+far as its use requires (@sec:refinement), so it needs a bound on the gain that
+is still available. With curvature, a step that the trust region does not limit
+is the best step of any length under the model, and its predicted gain is that
+bound. A linear model predicts a gain in proportion to the radius wherever its
+slope does not vanish. It can only bound what remains by that slope across the
+whole range, and stops only near a point where the slope is zero.
+
+Curvature has a cost while limits are violated. A violated limit then has a
+slack, and its multiplier is the price of that slack, which the quadratic term
+of the penalty raises with the violation that the step leaves. Far outside the
+limits these multipliers exceed any price of income, and so does the curvature
+that they carry into the next model. A restoring step then removes less of the
+violation than the linearized limits allow, and a start far outside the limits
+can take many such steps.
+
+Most equations define one quantity from a few others, such as power from flow
+and head, or the flow of a river reach from the release above it. Before each
+program we substitute these definitions, $d = c + T s$, so that only the
+remaining coordinates $s$ are unknown. Each equation removed takes one unknown
+and one multiplier out of the system that PIQP~@piqp factorizes in every
+iteration. Substitution can also add entries to that system. We therefore
+eliminate an equation only where it adds few entries and does not amplify
+coefficients. We never eliminate along the water balances of consecutive times,
+which would tie every time to all earlier ones. The limits of an eliminated
+quantity become rows in $s$, and fixed variables leave the program.
+Back-substitution recovers the full step and the multipliers of the eliminated
+equations.
+
+The linearized limits may allow no step within the radius, for example where
+the current point exceeds a limit by more than $Delta$. We then add slacks to
+the limits and price them with linear and quadratic terms, so that the program
+reduces the violation as far as it can. An equation of the physics that holds
+at the current point gets no slack, since taking no step satisfies it. With a
+slack the program would break the power law, for example, to obey a power
+limit, and the simulation that follows would undo the step. Slacks have another
+cost: with them the program obeys a limit only where the price of its violation
+exceeds what violating it would earn. When every limit can be met within the
+radius we therefore solve without slacks, and add them only if no solution is
+found.
+
+Few operating limits restrict any one step, yet each would enlarge the system
+that PIQP factorizes. The solve therefore starts from the limits near the
+current point and those that restricted the previous step. While its solution
+crosses another limit, we add the limits near that solution and solve again. A
+solution that crosses no omitted limit is optimal for the program with all of
+them, because omitting limits can only enlarge the set of allowed steps.
+@sec:quadratic-solver explains why PIQP suits these programs.
 
 For a step $d=c+T s$, the reduced quadratic model has constant term
 $nabla f^top c + c^top H c / 2$, where $H$ is the convex model of the
@@ -1552,7 +1632,17 @@ This term drops out of the minimization. It enters the predicted gain
 because the current point corresponds to $d=0$, whereas $s=0$ gives
 the particular step $c$.
 
-The Lagrangian Hessian is generally indefinite, but it is a sum of small
+PIQP solves convex programs only, so the matrix of the model must be positive
+semidefinite. The Hessian of the Lagrangian is not. The pressure equation of an
+adjustable gate, $Delta H b \/ R_e = Q abs(Q)$ (@sec:simulated-steps), contains
+the product of head difference and opening, whose curvature is a saddle. Any
+law bends one way or the other depending on the sign of its multiplier. A
+common repair adds to the diagonal until the assembled matrix is positive
+definite. The shift must outweigh the most negative curvature in the matrix, and
+it also bends directions that had no negative curvature. Steps then shorten
+where the model was right.
+
+We use instead that the Lagrangian Hessian is a sum of small
 terms, one for each physical law. Law $k$ enters a constraint with weight
 $w_k$ and multiplier $lambda_k$ as $w_k f_k (A_k x + b_k)$, where $f_k$ has at
 most three inputs, so
@@ -1576,11 +1666,15 @@ properties:
 The projection can discard negative curvature that the active constraints
 would have compensated. Convergence near such a solution is linear rather
 than quadratic. A small multiple of the identity makes the reduced matrix
-positive definite. Where a second derivative is infinite, as for some rating
+positive definite, so that the best step is unique even where income does not
+change, as when water moves between two hours of equal price. At the largest
+step it costs less than a millionth of what the largest machine earns in one
+interval, for each variable. Where a second derivative is infinite, as for some rating
 curves at the crest, the law contributes no curvature and the trust region
 alone limits the step.
 
-The solver sees no physical units. Variable $x_j$ with limits $[l_j, u_j]$
+A trust region in the maximum norm treats all quantities alike, so they must be
+measured alike. The solver sees no physical units. Variable $x_j$ with limits $[l_j, u_j]$
 is counted as a share of its range, row $c_i$ as a share of its largest term
 at the starting point, and income in units of the most that the largest
 machine earns in one interval:
@@ -1613,10 +1707,13 @@ The error of a calculation then cannot decide the outcome of the one that uses
 it. The objective of a quadratic program needs only a tenth of the accuracy that
 is asked of the income, because its prediction decides when the solve ends.
 
-Whenever a concave turbine efficiency discharge knot lies within the trust
-radius and current multipliers push the epigraph bound tight, we append an
-auxiliary variable $w <= 0$ with the corresponding one-sided linear
-inequality so the quadratic subproblem sees both slopes across the knot.
+Efficiency tables and outlet ratings are piecewise linear. Where the slope falls
+at a knot, as past a turbine's best point, a tangent from either side lies above
+the curve, so a linearization on one side overstates what a step across the
+knot earns. Whenever such a knot of a turbine table lies within the trust radius
+and the multipliers show that the lower slope costs income, we append an
+auxiliary variable $w <= 0$ with the corresponding one-sided linear inequality,
+so that the quadratic subproblem sees both slopes across the knot.
 The same holds for the level knots of an outlet rating, where spill costs
 more above the crest than below it. A single slope would instead predict
 negative spill for a level that falls past the crest, which creates water.
@@ -1627,8 +1724,8 @@ curvature of the constraints. It only provides them, and a second program at
 the same point gives the first step.
 A step that misses a bound or such a knot by no more than the error of the
 subproblem lands on it exactly.
-We reject steps for which PIQP reaches
-its iteration limit. The first-order test checks primal feasibility,
+We reject steps for which PIQP reaches its iteration limit, since such a step
+need not obey the linearized equations. The first-order test checks primal feasibility,
 projected stationarity and the product of each inequality multiplier
 with its slack. A solve that ends without passing it is reported as acceptable,
 not optimal. If no step of any length helps at a point within the limits, we
@@ -1654,6 +1751,10 @@ $ min_x 1/2 x^top P x + g^top x quad "with" quad A x = b, quad
 In dispatch $P$ is the reduced model Hessian with its small multiple of the
 identity. In pricing $P = 0$. Every variable other than a slack has two finite
 limits, from its physical range and in dispatch also from the trust region.
+Three features of these programs decide the choice of solver. Along some
+directions they have little or no curvature. Their limits are many, and some
+are nearly parallel. They come in long sequences whose nonzeros stay in the
+same positions. The rest of this section shows how PIQP meets each.
 
 An interior-point method keeps a distance $v > 0$ to each limit and a multiplier
 $z > 0$, and lets the products $v z$ tend to zero. Each iteration solves a linear
@@ -1675,9 +1776,11 @@ $B$ are independent and $x^top P_(F F) x > 0$ for every $x != 0$ with $B x = 0$.
 Our programs can violate both conditions. Limits observed at neighbouring times are
 nearly parallel, and several can bind at once. Income is linear in power, and
 between two hours with the same price water can often be moved without changing
-it. Along such a change the objective has no curvature in pricing, and in dispatch
-often only that of the small multiple of the identity. $K_0$ then approaches a
-singular matrix, and rounding errors in the step can grow.
+it. Along such a change the objective has no curvature in pricing. In dispatch
+the change also passes through the losses and efficiencies of the units, which
+bend it unless they are linear along it. Where they are, only the curvature of
+the small multiple of the identity remains, and one such direction is enough.
+$K_0$ then approaches a singular matrix, and rounding errors in the step can grow.
 
 PIQP applies the interior-point method to the proximal method of
 multipliers~@pougkakiotis2021. It penalizes the distance of $x$ from a reference
@@ -1749,6 +1852,7 @@ it. Simulation checks every step of dispatch, and any prices give a valid
 bound.
 
 === Simulated steps
+<sec:simulated-steps>
 
 A step $d$ of the quadratic program satisfies the linearized equations. The
 nonlinear ones then hold only up to an error of order $norm(d)^2$. We remove
@@ -1819,6 +1923,16 @@ can underestimate the curvature there; the comparison of predicted and realized
 income then shortens the step.
 
 === Income and limits
+<sec:income-limits>
+
+A step serves two aims that can conflict: it should raise income, and it should
+keep or restore the limits. Methods differ in how they weigh the two. A merit
+function adds the violation to income at a price, which must be high enough for
+the limits to hold and low enough not to block steps that earn. A filter
+accepts a step that improves on every earlier point in income or in violation,
+and keeps a list of these points. The funnel method of Kiessling
+et al.~@funnel needs neither a price nor a list, only one bound on the
+violation.
 
 Let $m$ be the income that the quadratic model predicts for a step from $x$ to
 the simulated point $y$, and $f$ negative income. One loop raises income and
@@ -1829,8 +1943,8 @@ restores limits. A single comparison decides which of the two a step does:
   predicted reduction of $v$. Then $omega <- min(omega, (v(x) + v(y)) slash 2)$.
 The bound $omega$ starts at $max(1, v(x_0))$, where 1 is the whole range of one
 quantity. An earning step may thus leave the limits for a while, but each
-restoring step narrows how far. This is the funnel method of
-Kiessling et al.~@funnel. For a trust-region solver with this rule they prove
+restoring step narrows how far. For a trust-region solver with this rule
+Kiessling et al. prove
 convergence from any start, either to a point that satisfies the first-order
 conditions or to one where the violation is locally smallest. Their proof does
 not cover the simulation of each step.
@@ -2261,6 +2375,7 @@ control decisions. This is adaptive treatment of a path constraint,
 related to semi-infinite optimal control~@potschka.
 
 === Refinement after dispatch
+<sec:refinement>
 
 Each SQP solve uses a fixed mesh. When starting from a refined trajectory
 we can merge neighboring cells in pairs within each operating interval
