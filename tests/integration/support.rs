@@ -184,14 +184,24 @@ pub fn rate(name: &str, quantity: Quantity) -> Limit {
     Limit::new(name, quantity).measure(Measure::Rate)
 }
 
+/// A verified schedule whose finite bound reached the requested gap.
+pub struct ReachedSchedule {
+    pub schedule: Schedule,
+    pub bound: ObjectiveBound,
+}
+
 /// A solve with a gap that has to reach it, as `solve_with_gap` once required.
 pub trait Reached {
-    fn reached(self, gap: f64) -> BoundedSchedule;
+    fn reached(self, gap: f64) -> ReachedSchedule;
 }
 impl Reached for BoundedReport {
-    fn reached(self, gap: f64) -> BoundedSchedule {
+    fn reached(self, gap: f64) -> ReachedSchedule {
         let result = self.verified.expect("a verified schedule");
-        assert!(result.bound.relative_gap <= gap, "{:?}", result.bound);
-        result
+        let bound = result.bound.expect("a finite bound");
+        assert!(bound.relative_gap <= gap, "{bound:?}");
+        ReachedSchedule {
+            schedule: result.schedule,
+            bound,
+        }
     }
 }

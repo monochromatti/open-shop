@@ -210,22 +210,32 @@ fn solve(
         (None, Some(report)) => {
             let gap = gap.unwrap_or_default();
             let Some(result) = report.verified else {
-                let message = format!(
-                    "no verified schedule for upper bound {}",
-                    report.upper_bound
-                );
+                let message = match report.upper_bound {
+                    Some(upper) => format!("no verified schedule for upper bound {upper}"),
+                    None => "no verified schedule".into(),
+                };
                 return Err(NoSolutionError::new_err(message));
             };
-            let found = result.bound.relative_gap;
+            let Some(bound) = result.bound else {
+                let message = format!(
+                    "time limit passed before an upper bound was found for requested gap {gap}"
+                );
+                return Err(GapNotReachedError::new_err((
+                    message,
+                    None::<f64>,
+                    None::<f64>,
+                )));
+            };
+            let found = bound.relative_gap;
             if found.is_nan() || found > gap {
                 let message = format!("objective gap {found} exceeds requested {gap}");
                 return Err(GapNotReachedError::new_err((
                     message,
-                    found,
-                    report.upper_bound,
+                    Some(found),
+                    Some(bound.upper_bound),
                 )));
             }
-            (result.schedule, Some(result.bound))
+            (result.schedule, Some(bound))
         }
     };
     Ok(Solution {

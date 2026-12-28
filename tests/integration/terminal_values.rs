@@ -68,7 +68,7 @@ fn dispatch_and_bound_agree_at_terminal_cut_switch() {
             "{:?}",
             result.bound
         );
-        assert!((result.bound.upper_bound - expected).abs() < 0.01);
+        assert!((result.bound.expect("a finite bound").upper_bound - expected).abs() < 0.01);
         assert!((result.schedule.unit_flow[0][0] - 5.).abs() < 1e-4);
         let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
         assert!(

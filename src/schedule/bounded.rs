@@ -18,11 +18,12 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct BoundedReport {
     /// The best schedule that passed reconstruction and finer replay, with its
-    /// bound. Absent if none did, which does not establish infeasibility.
+    /// bound when one was found in time. Absent if none did, which does not
+    /// establish infeasibility.
     pub verified: Option<BoundedSchedule>,
     /// Numerical upper bound on the income of every schedule on the time steps
-    /// of the case.
-    pub upper_bound: f64,
+    /// of the case, when a finite bound was found in time.
+    pub upper_bound: Option<f64>,
     /// When a schedule first passed reconstruction and finer replay.
     pub first_verified: Option<Duration>,
     pub elapsed: Duration,
@@ -90,15 +91,18 @@ impl PreparedProblem<'_> {
             &mut trace,
         )?;
         // The linear programs can overestimate generation. With a verified
-        // schedule, continue with the spatial model.
+        // schedule, continue with the spatial model. A failure here keeps the
+        // bound from the first pass.
         if let (Some(schedule), Ok(relaxation)) = (&found.schedule, &found.relaxation)
             && schedule.validation.feasible
             && relative_gap(relaxation.upper_bound, schedule.objective) > max_relative_gap
             && deadline.remaining() > 0.01
         {
             let search = Search::Tighten(schedule, relaxation.upper_bound);
-            let tighter = self.solve_relaxation(search, deadline, max_relative_gap, &|_| None)?;
-            if tighter.upper_bound < relaxation.upper_bound {
+            if let Ok(tighter) =
+                self.solve_relaxation(search, deadline, max_relative_gap, &|_| None)
+                && tighter.upper_bound < relaxation.upper_bound
+            {
                 found.relaxation = Ok(tighter);
             }
         }
@@ -112,21 +116,36 @@ impl PreparedProblem<'_> {
         })
     }
 
-    /// The verified schedule with its bound, and the upper bound.
-    fn compare(
+    /// The verified schedule with its bound, and the upper bound. A time limit
+    /// before any finite bound keeps a verified schedule without one.
+    pub(super) fn compare(
         &self,
         found: Found,
         scope: BoundScope,
-    ) -> Result<(Option<BoundedSchedule>, f64), Error> {
-        let relaxation = found.relaxation?;
-        Ok(match found.schedule {
-            Some(schedule) if schedule.validation.feasible => {
+    ) -> Result<(Option<BoundedSchedule>, Option<f64>), Error> {
+        let verified = found.schedule.filter(|s| s.validation.feasible);
+        match (verified, found.relaxation) {
+            (Some(schedule), Ok(relaxation)) => {
                 let bound = ObjectiveBound::new(self, &schedule, scope, &relaxation)?;
                 let upper_bound = bound.upper_bound;
-                (Some(BoundedSchedule { schedule, bound }), upper_bound)
+                Ok((
+                    Some(BoundedSchedule {
+                        schedule,
+                        bound: Some(bound),
+                    }),
+                    Some(upper_bound),
+                ))
             }
-            _ => (None, relaxation.upper_bound),
-        })
+            (Some(schedule), Err(Error::TimeLimit)) => Ok((
+                Some(BoundedSchedule {
+                    schedule,
+                    bound: None,
+                }),
+                None,
+            )),
+            (None, Ok(relaxation)) => Ok((None, Some(relaxation.upper_bound))),
+            (_, Err(error)) => Err(error),
+        }
     }
 
     /// A supplied schedule reconstructed on its own steps with the inputs of

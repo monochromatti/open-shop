@@ -74,7 +74,7 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
     // A candidate outside the target is reported but not saved.
     let report = problem.solve_with_gap(&options, 0.).unwrap();
     let candidate = report.verified.expect("a replayed candidate");
-    assert!(candidate.bound.relative_gap > 0.);
+    assert!(candidate.bound.expect("a finite bound").relative_gap > 0.);
     assert!(candidate.schedule.validation.feasible);
     assert!(candidate.schedule.time_error.unwrap().converged());
     assert!(problem.schedule().is_none());
@@ -85,7 +85,7 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
         .reached(1e-5);
     let before = serde_json::to_value(&accepted.schedule).unwrap();
     let outside = problem.solve_with_gap(&options, 0.).unwrap().verified;
-    assert!(outside.unwrap().bound.relative_gap > 0.);
+    assert!(outside.unwrap().bound.expect("a finite bound").relative_gap > 0.);
     assert_eq!(
         serde_json::to_value(problem.schedule().unwrap()).unwrap(),
         before
@@ -168,7 +168,7 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
             .solve_with_gap(&SolveOptions::default(), 1e-5)
             .unwrap();
         let result = report.verified.as_ref().expect("a verified schedule");
-        let bound = &result.bound;
+        let bound = result.bound.as_ref().expect("a finite bound");
         assert!(
             bound.feasible_value <= optimum + 1e-6 && optimum <= bound.upper_bound + 1e-6,
             "{optimum} {bound:?}"

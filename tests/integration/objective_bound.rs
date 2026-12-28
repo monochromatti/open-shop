@@ -43,7 +43,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
         .unwrap();
     assert!(improved.schedule.validation.feasible);
     assert!((improved.schedule.objective - analytic).abs() < 1e-4);
-    assert!(improved.bound.relative_gap < 1e-6);
+    assert!(improved.bound.expect("a finite bound").relative_gap < 1e-6);
     controls.commitment[0][0] = true;
     controls.unit_flow[0][0] = 10.;
     let mut schedule = problem.reconstruct(&controls).unwrap();
@@ -544,8 +544,13 @@ fn no_commitment_exceeds_the_reported_bound() {
             .solve_with_gap(&options, gap)
             .unwrap();
         let (value, bound) = (
-            result.verified.unwrap().bound.feasible_value,
-            result.upper_bound,
+            result
+                .verified
+                .unwrap()
+                .bound
+                .expect("a finite bound")
+                .feasible_value,
+            result.upper_bound.expect("a finite bound"),
         );
         assert!(bound >= best - 1e-5 * best, "{bound} below {best}");
         let allowed = gap.max(5e-3) + 1e-6;
@@ -574,10 +579,11 @@ fn a_plan_with_finer_steps_than_the_case_is_compared_on_both() {
     let Some(result) = report.verified else {
         panic!("no verified schedule: {:?}", report.events);
     };
+    let bound = result.bound.expect("a finite bound");
     assert!(result.schedule.grid.len() > case.grid.len());
-    assert!(result.bound.upper_bound >= result.schedule.objective);
+    assert!(bound.upper_bound >= result.schedule.objective);
     let coarse = problem.reconstruct(&result.schedule.controls().unwrap());
-    let value = result.bound.value_on_case_steps.unwrap();
+    let value = bound.value_on_case_steps.unwrap();
     assert!((value - coarse.unwrap().objective).abs() < 1e-6 * value.abs());
     replay_finer(&problem, &result.schedule);
 }
@@ -633,11 +639,8 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
     let improved = problem
         .improve_with_bound(&plan, BoundScope::ScheduleUnitCommitment, &options)
         .unwrap();
-    assert!(
-        improved.bound.upper_bound >= full - 1e-4,
-        "{:?}",
-        improved.bound
-    );
+    let bound = improved.bound.expect("a finite bound");
+    assert!(bound.upper_bound >= full - 1e-4, "{bound:?}");
     assert!((improved.schedule.objective - full).abs() < 1e-4);
 
     let mut reserve = equal_units_case();

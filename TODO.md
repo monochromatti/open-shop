@@ -8,8 +8,6 @@ keeps the smaller points that have no issue.
 - Find a first schedule sooner, above all on fourteen days and with spread-out
   river arrivals into a small forebay
   ([#111](https://github.com/monochromatti/straum/issues/111)).
-- Return the verified schedule when time runs out before the first upper bound
-  ([#136](https://github.com/monochromatti/straum/issues/136)).
 - Tighten the upper bound: water sent uphill between lakes, and a tree search that
   stops at its first linear program on week-long watercourses
   ([#112](https://github.com/monochromatti/straum/issues/112)).

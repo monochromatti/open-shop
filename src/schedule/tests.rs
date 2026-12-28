@@ -728,7 +728,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         .unwrap()
         .verified
         .unwrap();
-    let bound = result.bound;
+    let bound = result.bound.expect("a finite bound");
     let problem = &session.problem;
     let schedule = &result.schedule;
     // An expired allowance must not discard a prior same-grid bound.
@@ -751,5 +751,64 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             &|_| None,
         ),
         Err(Error::TimeLimit)
+    ));
+}
+
+#[test]
+fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
+    use super::solve::Found;
+    let case = reservoir_case();
+    let mut session = SchedulingProblem::new(&case).unwrap();
+    let schedule = session.solve(&SolveOptions::default()).unwrap().schedule;
+    assert!(schedule.validation.feasible);
+
+    // Verified schedule with no time left for the first bound is kept without a bound.
+    let (verified, upper_bound) = session
+        .problem
+        .compare(
+            Found {
+                schedule: Some(schedule.clone()),
+                relaxation: Err(Error::TimeLimit),
+            },
+            BoundScope::Case,
+        )
+        .unwrap();
+    let result = verified.expect("a verified schedule");
+    assert_eq!(result.schedule.objective, schedule.objective);
+    assert!(result.bound.is_none());
+    assert!(upper_bound.is_none());
+
+    // Without a verified schedule, a time limit stays an error.
+    assert!(matches!(
+        session.problem.compare(
+            Found {
+                schedule: None,
+                relaxation: Err(Error::TimeLimit),
+            },
+            BoundScope::Case,
+        ),
+        Err(Error::TimeLimit)
+    ));
+
+    // Solver failures and infeasibility stay errors.
+    assert!(matches!(
+        session.problem.compare(
+            Found {
+                schedule: Some(schedule),
+                relaxation: Err(Error::Solver("failed".into())),
+            },
+            BoundScope::Case,
+        ),
+        Err(Error::Solver(_))
+    ));
+    assert!(matches!(
+        session.problem.compare(
+            Found {
+                schedule: None,
+                relaxation: Err(Error::Infeasible("none".into())),
+            },
+            BoundScope::Case,
+        ),
+        Err(Error::Infeasible(_))
     ));
 }

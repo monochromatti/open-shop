@@ -318,8 +318,8 @@ def test_a_verified_schedule_breaks_nothing() -> None:
 def test_a_gap_that_is_not_reached_is_reported() -> None:
     with pytest.raises(op.GapNotReachedError) as caught:
         market.case.solve(gap=1e-9, time_limit="1s")
-    assert 1e-9 < caught.value.gap < 1
-    assert caught.value.upper_bound > 1000
+    assert caught.value.gap is not None and 1e-9 < caught.value.gap < 1
+    assert caught.value.upper_bound is not None and caught.value.upper_bound > 1000
 
 
 def test_a_finer_accuracy_is_accepted() -> None:
