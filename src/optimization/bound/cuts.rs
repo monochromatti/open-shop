@@ -12,11 +12,9 @@
 use super::passages::PassageStep;
 use super::surface::{Plane, PowerSurface, Reach};
 use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL};
-use crate::{
-    Bounds, StorageCurve,
-    optimization::nlp::piqp::{CscMatrix, PiqpSolver},
-};
+use crate::{Bounds, StorageCurve, optimization::nlp::quadratic};
 use oximo::expr::VarId;
+use piqp::{CscMatrix, Problem};
 
 /// Energy flux in m³/s · m, about 0.05 MW, below which a tunnel's loss
 /// waits for separation.
@@ -510,19 +508,14 @@ fn covering_line(on: &[f64], cover: &[(usize, f64)]) -> (Vec<f64>, f64) {
     let mut low = vec![-limit; n + 1];
     low[n] = 0.;
     let target: Vec<f64> = cover.iter().map(|(_, v)| v / size).collect();
-    let mut line = PiqpSolver::new()
-        .solve_qp(
-            &CscMatrix::zeros(n + 1, n + 1),
-            &cost,
-            &CscMatrix::zeros(0, n + 1),
-            &[],
-            &CscMatrix::from_columns(target.len(), columns),
-            &target,
-            &vec![f64::INFINITY; target.len()],
-            &low,
-            &vec![limit; n + 1],
-            Default::default(),
-        )
+    let above = vec![f64::INFINITY; target.len()];
+    let mut line = quadratic::matrix(target.len(), &columns)
+        .and_then(|rows| {
+            let program = Problem::new(CscMatrix::zeros(n + 1, n + 1), cost)
+                .inequalities(rows, target, above)
+                .bounds(low, vec![limit; n + 1]);
+            quadratic::solve(&program, quadratic::settings())
+        })
         .ok()
         .map(|s| s.x)
         .filter(|x| x.iter().all(|v| v.is_finite()))

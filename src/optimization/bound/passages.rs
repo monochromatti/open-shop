@@ -46,8 +46,9 @@ use super::cuts::Cut;
 use crate::Bounds;
 use crate::hydraulics::passage::{PassageLaw, PreparedPassage};
 use crate::numerics::accuracy::PHYSICAL;
-use crate::optimization::nlp::piqp::{CscMatrix, PiqpSolver};
+use crate::optimization::nlp::quadratic;
 use oximo::expr::{LinearTerms, VarId};
+use piqp::{CscMatrix, Problem};
 use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
 
 /// Flow error of the constant, as a share of the flow range.
@@ -517,20 +518,14 @@ impl<'a> Side<'a> {
             share,
         ];
         let flows: Vec<f64> = points.iter().map(|p| (p[2] - least) / scale).collect();
-        let solution = PiqpSolver::new()
-            .solve_qp(
-                &CscMatrix::zeros(3, 3),
-                &cost,
-                &CscMatrix::zeros(0, 3),
-                &[],
-                &CscMatrix::from_columns(points.len(), columns),
-                &flows,
-                &vec![f64::INFINITY; points.len()],
-                &[0., -steepest(receive), -4. * STEEPEST],
-                &[steepest(supply), 0., 4. * STEEPEST],
-                Default::default(),
-            )
-            .ok()?;
+        let rows = quadratic::matrix(points.len(), &columns).ok()?;
+        let program = Problem::new(CscMatrix::zeros(3, 3), cost.to_vec())
+            .inequalities(rows, flows, vec![f64::INFINITY; points.len()])
+            .bounds(
+                vec![0., -steepest(receive), -4. * STEEPEST],
+                vec![steepest(supply), 0., 4. * STEEPEST],
+            );
+        let solution = quadratic::solve(&program, quadratic::settings()).ok()?;
         let slopes = [
             solution.x[0].max(0.) * scale / width(supply),
             solution.x[1].min(0.) * scale / width(receive),

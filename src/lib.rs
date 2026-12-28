@@ -64,7 +64,7 @@ pub enum Error {
     /// The prepared optimization model is inconsistent.
     #[error("nonlinear model: {0}")]
     Model(String),
-    /// An external solver library (SCIP, PIQP) failed or returned an
+    /// SCIP or the quadratic solver failed or returned an
     /// inconsistent result.
     #[error("solver: {0}")]
     Solver(String),

@@ -7,8 +7,8 @@ the value of generation and the water left at the end of the horizon.
 
 ## Quick start
 
-From a checkout, run the bundled watercourse example. Nix supplies Rust, SCIP,
-and PIQP.
+From a checkout, run the bundled watercourse example. Nix supplies Rust and
+SCIP.
 
 ```sh
 nix develop -c cargo run --release -p openshop --example schedule
@@ -33,8 +33,7 @@ and [Describing a watercourse](docs/watercourse.md).
 A typed Python API is under development in `python/`. See its
 [design](docs/python-api.md).
 
-Outside Nix, building requires Rust 1.98 or newer, PIQP (`libpiqpc`), SCIP, and
-libclang.
+Outside Nix, building requires Rust 1.98 or newer, SCIP and libclang.
 
 ## How OpenSHOP solves the problem
 
