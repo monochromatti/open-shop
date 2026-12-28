@@ -355,10 +355,13 @@ fn a_plant_is_charged_when_its_first_unit_starts_and_its_last_one_stops() {
             prescribe(&mut plan, unit, on);
         }
         let mut problem = SchedulingProblem::new(&plan).unwrap();
-        let schedule = problem.solve(&options).unwrap().schedule.unwrap();
-        if !schedule.validation.feasible {
+        let Ok(SolveReport {
+            schedule: Some(schedule),
+            ..
+        }) = problem.solve(&options)
+        else {
             continue;
-        }
+        };
         let parts = problem.objective_components(&schedule).unwrap();
         let running = |t: u32| (bits >> t | bits >> (3 + t)) & 1 == 1;
         let (mut starts, mut stops, mut before) = (0., 0., false);

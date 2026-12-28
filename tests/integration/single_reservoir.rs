@@ -365,9 +365,9 @@ fn starting_controls_are_checked_against_the_current_case() {
     let solve_from = |case: &ScheduleCase| {
         let mut problem = SchedulingProblem::new(case).unwrap();
         problem.start_from(controls.clone()).unwrap();
-        problem.solve(&options).unwrap().schedule.unwrap()
+        problem.solve(&options)
     };
-    let feasible = solve_from(&case);
+    let feasible = solve_from(&case).unwrap().schedule.unwrap();
     assert!(feasible.validation.feasible);
     assert!(feasible.time_error.unwrap().converged());
     // With the unit required to run, no schedule can meet this minimum storage.
@@ -377,8 +377,10 @@ fn starting_controls_are_checked_against_the_current_case() {
             .at(1.)
             .min(3e6),
     );
-    let shortfall = solve_from(&case);
-    assert!(!shortfall.validation.feasible);
+    assert!(matches!(
+        solve_from(&case),
+        Err(Error::Infeasible(_)) | Ok(SolveReport { schedule: None, .. })
+    ));
 }
 
 #[test]
