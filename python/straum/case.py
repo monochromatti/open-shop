@@ -15,7 +15,7 @@ from typing import Self, cast
 from . import _native
 from ._clock import Clock, Duration, Time, moment, seconds, times
 from ._core_case import CoreCase, Decision, Network, levels
-from ._errors import InputError, NoSolutionError, about, choices
+from ._errors import GapNotReachedError, InputError, about, choices
 from ._expectations import Expectations
 from ._json import Json
 from ._limits import Limit, Rule
@@ -326,9 +326,22 @@ class Case[T: Time = datetime]:
             shift=shift,
         )
         schedule = Schedule[T](solution, core)
-        if not schedule.verified:
-            # The core falls back on where it started, such as an earlier schedule.
-            raise NoSolutionError(f"no schedule was found that keeps every limit: {schedule!r}")
+        if gap is not None:
+            if schedule.bound is None:
+                raise GapNotReachedError(
+                    f"time limit passed before an upper bound was found for requested gap {gap}",
+                    None,
+                    None,
+                    schedule,
+                )
+            found = schedule.bound.gap
+            if math.isnan(found) or found > gap:
+                raise GapNotReachedError(
+                    f"objective gap {found} exceeds requested {gap}",
+                    found,
+                    schedule.bound.upper,
+                    schedule,
+                )
         return schedule
 
     def simulate[D: Decision](self, decisions: Mapping[D, Values]) -> Schedule[T]:

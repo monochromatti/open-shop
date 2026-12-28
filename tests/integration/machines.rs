@@ -249,7 +249,11 @@ fn an_electrical_efficiency_table_needs_only_the_on_state_power_range() {
     let table = TableCurve::new(vec![5., 10.], vec![0.9, 0.95]).unwrap();
     let case = minimum_power_case(table);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    let s = problem
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
     // Low price: off with exactly zero power and flow. High price: full power,
     // with shaft power 10 / 0.95 MW delivered by 0.00981 q 100 m 0.9.
@@ -262,7 +266,7 @@ fn an_electrical_efficiency_table_needs_only_the_on_state_power_range() {
     // The objective bound never evaluates the table in the off state.
     let bounded = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 1e-4)
+        .solve(&with_gap(1e-4))
         .unwrap()
         .reached(1e-4);
     assert!(bounded.bound.upper_bound >= s.objective - 1e-6);
@@ -336,7 +340,11 @@ fn a_pump_motor_table_sets_electrical_input_without_changing_the_water() {
     ] {
         let case = motor_curve_case(motor.clone());
         let mut problem = SchedulingProblem::new(&case).unwrap();
-        let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
+        let s = problem
+            .solve(&SolveOptions::default())
+            .unwrap()
+            .schedule
+            .unwrap();
         assert!(s.validation.feasible, "{:?}", s.validation);
         let mut upper = 10e6;
         let mut lower = 10e6;

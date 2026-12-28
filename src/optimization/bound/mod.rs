@@ -129,14 +129,6 @@ pub struct ObjectiveBound {
     pub relative_gap: f64,
 }
 
-/// The best verified schedule and, when time allowed, a numerical upper bound.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BoundedSchedule {
-    pub schedule: Schedule,
-    #[serde(default)]
-    pub bound: Option<ObjectiveBound>,
-}
-
 pub(crate) struct Relaxation {
     pub(crate) upper_bound: f64,
     pub(crate) coupled_upper_bound: Option<f64>,

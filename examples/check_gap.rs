@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let options = SolveOptions {
         time_limit: seconds,
+        max_relative_gap: Some(gap),
         ..Default::default()
     };
     let mut problem = SchedulingProblem::new(&case)?;
@@ -22,23 +23,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         let schedule: Schedule = serde_json::from_reader(File::open(source)?)?;
         problem.set_schedule(&schedule, &options.time_accuracy)?;
     }
-    let report = problem.solve_with_gap(&options, gap)?;
+    let report = problem.solve(&options)?;
     let elapsed = start.elapsed().as_secs_f64();
     let first = report
         .first_verified
         .map_or_else(|| "none".into(), |t| format!("{:.3}s", t.as_secs_f64()));
     let timing = format!("first_verified={first} elapsed={elapsed:.3}s");
-    let Some(result) = report.verified else {
+    let Some(schedule) = report.schedule else {
         let upper = report
             .upper_bound
             .map_or_else(|| "none".into(), |u| format!("{u:.2}"));
         println!("objective=none upper={upper} gap=none {timing}");
         return Err("no verified schedule".into());
     };
-    let Some(bound) = result.bound else {
+    let Some(bound) = report.bound else {
         println!(
             "objective={:.2} on_case_steps=none upper=none gap=none {timing}",
-            result.schedule.objective
+            schedule.objective
         );
         return Err("no finite upper bound".into());
     };

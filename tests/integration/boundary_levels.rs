@@ -137,7 +137,10 @@ fn the_plan_runs_at_low_tide_and_the_bound_holds() {
     let options = SolveOptions::default();
     let result = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(&options, 0.02)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.02),
+            ..options.clone()
+        })
         .unwrap()
         .reached(0.02);
     let schedule = result.schedule;

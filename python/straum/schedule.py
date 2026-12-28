@@ -219,7 +219,7 @@ class Schedule[T: Time = datetime]:
 
     @property
     def bound(self) -> Bound | None:
-        """A bound on what any schedule can earn, if the solve was given a gap."""
+        """A bound on what any schedule can earn, when a finite bound was found in time."""
         bound = self._summary["bound"]
         return Bound(bound["upper_bound"], bound["relative_gap"]) if bound else None
 

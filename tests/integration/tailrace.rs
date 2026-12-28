@@ -192,7 +192,7 @@ fn plans_with_other_outlets_meet_their_equations_and_bounds() {
         let c = case_with_rising_lake(&outlet);
         let s = SchedulingProblem::new(&c)
             .unwrap()
-            .solve_with_gap(&SolveOptions::default(), GAP)
+            .solve(&with_gap(GAP))
             .unwrap()
             .reached(GAP);
         let plan = &s.schedule;
@@ -224,7 +224,11 @@ fn optimized_dispatch_uses_the_receiving_level_slice() {
             curvature: 0.,
         };
         let mut problem = SchedulingProblem::new(&c).unwrap();
-        let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
+        let s = problem
+            .solve(&SolveOptions::default())
+            .unwrap()
+            .schedule
+            .unwrap();
         assert!(s.validation.feasible, "{:?}", s.validation);
         let flows = [s.unit_flow[0][0], s.unit_flow[1][0]];
         let initial = receiving;
@@ -243,7 +247,7 @@ fn optimized_dispatch_uses_the_receiving_level_slice() {
         replay_finer(&problem, &s);
         let bounded = SchedulingProblem::new(&c)
             .unwrap()
-            .solve_with_gap(&SolveOptions::default(), 1e-4)
+            .solve(&with_gap(1e-4))
             .unwrap()
             .reached(1e-4);
         assert!(bounded.bound.upper_bound >= s.objective - 1e-6);

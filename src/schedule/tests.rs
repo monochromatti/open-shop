@@ -652,7 +652,11 @@ fn validation_finds_lost_water_and_flow_through_a_closed_gate() {
         ..crate::Tunnel::new("Gate", "Lake", "Sea", 50., crate::Element::loss_gate(1.))
     }];
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    let result = problem
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .expect("verified schedule");
     assert!(result.validation.feasible, "{:?}", result.validation);
     let check = |change: &dyn Fn(&mut Schedule)| {
         let mut changed = result.clone();
@@ -687,7 +691,11 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
         ..crate::Tunnel::new("Gate", "Lake", "Sea", 50., crate::Element::loss_gate(1.))
     }];
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let mut result = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    let mut result = problem
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .expect("verified schedule");
     assert!(result.validation.feasible, "{:?}", result.validation);
     result.tunnel_flow[0][0] += 1e-5;
     result.storage[0][1] -= 3600. * 1e-5;
@@ -704,7 +712,11 @@ fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
     use crate::optimization::bound::Relaxation;
     let case = reservoir_case();
     let mut session = SchedulingProblem::new(&case).unwrap();
-    let schedule = session.solve(&SolveOptions::default()).unwrap().schedule;
+    let schedule = session
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .expect("verified schedule");
     let problem = &session.problem;
     let compare = |share: f64| {
         let relaxation = Relaxation {
@@ -723,14 +735,15 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
     use std::time::Instant;
     let case = reservoir_case();
     let mut session = SchedulingProblem::new(&case).unwrap();
-    let result = session
-        .solve_with_gap(&SolveOptions::default(), 1e-5)
-        .unwrap()
-        .verified
+    let report = session
+        .solve(&SolveOptions {
+            max_relative_gap: Some(1e-5),
+            ..Default::default()
+        })
         .unwrap();
-    let bound = result.bound.expect("a finite bound");
+    let bound = report.bound.expect("a finite bound");
     let problem = &session.problem;
-    let schedule = &result.schedule;
+    let schedule = &report.schedule.expect("a verified schedule");
     // An expired allowance must not discard a prior same-grid bound.
     let expired = Deadline::after(Instant::now(), 0.);
     let interrupted = problem
@@ -759,11 +772,15 @@ fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
     use super::solve::Found;
     let case = reservoir_case();
     let mut session = SchedulingProblem::new(&case).unwrap();
-    let schedule = session.solve(&SolveOptions::default()).unwrap().schedule;
+    let schedule = session
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .expect("verified schedule");
     assert!(schedule.validation.feasible);
 
     // Verified schedule with no time left for the first bound is kept without a bound.
-    let (verified, upper_bound) = session
+    let (verified, bound, upper_bound) = session
         .problem
         .compare(
             Found {
@@ -771,11 +788,12 @@ fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
                 relaxation: Err(Error::TimeLimit),
             },
             BoundScope::Case,
+            true,
         )
         .unwrap();
     let result = verified.expect("a verified schedule");
-    assert_eq!(result.schedule.objective, schedule.objective);
-    assert!(result.bound.is_none());
+    assert_eq!(result.objective, schedule.objective);
+    assert!(bound.is_none());
     assert!(upper_bound.is_none());
 
     // Without a verified schedule, a time limit stays an error.
@@ -786,11 +804,12 @@ fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
                 relaxation: Err(Error::TimeLimit),
             },
             BoundScope::Case,
+            true,
         ),
         Err(Error::TimeLimit)
     ));
 
-    // Solver failures and infeasibility stay errors.
+    // Solver failures and infeasibility stay errors when a bound was requested.
     assert!(matches!(
         session.problem.compare(
             Found {
@@ -798,6 +817,7 @@ fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
                 relaxation: Err(Error::Solver("failed".into())),
             },
             BoundScope::Case,
+            true,
         ),
         Err(Error::Solver(_))
     ));
@@ -808,6 +828,7 @@ fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
                 relaxation: Err(Error::Infeasible("none".into())),
             },
             BoundScope::Case,
+            true,
         ),
         Err(Error::Infeasible(_))
     ));

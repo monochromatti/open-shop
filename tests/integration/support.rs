@@ -66,11 +66,12 @@ pub fn solve(case: &ScheduleCase) -> Schedule {
     schedule
 }
 
-/// What the solver returns, whether or not it is feasible.
+/// What the solver returns, if a verified schedule was found.
 pub fn try_solve(case: &ScheduleCase) -> Result<Schedule, Error> {
     SchedulingProblem::new(case)?
-        .solve(&SolveOptions::default())
-        .map(|r| r.schedule)
+        .solve(&SolveOptions::default())?
+        .schedule
+        .ok_or_else(|| Error::NoSolution("no verified schedule".into()))
 }
 
 /// The physical response of the case to prescribed controls.
@@ -190,18 +191,23 @@ pub struct ReachedSchedule {
     pub bound: ObjectiveBound,
 }
 
-/// A solve with a gap that has to reach it, as `solve_with_gap` once required.
+/// A solve with a gap that has to reach it.
 pub trait Reached {
     fn reached(self, gap: f64) -> ReachedSchedule;
 }
-impl Reached for BoundedReport {
+impl Reached for SolveReport {
     fn reached(self, gap: f64) -> ReachedSchedule {
-        let result = self.verified.expect("a verified schedule");
-        let bound = result.bound.expect("a finite bound");
+        let schedule = self.schedule.expect("a verified schedule");
+        let bound = self.bound.expect("a finite bound");
         assert!(bound.relative_gap <= gap, "{bound:?}");
-        ReachedSchedule {
-            schedule: result.schedule,
-            bound,
-        }
+        ReachedSchedule { schedule, bound }
+    }
+}
+
+/// Default options with a target relative gap.
+pub fn with_gap(gap: f64) -> SolveOptions {
+    SolveOptions {
+        max_relative_gap: Some(gap),
+        ..Default::default()
     }
 }

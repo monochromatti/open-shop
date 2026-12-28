@@ -15,7 +15,7 @@ fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
     let options = SolveOptions::default();
     let case = cascade();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let first = problem.solve(&options).unwrap().schedule;
+    let first = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(first.validation.feasible, "{:?}", first.validation);
     let (mut finer, _) = problem
         .validate_replay(&first, &options.time_accuracy)
@@ -63,10 +63,10 @@ fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
     assert!(restored.schedule().is_none());
     assert!(restored.advance(1.).is_err());
     assert_eq!(restored.case().prices, 80.0.into());
-    let second = restored.solve(&options).unwrap().schedule;
+    let second = restored.solve(&options).unwrap().schedule.unwrap();
     assert!(second.validation.feasible, "{:?}", second.validation);
     restored.advance(1.).unwrap();
-    let third = restored.solve(&options).unwrap().schedule;
+    let third = restored.solve(&options).unwrap().schedule.unwrap();
     assert!(third.validation.feasible, "{:?}", third.validation);
     assert_eq!(third.operating_grid, vec![1., 2., 3.]);
 }
@@ -97,13 +97,13 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     };
     let case = ScheduleCase::new(system, vec![0., 1., 2.], vec![100., 100.]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let original = problem.solve(&options).unwrap().schedule;
+    let original = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(original.validation.feasible);
     assert!(problem.update(|f| f.prices = f64::NAN.into()).is_err());
     assert_eq!(problem.schedule().unwrap().objective, original.objective);
 
     problem.update(|case| case.prices = 200.0.into()).unwrap();
-    let repriced = problem.solve(&options).unwrap().schedule;
+    let repriced = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(repriced.validation.feasible);
     assert!((repriced.objective - 2. * original.objective).abs() < 1e-6);
 
@@ -126,7 +126,7 @@ fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the
     assert_eq!(problem.case().prices.at(0.), Some(400.));
     assert!(outcome.is_err() || !outcome.unwrap().validation.feasible);
     assert!(problem.schedule().is_none());
-    let replacement = problem.solve(&options).unwrap().schedule;
+    let replacement = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(replacement.validation.feasible);
     assert!(replacement.commitment[unit].iter().all(|&on| !on));
 }
@@ -151,7 +151,7 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
     );
     let mut options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let first = problem.solve(&options).unwrap().schedule;
+    let first = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(first.time.node(0).len() > case.grid.len());
     problem
         .update(|c| {
@@ -164,6 +164,7 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
             .solve(&options)
             .unwrap()
             .schedule
+            .unwrap()
             .validation
             .feasible
     );
@@ -178,6 +179,7 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
             .solve(&options)
             .unwrap()
             .schedule
+            .unwrap()
             .validation
             .feasible
     );
@@ -191,7 +193,8 @@ fn controls_follow_the_clock_and_the_names_of_a_later_case() {
         .unwrap()
         .solve(&options)
         .unwrap()
-        .schedule;
+        .schedule
+        .unwrap();
     // The clock of the later case starts at hour 1, and it lists units in reverse.
     let mut later = first.clone();
     later.grid = vec![0., 1., 2., 3.];
@@ -206,7 +209,10 @@ fn controls_follow_the_clock_and_the_names_of_a_later_case() {
     let report = again.solve(&options).unwrap();
     let start = &report.events[0].step;
     assert!(matches!(start, straum::SearchStep::WarmStart(Some(trial)) if trial.verified));
-    assert!(report.schedule.objective >= schedule.objective - 1e-6 * schedule.objective.abs());
+    assert!(
+        report.schedule.as_ref().unwrap().objective
+            >= schedule.objective - 1e-6 * schedule.objective.abs()
+    );
 }
 
 #[test]
@@ -217,7 +223,7 @@ fn warm_start_repairs_infeasible_inflow_and_production_changes() {
     case.prices = Series::on_grid(&case.grid, vec![40., 60., 50.]);
     free_units(&mut case);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let first = problem.solve(&options).unwrap().schedule;
+    let first = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(first.validation.feasible);
     let old_power = first.net_power(&case).unwrap()[0];
 
@@ -241,9 +247,10 @@ fn warm_start_repairs_infeasible_inflow_and_production_changes() {
         report.events[0].step,
         SearchStep::WarmStart(Some(trial)) if !trial.verified
     ));
-    assert!(report.schedule.validation.feasible);
-    assert!(report.schedule.time_error.as_ref().unwrap().converged());
-    assert!(report.schedule.net_power(problem.case()).unwrap()[0] <= target + 1e-3);
+    let repaired = report.schedule.as_ref().unwrap();
+    assert!(repaired.validation.feasible);
+    assert!(repaired.time_error.as_ref().unwrap().converged());
+    assert!(repaired.net_power(problem.case()).unwrap()[0] <= target + 1e-3);
 }
 
 #[test]
@@ -259,6 +266,7 @@ fn update_warm_starts_across_longer_horizon_water_value_and_static_changes() {
             .solve(&options)
             .unwrap()
             .schedule
+            .unwrap()
             .validation
             .feasible
     );
@@ -278,12 +286,10 @@ fn update_warm_starts_across_longer_horizon_water_value_and_static_changes() {
         report.events[0].step,
         SearchStep::WarmStart(Some(_))
     ));
-    assert!(report.schedule.validation.feasible);
-    assert!(report.schedule.time_error.as_ref().unwrap().converged());
-    assert_eq!(
-        report.schedule.operating_grid,
-        vec![0., 1., 2., 3., 4., 5., 6.]
-    );
+    let updated = report.schedule.as_ref().unwrap();
+    assert!(updated.validation.feasible);
+    assert!(updated.time_error.as_ref().unwrap().converged());
+    assert_eq!(updated.operating_grid, vec![0., 1., 2., 3., 4., 5., 6.]);
 }
 
 #[test]
@@ -305,7 +311,8 @@ fn controls_for_case_handles_added_objects_and_adapts_gate_positions() {
         .unwrap()
         .solve(&options)
         .unwrap()
-        .schedule;
+        .schedule
+        .unwrap();
     let controls = schedule.controls().unwrap();
     assert_eq!(controls.tunnel_opening[0], vec![1., 1.]);
 
@@ -329,8 +336,9 @@ fn controls_for_case_handles_added_objects_and_adapts_gate_positions() {
         report.events[0].step,
         SearchStep::WarmStart(Some(_))
     ));
-    assert!(report.schedule.validation.feasible);
-    assert!(report.schedule.time_error.as_ref().unwrap().converged());
+    let adapted = report.schedule.as_ref().unwrap();
+    assert!(adapted.validation.feasible);
+    assert!(adapted.time_error.as_ref().unwrap().converged());
 
     // Shifted non-dyadic grids (20-minute steps) align without off-by-one drift.
     let mut third_a = reservoir_case();

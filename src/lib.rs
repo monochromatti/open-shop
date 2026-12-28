@@ -40,7 +40,7 @@ pub use operation::history::{History, UnitHistory};
 pub use operation::limit_equations::LimitOutcome;
 pub use operation::limits::{Limit, LimitValue, Measure, Quantity, When, Window};
 pub use operation::series::Series;
-pub use optimization::bound::{BoundScope, BoundedSchedule, ObjectiveBound};
+pub use optimization::bound::{BoundScope, ObjectiveBound};
 pub use optimization::nlp::SolverStatus;
 pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};
 pub use river::history::{MinimumArrival, RiverReleaseHistory};
@@ -48,9 +48,7 @@ pub use river::transport::{DelayCurve, RiverTransport, TimeSide};
 pub use river::wave::RiverWave;
 pub use schedule::refinement::{TimeAccuracy, TimeIntegrationError};
 pub use schedule::solution::{Controls, HeadGuess, Schedule, Validation};
-pub use schedule::{
-    BoundedReport, InflowValues, SchedulingProblem, SearchEvent, SearchStep, SolveReport, Trial,
-};
+pub use schedule::{InflowValues, SchedulingProblem, SearchEvent, SearchStep, SolveReport, Trial};
 
 use serde::{Deserialize, Serialize};
 
@@ -123,13 +121,22 @@ impl From<oximo::ModelError> for Error {
     }
 }
 
-/// Shared time and accuracy limits. Time is wall-clock seconds.
+/// Shared time, gap and accuracy limits. Time is wall-clock seconds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SolveOptions {
     /// Wall-clock solve allowance in seconds, including hydraulic replay.
     /// Numerical work checks the deadline at points where it can stop safely.
     pub time_limit: f64,
+    /// Stop once a case-wide upper bound is within this relative gap of a
+    /// verified schedule. When `Some`, only a schedule whose finite bound
+    /// meets the target is saved on the session, and remaining time tightens
+    /// the bound. When `None`, the search uses `time_accuracy.relative_objective`
+    /// as its stopping gap and saves the best verified schedule.
+    pub max_relative_gap: Option<f64>,
+    /// Whether the search may change unit on/off states (`Case`) or holds the
+    /// starting schedule's unit commitment fixed (`ScheduleUnitCommitment`).
+    pub scope: BoundScope,
     pub max_iterations: i32,
     pub tolerance: f64,
     pub time_accuracy: TimeAccuracy,
@@ -139,6 +146,8 @@ impl Default for SolveOptions {
     fn default() -> Self {
         Self {
             time_limit: 60.0,
+            max_relative_gap: None,
+            scope: BoundScope::Case,
             max_iterations: 1000,
             tolerance: numerics::accuracy::EQUATION,
             time_accuracy: TimeAccuracy::default(),
@@ -149,6 +158,13 @@ impl Default for SolveOptions {
 impl SolveOptions {
     fn validate(&self) -> Result<(), Error> {
         self.time_accuracy.validate()?;
+        if let Some(gap) = self.max_relative_gap
+            && (!gap.is_finite() || gap < 0.0)
+        {
+            return Err(Error::Input(
+                "relative gap must be finite and nonnegative".into(),
+            ));
+        }
         if !self.time_limit.is_finite()
             || self.time_limit <= 0.0
             || std::time::Duration::try_from_secs_f64(self.time_limit).is_err()

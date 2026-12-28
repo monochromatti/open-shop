@@ -1,8 +1,14 @@
 """Why a call failed."""
 
+from __future__ import annotations
+
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from difflib import get_close_matches
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .schedule import Schedule
 
 
 class StraumError(Exception):
@@ -28,10 +34,17 @@ class TimeLimitError(NoSolutionError):
 class GapNotReachedError(NoSolutionError):
     """A verified schedule exists, but its bound is looser than requested or missing."""
 
-    def __init__(self, message: str, gap: float | None, upper_bound: float | None) -> None:
+    def __init__(
+        self,
+        message: str,
+        gap: float | None,
+        upper_bound: float | None,
+        schedule: Schedule[Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.gap = gap
         self.upper_bound = upper_bound
+        self.schedule = schedule
 
 
 class NumericalError(StraumError):

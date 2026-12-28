@@ -105,7 +105,11 @@ fn fixtures_solve_to_verified_schedules_with_independent_water_and_value() {
             case.grid.truncate(13);
         }
         let mut problem = SchedulingProblem::new(&case).unwrap();
-        let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
+        let s = problem
+            .solve(&SolveOptions::default())
+            .unwrap()
+            .schedule
+            .unwrap();
         let error = s
             .time_error
             .as_ref()

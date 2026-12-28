@@ -19,7 +19,7 @@ fn verified_objectives(report: &SolveReport) -> Vec<f64> {
 }
 
 fn check_report(report: &SolveReport, problem: &SchedulingProblem<'_>) {
-    let schedule = &report.schedule;
+    let schedule = report.schedule.as_ref().expect("a verified schedule");
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     replay_finer(problem, schedule);
 
@@ -74,5 +74,5 @@ fn ordinary_solve_improves_on_its_first_verified_schedule() {
     let report = problem.solve(&options).unwrap();
     check_report(&report, &problem);
     let first = verified_objectives(&report)[0];
-    assert!(report.schedule.objective > first);
+    assert!(report.schedule.as_ref().unwrap().objective > first);
 }

@@ -178,7 +178,7 @@ fn a_unit_runs_at_a_loss_only_while_stopping_costs_more() {
         let lost = if runs { loss } else { cost };
         let result = SchedulingProblem::new(&case)
             .unwrap()
-            .solve_with_gap(&SolveOptions::default(), 1e-4)
+            .solve(&with_gap(1e-4))
             .unwrap()
             .reached(1e-4);
         assert_eq!(result.schedule.commitment[0], [runs]);
@@ -314,7 +314,11 @@ fn cold_commitment_accepts_power_targets_at_the_changing_head() {
         }
         let mut problem = SchedulingProblem::new(&case).unwrap();
         assert!(problem.reconstruct(&controls).unwrap().validation.feasible);
-        let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
+        let result = problem
+            .solve(&SolveOptions::default())
+            .unwrap()
+            .schedule
+            .unwrap();
         assert!(result.validation.feasible, "{:?}", result.validation);
         assert!((result.unit_power[0][0] - target).abs() < 1e-6);
         if !power_only {
@@ -337,7 +341,11 @@ fn commitment_search_can_improve_on_supplied_controls() {
     let initial = problem.reconstruct(&controls).unwrap();
     assert!(initial.validation.feasible);
     problem.start_from(controls).unwrap();
-    let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    let result = problem
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .unwrap();
     assert!(result.validation.feasible);
     assert!(result.objective > initial.objective);
     assert_eq!(result.controls().unwrap().commitment, vec![vec![false]]);
@@ -357,7 +365,7 @@ fn starting_controls_are_checked_against_the_current_case() {
     let solve_from = |case: &ScheduleCase| {
         let mut problem = SchedulingProblem::new(case).unwrap();
         problem.start_from(controls.clone()).unwrap();
-        problem.solve(&options).unwrap().schedule
+        problem.solve(&options).unwrap().schedule.unwrap()
     };
     let feasible = solve_from(&case);
     assert!(feasible.validation.feasible);

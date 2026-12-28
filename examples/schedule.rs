@@ -26,15 +26,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let first = report
         .first_verified
         .map_or_else(|| "none".into(), |t| format!("{:.3}", t.as_secs_f64()));
-    let schedule = report.schedule;
+    let Some(schedule) = report.schedule else {
+        return Err("no verified schedule was found".into());
+    };
     eprintln!(
         "solve first_verified={first} elapsed={:.3} objective={}",
         report.elapsed.as_secs_f64(),
         schedule.objective
     );
     println!("{}", serde_json::to_string_pretty(&schedule)?);
-    if !schedule.validation.feasible {
-        return Err("no physically feasible schedule was found".into());
-    }
     Ok(())
 }

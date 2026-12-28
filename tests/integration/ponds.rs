@@ -253,7 +253,13 @@ fn delayed_arrival_forces_generation_only_when_the_forebay_is_too_small() {
             let mut problem = SchedulingProblem::new(&case).unwrap();
             let options = SolveOptions::default();
             let gap = 1e-5;
-            let result = problem.solve_with_gap(&options, gap).unwrap().reached(gap);
+            let result = problem
+                .solve(&SolveOptions {
+                    max_relative_gap: Some(gap),
+                    ..options.clone()
+                })
+                .unwrap()
+                .reached(gap);
             let exact: f64 = -100. * 0.00981 * 0.9 * (40. * upstream + 30. * downstream);
             assert_eq!(result.schedule.commitment[0][0], upstream > 0.);
             assert!((result.schedule.objective - exact).abs() < gap * exact.abs());
