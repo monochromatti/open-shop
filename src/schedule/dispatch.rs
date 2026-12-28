@@ -39,6 +39,19 @@ impl PreparedProblem<'_> {
         self.refine_until(controls, None, options, deadline, &mut |_| {})
     }
 
+    /// Dispatch a discrete plan directly without reconstructing supplied
+    /// controls, used when reconstruction has already failed.
+    pub(super) fn dispatch_plan(
+        &self,
+        plan: DiscreteControls,
+        options: &SolveOptions,
+        deadline: Deadline,
+        found: &mut dyn FnMut(&Schedule),
+    ) -> Result<Schedule, Error> {
+        options.validate()?;
+        self.dispatch_until(plan, None, options, Purpose::Value, deadline, found)
+    }
+
     /// Improve dispatch from physical controls. With a `plan`, its decisions
     /// stay fixed even if the controls need repair to reach them, and income is
     /// optimized only as far as the comparison with other plans needs.
@@ -62,13 +75,28 @@ impl PreparedProblem<'_> {
             Ok(s) => (None, s),
             Err(Error::HydraulicStep { .. }) => {
                 let grids = self.layout.schedule_time(&self.data.topology);
-                let (finer, s) = self.reconstruct_refining(
+                match self.reconstruct_refining(
                     controls,
                     grids.component_grids(),
                     self.routing.transport_substeps,
                     deadline,
-                )?;
-                (Some(finer), s)
+                ) {
+                    Ok((finer, s)) => (Some(finer), s),
+                    Err(error)
+                        if let Some(plan) = plan
+                            && (error.failed_replay() || matches!(error, Error::Input(_))) =>
+                    {
+                        return self.dispatch_until(
+                            plan.clone(),
+                            None,
+                            options,
+                            purpose,
+                            deadline,
+                            found,
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             // Commands of a relaxation need not have a physical state.
             Err(error)

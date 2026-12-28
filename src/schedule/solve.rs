@@ -153,19 +153,49 @@ impl PreparedProblem<'_> {
         options.validate()?;
         let deadline = Deadline::after(trace.started, options.time_limit);
         let mut reference = None;
+        let mut adapted = None;
         if let Some((controls, time)) = start {
             // Keep the second half of the time for commitment and dispatch.
             let half = Deadline::after(trace.started, options.time_limit * INITIALIZATION_SHARE);
-            reference = self
-                .warm_start(controls, time, deadline)?
-                .map(|s| self.resolve_controls(s, controls, &options.time_accuracy, half))
-                .transpose()?;
+            if let Some(mut projected) = controls.adapt(self) {
+                let mut reconstructed = self.warm_start(&projected, time, half)?;
+                if reconstructed.is_none()
+                    && (time.is_some() || projected.head_guess.is_some())
+                    && half.check().is_ok()
+                {
+                    projected.head_guess = None;
+                    reconstructed = self.warm_start(&projected, None, half)?;
+                }
+                if let Some(reconstructed) = reconstructed {
+                    // Subdividing time steps cannot repair a limit violation;
+                    // let dispatch adjust flows instead.
+                    reference = Some(if reconstructed.validation.feasible {
+                        self.resolve_controls(
+                            reconstructed,
+                            &projected,
+                            &options.time_accuracy,
+                            half,
+                        )?
+                    } else {
+                        reconstructed
+                    });
+                }
+                adapted = Some(projected);
+            }
             trace.record(SearchStep::WarmStart(reference.as_ref().map(Trial::of)));
         }
         let mut best = reference.take_if(|s| s.validation.feasible);
-        let search = best
-            .as_ref()
-            .map_or(Search::Cold, |plan| Search::Improve(plan, scope));
+        let search = match &best {
+            Some(plan) => Search::Improve(plan, scope),
+            None => {
+                let seed = match (&reference, &adapted) {
+                    (Some(plan), _) => Candidate::from_schedule(self, plan).ok(),
+                    (None, Some(controls)) => Candidate::from_controls(self, controls).ok(),
+                    (None, None) => None,
+                };
+                Search::Cold(seed.map(Box::new))
+            }
+        };
         let (relaxation, found) =
             self.search_plans(search, options, max_relative_gap, trace, deadline);
         if let Some(plan) = found
@@ -263,13 +293,18 @@ impl PreparedProblem<'_> {
                 }
                 trace.record(SearchStep::Dispatch(Some(trial)));
             };
-            let result = self.refine_until(
-                &candidate.controls,
-                Some(&candidate.plan),
-                &budget,
-                deadline,
-                &mut consider,
-            );
+            let result = match &candidate.controls {
+                Some(controls) => self.refine_until(
+                    controls,
+                    Some(&candidate.plan),
+                    &budget,
+                    deadline,
+                    &mut consider,
+                ),
+                None => {
+                    self.dispatch_plan(candidate.plan.clone(), &budget, deadline, &mut consider)
+                }
+            };
             if let Ok(plan) = result {
                 consider(&plan);
             }

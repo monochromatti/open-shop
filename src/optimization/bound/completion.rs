@@ -120,8 +120,8 @@ impl Completion {
 
     pub fn candidate(&self, columns: &CommandColumns) -> Candidate {
         let mut candidate = columns.candidate(|v| self.plan[v.index()]);
-        if let Some(laws) = &self.laws {
-            laws.set_openings(&self.plan, &mut candidate.controls.tunnel_opening);
+        if let (Some(laws), Some(controls)) = (&self.laws, &mut candidate.controls) {
+            laws.set_openings(&self.plan, &mut controls.tunnel_opening);
         }
         candidate
     }

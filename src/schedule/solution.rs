@@ -259,46 +259,85 @@ impl Controls {
         Ok(controls)
     }
 
-    /// The same decisions for the objects and intervals of another case, whose
-    /// clock is `shift` hours behind. After the last interval of `from`, its
-    /// decisions are held. Reserve offers and the head guess are left out.
+    /// The same decisions for the objects and intervals of another case, with
+    /// times mapped by `t_to = t_from + shift` (`shift = origin_from - origin_to`).
+    /// After the last interval of `from`, its decisions are held; objects absent
+    /// from `from` receive default idle controls. Reserve offers and the head
+    /// guess are left out.
     pub fn for_case(
         &self,
         from: &ScheduleCase,
         to: &ScheduleCase,
         shift: f64,
     ) -> Result<Self, Error> {
-        let columns: Vec<usize> = (to.grid[..to.intervals()].iter())
+        if !shift.is_finite() {
+            return Err(Error::Input("time shift must be finite".into()));
+        }
+        crate::numerics::time_grid::check_grid(&from.grid)?;
+        crate::numerics::time_grid::check_grid(&to.grid)?;
+        let old_intervals = from.intervals();
+        let new_intervals = to.intervals();
+        let (a, b) = (&from.system, &to.system);
+        if self.commitment.len() != a.units.len()
+            || self.unit_flow.len() != a.units.len()
+            || self.river_withdrawal.len() != a.rivers.len()
+            || self.tunnel_opening.len() != a.tunnels.len()
+        {
+            return Err(Error::Input(
+                "starting controls do not match the earlier case".into(),
+            ));
+        }
+        let columns: Vec<usize> = (to.grid[..new_intervals].iter())
             .map(|t| {
-                let k = from.grid.partition_point(|e| e + shift <= *t);
-                k.saturating_sub(1).min(from.intervals() - 1)
+                let k = from.grid.partition_point(|e| e + shift <= *t + 1e-9);
+                k.saturating_sub(1).min(old_intervals - 1)
             })
             .collect();
-        let (a, b) = (&from.system, &to.system);
+        let mut matched = false;
+        let total = b.units.len() + b.rivers.len() + b.tunnels.len();
         macro_rules! rows {
-            ($field:ident, $objects:ident) => {
+            ($field:ident, $objects:ident, $default:expr) => {
                 (b.$objects.iter())
                     .map(|object| {
-                        let row = a.$objects.iter().position(|x| x.name == object.name);
-                        let row = row.ok_or_else(|| {
-                            Error::Input(format!("the starting schedule has no {}", object.name))
-                        })?;
-                        Ok(columns.iter().map(|&k| self.$field[row][k]).collect())
+                        let Some(row) = a.$objects.iter().position(|x| x.name == object.name)
+                        else {
+                            return Ok(vec![$default; new_intervals]);
+                        };
+                        matched = true;
+                        let source = self
+                            .$field
+                            .get(row)
+                            .filter(|r| r.len() == old_intervals)
+                            .ok_or_else(|| {
+                                Error::Input(
+                                    "starting controls do not match the earlier case".into(),
+                                )
+                            })?;
+                        Ok(columns.iter().map(|&k| source[k]).collect())
                     })
                     .collect::<Result<_, Error>>()?
             };
         }
+        let commitment = rows!(commitment, units, false);
+        let unit_flow = rows!(unit_flow, units, 0.);
+        let river_withdrawal = rows!(river_withdrawal, rivers, 0.);
+        let tunnel_opening = rows!(tunnel_opening, tunnels, 1.);
+        if total > 0 && !matched {
+            return Err(Error::Input(
+                "the starting schedule shares no units, rivers or tunnels with this case".into(),
+            ));
+        }
         Ok(Self {
             head_guess: None,
             reserve_capacity: None,
-            commitment: rows!(commitment, units),
-            unit_flow: rows!(unit_flow, units),
-            river_withdrawal: rows!(river_withdrawal, rivers),
-            tunnel_opening: rows!(tunnel_opening, tunnels),
+            commitment,
+            unit_flow,
+            river_withdrawal,
+            tunnel_opening,
         })
     }
 
-    pub(crate) fn validate(&self, p: &PreparedProblem<'_>) -> Result<(), Error> {
+    pub(crate) fn validate_shape(&self, p: &PreparedProblem<'_>) -> Result<(), Error> {
         let s = &p.case().system;
         let nt = p.case().intervals();
         if self.commitment.len() != s.units.len()
@@ -335,6 +374,11 @@ impl Controls {
         if self.river_withdrawal.iter().flatten().any(|&q| q < 0.) {
             return Err(Error::Input("withdrawals must be nonnegative".into()));
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, p: &PreparedProblem<'_>) -> Result<(), Error> {
+        self.validate_shape(p)?;
         for (e, row) in self.tunnel_opening.iter().enumerate() {
             for (t, a) in row.iter().enumerate() {
                 if p.data.operating.tunnels[e][t].position_of(*a).is_none() {
@@ -345,5 +389,75 @@ impl Controls {
             }
         }
         Ok(())
+    }
+
+    /// Project controls onto the case's allowed unit states, flow ranges,
+    /// withdrawal bounds and gate positions for warm starting. Returns `None`
+    /// if the shape does not match or an interval admits no gate position.
+    pub(crate) fn adapt(&self, p: &PreparedProblem<'_>) -> Option<Self> {
+        self.validate_shape(p).ok()?;
+        let operating = &p.data.operating;
+        let mut commitment = self.commitment.clone();
+        let mut unit_flow = self.unit_flow.clone();
+        for (g, (on_row, flow_row)) in commitment.iter_mut().zip(&mut unit_flow).enumerate() {
+            for (t, (on, q)) in on_row.iter_mut().zip(flow_row).enumerate() {
+                let limits = &operating.units[g][t];
+                if let Some(forced) = limits.forced {
+                    *on = forced;
+                }
+                *q = if *on {
+                    q.clamp(limits.flow.min, limits.flow.max)
+                } else {
+                    0.
+                };
+            }
+        }
+        let river_withdrawal = self
+            .river_withdrawal
+            .iter()
+            .enumerate()
+            .map(|(e, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(t, &q)| q.clamp(0., operating.greatest_withdrawal(e, t)))
+                    .collect()
+            })
+            .collect();
+        let tunnel_opening = self
+            .tunnel_opening
+            .iter()
+            .enumerate()
+            .map(|(e, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(t, &a)| operating.tunnels[e][t].nearest_opening(a))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut reserve_capacity = self.reserve_capacity.clone();
+        if let Some(capacity) = &mut reserve_capacity {
+            for (k, group) in p.data.reserves.groups.iter().enumerate() {
+                for rows in [&mut capacity.up, &mut capacity.down] {
+                    let Some(members) = rows.get_mut(k) else {
+                        continue;
+                    };
+                    for (&g, row) in group.units.iter().zip(members.iter_mut()) {
+                        for (t, value) in row.iter_mut().enumerate() {
+                            if !commitment[g][t] {
+                                *value = 0.;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(Self {
+            head_guess: self.head_guess.clone(),
+            reserve_capacity,
+            commitment,
+            unit_flow,
+            river_withdrawal,
+            tunnel_opening,
+        })
     }
 }

@@ -220,6 +220,156 @@ def test_errors_name_the_quantity(day: op.Schedule) -> None:
         noon.observe({bypass.arrival: {hour(20): 1.0}})
 
 
+def test_solve_start_warm_starts_forecasts_longer_window_and_static_changes(
+    day: op.Schedule, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    given: list[tuple[object, float]] = []
+    solve = _native.solve
+
+    def noted(case: str, *, start: _native.Solution | None, shift: float, **options: Any) -> object:
+        given.append((start, shift))
+        return solve(case, start=start, shift=shift, **options)
+
+    monkeypatch.setattr(_native, "solve", noted)
+
+    # Forecast, inflow, planned production and water value changes on the same window.
+    updated = (
+        dry()
+        .expect({valley.price: 80.0, lake.inflow: 4.0, lake.water_value: 0.005})
+        .limit(planned=station.power >= 5.0)
+        .solve(start=day, time_limit="5s")
+    )
+    assert updated.verified
+    assert min(updated[station.power]) >= 5.0 - 1e-3
+
+    # Longer window with forecasts further into the future.
+    longer = (
+        dry(48)
+        .expect({valley.price: 60.0, lake.inflow: 6.0, lake.water_value: 0.008})
+        .solve(start=day, time_limit="5s")
+    )
+    assert longer.verified
+    assert len(longer[station.power]) == 48
+
+    # Static watercourse change (changed reservoir level curve and turbine efficiency).
+    new_lake = op.Reservoir(
+        storage=(1e6, 4e6),
+        level={1e6: 62.0, 4e6: 118.0},
+        name="Lake",
+    )
+    new_g1 = (
+        op.Turbine(flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.85, name="G1")
+        .penstock_loss(0.002)
+        .start_cost(50)
+    )
+    new_station = op.Plant(new_lake, station.target, [new_g1], name="Station")
+    new_valley = op.Watercourse([new_station])
+    changed = (
+        new_valley.case(START, hour(24), every="1h")
+        .observe({new_lake.level: 100.0})
+        .expect({new_valley.price: 55.0, new_lake.inflow: 6.0, new_lake.water_value: 0.009})
+        .solve(start=day, time_limit="5s")
+    )
+    assert changed.verified
+    assert given == [(day._solution, 0.0), (day._solution, 0.0), (day._solution, 0.0)]
+
+    # Unrelated watercourse with no matching units, rivers or tunnels is refused.
+    other_unit = op.Turbine(flow=(5, 20), power=(1, 25), head=(35, 105), efficiency=0.9, name="U9")
+    other = op.Watercourse([op.Plant(lake, station.target, [other_unit], name="Other")])
+    unrelated = (
+        other.case(START, hour(24), every="1h")
+        .observe({lake.level: 100.0})
+        .expect({other.price: 50.0, lake.inflow: 6.0, lake.water_value: 0.009})
+    )
+    with pytest.raises(op.InputError, match="shares no"):
+        unrelated.solve(start=day, time_limit="1s")
+
+    # Mixing float-hour and datetime clocks is refused in both directions.
+    numbered = (
+        valley.case(0, 24, every="1h")
+        .observe({lake.level: 100.0, bypass.flow: 0.0, bypass.arrival: 0.0})
+        .expect({valley.price: 50.0, lake.inflow: 6.0, lake.water_value: 0.009})
+    )
+    with pytest.raises(op.InputError, match="same kind of time"):
+        numbered.solve(start=day, time_limit="1s")  # ty: ignore[invalid-argument-type]
+    float_schedule = numbered.solve(time_limit="1s")
+    with pytest.raises(op.InputError, match="same kind of time"):
+        dry().solve(start=float_schedule, time_limit="1s")  # ty: ignore[invalid-argument-type]
+
+
+def test_solve_start_handles_shifted_windows_float_hours_and_precedence(
+    day: op.Schedule, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC
+    from zoneinfo import ZoneInfo
+
+    given: list[tuple[object, float]] = []
+    solve = _native.solve
+
+    def noted(case: str, *, start: _native.Solution | None, shift: float, **options: Any) -> object:
+        given.append((start, shift))
+        return solve(case, start=start, shift=shift, **options)
+
+    monkeypatch.setattr(_native, "solve", noted)
+
+    # Shifted later and longer window (shift = -6.0) and shifted earlier (shift = +3.0).
+    later = case(hour(6), 30).observe({bypass.flow: 0.0, bypass.arrival: 0.0})
+    assert later.solve(start=day, time_limit="5s").verified
+    earlier = case(START - timedelta(hours=3), 12).observe({bypass.flow: 0.0, bypass.arrival: 0.0})
+    assert earlier.solve(start=day, time_limit="5s").verified
+
+    # Explicit `start=` overrides `continue_from`'s warm-start while keeping its state.
+    alt = dry().expect({valley.price: 90.0}).solve(time_limit="2s")
+    overridden = dry().continue_from(day, at=hour(12)).solve(start=alt, time_limit="5s")
+    assert overridden.verified
+
+    # Shifted float-hour window.
+    float_first = (
+        valley.case(0, 12, every="1h")
+        .observe({lake.level: 100.0, bypass.flow: 0.0, bypass.arrival: 0.0})
+        .expect({valley.price: 50.0, lake.inflow: 6.0, lake.water_value: 0.009})
+        .solve(time_limit="2s")
+    )
+    float_next = (
+        valley.case(6, 24, every="1h")
+        .observe({lake.level: 100.0, bypass.flow: 0.0, bypass.arrival: 0.0})
+        .expect({valley.price: 60.0, lake.inflow: 6.0, lake.water_value: 0.009})
+        .solve(start=float_first, time_limit="5s")
+    )
+    assert float_next.verified
+
+    # Aware time zones (UTC -> Europe/Oslo) align in physical time; naive vs aware is refused.
+    oslo = ZoneInfo("Europe/Oslo")
+    utc_start = START.replace(tzinfo=UTC)
+    utc_schedule = (
+        valley.case(utc_start, utc_start + timedelta(hours=6), every="1h")
+        .observe({lake.level: 100.0, bypass.flow: 0.0, bypass.arrival: 0.0})
+        .expect({valley.price: 50.0, lake.inflow: 6.0, lake.water_value: 0.009})
+        .solve(time_limit="2s")
+    )
+    oslo_start = (utc_start + timedelta(hours=2)).astimezone(oslo)
+    oslo_schedule = (
+        valley.case(oslo_start, oslo_start + timedelta(hours=8), every="1h")
+        .observe({lake.level: 100.0, bypass.flow: 0.0, bypass.arrival: 0.0})
+        .expect({valley.price: 55.0, lake.inflow: 6.0, lake.water_value: 0.009})
+        .solve(start=utc_schedule, time_limit="5s")
+    )
+    assert oslo_schedule.verified
+    with pytest.raises(op.InputError, match="time zone"):
+        dry().solve(start=utc_schedule, time_limit="1s")
+
+    assert given == [
+        (day._solution, -6.0),
+        (day._solution, 3.0),
+        (None, 0.0),
+        (alt._solution, -12.0),
+        (None, 0.0),
+        (float_first._solution, 0.0),
+        (None, 0.0),
+        (utc_schedule._solution, -2.0),
+    ]
+
+
 def test_times_read_from_a_schedule_are_dates(day: op.Schedule) -> None:
     """A type checker knows it, so that they can be moved and compared."""
     tomorrow = valley.case(day.end, day.end + timedelta(days=1), every="1h")

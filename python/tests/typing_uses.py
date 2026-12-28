@@ -26,6 +26,7 @@ def rolling(first: op.Schedule) -> op.Case:
     assert_type(first.end, datetime)
     assert_type(first[lake.level].times, tuple[datetime, ...])
     following = valley.case(first.end, first.end + timedelta(days=1), every="1h")
+    _ = following.expect(forecast(first.end.hour)).solve(start=first)
     return following.continue_from(first).expect(forecast(first.end.hour))
 
 
