@@ -55,14 +55,6 @@ pub fn river(name: &str, source: &str, target: &str, capacity: f64) -> River {
     }
 }
 
-/// Default options with a time limit in seconds.
-pub fn within(time_limit: f64) -> SolveOptions {
-    SolveOptions {
-        time_limit,
-        ..Default::default()
-    }
-}
-
 /// A schedule of the case that satisfies every physical and operating limit.
 pub fn solve(case: &ScheduleCase) -> Schedule {
     let schedule = try_solve(case).unwrap();
@@ -77,7 +69,7 @@ pub fn solve(case: &ScheduleCase) -> Schedule {
 /// What the solver returns, whether or not it is feasible.
 pub fn try_solve(case: &ScheduleCase) -> Result<Schedule, Error> {
     SchedulingProblem::new(case)?
-        .solve(&within(10.))
+        .solve(&SolveOptions::default())
         .map(|r| r.schedule)
 }
 

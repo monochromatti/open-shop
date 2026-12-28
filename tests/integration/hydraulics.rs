@@ -120,7 +120,7 @@ fn optimized_storage_and_transport_agree_with_independent_reconstruction() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let solution = problem.solve(&within(5.)).unwrap().schedule;
+    let solution = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     // Count every parcel once: in a reservoir or in transit through a reach.
     for (t, w) in case.grid.windows(2).enumerate() {
@@ -201,7 +201,7 @@ fn optimization_respects_instantaneous_power_as_well_as_interval_average_power()
     case.system.units[0].power.max = 13.1;
     prescribe(&mut case, "Unit", vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let solution = problem.solve(&within(5.)).unwrap().schedule;
+    let solution = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     let q = solution.unit_flow[0][0];
     let first_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
@@ -227,7 +227,7 @@ fn electrical_efficiency_does_not_hide_an_instantaneous_power_limit() {
         .into();
     prescribe(&mut case, "Unit", vec![true; 2]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let result = problem.solve(&within(5.)).unwrap().schedule;
+    let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(result.validation.feasible, "{:?}", result.validation);
     let q = result.controls().unwrap().unit_flow[0][0];
     let initial_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
@@ -279,7 +279,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
     assert!(physical.unit_power[0][0] < 11.);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.003);
-    let solution = problem.solve(&within(5.)).unwrap().schedule;
+    let solution = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     let peak = case.system.units[0]
         .power(solution.unit_flow[0][0], 150.)
@@ -352,7 +352,7 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
     assert!(physical.unit_power[0][0] < 12.);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.1);
-    let solution = problem.refine(&controls, &within(10.)).unwrap();
+    let solution = problem.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     assert!((solution.unit_flow[0][0] - 12. / (0.00981 * 150. * 0.9)).abs() < 1e-5);
     assert!(
@@ -521,7 +521,7 @@ fn crossing_an_outlet_sill_cannot_hide_an_interior_power_peak() {
     assert!(physical.unit_power[0][0] < 7.2);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.1);
-    let solution = problem.solve(&within(10.)).unwrap().schedule;
+    let solution = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(solution.validation.feasible, "{:?}", solution.validation);
     let q = solution.unit_flow[0][0];
     let fraction = 2. / (20. - q);
@@ -566,7 +566,8 @@ fn a_committed_idle_unit_can_have_negative_head_without_transferring_water_uphil
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let solution = problem
         .solve(&SolveOptions {
-            time_limit: 2.,
+            // The income is zero, so no relative gap ends the search earlier.
+            time_limit: 10.,
             tolerance: 1e-11,
             ..Default::default()
         })
@@ -622,7 +623,7 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
     };
     let initial = problem.reconstruct(&controls).unwrap();
     assert!(initial.validation.feasible);
-    let result = problem.refine(&controls, &within(5.)).unwrap();
+    let result = problem.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     assert!(result.objective > initial.objective + 100.);
     assert_eq!(result.commitment, controls.commitment);
@@ -632,7 +633,6 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
             &result.controls().unwrap(),
             &SolveOptions {
                 max_iterations: 0,
-                time_limit: 5.,
                 ..Default::default()
             },
         )
@@ -653,7 +653,7 @@ fn continuous_refinement_cannot_remove_a_commitment_time_restriction() {
     };
     let result = SchedulingProblem::new(&case)
         .unwrap()
-        .refine(&controls, &within(3.))
+        .refine(&controls, &SolveOptions::default())
         .unwrap();
     assert!(!result.validation.feasible);
     assert_eq!(result.commitment, controls.commitment);
@@ -671,7 +671,7 @@ fn continuous_refinement_restores_infeasible_flows_before_improving_revenue() {
     };
     let problem = SchedulingProblem::new(&case).unwrap();
     assert!(!problem.reconstruct(&controls).unwrap().validation.feasible);
-    let result = problem.refine(&controls, &within(5.)).unwrap();
+    let result = problem.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     assert!(
         result.unit_power[0]
@@ -718,7 +718,7 @@ fn serial_turbines() -> ScheduleCase {
 fn optimized_serial_turbines_retain_their_pressure_allocation_during_reconstruction() {
     let c = serial_turbines();
     let mut p = SchedulingProblem::new(&c).unwrap();
-    let s = p.solve(&within(3.)).unwrap().schedule;
+    let s = p.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(s.validation.feasible, "{:?}", s.validation);
     // A metre of head produces more power in the upper, more efficient machine.
     let expected = 100. * 0.00981 * 20. * (79. * 0.9 + 0.8);

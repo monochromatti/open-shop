@@ -8,7 +8,7 @@ fn weekly_cold_start_preserves_a_short_price_peak_on_replay() {
     free_units(&mut case);
     case.grid = (0..=168).map(f64::from).collect();
     case.prices = Series::steps(vec![0., 81., 82.], vec![-100., 150., -100.]);
-    let options = within(5.);
+    let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.solve(&options).unwrap().schedule;
     assert!(schedule.validation.feasible);
@@ -31,7 +31,7 @@ fn full_grid_recovers_one_profitable_hour_with_limited_water() {
     lake.water_value = 0.;
     lake.level = flat(120.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let options = within(3.);
+    let options = SolveOptions::default();
     let result = problem
         .solve_with_gap(&options, 1e-5)
         .unwrap()
@@ -64,7 +64,7 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
     free_units(&mut case);
     case.system.reservoirs[0].initial_storage = 1.1e6;
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let options = within(2.);
+    let options = SolveOptions::default();
     for gap in [f64::NAN, -1., f64::INFINITY] {
         assert!(matches!(
             problem.solve_with_gap(&options, gap),
@@ -124,7 +124,7 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
         ..river("Spill", "Lake", "Sea", 10.)
     });
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let options = within(5.);
+    let options = SolveOptions::default();
     let schedule = problem.solve(&options).unwrap().schedule;
     let fine = replay_finer(&problem, &schedule);
     assert!((fine.objective - 529.74).abs() < 1e-4);
@@ -164,7 +164,9 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
                 5.5 * prices.into_iter().fold(0., f64::max)
             };
         let mut problem = SchedulingProblem::new(&case).unwrap();
-        let report = problem.solve_with_gap(&within(2.), 1e-5).unwrap();
+        let report = problem
+            .solve_with_gap(&SolveOptions::default(), 1e-5)
+            .unwrap();
         let result = report.verified.as_ref().expect("a verified schedule");
         let bound = &result.bound;
         assert!(
@@ -181,7 +183,7 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
 fn a_bounded_search_without_time_keeps_the_saved_plan() {
     let case = reservoir_case();
     let mut session = SchedulingProblem::new(&case).unwrap();
-    let mut options = within(2.);
+    let mut options = SolveOptions::default();
     let result = session
         .solve_with_gap(&options, 1e-5)
         .unwrap()

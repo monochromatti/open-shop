@@ -124,7 +124,7 @@ fn a_priced_tunnel_floor_charges_the_shortfall_without_moving_water() {
     // A smaller allowance than the shortfall cannot be met with a shut gate.
     let s = SchedulingProblem::new(&closed_tunnel(3.))
         .unwrap()
-        .solve(&within(3.))
+        .solve(&SolveOptions::default())
         .map(|r| r.schedule);
     assert!(s.is_err() || !s.unwrap().validation.feasible);
 }

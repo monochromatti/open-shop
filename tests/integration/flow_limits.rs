@@ -243,7 +243,7 @@ fn limits_of_every_form_hold_in_the_plan_and_its_bound() {
     let text = serde_json::to_string(&c.limits).unwrap();
     assert_eq!(serde_json::from_str::<Vec<Limit>>(&text).unwrap(), c.limits);
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let options = within(10.);
+    let options = SolveOptions::default();
     let result = problem
         .solve_with_gap(&options, 1e-3)
         .unwrap()
@@ -275,7 +275,7 @@ fn limits_of_every_form_hold_in_the_plan_and_its_bound() {
 fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     let c = limited_case();
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let options = within(5.);
+    let options = SolveOptions::default();
     let full = problem.solve(&options).unwrap().schedule;
     // The change of storage since the start is unknown to the later case.
     assert!(
@@ -429,7 +429,9 @@ fn json_leaves_out_a_side_that_never_limits() {
 /// A bound that a feasible plan exceeds is an error of `solve_with_gap`.
 fn best(c: &ScheduleCase) -> f64 {
     let mut problem = SchedulingProblem::new(c).unwrap();
-    let report = problem.solve_with_gap(&within(5.), 1e-3).unwrap();
+    let report = problem
+        .solve_with_gap(&SolveOptions::default(), 1e-3)
+        .unwrap();
     report.verified.expect("a verified plan").bound.upper_bound
 }
 
