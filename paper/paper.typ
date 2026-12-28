@@ -61,8 +61,10 @@ grids. This combines the conservation principle of local time stepping~@faille20
 optimal control~@sassmitsos. Refining the calculation leaves the operator's
 available switching times unchanged.
 
-We formulate the problem for known inflows and electricity prices, with
-a terminal value for water remaining in storage or in transit.
+A short-term plan rests on forecasts of inflow and price, and the operator
+revises it as the forecasts change. We formulate the problem for known inflows
+and electricity prices, with a terminal value for water remaining in storage or
+in transit.
 Starting from the water balance in @sec:water, we derive the hydraulic
 equations, operating constraints and economic objective. @sec:solution
 describes how OpenSHOP searches over unit commitments and optimizes
@@ -73,19 +75,24 @@ The appendix derives bounds on the objective of the discretized model.
 = Water balance and hydraulic head
 <sec:water>
 
-We represent the watercourse as a network. Reservoirs store water,
-junctions connect waterways, and boundaries prescribe external water
-levels. The balance at each node accounts for transfers through tunnels,
-channels and generating or pumping units, as well as water entering
-and leaving rivers. A release into a river can remain in transit across
-several operating intervals.
+Water released at one plant is available to the next only where the waterways
+carry it, and only after they have carried it. A schedule must therefore track
+where every volume of water is at every time. We represent the watercourse as a
+network. Reservoirs store water, junctions connect waterways, and boundaries
+prescribe external water levels. The balance at each node accounts for
+transfers through tunnels, channels and generating or pumping units, as well as
+water entering and leaving rivers. A release into a river can remain in transit
+across several operating intervals, so the river holds water of its own.
 
 Let $0=tau_0<dots.h.c<tau_T$ be time edges in hours,
 $Delta_t=tau_(t+1)-tau_t$ the interval duration, and
 $m_t=(tau_t+tau_(t+1)) \/ 2$ its midpoint, for $t=0,dots,T-1$.
-Interval inputs are piecewise constant, with changes at these edges.
-We record volumes at the edges and evaluate interval hydraulics using
-volume-averaged reservoir heads.
+Interval inputs are piecewise constant, with changes at these edges, because
+the operator changes commands at these times and holds them in between. A volume
+is a state at an instant, so we record it at the edges. A flow is held over an
+interval, so its hydraulics use one head per interval: the reservoir head
+averaged over the volumes it passes through, for the reason given below
+@eq:heads.
 
 Hydraulic head is mechanical energy per unit weight, expressed in metres.
 At a reservoir it is the water-surface elevation. At a flooded junction it
@@ -176,9 +183,11 @@ $ F_(j t) = 0 quad (j in cal(J)), quad
   quad (t = 0, dots, T). $ <eq:junction>
 
 Initial volumes and volume limits are given data. Junction balances determine
-how flows meet and divide. The network also bounds the head at a junction.
-Water loses energy through a tunnel or turbine, and a pump adds at most its
-greatest head $h^+$. Every path upstream along
+how flows meet and divide. A junction has no level of its own, yet the solver
+needs a range for its head: dispatch measures each variable as a share of its
+range, and the relaxations of @sec:bound need finite ranges. The network
+supplies one. Water loses energy through a tunnel or turbine, and a pump adds at
+most its greatest head $h^+$. Every path upstream along
 the flow ends at a reservoir or boundary, and so does every path downstream. For
 flow from $a$ to $b$,
 
@@ -191,7 +200,11 @@ falls into a river leaves above the last floor of its passage. Without flow, ope
 tunnels equate the heads. A closed or dry connection leaves the head undetermined,
 and we choose it within the range. A tunnel of capacity $C$ without a gate also
 gives $abs(H_a-H_b) <= R C^2$. Boundary nodes have prescribed heads and may
-exchange water with the exterior. Let $Z_(i)(V)$ be reservoir surface elevation
+exchange water with the exterior.
+
+A reservoir's level changes during an interval, so its head in that interval
+needs a definition. The level at either end would misstate the energy of water
+that leaves while the level moves. Let $Z_(i)(V)$ be reservoir surface elevation
 and $Psi_(i)$ an antiderivative of $Z_(i)$. The interval head is the time average
 of elevation along the storage path. For volume varying linearly in time
 this equals the volume average
@@ -207,9 +220,12 @@ $ underline(H)_j <= H_(j t) <= overline(H)_j, quad
 $Z_(i)$ converts volume to surface elevation. It is an increasing supplied
 table, or $Z_(i) (V)=z_i+s_i V+c_i V^2$ with given coefficients.
 The ending volume is unknown in @eq:storage and also enters @eq:heads.
-We solve these coupled equations implicitly. For a linear storage path the head is a discrete gradient
-of stored potential~@celledoni: multiplying it by the interval volume change
-gives exactly $Psi_(i) (b)-Psi_(i) (a)$. In MWh, the gravitational energy change is
+We solve these coupled equations implicitly. A head taken from the start of
+the interval would be simpler, but a small reservoir could then drain or
+overfill within one step on flows driven by a level it no longer has. The
+average also conserves energy. For a linear storage path the head is a
+discrete gradient of stored potential~@celledoni: multiplying it by the
+interval volume change gives exactly $Psi_(i) (b)-Psi_(i) (a)$. In MWh, the gravitational energy change is
 $(0.00981/kappa)(Psi_(i) (b)-Psi_(i) (a))$. A common elevation datum cancels from
 the balance of a closed water network.
 
@@ -268,7 +284,9 @@ The power available to a turbine depends on the difference in head
 across it. Part of the head available between reservoirs is lost as
 water passes through tunnels and gates. To compute the head at each
 machine we first relate the flow in each tunnel to the heads at its
-ends. We assume quasi-steady flow and neglect water hammer.
+ends. Pressure waves after a change of flow pass within seconds to minutes,
+which is short against an operating interval. We therefore assume quasi-steady
+flow and neglect water hammer.
 
 == Tunnels and gates
 
@@ -280,7 +298,8 @@ $ H_(v t) - H_(w t) = K_e (b_(e t)) Q_(e t) abs(Q_(e t)), quad K_e (b) = R_e / b
 The tunnel resistance $R_e>=0$ has units $"s"^2/"m"^5$. Without a gate $b=1$. With $K_e=0$ an open link is ideal: @eq:tunnel equates
 the end heads and junction conservation determines $Q_e$. Ideal links are
 admitted only as trees through pressure junctions with at most one fixed-head
-node, where that flow is unique; loops of ideal links are rejected. For $K_e>0$, positive $Q$ requires $H_v>H_w$, and negative $Q$
+node, where that flow is unique. Loops of ideal links are rejected, since no
+head difference would decide how much water circulates around them. For $K_e>0$, positive $Q$ requires $H_v>H_w$, and negative $Q$
 requires $H_v<H_w$. In either direction, friction dissipates energy with a
 loss proportional to $Q^2$. Flows through branches and loops follow from
 these head equations and the junction balances.
@@ -294,9 +313,12 @@ The opening follows from the head difference and discharge, as in
 @sec:recovery. The coupled bounding model keeps $b$ and
 $r=K_e (b)$ with the exact link $r b=R_e$.
 
-In general the law follows from the _passage_ through the tunnel. It consists
-of passive elements in series: reaches of tunnel or channel, gates, crests and
-orifices. Element $k$ has a conductance $G_k (h) >= 0$ in $"m"^5\/"s"^2$ at water
+A tunnel that always runs full is the common case, but not the only one. A
+tunnel mouth can fall dry when its lake is drawn down, a crest passes water only
+above its sill, and the edge of a gate can rise out of the water. One
+resistance cannot describe these. In general the law therefore follows from the
+_passage_ through the tunnel. It consists of passive elements in series:
+reaches of tunnel or channel, gates, crests and orifices. Element $k$ has a conductance $G_k (h) >= 0$ in $"m"^5\/"s"^2$ at water
 level $h$, zero below its floor $z_k$. Between levels $H_a$ and $H_b$ on its two
 sides it passes
 
@@ -343,7 +365,8 @@ the sill, so the residual is continuous at $Q = 0$. If neither end is above the
 sill, reconstruction solves the equivalent $Q = 0$, for which Newton's method
 needs one step. Each $sqrt(G_k)$, which is
 proportional to a conveyance or a wetted area, is tabulated and interpolated
-linearly. $Phi_k^"cd"$ is then piecewise cubic with an explicit inverse. Below
+linearly. $Phi_k^"cd"$ is then piecewise cubic with an explicit inverse, so
+@eq:passage needs no iteration. Below
 1 cm of depth we hold $G_k$ constant to bound the slope of that inverse.
 
 Some elements are only known by measurement. A rating $D(h)$ states the free
@@ -382,7 +405,8 @@ passes through it within the interval, without a separate transit inventory.
 
 Write $q_(p t)=sum_(g in cal(G)_p) q_(g t)$ and
 $P_(p t)=sum_(g in cal(G)_p) P_(g t)$ for plant totals. All units at a plant
-share the same effective head. Each plant has one operating mode, with
+draw from the same intake and discharge to the same outlet, so they share the
+same effective head. Each plant has one operating mode, with
 $sigma_p=1$ for generation and $sigma_p=-1$ for pumping:
 
 $ h_(p t) = sigma_p (H_("source"(p),t)
@@ -445,7 +469,8 @@ piecewise-linear functions $Q_g (h)$ and $eta_g (h)$. Its equations are
 $ q_(g t)=u_(g t) Q_g (h_(p t)), quad
   P_(g t) eta_g (h_(p t)) e_g^"motor" (P_(g t))=gamma q_(g t) h_(p t). $
 
-No variable-discharge efficiency surface is inferred. Head coverage is required
+The data give one discharge for each head, so no variable-discharge
+efficiency surface is inferred. Head coverage is required
 unless linear end-secant extrapolation is explicitly supplied. A single
 reference head requires an explicit constant characteristic. Static and
 operative unit bounds intersect this point, and an incompatible bound makes
@@ -482,7 +507,8 @@ away from them; signed coefficients are also admitted, subject to the same
 operating efficiency bounds. At reference head $h_j$, a supplied efficiency curve
 $f_j (q)$ has its own discharge knots. These grids may differ between heads.
 Interpolate each original curve linearly or with its original shape-preserving
-cubic slopes, then interpolate its value at the same discharge between heads:
+cubic slopes, then interpolate its value at the same discharge between heads.
+This needs no common grid, and each curve keeps the knots it was measured at:
 
 $ eta_g (q,h) = (1-b) f_j (q) + b f_(j+1)(q), quad
   b = (h-h_j)/(h_(j+1)-h_j). $ <eq:headwiseefficiency>
@@ -533,8 +559,11 @@ no exclusion is supplied; shared ternary-machine characteristics are not modeled
 = Outlets and river transport
 
 A river carries water from an outlet or a plant to a downstream
-reservoir, junction or boundary. We distinguish the discharge entering
-the river from the flow arriving at its destination. A prescribed
+reservoir, junction or boundary. Unlike a tunnel, it does not pass water on
+the moment water enters it. A release takes hours to arrive and spreads out on
+the way, and a plant downstream can use it only on arrival. We therefore
+distinguish the discharge entering the river from the flow arriving at its
+destination. A prescribed
 travel-time response relates the two and determines the volume still
 in transit.
 
@@ -580,8 +609,9 @@ reference must also represent its actual outfall head. Tunnel connections
 assume submerged entrances and exits unless they are described by a passage.
 
 #block(breakable: false)[
-At a zero-storage river node, incoming water is distributed among outgoing
-reaches with prescribed shares $alpha_r$. Local natural inflow and plant or
+Where a river divides, the channel decides how the water splits, not the
+operator. At a zero-storage river node, incoming water is therefore distributed
+among outgoing reaches with prescribed shares $alpha_r$. Local natural inflow and plant or
 tunnel outfalls enter each branch after this allocation. Let $L_(r t)$ collect
 these local injections:
 
@@ -621,7 +651,8 @@ $Delta_(r k)^c$ and rate $hat(R)_(r k)$. Reservoir outlets and reaches with only
 local injections use hydraulic intervals. Downstream releases may change
 within these intervals when an arrival changes.
 
-Entry flow may change the travel response. For two or more nonnegative, strictly increasing reference
+Water travels faster in a fuller river, so entry flow may change the travel
+response. For two or more nonnegative, strictly increasing reference
 flows covering zero through reach capacity, interpolate between the neighboring
 distributions. A missing zero-flow reference is rejected. Zero flow releases
 no water. In the following equations, SOS2 is a _special ordered set of
@@ -677,7 +708,9 @@ endpoint holding in Newton trials and outer-polynomial extensions in nonlinear
 operators are numerical continuations only.
 
 #block(breakable: false)[
-When all reaches have fixed travel times $delta_r>=0$, we propagate the
+With fixed travel times a release keeps its shape all the way down, and
+averaging it at an intermediate node would spread it. When all reaches have
+fixed travel times $delta_r>=0$, we therefore propagate the
 piecewise-constant entry stream $tilde(R)_r (s)$ through the network. Each
 reach shifts its stream by its delay. At a river node, each outgoing stream
 receives its share of the shifted upstream streams:
@@ -735,7 +768,9 @@ and cumulative delivery cannot detect that violation.
 
 == Storage between river events
 
-Let $A_i (a,u)$ be the total river volume arriving at reservoir $i$
+A reservoir that receives delayed water can pass a limit within a hydraulic
+step although its volume is allowed at both ends of the step. To find out, we
+need the storage path between the ends. Let $A_i (a,u)$ be the total river volume arriving at reservoir $i$
 from the start of a hydraulic step $[a,b]$ up to time $u$. All other
 flows in the step contribute a constant net rate $N_i$. Integrating
 the balance to $u$ gives
@@ -843,7 +878,10 @@ instantaneous connection carries reversed flow.
 
 = Operating constraints over time
 
-A unit's initial operating state and its duration in that state are given.
+Operating rules often forbid a unit to stop soon after it starts, or to start
+soon after it stops, and each start costs wear. To state these rules the model
+must know when each unit changed state, including before the horizon. A unit's
+initial operating state and its duration in that state are given.
 Binary starts $s^+$ and stops $s^-$ record changes between consecutive intervals:
 
 $ u_(g t) - u_(g,t-1) = s_(g t)^+ - s_(g t)^-, quad
@@ -868,7 +906,8 @@ on the next schedule.
 
 Environmental flows, production targets, ramps, maintenance, level ranges and
 the cost of released water restrict or price different quantities. They all have
-one form. A quantity $x(s)$ is observed in windows of time $W$, and a
+one form, so that one set of equations, one pricing rule and one check serve
+them all. A quantity $x(s)$ is observed in windows of time $W$, and a
 measure $m$ of it lies between two bounds:
 
 $ L - sigma^- <= m(x; W) <= U + sigma^+, quad
@@ -980,7 +1019,9 @@ A positive position counts as open even when its flow is zero.
 
 === Prices of deviations
 
-With a price $c^(plus.minus) > 0$ a deviation is permitted, up to an allowance
+Some limits are targets rather than necessities. A production target or a
+desired level may be missed if missing it costs less than meeting it. With a
+price $c^(plus.minus) > 0$ a deviation is therefore permitted, up to an allowance
 $overline(sigma)$ if one is given. Its cost in one window is
 
 $ C_(ell W) = alpha_W
@@ -1053,8 +1094,11 @@ over plants and rivers $o$, once per event.
 
 = Spinning reserve capacity
 
-Reserve capacity is optional. With no groups configured, the optimization
-uses only the energy and water model.
+A plant can also earn by holding capacity ready to raise or lower its output
+on request. That capacity is not free: a unit must run, with room above or
+below its output, and the station must be able to reach the changed output
+within the response time. Reserve capacity is optional. With no groups
+configured, the optimization uses only the energy and water model.
 
 A reserve group $k in cal(K)$ has eligible generating units $cal(G)_k$,
 upward and downward requirements $D_(k t)^(plus.minus)$, capacity ceilings
@@ -1094,8 +1138,10 @@ sums over several plants and on other quantities concern the plan alone. Downwar
 cannot stop a unit or cross its minimum operating output. No monotonic
 relationship between power and discharge is assumed.
 
-The two points hold the scheduled hydraulic node heads fixed, while shared
-outlet level is re-evaluated:
+The question is whether each station could change its output, not how the
+whole watercourse would respond. The two points therefore hold the scheduled
+hydraulic node heads fixed, while the shared outlet level, which the station's
+own discharge raises at once, is re-evaluated:
 
 $ h_(p t)^(plus.minus) = H_("source"(p),t)
   - N_p (H_("target"(p),t), sum_(g in cal(G)_p) q_(g t)^(plus.minus)). $ <eq:reservehead>
@@ -1157,10 +1203,14 @@ $ cal(V) = & sum_t pi_t Delta_t sum_g sigma_g P_(g t)
 ]
 
 Starts, stops and gate movements are charged once per event, without a duration
-multiplier. The first movement of a gate is free if its past opening is unknown.
-The reservoir-storage and reach-inventory terms value changes in stored water.
-A late release can still have value downstream after the horizon ends.
-The terminal values $v_i,v_r$ are inputs that account for this later use.
+multiplier, since the wear of a start does not depend on how long the unit then
+runs. The first movement of a gate is free if its past opening is unknown.
+Without the storage and inventory terms the best schedule would draw every
+reservoir down as far as its limits allow by the end of the horizon, because
+water left behind would earn nothing. The reservoir-storage and reach-inventory terms therefore value
+changes in stored water. A late release can still have value downstream after
+the horizon ends. The terminal values $v_i,v_r$ are inputs that account for
+this later use.
 Reserve prices $pi_(k t)^(plus.minus)$ and positive optional shortfall costs
 $c_k^"res"$ are currency per MW-hour. Allocated MW earns capacity price
 times interval hours, without implying actual activation energy. Reserve requirements without a
@@ -1186,8 +1236,10 @@ leaves the optimal decisions unchanged.
 
 == Coupled terminal income
 
-Long-term hydro planning commonly represents future operating costs
-by a family of affine cuts~@pereira. In a revenue maximization model
+A constant value per cubic metre ignores that the reservoirs of a watercourse
+compete for the same future prices, and that a cubic metre is worth less when
+the reservoir is nearly full. Long-term hydro planning commonly represents
+future operating costs by a family of affine cuts~@pereira. In a revenue maximization model
 the corresponding continuation income is concave. OpenSHOP accepts
 the cut coefficients as inputs, following the price-dependent convention
 in the SHOP documentation~@shop. The short-term solve takes these
@@ -1327,23 +1379,37 @@ fixed commitment. Neither enters search pruning.
 = Solving the model and checking a schedule
 <sec:solution>
 
+The model mixes discrete decisions, such as which units run, with nonlinear
+laws of pressure and power. With the decisions fixed, the laws are smooth and a
+local method finds a good dispatch quickly. The laws are not convex, however, so
+a local optimum does not show how much a better plan could earn. The number of
+plans also grows exponentially with the number of units and intervals. We
+therefore divide the work into three parts.
+
 OpenSHOP searches the discrete decisions by branch and bound. SCIP~@scip
 manages a tree over unit states, river states and tunnel gate positions.
 A linear relaxation that conserves energy bounds the income of each
-subtree. Nonlinear dispatch values each complete plan: it holds the
+subtree, so that whole sets of plans can be discarded without dispatching any
+of them. Nonlinear dispatch values each complete plan: it holds the
 discrete choices fixed and adjusts flows, outlet openings and reserve
-allocations. Independent integration then checks the
+allocations. Its equations use the time steps of the solve, between which a
+schedule can still cross a limit (@sec:examples). Independent integration
+on finer steps therefore checks the
 controls against the physical limits and estimates the time discretization
 error. Only a schedule that passes both checks counts as verified.
 
 == Initialization and commitment search
 
-Saved controls provide a starting trajectory after reconstruction with
-the current inputs. Without saved controls, the first plans come from the
+A schedule revised during the day usually changes little from the one before.
+Saved controls therefore provide a starting trajectory after reconstruction
+with the current inputs. Without saved controls, the first plans come from the
 search itself.
 
-The search relaxation is a linear program with the integer decisions of
-the operating grid. It contains the water balances, river transport,
+The tree has a node for every set of fixed decisions it explores, and each node
+needs a bound. A linear program suits this: after a branch changes a few
+ranges, it can be solved again from the previous solution. The search
+relaxation is a linear program with the integer decisions of the operating
+grid. It contains the water balances, river transport,
 operating limits, reserves and costs. In place of the pressure equations it
 carries the balance of mechanical energy derived in @sec:energy, whose
 inequalities hold for every physical schedule. At each node we solve this
@@ -1525,25 +1591,95 @@ dispatched to optimality from its reconstructed controls.
 
 == Nonlinear dispatch
 
-We use trust-region sequential quadratic programming (SQP)~@nocedal[ch. 18].
-At each iteration we eliminate fixed variables and use sparse defining
-equations to express dependent steps in the remaining coordinates.
-We bound the remaining step in the maximum norm and penalize slacks
-in the linearized limits with linear and quadratic terms. An equation of the
-physics that holds at the current point has no slack, and taking no step always
-satisfies it. With a slack the program would break the power law, for example,
-to obey a power limit, and the simulation that follows would undo the step.
-PIQP~@piqp solves the resulting sparse quadratic program, for the reasons given
-in @sec:quadratic-solver. Back-substitution
-recovers the full step and the multipliers of the eliminated equations.
+Once the on/off states, river states and gate positions are fixed, the model is
+smooth. What remains is to choose the flows, openings and reserve allocations
+that earn the most within the limits. This nonlinear program has many variables
+but few couplings: each law relates a few quantities at nearby times. We solve
+it by trust-region sequential quadratic programming (SQP)~@nocedal[ch. 18]. At
+each point we linearize the laws and limits, find the step that a quadratic
+model of income recommends within a trust region, simulate that step and judge
+the result. Three requirements lead to this method.
 
-When every limit can be met within the radius we solve the program without
-slacks, and add them only if no solution is found. Few operating limits
-restrict a step. The solve starts from the limits near the current point and
-those that restricted the previous step. While its solution crosses another
-limit, we add the limits near that solution and solve again. A solution that
-crosses no omitted limit is optimal for the program with all of them, because
-omitting limits can only enlarge the set of allowed steps.
+_Every point must be a schedule._ A solve that runs out of time must still
+return the best schedule it has found. A method that treats the whole program
+at once, such as an interior-point method, usually meets the equations only as
+it converges, so a solve stopped early has no schedule to return. A sequential
+method takes separate steps, and we replace each by the trajectory that its
+controls produce (@sec:simulated-steps). Every point that the solve compares is
+then a physical schedule, and the last one within the limits can be returned
+when time runs out.
+
+_A linearization holds only nearby._ The laws are linearized at the current
+point, and their error grows with the square of the step. The trust region
+states how far a step may go before that error is checked: each quantity may
+move by at most $Delta$ of its range. In the maximum norm this region is a box,
+which the quadratic program treats as bounds on its variables at almost no cost
+(@sec:quadratic-solver). The income that the simulated step realizes, compared
+with the income that the model predicted, decides whether we accept the step
+and how $Delta$ changes (@sec:income-limits).
+
+_Returns diminish._ With a linear model of income each step would be a linear
+program. Its solution lies at a corner: in every direction that no limit fixes
+and income favours, the step runs to the edge of the trust region, and the
+radius alone decides how much water moves. The physics gives a better answer. Friction in a tunnel and
+losses in a machine grow with the square of the flow, and turbine efficiency
+falls on either side of its best point, so each further cubic metre through the
+same path earns less. The curvature of these laws, weighted by their
+multipliers, ends the step where moving more water stops paying. Without
+curvature the radius has to find that distance by trial, and each rejected trial
+costs a simulation. How much this matters depends on the number of directions
+that the limits leave free. Where few limits bind, curvature decides nearly every
+step. Where storage, flow and power limits fix most flows, a linear program
+gives nearly the same step.
+
+Curvature also tells a solve when to stop. Dispatch optimizes income only as
+far as its use requires (@sec:refinement), so it needs a bound on the gain that
+is still available. With curvature, a step that the trust region does not limit
+is the best step of any length under the model, and its predicted gain is that
+bound. A linear model predicts a gain in proportion to the radius wherever its
+slope does not vanish. It can only bound what remains by that slope across the
+whole range, and stops only near a point where the slope is zero.
+
+Curvature has a cost while limits are violated. A violated limit then has a
+slack, and its multiplier is the price of that slack, which the quadratic term
+of the penalty raises with the violation that the step leaves. Far outside the
+limits these multipliers exceed any price of income, and so does the curvature
+that they carry into the next model. A restoring step then removes less of the
+violation than the linearized limits allow, and a start far outside the limits
+can take many such steps.
+
+Most equations define one quantity from a few others, such as power from flow
+and head, or the flow of a river reach from the release above it. Before each
+program we substitute these definitions, $d = c + T s$, so that only the
+remaining coordinates $s$ are unknown. Each equation removed takes one unknown
+and one multiplier out of the system that PIQP~@piqp factorizes in every
+iteration. Substitution can also add entries to that system. We therefore
+eliminate an equation only where it adds few entries and does not amplify
+coefficients. We never eliminate along the water balances of consecutive times,
+which would tie every time to all earlier ones. The limits of an eliminated
+quantity become rows in $s$, and fixed variables leave the program.
+Back-substitution recovers the full step and the multipliers of the eliminated
+equations.
+
+The linearized limits may allow no step within the radius, for example where
+the current point exceeds a limit by more than $Delta$. We then add slacks to
+the limits and price them with linear and quadratic terms, so that the program
+reduces the violation as far as it can. An equation of the physics that holds
+at the current point gets no slack, since taking no step satisfies it. With a
+slack the program would break the power law, for example, to obey a power
+limit, and the simulation that follows would undo the step. Slacks have another
+cost: with them the program obeys a limit only where the price of its violation
+exceeds what violating it would earn. When every limit can be met within the
+radius we therefore solve without slacks, and add them only if no solution is
+found.
+
+Few operating limits restrict any one step, yet each would enlarge the system
+that PIQP factorizes. The solve therefore starts from the limits near the
+current point and those that restricted the previous step. While its solution
+crosses another limit, we add the limits near that solution and solve again. A
+solution that crosses no omitted limit is optimal for the program with all of
+them, because omitting limits can only enlarge the set of allowed steps.
+@sec:quadratic-solver explains why PIQP suits these programs.
 
 For a step $d=c+T s$, the reduced quadratic model has constant term
 $nabla f^top c + c^top H c / 2$, where $H$ is the convex model of the
@@ -1552,7 +1688,17 @@ This term drops out of the minimization. It enters the predicted gain
 because the current point corresponds to $d=0$, whereas $s=0$ gives
 the particular step $c$.
 
-The Lagrangian Hessian is generally indefinite, but it is a sum of small
+PIQP solves convex programs only, so the matrix of the model must be positive
+semidefinite. The Hessian of the Lagrangian is not. The pressure equation of an
+adjustable gate, $Delta H b \/ R_e = Q abs(Q)$ (@sec:simulated-steps), contains
+the product of head difference and opening, whose curvature is a saddle. Any
+law bends one way or the other depending on the sign of its multiplier. A
+common repair adds to the diagonal until the assembled matrix is positive
+definite. The shift must outweigh the most negative curvature in the matrix, and
+it also bends directions that had no negative curvature. Steps then shorten
+where the model was right.
+
+We use instead that the Lagrangian Hessian is a sum of small
 terms, one for each physical law. Law $k$ enters a constraint with weight
 $w_k$ and multiplier $lambda_k$ as $w_k f_k (A_k x + b_k)$, where $f_k$ has at
 most three inputs, so
@@ -1576,11 +1722,15 @@ properties:
 The projection can discard negative curvature that the active constraints
 would have compensated. Convergence near such a solution is linear rather
 than quadratic. A small multiple of the identity makes the reduced matrix
-positive definite. Where a second derivative is infinite, as for some rating
+positive definite, so that the best step is unique even where income does not
+change, as when water moves between two hours of equal price. At the largest
+step it costs less than a millionth of what the largest machine earns in one
+interval, for each variable. Where a second derivative is infinite, as for some rating
 curves at the crest, the law contributes no curvature and the trust region
 alone limits the step.
 
-The solver sees no physical units. Variable $x_j$ with limits $[l_j, u_j]$
+A trust region in the maximum norm treats all quantities alike, so they must be
+measured alike. The solver sees no physical units. Variable $x_j$ with limits $[l_j, u_j]$
 is counted as a share of its range, row $c_i$ as a share of its largest term
 at the starting point, and income in units of the most that the largest
 machine earns in one interval:
@@ -1613,10 +1763,13 @@ The error of a calculation then cannot decide the outcome of the one that uses
 it. The objective of a quadratic program needs only a tenth of the accuracy that
 is asked of the income, because its prediction decides when the solve ends.
 
-Whenever a concave turbine efficiency discharge knot lies within the trust
-radius and current multipliers push the epigraph bound tight, we append an
-auxiliary variable $w <= 0$ with the corresponding one-sided linear
-inequality so the quadratic subproblem sees both slopes across the knot.
+Efficiency tables and outlet ratings are piecewise linear. Where the slope falls
+at a knot, as past a turbine's best point, a tangent from either side lies above
+the curve, so a linearization on one side overstates what a step across the
+knot earns. Whenever such a knot of a turbine table lies within the trust radius
+and the multipliers show that the lower slope costs income, we append an
+auxiliary variable $w <= 0$ with the corresponding one-sided linear inequality,
+so that the quadratic subproblem sees both slopes across the knot.
 The same holds for the level knots of an outlet rating, where spill costs
 more above the crest than below it. A single slope would instead predict
 negative spill for a level that falls past the crest, which creates water.
@@ -1627,8 +1780,8 @@ curvature of the constraints. It only provides them, and a second program at
 the same point gives the first step.
 A step that misses a bound or such a knot by no more than the error of the
 subproblem lands on it exactly.
-We reject steps for which PIQP reaches
-its iteration limit. The first-order test checks primal feasibility,
+We reject steps for which PIQP reaches its iteration limit, since such a step
+need not obey the linearized equations. The first-order test checks primal feasibility,
 projected stationarity and the product of each inequality multiplier
 with its slack. A solve that ends without passing it is reported as acceptable,
 not optimal. If no step of any length helps at a point within the limits, we
@@ -1654,6 +1807,10 @@ $ min_x 1/2 x^top P x + g^top x quad "with" quad A x = b, quad
 In dispatch $P$ is the reduced model Hessian with its small multiple of the
 identity. In pricing $P = 0$. Every variable other than a slack has two finite
 limits, from its physical range and in dispatch also from the trust region.
+Three features of these programs decide the choice of solver. Along some
+directions they have little or no curvature. Their limits are many, and some
+are nearly parallel. They come in long sequences whose nonzeros stay in the
+same positions. The rest of this section shows how PIQP meets each.
 
 An interior-point method keeps a distance $v > 0$ to each limit and a multiplier
 $z > 0$, and lets the products $v z$ tend to zero. Each iteration solves a linear
@@ -1675,9 +1832,11 @@ $B$ are independent and $x^top P_(F F) x > 0$ for every $x != 0$ with $B x = 0$.
 Our programs can violate both conditions. Limits observed at neighbouring times are
 nearly parallel, and several can bind at once. Income is linear in power, and
 between two hours with the same price water can often be moved without changing
-it. Along such a change the objective has no curvature in pricing, and in dispatch
-often only that of the small multiple of the identity. $K_0$ then approaches a
-singular matrix, and rounding errors in the step can grow.
+it. Along such a change the objective has no curvature in pricing. In dispatch
+the change also passes through the losses and efficiencies of the units, which
+bend it unless they are linear along it. Where they are, only the curvature of
+the small multiple of the identity remains, and one such direction is enough.
+$K_0$ then approaches a singular matrix, and rounding errors in the step can grow.
 
 PIQP applies the interior-point method to the proximal method of
 multipliers~@pougkakiotis2021. It penalizes the distance of $x$ from a reference
@@ -1749,6 +1908,7 @@ it. Simulation checks every step of dispatch, and any prices give a valid
 bound.
 
 === Simulated steps
+<sec:simulated-steps>
 
 A step $d$ of the quadratic program satisfies the linearized equations. The
 nonlinear ones then hold only up to an error of order $norm(d)^2$. We remove
@@ -1819,6 +1979,16 @@ can underestimate the curvature there; the comparison of predicted and realized
 income then shortens the step.
 
 === Income and limits
+<sec:income-limits>
+
+A step serves two aims that can conflict: it should raise income, and it should
+keep or restore the limits. Methods differ in how they weigh the two. A merit
+function adds the violation to income at a price, which must be high enough for
+the limits to hold and low enough not to block steps that earn. A filter
+accepts a step that improves on every earlier point in income or in violation,
+and keeps a list of these points. The funnel method of Kiessling
+et al.~@funnel needs neither a price nor a list, only one bound on the
+violation.
 
 Let $m$ be the income that the quadratic model predicts for a step from $x$ to
 the simulated point $y$, and $f$ negative income. One loop raises income and
@@ -1829,8 +1999,8 @@ restores limits. A single comparison decides which of the two a step does:
   predicted reduction of $v$. Then $omega <- min(omega, (v(x) + v(y)) slash 2)$.
 The bound $omega$ starts at $max(1, v(x_0))$, where 1 is the whole range of one
 quantity. An earning step may thus leave the limits for a while, but each
-restoring step narrows how far. This is the funnel method of
-Kiessling et al.~@funnel. For a trust-region solver with this rule they prove
+restoring step narrows how far. For a trust-region solver with this rule
+Kiessling et al. prove
 convergence from any start, either to a point that satisfies the first-order
 conditions or to one where the violation is locally smallest. Their proof does
 not cover the simulation of each step.
@@ -1905,8 +2075,9 @@ $0<=d<=C-I$.
 
 == Storage constraints between decisions
 
-The relaxation evaluates @eq:excursion at
-transport knots. Substituting the arrival volumes from @eq:transfer
+A bound on income must hold for every schedule, including those whose arrivals
+fill a reservoir between the edges of a step. The relaxation therefore
+evaluates @eq:excursion at transport knots, where the arrival rate changes. Substituting the arrival volumes from @eq:transfer
 bounds storage there without introducing an extra balance equation or
 state variable at each knot. Between knots the polynomial path can
 still turn. Replay therefore checks endpoints and interior extrema.
@@ -1918,8 +2089,9 @@ small forebays.
 == Evaluating river transport
 
 A volume or peak-flow constraint at a river junction can depend on many earlier
-transport cells. We represent this dependence with two integrals on each
-control interval. Write $psi_(r j)(q)=q theta_(r j)(q)$ for the flow assigned to
+transport cells. Written directly, each such constraint would sum over all of
+them, and the rows would grow long and dense. We represent this dependence
+instead with two integrals on each control interval. Write $psi_(r j)(q)=q theta_(r j)(q)$ for the flow assigned to
 reference response $j$, and let $q_r (s)$ be the declared constant entry flow
 on each transport cell. For $s in [tau_t,tau_(t+1)]$, define
 
@@ -1957,7 +2129,9 @@ assessed at a finer transport resolution.
 
 === Eliminating affine junction flows
 
-Collect physical release variables in $q$. For a dispersed incoming reach,
+The flow that enters a reach below a river junction is no decision: it follows
+linearly from the releases upstream. As a variable it would add an equation and
+no freedom. Collect physical release variables in $q$. For a dispersed incoming reach,
 write the vector of mean arrivals over the receiving cells as $b+A q$,
 where $b$ contains the contribution of known history. If the next reach
 applies an affine map $y=c+B r$ to those rates $r$, substitution gives
@@ -1985,12 +2159,16 @@ For signed flows both limits must hold.
 
 == Reconstructing the water trajectory
 
-An independent integration holds the selected unit discharges and openings
+Dispatch satisfies its equations to its tolerances and on its own time steps.
+The operator, however, can command only discharges and openings; the water
+then flows as the laws dictate. To check what these commands would do, an
+independent integration holds the selected unit discharges and openings
 fixed and recovers the resulting water trajectory. At each interval, Newton's
 method solves jointly for ending storage, junction heads, tunnel flows and
 active outlet releases. Singular value decomposition handles deficient
 rank in the linearized equations, including cycles with zero tunnel flow.
-Forward-mode automatic differentiation computes the residual Jacobian.
+Forward-mode automatic differentiation computes the residual Jacobian, so
+the derivatives always match the residual as programmed.
 Dual-number work arrays are reused between Newton iterations.
 Nonnegative outlet and pump flow domains are imposed on Newton trial iterates;
 convergence still requires all the original equations. The jointly converged
@@ -2067,7 +2245,11 @@ check still sees the original polynomial wave.
 
 === Local hydraulic partitions
 
-Hydraulic refinement preserves the operator's decision times. Let
+Short steps are needed where storage changes quickly relative to its range,
+typically in a small forebay rather than a large lake. Shortening every step of
+the watercourse would multiply its states for the sake of one reservoir.
+Hydraulic refinement therefore acts on each pressure system separately, and it
+preserves the operator's decision times. Let
 $T_0 < dots < T_J$ be those times. Each connected pressure system $c$ has
 its own partition $tau_(c,0) < dots < tau_(c,N_c)$ containing every $T_j$.
 A tunnel, a level-difference channel or a fixed-speed pump couples the
@@ -2261,8 +2443,11 @@ control decisions. This is adaptive treatment of a path constraint,
 related to semi-infinite optimal control~@potschka.
 
 === Refinement after dispatch
+<sec:refinement>
 
-Each SQP solve uses a fixed mesh. When starting from a refined trajectory
+A solve compares points by income and violation, and both change when the
+time steps change. Each SQP solve therefore uses a fixed mesh. When starting
+from a refined trajectory
 we can merge neighboring cells in pairs within each operating interval
 and refine again as replay requires. If refinement preserves feasibility,
 the controls can be accepted on the finer mesh without reoptimizing them.
@@ -2309,7 +2494,10 @@ the best verified schedule if a later solve fails or runs out of time.
 
 === Energy accounting
 
-The discrete-gradient chain rule removes artificial storage-cycle work.
+A time discretization can create or destroy energy of its own. Water pumped up
+and released again over the same levels could then appear to gain or lose work
+that no machine did. The discrete-gradient chain rule removes this artificial
+storage-cycle work.
 For direct internal transfers, multiply each node balance by its own interval
 head and sum: the internal edge terms become minus transferred volume times
 source-minus-target head. Passive tunnels and channels dissipate this work.
@@ -2392,7 +2580,8 @@ Neither the bound nor finer replay establishes continuous-time optimality.
 = Numerical checks
 <sec:examples>
 
-We use small instances with analytical solutions to check the storage
+A known answer separates an error of the method from an error in the data.
+We therefore use small instances with analytical solutions to check the storage
 constraints and the one-sided prices in @sec:inflow. We then compare
 the prices with independent changes in income for a tabulated cascade.
 
@@ -2501,7 +2690,9 @@ bounds.
 
 == Algebraic forms of measured curves
 
-Write $x_+=(x+abs(x))/2$. Let $p_0$ be the polynomial on the first
+Equipment is described by tables, but SCIP relaxes expressions, not table
+lookups. A piecewise polynomial can be written as one expression in the
+positive part $x_+=(x+abs(x))/2$. Let $p_0$ be the polynomial on the first
 cell of the relevant domain and $p_j$ the polynomial immediately to
 the right of knot $x_j$. Continuity gives $p_j (x_j)=p_(j-1)(x_j)$.
 The interpolant can be written as
@@ -2532,8 +2723,10 @@ $D=integral_0^1 (1-theta) Z'(a+theta(b-a)) dif theta$.
 For $a != b$, the first row fixes the mean. For equal endpoint volumes, the
 second row gives $H=Z(a)$. Polynomial levels use @eq:polynomialhead on linear paths and the weighted point evaluations above on curved paths.
 
-Each turbine column is an interpolant in discharge. Shape-preserving cubic
-columns use Fritsch and Butland's interior slopes~@fritsch and clipped one-sided
+Each turbine column is an interpolant in discharge. An ordinary cubic spline
+through measured efficiencies can overshoot between the measurements and
+promise efficiency that was never measured. Shape-preserving cubic
+columns therefore use Fritsch and Butland's interior slopes~@fritsch and clipped one-sided
 endpoint slopes~@moler. Write $f_j (q)$ for the resulting column at head $h_j$
 and $ell_j (h)$ for its piecewise-linear interpolation weight in head. Then
 $eta(q,h)=sum_j ell_j (h)f_j (q)$. At an interior head, only the two neighboring
@@ -2569,8 +2762,10 @@ We require $0 <= U-L <= epsilon max(1, abs(L))$. Failure to establish
 this inequality leaves the saved plan unchanged. This comparison applies
 to the finite model and is subject to the solver's numerical tolerances.
 
-For each hydraulic interval, start with the head ranges induced by reachable
-storage and the declared junction and boundary heads. A tunnel between
+The linear envelopes below are only as close as the ranges of the variables
+they enclose, so we first narrow the ranges. For each hydraulic interval, start
+with the head ranges induced by reachable storage and the declared junction and
+boundary heads. A tunnel between
 nodes $i$ and $j$ with capacity $C$ and resistance $R$ satisfies
 $abs(h_i-h_j) <= D$ with $D = C^2 max R$ over all open positions,
 provided every allowed position is open. Skip a tunnel that can close.
@@ -2619,7 +2814,9 @@ stationary points gives a pair of affine bounds on the head difference. The
 bounds cover every eligible opening and the permitted head differences of a
 shut gate.
 
-For a running unit let $q_l,q_u,h_l,h_u$ be bounds on discharge and net head.
+Hydraulic work is the product of discharge and net head, which is neither
+convex nor concave, so a linear program can only enclose it. For a running unit
+let $q_l,q_u,h_l,h_u$ be bounds on discharge and net head.
 Let $h_"on"$ be the net head when the unit runs and zero otherwise. Let $w=q h$
 when running and $w=0$ when off. The product inequalities are
 
@@ -2779,8 +2976,10 @@ and their planes are combined in the same way.
 
 === Listed gate positions
 
-For a gate with listed positions $k$, let $w_k$ be the binary choice and
-divide the discharge and loss as $Q=sum_k q_k$ and $ell=sum_k ell_k$. With
+One envelope over all positions would let the relaxation pair the small loss
+of a wide opening with the flow it chooses for a narrow one. For a gate with
+listed positions $k$, let $w_k$ be the binary choice and divide the discharge
+and loss as $Q=sum_k q_k$ and $ell=sum_k ell_k$. With
 $w_k Q_k^"min" <= q_k <= w_k Q_k^"max"$ only the chosen position carries
 water. Its friction satisfies
 
