@@ -945,6 +945,7 @@ fn bound_without_a_plan(c: &ScheduleCase) -> f64 {
         .solve_with_gap(&SolveOptions::default(), 1e-2)
         .unwrap()
         .upper_bound
+        .expect("a finite bound")
 }
 
 #[test]

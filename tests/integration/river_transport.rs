@@ -233,7 +233,7 @@ fn exact_transport_bounded_search_verifies_on_its_own_representation() {
     };
     let exact = 100. * 0.00981 * 0.9 * (6. * 80. + 40.);
     assert!((result.schedule.objective - exact).abs() < 1e-8);
-    assert!(result.bound.upper_bound >= exact - 1e-8);
+    assert!(result.bound.expect("a finite bound").upper_bound >= exact - 1e-8);
     let fine = replay_finer(&session, &result.schedule);
     assert!((fine.objective - exact).abs() < 1e-8);
 }
@@ -316,8 +316,9 @@ fn a_unit_without_enough_water_stays_off() {
     let Some(result) = report.verified else {
         panic!("no verified distributed schedule: {:?}", report.events);
     };
-    assert_eq!(result.bound.scope, BoundScope::Case);
-    assert!(result.bound.upper_bound >= result.schedule.objective);
+    let bound = result.bound.expect("a finite bound");
+    assert_eq!(bound.scope, BoundScope::Case);
+    assert!(bound.upper_bound >= result.schedule.objective);
     let fine = replay_finer(&session, &result.schedule);
     // B starts on but has only 500 m³ and no inflow. A single hour at
     // 5 m³/s would require 18,000 m³, so no running hour is feasible.
