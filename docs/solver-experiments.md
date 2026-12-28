@@ -159,6 +159,26 @@ synthetic case (pressure tunnels, flow-dependent river travel time, and varying
 inflows) finds its first verified schedule in 0.76 s and returns in 5.37 s
 (income 658,739).
 
+Profiling the first verified schedule on fourteen days of Tokke–Vinje (1
+September 2024) showed that building the nonlinear dispatch model takes about
+0.4 s per dispatch (under 3% of the total time), derivative evaluation about
+0.3 s, quadratic program setup about 0.04–0.05 s per solve (~8% of each solve),
+and nearly all of the remaining time goes into solving the two large linear
+programs (~6 s and ~5 s) and the sequence of dispatch quadratic programs
+(~12–14 s).
+
+Eliminating the multipliers of the sparse inequality rows inside the bound
+linear programs shrinks the factored system from ~342,000 rows to ~100,000 on
+fourteen-day Tokke–Vinje without changing equations or tolerances. Alternating
+`schedule` runs on four cores (income is the mean across rounds):
+
+| Case | Allowance (s) | First schedule before → after (s) | Return time before → after (s) | Income before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Tokke–Vinje, 1 September 2024, 14 days (3 rounds) | 45 | 29.56–30.54 → 27.55–28.65 | 45.39–46.03 → 45.45–45.49 | 12,679,232 → 12,676,190 |
+| Tokke–Vinje, 10 October 2022, 14 days (3 rounds) | 45 | 38.73–39.26 → 33.34–33.94 | 45.33–45.39 → 45.41–45.48 | 47,791,002 → 47,795,373 |
+| Tokke–Vinje, 1 September 2024, 7 days (2 rounds) | 30 | 11.44–15.48 → 11.19–11.83 | 30.20–30.35 → 30.34 | 5,774,197 → 5,774,999 |
+| `distributed`, 14 days (2 rounds) | 15 | 2.13–2.16 → 2.02–2.31 | 15.11–15.13 → 15.17–15.22 | 1,012,723 → 1,012,728 |
+
 ## What did not help
 
 | Idea | Result |
@@ -167,6 +187,10 @@ inflows) finds its first verified schedule in 0.76 s and returns in 5.37 s
 | Accept 1% instead of 0.1% error in the first solve | At most 3 seconds earlier, up to 0.05% less income |
 | Keep the active limits of the previous step | No consistent difference |
 | Keep all limits in every quadratic program | 7 to 9 seconds later over fourteen days |
+| Widen the initial active-limit margin in dispatch quadratic programs (5% or 10% of step reach) | 1 to 3 seconds slower over fourteen days on two Tokke–Vinje weeks; fewer retries did not offset larger factorizations |
+| Relax the inner quadratic program residual from $10^{-9}$ to $10^{-8}$ | Same iteration count (45–50 Newton steps) and no consistent speed-up |
+| Eliminate inequality multipliers in dispatch quadratic programs too | Slower on 1 September 2024 than keeping full systems in dispatch, because reduced storage-chain inequalities are denser than bound envelopes |
+| Eliminate both equality and inequality multipliers in bound linear programs | Up to 2 seconds earlier on 10 October 2022, but added a deterministic 4.5-second overrun on 1 September 2024 (49.4–49.8 s vs 45 s) from heavier uninterruptible setup |
 | Fewer initial rows for stored energy and unit power (−15%) | The first linear program takes as long as before |
 | Choose on/off plans from the multipliers of a dispatch | Promised 1%, but lowered income in 13 of 14 trials. A price holds for small changes of flow only |
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |
