@@ -25,7 +25,7 @@ fn infeasible_start_is_reallocated_to_the_more_valuable_hour() {
         case.prices = Series::on_grid(&case.grid, prices);
         let problem = SchedulingProblem::new(&case).unwrap();
         assert!(!problem.reconstruct(&controls).unwrap().validation.feasible);
-        let options = within(3.);
+        let options = SolveOptions::default();
         let plan = problem.refine(&controls, &options).unwrap();
         let expected = 0.00981 * 0.9 * 80. * (100. * 20. + 10. * 5.);
         assert!(
@@ -353,7 +353,7 @@ fn starting_controls_are_checked_against_the_current_case() {
         unit_flow: vec![vec![10.]],
         ..Default::default()
     };
-    let options = within(5.);
+    let options = SolveOptions::default();
     let solve_from = |case: &ScheduleCase| {
         let mut problem = SchedulingProblem::new(case).unwrap();
         problem.start_from(controls.clone()).unwrap();

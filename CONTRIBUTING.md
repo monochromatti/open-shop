@@ -1,6 +1,15 @@
 # Contributing
 
-Run the checks from the repository root:
+Run every check of CI except the Lean proofs from the repository root:
+
+```sh
+nix flake check -L --max-jobs 1
+```
+
+One check at a time leaves the timed searches of the tests enough processor time.
+Nix keeps the results, so checks whose files did not change are not repeated.
+It only sees files that git tracks. Each check compiles the crate anew. While
+editing, build incrementally instead:
 
 ```sh
 nix develop
@@ -24,8 +33,10 @@ there as a module in `main.rs`. `support.rs` holds the common lakes, rivers and
 checks, so that a test states only the values it depends on. A test of the
 public API belongs there. Tests stay in `src` when they need private items.
 Give each test one behavior that no other test covers, and compare with a value
-worked out by hand, a conservation law or an independent calculation. Keep horizons and time limits as short as the
-tested property allows: a solve that cannot close its gap runs until its limit.
+worked out by hand, a conservation law or an independent calculation. Keep
+horizons short. A solve ends when it closes its gap, so request a gap that the
+case can reach and leave the time limit at its default. A tight limit does not
+make such a test faster, but lets it fail on a slower machine.
 CI runs these checks on Linux only, so run them locally when a change could
 behave differently on macOS.
 

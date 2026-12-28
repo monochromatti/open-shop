@@ -160,7 +160,7 @@ fn a_sluice_gate_opens_as_far_as_the_required_release_needs() {
     c.system.reservoirs[0].water_value = 0.001;
     c.limits
         .push(Limit::new("Least release", Quantity::flow("Reach")).min(8.));
-    let options = within(5.);
+    let options = SolveOptions::default();
     let result = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(&options, 1e-3)
@@ -261,7 +261,7 @@ fn the_bound_charges_for_spill_forced_by_the_level() {
     let mut c = outlet_case(vec![reservoir("Lake", 101.5, 1.95e6, 1e-5)], spillway);
     c.limits = vec![charge("Reach", 1000. / 3600.)];
     c.grid = vec![0., 1., 2.];
-    let options = within(5.);
+    let options = SolveOptions::default();
     let result = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(&options, 0.1)
@@ -354,7 +354,7 @@ fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
 
     let result = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(&within(3.), 1e-5)
+        .solve_with_gap(&SolveOptions::default(), 1e-5)
         .unwrap()
         .reached(1e-5);
     let withdrawn = &result.schedule.controls().unwrap().river_withdrawal[0];
@@ -529,7 +529,7 @@ fn the_optimized_opening_follows_the_intermediate_rating() {
         // The objective bound reads the same rating family.
         let bounded = SchedulingProblem::new(&c)
             .unwrap()
-            .solve_with_gap(&within(10.), 1e-4)
+            .solve_with_gap(&SolveOptions::default(), 1e-4)
             .unwrap()
             .reached(1e-4);
         let upper = bounded.bound.upper_bound;
@@ -566,7 +566,7 @@ fn a_spillway_gate_can_have_listed_positions_and_a_cost() {
     let least = Series::steps(vec![0., 0.5], vec![0., 5.]);
     c.limits
         .push(Limit::new("Least release", Quantity::flow("Reach")).min(least));
-    let options = within(5.);
+    let options = SolveOptions::default();
     let solved = SchedulingProblem::new(&c)
         .unwrap()
         .solve_with_gap(&options, 1e-4)
@@ -603,7 +603,7 @@ fn water_can_fall_into_a_river_from_a_pressure_junction() {
     ));
     let solved = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(&within(5.), 1e-3)
+        .solve_with_gap(&SolveOptions::default(), 1e-3)
         .unwrap()
         .reached(1e-3);
     let s = solved.schedule;

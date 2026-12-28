@@ -12,7 +12,7 @@ fn resume(problem: &SchedulingProblem<'_>) -> SchedulingProblem<'static> {
 
 #[test]
 fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
-    let options = within(8.);
+    let options = SolveOptions::default();
     let case = cascade();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let first = problem.solve(&options).unwrap().schedule;
@@ -73,7 +73,7 @@ fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
 
 #[test]
 fn a_rejected_forecast_preserves_the_plan_and_an_interrupted_solve_preserves_the_new_forecast() {
-    let options = within(8.);
+    let options = SolveOptions::default();
     let system = HydroSystem {
         reservoirs: vec![Reservoir {
             storage: Bounds::new(1e6, 4e6),
@@ -149,7 +149,7 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
         (0..=6).map(f64::from).collect(),
         vec![0.; 6],
     );
-    let mut options = within(5.);
+    let mut options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let first = problem.solve(&options).unwrap().schedule;
     assert!(first.time.node(0).len() > case.grid.len());
@@ -186,7 +186,7 @@ fn a_plan_with_its_own_time_steps_can_be_solved_again() {
 #[test]
 fn controls_follow_the_clock_and_the_names_of_a_later_case() {
     let first = cascade();
-    let options = within(5.);
+    let options = SolveOptions::default();
     let schedule = SchedulingProblem::new(&first)
         .unwrap()
         .solve(&options)

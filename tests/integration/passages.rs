@@ -677,7 +677,7 @@ fn dispatch_supplies_a_station_at_a_junction() {
 
 /// Solve the case and bound the result on its own steps.
 fn solve(c: &ScheduleCase) -> (Schedule, ObjectiveBound) {
-    let options = within(2.);
+    let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(c).unwrap();
     let s = problem.solve(&options).unwrap().schedule;
     assert!(s.validation.feasible, "{:?}", s.validation);
@@ -906,7 +906,7 @@ fn flow_over_a_crest_is_bounded_by_its_passage() {
         ..lake(name, level, 1e-7)
     };
     let crest = |floor, width| Element::opening(floor, Section::channel(width).unwrap());
-    let options = within(10.);
+    let options = SolveOptions::default();
     for inlet in [None, Some(crest(99., 0.6))] {
         let elements = [inlet, Some(Element::loss(5.)), Some(crest(80., 60.))];
         let passage = Passage::new(elements.into_iter().flatten().collect());
@@ -942,7 +942,7 @@ fn the_bound_of_a_gated_passage_closes_to_a_hundredth_of_a_percent() {
 fn bound_without_a_plan(c: &ScheduleCase) -> f64 {
     let mut problem = SchedulingProblem::new(c).unwrap();
     problem
-        .solve_with_gap(&within(5.), 1e-2)
+        .solve_with_gap(&SolveOptions::default(), 1e-2)
         .unwrap()
         .upper_bound
 }

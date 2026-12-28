@@ -49,7 +49,7 @@ fn check_report(report: &SolveReport, problem: &SchedulingProblem<'_>) {
 
 #[test]
 fn cold_and_warm_reports_time_the_returned_verified_schedule() {
-    let options = within(10.);
+    let options = SolveOptions::default();
     let case = cascade();
     let mut problem = SchedulingProblem::new(&case).unwrap();
 

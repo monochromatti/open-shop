@@ -1,6 +1,5 @@
 //! Physical parity fixtures (examples/data/parity) with an independent check
 //! of water conservation and of the signed objective from schedule arrays.
-use crate::support::*;
 use straum::*;
 
 fn fixture(name: &str) -> ScheduleCase {
@@ -106,7 +105,7 @@ fn fixtures_solve_to_verified_schedules_with_independent_water_and_value() {
             case.grid.truncate(13);
         }
         let mut problem = SchedulingProblem::new(&case).unwrap();
-        let s = problem.solve(&within(20.)).unwrap().schedule;
+        let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
         let error = s
             .time_error
             .as_ref()

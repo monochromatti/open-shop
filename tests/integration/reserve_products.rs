@@ -77,7 +77,7 @@ fn per_unit(case: &ScheduleCase, capacity: &ReserveCapacity) -> [[f64; 2]; 2] {
 fn simultaneous_products_share_headroom_once_and_activate_within_unit_limits() {
     let case = case();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let s = problem.solve(&within(10.)).unwrap().schedule;
+    let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(s.validation.feasible, "{:?}", s.validation);
     let reserve = s.reserves.as_ref().unwrap();
     // Every obligation is met in total; FCR-N symmetrically.
