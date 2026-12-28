@@ -298,6 +298,9 @@ impl Program {
             // more iterations change nothing.
             max_iter: 100,
             deadline: deadline.instant(),
+            // Bound programs have many sparse inequality rows; eliminating their
+            // multipliers shrinks the factored system without increasing setup overrun.
+            kkt_form: piqp::KktForm::CondenseInequalities,
             ..quadratic::settings()
         };
         let solution = quadratic::solve(&program, settings).ok()?;
