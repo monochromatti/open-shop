@@ -22,6 +22,7 @@ use super::{
     program::Program,
     ranges::{Change, Propagation, Row},
 };
+use crate::deadline::Deadline;
 use oximo::prelude::VarId;
 use std::{cmp::Reverse, collections::BTreeSet};
 
@@ -82,17 +83,22 @@ impl Decisions {
 
     /// Solve the program once every one of `states` is decided. `None` if it
     /// has no plan at all, or could not be solved.
-    pub fn solve(&mut self, states: &[(VarId, f64)]) -> Option<Outcome> {
-        let contradiction = match self.program.point() {
+    pub fn solve(&mut self, states: &[(VarId, f64)], deadline: Deadline) -> Option<Outcome> {
+        let contradiction = match self.program.point(deadline) {
             Ok(point) => return Some(Outcome::Plan(point)),
             Err(row) => row,
         };
+        if deadline.check().is_err() {
+            return None;
+        }
         let decided = |&(state, _): &(VarId, f64)| (state, self.program.lb[state.index()]);
         let rejected: Vec<_> = states.iter().map(decided).collect();
         if !self.reject(contradiction) {
             return None;
         }
-        self.program.nearest(&rejected).map(Outcome::Restart)
+        self.program
+            .nearest(&rejected, deadline)
+            .map(Outcome::Restart)
     }
 
     /// Set an undecided column. False if the program has no plan at all.
@@ -374,7 +380,9 @@ mod tests {
             let found = loop {
                 if let Some((state, value)) = decisions.next(&states) {
                     assert!(decisions.decide(state, value));
-                } else if let Outcome::Plan(point) = decisions.solve(&states).unwrap() {
+                } else if let Outcome::Plan(point) =
+                    decisions.solve(&states, Deadline::default()).unwrap()
+                {
                     break point;
                 }
             };

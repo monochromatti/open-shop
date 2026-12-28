@@ -59,10 +59,11 @@ The synthetic cases are from an earlier version:
 | `small-forebay-distributed`, 7 days | 15 | 447,428 | 6.67% | 4.1 |
 
 The gap is measured on the time steps of the case. Six of the twelve schedules
-miss a limit on those steps, so their gap includes the time-step error. The time
-limit is overrun by up to 24 seconds, since a linear program cannot be
-interrupted. Income varies by up to 1.7% between repeated runs, because threads
-finish in a different order and another plan is found.
+miss a limit on those steps, so their gap includes the time-step error. In these
+runs the time limit was overrun by up to 24 seconds, before linear and quadratic
+programs received the deadline and stopped between Newton steps. Income varies
+by up to 1.7% between repeated runs, because threads finish in a different order
+and another plan is found.
 
 ### What the remaining gaps consist of
 
