@@ -63,5 +63,30 @@ class Watercourses(unittest.TestCase):
         self.assertLess(seconds("small-forebay"), 60)
 
 
+    def test_mixed_valley_has_tunnels_flow_dependent_river_and_varying_inflow(self):
+        system = CASES["mixed-valley"](48)["system"]
+        self.assertTrue(
+            any(
+                passage["kind"] == "loss"
+                for tunnel in system["tunnels"]
+                for passage in tunnel["passage"]
+            )
+        )
+        self.assertTrue(
+            any(
+                river.get("transport", {}).get("kind") == "distributed"
+                and len(river["transport"]["curves"]) >= 2
+                for river in system["rivers"]
+            )
+        )
+        varying = [
+            r["inflow"]["values"]
+            for r in system["reservoirs"]
+            if isinstance(r.get("inflow"), dict)
+        ]
+        self.assertTrue(varying)
+        self.assertTrue(all(len(v) == 48 and len(set(v)) > 1 for v in varying))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -282,3 +282,104 @@ fn endpoint_balance_cannot_hide_overflow_between_control_times() {
     // with a single constant downstream flow, although endpoint balance can.
     assert!(try_solve(&case).is_err());
 }
+
+#[test]
+fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
+    // A 3,000 m³ forebay receives delayed inflow from an upper turbine and
+    // feeds a fixed-speed pump back into the upper lake. As the forebay level
+    // moves by 10 m across its range, the pump's discharge and power follow
+    // its head-dependent characteristic while keeping forebay storage in range.
+    let mut upper = lake("Upper", flat(100.));
+    upper.storage = Bounds::new(0., 2e6);
+    upper.initial_storage = 1e6;
+    upper.water_value = 0.02;
+
+    let mut forebay = lake("Forebay", sloping(40., 10. / 3000.));
+    forebay.storage = Bounds::new(0., 3000.);
+    forebay.initial_storage = 1500.;
+    forebay.water_value = 0.;
+
+    let mut generator = Plant::new("Generator", "Upper", "Tailwater");
+    generator.discharge_river = Some("River".into());
+    let pumping = Plant::new("Pumping", "Forebay", "Upper");
+
+    let mut turbine = Unit::new(
+        "Turbine",
+        "Generator",
+        Bounds::new(1., 2.),
+        Bounds::new(0., 5.),
+        Bounds::new(10., 100.),
+        Efficiency::constant(0.9),
+    );
+    turbine.switching.startup_cost = 1.0.into();
+
+    let mut pump = Unit::new(
+        "Pump",
+        "Pumping",
+        Bounds::new(0.8, 1.4),
+        Bounds::new(0., 5.),
+        Bounds::new(45., 65.),
+        Efficiency::constant(0.85),
+    );
+    pump.mode = UnitMode::Pump;
+    pump.electrical_efficiency = 0.95.into();
+    pump.pump_characteristic = Some(
+        PumpCharacteristic::new(
+            vec![45., 55., 65.],
+            vec![1.3, 1.1, 0.9],
+            vec![0.84, 0.86, 0.84],
+            Extrapolation::Error,
+        )
+        .unwrap(),
+    );
+
+    let mut reach = River {
+        transport: RiverTransport::Fixed { delay: 0.5 },
+        ..river("River", "Outfall", "Forebay", 10.)
+    };
+    reach.history = History::steps(vec![-1., 0.], vec![1.0]);
+
+    let grid = vec![0., 1., 2.];
+    let case = ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![upper, forebay],
+            boundaries: vec![Boundary {
+                name: "Tailwater".into(),
+                head: 50.0.into(),
+            }],
+            plants: vec![generator, pumping],
+            units: vec![turbine, pump],
+            rivers: vec![reach],
+            ..Default::default()
+        },
+        grid,
+        vec![-80., 120.],
+    );
+
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let gap = 1e-3;
+    let solved = problem
+        .solve(&SolveOptions {
+            max_relative_gap: Some(gap),
+            ..SolveOptions::default()
+        })
+        .unwrap()
+        .reached(gap);
+    let schedule = &solved.schedule;
+    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+    // Negative price in hour 0 makes pumping profitable; forebay must stay in [0, 3000].
+    assert!(
+        schedule.commitment[1][0],
+        "pump should run at negative price"
+    );
+    for &v in &schedule.storage[1] {
+        assert!((-1e-4..=3000. + 1e-4).contains(&v), "forebay storage {v}");
+    }
+    let fine = replay_finer(&problem, schedule);
+    assert!(
+        (fine.objective - schedule.objective).abs() <= 1e-3 * schedule.objective.abs().max(1.),
+        "coarse={} fine={}",
+        schedule.objective,
+        fine.objective
+    );
+}

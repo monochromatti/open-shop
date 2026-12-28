@@ -123,11 +123,34 @@ plan by 2.5%.
 
 ## Time
 
-The first verified schedule of Tokke–Vinje takes about 15 seconds over seven
-days and 40 over fourteen. Two linear programs take 5 and 10 seconds of that.
-Most of the rest are quadratic programs of the dispatch. Over fourteen days
-one iteration costs twice as much, and half as many again are needed. Sixty
-seconds are barely enough there.
+The first verified schedule of Tokke–Vinje takes about 12 seconds over seven
+days and 28 over fourteen (around 6 seconds for the first linear program, 5 for
+the completion linear program, and 17 for the first dispatch on 1 September
+2024). Over fourteen days one iteration costs twice as much, and half as many
+again are needed. Sixty seconds are barely enough there.
+
+On the fourteen-day `small-forebay-distributed` stress case, `Completion::near`
+took about 21 seconds because learned binary clauses (2,000–4,100 clauses of
+30–60 literals) were stored as general linear rows in `Program::rows`—scanning
+all of them on every decision and passing them into PIQP on every feasibility
+pump restart—while `Rows::propagate` rippled small continuous bound tightenings
+across 336 hours up to 20 visits per row. Moving learned binary clauses to
+two-watched-literal propagation in `Decisions` (keeping only Farkas rows from
+infeasible solves in `Program::rows`), reusing the propagation queue, and
+tightening the stopping limits (`VISITS = 4`, `GAIN = 0.05`) gave the following
+alternating runs on four cores:
+
+| Case | Allowance (s) | First schedule before (s) | First schedule after (s) | Income before | Income after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `small-forebay-distributed`, 14 days (3 rounds) | 30 | 20.80–21.24 | 12.11–13.40 | 797,583 | 793,038 |
+| `small-forebay-distributed`, 7 days (2 rounds) | 15 | 3.15–3.33 | 2.20–2.29 | 452,747 | 449,728 |
+| `distributed`, 14 days (2 rounds) | 15 | 2.20–2.28 | 2.00–2.14 | 1,012,848 | 1,012,738 |
+| Tokke–Vinje, 1 September 2024, 7 days (2 rounds) | 35 | 13.40–13.64 | 11.53–11.63 | 5,774,791 | 5,775,074 |
+| Tokke–Vinje, 1 September 2024, 14 days (2 rounds) | 60 | 27.93–28.16 | 27.45–29.25 | 12,683,669 | 12,679,232 |
+
+The `mixed-valley` synthetic case (pressure tunnels, flow-dependent river travel
+time, and varying inflows) finds its first verified seven-day schedule in 0.76 s
+and finishes in 5.37 s (income 658,739).
 
 ## What did not help
 

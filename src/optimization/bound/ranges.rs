@@ -177,13 +177,17 @@ impl Rows {
             visits,
             queued,
             examined,
+            queue,
             changes,
         } = work;
-        let mut queue: VecDeque<usize> = start.into_iter().collect();
-        for &i in &queue {
-            queued[i] = true;
+        queue.clear();
+        for i in start {
+            if !queued[i] {
+                queued[i] = true;
+                examined.push(i);
+                queue.push_back(i);
+            }
         }
-        examined.extend(&queue);
         while let Some(i) = queue.pop_front() {
             queued[i] = false;
             visits[i] += 1;
@@ -193,11 +197,15 @@ impl Rows {
             if least > row.upper + PHYSICAL * size || most < row.lower - PHYSICAL * size {
                 return Err(i);
             }
+            let pad = ROUNDING * size;
             for term in &row.terms {
-                let (l, u) = Row::ends(term, lb, ub);
                 let (j, a) = *term;
+                let (old_lb, old_ub) = (lb[j], ub[j]);
+                if old_lb == old_ub && !self.whole[j] {
+                    continue;
+                }
+                let (l, u) = Row::ends(term, lb, ub);
                 // Limits of `a x`, padded against rounding.
-                let pad = ROUNDING * size;
                 let high = row.upper - (least - l) + pad;
                 let low = row.lower - (most - u) - pad;
                 let (mut min, mut max) = if a > 0. {
@@ -208,11 +216,10 @@ impl Rows {
                 if self.whole[j] {
                     min = (min - PHYSICAL).ceil();
                     max = (max + PHYSICAL).floor();
-                    if min > ub[j] || max < lb[j] {
+                    if min > old_ub || max < old_lb {
                         return Err(i);
                     }
                 }
-                let (old_lb, old_ub) = (lb[j], ub[j]);
                 let width = old_ub - old_lb;
                 let mut changed = false;
                 // Small gains are not worth another visit.
@@ -283,6 +290,7 @@ pub(super) struct Propagation {
     visits: Vec<usize>,
     queued: Vec<bool>,
     examined: Vec<usize>,
+    queue: VecDeque<usize>,
     /// Changes of the last call.
     pub changes: Vec<Change>,
 }
@@ -293,6 +301,7 @@ impl Propagation {
             visits: vec![0; rows],
             queued: vec![false; rows],
             examined: vec![],
+            queue: VecDeque::new(),
             changes: vec![],
         }
     }
@@ -305,9 +314,9 @@ impl Propagation {
 }
 
 /// Times that one row may tighten the ranges.
-const VISITS: usize = 20;
+const VISITS: usize = 4;
 /// Share of its range that a tightening must remove.
-const GAIN: f64 = 0.01;
+const GAIN: f64 = 0.05;
 
 #[cfg(test)]
 mod tests {
