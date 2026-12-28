@@ -1291,7 +1291,8 @@ of $d$. For example, if $d_2 = 100 d_1$, eliminating $d_2$ leaves
 $abs(d_1) <= 0.01$. Dropping that bound would overstate the available
 improvement by a factor of 100 for an objective proportional to $d_1$.
 For this linear program we eliminate the equality multipliers from
-PIQP's regularized Newton equations and recover them by substitution.
+PIQP's regularized Newton equations (@sec:quadratic-solver) and recover them by
+substitution.
 We evaluate the residual after recovering the original multipliers.
 At a discharge knot it bounds first-order improvement from above, since
 $abs(min(d_q,0)) <= abs(d_q)$ and every physical direction in the box
@@ -1532,7 +1533,8 @@ in the linearized limits with linear and quadratic terms. An equation of the
 physics that holds at the current point has no slack, and taking no step always
 satisfies it. With a slack the program would break the power law, for example,
 to obey a power limit, and the simulation that follows would undo the step.
-PIQP~@piqp solves the resulting sparse quadratic program. Back-substitution
+PIQP~@piqp solves the resulting sparse quadratic program, for the reasons given
+in @sec:quadratic-solver. Back-substitution
 recovers the full step and the multipliers of the eliminated equations.
 
 When every limit can be met within the radius we solve the program without
@@ -1639,6 +1641,112 @@ derivative $2r "sign"(q)$ away from zero. We use zero curvature at zero
 flow. For the larger of the receiving level and a sill we use the
 symmetric slope $1/2$ at contact and zero curvature. These are numerical
 choices at nonsmooth points. Machine loss $k q^2$ has curvature $2k$.
+
+=== Proximal interior-point method
+<sec:quadratic-solver>
+
+Dispatch and the pricing of the relaxation in @sec:pricing both solve programs
+of the form
+
+$ min_x 1/2 x^top P x + g^top x quad "with" quad A x = b, quad
+  h_l <= G x <= h_u, quad l <= x <= u. $ <eq:quadratic-program>
+
+In dispatch $P$ is the reduced model Hessian with its small multiple of the
+identity. In pricing $P = 0$. Every variable other than a slack has two finite
+limits, from its physical range and in dispatch also from the trust region.
+
+An interior-point method keeps a distance $v > 0$ to each limit and a multiplier
+$z > 0$, and lets the products $v z$ tend to zero. Each iteration solves a linear
+system for the changes of $x$ and of the multipliers. Its matrix is
+
+$ K_0 = mat(P + Sigma, A^top, G^top; A, 0, 0; G, 0, -D), $
+
+where the diagonal matrices $Sigma$ and $D$ hold the limits of the variables
+and of the rows. Suppose that at the solution each limit has either a
+positive distance or a positive multiplier. Then $Sigma_j$ tends to zero for
+every variable $j$ away from its limits, and $D_i$ for every binding row $i$. Let
+$F$ be the set of these variables, and let $B$ consist of the equations and binding
+rows, restricted to $F$. What remains to be solved for them tends to
+
+$ mat(P_(F F), B^top; B, 0). $
+
+As $P$ is positive semidefinite, this matrix is invertible exactly if the rows of
+$B$ are independent and $x^top P_(F F) x > 0$ for every $x != 0$ with $B x = 0$.
+Our programs can violate both conditions. Limits observed at neighbouring times are
+nearly parallel, and several can bind at once. Income is linear in power, and
+between two hours with the same price water can often be moved without changing
+it. Along such a change the objective has no curvature in pricing, and in dispatch
+often only that of the small multiple of the identity. $K_0$ then approaches a
+singular matrix, and rounding errors in the step can grow.
+
+PIQP applies the interior-point method to the proximal method of
+multipliers~@pougkakiotis2021. It penalizes the distance of $x$ from a reference
+$xi$ and that of the multipliers from references such as $eta$ for the
+multipliers $y$ of the equations. With $rho, delta > 0$ the optimality conditions
+become
+
+$ P x + g + rho (x - xi) + A^top y + G^top z_G + z_x = 0, quad
+  A x - b = delta (y - eta), $ <eq:proximal-conditions>
+
+where $z_G$ and $z_x$ are the multipliers of the upper limits minus those of the
+lower limits. The limits are relaxed like the equations. The matrix is now
+
+$ K = mat(P + rho I + Sigma, A^top, G^top; A, -delta I, 0; G, 0, -D), quad
+  Sigma_j = sum_(k in cal(L)_j) 1 / (delta + v_k \/ z_k), quad
+  1 / D_i = sum_(k in cal(L)_i) 1 / (delta + v_k \/ z_k), $ <eq:proximal-matrix>
+
+with $cal(L)_j$ the finite limits of variable $j$ and $cal(L)_i$ those of row $i$.
+Four properties suit it to @eq:quadratic-program.
+
+_Every system can be solved._ Let $J$ be the diagonal matrix with $1$ for the
+variables and $-1$ for the multipliers. In $w^top J K w$ the terms with $A$ and
+$G$ cancel. Since a row has at most two limits, $D_i >= delta \/ 2$, and
+
+$ norm(w) norm(K w) >= w^top J K w >= min(rho, delta \/ 2) norm(w)^2,
+  quad "so" quad norm(K^(-1)) <= 1 / min(rho, delta \/ 2). $
+
+This holds for dependent rows and for $P = 0$. PIQP keeps $rho$ and $delta$ above a
+fixed lower limit, so the bound stays finite as $v z -> 0$.
+
+_The regularization does not move the solution._ PIQP sets $xi$ and $eta$ to
+recent values of $x$ and $y$. When the iteration comes to rest, $x = xi$ and
+$y = eta$, and @eq:proximal-conditions are the exact conditions for
+@eq:quadratic-program, whatever the values of $rho$ and $delta$. $K$ is therefore
+the right matrix for the step. A method that adds a matrix $E$ to $K_0$ only to
+factorize it solves $(K_0 + E) w = r$ instead of $K_0 w = r$. It has to remove the
+difference by iterative refinement, with at least one more solution of the
+system each time. PIQP refines only after a factorization has failed.
+
+_The order of elimination is free._ The blocks of $K$ for the variables and for
+the multipliers are positive and negative definite. For such a quasidefinite
+matrix a factorization $L Lambda L^top$ with diagonal $Lambda$ exists in every
+order of the unknowns~@vanderbei1995. The order can thus be chosen once,
+from the positions of the nonzero entries alone and so that $L$ stays sparse. It
+serves for all iterations, and for further programs until these positions change,
+as when rows are added. A law couples quantities at one time, a water balance those of
+consecutive times, and a river those within its travel time. If, sorted by time,
+no two coupled unknowns are more than $beta$ places apart, $L$ has at most
+$beta$ entries below the diagonal in each column. For $N$ unknowns the
+factorization takes at most of the order of $N beta^2$ operations. For a given
+watercourse and time step $beta$ does not depend on the horizon, so the cost
+grows only linearly with it.
+
+_Limits are almost free._ The limits of a variable only add to the diagonal of
+$K$, and both limits of a row share one unknown. The system has one unknown per
+variable, equation and row. If every limit of a variable were a row of its own,
+there would be up to two more for each variable. Where $P = 0$ we also eliminate the
+multipliers of the equations. The second row of $K$ gives their change as
+$Delta y = (A Delta x - r_y) \/ delta$ with right side $r_y$, which leaves
+
+$ mat(rho I + Sigma + A^top A \/ delta, G^top; G, -D). $
+
+Since each equation has few entries, $A^top A$ is sparse. This elimination needs
+$delta > 0$.
+
+PIQP lowers $rho$ and $delta$ by heuristic rules, for which the convergence proof
+of @pougkakiotis2021 does not hold step by step~@piqp. Our results do not rest on
+it. Simulation checks every step of dispatch, and any prices give a valid
+bound.
 
 === Simulated steps
 
@@ -2748,6 +2856,7 @@ limits the volumes themselves. In the spatial search the opening stays free with
 its range, so the bound may choose it anew in every hydraulic step.
 
 === Pricing the continuous master before branching
+<sec:pricing>
 
 Any prices for the rows of the continuous relaxation give a bound on income,
 even if they are not optimal. We can thus compare a verified schedule with a
@@ -2766,7 +2875,7 @@ price and its lower endpoint for a negative price, multiplied by that
 price. A zero price contributes zero even on an unbounded interval.
 
 We obtain prices from sparse PIQP~@piqp applied to the continuous
-relaxation with zero quadratic term. We evaluate the inequality on
+relaxation with zero quadratic term (@sec:quadratic-solver). We evaluate the inequality on
 the original affine rows with outward rounding, enclosing the reduced
 costs before maximizing over each variable interval. This charges for
 stationarity error even at an incomplete iterate. We skip this calculation
