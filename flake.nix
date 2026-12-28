@@ -39,6 +39,104 @@
         RUSTUP_TOOLCHAIN = "${r.toolchain}";
       });
     });
+    # What CI runs. The Lean proofs need to download mathlib, which a Nix build
+    # cannot, so they have their own workflow.
+    checks = nixpkgs.lib.genAttrs systems (system: let
+      r = rustFor system;
+      inherit (r) pkgs craneLib;
+      inherit (pkgs) lib;
+      files = lib.fileset;
+      sources = paths: files.toSource {
+        root = ./.;
+        fileset = files.unions paths;
+      };
+      rustFiles = [
+        ./Cargo.toml ./Cargo.lock ./rust-toolchain.toml
+        ./src ./tests ./examples ./python/Cargo.toml ./python/src
+      ];
+      common = r.native // {
+        src = sources rustFiles;
+        pname = "straum-checks";
+        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+        strictDeps = true;
+        nativeBuildInputs = r.native.nativeBuildInputs ++ [ pkgs.python3 ];
+        CARGO_PROFILE = "dev";
+        CARGO_PROFILE_DEV_DEBUG = "0";
+        CARGO_INCREMENTAL = "0";
+        RAYON_NUM_THREADS = "1";
+        OMP_NUM_THREADS = "1";
+        OPENBLAS_NUM_THREADS = "1";
+      };
+      withDependencies = common // {
+        cargoArtifacts = craneLib.buildDepsOnly (common // {
+          src = craneLib.cleanCargoSource ./.;
+          cargoExtraArgs = "--locked --workspace";
+        });
+      };
+      # The tools of python/uv.lock, so that they have the versions of `uv sync`.
+      # The musllinux wheels are static and run without a system loader.
+      pythonTools = let
+        arch = pkgs.stdenv.hostPlatform.parsed.cpu.name;
+        fits = wheel: builtins.match (
+          if pkgs.stdenv.hostPlatform.isDarwin
+          then ".*-(none-any|macosx_[0-9_]*${if arch == "aarch64" then "arm64" else arch})[.]whl"
+          else ".*-(none-any|.*musllinux_[0-9_]*${arch})[.]whl"
+        ) wheel.url != null;
+        lock = builtins.fromTOML (builtins.readFile ./python/uv.lock);
+        wheels = lib.concatMap (package: let
+          fitting = builtins.filter fits (package.wheels or [ ]);
+        in lib.optional (fitting != [ ])
+          (pkgs.fetchurl { inherit (builtins.head fitting) url hash; }))
+          lock.package;
+      in pkgs.runCommand "straum-python-tools" { nativeBuildInputs = [ pkgs.unzip ]; } ''
+        mkdir -p $out/bin $out/lib
+        for wheel in ${toString wheels}; do unzip -qo $wheel -d $out/lib; done
+        for tool in $out/lib/*.data/scripts/*; do install -m755 $tool $out/bin; done
+      '';
+    in {
+      format = craneLib.cargoFmt {
+        inherit (common) src pname version;
+        cargoExtraArgs = "--all";
+        doInstallCargoArtifacts = false;
+      };
+      clippy = craneLib.cargoClippy (withDependencies // {
+        doInstallCargoArtifacts = false;
+        cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+      });
+      # The examples reuse the library that the tests have built.
+      rust = craneLib.cargoNextest (withDependencies // {
+        doInstallCargoArtifacts = false;
+        cargoNextestExtraArgs = "-p straum";
+        postCheck = ''
+          cargo run --locked -p straum --example reservoir
+          cargo run --locked -p straum --example schedule -- examples/data/cascade.json 10 > /dev/null
+        '';
+      });
+      python = craneLib.mkCargoDerivation (withDependencies // {
+        pname = "straum-python-checks";
+        src = sources (rustFiles ++ [ ./python ./scripts ]);
+        buildPhaseCargoCommand = ''
+          export PATH=${pythonTools}/bin:$PATH PYTHONPATH=${pythonTools}/lib
+          python3 -m unittest scripts/test_benchmark.py
+          python3 -m unittest discover -s examples/tokke_vinje -p 'test_*.py'
+          cd python
+          maturin build --locked --profile dev --auditwheel skip --out dist
+          python3 -m zipfile -e dist/*.whl dist
+          cp dist/straum/_native* straum/
+          rm -r dist
+          ruff format --check
+          ruff check
+          ty check --python ${pkgs.python3}/bin/python3
+          python3 -m pytest -q -p no:cacheprovider
+          cd ..
+        '';
+        doInstallCargoArtifacts = false;
+        installPhaseCommand = "touch $out";
+      });
+      paper = pkgs.runCommand "straum-paper" { nativeBuildInputs = [ pkgs.typst ]; } ''
+        typst compile --format pdf --ignore-system-fonts ${sources [ ./paper ]}/paper/paper.typ $out
+      '';
+    });
     packages = nixpkgs.lib.genAttrs systems (system: let
       r = rustFor system;
       package = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package;

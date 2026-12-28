@@ -1,0 +1,28 @@
+name: Checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v32.0.0
+      # Holds the Rust toolchain, the compiled dependencies and the checks that
+      # have passed before, so that unchanged ones are not repeated.
+      # Without the secret the cache is read-only.
+      - uses: cachix/cachix-action@v18
+        with:
+          name: monochromatti
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      # One check at a time, since the tests time their searches.
+      - name: Flake checks
+        run: nix flake check --print-build-logs --keep-going --max-jobs 1

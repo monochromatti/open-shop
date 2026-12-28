@@ -336,10 +336,7 @@ fn mean_power_setpoint_integrates_nonlinear_conversion_on_unequal_steps() {
             point.controls.clone(),
             Some(&point),
             &fine.operating_points,
-            &SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            },
+            &SolveOptions::default(),
             0.,
             Deadline::default(),
         )
@@ -380,15 +377,7 @@ fn refined_dispatch_holds_discharge_and_charges_startup_once() {
     let fine = p
         .on_mesh(&[0., 0.3, 1., 1.2, 1.5, 2.], p.routing.transport_substeps)
         .unwrap();
-    let result = fine
-        .refine(
-            &controls,
-            &SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     for &q in &result.unit_flow[0][2..] {
         assert!((q - 10.).abs() < 1e-5);
@@ -434,15 +423,7 @@ fn fixed_speed_pump_flows_follow_each_hydraulic_step_without_new_controls() {
     let fine = p
         .on_mesh(&[0., 0.1, 0.4, 1.], p.routing.transport_substeps)
         .unwrap();
-    let result = fine
-        .refine(
-            &controls,
-            &SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     let mut storage = 3e6;
     for (t, w) in result.grid.windows(2).enumerate() {
@@ -477,15 +458,7 @@ fn refined_dispatch_restores_feasibility_in_a_small_reservoir_with_delayed_arriv
         .unwrap();
     let initial = fine.reconstruct(&controls).unwrap();
     assert!(!initial.validation.feasible);
-    let result = fine
-        .refine(
-            &controls,
-            &SolveOptions {
-                time_limit: 4.,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     assert!(
         result.storage[1]
@@ -590,15 +563,7 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
         );
     }
     assert!(previous_error < 0.2);
-    let optimized = p
-        .refine(
-            &controls,
-            &SolveOptions {
-                time_limit: 2.,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let optimized = p.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(optimized.validation.feasible, "{:?}", optimized.validation);
     assert!(optimized.time_error.as_ref().unwrap().converged());
     assert!(
@@ -617,15 +582,7 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
     case.grid[1] = 1.;
     let p = PreparedProblem::new(&case).unwrap();
     assert!(!p.reconstruct(&controls).unwrap().validation.feasible);
-    let result = p
-        .refine(
-            &controls,
-            &SolveOptions {
-                time_limit: 3.,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let result = p.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     assert!(result.time_error.as_ref().unwrap().converged());
     let exact = 500. * (-3.6f64).exp();

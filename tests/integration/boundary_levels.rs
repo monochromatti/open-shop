@@ -134,7 +134,7 @@ fn the_plan_runs_at_low_tide_and_the_bound_holds() {
     let mut case = station();
     // Enough water for two hours at full discharge.
     case.system.reservoirs[0].storage.min = 3e6 - 2. * 20. * 3600.;
-    let options = within(20.);
+    let options = SolveOptions::default();
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(&options, 0.02)

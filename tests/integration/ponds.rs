@@ -97,7 +97,7 @@ fn moving_storage_knot_constraints_limit_actual_peak_generation() {
     }
     assert!(!physical.validation.feasible);
     controls.unit_flow[0][0] = 3.;
-    let result = p.refine(&controls, &within(3.)).unwrap();
+    let result = p.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     let q = result.controls().unwrap().unit_flow[0][0];
     // At the moving crossing, t=400/Q seconds and Q*H=28Q+72.
@@ -170,7 +170,7 @@ fn dispatch_reaches_the_same_income_from_flows_that_a_pond_cannot_hold() {
             river_withdrawal: vec![vec![0.; hours as usize]],
             ..Default::default()
         };
-        let options = within(20.);
+        let options = SolveOptions::default();
         let result = problem.refine(&controls, &options).unwrap();
         assert!(result.validation.feasible, "{:?}", result.validation);
         result.objective
@@ -251,7 +251,7 @@ fn delayed_arrival_forces_generation_only_when_the_forebay_is_too_small() {
             forebay.initial_storage = 0.;
             forebay.storage.max = capacity;
             let mut problem = SchedulingProblem::new(&case).unwrap();
-            let options = within(3.);
+            let options = SolveOptions::default();
             let gap = 1e-5;
             let result = problem.solve_with_gap(&options, gap).unwrap().reached(gap);
             let exact: f64 = -100. * 0.00981 * 0.9 * (40. * upstream + 30. * downstream);

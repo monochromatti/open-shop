@@ -265,7 +265,7 @@ fn power_held_at_every_moment_is_not_replaced_by_its_mean() {
     set_limits(&mut c, vec![power()]);
     assert!((solve(&c).unit_power[0][0] - 10.).abs() < 1e-6);
     set_limits(&mut c, vec![power().always()]);
-    let options = within(3.);
+    let options = SolveOptions::default();
     let held = SchedulingProblem::new(&c)
         .unwrap()
         .solve(&options)

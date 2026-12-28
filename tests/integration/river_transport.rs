@@ -226,7 +226,7 @@ fn pointwise_arrival_checks_a_trough_between_wave_knots() {
 fn exact_transport_bounded_search_verifies_on_its_own_representation() {
     let (case, _) = unaveraged_step(1400.);
     let mut session = SchedulingProblem::new(&case).unwrap();
-    let options = within(3.);
+    let options = SolveOptions::default();
     let report = session.solve_with_gap(&options, 1e-5).unwrap();
     let Some(result) = report.verified else {
         panic!("no verified plan: {:?}", report.events);
@@ -310,7 +310,7 @@ fn a_unit_without_enough_water_stays_off() {
     if let StorageCurve::Polynomial { slope, .. } = &mut forebay.level {
         *slope = 0.00125;
     }
-    let options = within(3.);
+    let options = SolveOptions::default();
     let mut session = SchedulingProblem::new(&case).unwrap();
     let report = session.solve_with_gap(&options, 0.05).unwrap();
     let Some(result) = report.verified else {
@@ -666,7 +666,7 @@ fn short_arrival_wave_enforces_the_interior_machine_power_limit() {
     case.prices = Series::on_grid(&case.grid, vec![100.]);
     prescribe(&mut case, "Turbine", vec![true]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&within(5.)).unwrap().schedule;
+    let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     replay_finer(&problem, &schedule);
     let q = schedule.controls().unwrap().unit_flow[0][0];
@@ -704,7 +704,7 @@ fn refinement_repairs_a_distributed_peak_hidden_between_endpoints() {
     let initial = problem.reconstruct(&controls).unwrap();
     assert!(initial.storage[1].iter().all(|v| (0. ..=1000.).contains(v)));
     assert!(!initial.validation.feasible);
-    let options = within(3.);
+    let options = SolveOptions::default();
     let result = problem.refine(&controls, &options).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     replay_finer(&problem, &result);
@@ -719,7 +719,7 @@ fn refinement_repairs_a_distributed_peak_hidden_between_endpoints() {
 fn active_storage_limit_on_a_short_wave_can_be_optimized() {
     let (case, _) = limited_pond_wave();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&within(3.)).unwrap().schedule;
+    let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     replay_finer(&problem, &schedule);
     // The peak is at t = 0.26 - q/150, where arrival equals
@@ -811,14 +811,7 @@ fn chained_flow_dependent_distributed_merge_and_fork_conserves_water_and_bounds(
     case.system.rivers = vec![river_a, river_b, combined, left, right, spill];
 
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem
-        .solve(&SolveOptions {
-            // The search does not close its gap, so it uses the whole allowance.
-            time_limit: 3.,
-            ..Default::default()
-        })
-        .unwrap()
-        .schedule;
+    let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     assert!(schedule.validation.water_balance < 1e-6);
     replay_finer(&problem, &schedule);
@@ -872,7 +865,7 @@ fn dispersed_turbine_outfall_respects_a_shared_downstream_capacity() {
         for cells in [1, 8, 32] {
             case.transport_substeps = cells;
             let mut problem = SchedulingProblem::new(&case).unwrap();
-            let options = within(3.);
+            let options = SolveOptions::default();
             let result = problem
                 .solve_with_gap(&options, 1e-5)
                 .unwrap()

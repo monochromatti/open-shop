@@ -69,7 +69,7 @@ fn assert_the_gate_stays_closed(
         },
     }))
     .unwrap();
-    let options = within(2.);
+    let options = SolveOptions::default();
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve_with_gap(&options, 1.5)
