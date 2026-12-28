@@ -51,7 +51,7 @@ fn startup_head_uses_the_actual_starting_surface_instead_of_the_interval_mean() 
         assert!(s.unit_flow[0][0] > 19.99);
         assert!(s.head[0][0] - s.head[1][0] < 120.);
         c.limits[1].min = Some(120.1.into());
-        assert!(!try_solve(&c).unwrap().validation.feasible);
+        assert!(try_solve(&c).is_err());
     }
 }
 #[test]
@@ -135,7 +135,7 @@ fn head_dependent_flow_limits_can_exclude_part_of_a_units_declared_head_range() 
     let s = solve(&c);
     assert!((s.unit_flow[0][0] - 20.).abs() < 1e-4);
     c.system.reservoirs[0].level = flat(100.);
-    assert!(!try_solve(&c).unwrap().validation.feasible);
+    assert!(try_solve(&c).is_err());
 }
 #[test]
 fn efficiency_bounds_exclude_nonphysical_extrapolated_points_without_rejecting_the_table() {

@@ -131,8 +131,7 @@ fn historical_output_can_exceed_new_limits_but_transition_must_obey_ramps() {
         .unwrap();
     assert!((initial_power - 8.).abs() < 1e-5);
     case.limits[0] = power(-6.);
-    let result = try_solve(&case).unwrap();
-    assert!(!result.validation.feasible);
+    assert!(try_solve(&case).is_err());
 }
 
 #[test]

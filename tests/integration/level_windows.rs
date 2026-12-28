@@ -93,7 +93,7 @@ fn identical_endpoint_levels_cannot_hide_an_interior_river_pulse() {
     let s = solve(&c);
     assert!((s.storage[0][0] - s.storage[0][1]).abs() < 1e-4);
     c.limits[1] = range(0., 1., 6.);
-    assert!(!try_solve(&c).unwrap().validation.feasible);
+    assert!(try_solve(&c).is_err());
 }
 #[test]
 fn level_windows_require_complete_history_and_represented_endpoints() {

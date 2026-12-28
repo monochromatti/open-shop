@@ -83,7 +83,7 @@ fn a_directed_outfall_cannot_create_reverse_river_release() {
         problem.solve(&with_gap(0.05)),
         Err(Error::Infeasible(_))
     ));
-    assert!(!try_solve(&c).unwrap().validation.feasible);
+    assert!(try_solve(&c).is_err());
     c.system.tunnels[0].gate = Some(Gate::fixed(0.));
     let s = solve(&c);
     assert!(s.tunnel_flow[0].iter().all(|q| q.abs() < 1e-8));

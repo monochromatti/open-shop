@@ -278,8 +278,7 @@ fn endpoint_balance_cannot_hide_overflow_between_control_times() {
     free_units(&mut case);
     prescribe(&mut case, "Unit", vec![false]);
     prescribe(&mut case, "Lower", vec![true]);
-    let result = try_solve(&case).unwrap();
     // Half an hour of 20 m³/s followed by zero cannot be buffered in 1000 m³
     // with a single constant downstream flow, although endpoint balance can.
-    assert!(!result.validation.feasible);
+    assert!(try_solve(&case).is_err());
 }
