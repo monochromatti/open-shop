@@ -332,11 +332,14 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
     pump.electrical_efficiency = 0.95.into();
     pump.pump_characteristic = Some(characteristic.clone());
 
-    for transport in [
-        RiverTransport::Fixed { delay: 0.5 },
-        RiverTransport::Distributed {
-            curves: vec![DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
-        },
+    for (transport, prescribe_plan) in [
+        (RiverTransport::Fixed { delay: 0.5 }, false),
+        (
+            RiverTransport::Distributed {
+                curves: vec![DelayCurve::new(0., vec![0., 1.], vec![1.]).unwrap()],
+            },
+            true,
+        ),
     ] {
         let mut reach = River {
             transport,
@@ -345,7 +348,7 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
         reach.history = History::steps(vec![-1., 0.], vec![1.0]);
 
         let grid = vec![0., 1., 2.];
-        let case = ScheduleCase::new(
+        let mut case = ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![upper.clone(), forebay.clone()],
                 boundaries: vec![Boundary {
@@ -360,18 +363,26 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
             grid,
             vec![-80., 120.],
         );
+        if prescribe_plan {
+            prescribe(&mut case, "Turbine", vec![true, true]);
+            prescribe(&mut case, "Pump", vec![true, false]);
+        }
 
         let mut problem = SchedulingProblem::new(&case).unwrap();
-        // Over a 10 m forebay head swing the linear pump relaxation has ~4.7% gap.
-        let gap = 0.06;
-        let solved = problem
-            .solve(&SolveOptions {
-                max_relative_gap: Some(gap),
-                ..SolveOptions::default()
-            })
-            .unwrap()
-            .reached(gap);
-        let schedule = &solved.schedule;
+        let schedule = if prescribe_plan {
+            solve(&case)
+        } else {
+            // Over a 10 m forebay head swing the linear pump relaxation has ~4.7% gap.
+            let gap = 0.06;
+            problem
+                .solve(&SolveOptions {
+                    max_relative_gap: Some(gap),
+                    ..SolveOptions::default()
+                })
+                .unwrap()
+                .reached(gap)
+                .schedule
+        };
         assert!(schedule.validation.feasible, "{:?}", schedule.validation);
         // Pumping in hour 0 both earns at the negative price and prevents
         // historical river arrivals from overflowing the 3,000 m³ forebay.
@@ -400,7 +411,7 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
             }
         }
         assert!(active_cells > 0);
-        let fine = replay_finer(&problem, schedule);
+        let fine = replay_finer(&problem, &schedule);
         assert!(
             (fine.objective - schedule.objective).abs() <= 1e-3 * schedule.objective.abs().max(1.),
             "coarse={} fine={}",
