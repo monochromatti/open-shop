@@ -8,7 +8,7 @@ version = "0.9.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
-repository = "https://github.com/monochromatti/open-shop"
+repository = "https://github.com/monochromatti/straum"
 readme = "README.md"
 include = ["/src/**", "/tests/**", "/examples/*.rs", "/examples/data/**", "/README.md", "/LICENSE"]
 
