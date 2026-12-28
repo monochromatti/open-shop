@@ -29,11 +29,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map_or_else(|| "none".into(), |t| format!("{:.3}s", t.as_secs_f64()));
     let timing = format!("first_verified={first} elapsed={elapsed:.3}s");
     let Some(result) = report.verified else {
-        let upper = report.upper_bound;
-        println!("objective=none upper={upper:.2} gap=none {timing}");
+        let upper = report
+            .upper_bound
+            .map_or_else(|| "none".into(), |u| format!("{u:.2}"));
+        println!("objective=none upper={upper} gap=none {timing}");
         return Err("no verified schedule".into());
     };
-    let bound = result.bound;
+    let Some(bound) = result.bound else {
+        println!(
+            "objective={:.2} on_case_steps=none upper=none gap=none {timing}",
+            result.schedule.objective
+        );
+        return Err("no finite upper bound".into());
+    };
     println!(
         "objective={:.2} on_case_steps={:.2} upper={:.2} gap={:.3}% {timing}",
         bound.feasible_value,

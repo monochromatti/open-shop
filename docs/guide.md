@@ -108,21 +108,27 @@ To require a gap before saving a plan:
 let options = straum::SolveOptions { time_limit: 30., ..Default::default() };
 let report = problem.solve_with_gap(&options, 0.05)?;
 match report.verified {
-    Some(result) if result.bound.relative_gap <= 0.05 => save(result.schedule),
-    Some(result) => println!("gap {} too wide", result.bound.relative_gap),
-    None => println!("no verified schedule below {}", report.upper_bound),
+    Some(result) if result.bound.as_ref().is_some_and(|b| b.relative_gap <= 0.05) => {
+        save(result.schedule)
+    }
+    Some(result) => match result.bound {
+        Some(bound) => println!("gap {} too wide", bound.relative_gap),
+        None => println!("verified schedule, no finite bound in time"),
+    },
+    None => println!("no verified schedule below {:?}", report.upper_bound),
 }
 ```
 
 The gap is `(upper_bound - feasible_value) / max(1, abs(feasible_value))`,
 checked after reconstruction and finer replay. The report holds the best
-verified schedule with its bound even when the gap exceeds the target, and the
-search tightens the bound in the time that is left, but only a schedule within
-the target becomes the saved plan. `verified` is absent if no schedule passed,
-which does not prove infeasibility. Invalid inputs, failed solver calls and the
-absence of any finite bound are errors. All stages share one cooperative
-allowance: model translation and native solver calls may finish after it.
-`first_verified` includes rechecking a saved plan.
+verified schedule even when its gap exceeds the target or time runs out before
+the first finite bound, and the search tightens a finite bound in the time that
+is left, but only a schedule whose finite bound meets the target becomes the
+saved plan. `verified` is absent if no schedule passed, which does not prove
+infeasibility. Invalid inputs, infeasibility, solver failures and a time limit
+before any verified schedule or finite bound are errors. All stages share one
+cooperative allowance: model translation and native solver calls may finish
+after it. `first_verified` includes rechecking a saved plan.
 
 The bound covers all permitted commitments, whichever plans were tried, but
 only on the time steps of the case, not finer steps or continuous time. A

@@ -74,14 +74,15 @@ impl<'a> SchedulingProblem<'a> {
     /// Run the search of `solve` until a case-wide numerical upper bound is
     /// within `max_relative_gap` of a verified schedule, then tighten the
     /// bound in the time that is left. The report holds the best verified
-    /// schedule with its bound even when the gap exceeds the target, but only
-    /// a schedule within the target is saved.
+    /// schedule even when its gap exceeds the target or time runs out before
+    /// the first finite bound, but only a schedule whose finite bound meets
+    /// the target is saved.
     ///
     /// The bound holds for the time steps of the case, and the gap compares it
     /// with the schedule's controls on the same steps. The schedule itself can
     /// need finer ones. See [`ObjectiveBound::value_on_case_steps`]. All steps
-    /// share the cooperative time limit in `options`. Invalid input and solver
-    /// failures, including the absence of any finite bound, are errors.
+    /// share the cooperative time limit in `options`. Invalid input,
+    /// infeasibility and solver failures before a verified schedule are errors.
     pub fn solve_with_gap(
         &mut self,
         options: &SolveOptions,
@@ -96,7 +97,8 @@ impl<'a> SchedulingProblem<'a> {
             .problem
             .solve_bounded_case(self.start(), options, max_relative_gap)?;
         if let Some(result) = &report.verified
-            && result.bound.relative_gap <= max_relative_gap
+            && let Some(bound) = &result.bound
+            && bound.relative_gap <= max_relative_gap
         {
             self.remember(&result.schedule, &options.time_accuracy)?;
         }

@@ -26,9 +26,9 @@ class TimeLimitError(NoSolutionError):
 
 
 class GapNotReachedError(NoSolutionError):
-    """A verified schedule exists, but its bound is looser than requested."""
+    """A verified schedule exists, but its bound is looser than requested or missing."""
 
-    def __init__(self, message: str, gap: float, upper_bound: float) -> None:
+    def __init__(self, message: str, gap: float | None, upper_bound: float | None) -> None:
         super().__init__(message)
         self.gap = gap
         self.upper_bound = upper_bound

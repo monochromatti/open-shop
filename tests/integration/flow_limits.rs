@@ -432,7 +432,12 @@ fn best(c: &ScheduleCase) -> f64 {
     let report = problem
         .solve_with_gap(&SolveOptions::default(), 1e-3)
         .unwrap();
-    report.verified.expect("a verified plan").bound.upper_bound
+    report
+        .verified
+        .expect("a verified plan")
+        .bound
+        .expect("a finite bound")
+        .upper_bound
 }
 
 #[test]
