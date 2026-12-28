@@ -11,9 +11,9 @@
 //! Σ_{D₁} x − Σ_{D₀} x ≤ |D₁| − 1
 //! ```
 //!
-//! This row is learned. It excludes no plan of the program, and prevents the
-//! same contradiction from here on. Then the decisions are withdrawn back to
-//! where the new row settles one of them the other way. This is conflict
+//! This clause is learned. It excludes no plan of the program, and prevents
+//! the same contradiction from here on. Then the decisions are withdrawn back
+//! to where the new clause settles one of them the other way. This is conflict
 //! analysis as in Achterberg, "Conflict analysis in mixed integer
 //! programming" (2007). There are finitely many such sets, so the search ends
 //! with a plan or with the proof that the program has none.
@@ -26,13 +26,34 @@ use crate::deadline::Deadline;
 use oximo::prelude::VarId;
 use std::{cmp::Reverse, collections::BTreeSet};
 
+/// Why a range changed.
+#[derive(Clone, Copy)]
+enum Reason {
+    Decision,
+    Row(usize),
+    Clause(usize),
+}
+
 /// One change of a range since the start.
 struct Step {
     change: Change,
+    reason: Reason,
     /// Number of decisions taken so far.
     level: usize,
     /// The step before it that changed the same column.
     previous: Option<usize>,
+}
+
+/// A learned contradiction over binary columns: not all `(column, forbidden)`
+/// values may hold at once. The first two literals are watched.
+struct Clause {
+    literals: Vec<(usize, bool)>,
+}
+
+/// What contradicted the current ranges.
+enum Conflict {
+    Row(Row),
+    Clause(usize),
 }
 
 /// What the program says once every state is decided.
@@ -44,6 +65,18 @@ pub(super) enum Outcome {
     Restart(Vec<f64>),
 }
 
+fn watch_key(column: usize, value: bool) -> usize {
+    2 * column + usize::from(value)
+}
+
+fn lit_falsified(lb: &[f64], ub: &[f64], (col, forbidden): (usize, bool)) -> bool {
+    lb[col] == ub[col] && (lb[col] > 0.5) == forbidden
+}
+
+fn lit_satisfied(lb: &[f64], ub: &[f64], (col, forbidden): (usize, bool)) -> bool {
+    lb[col] == ub[col] && (lb[col] > 0.5) != forbidden
+}
+
 /// Decide the states that `next` returns until none is left, then `solve`.
 pub(super) struct Decisions {
     program: Program,
@@ -51,21 +84,29 @@ pub(super) struct Decisions {
     /// Last step of each column.
     last: Vec<Option<usize>>,
     level: usize,
-    /// For each column, the number of the last learned row that contains it.
+    /// For each column, the number of the last learned clause that contains it.
     blamed: Vec<usize>,
     learned: usize,
     work: Propagation,
+    clauses: Vec<Clause>,
+    /// Learned clauses watching `(column, value)`.
+    watches: Vec<Vec<usize>>,
+    seed_rows: Vec<usize>,
 }
 
 impl Decisions {
     pub fn new(program: Program) -> Self {
+        let ncols = program.lb.len();
         Self {
             steps: vec![],
-            last: vec![None; program.lb.len()],
+            last: vec![None; ncols],
             level: 0,
-            blamed: vec![0; program.lb.len()],
+            blamed: vec![0; ncols],
             learned: 0,
             work: Propagation::new(program.rows.list.len()),
+            clauses: vec![],
+            watches: vec![vec![]; 2 * ncols],
+            seed_rows: vec![],
             program,
         }
     }
@@ -108,15 +149,19 @@ impl Decisions {
         let before = (self.program.lb[column], self.program.ub[column]);
         let after = (value, value);
         (self.program.lb[column], self.program.ub[column]) = after;
-        self.record(Change {
-            column,
-            before,
-            after,
-            row: None,
-        });
-        match self.follow(self.program.rows.of_column[column].clone()) {
+        let scan_from = self.steps.len();
+        self.record(
+            Change {
+                column,
+                before,
+                after,
+                row: None,
+            },
+            Reason::Decision,
+        );
+        match self.propagate(&[], scan_from) {
             Ok(()) => true,
-            Err(row) => self.learn(&row),
+            Err(conflict) => self.learn(conflict),
         }
     }
 
@@ -126,16 +171,20 @@ impl Decisions {
     fn reject(&mut self, contradiction: Option<Row>) -> bool {
         let row = contradiction.map_or_else(
             || {
-                let decided = self.steps.iter().map(|s| &s.change);
-                excluded(decided.filter(|c| c.row.is_none()))
+                let decided = self
+                    .steps
+                    .iter()
+                    .filter(|s| s.level > 0 && matches!(s.reason, Reason::Decision))
+                    .map(|s| &s.change);
+                excluded(decided)
             },
             |row| self.essential(&row),
         );
-        // The learned row excludes these decisions. The row it follows from is
+        // The learned clause excludes these decisions. The row it follows from is
         // stricter, because it also limits flows and storage.
-        let possible = self.learn(&row);
+        let possible = self.learn(Conflict::Row(row.clone()));
         self.withdraw(0);
-        possible && self.add(row).is_ok()
+        possible && self.add_row(row).is_ok()
     }
 
     /// The terms of a violated row that its violation needs. With `min` over
@@ -184,47 +233,174 @@ impl Decisions {
         range
     }
 
-    /// Learn rows and withdraw decisions until the ranges are consistent.
-    fn learn(&mut self, contradiction: &Row) -> bool {
-        let mut contradiction = contradiction.clone();
-        while let Some((row, level)) = self.explain(&contradiction) {
+    /// Learn clauses and withdraw decisions until the ranges are consistent.
+    fn learn(&mut self, mut conflict: Conflict) -> bool {
+        while let Some((literals, level)) = self.explain(&conflict) {
             self.withdraw(level);
             self.learned += 1;
-            for &(j, _) in &row.terms {
+            for &(j, _) in &literals {
                 self.blamed[j] = self.learned;
             }
-            match self.add(row) {
+            match self.add_clause(literals) {
                 Ok(()) => return true,
-                Err(row) => contradiction = row,
+                Err(next) => conflict = next,
             }
         }
         false
     }
 
-    /// Add a row and shrink the ranges to what it leaves.
-    fn add(&mut self, row: Row) -> Result<(), Row> {
+    /// Add a linear row to the program and shrink the ranges to what it leaves.
+    fn add_row(&mut self, row: Row) -> Result<(), Conflict> {
         let i = self.program.rows.push(row);
         self.work.grow(i + 1);
-        self.follow(vec![i])
+        let scan_from = self.steps.len();
+        self.propagate(&[i], scan_from)
     }
 
-    /// Shrink the ranges, starting from some rows. The error is a row without
-    /// a point within the ranges.
-    fn follow(&mut self, rows: Vec<usize>) -> Result<(), Row> {
-        let Program {
-            rows: all, lb, ub, ..
-        } = &mut self.program;
-        let result = all.propagate(rows, lb, ub, &mut self.work);
-        for change in std::mem::take(&mut self.work.changes) {
-            self.record(change);
+    /// Add a learned clause (with `literals[0]` asserting at the current level)
+    /// and propagate the forced value.
+    fn add_clause(&mut self, literals: Vec<(usize, bool)>) -> Result<(), Conflict> {
+        let (col, forbidden) = literals[0];
+        debug_assert!(
+            self.program.lb[col] != self.program.ub[col],
+            "asserting literal must be unfixed after backtracking"
+        );
+        debug_assert!(
+            literals[1..]
+                .iter()
+                .all(|&lit| lit_falsified(&self.program.lb, &self.program.ub, lit)),
+            "all non-asserting literals must be falsified at the backtrack level"
+        );
+        let forced = if forbidden { 0. } else { 1. };
+        let reason = if literals.len() == 1 {
+            // Level-0 unit clause: fixed permanently, no watch needed.
+            Reason::Decision
+        } else {
+            let ci = self.clauses.len();
+            self.watches[watch_key(literals[0].0, literals[0].1)].push(ci);
+            self.watches[watch_key(literals[1].0, literals[1].1)].push(ci);
+            self.clauses.push(Clause { literals });
+            Reason::Clause(ci)
+        };
+        let before = (self.program.lb[col], self.program.ub[col]);
+        let after = (forced, forced);
+        (self.program.lb[col], self.program.ub[col]) = after;
+        let scan_from = self.steps.len();
+        self.record(
+            Change {
+                column: col,
+                before,
+                after,
+                row: None,
+            },
+            reason,
+        );
+        self.propagate(&[], scan_from)
+    }
+
+    /// Propagate watched clauses and linear rows to a fixed point.
+    fn propagate(&mut self, initial_rows: &[usize], scan_from: usize) -> Result<(), Conflict> {
+        let mut next_clause_step = scan_from;
+        let mut next_row_step = scan_from;
+        self.seed_rows.clear();
+        self.seed_rows.extend_from_slice(initial_rows);
+        loop {
+            if next_clause_step < self.steps.len() {
+                self.propagate_clauses(next_clause_step)
+                    .map_err(Conflict::Clause)?;
+                next_clause_step = self.steps.len();
+            }
+            for s in next_row_step..self.steps.len() {
+                if !matches!(self.steps[s].reason, Reason::Row(_)) {
+                    let col = self.steps[s].change.column;
+                    self.seed_rows
+                        .extend_from_slice(&self.program.rows.of_column[col]);
+                }
+            }
+            if self.seed_rows.is_empty() {
+                return Ok(());
+            }
+            let Program {
+                rows: all, lb, ub, ..
+            } = &mut self.program;
+            let result = all.propagate(self.seed_rows.drain(..), lb, ub, &mut self.work);
+            let changes = std::mem::take(&mut self.work.changes);
+            for &change in &changes {
+                let row = change.row.expect("propagated change comes from a row");
+                self.record(change, Reason::Row(row));
+            }
+            self.work.changes = changes;
+            self.work.changes.clear();
+            if let Err(i) = result {
+                return Err(Conflict::Row(self.program.rows.list[i].clone()));
+            }
+            next_row_step = self.steps.len();
+            if next_clause_step == self.steps.len() {
+                return Ok(());
+            }
         }
-        result.map_err(|i| self.program.rows.list[i].clone())
     }
 
-    fn record(&mut self, change: Change) {
+    /// Two-watched-literal propagation for binary columns fixed from `from_step` onward.
+    fn propagate_clauses(&mut self, from_step: usize) -> Result<(), usize> {
+        let mut s = from_step;
+        while s < self.steps.len() {
+            let col = self.steps[s].change.column;
+            s += 1;
+            if !self.program.rows.whole[col] || self.program.lb[col] != self.program.ub[col] {
+                continue;
+            }
+            let val = self.program.lb[col] > 0.5;
+            let key = watch_key(col, val);
+            let mut i = 0;
+            while i < self.watches[key].len() {
+                let ci = self.watches[key][i];
+                let clause = &mut self.clauses[ci];
+                if clause.literals[0] == (col, val) {
+                    clause.literals.swap(0, 1);
+                }
+                let other = clause.literals[0];
+                if lit_satisfied(&self.program.lb, &self.program.ub, other) {
+                    i += 1;
+                    continue;
+                }
+                if let Some(k) = (2..clause.literals.len()).find(|&k| {
+                    !lit_falsified(&self.program.lb, &self.program.ub, clause.literals[k])
+                }) {
+                    clause.literals.swap(1, k);
+                    let new_lit = clause.literals[1];
+                    self.watches[key].swap_remove(i);
+                    self.watches[watch_key(new_lit.0, new_lit.1)].push(ci);
+                    continue;
+                }
+                i += 1;
+                if lit_falsified(&self.program.lb, &self.program.ub, other) {
+                    return Err(ci);
+                }
+                let (ucol, forbidden) = other;
+                let forced = if forbidden { 0. } else { 1. };
+                let before = (self.program.lb[ucol], self.program.ub[ucol]);
+                let after = (forced, forced);
+                (self.program.lb[ucol], self.program.ub[ucol]) = after;
+                self.record(
+                    Change {
+                        column: ucol,
+                        before,
+                        after,
+                        row: None,
+                    },
+                    Reason::Clause(ci),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, change: Change, reason: Reason) {
         let previous = self.last[change.column].replace(self.steps.len());
         self.steps.push(Step {
             change,
+            reason,
             level: self.level,
             previous,
         });
@@ -240,63 +416,105 @@ impl Decisions {
         self.level = level;
     }
 
-    /// The decisions that together violate `row`, as a new row, and the level
-    /// at which that row settles the last of them. `None` if the row is
-    /// violated without any decision.
-    fn explain(&self, row: &Row) -> Option<(Row, usize)> {
-        let (least, most) = row.range(&self.program.lb, &self.program.ub);
+    /// The decisions that together cause `conflict`, as a clause with the
+    /// asserting literal first and a second-highest-level literal second, and
+    /// the level at which that clause settles the asserting literal. `None` if
+    /// the conflict holds without any decision.
+    fn explain(&self, conflict: &Conflict) -> Option<(Vec<(usize, bool)>, usize)> {
         let mut open = BTreeSet::new();
-        if least > row.upper {
-            // Half the excess keeps the explanation clear of rounding.
-            let spare = 0.5 * (least - row.upper);
-            self.causes(&row.terms, 1., self.steps.len(), spare, &mut open);
-        } else {
-            let spare = 0.5 * (row.lower - most).max(0.);
-            self.causes(&row.terms, -1., self.steps.len(), spare, &mut open);
+        match conflict {
+            Conflict::Row(row) => {
+                let (least, most) = row.range(&self.program.lb, &self.program.ub);
+                if least > row.upper {
+                    // Half the excess keeps the explanation clear of rounding.
+                    let spare = 0.5 * (least - row.upper);
+                    self.causes(&row.terms, None, 1., self.steps.len(), spare, &mut open);
+                } else {
+                    let spare = 0.5 * (row.lower - most).max(0.);
+                    self.causes(&row.terms, None, -1., self.steps.len(), spare, &mut open);
+                }
+            }
+            Conflict::Clause(ci) => {
+                for &(j, _) in &self.clauses[*ci].literals {
+                    if let Some(k) = self.last[j] {
+                        open.insert(k);
+                    }
+                }
+            }
         }
-        let level = open.iter().map(|&k| self.steps[k].level).max()?;
         let mut kept = vec![];
         while let Some(k) = open.pop_last() {
             let Step {
-                change, level: l, ..
+                change,
+                reason,
+                level: l,
+                ..
             } = &self.steps[k];
             if *l == 0 {
                 continue;
             }
+            // `open.pop_last()` visits steps in non-increasing decision level.
+            // Keep resolving until a single binary step remains at the highest
+            // surviving level (`kept[0]`), so backtracking to `settled` leaves
+            // only that literal unfixed and immediately asserts it.
             let alone = || {
                 let next = open.last().map(|&next| self.steps[next].level);
-                next.is_none_or(|next| next < level)
+                next.is_none_or(|next| next < *l)
             };
-            // Of the latest level only one state may remain, so that the new
-            // row settles it once that level is withdrawn.
-            let Some(reason) = change
-                .row
-                .filter(|_| !self.program.rows.whole[change.column] || *l == level && !alone())
-            else {
-                kept.push(k);
-                continue;
-            };
-            let terms = &self.program.rows.list[reason].terms;
-            let (_, a) = terms
-                .iter()
-                .find(|t| t.0 == change.column)
-                .expect("a reason contains the column it changed");
-            let raised = change.after.0 > change.before.0;
-            // A lower limit of `a x`, a > 0, follows from the greatest values
-            // of the other terms.
-            let sign = if (*a > 0.) == raised { -1. } else { 1. };
-            let others: Vec<_> = terms
-                .iter()
-                .copied()
-                .filter(|t| t.0 != change.column)
-                .collect();
-            self.causes(&others, sign, k, 0., &mut open);
+            let resolve = !self.program.rows.whole[change.column] || kept.is_empty() && !alone();
+            match (*reason, resolve) {
+                (Reason::Row(row_idx), true) => {
+                    let terms = &self.program.rows.list[row_idx].terms;
+                    let (_, a) = terms
+                        .iter()
+                        .find(|t| t.0 == change.column)
+                        .expect("a reason contains the column it changed");
+                    let raised = change.after.0 > change.before.0;
+                    // A lower limit of `a x`, a > 0, follows from the greatest values
+                    // of the other terms.
+                    let sign = if (*a > 0.) == raised { -1. } else { 1. };
+                    self.causes(terms, Some(change.column), sign, k, 0., &mut open);
+                }
+                (Reason::Clause(ci), true) => {
+                    for &(j, _) in &self.clauses[ci].literals {
+                        if j == change.column {
+                            continue;
+                        }
+                        let mut at = self.last[j];
+                        while let Some(s) = at {
+                            if s < k {
+                                open.insert(s);
+                                break;
+                            }
+                            at = self.steps[s].previous;
+                        }
+                    }
+                }
+                _ => kept.push(k),
+            }
         }
         let levels = kept.iter().map(|&k| self.steps[k].level);
         let latest = levels.clone().max()?;
         let settled = levels.filter(|&l| l < latest).max().unwrap_or(0);
-        let changes = kept.iter().map(|&k| &self.steps[k].change);
-        Some((excluded(changes), settled))
+        // `kept[0]` is already the unique literal at `latest`; place a
+        // `settled`-level literal at `kept[1]` so 2-watched literals hold
+        // across backtracks.
+        debug_assert_eq!(self.steps[kept[0]].level, latest);
+        if kept.len() >= 2
+            && let Some(pos) = kept[1..]
+                .iter()
+                .position(|&k| self.steps[k].level == settled)
+        {
+            kept.swap(1, pos + 1);
+        }
+        let literals = kept
+            .iter()
+            .map(|&k| {
+                let c = &self.steps[k].change;
+                (c.column, c.after.0 > 0.5)
+            })
+            .collect();
+        Some((literals, settled))
     }
 
     /// Steps before `end` that make the least value of `Σ sign a x` what it
@@ -304,12 +522,16 @@ impl Decisions {
     fn causes(
         &self,
         terms: &[(usize, f64)],
+        skip: Option<usize>,
         sign: f64,
         end: usize,
         mut spare: f64,
         steps: &mut BTreeSet<usize>,
     ) {
         for &(j, a) in terms {
+            if Some(j) == skip {
+                continue;
+            }
             let a = sign * a;
             let mut at = self.last[j];
             while let Some(k) = at {
@@ -392,6 +614,16 @@ mod tests {
                     let value: f64 = row.terms.iter().map(|&(j, a)| a * plan[j]).sum();
                     assert!(value <= row.upper + 1e-9 && value >= row.lower - 1e-9);
                 }
+                for clause in &decisions.clauses {
+                    assert!(
+                        clause
+                            .literals
+                            .iter()
+                            .any(|&(j, forbidden)| (plan[j] > 0.5) != forbidden),
+                        "{:?}",
+                        clause.literals
+                    );
+                }
             }
         }
     }
@@ -426,6 +658,16 @@ mod tests {
                 row.terms
             );
         }
+        for clause in &decisions.clauses {
+            assert!(
+                clause
+                    .literals
+                    .iter()
+                    .any(|&(j, forbidden)| (plan[j] > 0.5) != forbidden),
+                "{:?}",
+                clause.literals
+            );
+        }
     }
 
     /// Fractions satisfy these rows, whole states do not.
@@ -439,5 +681,118 @@ mod tests {
         objective!(model, Max, x[0]);
         let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
         assert!(!decisions.decide(VarId(0), 1.));
+    }
+
+    /// A continuous change at level 2 whose causes all lie at level 1 must
+    /// still resolve down to a single literal at level 1 before backtracking.
+    #[test]
+    fn conflict_resolving_below_current_level_produces_valid_asserting_clause() {
+        let model = Model::new("lower-level conflict");
+        variable!(model, a, Bin);
+        variable!(model, b, Bin);
+        variable!(model, c, Bin);
+        variable!(model, 0. <= y <= 10.);
+        // At level 1: a=1 forces b=1 via row 0.
+        constraint!(model, a - b <= 0.);
+        // Row 1 links a, b, y: y >= 4*a + 4*b (so y >= 8 when a=b=1).
+        constraint!(model, y - 4. * a - 4. * b >= 0.);
+        // Row 2 forbids y >= 8 when c = 1, or even unconditionally if tight.
+        constraint!(model, y <= 7.);
+        objective!(model, Max, a + b + c);
+        let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
+        // Simulate level 1 (a=1, b=1 propagated) and level 2 (c=1, with a
+        // continuous step at level 2 whose causes are at level 1).
+        decisions.level = 1;
+        let fix = |d: &mut Decisions, col: usize, val: f64, reason: Reason| {
+            let before = (d.program.lb[col], d.program.ub[col]);
+            (d.program.lb[col], d.program.ub[col]) = (val, val);
+            d.record(
+                Change {
+                    column: col,
+                    before,
+                    after: (val, val),
+                    row: None,
+                },
+                reason,
+            );
+        };
+        fix(&mut decisions, 0, 1., Reason::Decision);
+        fix(&mut decisions, 1, 1., Reason::Row(0));
+        decisions.level = 2;
+        fix(&mut decisions, 2, 1., Reason::Decision);
+        let before_y = (decisions.program.lb[3], decisions.program.ub[3]);
+        decisions.program.lb[3] = 8.;
+        decisions.record(
+            Change {
+                column: 3,
+                before: before_y,
+                after: (8., 10.),
+                row: Some(1),
+            },
+            Reason::Row(1),
+        );
+        // Row 2 (y <= 7) is violated by the level-2 continuous step on y, whose
+        // causes are both at level 1 (a and b). `explain` must resolve b into a
+        // so only one literal at level 1 remains (`[(a, true)]`, settled = 0).
+        let (literals, settled) = decisions
+            .explain(&Conflict::Row(decisions.program.rows.list[2].clone()))
+            .unwrap();
+        assert_eq!(literals, vec![(0, true)]);
+        assert_eq!(settled, 0);
+    }
+
+    /// Multi-level backtracking with watched clauses moving across literals and
+    /// triggering clause-based conflicts and resolutions.
+    #[test]
+    fn watched_clauses_keep_every_plan_across_multi_level_backtracks() {
+        let model = Model::new("pigeonhole-like");
+        variable!(model, x[i in 0..6usize], Bin);
+        // Require at least 3 variables on, with overlapping pair/triple limits.
+        constraint!(model, sum!(x[i] for i in 0..6usize) >= 3.);
+        constraint!(model, x[0] + x[1] + x[2] <= 1.);
+        constraint!(model, x[1] + x[2] + x[3] <= 1.);
+        constraint!(model, x[2] + x[3] + x[4] <= 1.);
+        constraint!(model, x[3] + x[4] + x[5] <= 2.);
+        constraint!(model, x[0] + x[5] <= 1.);
+        objective!(model, Max, sum!(x[i] for i in 0..6usize));
+        let feasible = |x: [f64; 6]| {
+            x.iter().sum::<f64>() >= 3.
+                && x[0] + x[1] + x[2] <= 1.
+                && x[1] + x[2] + x[3] <= 1.
+                && x[2] + x[3] + x[4] <= 1.
+                && x[3] + x[4] + x[5] <= 2.
+                && x[0] + x[5] <= 1.
+        };
+        let plans: Vec<[f64; 6]> = (0..64_u32)
+            .map(|n| std::array::from_fn(|i| f64::from(n >> i & 1)))
+            .filter(|&x| feasible(x))
+            .collect();
+        assert!(!plans.is_empty());
+        let ids: Vec<_> = (0..6).map(|i| VarId(i as u32)).collect();
+        let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
+        for wanted in [0b111_111_u32, 0b101_010, 0b010_101, 0b110_011, 0b000_111] {
+            decisions.withdraw(0);
+            let states: Vec<_> = ids
+                .iter()
+                .map(|&v| (v, f64::from(wanted >> v.index() & 1)))
+                .collect();
+            while let Some((state, value)) = decisions.next(&states) {
+                assert!(decisions.decide(state, value));
+            }
+            let found: [f64; 6] = std::array::from_fn(|i| decisions.program.lb[i].round());
+            assert!(plans.contains(&found), "invalid plan {found:?}");
+            for plan in &plans {
+                for clause in &decisions.clauses {
+                    assert!(
+                        clause
+                            .literals
+                            .iter()
+                            .any(|&(j, forbidden)| (plan[j] > 0.5) != forbidden),
+                        "clause {:?} excluded feasible plan {plan:?}",
+                        clause.literals
+                    );
+                }
+            }
+        }
     }
 }

@@ -1,8 +1,9 @@
 """Synthetic watercourses for benchmarks, as native case JSON.
 
 `CASES` maps a name to a function of the horizon in whole hours. All cases use
-the same hourly prices with two daily harmonics (EUR/MWh, mean 60) and constant
-inflows. Volumes are in m³, levels in m, flows in m³/s, delays in hours.
+the same hourly prices with two daily harmonics (EUR/MWh, mean 60). Most cases
+use constant inflows; `mixed-valley` has varying inflows and a flow-dependent
+river delay. Volumes are in m³, levels in m, flows in m³/s, delays in hours.
 
 Water left at the end is worth what it can still produce at the mean price:
 9.81 * head * efficiency / 3600 kWh/m³ for every plant below the reservoir.
@@ -207,6 +208,105 @@ def adjustable_gates(hours):
     )
 
 
+def mixed_valley(hours):
+    """Pressure tunnels, a flow-dependent delayed river, and varying inflows."""
+
+    def inflow_series(base, daily_amp, wave_amp, phase=0.0):
+        values = [
+            round(
+                max(
+                    0.5,
+                    base
+                    + daily_amp * math.sin((t - 6 + phase) * math.pi / 12)
+                    + wave_amp * math.sin(t * math.pi / 48),
+                ),
+                3,
+            )
+            for t in range(hours)
+        ]
+        return {"times": list(range(hours)), "values": values}
+
+    upper_value = water_value(190, 95)
+    lower_value = water_value(95)
+    crest, flood = spillway("Valley spillway", "Valley", "Sea", 154.0, 20.0)
+    valley_river = {
+        "name": "Valley river",
+        "source": "Outfall",
+        "target": "Valley",
+        "capacity": 60.0,
+        "transport": {
+            "kind": "distributed",
+            "curves": [
+                {"reference_flow": 0.0, "edges": [0.0, 1.0, 2.5], "weights": [0.3, 0.7]},
+                {"reference_flow": 60.0, "edges": [0.0, 0.5, 1.5], "weights": [0.6, 0.4]},
+            ],
+        },
+        "water_value": lower_value,
+        "history": {"times": [-3.0, 0.0], "values": [12.0]},
+    }
+    return case(
+        hours,
+        limits=[least_level("Surge chamber", 315.0)],
+        reservoirs=[
+            lake(
+                "High",
+                0.0,
+                8e6,
+                340.0,
+                355.0,
+                5e6,
+                upper_value,
+                inflow=inflow_series(10.0, 2.5, 4.0),
+            ),
+            lake(
+                "Side",
+                0.0,
+                4e6,
+                340.0,
+                355.0,
+                2.5e6,
+                upper_value,
+                inflow=inflow_series(5.0, 1.0, 2.0, phase=4.0),
+            ),
+            lake(
+                "Valley",
+                0.0,
+                1.5e6,
+                148.0,
+                155.0,
+                0.8e6,
+                lower_value,
+                inflow=inflow_series(4.0, 1.5, 2.5, phase=2.0),
+            ),
+        ],
+        boundaries=[
+            {"name": "Upper tail", "head": 160.0},
+            {"name": "Sea", "head": 55.0},
+        ],
+        tunnels=[
+            tunnel("Link", "Side", "High", 40.0, 0.005),
+            tunnel("Headrace", "High", "Surge chamber", 55.0, 0.003),
+            crest,
+        ],
+        plants=[
+            {
+                "name": "Upper station",
+                "source": "Surge chamber",
+                "target": "Upper tail",
+                "discharge_river": "Valley river",
+            },
+            {"name": "Lower station", "source": "Valley", "target": "Sea"},
+        ],
+        units=[
+            unit("U1", "Upper station", 22.0, 190.0, 180.0),
+            unit("U2", "Upper station", 16.0, 190.0, 140.0, 0.91),
+            unit("L1", "Lower station", 24.0, 95.0, 100.0),
+            unit("L2", "Lower station", 16.0, 95.0, 80.0, 0.91),
+        ],
+        rivers=[valley_river, flood],
+    )
+
+
 CASES = {
     "fixed": cascade,
     "distributed": lambda hours: cascade(hours, True),
@@ -216,4 +316,5 @@ CASES = {
     "shared-tunnel": shared_tunnel,
     "river-lakes": river_lakes,
     "adjustable-gates": adjustable_gates,
+    "mixed-valley": mixed_valley,
 }
