@@ -10,11 +10,12 @@ rust-version = "1.98"
 license = "MIT"
 repository = "https://github.com/monochromatti/open-shop"
 readme = "README.md"
-include = ["/build.rs", "/src/**", "/tests/**", "/examples/*.rs", "/examples/data/**", "/README.md", "/LICENSE"]
+include = ["/src/**", "/tests/**", "/examples/*.rs", "/examples/data/**", "/README.md", "/LICENSE"]
 
 [dependencies]
 oximo = { version = "0.8", default-features = false, features = ["scip-system"] }
 rustc-hash = "2"
+piqp = { git = "https://github.com/monochromatti/piqp-rs", rev = "ec87bb7a3aa2744e381953cf9dd6f784cb63c7bd" }
 pounce-nl = "=0.17.0"
 pounce-nlp = "=0.17.0"
 num-dual = { version = "0.16", default-features = false, features = ["nalgebra"] }

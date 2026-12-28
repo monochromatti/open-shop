@@ -1342,10 +1342,8 @@ the dispatch solve, keeping the unit bounds on every original component
 of $d$. For example, if $d_2 = 100 d_1$, eliminating $d_2$ leaves
 $abs(d_1) <= 0.01$. Dropping that bound would overstate the available
 improvement by a factor of 100 for an objective proportional to $d_1$.
-For this linear program we eliminate the equality multipliers from
-PIQP's regularized Newton equations (@sec:quadratic-solver) and recover them by
-substitution.
-We evaluate the residual after recovering the original multipliers.
+We evaluate the residual after recovering the multipliers of the eliminated
+equations.
 At a discharge knot it bounds first-order improvement from above, since
 $abs(min(d_q,0)) <= abs(d_q)$ and every physical direction in the box
 remains admissible.
@@ -1893,14 +1891,7 @@ grows only linearly with it.
 _Limits are almost free._ The limits of a variable only add to the diagonal of
 $K$, and both limits of a row share one unknown. The system has one unknown per
 variable, equation and row. If every limit of a variable were a row of its own,
-there would be up to two more for each variable. Where $P = 0$ we also eliminate the
-multipliers of the equations. The second row of $K$ gives their change as
-$Delta y = (A Delta x - r_y) \/ delta$ with right side $r_y$, which leaves
-
-$ mat(rho I + Sigma + A^top A \/ delta, G^top; G, -D). $
-
-Since each equation has few entries, $A^top A$ is sparse. This elimination needs
-$delta > 0$.
+there would be up to two more for each variable.
 
 PIQP lowers $rho$ and $delta$ by heuristic rules, for which the convergence proof
 of @pougkakiotis2021 does not hold step by step~@piqp. Our results do not rest on

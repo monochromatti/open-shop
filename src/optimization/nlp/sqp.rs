@@ -45,14 +45,14 @@ use crate::{
     Error, SolveOptions,
     deadline::Deadline,
     optimization::nlp::{
-        NlpSolution, Replay, SolverStatus,
-        piqp::{CscMatrix, PiqpConfig, PiqpSolution, PiqpSolver, PiqpStatus, QUICK_PROOF},
+        NlpSolution, Replay, SolverStatus, quadratic,
         reduce::{
             EqualityRow, InequalityRow, NEARBY, QpProblem, ReducedQp, ReductionHints, reduce_qp,
         },
     },
 };
 use definitions::Definitions;
+use piqp::{CscMatrix, Problem, Settings, Solution, Solver, Status};
 use pounce_nlp::tnlp::{BoundsInfo, SparsityRequest, StartingPoint, TNLP};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -302,29 +302,11 @@ impl NlpStructure {
     }
 }
 
-/// Add `shift` to the diagonal of upper-triangular CSC matrix `p`, ensuring every column has
-/// a diagonal entry. Returns a new CSC matrix with sorted rows.
-fn add_diagonal(p: &CscMatrix, shift: f64) -> CscMatrix {
-    let n = p.ncols;
-    let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    for (col, col_entries) in cols.iter_mut().enumerate() {
-        let start = p.col_ptr[col] as usize;
-        let end = p.col_ptr[col + 1] as usize;
-        let mut has_diag = false;
-        for idx in start..end {
-            let row = p.row_idx[idx] as usize;
-            let mut val = p.values[idx];
-            if row == col {
-                val += shift;
-                has_diag = true;
-            }
-            col_entries.push((row, val));
-        }
-        if !has_diag {
-            col_entries.push((col, shift));
-        }
-    }
-    CscMatrix::from_columns_keep_pattern(n, cols)
+/// `P + shift I`, with an entry for each diagonal element.
+fn add_diagonal(p: &CscMatrix, shift: f64) -> Result<CscMatrix, Error> {
+    let n = p.ncols();
+    let entries = p.entries().chain((0..n).map(|k| (k, k, shift)));
+    CscMatrix::from_triplets(n, n, entries).map_err(quadratic::failure)
 }
 
 /// PIQP uses upper minus lower multipliers. A nonzero multiplier must
@@ -340,27 +322,11 @@ fn complementary_gap(value: f64, lower: f64, upper: f64, multiplier: f64) -> Opt
         .then(|| (multiplier * (value - bound)).abs())
 }
 
-/// Evaluate quadratic form `0.5 s^T P s` for upper-triangular CSC `P`.
+/// `½ sᵀP s` for the upper triangle of `P`.
 fn quad_form_upper(p: &CscMatrix, s: &[f64]) -> f64 {
-    let mut sum = 0.0;
-    for col in 0..p.ncols {
-        let sc = s[col];
-        if sc == 0.0 {
-            continue;
-        }
-        let start = p.col_ptr[col] as usize;
-        let end = p.col_ptr[col + 1] as usize;
-        for idx in start..end {
-            let row = p.row_idx[idx] as usize;
-            let val = p.values[idx];
-            if row == col {
-                sum += 0.5 * val * sc * sc;
-            } else {
-                sum += val * s[row] * sc;
-            }
-        }
-    }
-    sum
+    p.entries()
+        .map(|(row, col, v)| if row == col { 0.5 * v } else { v } * s[row] * s[col])
+        .sum()
 }
 
 /// Reusable elastic reduced-QP workspace for one linearization.
@@ -384,12 +350,10 @@ fn quad_form_upper(p: &CscMatrix, s: &[f64]) -> f64 {
 /// crosses another row, the rows close to their limit there are added. The
 /// result is the optimum for all rows.
 ///
-/// PIQP's symbolic factorization is reused while the rows stay the same.
+/// The elimination order of the solver is reused while the rows stay the same.
 struct ElasticQp {
     active: Vec<bool>,
     ws_rows: Vec<usize>,
-    row_map: Vec<usize>,
-    slack_c: Vec<f64>,
     g_s: Vec<f64>,
     /// Rows whose multiplier exceeds their slack at the last optimum.
     binding: Vec<bool>,
@@ -397,7 +361,8 @@ struct ElasticQp {
     margin: f64,
     /// Whether the rows have slacks.
     slack: bool,
-    factored: bool,
+    /// The last program, while its rows and slacks stay the same.
+    program: Option<Problem>,
 }
 
 impl ElasticQp {
@@ -426,136 +391,129 @@ impl ElasticQp {
         Self {
             active,
             ws_rows: Vec::with_capacity(n_active.min(m_g)),
-            row_map: vec![usize::MAX; m_g],
-            slack_c: Vec::new(),
             g_s: vec![0.0; m_g],
             binding: vec![false; m_g],
             margin,
             slack: !within_reach,
-            factored: false,
+            program: None,
         }
     }
 
-    /// `P`, `A` and `G` for the active rows, with a column for each slack.
-    fn assemble(&mut self, reduced: &ReducedQp, model: &LocalModel) -> [CscMatrix; 3] {
+    /// The program with the active rows and, if wanted, their slacks.
+    fn assemble(&mut self, reduced: &ReducedQp, model: &LocalModel) -> Result<Problem, Error> {
         let (mu, gamma) = (model.penalty, 2. * model.penalty);
         self.ws_rows.clear();
-        self.row_map.fill(usize::MAX);
-        for r in (0..self.active.len()).filter(|&r| self.active[r]) {
-            self.row_map[r] = self.ws_rows.len();
-            self.ws_rows.push(r);
-        }
-        self.slack_c.clear();
-        let mut p = model.hessian.clone();
-        let mut a = reduced.a_mat.clone();
-        let mut g = reduced.g_mat.select_rows(&self.row_map, self.ws_rows.len());
-        if !self.slack {
-            return [p, a, g];
-        }
-        // `scale` converts a slack of the reduced row back to the violation of
-        // the row it came from, which the penalty prices.
-        let mut add_slack = |scale: f64, equality, inequality| {
-            let column = reduced.n_red + self.slack_c.len();
-            self.slack_c.push(mu * scale);
-            p.nrows += 1;
-            p.append_column(Some((column, gamma * scale)));
-            a.append_column(equality);
-            g.append_column(inequality);
-        };
-        // An equation that holds without a step keeps holding. With a price,
-        // the program would break a law of physics to obey a limit.
-        let violated = |&(row, _): &(usize, _)| reduced.b_red[row].abs() > model.qp.eps_abs;
-        let scales = reduced.eq_row_scales.iter().enumerate();
-        for (row, &scale) in scales.filter(violated) {
-            for sign in [1., -1.] {
-                add_slack(scale, Some((row, sign)), None);
-            }
-        }
+        self.ws_rows
+            .extend((0..self.active.len()).filter(|&r| self.active[r]));
+        let mut place = vec![None; self.active.len()];
         for (row, &r) in self.ws_rows.iter().enumerate() {
-            let scale = reduced.ineq_scales[r];
-            for (limit, sign) in [(reduced.h_l[r], 1.), (reduced.h_u[r], -1.)] {
-                if limit.is_finite() {
-                    add_slack(scale, None, Some((row, sign)));
+            place[r] = Some(row);
+        }
+        let mut p: Vec<_> = model.hessian.entries().collect();
+        let mut a: Vec<_> = reduced.a_mat.entries().collect();
+        let g = reduced.g_mat.entries();
+        let mut g: Vec<_> = g
+            .filter_map(|(r, column, v)| place[r].map(|row| (row, column, v)))
+            .collect();
+        let mut cost = reduced.g_red.clone();
+        if self.slack {
+            // `scale` converts a slack of the reduced row back to the violation
+            // of the row it came from, which the penalty prices.
+            let mut add_slack = |scale: f64| {
+                let column = cost.len();
+                cost.push(mu * scale);
+                p.push((column, column, gamma * scale));
+                column
+            };
+            // An equation that holds without a step keeps holding. With a price,
+            // the program would break a law of physics to obey a limit.
+            for (row, &scale) in reduced.eq_row_scales.iter().enumerate() {
+                if reduced.b_red[row].abs() > model.settings.eps_abs {
+                    a.extend([1., -1.].map(|sign| (row, add_slack(scale), sign)));
+                }
+            }
+            for (row, &r) in self.ws_rows.iter().enumerate() {
+                for (limit, sign) in [(reduced.h_l[r], 1.), (reduced.h_u[r], -1.)] {
+                    if limit.is_finite() {
+                        g.push((row, add_slack(reduced.ineq_scales[r]), sign));
+                    }
                 }
             }
         }
-        [p, a, g]
+        let n = cost.len();
+        let matrix =
+            |rows, entries| CscMatrix::from_triplets(rows, n, entries).map_err(quadratic::failure);
+        let limits = |h: &[f64]| self.ws_rows.iter().map(|&r| h[r]).collect();
+        let (mut x_l, mut x_u) = (reduced.s_l.clone(), reduced.s_u.clone());
+        x_l.resize(n, 0.);
+        x_u.resize(n, f64::INFINITY);
+        Ok(Problem::new(matrix(n, p)?, cost)
+            .equalities(matrix(reduced.b_red.len(), a)?, reduced.b_red.clone())
+            .inequalities(
+                matrix(self.ws_rows.len(), g)?,
+                limits(&reduced.h_l),
+                limits(&reduced.h_u),
+            )
+            .bounds(x_l, x_u))
     }
 
+    /// The optimum for all rows, without the slacks.
     fn solve(
         &mut self,
-        solver: &mut PiqpSolver,
+        solver: &mut Option<Solver>,
         reduced: &ReducedQp,
         model: &LocalModel,
-    ) -> Result<PiqpSolution, Error> {
-        let (n_base, b_red, cfg) = (reduced.n_red, &reduced.b_red, model.qp);
+    ) -> Result<Solution, Error> {
         let (h_l, h_u) = (&reduced.h_l, &reduced.h_u);
-        let m_g = h_l.len();
+        let (m_g, tolerance) = (h_l.len(), model.settings.eps_abs);
 
         // Each pass adds the slacks or a row, so the loop ends.
         loop {
-            let matrices = (!self.factored).then(|| self.assemble(reduced, model));
-            let limits = |h: &[f64]| -> Vec<f64> { self.ws_rows.iter().map(|&r| h[r]).collect() };
-            let (hl_ws, hu_ws) = (limits(h_l), limits(h_u));
-            let cost = [&reduced.g_red[..], &self.slack_c].concat();
-            let (mut x_l, mut x_u) = (reduced.s_l.clone(), reduced.s_u.clone());
-            x_l.resize(cost.len(), 0.0);
-            x_u.resize(cost.len(), f64::INFINITY);
-            let mut res = if let Some([p, a, g]) = matrices {
-                solver.solve_qp(&p, &cost, &a, b_red, &g, &hl_ws, &hu_ws, &x_l, &x_u, cfg)?
-            } else {
-                let (x_l, x_u) = (Some(&x_l[..]), Some(&x_u[..]));
-                solver.solve_updated_rhs(&cost, b_red, &hl_ws, &hu_ws, x_l, x_u, cfg)?
+            let mut program = match self.program.take() {
+                Some(program) => program,
+                None => self.assemble(reduced, model)?,
             };
-            self.factored = true;
+            // Only the trust radius differs from the previous solve.
+            program.x_lower[..reduced.n_red].copy_from_slice(&reduced.s_l);
+            program.x_upper[..reduced.n_red].copy_from_slice(&reduced.s_u);
+            let mut res = quadratic::solve_similar(solver, &program, model.settings)?;
 
-            if res.status != PiqpStatus::Solved && !self.slack {
+            if res.status != Status::Solved && !self.slack {
                 self.slack = true;
-                self.factored = false;
                 continue;
             }
-            let n_ws = self.ws_rows.len();
+            res.x.truncate(reduced.n_red);
+            res.x_lower_z.truncate(reduced.n_red);
+            res.x_upper_z.truncate(reduced.n_red);
 
-            if res.status == PiqpStatus::Solved {
+            if res.status == Status::Solved {
                 self.g_s.fill(0.0);
-                for col in 0..n_base {
-                    let sc = res.x[col];
-                    if sc == 0.0 {
-                        continue;
-                    }
-                    let start = reduced.g_mat.col_ptr[col] as usize;
-                    let end = reduced.g_mat.col_ptr[col + 1] as usize;
-                    for idx in start..end {
-                        let r = reduced.g_mat.row_idx[idx] as usize;
-                        self.g_s[r] += reduced.g_mat.values[idx] * sc;
-                    }
+                for (r, column, v) in reduced.g_mat.entries() {
+                    self.g_s[r] += v * res.x[column];
                 }
-                let crossed = |r: usize| {
-                    self.g_s[r] < h_l[r] - cfg.eps_abs || self.g_s[r] > h_u[r] + cfg.eps_abs
-                };
+                let crossed =
+                    |r: usize| self.g_s[r] < h_l[r] - tolerance || self.g_s[r] > h_u[r] + tolerance;
                 if (0..m_g).any(|r| !self.active[r] && crossed(r)) {
                     // The next optimum may cross rows close to this one.
                     for (r, active) in self.active.iter_mut().enumerate() {
                         let distance = (self.g_s[r] - h_l[r]).min(h_u[r] - self.g_s[r]);
                         *active |= distance < self.margin;
                     }
-                    self.factored = false;
                     continue;
                 }
             }
+            self.program = Some(program);
 
-            if n_ws < m_g {
-                let mut full_zl = vec![0.0; m_g];
-                let mut full_zu = vec![0.0; m_g];
-                for (ws_i, &orig_r) in self.ws_rows.iter().enumerate() {
-                    full_zl[orig_r] = res.z_l[ws_i];
-                    full_zu[orig_r] = res.z_u[ws_i];
+            for z in [&mut res.z_lower, &mut res.z_upper] {
+                let mut all = vec![0.0; m_g];
+                for (&r, &z) in self.ws_rows.iter().zip(&*z) {
+                    all[r] = z;
                 }
-                res.z_l = full_zl;
-                res.z_u = full_zu;
+                *z = all;
             }
             for (r, binding) in self.binding.iter_mut().enumerate() {
-                *binding = res.z_l[r] > self.g_s[r] - h_l[r] || res.z_u[r] > h_u[r] - self.g_s[r];
+                *binding =
+                    res.z_lower[r] > self.g_s[r] - h_l[r] || res.z_upper[r] > h_u[r] - self.g_s[r];
             }
             return Ok(res);
         }
@@ -576,7 +534,7 @@ const PENALTY: f64 = 10.;
 /// Steps for which time is kept to land. Each about squares the violation.
 const LANDING_STEPS: f64 = 3.;
 /// PIQP iteration limit per subproblem.
-const QP_MAX_ITERATIONS: i32 = 250;
+const QP_MAX_ITERATIONS: usize = 250;
 
 /// Current point `x` with objective `f`, constraint values `g = c(x)`, the
 /// ∞- and 1-norms of the bound and constraint violation, and the constraint
@@ -637,7 +595,7 @@ struct Merit {
 struct LocalModel {
     hessian: CscMatrix,
     penalty: f64,
-    qp: PiqpConfig,
+    settings: Settings,
 }
 
 /// Outcome of one trust-region step.
@@ -673,7 +631,8 @@ struct Sqp<'a, 'f> {
     definitions: Option<Definitions>,
     /// The last iterate that obeys every limit, in the simulation too.
     verified: Option<Iterate>,
-    qp_solver: PiqpSolver,
+    /// Solver of the last program, for the next one with the same nonzeros.
+    qp_solver: Option<Solver>,
     knots: Vec<(usize, f64)>,
     /// Inequalities that limited the last step.
     binding: HashSet<usize>,
@@ -752,7 +711,7 @@ pub(crate) fn solve<'a, 'f>(
         };
 
         // 3. Eliminate fixed variables and local equalities.
-        let mut reduced = reduce_qp(&qp);
+        let mut reduced = reduce_qp(&qp)?;
         if reduced.n_red == 0 {
             match sqp.determined_step(&reduced) {
                 Some(status) => break status,
@@ -839,7 +798,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 jac: vec![0.0; structure.jac_rows.len()],
                 physical: false,
             },
-            qp_solver: PiqpSolver::new(),
+            qp_solver: None,
             iterations: 0,
             iteration_seconds: 0.0,
             iterate: Iterate {
@@ -1154,7 +1113,11 @@ impl<'a, 'f> Sqp<'a, 'f> {
 
     /// The local model `½ sᵀP s + gᵀs`. A landing takes the shortest step,
     /// `P = I` and `g = 0`.
-    fn local_model(&self, reduced: &mut ReducedQp, derivatives: &Derivatives) -> LocalModel {
+    fn local_model(
+        &self,
+        reduced: &mut ReducedQp,
+        derivatives: &Derivatives,
+    ) -> Result<LocalModel, Error> {
         let slopes = derivatives.grad.iter().chain(&reduced.g_red);
         let penalty = PENALTY * slopes.fold(1.0_f64, |max, v| max.max(v.abs()));
         // A storage sums the errors of hundreds of balances, and must still
@@ -1163,30 +1126,27 @@ impl<'a, 'f> Sqp<'a, 'f> {
         let (hessian, gap) = if self.landing.is_some() {
             reduced.g_red.fill(0.0);
             reduced.offset = 0.;
-            let identity = (0..reduced.n_red).map(|k| vec![(k, 1.0)]).collect();
-            (
-                CscMatrix::from_columns_keep_pattern(reduced.n_red, identity),
-                linear(self.tolerance),
-            )
+            let none = CscMatrix::zeros(reduced.n_red, reduced.n_red);
+            (add_diagonal(&none, 1.)?, linear(self.tolerance))
         } else {
             // The solve ends by what this program predicts.
             (
-                add_diagonal(&reduced.p_upper, PROXIMAL),
+                add_diagonal(&reduced.p_upper, PROXIMAL)?,
                 (SHARE * self.sufficient()).max(linear(self.tolerance)),
             )
         };
-        LocalModel {
+        Ok(LocalModel {
             hessian,
             penalty,
-            qp: PiqpConfig {
+            settings: Settings {
                 eps_abs: accuracy,
                 eps_rel: accuracy,
-                eps_duality_gap_abs: gap,
-                eps_duality_gap_rel: gap,
-                eps_infeasible: QUICK_PROOF,
+                eps_gap_abs: gap,
+                eps_gap_rel: gap,
                 max_iter: QP_MAX_ITERATIONS,
+                ..quadratic::settings()
             },
-        }
+        })
     }
 
     /// Find a step that realizes a fair share of what the model predicts,
@@ -1199,7 +1159,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
         reduced: &mut ReducedQp,
     ) -> Result<Step, Error> {
         let tol = self.tolerance;
-        let model = self.local_model(reduced, derivatives);
+        let model = self.local_model(reduced, derivatives)?;
         let within_reach = self.iterate.v_inf <= self.trust_radius;
         let mut elastic = ElasticQp::new(reduced, self.trust_radius, &self.binding, within_reach);
         while self.trust_radius > linear(tol) {
@@ -1208,24 +1168,15 @@ impl<'a, 'f> Sqp<'a, 'f> {
             }
             reduced.limit_step(qp, self.trust_radius);
             let sol = elastic.solve(&mut self.qp_solver, reduced, &model)?;
-            if sol.status != PiqpStatus::Solved {
+            if sol.status != Status::Solved {
                 self.trust_radius *= 0.5;
                 continue;
             }
             let rows = (0..elastic.binding.len()).filter(|&r| elastic.binding[r]);
             self.binding = rows.flat_map(|r| reduced.origins(r)).collect();
-            let s = &sol.x[..reduced.n_red];
+            let s = &sol.x;
             let s_inf = reduced.step_length(qp, s);
-            let mut expanded = reduced.expand_and_recover_duals(
-                qp,
-                m,
-                s,
-                &sol.y,
-                &sol.z_l,
-                &sol.z_u,
-                &sol.z_bl[..reduced.n_red],
-                &sol.z_bu[..reduced.n_red],
-            );
+            let mut expanded = reduced.expand_and_recover_duals(qp, m, &sol);
             expanded.lambda.truncate(self.structure.m);
             // What the linearized limits still exceed after the step. Without a
             // step this is the present violation.

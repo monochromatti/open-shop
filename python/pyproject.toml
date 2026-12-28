@@ -17,7 +17,7 @@ dev = ["maturin>=1.9,<2", "pytest>=8", "ruff>=0.12", "ty>=1.5"]
 module-name = "openshop._native"
 
 [tool.uv]
-# Build with `maturin develop` inside `nix develop`, which provides SCIP and PIQP.
+# Build with `maturin develop` inside `nix develop`, which provides SCIP.
 package = false
 
 [tool.pytest.ini_options]

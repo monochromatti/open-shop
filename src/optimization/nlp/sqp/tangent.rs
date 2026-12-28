@@ -164,48 +164,32 @@ impl Tangent {
             hints: None,
             n_aux: 0,
         };
-        let r = reduce_qp(&qp);
+        let r = reduce_qp(&qp)?;
         if r.detected_infeasible {
             return Err(Error::Model("inconsistent dispatch tangent".into()));
         }
-        let sol = PiqpSolver::new().solve_qp(
-            &r.p_upper,
-            &r.g_red,
-            &r.a_mat,
-            &r.b_red,
-            &r.g_mat,
-            &r.h_l,
-            &r.h_u,
-            &r.s_l,
-            &r.s_u,
-            PiqpConfig {
+        let sol = quadratic::solve(
+            &r.program(),
+            Settings {
                 eps_abs: self.tolerance * 0.01,
                 eps_rel: self.tolerance * 0.01,
                 max_iter: 1000,
-                ..PiqpConfig::default()
+                ..quadratic::settings()
             },
         )?;
         // Near a stationary schedule the least residual can lie above the
         // tolerance of the program, which then runs to its iteration limit.
         // The residuals below hold for any multipliers, so they judge these.
         // A direction must be optimal as well.
-        let judged = change.is_none() && sol.status == PiqpStatus::MaxIterReached;
-        if sol.status != PiqpStatus::Solved && !judged {
+        let judged = change.is_none() && sol.status == Status::MaxIterations;
+        if sol.status != Status::Solved && !judged {
             return Err(Error::Model(format!(
                 "no reliable dispatch sensitivity ({:?})",
                 sol.status
             )));
         }
-        let expanded = r.expand_and_recover_duals(
-            &qp,
-            equalities.len() + self.inequalities.len(),
-            &sol.x,
-            &sol.y,
-            &sol.z_l,
-            &sol.z_u,
-            &sol.z_bl,
-            &sol.z_bu,
-        );
+        let expanded =
+            r.expand_and_recover_duals(&qp, equalities.len() + self.inequalities.len(), &sol);
         let lambda = expanded.lambda;
         if let Some((col, sign)) = change
             && !self.negative_parts.is_empty()

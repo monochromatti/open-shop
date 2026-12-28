@@ -11,8 +11,10 @@
 //! into box bounds, merges identical inequality rows, and recovers exact primal increments
 //! and original-coordinate KKT multipliers after solving the reduced QP.
 
-use super::piqp::CscMatrix;
+use super::quadratic;
+use crate::Error;
 use crate::numerics::accuracy::{LINEAR, ROUNDING};
+use piqp::{CscMatrix, Problem, Solution};
 use std::collections::HashMap;
 
 /// Maximum row length eligible for scalar equality elimination.
@@ -213,7 +215,7 @@ pub(crate) struct ExpandedSolution {
 /// equalities `d = c + T s`, keep the physical bounds of eliminated variables
 /// as inequality rows, drop unreachable and merge duplicate inequality
 /// directions, and transform the objective to `(Tᵀ H T, Tᵀ (g + H c))`.
-pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
+pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> Result<ReducedQp, Error> {
     let mut detected_infeasible = false;
     let fixed = FixedVariables::new(qp, &mut detected_infeasible);
     let mut elimination = Elimination::new(qp, &fixed, &mut detected_infeasible);
@@ -227,7 +229,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         ..
     } = elimination;
     let expansion = Expansion::new(&fixed, &eliminated, &pivots);
-    let equalities = remaining_equalities(qp, &eq_active, &expansion, &mut detected_infeasible);
+    let equalities = remaining_equalities(qp, &eq_active, &expansion, &mut detected_infeasible)?;
     let radius = qp.trust_radius.unwrap_or(f64::INFINITY);
     let (s_l, s_u) = step_box(qp, &expansion.retained_vars, radius);
     let inequalities = presolve_inequalities(
@@ -236,8 +238,8 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         &expansion,
         (&s_l, &s_u),
         &mut detected_infeasible,
-    );
-    let (p_upper, g_red, offset) = reduced_objective(qp, &expansion);
+    )?;
+    let (p_upper, g_red, offset) = reduced_objective(qp, &expansion)?;
     let Expansion {
         n_red,
         retained_vars,
@@ -257,7 +259,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         ineq_scales,
         ineq_rows,
     } = inequalities;
-    ReducedQp {
+    Ok(ReducedQp {
         n_orig: qp.n,
         n_red,
         retained_vars,
@@ -280,7 +282,7 @@ pub(crate) fn reduce_qp(qp: &QpProblem<'_>) -> ReducedQp {
         l_ops,
         ineq_rows,
         detected_infeasible,
-    }
+    })
 }
 
 /// Variables fixed by `d_l = d_u`, and their values.
@@ -926,7 +928,7 @@ fn remaining_equalities(
     eq_active: &[bool],
     expansion: &Expansion,
     detected_infeasible: &mut bool,
-) -> RemainingEqualities {
+) -> Result<RemainingEqualities, Error> {
     let Expansion {
         n_red,
         expand_c,
@@ -969,14 +971,14 @@ fn remaining_equalities(
         remaining_rows.push(r);
         eq_row_scales.push(row_scale);
     }
-    let a_mat = CscMatrix::from_columns(b_red.len(), a_cols);
+    let a_mat = quadratic::matrix(b_red.len(), &a_cols)?;
 
-    RemainingEqualities {
+    Ok(RemainingEqualities {
         remaining_rows,
         eq_row_scales,
         a_mat,
         b_red,
-    }
+    })
 }
 
 /// The distance that a retained variable may have to cover: its range, which
@@ -1022,7 +1024,7 @@ fn presolve_inequalities(
     expansion: &Expansion,
     (s_l, s_u): (&[f64], &[f64]),
     detected_infeasible: &mut bool,
-) -> ReducedInequalities {
+) -> Result<ReducedInequalities, Error> {
     let Expansion {
         n_red,
         retained_vars,
@@ -1188,19 +1190,22 @@ fn presolve_inequalities(
             g_cols[k].push((r, v));
         }
     }
-    let g_mat = CscMatrix::from_columns(g_rows.len(), g_cols);
+    let g_mat = quadratic::matrix(g_rows.len(), &g_cols)?;
 
-    ReducedInequalities {
+    Ok(ReducedInequalities {
         g_mat,
         h_l,
         h_u,
         ineq_scales,
         ineq_rows,
-    }
+    })
 }
 
 /// Reduced objective `P = Tᵀ H T` (upper triangle) and `g = Tᵀ (∇f + H c)`.
-fn reduced_objective(qp: &QpProblem<'_>, expansion: &Expansion) -> (CscMatrix, Vec<f64>, f64) {
+fn reduced_objective(
+    qp: &QpProblem<'_>,
+    expansion: &Expansion,
+) -> Result<(CscMatrix, Vec<f64>, f64), Error> {
     let Expansion {
         n_red,
         expand_c,
@@ -1270,7 +1275,7 @@ fn reduced_objective(qp: &QpProblem<'_>, expansion: &Expansion) -> (CscMatrix, V
             }
         }
     }
-    let p_upper = CscMatrix::from_columns(n_red, p_cols);
+    let p_upper = quadratic::matrix(n_red, &p_cols)?;
 
     // ½ cᵀ(g + w) = gᵀc + ½ cᵀHc. This constant cancels from the
     // minimizer but not from the predicted reduction relative to d=0.
@@ -1280,10 +1285,18 @@ fn reduced_objective(qp: &QpProblem<'_>, expansion: &Expansion) -> (CscMatrix, V
         .zip(w)
         .map(|((&c, &g), w)| 0.5 * c * (g + w))
         .sum();
-    (p_upper, g_red, offset)
+    Ok((p_upper, g_red, offset))
 }
 
 impl ReducedQp {
+    /// The program as the solver takes it.
+    pub(crate) fn program(&self) -> Problem {
+        Problem::new(self.p_upper.clone(), self.g_red.clone())
+            .equalities(self.a_mat.clone(), self.b_red.clone())
+            .inequalities(self.g_mat.clone(), self.h_l.clone(), self.h_u.clone())
+            .bounds(self.s_l.clone(), self.s_u.clone())
+    }
+
     /// Allow reduced steps up to `radius` only.
     pub(crate) fn limit_step(&mut self, qp: &QpProblem<'_>, radius: f64) {
         (self.s_l, self.s_u) = step_box(qp, &self.retained_vars, radius);
@@ -1310,21 +1323,15 @@ impl ReducedQp {
         d
     }
 
-    /// Expand primal step `s` and recover exact original-coordinate KKT multipliers `(lambda, z_box)`
+    /// Expand the solution of the reduced program and recover exact original-coordinate KKT multipliers `(lambda, z_box)`
     /// satisfying `grad + H d + J^T lambda + z_box = 0`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn expand_and_recover_duals(
         &self,
         qp: &QpProblem<'_>,
         m_orig: usize,
-        s: &[f64],
-        y_red: &[f64],
-        z_l_red: &[f64],
-        z_u_red: &[f64],
-        z_bl_red: &[f64],
-        z_bu_red: &[f64],
+        solution: &Solution,
     ) -> ExpandedSolution {
-        let d = self.expand_primal(s);
+        let d = self.expand_primal(&solution.x);
         let mut lambda = vec![0.0; m_orig];
         let mut z_box = vec![0.0; self.n_orig];
 
@@ -1334,15 +1341,15 @@ impl ReducedQp {
             .remaining_rows
             .iter()
             .zip(&self.eq_row_scales)
-            .zip(y_red)
+            .zip(&solution.y)
         {
             lambda[qp.equalities[row].0] = y_val / row_scale;
         }
 
         // 2. Reduced inequality row multipliers map back to original inequalities or eliminated bounds.
         for (r, meta) in self.ineq_rows.iter().enumerate() {
-            let zl = z_l_red[r];
-            let zu = z_u_red[r];
+            let zl = solution.z_lower[r];
+            let zu = solution.z_upper[r];
             // Normalized row is `orig_row / scale`.
             // In PIQP stationarity: `G_norm^T (zu - zl) = orig_row^T ((zu - zl) / scale)`.
             // For `scale > 0`: upper bound came from `upper_source` (`+zu / scale`), lower from `lower_source` (`-zl / scale`).
@@ -1371,7 +1378,7 @@ impl ReducedQp {
 
         // 3. Retained box multipliers map directly to their original variables.
         for (k, &orig_var) in self.retained_vars.iter().enumerate() {
-            z_box[orig_var] += z_bu_red[k] - z_bl_red[k];
+            z_box[orig_var] += solution.x_upper_z[k] - solution.x_lower_z[k];
         }
 
         // 4. Compute stationarity residual `r = grad + H d + A_rem^T lambda_rem + G_orig^T lambda_ineq + z_box`.
@@ -1512,36 +1519,18 @@ fn substitute_linear(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optimization::nlp::piqp::{PiqpConfig, PiqpSolver, PiqpStatus};
+    use piqp::Status;
 
     /// Solve the reduced problem, expand its solution and check that it
     /// satisfies the equations and the stationarity condition of the original:
     /// gradient + H d + Jᵀλ + box multipliers = 0.
     fn solve_and_check(qp: &QpProblem, reduced: &ReducedQp, tolerance: f64) -> ExpandedSolution {
-        let solution = PiqpSolver::new()
-            .solve_qp(
-                &reduced.p_upper,
-                &reduced.g_red,
-                &reduced.a_mat,
-                &reduced.b_red,
-                &reduced.g_mat,
-                &reduced.h_l,
-                &reduced.h_u,
-                &reduced.s_l,
-                &reduced.s_u,
-                PiqpConfig::default(),
-            )
-            .unwrap();
-        assert_eq!(solution.status, PiqpStatus::Solved);
+        let solution = quadratic::solve(&reduced.program(), quadratic::settings()).unwrap();
+        assert_eq!(solution.status, Status::Solved);
         let expanded = reduced.expand_and_recover_duals(
             qp,
             qp.equalities.len() + qp.inequalities.len(),
-            &solution.x,
-            &solution.y,
-            &solution.z_l,
-            &solution.z_u,
-            &solution.z_bl,
-            &solution.z_bu,
+            &solution,
         );
         for (_, entries, rhs) in qp.equalities {
             let lhs: f64 = entries.iter().map(|&(v, c)| c * expanded.d[v]).sum();
@@ -1639,7 +1628,7 @@ mod tests {
             hints: None,
             n_aux: 0,
         };
-        let reduced = reduce_qp(&qp);
+        let reduced = reduce_qp(&qp).unwrap();
         assert!(!reduced.detected_infeasible);
 
         // 1. Verify exact algebraic equivalence on an arbitrary reduced vector `s = [0.3, -0.4]`.
@@ -1665,18 +1654,12 @@ mod tests {
         let eval_red = |s: &[f64]| -> f64 {
             let lin: f64 = reduced.g_red.iter().zip(s).map(|(g, x)| g * x).sum();
             let mut quad = 0.0;
-            for col in 0..reduced.p_upper.ncols {
-                let start = reduced.p_upper.col_ptr[col] as usize;
-                let end = reduced.p_upper.col_ptr[col + 1] as usize;
-                for idx in start..end {
-                    let row = reduced.p_upper.row_idx[idx] as usize;
-                    let val = reduced.p_upper.values[idx];
-                    quad += if row == col {
-                        0.5 * val * s[col] * s[col]
-                    } else {
-                        val * s[row] * s[col]
-                    };
-                }
+            for (row, col, val) in reduced.p_upper.entries() {
+                quad += if row == col {
+                    0.5 * val * s[col] * s[col]
+                } else {
+                    val * s[row] * s[col]
+                };
             }
             lin + quad
         };
@@ -1713,22 +1696,12 @@ mod tests {
         );
         let hl_full: Vec<f64> = inequalities.iter().map(|&(_, _, lo, _)| lo).collect();
         let hu_full: Vec<f64> = inequalities.iter().map(|&(_, _, _, hi)| hi).collect();
-        let mut full_solver = PiqpSolver::new();
-        let full_sol = full_solver
-            .solve_qp(
-                &p_full,
-                &grad,
-                &a_full,
-                &b_full,
-                &g_full,
-                &hl_full,
-                &hu_full,
-                &d_l,
-                &d_u,
-                PiqpConfig::default(),
-            )
-            .unwrap();
-        assert_eq!(full_sol.status, PiqpStatus::Solved);
+        let full = Problem::new(p_full.unwrap(), grad.to_vec())
+            .equalities(a_full.unwrap(), b_full)
+            .inequalities(g_full.unwrap(), hl_full, hu_full)
+            .bounds(d_l.to_vec(), d_u.to_vec());
+        let full_sol = quadratic::solve(&full, quadratic::settings()).unwrap();
+        assert_eq!(full_sol.status, Status::Solved);
 
         for j in 0..n {
             assert!(
@@ -1790,7 +1763,7 @@ mod tests {
             hints: None,
             n_aux: 0,
         };
-        let reduced = reduce_qp(&qp);
+        let reduced = reduce_qp(&qp).unwrap();
         assert!(!reduced.detected_infeasible);
         solve_and_check(&qp, &reduced, 1e-6);
     }
@@ -1846,7 +1819,7 @@ mod tests {
             hints: Some(&hints),
             n_aux: 0,
         };
-        let reduced = reduce_qp(&qp);
+        let reduced = reduce_qp(&qp).unwrap();
         assert!(!reduced.detected_infeasible);
         solve_and_check(&qp, &reduced, 1e-6);
     }

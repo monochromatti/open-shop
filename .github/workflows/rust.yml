@@ -2,7 +2,7 @@ name: Rust
 on:
   push:
     branches: [main]
-    paths: &paths ['Cargo.*', 'build.rs', 'rust-toolchain.toml', 'flake.*', 'src/**', 'tests/**', 'examples/**', 'python/**', '.github/workflows/rust.yml']
+    paths: &paths ['Cargo.*', 'rust-toolchain.toml', 'flake.*', 'src/**', 'tests/**', 'examples/**', 'python/**', '.github/workflows/rust.yml']
   pull_request:
     paths: *paths
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: cachix/install-nix-action@v32.0.0
-      # Holds PIQP and the Rust toolchain, which cache.nixos.org does not serve.
+      # Holds the Rust toolchain, which cache.nixos.org does not serve.
       # Without the secret the cache is read-only.
       - uses: cachix/cachix-action@v18
         with:
