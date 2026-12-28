@@ -251,11 +251,11 @@ fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
     );
     let result = SchedulingProblem::new(&c)
         .unwrap()
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
-    assert!(!result.validation.feasible);
+        .solve(&SolveOptions::default());
+    assert!(matches!(
+        result,
+        Err(Error::Infeasible(_)) | Ok(SolveReport { schedule: None, .. })
+    ));
 }
 /// The level falls while the unit runs, so one discharge cannot give the same
 /// power throughout the interval.
