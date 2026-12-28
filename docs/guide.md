@@ -152,13 +152,18 @@ let mut restored: SchedulingProblem<'static> = serde_json::from_slice(&checkpoin
 let next = restored.solve(&options)?.schedule;
 ```
 
-A rejected update leaves the previous problem intact. Compatible control axes
-retain the previous start. `problem.schedule()` returns the latest verified
-schedule for the current inputs; `set_schedule` imports a plan after
-reconstruction and replay. `start_from` only suggests controls for the next solve, such as those that
-`controls.for_case(&old_case, &new_case, shift)` takes from another horizon. They
-are reconstructed on the steps of the case, refined where a hydraulic step fails,
-and dropped if they cannot be simulated.
+A rejected update leaves the previous problem intact. Saved controls warm-start
+the next solve across any input change — prices, inflows, planned production or
+other limits, terminal water values or cuts, static watercourse properties, and
+changed or longer time windows — mapping by component name when the grid
+changes. `problem.schedule()` returns the latest verified schedule for the
+current inputs; `set_schedule` imports a plan after reconstruction and replay.
+`start_from` supplies controls for the next solve, such as those that
+`controls.for_case(&old_case, &new_case, shift)` maps from another horizon or
+variant. Controls are adapted to the new case's allowed unit states and gate
+positions, reconstructed on the steps of the case (refined where a hydraulic
+step fails), and repaired by nonlinear dispatch in parallel with the commitment
+search if the new inputs make the previous flows infeasible.
 
 Serde saves inputs, executed history, controls and time partitions, not a live solver
 session. Use durable application storage.

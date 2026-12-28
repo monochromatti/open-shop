@@ -148,6 +148,17 @@ impl TunnelInterval {
     pub fn position_of(&self, opening: f64) -> Option<usize> {
         self.positions.iter().position(|p| p.contains(opening))
     }
+    /// `opening` if an allowed position admits it, otherwise the closest
+    /// opening in any allowed position.
+    pub fn nearest_opening(&self, opening: f64) -> Option<f64> {
+        if self.position_of(opening).is_some() {
+            return Some(opening);
+        }
+        self.positions
+            .iter()
+            .map(|p| opening.clamp(p.range.min, p.range.max))
+            .min_by(|a, b| (a - opening).abs().total_cmp(&(b - opening).abs()))
+    }
 }
 #[derive(Clone)]
 pub(crate) struct TunnelInterval {

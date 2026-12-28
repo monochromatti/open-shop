@@ -57,7 +57,9 @@ use serde::{Deserialize, Serialize};
 /// A cold search needs a complete set of control decisions. A bound-only
 /// request can discard the primal solution, including any gate decisions.
 pub(crate) enum Search<'a> {
-    Cold,
+    /// No verified incumbent yet; may carry a warm-start candidate to dispatch
+    /// in parallel with the relaxation.
+    Cold(Option<Box<Candidate>>),
     Improve(&'a Schedule, BoundScope),
     Bound(&'a Schedule, BoundScope),
     /// Optional second pass on the same case grid, with its existing upper bound.
@@ -71,7 +73,7 @@ impl Search<'_> {
     /// The verified objective to beat.
     pub(crate) fn value(&self) -> Option<f64> {
         match *self {
-            Search::Cold => None,
+            Search::Cold(_) => None,
             Search::Tighten(plan, _) | Search::Improve(plan, _) | Search::Bound(plan, _) => {
                 Some(plan.objective)
             }

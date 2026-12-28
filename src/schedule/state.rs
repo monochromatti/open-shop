@@ -112,22 +112,32 @@ impl SchedulingProblem<'_> {
 
     /// Edit the input data and prepare the updated problem.
     ///
-    /// Compatible saved controls initialize the next solve. A rejected update
-    /// leaves the inputs and verified schedule available.
+    /// Saved controls initialize the next solve, mapped across time-window or
+    /// grid changes when the same watercourse components remain. A rejected
+    /// update leaves the inputs and verified schedule available.
     pub fn update(&mut self, edit: impl FnOnce(&mut ScheduleCase)) -> Result<(), Error> {
         let mut case = self.case().clone();
         edit(&mut case);
         let retain_start = self.plan.is_some() && same_control_axes(self.case(), &case);
         let mut next = Self::from_owned(case)?;
-        if retain_start && let Some(mut start) = self.plan.take() {
-            start.verified_with = None;
-            if self.problem.layout.components.node != next.problem.layout.components.node
-                && start.time.is_some()
-            {
-                let problem = &next.problem;
-                start.time = Some(problem.layout.schedule_time(&problem.data.topology));
+        if let Some(mut start) = self.plan.take() {
+            if retain_start {
+                start.verified_with = None;
+                if self.problem.layout.components.node != next.problem.layout.components.node
+                    && start.time.is_some()
+                {
+                    let problem = &next.problem;
+                    start.time = Some(problem.layout.schedule_time(&problem.data.topology));
+                }
+                next.plan = Some(start);
+            } else if let Ok(controls) = start.controls.for_case(self.case(), next.case(), 0.) {
+                next.plan = Some(Plan {
+                    controls,
+                    time: None,
+                    transport_substeps: next.problem.routing.transport_substeps,
+                    verified_with: None,
+                });
             }
-            next.plan = Some(start);
         }
         *self = next;
         Ok(())
@@ -155,12 +165,14 @@ impl SchedulingProblem<'_> {
     }
 
     /// Start the next solve from physical controls on this case's grid. They
-    /// are reconstructed with the current inputs, on finer steps where a
-    /// hydraulic step fails; if they cannot be simulated, the search begins
-    /// without them. Controls of another shape than the case are an error. Unit states and gate positions remain free wherever the
-    /// case permits, and a better schedule replaces them.
+    /// are adapted to the case's allowed unit states and gate positions,
+    /// reconstructed with the current inputs (on finer steps where a hydraulic
+    /// step fails), and repaired by dispatch if limits are violated. Controls
+    /// of another shape than the case are an error. Unit states and gate
+    /// positions remain free wherever the case permits, and a better schedule
+    /// replaces them.
     pub fn start_from(&mut self, controls: Controls) -> Result<(), Error> {
-        controls.validate(&self.problem)?;
+        controls.validate_shape(&self.problem)?;
         self.schedule = None;
         self.plan = Some(Plan {
             controls,

@@ -152,7 +152,7 @@ impl PreparedProblem<'_> {
         let prior = match search {
             Search::Tighten(_, bound) => Some(bound),
             Search::Bound(..) => None,
-            Search::Cold | Search::Improve(..) => {
+            Search::Cold(_) | Search::Improve(..) => {
                 let columns = master.command_columns(
                     self,
                     &gates,
@@ -167,9 +167,11 @@ impl PreparedProblem<'_> {
                     let trajectory = self.reconstruct_before(controls, deadline);
                     local.as_ref()?.near(&trajectory.ok()?).ok()
                 };
-                // A verified plan may still have better flows.
+                // A verified plan may still have better flows, and an
+                // infeasible warm start may become feasible once flows adjust.
                 let first = match search {
                     Search::Improve(plan, _) => Some(Candidate::from_schedule(self, plan)?),
+                    Search::Cold(seed) => seed.map(|c| *c),
                     _ => None,
                 };
                 let upper_bound =

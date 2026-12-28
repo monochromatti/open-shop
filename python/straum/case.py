@@ -282,6 +282,7 @@ class Case[T: Time = datetime]:
         time_limit: Duration = "60s",
         gap: float | None = None,
         accuracy: Accuracy | None = None,
+        start: Schedule[T] | None = None,
     ) -> Schedule[T]:
         """Find a schedule that earns as much as possible.
 
@@ -292,15 +293,24 @@ class Case[T: Time = datetime]:
             time_limit: Time for the search. The solver can overrun it a little.
             gap: Require a bound within this share of the objective, such as 0.02.
             accuracy: Accuracy of the simulation in time.
+            start: Earlier schedule to warm-start from, even when forecasts,
+                water values, static watercourse properties or the time window
+                have changed.
 
         Raises:
             InfeasibleError: No schedule can keep every limit.
             NoSolutionError: No verified schedule was found, or none within the gap.
         """
         case, core = self._for_core()
-        earlier, shift = self._earlier, 0.0
-        if earlier is not None and earlier._clock.origin is not None:
-            shift = core.expected.clock.hours(earlier._clock.origin)
+        earlier = start if start is not None else self._earlier
+        shift = 0.0
+        if earlier is not None:
+            if (earlier._clock.origin is None) != (core.expected.clock.origin is None):
+                raise InputError(
+                    "the starting schedule and the case must use the same kind of time"
+                )
+            if earlier._clock.origin is not None:
+                shift = core.expected.clock.hours(earlier._clock.origin)
         solution = _native.solve(
             json.dumps(case),
             seconds=seconds(time_limit),

@@ -247,6 +247,42 @@ impl Candidate {
             controls: schedule.controls()?,
         })
     }
+
+    /// A candidate from adapted controls when reconstruction did not produce a
+    /// trajectory.
+    pub fn from_controls(problem: &PreparedProblem<'_>, controls: Controls) -> Result<Self, Error> {
+        let gate_position = problem
+            .data
+            .operating
+            .tunnels
+            .iter()
+            .enumerate()
+            .map(|(e, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(t, v)| v.position_of(controls.tunnel_opening[e][t]))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::Model("controls contain an undeclared tunnel opening".into()))?;
+        let river_on = problem
+            .limits
+            .rivers
+            .iter()
+            .map(|d| {
+                let states = problem.data.operating.river_states[d.river]
+                    .as_ref()
+                    .unwrap();
+                states.on(&controls.river_withdrawal[d.river])
+            })
+            .collect();
+        let plan = DiscreteControls {
+            unit_on: controls.commitment.clone(),
+            gate_position,
+            river_on,
+        };
+        Ok(Self { plan, controls })
+    }
 }
 
 /// Where the commands of a schedule are found in a solution of the master.

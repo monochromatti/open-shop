@@ -55,8 +55,11 @@ morning.select(valley.price, lake.level, station.power)  # a dict of columns
 morning.limits["firm"].cost
 
 # 4. Studies are other cases. What is not said again stays as it was.
-no_grid = base.drop("grid").solve(time_limit="10s")
-higher = base.expect({valley.price: [1.1 * price for price in prices]}).solve(time_limit="10s")
+# Pass `start=` to warm-start across changed forecasts, water values, static properties or longer windows.
+no_grid = base.drop("grid").solve(start=morning, time_limit="10s")
+higher = base.expect({valley.price: [1.1 * price for price in prices]}).solve(
+    start=morning, time_limit="10s"
+)
 
 # 5. At noon a gauge shows less water than planned.
 afternoon = (

@@ -208,3 +208,123 @@ fn controls_follow_the_clock_and_the_names_of_a_later_case() {
     assert!(matches!(start, straum::SearchStep::WarmStart(Some(trial)) if trial.verified));
     assert!(report.schedule.objective >= schedule.objective - 1e-6 * schedule.objective.abs());
 }
+
+#[test]
+fn warm_start_repairs_infeasible_inflow_and_production_changes() {
+    let options = SolveOptions::default();
+    let mut case = reservoir_case();
+    case.grid = vec![0., 1., 2., 3.];
+    case.prices = Series::on_grid(&case.grid, vec![40., 60., 50.]);
+    free_units(&mut case);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let first = problem.solve(&options).unwrap().schedule;
+    assert!(first.validation.feasible);
+    let old_power = first.net_power(&case).unwrap()[0];
+
+    // Cap planned production in hour 0 below the previous output and change
+    // inflow so verbatim replay violates the new limit, then verify warm start
+    // repairs it.
+    let target = old_power * 0.6;
+    problem
+        .update(|c| {
+            c.system.reservoirs[0].inflow = 2.0.into();
+            c.limits.push(
+                Limit::new("Planned", Quantity::power("Station")).max(Series::on_grid(
+                    &c.grid,
+                    vec![target, f64::INFINITY, f64::INFINITY],
+                )),
+            );
+        })
+        .unwrap();
+    let report = problem.solve(&options).unwrap();
+    assert!(matches!(
+        report.events[0].step,
+        SearchStep::WarmStart(Some(trial)) if !trial.verified
+    ));
+    assert!(report.schedule.validation.feasible);
+    assert!(report.schedule.time_error.as_ref().unwrap().converged());
+    assert!(report.schedule.net_power(problem.case()).unwrap()[0] <= target + 1e-3);
+}
+
+#[test]
+fn update_warm_starts_across_longer_horizon_water_value_and_static_changes() {
+    let options = SolveOptions::default();
+    let mut case = reservoir_case();
+    case.grid = vec![0., 1., 2., 3.];
+    case.prices = Series::on_grid(&case.grid, vec![40., 70., 50.]);
+    free_units(&mut case);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    assert!(
+        problem
+            .solve(&options)
+            .unwrap()
+            .schedule
+            .validation
+            .feasible
+    );
+
+    // Extend the horizon, change end water value and static turbine/reservoir data.
+    problem
+        .update(|c| {
+            c.grid = vec![0., 1., 2., 3., 4., 5., 6.];
+            c.prices = Series::on_grid(&c.grid, vec![40., 70., 50., 80., 35., 60.]);
+            c.system.reservoirs[0].water_value = 0.004;
+            c.system.reservoirs[0].level = sloping(42., 18e-6);
+            c.system.units[0].efficiency = Efficiency::constant(0.85);
+        })
+        .unwrap();
+    let report = problem.solve(&options).unwrap();
+    assert!(matches!(report.events[0].step, SearchStep::WarmStart(_)));
+    assert!(report.schedule.validation.feasible);
+    assert!(report.schedule.time_error.as_ref().unwrap().converged());
+    assert_eq!(
+        report.schedule.operating_grid,
+        vec![0., 1., 2., 3., 4., 5., 6.]
+    );
+}
+
+#[test]
+fn controls_for_case_handles_added_objects_and_adapts_gate_positions() {
+    let options = SolveOptions::default();
+    let mut first = reservoir_case();
+    first.grid = vec![0., 1., 2.];
+    first.prices = Series::on_grid(&first.grid, vec![50., 60.]);
+    free_units(&mut first);
+    first
+        .system
+        .reservoirs
+        .push(lake("Lower", sloping(50., 1e-5)));
+    first.system.tunnels.push(Tunnel {
+        gate: Some(Gate::positions(vec![0., 1.])),
+        ..Tunnel::new("Link", "Lake", "Lower", 40., Element::loss(0.01))
+    });
+    let schedule = SchedulingProblem::new(&first)
+        .unwrap()
+        .solve(&options)
+        .unwrap()
+        .schedule;
+    let controls = schedule.controls().unwrap();
+
+    // Longer horizon, restricted gate position, and an added unit.
+    let mut next = first.clone();
+    next.grid = vec![0., 1., 2., 3., 4.];
+    next.prices = Series::on_grid(&next.grid, vec![50., 60., 70., 40.]);
+    next.system.tunnels[0].gate = Some(Gate::positions(vec![0.]));
+    let mut extra = next.system.units[0].clone();
+    extra.name = "Unit2".into();
+    next.system.units.push(extra);
+
+    let mapped = controls.for_case(&first, &next, 0.).unwrap();
+    assert_eq!(mapped.commitment.len(), 2);
+    assert_eq!(mapped.commitment[1], vec![false; 4]);
+    let mut problem = SchedulingProblem::new(&next).unwrap();
+    problem.start_from(mapped).unwrap();
+    let report = problem.solve(&options).unwrap();
+    assert!(report.schedule.validation.feasible);
+    assert!(report.schedule.time_error.as_ref().unwrap().converged());
+
+    // A case with no shared units, rivers or tunnels is rejected.
+    let mut unrelated = reservoir_case();
+    unrelated.system.units[0].name = "OtherUnit".into();
+    assert!(controls.for_case(&first, &unrelated, 0.).is_err());
+}

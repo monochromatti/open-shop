@@ -62,13 +62,28 @@ impl PreparedProblem<'_> {
             Ok(s) => (None, s),
             Err(Error::HydraulicStep { .. }) => {
                 let grids = self.layout.schedule_time(&self.data.topology);
-                let (finer, s) = self.reconstruct_refining(
+                match self.reconstruct_refining(
                     controls,
                     grids.component_grids(),
                     self.routing.transport_substeps,
                     deadline,
-                )?;
-                (Some(finer), s)
+                ) {
+                    Ok((finer, s)) => (Some(finer), s),
+                    Err(error)
+                        if let Some(plan) = plan
+                            && (error.failed_replay() || matches!(error, Error::Input(_))) =>
+                    {
+                        return self.dispatch_until(
+                            plan.clone(),
+                            None,
+                            options,
+                            purpose,
+                            deadline,
+                            found,
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             // Commands of a relaxation need not have a physical state.
             Err(error)
