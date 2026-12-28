@@ -16,7 +16,6 @@ use straum::{
 pyo3::import_exception!(straum._errors, InputError);
 pyo3::import_exception!(straum._errors, InfeasibleError);
 pyo3::import_exception!(straum._errors, NoSolutionError);
-pyo3::import_exception!(straum._errors, GapNotReachedError);
 pyo3::import_exception!(straum._errors, TimeLimitError);
 pyo3::import_exception!(straum._errors, NumericalError);
 
@@ -178,6 +177,7 @@ fn solve(
         .unwrap_or_default();
     let options = SolveOptions {
         time_limit: seconds,
+        max_relative_gap: gap,
         time_accuracy,
         ..Default::default()
     };
@@ -187,61 +187,25 @@ fn solve(
         controls.for_case(start.problem.case(), &case, shift)
     });
     let controls = controls.transpose().map_err(raise)?;
-    // An ordinary solve gives a schedule, a solve with a gap a report.
-    let (problem, solved, report) = interruptible(py, move || {
+    let (problem, report) = interruptible(py, move || {
         let mut problem = SchedulingProblem::from_owned(case)?;
         if let Some(controls) = controls {
             problem.start_from(controls)?;
         }
-        Ok(match gap {
-            Some(gap) => {
-                let report = problem.solve_with_gap(&options, gap)?;
-                (problem, None, Some(report))
-            }
-            None => {
-                let schedule = problem.solve(&options)?.schedule;
-                (problem, Some(schedule), None)
-            }
-        })
+        let report = problem.solve(&options)?;
+        Ok((problem, report))
     })?;
-    let (schedule, bound) = match (solved, report) {
-        (Some(schedule), _) => (schedule, None),
-        (None, None) => unreachable!("every solve returns a schedule or a report"),
-        (None, Some(report)) => {
-            let gap = gap.unwrap_or_default();
-            let Some(result) = report.verified else {
-                let message = match report.upper_bound {
-                    Some(upper) => format!("no verified schedule for upper bound {upper}"),
-                    None => "no verified schedule".into(),
-                };
-                return Err(NoSolutionError::new_err(message));
-            };
-            let Some(bound) = result.bound else {
-                let message = format!(
-                    "time limit passed before an upper bound was found for requested gap {gap}"
-                );
-                return Err(GapNotReachedError::new_err((
-                    message,
-                    None::<f64>,
-                    None::<f64>,
-                )));
-            };
-            let found = bound.relative_gap;
-            if found.is_nan() || found > gap {
-                let message = format!("objective gap {found} exceeds requested {gap}");
-                return Err(GapNotReachedError::new_err((
-                    message,
-                    Some(found),
-                    Some(bound.upper_bound),
-                )));
-            }
-            (result.schedule, Some(bound))
-        }
+    let Some(schedule) = report.schedule else {
+        let message = match report.upper_bound {
+            Some(upper) => format!("no verified schedule for upper bound {upper}"),
+            None => "no verified schedule".into(),
+        };
+        return Err(NoSolutionError::new_err(message));
     };
     Ok(Solution {
         problem,
         schedule,
-        bound,
+        bound: report.bound,
     })
 }
 

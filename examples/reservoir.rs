@@ -40,15 +40,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let case = ScheduleCase::new(system, vec![0., 1., 2.], vec![-100., 150.]);
     let mut problem = SchedulingProblem::new(&case)?;
-    let schedule = problem
+    let Some(schedule) = problem
         .solve(&SolveOptions {
             time_limit: 5.,
             ..Default::default()
         })?
-        .schedule;
-    if !schedule.validation.feasible {
-        return Err("no feasible schedule found".into());
-    }
+        .schedule
+    else {
+        return Err("no verified schedule found".into());
+    };
     println!("Revenue: {:.2}", schedule.objective);
     for (unit, flows) in problem.case().system.units.iter().zip(&schedule.unit_flow) {
         println!("{} discharge (m³/s): {flows:?}", unit.name);

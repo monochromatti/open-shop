@@ -245,7 +245,10 @@ fn limits_of_every_form_hold_in_the_plan_and_its_bound() {
     let mut problem = SchedulingProblem::new(&c).unwrap();
     let options = SolveOptions::default();
     let result = problem
-        .solve_with_gap(&options, 1e-3)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(1e-3),
+            ..options.clone()
+        })
         .unwrap()
         .reached(1e-3);
     let s = result.schedule;
@@ -276,7 +279,7 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     let c = limited_case();
     let mut problem = SchedulingProblem::new(&c).unwrap();
     let options = SolveOptions::default();
-    let full = problem.solve(&options).unwrap().schedule;
+    let full = problem.solve(&options).unwrap().schedule.unwrap();
     // The change of storage since the start is unknown to the later case.
     assert!(
         problem
@@ -287,7 +290,7 @@ fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     let mut c = c;
     c.limits.retain(|l| l.name != "Change");
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let full = problem.solve(&options).unwrap().schedule;
+    let full = problem.solve(&options).unwrap().schedule.unwrap();
     let next = problem.restart_case(&full, 1.).unwrap();
     let all = full.controls().unwrap();
     let last = |rows: &[Vec<f64>]| rows.iter().map(|row| vec![row[1]]).collect::<Vec<_>>();
@@ -426,18 +429,11 @@ fn json_leaves_out_a_side_that_never_limits() {
     assert_eq!((read.min, read.max), (limit.min, None));
 }
 
-/// A bound that a feasible plan exceeds is an error of `solve_with_gap`.
+/// A bound that a feasible plan exceeds is an error of `solve`.
 fn best(c: &ScheduleCase) -> f64 {
     let mut problem = SchedulingProblem::new(c).unwrap();
-    let report = problem
-        .solve_with_gap(&SolveOptions::default(), 1e-3)
-        .unwrap();
-    report
-        .verified
-        .expect("a verified plan")
-        .bound
-        .expect("a finite bound")
-        .upper_bound
+    let report = problem.solve(&with_gap(1e-3)).unwrap();
+    report.bound.expect("a finite bound").upper_bound
 }
 
 #[test]

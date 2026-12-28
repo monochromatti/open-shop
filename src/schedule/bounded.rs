@@ -5,30 +5,18 @@
 //! then differs from that of the same controls on the case's steps by the
 //! error of these. See [`ObjectiveBound::value_on_case_steps`].
 
-use super::solve::{Found, SearchEvent, Start, Trace};
+use super::solve::{Found, SolveReport, Start, Trace};
 use crate::{
-    BoundScope, BoundedSchedule, Error, ObjectiveBound, PreparedProblem, Schedule, SolveOptions,
+    BoundScope, Error, ObjectiveBound, PreparedProblem, Schedule, SolveOptions,
     deadline::Deadline,
     optimization::bound::{Search, relative_gap},
 };
 use std::time::{Duration, Instant};
 
-/// A case-wide search, whether or not it met the requested gap. Times start
-/// after case preparation and include rechecking a saved schedule.
-#[derive(Debug)]
-pub struct BoundedReport {
-    /// The best schedule that passed reconstruction and finer replay, with its
-    /// bound when one was found in time. Absent if none did, which does not
-    /// establish infeasibility.
-    pub verified: Option<BoundedSchedule>,
-    /// Numerical upper bound on the income of every schedule on the time steps
-    /// of the case, when a finite bound was found in time.
+pub(super) struct Compared {
+    pub schedule: Option<Schedule>,
+    pub bound: Option<ObjectiveBound>,
     pub upper_bound: Option<f64>,
-    /// When a schedule first passed reconstruction and finer replay.
-    pub first_verified: Option<Duration>,
-    pub elapsed: Duration,
-    /// Steps in the order they finished.
-    pub events: Vec<SearchEvent>,
 }
 
 impl PreparedProblem<'_> {
@@ -55,45 +43,32 @@ impl PreparedProblem<'_> {
         ObjectiveBound::new(self, &schedule, scope, &relaxation)
     }
 
-    /// Improve a feasible schedule with the ordinary search. `scope` can hold
-    /// its unit states. The time allowance is shared by bounding and dispatch.
-    pub fn improve_with_bound(
-        &self,
-        incumbent: &Schedule,
-        scope: BoundScope,
-        options: &SolveOptions,
-    ) -> Result<BoundedSchedule, Error> {
-        let mut trace = Trace::new(Instant::now());
-        let start = self.feasible_start(incumbent)?;
-        let (controls, time) = (start.controls()?, (&start.time, start.transport_substeps));
-        let start = Some((&controls, Some(time)));
-        let found = self.search_schedule(options, start, scope, 0., &mut trace)?;
-        self.compare(found, scope)?
-            .0
-            .ok_or_else(|| Error::NoSolution("the supplied schedule failed finer replay".into()))
-    }
-
-    /// Search all plans of the case until the gap is met, starting from a saved
-    /// schedule if there is one.
-    pub(crate) fn solve_bounded_case(
+    /// Search plans of the case, starting from a saved schedule if there is one.
+    pub(crate) fn solve_case(
         &self,
         start: Option<Start>,
         options: &SolveOptions,
-        max_relative_gap: f64,
-    ) -> Result<BoundedReport, Error> {
+    ) -> Result<SolveReport, Error> {
+        options.validate()?;
+        if options.scope == BoundScope::ScheduleUnitCommitment && start.is_none() {
+            return Err(Error::Input(
+                "ScheduleUnitCommitment requires a starting schedule or controls".into(),
+            ));
+        }
         let mut trace = Trace::new(Instant::now());
         let deadline = Deadline::after(trace.started, options.time_limit);
-        let mut found = self.search_schedule(
-            options,
-            start,
-            BoundScope::Case,
-            max_relative_gap,
-            &mut trace,
-        )?;
-        // The linear programs can overestimate generation. With a verified
-        // schedule, continue with the spatial model. A failure here keeps the
-        // bound from the first pass.
-        if let (Some(schedule), Ok(relaxation)) = (&found.schedule, &found.relaxation)
+        // A gap finer than the time steps can resolve is not sought unless asked.
+        let target_gap = options
+            .max_relative_gap
+            .unwrap_or(options.time_accuracy.relative_objective);
+        let mut found =
+            self.search_schedule(options, start, options.scope, target_gap, &mut trace)?;
+        // When a gap is requested, linear programs can overestimate generation.
+        // With a verified schedule, continue with the spatial model. A failure
+        // here keeps the bound from the first pass.
+        if let Some(max_relative_gap) = options.max_relative_gap
+            && options.scope == BoundScope::Case
+            && let (Some(schedule), Ok(relaxation)) = (&found.schedule, &found.relaxation)
             && schedule.validation.feasible
             && relative_gap(relaxation.upper_bound, schedule.objective) > max_relative_gap
             && deadline.remaining() > 0.01
@@ -106,10 +81,11 @@ impl PreparedProblem<'_> {
                 found.relaxation = Ok(tighter);
             }
         }
-        let (verified, upper_bound) = self.compare(found, BoundScope::Case)?;
-        Ok(BoundedReport {
-            verified,
-            upper_bound,
+        let compared = self.compare(found, options.scope, options.max_relative_gap.is_some())?;
+        Ok(SolveReport {
+            schedule: compared.schedule,
+            bound: compared.bound,
+            upper_bound: compared.upper_bound,
             first_verified: trace.first_verified,
             elapsed: trace.started.elapsed(),
             events: trace.events,
@@ -117,33 +93,41 @@ impl PreparedProblem<'_> {
     }
 
     /// The verified schedule with its bound, and the upper bound. A time limit
-    /// before any finite bound keeps a verified schedule without one.
+    /// before any finite bound keeps a verified schedule without one; when no
+    /// gap was requested, any relaxation failure beside a verified schedule
+    /// keeps the schedule without a bound.
     pub(super) fn compare(
         &self,
         found: Found,
         scope: BoundScope,
-    ) -> Result<(Option<BoundedSchedule>, Option<f64>), Error> {
+        require_bound: bool,
+    ) -> Result<Compared, Error> {
         let verified = found.schedule.filter(|s| s.validation.feasible);
         match (verified, found.relaxation) {
             (Some(schedule), Ok(relaxation)) => {
                 let bound = ObjectiveBound::new(self, &schedule, scope, &relaxation)?;
                 let upper_bound = bound.upper_bound;
-                Ok((
-                    Some(BoundedSchedule {
-                        schedule,
-                        bound: Some(bound),
-                    }),
-                    Some(upper_bound),
-                ))
+                Ok(Compared {
+                    schedule: Some(schedule),
+                    bound: Some(bound),
+                    upper_bound: Some(upper_bound),
+                })
             }
-            (Some(schedule), Err(Error::TimeLimit)) => Ok((
-                Some(BoundedSchedule {
-                    schedule,
-                    bound: None,
-                }),
-                None,
-            )),
-            (None, Ok(relaxation)) => Ok((None, Some(relaxation.upper_bound))),
+            (Some(schedule), Err(Error::TimeLimit)) => Ok(Compared {
+                schedule: Some(schedule),
+                bound: None,
+                upper_bound: None,
+            }),
+            (Some(schedule), Err(_)) if !require_bound => Ok(Compared {
+                schedule: Some(schedule),
+                bound: None,
+                upper_bound: None,
+            }),
+            (None, Ok(relaxation)) => Ok(Compared {
+                schedule: None,
+                bound: None,
+                upper_bound: Some(relaxation.upper_bound),
+            }),
             (_, Err(error)) => Err(error),
         }
     }

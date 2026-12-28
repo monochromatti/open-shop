@@ -22,11 +22,12 @@ In Rust, prepare a `ScheduleCase` and solve it:
 
 ```rust,ignore
 let mut problem = straum::SchedulingProblem::new(&case)?;
-let schedule = problem.solve(&straum::SolveOptions::default())?.schedule;
+let report = problem.solve(&straum::SolveOptions::default())?;
+let schedule = report.schedule.expect("verified schedule");
 ```
 
-Check `schedule.validation.feasible` before using the result.
-The same problem can accept updated forecasts, advance through executed
+A returned schedule has already passed independent reconstruction and finer
+replay. The same problem can accept updated forecasts, advance through executed
 intervals, and be saved and restored with Serde. See the [Rust user guide](docs/guide.md)
 and [Describing a watercourse](docs/watercourse.md).
 
@@ -56,8 +57,8 @@ Outside Nix, building requires Rust 1.98 or newer, SCIP and libclang.
    physical and operating limits and the replay tolerances. The best verified
    income tells the search which branches can still improve on it.
 
-To require a numerical objective gap before saving a schedule, call
-`problem.solve_with_gap(&options, 0.05)?` for a 5% target. The solver
+To require a numerical objective gap before saving a schedule, set
+`max_relative_gap: Some(0.05)` in `SolveOptions` for a 5% target. The solver
 compares a verified physical schedule with a case-wide upper bound on
 the same hydraulic grid. Use `objective_bound` to evaluate an existing
 schedule separately. See the [guide](docs/guide.md#objective-bounds)

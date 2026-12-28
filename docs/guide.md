@@ -18,8 +18,8 @@ use straum::{ScheduleCase, SchedulingProblem, SolveOptions};
 
 fn optimize(case: &ScheduleCase) -> Result<(), straum::Error> {
     let mut problem = SchedulingProblem::new(case)?;
-    let schedule = problem.solve(&SolveOptions::default())?.schedule;
-    if schedule.validation.feasible {
+    let report = problem.solve(&SolveOptions::default())?;
+    if let Some(schedule) = report.schedule {
         println!("Objective: {}", schedule.objective);
     }
     Ok(())
@@ -36,18 +36,18 @@ nix develop -c cargo run --release -p straum --example schedule -- case.json 60
 
 | Method | Purpose |
 | --- | --- |
-| `solve(&options)` | Search over discrete choices and nonlinear dispatch, starting from saved controls. Returns the schedule and the timed search steps. |
-| `solve_with_gap(&options, gap)` | The same search, until a case-wide objective bound is within `gap`. Saves the schedule only then. |
+| `solve(&options)` | Search over discrete choices and nonlinear dispatch, starting from saved controls. Returns the best verified schedule, any upper bound, and the timed search steps. |
 | `start_from(controls)` | Start the next solve from supplied controls. |
 | `refine(&controls, &options)` | Improve continuous dispatch with discrete choices fixed. Retain a better verified starting schedule. |
 | `reconstruct(&controls)` | Solve the hydraulic equations for prescribed controls, without optimization. |
 | `validate_replay(&schedule, &accuracy)` | Independently reconstruct on finer time partitions and compare integration error. |
 
-Use a result only if `schedule.validation.feasible`. A reconstruction checks
-feasibility on its own grid; when checking replay yourself, require both
-`fine.validation.feasible` and `error.converged()`. Neither establishes global
-optimality or a continuous-time error bound. `SolveOptions` sets the time
-allowance, iteration limit, nonlinear tolerance and time accuracy.
+A schedule returned by `solve` has already passed reconstruction and finer
+replay. A plain `reconstruct` checks feasibility on its own grid; when checking
+replay yourself, require both `fine.validation.feasible` and
+`error.converged()`. Neither establishes global optimality or a continuous-time
+error bound. `SolveOptions` sets the time allowance, optional target gap,
+search scope, iteration limit, nonlinear tolerance and time accuracy.
 
 | Error | Meaning |
 | --- | --- |
@@ -99,23 +99,22 @@ SCIP can tighten it within the remaining allowance.
 `BoundScope::ScheduleUnitCommitment` fixes the supplied unit states; both scopes
 enforce case prescriptions. The report gives the reconstructed value, the best
 upper bound, absolute and relative gaps, and `coupled_upper_bound` from the
-nonlinear pass when available. `improve_with_bound(&schedule, scope, &options)`
-improves the schedule with the ordinary search and returns it with its bound.
+nonlinear pass when available.
 
 To require a gap before saving a plan:
 
 ```rust,ignore
-let options = straum::SolveOptions { time_limit: 30., ..Default::default() };
-let report = problem.solve_with_gap(&options, 0.05)?;
-match report.verified {
-    Some(result) if result.bound.as_ref().is_some_and(|b| b.relative_gap <= 0.05) => {
-        save(result.schedule)
-    }
-    Some(result) => match result.bound {
-        Some(bound) => println!("gap {} too wide", bound.relative_gap),
-        None => println!("verified schedule, no finite bound in time"),
-    },
-    None => println!("no verified schedule below {:?}", report.upper_bound),
+let options = straum::SolveOptions {
+    time_limit: 30.,
+    max_relative_gap: Some(0.05),
+    ..Default::default()
+};
+let report = problem.solve(&options)?;
+match (report.schedule, report.bound) {
+    (Some(schedule), Some(bound)) if bound.relative_gap <= 0.05 => save(schedule),
+    (Some(_), Some(bound)) => println!("gap {} too wide", bound.relative_gap),
+    (Some(_), None) => println!("verified schedule, no finite bound in time"),
+    (None, _) => println!("no verified schedule below {:?}", report.upper_bound),
 }
 ```
 
@@ -124,7 +123,7 @@ checked after reconstruction and finer replay. The report holds the best
 verified schedule even when its gap exceeds the target or time runs out before
 the first finite bound, and the search tightens a finite bound in the time that
 is left, but only a schedule whose finite bound meets the target becomes the
-saved plan. `verified` is absent if no schedule passed, which does not prove
+saved plan. `schedule` is absent if no schedule passed, which does not prove
 infeasibility. Invalid inputs, infeasibility, solver failures and a time limit
 before any verified schedule or finite bound are errors. All stages share one
 cooperative allowance: model translation and native solver calls may finish
@@ -148,14 +147,14 @@ Reuse the same problem after input changes or execution of a schedule:
 
 ```rust,ignore
 let mut problem = SchedulingProblem::new(&case)?;
-let first = problem.solve(&options)?.schedule;
+let first = problem.solve(&options)?.schedule.expect("verified schedule");
 problem.advance(executed_through)?;
 problem.update(|inputs| inputs.prices = new_prices)?;
-let next = problem.solve(&options)?.schedule;
+let next = problem.solve(&options)?.schedule.expect("verified schedule");
 
 let checkpoint = serde_json::to_vec(&problem)?;
 let mut restored: SchedulingProblem<'static> = serde_json::from_slice(&checkpoint)?;
-let next = restored.solve(&options)?.schedule;
+let next = restored.solve(&options)?.schedule.expect("verified schedule");
 ```
 
 A rejected update leaves the previous problem intact. Saved controls warm-start

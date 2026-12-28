@@ -126,7 +126,7 @@ fn a_priced_tunnel_floor_charges_the_shortfall_without_moving_water() {
         .unwrap()
         .solve(&SolveOptions::default())
         .map(|r| r.schedule);
-    assert!(s.is_err() || !s.unwrap().validation.feasible);
+    assert!(s.is_err() || s.unwrap().is_none());
 }
 
 #[test]

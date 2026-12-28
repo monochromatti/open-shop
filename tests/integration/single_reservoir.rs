@@ -131,8 +131,7 @@ fn historical_output_can_exceed_new_limits_but_transition_must_obey_ramps() {
         .unwrap();
     assert!((initial_power - 8.).abs() < 1e-5);
     case.limits[0] = power(-6.);
-    let result = try_solve(&case).unwrap();
-    assert!(!result.validation.feasible);
+    assert!(try_solve(&case).is_err());
 }
 
 #[test]
@@ -178,7 +177,7 @@ fn a_unit_runs_at_a_loss_only_while_stopping_costs_more() {
         let lost = if runs { loss } else { cost };
         let result = SchedulingProblem::new(&case)
             .unwrap()
-            .solve_with_gap(&SolveOptions::default(), 1e-4)
+            .solve(&with_gap(1e-4))
             .unwrap()
             .reached(1e-4);
         assert_eq!(result.schedule.commitment[0], [runs]);
@@ -314,7 +313,11 @@ fn cold_commitment_accepts_power_targets_at_the_changing_head() {
         }
         let mut problem = SchedulingProblem::new(&case).unwrap();
         assert!(problem.reconstruct(&controls).unwrap().validation.feasible);
-        let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
+        let result = problem
+            .solve(&SolveOptions::default())
+            .unwrap()
+            .schedule
+            .unwrap();
         assert!(result.validation.feasible, "{:?}", result.validation);
         assert!((result.unit_power[0][0] - target).abs() < 1e-6);
         if !power_only {
@@ -337,7 +340,11 @@ fn commitment_search_can_improve_on_supplied_controls() {
     let initial = problem.reconstruct(&controls).unwrap();
     assert!(initial.validation.feasible);
     problem.start_from(controls).unwrap();
-    let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    let result = problem
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .unwrap();
     assert!(result.validation.feasible);
     assert!(result.objective > initial.objective);
     assert_eq!(result.controls().unwrap().commitment, vec![vec![false]]);
@@ -357,9 +364,9 @@ fn starting_controls_are_checked_against_the_current_case() {
     let solve_from = |case: &ScheduleCase| {
         let mut problem = SchedulingProblem::new(case).unwrap();
         problem.start_from(controls.clone()).unwrap();
-        problem.solve(&options).unwrap().schedule
+        problem.solve(&options)
     };
-    let feasible = solve_from(&case);
+    let feasible = solve_from(&case).unwrap().schedule.unwrap();
     assert!(feasible.validation.feasible);
     assert!(feasible.time_error.unwrap().converged());
     // With the unit required to run, no schedule can meet this minimum storage.
@@ -369,8 +376,10 @@ fn starting_controls_are_checked_against_the_current_case() {
             .at(1.)
             .min(3e6),
     );
-    let shortfall = solve_from(&case);
-    assert!(!shortfall.validation.feasible);
+    assert!(matches!(
+        solve_from(&case),
+        Err(Error::Infeasible(_)) | Ok(SolveReport { schedule: None, .. })
+    ));
 }
 
 #[test]

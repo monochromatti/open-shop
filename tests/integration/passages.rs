@@ -679,7 +679,7 @@ fn dispatch_supplies_a_station_at_a_junction() {
 fn solve(c: &ScheduleCase) -> (Schedule, ObjectiveBound) {
     let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(c).unwrap();
-    let s = problem.solve(&options).unwrap().schedule;
+    let s = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.time_error.as_ref().unwrap().converged());
     let bound = problem.objective_bound(&s, BoundScope::Case, 2.).unwrap();
@@ -809,7 +809,8 @@ fn check_inflow_values(c: &ScheduleCase) -> Schedule {
             .unwrap()
             .solve(&options)
             .unwrap()
-            .schedule;
+            .schedule
+            .unwrap();
         assert!(s.validation.feasible, "{:?}", s.validation);
         s
     };
@@ -914,7 +915,10 @@ fn flow_over_a_crest_is_bounded_by_its_passage() {
         c.system.tunnels[0].capacity = 20.;
         let mut problem = SchedulingProblem::new(&c).unwrap();
         problem
-            .solve_with_gap(&options, 0.01)
+            .solve(&SolveOptions {
+                max_relative_gap: Some(0.01),
+                ..options.clone()
+            })
             .unwrap()
             .reached(0.01);
     }
@@ -933,7 +937,7 @@ fn the_bound_of_a_gated_passage_closes_to_a_hundredth_of_a_percent() {
     let mut c = case(passage, a, b, 2);
     c.system.tunnels[0].gate = Some(Gate::positions(vec![0., 1.]));
     let mut problem = SchedulingProblem::new(&c).unwrap();
-    let solution = problem.solve_with_gap(&SolveOptions::default(), 1e-4);
+    let solution = problem.solve(&with_gap(1e-4));
     let solution = solution.unwrap().reached(1e-4);
     assert_eq!(solution.schedule.tunnel_opening[0], [1., 1.]);
 }
@@ -942,7 +946,7 @@ fn the_bound_of_a_gated_passage_closes_to_a_hundredth_of_a_percent() {
 fn bound_without_a_plan(c: &ScheduleCase) -> f64 {
     let mut problem = SchedulingProblem::new(c).unwrap();
     problem
-        .solve_with_gap(&SolveOptions::default(), 1e-2)
+        .solve(&with_gap(1e-2))
         .unwrap()
         .upper_bound
         .expect("a finite bound")

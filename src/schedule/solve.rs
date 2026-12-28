@@ -13,18 +13,27 @@
 
 use crate::optimization::bound::{Candidate, Relaxation, Search};
 use crate::{
-    BoundScope, Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions,
-    SolverStatus,
+    BoundScope, Controls, Error, ObjectiveBound, PreparedProblem, Schedule, ScheduleTime,
+    SolveOptions, SolverStatus,
     deadline::Deadline,
     optimization::start::{DiscreteControls, StartingPoint},
 };
 use std::time::{Duration, Instant};
 
-/// A schedule from an ordinary solve with the steps that produced it.
-/// Times start after case preparation and include a warm-start replay.
+/// Result of a solve: the best verified schedule, any upper bound on the time
+/// steps of the case, and the timed search steps. Times start after case
+/// preparation and include a warm-start replay.
 #[derive(Clone, Debug)]
 pub struct SolveReport {
-    pub schedule: Schedule,
+    /// The best schedule that passed reconstruction and finer replay. Absent
+    /// if none did, which does not establish infeasibility.
+    pub schedule: Option<Schedule>,
+    /// Comparison of `schedule` with the upper bound, when both a verified
+    /// schedule and a finite bound were found in time.
+    pub bound: Option<ObjectiveBound>,
+    /// Numerical upper bound on the income of every schedule on the time steps
+    /// of the case, when a finite bound was found in time.
+    pub upper_bound: Option<f64>,
     /// When a schedule first passed reconstruction and finer replay.
     /// Absent if no step produced a verified schedule.
     pub first_verified: Option<Duration>,
@@ -119,27 +128,6 @@ pub(super) struct Found {
 }
 
 impl PreparedProblem<'_> {
-    pub(crate) fn solve_schedule(
-        &self,
-        options: &SolveOptions,
-        start: Option<Start>,
-    ) -> Result<SolveReport, Error> {
-        let mut trace = Trace::new(Instant::now());
-        // A gap finer than the time steps can resolve is not sought.
-        let gap = options.time_accuracy.relative_objective;
-        let found = self.search_schedule(options, start, BoundScope::Case, gap, &mut trace)?;
-        let schedule = found.schedule.ok_or_else(|| match found.relaxation {
-            Err(error @ Error::Infeasible(_)) => error,
-            _ => Error::NoSolution("no plan passed the hydraulic equations and limits".into()),
-        })?;
-        Ok(SolveReport {
-            schedule,
-            first_verified: trace.first_verified,
-            elapsed: trace.started.elapsed(),
-            events: trace.events,
-        })
-    }
-
     /// The one search behind every solve. Each plan is dispatched and verified
     /// on the time steps it needs, and the bound uses those of the case.
     pub(super) fn search_schedule(

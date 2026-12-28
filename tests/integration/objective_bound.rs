@@ -21,7 +21,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
         vec![0., 1.],
         vec![100.],
     );
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let mut controls = Controls {
         commitment: vec![vec![false]],
         unit_flow: vec![vec![0.]],
@@ -38,11 +38,13 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
         .objective_bound(&schedule, BoundScope::ScheduleUnitCommitment, 2.)
         .unwrap();
     assert!(fixed.absolute_gap < 1e-6);
-    let improved = problem
-        .improve_with_bound(&schedule, BoundScope::Case, &SolveOptions::default())
+    problem
+        .set_schedule(&schedule, &TimeAccuracy::default())
         .unwrap();
-    assert!(improved.schedule.validation.feasible);
-    assert!((improved.schedule.objective - analytic).abs() < 1e-4);
+    let improved = problem.solve(&with_gap(0.)).unwrap();
+    let improved_schedule = improved.schedule.expect("a verified schedule");
+    assert!(improved_schedule.validation.feasible);
+    assert!((improved_schedule.objective - analytic).abs() < 1e-4);
     assert!(improved.bound.expect("a finite bound").relative_gap < 1e-6);
     controls.commitment[0][0] = true;
     controls.unit_flow[0][0] = 10.;
@@ -60,7 +62,11 @@ fn global_bound_encloses_the_reconstructed_tabulated_network() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    let schedule = problem
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .unwrap();
     assert!(schedule.validation.feasible);
     let bound = problem
         .objective_bound(&schedule, BoundScope::Case, 1.)
@@ -122,7 +128,7 @@ fn spatial_bound_couples_penstock_pressure_and_turbine_power() {
     // Without a schedule, the search must close the gap by itself.
     let cold = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 1e-5)
+        .solve(&with_gap(1e-5))
         .unwrap()
         .reached(1e-5);
     assert!((cold.schedule.objective - exact).abs() <= 1e-5 * exact);
@@ -260,7 +266,10 @@ fn single_penstock_bound_covers_drawdown_after_cold_projection() {
     let options = SolveOptions::default();
     for _ in 0..2 {
         let result = problem
-            .solve_with_gap(&options, accuracy / exact)
+            .solve(&SolveOptions {
+                max_relative_gap: Some(accuracy / exact),
+                ..options.clone()
+            })
             .unwrap()
             .reached(accuracy / exact);
         assert!(result.bound.upper_bound >= exact - 1e-4);
@@ -285,11 +294,17 @@ fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions::default();
     let cold = problem
-        .solve_with_gap(&options, 0.05)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.05),
+            ..options.clone()
+        })
         .unwrap()
         .reached(0.05);
     let warm = problem
-        .solve_with_gap(&options, 0.05)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.05),
+            ..options.clone()
+        })
         .unwrap()
         .reached(0.05);
     for result in [&cold, &warm] {
@@ -312,10 +327,7 @@ fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     // tangent for the right branch contributes, exactly at its optimum.
     let exact = 100. * 0.00981 * 0.9 * 8. * (100. - 5. - 0.05 * 8. * 8.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let result = problem
-        .solve_with_gap(&SolveOptions::default(), 1e-5)
-        .unwrap()
-        .reached(1e-5);
+    let result = problem.solve(&with_gap(1e-5)).unwrap().reached(1e-5);
     assert!(result.schedule.validation.feasible);
     assert!((result.schedule.objective - exact).abs() < 1e-4);
     assert!((result.bound.upper_bound - exact).abs() < 1e-4);
@@ -342,7 +354,10 @@ fn parallel_penstocks_enclose_the_analytic_optimum() {
         .set_schedule(&schedule, &options.time_accuracy)
         .unwrap();
     let result = problem
-        .solve_with_gap(&options, 1e-5)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(1e-5),
+            ..options.clone()
+        })
         .unwrap()
         .reached(1e-5);
     assert!(result.bound.upper_bound >= exact - 1e-5);
@@ -360,14 +375,14 @@ fn cold_dispatch_restores_the_minimum_head_at_a_binding_discharge() {
     // request must continue until the physical gap closes.
     let projected = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 0.6)
+        .solve(&with_gap(0.6))
         .unwrap()
         .reached(0.6);
     assert!(projected.schedule.validation.feasible);
     assert!(projected.schedule.objective <= exact + 1e-4);
     let result = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 1e-5)
+        .solve(&with_gap(1e-5))
         .unwrap()
         .reached(1e-5);
     assert!(result.schedule.validation.feasible);
@@ -418,7 +433,10 @@ fn reservoir_planes_bound_drawdown_through_oppositely_oriented_pipes() {
         .set_schedule(&schedule, &options.time_accuracy)
         .unwrap();
     let result = problem
-        .solve_with_gap(&options, 0.01)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.01),
+            ..options.clone()
+        })
         .unwrap()
         .reached(0.01);
     assert!(result.bound.upper_bound >= exact - 1e-5);
@@ -453,7 +471,10 @@ fn stored_energy_bounds_partial_load_over_unequal_steps() {
         .set_schedule(&schedule, &options.time_accuracy)
         .unwrap();
     let result = problem
-        .solve_with_gap(&options, 1e-5)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(1e-5),
+            ..options.clone()
+        })
         .unwrap()
         .reached(1e-5);
     assert!(result.bound.upper_bound >= exact - 1e-5);
@@ -521,7 +542,10 @@ fn best_of_all_plans(case: &ScheduleCase, options: &SolveOptions) -> (f64, usize
             prescribe(&mut fixed, &unit.name, on.collect());
         }
         let schedule = SchedulingProblem::new(&fixed).unwrap().solve(options);
-        if let Ok(straum::SolveReport { schedule, .. }) = schedule
+        if let Ok(straum::SolveReport {
+            schedule: Some(schedule),
+            ..
+        }) = schedule
             && schedule.validation.feasible
         {
             best = best.max(schedule.objective);
@@ -541,15 +565,13 @@ fn no_commitment_exceeds_the_reported_bound() {
         // The power envelopes of a complete plan can leave some gap.
         let result = SchedulingProblem::new(&case)
             .unwrap()
-            .solve_with_gap(&options, gap)
+            .solve(&SolveOptions {
+                max_relative_gap: Some(gap),
+                ..options.clone()
+            })
             .unwrap();
         let (value, bound) = (
-            result
-                .verified
-                .unwrap()
-                .bound
-                .expect("a finite bound")
-                .feasible_value,
+            result.bound.expect("a finite bound").feasible_value,
             result.upper_bound.expect("a finite bound"),
         );
         assert!(bound >= best - 1e-5 * best, "{bound} below {best}");
@@ -575,17 +597,22 @@ fn a_plan_with_finer_steps_than_the_case_is_compared_on_both() {
         ..Default::default()
     };
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let report = problem.solve_with_gap(&options, 1.).unwrap();
-    let Some(result) = report.verified else {
+    let report = problem
+        .solve(&SolveOptions {
+            max_relative_gap: Some(1.),
+            ..options.clone()
+        })
+        .unwrap();
+    let Some(schedule) = report.schedule else {
         panic!("no verified schedule: {:?}", report.events);
     };
-    let bound = result.bound.expect("a finite bound");
-    assert!(result.schedule.grid.len() > case.grid.len());
-    assert!(bound.upper_bound >= result.schedule.objective);
-    let coarse = problem.reconstruct(&result.schedule.controls().unwrap());
+    let bound = report.bound.expect("a finite bound");
+    assert!(schedule.grid.len() > case.grid.len());
+    assert!(bound.upper_bound >= schedule.objective);
+    let coarse = problem.reconstruct(&schedule.controls().unwrap());
     let value = bound.value_on_case_steps.unwrap();
     assert!((value - coarse.unwrap().objective).abs() < 1e-6 * value.abs());
-    replay_finer(&problem, &result.schedule);
+    replay_finer(&problem, &schedule);
 }
 
 /// Two equal units at a lake with a constant level of 100 m and enough water
@@ -628,7 +655,7 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
     let full = 100. * 0.00981 * 100. * 0.9 * 10. - 10.;
 
     let free = equal_units_case();
-    let problem = SchedulingProblem::new(&free).unwrap();
+    let mut problem = SchedulingProblem::new(&free).unwrap();
     let plan = problem
         .reconstruct(&Controls {
             commitment: vec![vec![false], vec![true]],
@@ -636,12 +663,17 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
             ..Default::default()
         })
         .unwrap();
+    problem.set_schedule(&plan, &options.time_accuracy).unwrap();
     let improved = problem
-        .improve_with_bound(&plan, BoundScope::ScheduleUnitCommitment, &options)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.),
+            scope: BoundScope::ScheduleUnitCommitment,
+            ..options.clone()
+        })
         .unwrap();
     let bound = improved.bound.expect("a finite bound");
     assert!(bound.upper_bound >= full - 1e-4, "{bound:?}");
-    assert!((improved.schedule.objective - full).abs() < 1e-4);
+    assert!((improved.schedule.unwrap().objective - full).abs() < 1e-4);
 
     let mut reserve = equal_units_case();
     let group = serde_json::json!({
@@ -656,7 +688,10 @@ fn a_rule_for_one_of_two_equal_units_keeps_the_best_plan() {
     for case in [reserve, flow] {
         let result = SchedulingProblem::new(&case)
             .unwrap()
-            .solve_with_gap(&options, 1e-4)
+            .solve(&SolveOptions {
+                max_relative_gap: Some(1e-4),
+                ..options.clone()
+            })
             .unwrap()
             .reached(1e-4);
         assert_eq!(result.schedule.commitment, [[false], [true]]);
@@ -716,7 +751,7 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
     set_inflow(&mut case, "Lake", vec![10.5, 13., 2.4]);
     let result = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 2.)
+        .solve(&with_gap(2.))
         .unwrap()
         .reached(2.);
     assert!(result.schedule.validation.feasible);
@@ -771,7 +806,7 @@ fn the_bound_covers_the_best_plan_of_a_plant_with_reserve() {
     set_inflow(&mut case, "Lake", vec![14., 3.]);
     let result = SchedulingProblem::new(&case)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 1e-3)
+        .solve(&with_gap(1e-3))
         .unwrap()
         .reached(1e-3);
     let best = best_of_all_plans(&case, &SolveOptions::default()).0;
@@ -823,7 +858,11 @@ fn the_size_of_a_bypass_that_no_good_schedule_uses_does_not_loosen_the_bound() {
         }))
         .unwrap();
         let mut problem = SchedulingProblem::new(&case).unwrap();
-        let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
+        let schedule = problem
+            .solve(&SolveOptions::default())
+            .unwrap()
+            .schedule
+            .unwrap();
         problem
             .objective_bound(&schedule, BoundScope::ScheduleUnitCommitment, 1.)
             .unwrap()
@@ -899,7 +938,7 @@ fn a_bound_divides_the_steps_that_are_too_coarse_for_its_accuracy() {
     );
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let mut options = SolveOptions::default();
-    let coarse = problem.solve(&options).unwrap().schedule;
+    let coarse = problem.solve(&options).unwrap().schedule.unwrap();
     let accuracy = &mut options.time_accuracy;
     accuracy.absolute_storage *= 0.05;
     accuracy.relative_storage *= 0.05;
@@ -907,11 +946,16 @@ fn a_bound_divides_the_steps_that_are_too_coarse_for_its_accuracy() {
     let (_, error) = problem.validate_replay(&coarse, accuracy).unwrap();
     assert!(!error.converged());
     let result = problem
-        .improve_with_bound(&coarse, BoundScope::ScheduleUnitCommitment, &options)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.),
+            scope: BoundScope::ScheduleUnitCommitment,
+            ..options.clone()
+        })
         .unwrap();
-    assert!(result.schedule.grid.len() > coarse.grid.len());
+    let refined = result.schedule.expect("a verified schedule");
+    assert!(refined.grid.len() > coarse.grid.len());
     let accuracy = &options.time_accuracy;
-    let (fine, error) = problem.validate_replay(&result.schedule, accuracy).unwrap();
+    let (fine, error) = problem.validate_replay(&refined, accuracy).unwrap();
     assert!(fine.validation.feasible && error.converged());
 }
 
@@ -928,7 +972,13 @@ fn the_bound_uses_the_head_that_balances_an_intake() {
     );
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions::default();
-    let result = problem.solve_with_gap(&options, 1.).unwrap().reached(1.);
+    let result = problem
+        .solve(&SolveOptions {
+            max_relative_gap: Some(1.),
+            ..options.clone()
+        })
+        .unwrap()
+        .reached(1.);
     assert!(!result.schedule.commitment[0].contains(&true));
 }
 
@@ -944,7 +994,7 @@ fn a_better_plan_may_need_finer_steps_than_the_known_one() {
         vec![50.; 2],
     );
     case.system.tunnels[1].passage = Element::loss(0.04).into();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
     let idle = Controls {
         commitment: vec![vec![false; 2]],
         unit_flow: vec![vec![0.; 2]],
@@ -953,11 +1003,17 @@ fn a_better_plan_may_need_finer_steps_than_the_known_one() {
     };
     let idle = problem.reconstruct(&idle).unwrap();
     let options = SolveOptions::default();
+    problem.set_schedule(&idle, &options.time_accuracy).unwrap();
     let better = problem
-        .improve_with_bound(&idle, BoundScope::Case, &options)
-        .unwrap();
-    assert!(better.schedule.commitment[0].iter().all(|&on| on));
-    assert!(better.schedule.grid.len() > idle.grid.len());
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.),
+            ..options
+        })
+        .unwrap()
+        .schedule
+        .expect("a verified schedule");
+    assert!(better.commitment[0].iter().all(|&on| on));
+    assert!(better.grid.len() > idle.grid.len());
 }
 
 /// Lowering its power on request, a unit must stay above its least flow. That
@@ -980,7 +1036,10 @@ fn a_reserve_lasts_until_the_end_of_the_hour() {
     let mut problem = SchedulingProblem::new(&case).unwrap();
     // The next plan earns 416 less than nothing, this one 148.
     let schedule = problem
-        .solve_with_gap(&options, 0.1)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.1),
+            ..options.clone()
+        })
         .unwrap()
         .reached(0.1)
         .schedule;
@@ -1015,7 +1074,10 @@ fn a_tiny_forebay_below_a_slow_river_gets_a_schedule() {
     };
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
-        .solve_with_gap(&options, 0.03)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.03),
+            ..options.clone()
+        })
         .unwrap()
         .reached(0.03)
         .schedule;
@@ -1072,7 +1134,10 @@ fn a_pond_too_small_for_a_pause_keeps_the_unit_above_it_running() {
     let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem
-        .solve_with_gap(&options, 0.25)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.25),
+            ..options.clone()
+        })
         .unwrap()
         .reached(0.25)
         .schedule;

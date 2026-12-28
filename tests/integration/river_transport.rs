@@ -227,14 +227,19 @@ fn exact_transport_bounded_search_verifies_on_its_own_representation() {
     let (case, _) = unaveraged_step(1400.);
     let mut session = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions::default();
-    let report = session.solve_with_gap(&options, 1e-5).unwrap();
-    let Some(result) = report.verified else {
+    let report = session
+        .solve(&SolveOptions {
+            max_relative_gap: Some(1e-5),
+            ..options.clone()
+        })
+        .unwrap();
+    let Some(schedule) = report.schedule else {
         panic!("no verified plan: {:?}", report.events);
     };
     let exact = 100. * 0.00981 * 0.9 * (6. * 80. + 40.);
-    assert!((result.schedule.objective - exact).abs() < 1e-8);
-    assert!(result.bound.expect("a finite bound").upper_bound >= exact - 1e-8);
-    let fine = replay_finer(&session, &result.schedule);
+    assert!((schedule.objective - exact).abs() < 1e-8);
+    assert!(report.bound.expect("a finite bound").upper_bound >= exact - 1e-8);
+    let fine = replay_finer(&session, &schedule);
     assert!((fine.objective - exact).abs() < 1e-8);
 }
 
@@ -312,14 +317,19 @@ fn a_unit_without_enough_water_stays_off() {
     }
     let options = SolveOptions::default();
     let mut session = SchedulingProblem::new(&case).unwrap();
-    let report = session.solve_with_gap(&options, 0.05).unwrap();
-    let Some(result) = report.verified else {
+    let report = session
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.05),
+            ..options.clone()
+        })
+        .unwrap();
+    let Some(schedule) = report.schedule else {
         panic!("no verified distributed schedule: {:?}", report.events);
     };
-    let bound = result.bound.expect("a finite bound");
+    let bound = report.bound.expect("a finite bound");
     assert_eq!(bound.scope, BoundScope::Case);
-    assert!(bound.upper_bound >= result.schedule.objective);
-    let fine = replay_finer(&session, &result.schedule);
+    assert!(bound.upper_bound >= schedule.objective);
+    let fine = replay_finer(&session, &schedule);
     // B starts on but has only 500 m³ and no inflow. A single hour at
     // 5 m³/s would require 18,000 m³, so no running hour is feasible.
     assert!(case.system.units[1].history.on.last() == Some(1.));
@@ -667,7 +677,11 @@ fn short_arrival_wave_enforces_the_interior_machine_power_limit() {
     case.prices = Series::on_grid(&case.grid, vec![100.]);
     prescribe(&mut case, "Turbine", vec![true]);
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    let schedule = problem
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     replay_finer(&problem, &schedule);
     let q = schedule.controls().unwrap().unit_flow[0][0];
@@ -720,7 +734,11 @@ fn refinement_repairs_a_distributed_peak_hidden_between_endpoints() {
 fn active_storage_limit_on_a_short_wave_can_be_optimized() {
     let (case, _) = limited_pond_wave();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    let schedule = problem
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     replay_finer(&problem, &schedule);
     // The peak is at t = 0.26 - q/150, where arrival equals
@@ -812,7 +830,11 @@ fn chained_flow_dependent_distributed_merge_and_fork_conserves_water_and_bounds(
     case.system.rivers = vec![river_a, river_b, combined, left, right, spill];
 
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    let schedule = problem
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     assert!(schedule.validation.water_balance < 1e-6);
     replay_finer(&problem, &schedule);
@@ -868,7 +890,10 @@ fn dispersed_turbine_outfall_respects_a_shared_downstream_capacity() {
             let mut problem = SchedulingProblem::new(&case).unwrap();
             let options = SolveOptions::default();
             let result = problem
-                .solve_with_gap(&options, 1e-5)
+                .solve(&SolveOptions {
+                    max_relative_gap: Some(1e-5),
+                    ..options.clone()
+                })
                 .unwrap()
                 .reached(1e-5);
             let exact = 100. * 0.00981 * 0.9 * 100. * optimum;
@@ -904,7 +929,7 @@ fn a_pond_too_small_for_an_arrival_that_stops_makes_the_case_infeasible() {
             .map(|r| r.schedule)
     };
     assert!(matches!(solve(&case, 1780.), Err(Error::Infeasible(_))));
-    assert!(solve(&case, 1820.).unwrap().validation.feasible);
+    assert!(solve(&case, 1820.).unwrap().unwrap().validation.feasible);
     case.grid = vec![0., 0.5, 1., 1.5, 1.75, 2., 3.];
-    assert!(solve(&case, 1000.).unwrap().validation.feasible);
+    assert!(solve(&case, 1000.).unwrap().unwrap().validation.feasible);
 }

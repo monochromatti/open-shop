@@ -163,7 +163,10 @@ fn a_sluice_gate_opens_as_far_as_the_required_release_needs() {
     let options = SolveOptions::default();
     let result = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(&options, 1e-3)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(1e-3),
+            ..options.clone()
+        })
         .unwrap()
         .reached(1e-3);
     let s = result.schedule;
@@ -264,7 +267,10 @@ fn the_bound_charges_for_spill_forced_by_the_level() {
     let options = SolveOptions::default();
     let result = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(&options, 0.1)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(0.1),
+            ..options.clone()
+        })
         .unwrap()
         .reached(0.1);
     // The level falls so fast that the hourly steps of the bound miss part of
@@ -354,7 +360,7 @@ fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
 
     let result = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 1e-5)
+        .solve(&with_gap(1e-5))
         .unwrap()
         .reached(1e-5);
     let withdrawn = &result.schedule.controls().unwrap().river_withdrawal[0];
@@ -529,7 +535,7 @@ fn the_optimized_opening_follows_the_intermediate_rating() {
         // The objective bound reads the same rating family.
         let bounded = SchedulingProblem::new(&c)
             .unwrap()
-            .solve_with_gap(&SolveOptions::default(), 1e-4)
+            .solve(&with_gap(1e-4))
             .unwrap()
             .reached(1e-4);
         let upper = bounded.bound.upper_bound;
@@ -569,7 +575,10 @@ fn a_spillway_gate_can_have_listed_positions_and_a_cost() {
     let options = SolveOptions::default();
     let solved = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(&options, 1e-4)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(1e-4),
+            ..options.clone()
+        })
         .unwrap()
         .reached(1e-4);
     let s = solved.schedule;
@@ -603,7 +612,7 @@ fn water_can_fall_into_a_river_from_a_pressure_junction() {
     ));
     let solved = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(&SolveOptions::default(), 1e-3)
+        .solve(&with_gap(1e-3))
         .unwrap()
         .reached(1e-3);
     let s = solved.schedule;

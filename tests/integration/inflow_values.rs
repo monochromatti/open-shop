@@ -52,7 +52,8 @@ fn income(case: &ScheduleCase) -> f64 {
             ..Default::default()
         })
         .unwrap()
-        .schedule;
+        .schedule
+        .unwrap();
     assert!(s.validation.feasible);
     s.objective
 }
@@ -63,7 +64,7 @@ fn income(case: &ScheduleCase) -> f64 {
 fn check(case: &ScheduleCase, hour: usize, left: f64, right: f64) {
     let mut problem = SchedulingProblem::new(case).unwrap();
     let options = SolveOptions::default();
-    let s = problem.solve(&options).unwrap().schedule;
+    let s = problem.solve(&options).unwrap().schedule.unwrap();
     let base = income(case);
     let values = problem.inflow_values(&s, &options).unwrap();
     let (loss, gain) = values.directions(0, hour).unwrap();
@@ -159,6 +160,7 @@ fn feasible_but_profitable_release_is_not_stationary() {
         .solve(&options)
         .unwrap()
         .schedule
+        .unwrap()
         .controls()
         .unwrap();
     controls.unit_flow[0][0] = 1.;
@@ -181,7 +183,7 @@ fn tabulated_cascade_prices_match_independent_one_cubic_metre_additions() {
         ..Default::default()
     };
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&options).unwrap().schedule;
+    let schedule = problem.solve(&options).unwrap().schedule.unwrap();
     let values = problem.inflow_values(&schedule, &options).unwrap();
     let prices = values.prices().unwrap();
     for (g, on) in schedule.commitment.iter().enumerate() {
@@ -197,7 +199,8 @@ fn tabulated_cascade_prices_match_independent_one_cubic_metre_additions() {
                 .unwrap()
                 .solve(&options)
                 .unwrap()
-                .schedule;
+                .schedule
+                .unwrap();
             assert!(result.validation.feasible);
             assert_eq!(result.commitment, schedule.commitment);
             let gain = result.objective - schedule.objective;
@@ -219,7 +222,7 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
     let_fall(&mut case, 0, vec![orifice]);
     let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&options).unwrap().schedule;
+    let schedule = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(schedule.time.node(0).len() > schedule.time.node(1).len());
     let values = problem.inflow_values(&schedule, &options).unwrap();
     let price = values.prices().unwrap()[0][0];
@@ -235,7 +238,8 @@ fn local_storage_and_delayed_arrivals_on_different_grids() {
                 .unwrap()
                 .solve(&options)
                 .unwrap()
-                .schedule;
+                .schedule
+                .unwrap();
             assert!(result.validation.feasible);
             assert_eq!(result.commitment, schedule.commitment);
             let same_steps = result.time == schedule.time;
@@ -280,14 +284,15 @@ fn multi_rate_spill_onset_matches_ten_and_hundred_cubic_metre_secants() {
         .unwrap()
         .solve(&accurate)
         .unwrap()
-        .schedule;
+        .schedule
+        .unwrap();
     // Set Lower's inflow so it reaches storage.max (100_000 m³) right at the
     // end of the hour with zero spill (exact spill onset).
     let gap = case.system.reservoirs[1].storage.max - *base.storage[1].last().unwrap();
     set_inflow(&mut case, "Lower", vec![gap / 3600.]);
 
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&accurate).unwrap().schedule;
+    let schedule = problem.solve(&accurate).unwrap().schedule.unwrap();
     assert!(schedule.time.node(0).len() > schedule.time.node(1).len());
     let values = problem.inflow_values(&schedule, &options).unwrap();
     assert!(values.prices().is_some());
@@ -310,7 +315,8 @@ fn multi_rate_spill_onset_matches_ten_and_hundred_cubic_metre_secants() {
             .unwrap()
             .solve(&accurate)
             .unwrap()
-            .schedule;
+            .schedule
+            .unwrap();
         assert!(result.validation.feasible);
         assert_eq!(result.commitment, schedule.commitment);
         (result.objective - schedule.objective) / h
@@ -354,6 +360,7 @@ fn profitable_slack_inside_the_activity_tolerance() {
         .solve(&options)
         .unwrap()
         .schedule
+        .unwrap()
         .controls()
         .unwrap();
     // The active cone treats the turbine as fully loaded in each hour. Half a
@@ -404,6 +411,7 @@ fn turbine_knot() -> (ScheduleCase, Controls) {
         .solve(&SolveOptions::default())
         .unwrap()
         .schedule
+        .unwrap()
         .controls()
         .unwrap();
     // Supply the exact breakpoint independently of dispatch rounding.
@@ -446,7 +454,7 @@ fn solve_lands_on_concave_turbine_knot_and_publishes_prices() {
     );
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let options = SolveOptions::default();
-    let schedule = problem.solve(&options).unwrap().schedule;
+    let schedule = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(schedule.validation.feasible);
     assert_eq!(schedule.unit_flow[0][0], 5.0);
     let values = problem.inflow_values(&schedule, &options).unwrap();

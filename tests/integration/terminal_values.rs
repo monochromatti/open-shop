@@ -58,19 +58,19 @@ fn dispatch_and_bound_agree_at_terminal_cut_switch() {
                 (report.end_value - shift - (if index == 1 { 10036. } else { 9856. })).abs() < 1e-3
             );
         }
-        let result = problem
-            .solve_with_gap(&SolveOptions::default(), 3e-5) // 0.008 of `expected`
-            .unwrap()
-            .verified
+        let report = problem
+            .solve(&with_gap(3e-5)) // 0.008 of `expected`
             .unwrap();
-        assert!(
-            (result.schedule.objective - expected).abs() < 0.01,
-            "{:?}",
-            result.bound
-        );
-        assert!((result.bound.expect("a finite bound").upper_bound - expected).abs() < 0.01);
-        assert!((result.schedule.unit_flow[0][0] - 5.).abs() < 1e-4);
-        let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
+        let schedule = report.schedule.expect("a verified schedule");
+        let bound = report.bound.expect("a finite bound");
+        assert!((schedule.objective - expected).abs() < 0.01, "{bound:?}");
+        assert!((bound.upper_bound - expected).abs() < 0.01);
+        assert!((schedule.unit_flow[0][0] - 5.).abs() < 1e-4);
+        let schedule = problem
+            .solve(&SolveOptions::default())
+            .unwrap()
+            .schedule
+            .unwrap();
         assert!(
             (schedule.objective - expected).abs() < 0.02,
             "{}",
@@ -204,12 +204,13 @@ fn neighboring_prices_can_bind_at_different_storage_breakpoints() {
     ]}]))
     .unwrap();
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let result = problem
-        .solve_with_gap(&SolveOptions::default(), 1e-4)
-        .unwrap()
-        .reached(1e-4);
+    let result = problem.solve(&with_gap(1e-4)).unwrap().reached(1e-4);
     assert!((result.schedule.unit_flow[0][0] - 5.).abs() < 1e-4);
     assert_eq!(result.schedule.terminal_income[0].binding.len(), 2);
-    let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    let result = problem
+        .solve(&SolveOptions::default())
+        .unwrap()
+        .schedule
+        .unwrap();
     assert!((result.objective - 261.45).abs() < 0.02);
 }

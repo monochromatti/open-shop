@@ -251,10 +251,11 @@ fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
     );
     let result = SchedulingProblem::new(&c)
         .unwrap()
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule;
-    assert!(!result.validation.feasible);
+        .solve(&SolveOptions::default());
+    assert!(matches!(
+        result,
+        Err(Error::Infeasible(_)) | Ok(SolveReport { schedule: None, .. })
+    ));
 }
 /// The level falls while the unit runs, so one discharge cannot give the same
 /// power throughout the interval.
@@ -270,7 +271,7 @@ fn power_held_at_every_moment_is_not_replaced_by_its_mean() {
         .unwrap()
         .solve(&options)
         .map(|r| r.schedule);
-    assert!(!held.is_ok_and(|s| s.validation.feasible));
+    assert!(!held.is_ok_and(|s| s.is_some_and(|s| s.validation.feasible)));
 }
 #[test]
 fn a_value_prescribed_while_running_does_not_start_the_unit() {
@@ -354,10 +355,13 @@ fn a_plant_is_charged_when_its_first_unit_starts_and_its_last_one_stops() {
             prescribe(&mut plan, unit, on);
         }
         let mut problem = SchedulingProblem::new(&plan).unwrap();
-        let schedule = problem.solve(&options).unwrap().schedule;
-        if !schedule.validation.feasible {
+        let Ok(SolveReport {
+            schedule: Some(schedule),
+            ..
+        }) = problem.solve(&options)
+        else {
             continue;
-        }
+        };
         let parts = problem.objective_components(&schedule).unwrap();
         let running = |t: u32| (bits >> t | bits >> (3 + t)) & 1 == 1;
         let (mut starts, mut stops, mut before) = (0., 0., false);
@@ -377,7 +381,10 @@ fn a_plant_is_charged_when_its_first_unit_starts_and_its_last_one_stops() {
     }
     let result = SchedulingProblem::new(&c)
         .unwrap()
-        .solve_with_gap(&options, 1e-4)
+        .solve(&SolveOptions {
+            max_relative_gap: Some(1e-4),
+            ..options.clone()
+        })
         .unwrap()
         .reached(1e-4);
     assert!((result.schedule.objective - best.0).abs() < 1e-3 * best.0.abs());

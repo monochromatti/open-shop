@@ -69,10 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let warm = problem.solve(&options).map(|r| r.schedule);
     let warm_seconds = start.elapsed().as_secs_f64();
-    let outcome = |schedule: Result<Schedule, straum::Error>, elapsed| match schedule {
-        Ok(schedule) => json!({
+    let outcome = |schedule: Result<Option<Schedule>, straum::Error>, elapsed| match schedule {
+        Ok(Some(schedule)) => json!({
             "feasible": schedule.validation.feasible, "objective": schedule.objective, "seconds": elapsed,
         }),
+        Ok(None) => json!({"error": "no verified schedule", "feasible": false, "seconds": elapsed}),
         Err(error) => json!({"error": error.to_string(), "feasible": false, "seconds": elapsed}),
     };
     println!(
