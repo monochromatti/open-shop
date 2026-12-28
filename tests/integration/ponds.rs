@@ -332,7 +332,7 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
     pump.electrical_efficiency = 0.95.into();
     pump.pump_characteristic = Some(characteristic.clone());
 
-    for (transport, prescribe_plan) in [
+    for (transport, use_refine) in [
         (RiverTransport::Fixed { delay: 0.5 }, false),
         (
             RiverTransport::Distributed {
@@ -348,7 +348,7 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
         reach.history = History::steps(vec![-1., 0.], vec![1.0]);
 
         let grid = vec![0., 1., 2.];
-        let mut case = ScheduleCase::new(
+        let case = ScheduleCase::new(
             HydroSystem {
                 reservoirs: vec![upper.clone(), forebay.clone()],
                 boundaries: vec![Boundary {
@@ -363,14 +363,18 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
             grid,
             vec![-80., 120.],
         );
-        if prescribe_plan {
-            prescribe(&mut case, "Turbine", vec![true, true]);
-            prescribe(&mut case, "Pump", vec![true, false]);
-        }
 
         let mut problem = SchedulingProblem::new(&case).unwrap();
-        let schedule = if prescribe_plan {
-            solve(&case)
+        let schedule = if use_refine {
+            // In hour 0 both units run; in hour 1 the distributed tail from
+            // hour 0 fills the forebay without overflowing.
+            let controls = Controls {
+                commitment: vec![vec![true, false], vec![true, false]],
+                unit_flow: vec![vec![1.0, 0.0], vec![1.1, 0.0]],
+                river_withdrawal: vec![vec![0.0, 0.0]],
+                ..Default::default()
+            };
+            problem.refine(&controls, &SolveOptions::default()).unwrap()
         } else {
             // Over a 10 m forebay head swing the linear pump relaxation has ~4.7% gap.
             let gap = 0.06;
