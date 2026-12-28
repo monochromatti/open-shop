@@ -357,7 +357,8 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
     );
 
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let gap = 1e-3;
+    // Over a 10 m forebay head swing the linear pump relaxation has ~4.7% gap.
+    let gap = 0.06;
     let solved = problem
         .solve(&SolveOptions {
             max_relative_gap: Some(gap),
