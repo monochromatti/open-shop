@@ -129,28 +129,35 @@ the completion linear program, and 17 for the first dispatch on 1 September
 2024). Over fourteen days one iteration costs twice as much, and half as many
 again are needed. Sixty seconds are barely enough there.
 
-On the fourteen-day `small-forebay-distributed` stress case, `Completion::near`
-took about 21 seconds because learned binary clauses (2,000–4,100 clauses of
-30–60 literals) were stored as general linear rows in `Program::rows`—scanning
-all of them on every decision and passing them into PIQP on every feasibility
-pump restart—while `Rows::propagate` rippled small continuous bound tightenings
-across 336 hours up to 20 visits per row. Moving learned binary clauses to
-two-watched-literal propagation in `Decisions` (keeping only Farkas rows from
-infeasible solves in `Program::rows`), reusing the propagation queue, and
-tightening the stopping limits (`VISITS = 4`, `GAIN = 0.05`) gave the following
-alternating runs on four cores:
+On the fourteen-day `small-forebay-distributed` stress case, completing a
+fractional solution into whole on/off decisions took about 21 seconds. Thousands
+of learned exclusions (2,000–4,100 on/off rules of 30–60 decisions each) were
+stored alongside the physical linear equations, so every decision re-checked
+every learned exclusion touching that unit and every restart passed all of them
+into the linear program solver. Range tightening also rippled small continuous
+bound changes across all 336 hours for up to 20 visits per row. Keeping learned
+exclusions separate—checked only when one of two watched decisions is broken,
+leaving only infeasibility cuts from failed solves in the linear program—reusing
+the propagation queue, and stopping small continuous ripples earlier (at 4
+visits and 5% minimum bound gain) gave the following alternating `schedule` runs
+on four cores (income is the mean across rounds):
 
-| Case | Allowance (s) | First schedule before (s) | First schedule after (s) | Income before | Income after |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `small-forebay-distributed`, 14 days (3 rounds) | 30 | 20.80–21.24 | 12.11–13.40 | 797,583 | 793,038 |
-| `small-forebay-distributed`, 7 days (2 rounds) | 15 | 3.15–3.33 | 2.20–2.29 | 452,747 | 449,728 |
-| `distributed`, 14 days (2 rounds) | 15 | 2.20–2.28 | 2.00–2.14 | 1,012,848 | 1,012,738 |
-| Tokke–Vinje, 1 September 2024, 7 days (2 rounds) | 35 | 13.40–13.64 | 11.53–11.63 | 5,774,791 | 5,775,074 |
-| Tokke–Vinje, 1 September 2024, 14 days (2 rounds) | 60 | 27.93–28.16 | 27.45–29.25 | 12,683,669 | 12,679,232 |
+| Case | Allowance (s) | First schedule before → after (s) | Return time before → after (s) | Income before → after |
+| --- | ---: | ---: | ---: | ---: |
+| `small-forebay-distributed`, 14 days (3 rounds) | 30 | 20.80–21.24 → 12.11–13.40 | 30.11–30.25 → 30.11–30.15 | 797,583 → 793,038 |
+| `small-forebay-distributed`, 7 days (2 rounds) | 15 | 3.15–3.33 → 2.20–2.29 | 12.18–12.67 → 9.70–9.73 | 452,747 → 449,728 |
+| `distributed`, 14 days (2 rounds) | 15 | 2.20–2.28 → 2.00–2.14 | 15.10 → 15.10–15.11 | 1,012,848 → 1,012,738 |
+| Tokke–Vinje, 1 September 2024, 7 days (2 rounds) | 35 | 13.40–13.64 → 11.53–11.63 | 35.25–35.33 → 35.16–35.28 | 5,774,791 → 5,775,074 |
+| Tokke–Vinje, 1 September 2024, 14 days (2 rounds) | 60 | 27.93–28.16 → 27.45–29.25 | 60.37–60.40 → 60.45 | 12,683,669 → 12,679,232 |
 
-The `mixed-valley` synthetic case (pressure tunnels, flow-dependent river travel
-time, and varying inflows) finds its first verified seven-day schedule in 0.76 s
-and finishes in 5.37 s (income 658,739).
+Fourteen-day Tokke–Vinje is unchanged within run-to-run spread, because its
+first-schedule time is dominated by the two linear programs and the first
+nonlinear dispatch rather than on/off completion.
+
+On a seven-day `schedule` run with a 15-second allowance, the `mixed-valley`
+synthetic case (pressure tunnels, flow-dependent river travel time, and varying
+inflows) finds its first verified schedule in 0.76 s and returns in 5.37 s
+(income 658,739).
 
 ## What did not help
 

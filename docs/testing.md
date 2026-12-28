@@ -55,7 +55,7 @@ python3 scripts/benchmark.py /tmp/baseline/schedule /tmp/candidate/schedule \
 
 The script generates hourly 24, 168 and 336 hour cases from
 [`scripts/watercourses.py`](../scripts/watercourses.py), with two daily price
-harmonics and constant inflows:
+harmonics (and constant inflows, except `mixed-valley`):
 
 | Name | Watercourse |
 | --- | --- |
@@ -66,6 +66,7 @@ harmonics and constant inflows:
 | `shared-tunnel` | One lake and four units behind one headrace tunnel |
 | `river-lakes` | Three lakes in series, joined by delayed rivers, four units |
 | `adjustable-gates` | Two lakes feeding two units through continuously adjustable gates |
+| `mixed-valley` | Pressure tunnels, a river whose travel time shortens with flow, and varying inflows |
 
 Pass `--watercourse NAME`, repeated as needed, to run only some of them.
 The script also accepts other JSON inputs. Pass an empty `--hours` list to run

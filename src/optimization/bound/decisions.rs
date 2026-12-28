@@ -11,9 +11,9 @@
 //! Σ_{D₁} x − Σ_{D₀} x ≤ |D₁| − 1
 //! ```
 //!
-//! This row is learned. It excludes no plan of the program, and prevents the
-//! same contradiction from here on. Then the decisions are withdrawn back to
-//! where the new row settles one of them the other way. This is conflict
+//! This clause is learned. It excludes no plan of the program, and prevents
+//! the same contradiction from here on. Then the decisions are withdrawn back
+//! to where the new clause settles one of them the other way. This is conflict
 //! analysis as in Achterberg, "Conflict analysis in mixed integer
 //! programming" (2007). There are finitely many such sets, so the search ends
 //! with a plan or with the proof that the program has none.
@@ -84,7 +84,7 @@ pub(super) struct Decisions {
     /// Last step of each column.
     last: Vec<Option<usize>>,
     level: usize,
-    /// For each column, the number of the last learned row that contains it.
+    /// For each column, the number of the last learned clause that contains it.
     blamed: Vec<usize>,
     learned: usize,
     work: Propagation,
@@ -174,7 +174,7 @@ impl Decisions {
                 let decided = self
                     .steps
                     .iter()
-                    .filter(|s| matches!(s.reason, Reason::Decision))
+                    .filter(|s| s.level > 0 && matches!(s.reason, Reason::Decision))
                     .map(|s| &s.change);
                 excluded(decided)
             },
@@ -261,6 +261,16 @@ impl Decisions {
     /// and propagate the forced value.
     fn add_clause(&mut self, literals: Vec<(usize, bool)>) -> Result<(), Conflict> {
         let (col, forbidden) = literals[0];
+        debug_assert!(
+            self.program.lb[col] != self.program.ub[col],
+            "asserting literal must be unfixed after backtracking"
+        );
+        debug_assert!(
+            literals[1..]
+                .iter()
+                .all(|&lit| lit_falsified(&self.program.lb, &self.program.ub, lit)),
+            "all non-asserting literals must be falsified at the backtrack level"
+        );
         let forced = if forbidden { 0. } else { 1. };
         let reason = if literals.len() == 1 {
             // Level-0 unit clause: fixed permanently, no watch needed.
@@ -314,10 +324,13 @@ impl Decisions {
                 rows: all, lb, ub, ..
             } = &mut self.program;
             let result = all.propagate(self.seed_rows.drain(..), lb, ub, &mut self.work);
-            for change in std::mem::take(&mut self.work.changes) {
+            let changes = std::mem::take(&mut self.work.changes);
+            for &change in &changes {
                 let row = change.row.expect("propagated change comes from a row");
                 self.record(change, Reason::Row(row));
             }
+            self.work.changes = changes;
+            self.work.changes.clear();
             if let Err(i) = result {
                 return Err(Conflict::Row(self.program.rows.list[i].clone()));
             }
@@ -429,7 +442,6 @@ impl Decisions {
                 }
             }
         }
-        let level = open.iter().map(|&k| self.steps[k].level).max()?;
         let mut kept = vec![];
         while let Some(k) = open.pop_last() {
             let Step {
@@ -441,13 +453,15 @@ impl Decisions {
             if *l == 0 {
                 continue;
             }
+            // `open.pop_last()` visits steps in non-increasing decision level.
+            // Keep resolving until a single binary step remains at the highest
+            // surviving level (`kept[0]`), so backtracking to `settled` leaves
+            // only that literal unfixed and immediately asserts it.
             let alone = || {
                 let next = open.last().map(|&next| self.steps[next].level);
-                next.is_none_or(|next| next < level)
+                next.is_none_or(|next| next < *l)
             };
-            // Of the latest level only one state may remain, so that the new
-            // clause settles it once that level is withdrawn.
-            let resolve = !self.program.rows.whole[change.column] || *l == level && !alone();
+            let resolve = !self.program.rows.whole[change.column] || kept.is_empty() && !alone();
             match (*reason, resolve) {
                 (Reason::Row(row_idx), true) => {
                     let terms = &self.program.rows.list[row_idx].terms;
@@ -482,11 +496,10 @@ impl Decisions {
         let levels = kept.iter().map(|&k| self.steps[k].level);
         let latest = levels.clone().max()?;
         let settled = levels.filter(|&l| l < latest).max().unwrap_or(0);
-        // Place the asserting literal (at `latest`) first and a `settled`-level
-        // literal second so 2-watched literals hold across backtracks.
-        if let Some(pos) = kept.iter().position(|&k| self.steps[k].level == latest) {
-            kept.swap(0, pos);
-        }
+        // `kept[0]` is already the unique literal at `latest`; place a
+        // `settled`-level literal at `kept[1]` so 2-watched literals hold
+        // across backtracks.
+        debug_assert_eq!(self.steps[kept[0]].level, latest);
         if kept.len() >= 2
             && let Some(pos) = kept[1..]
                 .iter()
@@ -668,5 +681,118 @@ mod tests {
         objective!(model, Max, x[0]);
         let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
         assert!(!decisions.decide(VarId(0), 1.));
+    }
+
+    /// A continuous change at level 2 whose causes all lie at level 1 must
+    /// still resolve down to a single literal at level 1 before backtracking.
+    #[test]
+    fn conflict_resolving_below_current_level_produces_valid_asserting_clause() {
+        let model = Model::new("lower-level conflict");
+        variable!(model, a, Bin);
+        variable!(model, b, Bin);
+        variable!(model, c, Bin);
+        variable!(model, 0. <= y <= 10.);
+        // At level 1: a=1 forces b=1 via row 0.
+        constraint!(model, a - b <= 0.);
+        // Row 1 links a, b, y: y >= 4*a + 4*b (so y >= 8 when a=b=1).
+        constraint!(model, y - 4. * a - 4. * b >= 0.);
+        // Row 2 forbids y >= 8 when c = 1, or even unconditionally if tight.
+        constraint!(model, y <= 7.);
+        objective!(model, Max, a + b + c);
+        let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
+        // Simulate level 1 (a=1, b=1 propagated) and level 2 (c=1, with a
+        // continuous step at level 2 whose causes are at level 1).
+        decisions.level = 1;
+        let fix = |d: &mut Decisions, col: usize, val: f64, reason: Reason| {
+            let before = (d.program.lb[col], d.program.ub[col]);
+            (d.program.lb[col], d.program.ub[col]) = (val, val);
+            d.record(
+                Change {
+                    column: col,
+                    before,
+                    after: (val, val),
+                    row: None,
+                },
+                reason,
+            );
+        };
+        fix(&mut decisions, 0, 1., Reason::Decision);
+        fix(&mut decisions, 1, 1., Reason::Row(0));
+        decisions.level = 2;
+        fix(&mut decisions, 2, 1., Reason::Decision);
+        let before_y = (decisions.program.lb[3], decisions.program.ub[3]);
+        decisions.program.lb[3] = 8.;
+        decisions.record(
+            Change {
+                column: 3,
+                before: before_y,
+                after: (8., 10.),
+                row: Some(1),
+            },
+            Reason::Row(1),
+        );
+        // Row 2 (y <= 7) is violated by the level-2 continuous step on y, whose
+        // causes are both at level 1 (a and b). `explain` must resolve b into a
+        // so only one literal at level 1 remains (`[(a, true)]`, settled = 0).
+        let (literals, settled) = decisions
+            .explain(&Conflict::Row(decisions.program.rows.list[2].clone()))
+            .unwrap();
+        assert_eq!(literals, vec![(0, true)]);
+        assert_eq!(settled, 0);
+    }
+
+    /// Multi-level backtracking with watched clauses moving across literals and
+    /// triggering clause-based conflicts and resolutions.
+    #[test]
+    fn watched_clauses_keep_every_plan_across_multi_level_backtracks() {
+        let model = Model::new("pigeonhole-like");
+        variable!(model, x[i in 0..6usize], Bin);
+        // Require at least 3 variables on, with overlapping pair/triple limits.
+        constraint!(model, sum!(x[i] for i in 0..6usize) >= 3.);
+        constraint!(model, x[0] + x[1] + x[2] <= 1.);
+        constraint!(model, x[1] + x[2] + x[3] <= 1.);
+        constraint!(model, x[2] + x[3] + x[4] <= 1.);
+        constraint!(model, x[3] + x[4] + x[5] <= 2.);
+        constraint!(model, x[0] + x[5] <= 1.);
+        objective!(model, Max, sum!(x[i] for i in 0..6usize));
+        let feasible = |x: [f64; 6]| {
+            x.iter().sum::<f64>() >= 3.
+                && x[0] + x[1] + x[2] <= 1.
+                && x[1] + x[2] + x[3] <= 1.
+                && x[2] + x[3] + x[4] <= 1.
+                && x[3] + x[4] + x[5] <= 2.
+                && x[0] + x[5] <= 1.
+        };
+        let plans: Vec<[f64; 6]> = (0..64_u32)
+            .map(|n| std::array::from_fn(|i| f64::from(n >> i & 1)))
+            .filter(|&x| feasible(x))
+            .collect();
+        assert!(!plans.is_empty());
+        let ids: Vec<_> = (0..6).map(|i| VarId(i as u32)).collect();
+        let mut decisions = Decisions::new(Program::new(&model, &[], 1e-6).unwrap());
+        for wanted in [0b111_111_u32, 0b101_010, 0b010_101, 0b110_011, 0b000_111] {
+            decisions.withdraw(0);
+            let states: Vec<_> = ids
+                .iter()
+                .map(|&v| (v, f64::from(wanted >> v.index() & 1)))
+                .collect();
+            while let Some((state, value)) = decisions.next(&states) {
+                assert!(decisions.decide(state, value));
+            }
+            let found: [f64; 6] = std::array::from_fn(|i| decisions.program.lb[i].round());
+            assert!(plans.contains(&found), "invalid plan {found:?}");
+            for plan in &plans {
+                for clause in &decisions.clauses {
+                    assert!(
+                        clause
+                            .literals
+                            .iter()
+                            .any(|&(j, forbidden)| (plan[j] > 0.5) != forbidden),
+                        "clause {:?} excluded feasible plan {plan:?}",
+                        clause.literals
+                    );
+                }
+            }
+        }
     }
 }

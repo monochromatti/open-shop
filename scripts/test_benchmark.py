@@ -49,8 +49,19 @@ class Watercourses(unittest.TestCase):
                 for lake in lakes.values():
                     self.assertLessEqual(lake["storage"]["min"], lake["initial_storage"])
                     self.assertLessEqual(lake["initial_storage"], lake["storage"]["max"])
+                    if isinstance(lake.get("inflow"), dict):
+                        self.assertEqual(lake["inflow"]["times"], list(range(48)))
+                        self.assertEqual(len(lake["inflow"]["values"]), 48)
                 plants = {p["name"] for p in system["plants"]}
+                rivers = {r["name"] for r in system.get("rivers", [])}
                 self.assertTrue(all(u["plant"] in plants for u in system["units"]))
+                self.assertTrue(
+                    all(
+                        p["discharge_river"] in rivers
+                        for p in system["plants"]
+                        if "discharge_river" in p
+                    )
+                )
 
     def test_only_the_stress_case_has_a_tiny_forebay(self):
         def seconds(name):
@@ -62,7 +73,6 @@ class Watercourses(unittest.TestCase):
         self.assertGreater(seconds("fixed"), 3600)
         self.assertLess(seconds("small-forebay"), 60)
 
-
     def test_mixed_valley_has_tunnels_flow_dependent_river_and_varying_inflow(self):
         system = CASES["mixed-valley"](48)["system"]
         self.assertTrue(
@@ -72,13 +82,21 @@ class Watercourses(unittest.TestCase):
                 for passage in tunnel["passage"]
             )
         )
-        self.assertTrue(
-            any(
-                river.get("transport", {}).get("kind") == "distributed"
-                and len(river["transport"]["curves"]) >= 2
-                for river in system["rivers"]
-            )
-        )
+        flow_rivers = [
+            river
+            for river in system["rivers"]
+            if river.get("transport", {}).get("kind") == "distributed"
+            and len(river["transport"]["curves"]) >= 2
+        ]
+        self.assertTrue(flow_rivers)
+        for river in flow_rivers:
+            curves = river["transport"]["curves"]
+            self.assertEqual(curves[0]["reference_flow"], 0.0)
+            self.assertEqual(curves[-1]["reference_flow"], river["capacity"])
+            for curve in curves:
+                self.assertAlmostEqual(sum(curve["weights"]), 1.0)
+            max_delay = max(curve["edges"][-1] for curve in curves)
+            self.assertLessEqual(river["history"]["times"][0], -max_delay)
         varying = [
             r["inflow"]["values"]
             for r in system["reservoirs"]

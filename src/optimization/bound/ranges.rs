@@ -163,6 +163,7 @@ impl Rows {
             (work.visits[i], work.queued[i]) = (0, false);
         }
         work.examined.clear();
+        work.queue.clear();
         result
     }
 
@@ -216,7 +217,7 @@ impl Rows {
                 if self.whole[j] {
                     min = (min - PHYSICAL).ceil();
                     max = (max + PHYSICAL).floor();
-                    if min > old_ub || max < old_lb {
+                    if min > old_ub || max < old_lb || min > max {
                         return Err(i);
                     }
                 }
