@@ -158,10 +158,13 @@ impl PreparedProblem<'_> {
             // Keep the second half of the time for commitment and dispatch.
             let half = Deadline::after(trace.started, options.time_limit * INITIALIZATION_SHARE);
             if let Some(mut projected) = controls.adapt(self) {
-                let mut reconstructed = self.warm_start(&projected, time, deadline)?;
-                if reconstructed.is_none() && (time.is_some() || projected.head_guess.is_some()) {
+                let mut reconstructed = self.warm_start(&projected, time, half)?;
+                if reconstructed.is_none()
+                    && (time.is_some() || projected.head_guess.is_some())
+                    && half.check().is_ok()
+                {
                     projected.head_guess = None;
-                    reconstructed = self.warm_start(&projected, None, deadline)?;
+                    reconstructed = self.warm_start(&projected, None, half)?;
                 }
                 if let Some(reconstructed) = reconstructed {
                     // Subdividing time steps cannot repair a limit violation;
@@ -185,7 +188,7 @@ impl PreparedProblem<'_> {
         let search = match &best {
             Some(plan) => Search::Improve(plan, scope),
             None => {
-                let seed = match (&reference, adapted) {
+                let seed = match (&reference, &adapted) {
                     (Some(plan), _) => Candidate::from_schedule(self, plan).ok(),
                     (None, Some(controls)) => Candidate::from_controls(self, controls).ok(),
                     (None, None) => None,
@@ -290,13 +293,18 @@ impl PreparedProblem<'_> {
                 }
                 trace.record(SearchStep::Dispatch(Some(trial)));
             };
-            let result = self.refine_until(
-                &candidate.controls,
-                Some(&candidate.plan),
-                &budget,
-                deadline,
-                &mut consider,
-            );
+            let result = match &candidate.controls {
+                Some(controls) => self.refine_until(
+                    controls,
+                    Some(&candidate.plan),
+                    &budget,
+                    deadline,
+                    &mut consider,
+                ),
+                None => {
+                    self.dispatch_plan(candidate.plan.clone(), &budget, deadline, &mut consider)
+                }
+            };
             if let Ok(plan) = result {
                 consider(&plan);
             }

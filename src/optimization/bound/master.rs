@@ -230,10 +230,10 @@ fn conversion_bounds(unit: &crate::Unit, flow: Bounds, head: Bounds) -> Bounds {
     bounds
 }
 
-/// Decisions to hold fixed and the commands from which dispatch starts.
+/// Decisions to hold fixed and optional commands from which dispatch starts.
 pub(crate) struct Candidate {
     pub plan: DiscreteControls,
-    pub controls: Controls,
+    pub controls: Option<Controls>,
 }
 
 impl Candidate {
@@ -244,13 +244,17 @@ impl Candidate {
     ) -> Result<Self, Error> {
         Ok(Self {
             plan: StartingPoint::from_schedule(problem, schedule)?.controls,
-            controls: schedule.controls()?,
+            controls: Some(schedule.controls()?),
         })
     }
 
     /// A candidate from adapted controls when reconstruction did not produce a
-    /// trajectory.
-    pub fn from_controls(problem: &PreparedProblem<'_>, controls: Controls) -> Result<Self, Error> {
+    /// trajectory. Dispatch starts directly from the discrete plan rather than
+    /// repeating the failed reconstruction.
+    pub fn from_controls(
+        problem: &PreparedProblem<'_>,
+        controls: &Controls,
+    ) -> Result<Self, Error> {
         let gate_position = problem
             .data
             .operating
@@ -273,7 +277,17 @@ impl Candidate {
                 let states = problem.data.operating.river_states[d.river]
                     .as_ref()
                     .unwrap();
-                states.on(&controls.river_withdrawal[d.river])
+                let release: Vec<_> = controls.river_withdrawal[d.river]
+                    .iter()
+                    .zip(&problem.data.operating.river_inflow[d.river])
+                    .map(|(&w, &i)| w + i)
+                    .collect();
+                states
+                    .on(&release)
+                    .into_iter()
+                    .zip(&states.forced)
+                    .map(|(on, forced)| forced.unwrap_or(on))
+                    .collect()
             })
             .collect();
         let plan = DiscreteControls {
@@ -281,7 +295,10 @@ impl Candidate {
             gate_position,
             river_on,
         };
-        Ok(Self { plan, controls })
+        Ok(Self {
+            plan,
+            controls: None,
+        })
     }
 }
 
@@ -462,7 +479,10 @@ impl CommandColumns {
         let controls = self.controls(&x);
         let mut plan = self.plan(x);
         plan.unit_on.clone_from(&controls.commitment);
-        Candidate { plan, controls }
+        Candidate {
+            plan,
+            controls: Some(controls),
+        }
     }
 
     /// The plan at a point where every decision is integral, with commands
@@ -470,7 +490,10 @@ impl CommandColumns {
     pub fn exact(&self, x: impl Fn(VarId) -> f64) -> Candidate {
         let (plan, mut controls) = (self.plan(&x), self.controls(&x));
         controls.commitment.clone_from(&plan.unit_on);
-        Candidate { plan, controls }
+        Candidate {
+            plan,
+            controls: Some(controls),
+        }
     }
 
     /// Commands with exactly the flows of a point of the master, which balance

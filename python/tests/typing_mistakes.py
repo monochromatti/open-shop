@@ -103,4 +103,5 @@ def cases() -> None:
     case.limit(cap=3.0)  # ty: ignore[invalid-argument-type]
     case.simulate({station.power: 3.0})  # ty: ignore[invalid-argument-type]
     case.solve(time_limit=10)  # ty: ignore[invalid-argument-type]
+    case.solve(start=course.case(datetime(2026, 1, 1), datetime(2026, 1, 2), every="1h").solve())  # ty: ignore[invalid-argument-type]
     case.solve().limits[station.power]  # ty: ignore[invalid-argument-type]

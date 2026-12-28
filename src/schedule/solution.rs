@@ -259,9 +259,11 @@ impl Controls {
         Ok(controls)
     }
 
-    /// The same decisions for the objects and intervals of another case, whose
-    /// clock is `shift` hours behind. After the last interval of `from`, its
-    /// decisions are held. Reserve offers and the head guess are left out.
+    /// The same decisions for the objects and intervals of another case, with
+    /// times mapped by `t_to = t_from + shift` (`shift = origin_from - origin_to`).
+    /// After the last interval of `from`, its decisions are held; objects absent
+    /// from `from` receive default idle controls. Reserve offers and the head
+    /// guess are left out.
     pub fn for_case(
         &self,
         from: &ScheduleCase,
@@ -271,20 +273,26 @@ impl Controls {
         if !shift.is_finite() {
             return Err(Error::Input("time shift must be finite".into()));
         }
+        crate::numerics::time_grid::check_grid(&from.grid)?;
+        crate::numerics::time_grid::check_grid(&to.grid)?;
         let old_intervals = from.intervals();
         let new_intervals = to.intervals();
-        if old_intervals == 0 || new_intervals == 0 {
+        let (a, b) = (&from.system, &to.system);
+        if self.commitment.len() != a.units.len()
+            || self.unit_flow.len() != a.units.len()
+            || self.river_withdrawal.len() != a.rivers.len()
+            || self.tunnel_opening.len() != a.tunnels.len()
+        {
             return Err(Error::Input(
-                "cases must have at least one operating interval".into(),
+                "starting controls do not match the earlier case".into(),
             ));
         }
         let columns: Vec<usize> = (to.grid[..new_intervals].iter())
             .map(|t| {
-                let k = from.grid.partition_point(|e| e + shift <= *t);
+                let k = from.grid.partition_point(|e| e + shift <= *t + 1e-9);
                 k.saturating_sub(1).min(old_intervals - 1)
             })
             .collect();
-        let (a, b) = (&from.system, &to.system);
         let mut matched = false;
         let total = b.units.len() + b.rivers.len() + b.tunnels.len();
         macro_rules! rows {
@@ -426,9 +434,26 @@ impl Controls {
                     .collect::<Option<Vec<_>>>()
             })
             .collect::<Option<Vec<_>>>()?;
+        let mut reserve_capacity = self.reserve_capacity.clone();
+        if let Some(capacity) = &mut reserve_capacity {
+            for (k, group) in p.data.reserves.groups.iter().enumerate() {
+                for rows in [&mut capacity.up, &mut capacity.down] {
+                    let Some(members) = rows.get_mut(k) else {
+                        continue;
+                    };
+                    for (&g, row) in group.units.iter().zip(members.iter_mut()) {
+                        for (t, value) in row.iter_mut().enumerate() {
+                            if !commitment[g][t] {
+                                *value = 0.;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Some(Self {
             head_guess: self.head_guess.clone(),
-            reserve_capacity: self.reserve_capacity.clone(),
+            reserve_capacity,
             commitment,
             unit_flow,
             river_withdrawal,

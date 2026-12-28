@@ -39,6 +39,19 @@ impl PreparedProblem<'_> {
         self.refine_until(controls, None, options, deadline, &mut |_| {})
     }
 
+    /// Dispatch a discrete plan directly without reconstructing supplied
+    /// controls, used when reconstruction has already failed.
+    pub(super) fn dispatch_plan(
+        &self,
+        plan: DiscreteControls,
+        options: &SolveOptions,
+        deadline: Deadline,
+        found: &mut dyn FnMut(&Schedule),
+    ) -> Result<Schedule, Error> {
+        options.validate()?;
+        self.dispatch_until(plan, None, options, Purpose::Value, deadline, found)
+    }
+
     /// Improve dispatch from physical controls. With a `plan`, its decisions
     /// stay fixed even if the controls need repair to reach them, and income is
     /// optimized only as far as the comparison with other plans needs.

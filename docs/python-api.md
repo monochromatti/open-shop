@@ -81,12 +81,14 @@ run time, and enter a case.
 | `expect({quantity: values})` | What comes from outside: prices, inflows, the tide, the value of water |
 | `limit(name=...)` | What operation must respect, or pay for |
 | `drop(name)` | Lifts a limit |
-| `continue_from(schedule, at=...)` | Starts where a schedule has been carried out until then |
-| `validate()`, `solve()`, `simulate(...)` | Checks, optimizes, or simulates given decisions |
+| `continue_from(schedule, at=...)` | Starts where a schedule has been carried out until then (copies state, history and warm-start) |
+| `validate()`, `solve(start=...)`, `simulate(...)` | Checks, optimizes (optionally warm-starting from an earlier schedule), or simulates given decisions |
 
 One rule covers all of them: **what is said later about the same thing replaces what
 was said before, and all else stays.** A case never changes, so any number of
-studies can branch off one, also in parallel.
+studies can branch off one, also in parallel. Passing `start=` to `solve` supplies
+only initial controls (without copying state or history) and overrides any warm-start
+from `continue_from`.
 
 **A quantity has one spelling.** `station.power` is a typed expression. It is
 observed, limited, read from a schedule and prescribed in a simulation:

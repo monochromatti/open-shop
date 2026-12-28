@@ -155,8 +155,8 @@ let next = restored.solve(&options)?.schedule;
 A rejected update leaves the previous problem intact. Saved controls warm-start
 the next solve across any input change — prices, inflows, planned production or
 other limits, terminal water values or cuts, static watercourse properties, and
-changed or longer time windows — mapping by component name when the grid
-changes. `problem.schedule()` returns the latest verified schedule for the
+changed or longer time windows — mapping by component name when the grid or
+components change. `problem.schedule()` returns the latest verified schedule for the
 current inputs; `set_schedule` imports a plan after reconstruction and replay.
 `start_from` supplies controls for the next solve, such as those that
 `controls.for_case(&old_case, &new_case, shift)` maps from another horizon or

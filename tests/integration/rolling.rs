@@ -274,7 +274,10 @@ fn update_warm_starts_across_longer_horizon_water_value_and_static_changes() {
         })
         .unwrap();
     let report = problem.solve(&options).unwrap();
-    assert!(matches!(report.events[0].step, SearchStep::WarmStart(_)));
+    assert!(matches!(
+        report.events[0].step,
+        SearchStep::WarmStart(Some(_))
+    ));
     assert!(report.schedule.validation.feasible);
     assert!(report.schedule.time_error.as_ref().unwrap().converged());
     assert_eq!(
@@ -290,12 +293,12 @@ fn controls_for_case_handles_added_objects_and_adapts_gate_positions() {
     first.grid = vec![0., 1., 2.];
     first.prices = Series::on_grid(&first.grid, vec![50., 60.]);
     free_units(&mut first);
-    first
-        .system
-        .reservoirs
-        .push(lake("Lower", sloping(50., 1e-5)));
+    first.system.reservoirs.push(Reservoir {
+        water_value: 0.01,
+        ..lake("Lower", sloping(95., 1e-5))
+    });
     first.system.tunnels.push(Tunnel {
-        gate: Some(Gate::positions(vec![0., 1.])),
+        gate: Some(Gate::positions(vec![1.])),
         ..Tunnel::new("Link", "Lake", "Lower", 40., Element::loss(0.01))
     });
     let schedule = SchedulingProblem::new(&first)
@@ -304,6 +307,7 @@ fn controls_for_case_handles_added_objects_and_adapts_gate_positions() {
         .unwrap()
         .schedule;
     let controls = schedule.controls().unwrap();
+    assert_eq!(controls.tunnel_opening[0], vec![1., 1.]);
 
     // Longer horizon, restricted gate position, and an added unit.
     let mut next = first.clone();
@@ -317,13 +321,34 @@ fn controls_for_case_handles_added_objects_and_adapts_gate_positions() {
     let mapped = controls.for_case(&first, &next, 0.).unwrap();
     assert_eq!(mapped.commitment.len(), 2);
     assert_eq!(mapped.commitment[1], vec![false; 4]);
+    assert!(mapped.tunnel_opening[0].iter().any(|&a| a > 0.5));
     let mut problem = SchedulingProblem::new(&next).unwrap();
     problem.start_from(mapped).unwrap();
     let report = problem.solve(&options).unwrap();
+    assert!(matches!(
+        report.events[0].step,
+        SearchStep::WarmStart(Some(_))
+    ));
     assert!(report.schedule.validation.feasible);
     assert!(report.schedule.time_error.as_ref().unwrap().converged());
 
-    // A case with no shared units, rivers or tunnels is rejected.
+    // Shifted non-dyadic grids (20-minute steps) align without off-by-one drift.
+    let mut third_a = reservoir_case();
+    third_a.grid = vec![0., 1. / 3., 2. / 3., 1., 4. / 3.];
+    third_a.prices = Series::on_grid(&third_a.grid, vec![40.; 4]);
+    let mut third_b = third_a.clone();
+    third_b.grid = vec![0., 1. / 3., 2. / 3., 1.];
+    third_b.prices = Series::on_grid(&third_b.grid, vec![40.; 3]);
+    let sample = Controls {
+        commitment: vec![vec![true; 4]],
+        unit_flow: vec![vec![6., 8., 10., 12.]],
+        ..Default::default()
+    };
+    let shifted = sample.for_case(&third_a, &third_b, -1. / 3.).unwrap();
+    assert_eq!(shifted.unit_flow[0], vec![8., 10., 12.]);
+
+    // Non-finite shift and unrelated watercourses are rejected.
+    assert!(controls.for_case(&first, &next, f64::NAN).is_err());
     let mut unrelated = reservoir_case();
     unrelated.system.units[0].name = "OtherUnit".into();
     assert!(controls.for_case(&first, &unrelated, 0.).is_err());

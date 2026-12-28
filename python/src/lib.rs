@@ -157,8 +157,8 @@ impl Solution {
     }
 }
 
-/// Solve a case. A starting schedule, whose clock runs `shift` hours behind
-/// that of the case, supplies controls where the horizons overlap.
+/// Solve a case. A starting schedule, whose times map by `t_case = t_start + shift`
+/// (`shift = origin_start - origin_case`), supplies controls where the horizons overlap.
 #[pyfunction]
 #[pyo3(signature = (case, *, seconds, gap=None, accuracy=None, start=None, shift=0.0))]
 fn solve(

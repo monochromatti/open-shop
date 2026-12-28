@@ -295,9 +295,15 @@ class Case[T: Time = datetime]:
             accuracy: Accuracy of the simulation in time.
             start: Earlier schedule to warm-start from, even when forecasts,
                 water values, static watercourse properties or the time window
-                have changed.
+                have changed. Supplies only initial solver controls (unlike
+                `continue_from`, it does not copy reservoir levels or histories
+                or move the start time). If given after `continue_from`, it
+                replaces the warm-start schedule while keeping the continued
+                observations and history.
 
         Raises:
+            InputError: The case or starting schedule is invalid (for example,
+                mismatched clock types or time zones, or no shared components).
             InfeasibleError: No schedule can keep every limit.
             NoSolutionError: No verified schedule was found, or none within the gap.
         """

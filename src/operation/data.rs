@@ -151,6 +151,9 @@ impl TunnelInterval {
     /// `opening` if an allowed position admits it, otherwise the closest
     /// opening in any allowed position.
     pub fn nearest_opening(&self, opening: f64) -> Option<f64> {
+        if !opening.is_finite() {
+            return None;
+        }
         if self.position_of(opening).is_some() {
             return Some(opening);
         }
