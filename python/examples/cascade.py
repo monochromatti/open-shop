@@ -1,6 +1,6 @@
 """Two stations that meet in a river above a small forebay, as in `examples/data/cascade.json`."""
 
-import openshop as op
+import straum as op
 
 
 class Cascade(op.Watercourse):

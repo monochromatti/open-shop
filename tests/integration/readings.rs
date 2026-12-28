@@ -1,7 +1,7 @@
 //! A limit without bounds reads a schedule in any window, as limits do.
 use crate::support::*;
 use Quantity::{Level, Storage};
-use openshop::*;
+use straum::*;
 
 fn read(quantity: Quantity) -> Limit {
     Limit::new(format!("{quantity:?}"), quantity)

@@ -1,4 +1,4 @@
-"""Serialize the reconstructed Tokke–Vinje watercourse as an OpenSHOP case."""
+"""Serialize the reconstructed Tokke–Vinje watercourse as a Straum case."""
 
 CUBIC_METRES_PER_MILLION = 1_000_000.0
 

@@ -4,7 +4,7 @@ A watercourse is a class of what is built. A case says what is observed, expecte
 limited in some hours, and is solved:
 
 ```python
-import openshop as op
+import straum as op
 
 
 class Valley(op.Watercourse):
@@ -36,7 +36,7 @@ from ._errors import (
     InputError,
     NoSolutionError,
     NumericalError,
-    OpenShopError,
+    StraumError,
     TimeLimitError,
 )
 from ._limits import (
@@ -117,7 +117,6 @@ __all__ = [
     "Machine",
     "NoSolutionError",
     "NumericalError",
-    "OpenShopError",
     "OperatingLimit",
     "Orifice",
     "Outcome",
@@ -142,6 +141,7 @@ __all__ = [
     "Series",
     "Sill",
     "Spread",
+    "StraumError",
     "Strickler",
     "Table",
     "TerminalValue",

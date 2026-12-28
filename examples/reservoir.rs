@@ -1,6 +1,6 @@
 //! Construct and optimize a watercourse using the native Rust API.
 
-use openshop::{
+use straum::{
     Boundary, Bounds, Efficiency, HydroSystem, Plant, Reservoir, ScheduleCase, SchedulingProblem,
     SolveOptions, StorageCurve, Unit,
 };

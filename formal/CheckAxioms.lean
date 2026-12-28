@@ -1,4 +1,4 @@
-import OpenSHOP
+import Straum
 import Lean.Util.CollectAxioms
 
 open Lean Elab Command in
@@ -6,7 +6,7 @@ run_cmd do
   let env ← getEnv
   let mut checked := 0
   for (name, info) in env.constants.toList do
-    if name.getRoot == `OpenSHOP then
+    if name.getRoot == `Straum then
       let axioms ← collectAxioms name
       let unexpected := axioms.filter fun ax =>
         ax != ``propext && ax != ``Classical.choice && ax != ``Quot.sound

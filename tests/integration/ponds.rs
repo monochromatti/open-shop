@@ -1,6 +1,6 @@
 //! Ponds that the flow through them can fill or empty within an hour.
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 fn delayed_forebay_case() -> ScheduleCase {
     let mut case = reservoir_case();

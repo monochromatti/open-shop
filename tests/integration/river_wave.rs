@@ -1,4 +1,4 @@
-use openshop::{DelayCurve, RiverTransport, RiverWave, TimeSide};
+use straum::{DelayCurve, RiverTransport, RiverWave, TimeSide};
 
 fn uniform(width: f64) -> RiverTransport {
     RiverTransport::Distributed {

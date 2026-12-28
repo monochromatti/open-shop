@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import assert_type
 
-import openshop as op
+import straum as op
 
 from .helpers import case, lake, station, valley
 

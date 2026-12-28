@@ -42,7 +42,7 @@ wheels = [
 ]
 
 [[package]]
-name = "openshop"
+name = "straum"
 version = "0.9.0"
 source = { virtual = "." }
 

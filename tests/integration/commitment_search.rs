@@ -1,6 +1,6 @@
 //! The search over unit states, and what it saves when its bound is too loose.
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 #[test]
 fn weekly_cold_start_preserves_a_short_price_peak_on_replay() {

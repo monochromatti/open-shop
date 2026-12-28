@@ -11,12 +11,12 @@ feasibility is unknown.
 Build the drivers and run the campaign from the repository root:
 
 ```sh
-nix develop -c cargo build --release -p openshop --example schedule --example rolling_horizon
+nix develop -c cargo build --release -p straum --example schedule --example rolling_horizon
 nix develop .#data -c python3 scripts/fuzz.py \
   --schedule target/release/examples/schedule \
   --replan target/release/examples/rolling_horizon \
   --count 24 --seconds 8 --reference-seconds 60 \
-  --output /tmp/openshop-campaign
+  --output /tmp/straum-campaign
 ```
 
 The default inputs are the bundled cascades with pressure loops, delayed
@@ -48,7 +48,7 @@ described in the [import guide](../examples/tokke_vinje/README.md), run
 
 ```sh
 python3 scripts/benchmark.py /tmp/baseline/schedule /tmp/candidate/schedule \
-  --output /tmp/openshop-comparison --repeat 3 --seconds 30 \
+  --output /tmp/straum-comparison --repeat 3 --seconds 30 \
   --input /tmp/tokke/tokke_vinje_24h.json \
   --input /tmp/tokke/tokke_vinje_168h.json > /tmp/comparison.jsonl
 ```

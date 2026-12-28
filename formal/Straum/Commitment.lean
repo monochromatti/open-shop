@@ -1,6 +1,6 @@
 import Mathlib
 
-namespace OpenSHOP
+namespace Straum
 
 /-- A zero-or-minimum-flow disjunction has an unambiguous operating state. -/
 theorem river_flow_disjunction (q minimum capacity state : ℝ)
@@ -211,4 +211,4 @@ theorem minimum_lower_penalty_cost (value target slack price : ℝ)
   apply mul_le_mul_of_nonneg_left _ priced
   exact max_le nonnegative (by linarith)
 
-end OpenSHOP
+end Straum

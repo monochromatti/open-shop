@@ -1,6 +1,6 @@
-# OpenSHOP
+# Straum
 
-OpenSHOP is a Rust library for scheduling hydropower on connected watercourses.
+Straum is a Rust library for scheduling hydropower on connected watercourses.
 Given electricity prices, inflows, and operating limits, it chooses when units
 run, how much water to release, and where to set gates. The objective includes
 the value of generation and the water left at the end of the horizon.
@@ -11,7 +11,7 @@ From a checkout, run the bundled watercourse example. Nix supplies Rust and
 SCIP.
 
 ```sh
-nix develop -c cargo run --release -p openshop --example schedule
+nix develop -c cargo run --release -p straum --example schedule
 ```
 
 The example writes a JSON schedule. To use your own input, add
@@ -21,8 +21,8 @@ construction, see the [reservoir example](examples/reservoir.rs).
 In Rust, prepare a `ScheduleCase` and solve it:
 
 ```rust,ignore
-let mut problem = openshop::SchedulingProblem::new(&case)?;
-let schedule = problem.solve(&openshop::SolveOptions::default())?.schedule;
+let mut problem = straum::SchedulingProblem::new(&case)?;
+let schedule = problem.solve(&straum::SolveOptions::default())?.schedule;
 ```
 
 Check `schedule.validation.feasible` before using the result.
@@ -35,7 +35,7 @@ A typed Python API is under development in `python/`. See its
 
 Outside Nix, building requires Rust 1.98 or newer, SCIP and libclang.
 
-## How OpenSHOP solves the problem
+## How Straum solves the problem
 
 1. **A search tree chooses the discrete decisions.** SCIP branches on which
    units run, which listed gate positions are used and which rivers flow.
@@ -49,7 +49,7 @@ Outside Nix, building requires Rust 1.98 or newer, SCIP and libclang.
    routing and turbine output. Every point it compares is a simulation, and
    one loop raises income and restores operating limits. The
    [dispatch rules](docs/dispatch-rules.md) state what it guarantees.
-3. **OpenSHOP checks the schedule and continues the search.** It reconstructs
+3. **Straum checks the schedule and continues the search.** It reconstructs
    the hydraulics independently and replays the same controls on finer time
    grids. Refinement adds steps where the hydraulics need them, without
    shortening the operator's decision intervals. A schedule must meet the

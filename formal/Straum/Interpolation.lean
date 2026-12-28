@@ -1,6 +1,6 @@
 import Mathlib
 
-namespace OpenSHOP
+namespace Straum
 
 /-- Cubic Hermite coefficients used in the original discharge cell. -/
 theorem hermite_coefficients (a b u v t : ℝ) :
@@ -133,4 +133,4 @@ theorem bernstein_two_partition (t : ℝ) (h₀ : 0 ≤ t) (h₁ : t ≤ 1) :
   have : 0 ≤ 1-t := sub_nonneg.mpr h₁
   exact ⟨by positivity,by positivity,by positivity,by ring⟩
 
-end OpenSHOP
+end Straum

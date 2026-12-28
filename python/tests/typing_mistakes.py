@@ -7,7 +7,7 @@ needs is itself an error.
 
 from datetime import datetime
 
-import openshop as op
+import straum as op
 
 lake = op.Reservoir(storage=(1, 2), level={1: 60, 2: 120}, name="Lake")
 sea = op.Boundary(level=0, name="Sea")

@@ -1,4 +1,4 @@
-# Working on OpenSHOP
+# Working on Straum
 
 Build a competitive open-source Rust hydropower scheduling library. The Rust API
 is a primary interface, and `python/` holds a typed Python API over it, with its

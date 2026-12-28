@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 fn cascade() -> ScheduleCase {
     serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap()
@@ -205,6 +205,6 @@ fn controls_follow_the_clock_and_the_names_of_a_later_case() {
     again.start_from(controls).unwrap();
     let report = again.solve(&options).unwrap();
     let start = &report.events[0].step;
-    assert!(matches!(start, openshop::SearchStep::WarmStart(Some(trial)) if trial.verified));
+    assert!(matches!(start, straum::SearchStep::WarmStart(Some(trial)) if trial.verified));
     assert!(report.schedule.objective >= schedule.objective - 1e-6 * schedule.objective.abs());
 }

@@ -1,6 +1,6 @@
 import Mathlib
 
-namespace OpenSHOP
+namespace Straum
 
 /-- A single level band describes exactly the pairwise range restrictions.
 The band endpoints need not be forced to equal the attained extrema. -/
@@ -43,4 +43,4 @@ theorem rolling_datum_invariance (before after datum duration scale : ℝ) :
     ((after-datum)-(before-datum))/(scale*duration)=
       (after-before)/(scale*duration) := by ring
 
-end OpenSHOP
+end Straum

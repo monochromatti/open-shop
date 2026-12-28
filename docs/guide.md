@@ -1,4 +1,4 @@
-# OpenSHOP user guide
+# Straum user guide
 
 How to solve a case, check and bound the result, and continue or save a
 planning session. [Describing a watercourse](watercourse.md) covers the inputs.
@@ -14,9 +14,9 @@ of the grid, add limits, and prepare it once. Inflows and boundary levels belong
 the system; all of them [may change over time](watercourse.md#values-over-time).
 
 ```rust,no_run
-use openshop::{ScheduleCase, SchedulingProblem, SolveOptions};
+use straum::{ScheduleCase, SchedulingProblem, SolveOptions};
 
-fn optimize(case: &ScheduleCase) -> Result<(), openshop::Error> {
+fn optimize(case: &ScheduleCase) -> Result<(), straum::Error> {
     let mut problem = SchedulingProblem::new(case)?;
     let schedule = problem.solve(&SolveOptions::default())?.schedule;
     if schedule.validation.feasible {
@@ -31,7 +31,7 @@ and [JSON watercourse example](../examples/schedule.rs). Run the
 latter with your own file and wall-clock allowance in seconds:
 
 ```sh
-nix develop -c cargo run --release -p openshop --example schedule -- case.json 60
+nix develop -c cargo run --release -p straum --example schedule -- case.json 60
 ```
 
 | Method | Purpose |
@@ -93,7 +93,7 @@ method and [model scope](model-validity.md) for assumptions and limits.
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
 the schedule and bounds the income of every schedule on the time steps of the
 case. With a verified plan and finite variable bounds, PIQP first prices the
-continuous relaxation of the linear master, and OpenSHOP recomputes an upper
+continuous relaxation of the linear master, and Straum recomputes an upper
 bound from those row prices, including any residual in the dual equations.
 SCIP can tighten it within the remaining allowance.
 `BoundScope::ScheduleUnitCommitment` fixes the supplied unit states; both scopes
@@ -105,7 +105,7 @@ improves the schedule with the ordinary search and returns it with its bound.
 To require a gap before saving a plan:
 
 ```rust,ignore
-let options = openshop::SolveOptions { time_limit: 30., ..Default::default() };
+let options = straum::SolveOptions { time_limit: 30., ..Default::default() };
 let report = problem.solve_with_gap(&options, 0.05)?;
 match report.verified {
     Some(result) if result.bound.relative_gap <= 0.05 => save(result.schedule),
@@ -267,7 +267,7 @@ At an interior discharge knot of a linearly interpolated turbine efficiency
 curve, the marginal output for decreasing flow can differ from that for
 increasing flow. The pricing program bounds both possibilities. This can
 overstate the stationarity residual. Before reporting a directional value,
-OpenSHOP checks that the flow changes use the correct slopes and still
+Straum checks that the flow changes use the correct slopes and still
 attain the predicted gain. If this check fails, `directions` returns an error.
 This treatment concerns exact discharge knots. Nearby points use their
 current segment, and other table coordinates retain their usual derivatives.

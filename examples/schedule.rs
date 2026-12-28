@@ -1,7 +1,7 @@
 //! Optimize a JSON watercourse and write its schedule to standard output.
 //! Search steps and a `solve` summary line with times in seconds go to standard error.
 
-use openshop::{ScheduleCase, SchedulingProblem, SolveOptions};
+use straum::{ScheduleCase, SchedulingProblem, SolveOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);

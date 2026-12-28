@@ -11,7 +11,7 @@ From the package root:
 ```sh
 nix develop .#data -c python3 examples/tokke_vinje/fetch.py
 nix develop .#data -c python3 examples/tokke_vinje/import.py --hours 24 --output examples/tokke_vinje/generated
-nix develop -c cargo run --release -p openshop --example schedule -- examples/tokke_vinje/generated/tokke_vinje_24h.json 60 > schedule.json
+nix develop -c cargo run --release -p straum --example schedule -- examples/tokke_vinje/generated/tokke_vinje_24h.json 60 > schedule.json
 ```
 
 The data shell supplies Git, Python and PyYAML. Without Nix, use Python 3 with PyYAML

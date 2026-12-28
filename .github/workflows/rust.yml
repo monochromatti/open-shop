@@ -44,11 +44,11 @@ jobs:
       - name: Clippy
         run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
       - name: Physical and derivative tests
-        run: nix develop -c cargo nextest run -p openshop
+        run: nix develop -c cargo nextest run -p straum
       - name: Native Rust API
-        run: nix develop -c cargo run -p openshop --example reservoir
+        run: nix develop -c cargo run -p straum --example reservoir
       - name: Connected watercourse
-        run: nix develop -c cargo run -p openshop --example schedule -- examples/data/cascade.json 10 > "$RUNNER_TEMP/schedule.json"
+        run: nix develop -c cargo run -p straum --example schedule -- examples/data/cascade.json 10 > "$RUNNER_TEMP/schedule.json"
       - name: Python package
         run: |
           nix develop -c sh -euc '
@@ -62,4 +62,4 @@ jobs:
             pytest -q'
       - name: Keep only dependencies in the cache
         if: steps.cargo.outputs.cache-hit != 'true'
-        run: nix develop -c cargo clean -p openshop -p openshop-python
+        run: nix develop -c cargo clean -p straum -p straum-python

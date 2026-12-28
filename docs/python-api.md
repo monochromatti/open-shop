@@ -1,6 +1,6 @@
 # Python API
 
-This page shows how to use the `openshop` Python package in `python/`, which solves,
+This page shows how to use the `straum` Python package in `python/`, which solves,
 simulates, bounds and continues schedules with the Rust core. [CONTRIBUTING](../CONTRIBUTING.md)
 says how to build it, and [the design notes](#design) why it looks as it does.
 
@@ -12,7 +12,7 @@ library for arrays or tables.
 ```python
 from datetime import datetime, timedelta
 
-import openshop as op
+import straum as op
 
 
 # 1. What is built. Each part has the name of its attribute.

@@ -1,6 +1,6 @@
 import Mathlib
 
-namespace OpenSHOP
+namespace Straum
 
 /-- First-order errors give the conservative coarse-grid factor two. The
 expansion is an assumption; it does not bound a computed mixing trajectory. -/
@@ -194,4 +194,4 @@ theorem held_control_mean {K : Type*} [Fintype K]
   rw [duration_weighted_integral duration dt (fun _ => control) nonzero]
   rw [← Finset.sum_mul, partition]
 
-end OpenSHOP
+end Straum

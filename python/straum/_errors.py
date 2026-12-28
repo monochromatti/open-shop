@@ -5,19 +5,19 @@ from contextlib import contextmanager
 from difflib import get_close_matches
 
 
-class OpenShopError(Exception):
+class StraumError(Exception):
     """Base of all errors that this package raises."""
 
 
-class InputError(OpenShopError, ValueError):
+class InputError(StraumError, ValueError):
     """The components, limits, observations or expectations do not form a valid case."""
 
 
-class InfeasibleError(OpenShopError):
+class InfeasibleError(StraumError):
     """No schedule can keep every limit at the times when decisions can change."""
 
 
-class NoSolutionError(OpenShopError):
+class NoSolutionError(StraumError):
     """The search ended without a verified schedule. One may still exist."""
 
 
@@ -34,7 +34,7 @@ class GapNotReachedError(NoSolutionError):
         self.upper_bound = upper_bound
 
 
-class NumericalError(OpenShopError):
+class NumericalError(StraumError):
     """An equation or a solver library failed."""
 
 

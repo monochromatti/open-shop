@@ -1,7 +1,7 @@
 //! Independent reoptimization references for local water values (#157).
 use crate::support::*;
-use openshop::*;
 use serde_json::json;
+use straum::*;
 
 fn lake(initial: f64, rates: &[f64], prices: &[f64]) -> ScheduleCase {
     let mut case = ScheduleCase::new(

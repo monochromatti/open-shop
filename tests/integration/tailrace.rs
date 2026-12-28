@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 fn reservoir(name: &str, level: f64) -> Reservoir {
     Reservoir {

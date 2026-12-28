@@ -1,5 +1,5 @@
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 fn case(transport: RiverTransport) -> ScheduleCase {
     ScheduleCase::new(
@@ -11,7 +11,7 @@ fn case(transport: RiverTransport) -> ScheduleCase {
             boundaries: vec![sea(0.)],
             rivers: vec![River {
                 transport,
-                history: openshop::History::steps(vec![-2., 0.], vec![0.]),
+                history: straum::History::steps(vec![-2., 0.], vec![0.]),
                 ..river("Reach", "Lake", "Sea", 20.)
             }],
             ..Default::default()

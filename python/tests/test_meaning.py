@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-import openshop as op
-from openshop._json import Json
-from openshop.quantities import TerminalValue
+import straum as op
+from straum._json import Json
+from straum.quantities import TerminalValue
 
 from .helpers import lowered
 

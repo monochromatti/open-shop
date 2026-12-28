@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-import openshop as op
-from openshop._clock import Clock, times
+import straum as op
+from straum._clock import Clock, times
 
 from .helpers import OSLO, Course, Rows, bypass, case, g1, lake, lowered, station, valley
 

@@ -1,6 +1,6 @@
 //! Passages: tunnels, gates, weirs and orifices under one conductance law.
 use crate::support::*;
-use openshop::*;
+use straum::*;
 
 const GRAVITY: f64 = 9.81;
 const FLOOR: f64 = 100.;
