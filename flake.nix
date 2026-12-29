@@ -82,6 +82,11 @@
           r = rustFor system;
           inherit (r) pkgs;
           ruff = "${pythonToolsFor pkgs}/bin/ruff";
+          # As a store path, a changed setting also renews the cache of treefmt.
+          ruffSettings = pkgs.lib.fileset.toSource {
+            root = ./python;
+            fileset = ./python/pyproject.toml;
+          };
         in
         pkgs.treefmt.withConfig {
           settings = {
@@ -102,7 +107,7 @@
                   "format"
                   "--no-cache"
                   "--config"
-                  "python/pyproject.toml"
+                  "${ruffSettings}/pyproject.toml"
                 ];
                 includes = [
                   "*.py"
@@ -110,7 +115,7 @@
                 ];
               };
               nix = {
-                command = "${pkgs.nixfmt-rfc-style}/bin/nixfmt";
+                command = "${pkgs.nixfmt}/bin/nixfmt";
                 includes = [ "*.nix" ];
               };
               toml = {

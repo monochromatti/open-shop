@@ -50,6 +50,7 @@ impl Output<'_> {
         output_scales(units, &self.members)
     }
 }
+
 /// Largest total flow and power of some units, at least 1.
 pub(crate) fn output_scales(units: &[crate::Unit], members: &[usize]) -> [f64; 2] {
     let total = |value: fn(&crate::Unit) -> f64| {

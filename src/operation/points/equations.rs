@@ -16,11 +16,15 @@
 //! At every instant
 //!   storage path      V_min ≤ V(k) ≤ V_max on a curved path
 //!   reservoir head    H = level(V(k))                               (law)
-//!   tunnel            Δh = r Q |Q|                                  (law)
-//!   between levels    the law at the least and largest flow bounds Δh
+//!   tunnel            Δh = r Q |Q|, or the law of its passage       (law)
+//!   free fall         Q = D(h, b) into a river                      (law)
+//!   between levels    flow limits, as limits on the heads and opening
 //!   junction          Σ incident flows = 0
 //!   machine head      h = upstream − N(downstream, Σ q) − k q²      (law)
+//!   work direction    q h ≥ 0 where the head may be negative
 //!   production        P = conversion(q, h) within power limits      (law)
+//!   machine range     efficiency and tabulated flow limits at h     (law)
+//!   pump              q = characteristic(h) at fixed speed          (law)
 //!   plant totals      limits on Σ q and Σ P
 //! Between consecutive instants of an interval
 //!   head span         machine limits at every head in between       (law)
@@ -53,7 +57,8 @@ type Var<'m> = Expr<'m, Affine>;
 /// One entry per instant and object, present where the object needs a variable.
 type Observed<'m> = Vec<Vec<Option<Var<'m>>>>;
 
-/// What the dispatch has decided before the instants are observed.
+/// Discrete controls and expressions of the dispatch that the equations at the
+/// instants use.
 pub(crate) struct HeldDispatch<'a, 'm> {
     pub controls: &'a DiscreteControls,
     /// Storage of each reservoir at its node vertices, m³.
@@ -432,7 +437,8 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         )
     }
 
-    /// Storage of reservoir `r` at the instant, which does not move, m³.
+    /// Storage of reservoir `r` in m³ at the fixed time of the instant.
+    /// `reservoir_head` adds the shift of a moving level crossing.
     fn volume(&self, point: &OperatingPoint, r: usize) -> Expr<'m> {
         let (cell, f, correction) = &point.storage[r];
         self.held.storage[r][*cell] * (1. - *f)
@@ -627,8 +633,8 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             .transpose()
     }
 
-    /// Limits on the difference of two prescribed heads, from the tunnel law at
-    /// the least and the largest flow.
+    /// Flow limits of a tunnel between two prescribed heads. The tunnel law at
+    /// the least and the largest flow restricts the heads and the gate opening.
     fn tunnel_between_levels(
         &mut self,
         at: &Instant<'_>,
@@ -760,9 +766,15 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             };
             m.set_bounds(output, limits.power.min / scale, limits.power.max / scale)?;
             m.set_initial(output, guess / scale)?;
-            let p = LinearForm::variable(index(output), scale);
+            let output_form = LinearForm::variable(index(output), scale);
             self.laws.extend(Equation::production(
-                machine, q, h, p, flow_scale, scale, domain,
+                machine,
+                q,
+                h,
+                output_form,
+                flow_scale,
+                scale,
+                domain,
             ));
             power[g] = (output * scale).into();
         }
@@ -799,8 +811,8 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         }
     }
 
-    /// Machine limits at every head between two consecutive instants, over
-    /// which adjustable discharge is held.
+    /// Machine limits at every head between two consecutive instants. Discharge
+    /// is held, or follows from the head for a fixed-speed pump.
     fn head_spans(&mut self) -> Result<(), Error> {
         let p = self.problem;
         for (g, u) in p.case().system.units.iter().enumerate() {

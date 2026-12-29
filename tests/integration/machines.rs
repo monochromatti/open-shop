@@ -100,6 +100,26 @@ fn pumped_cycle_conserves_water_and_pays_for_electrical_input() {
     assert!(net[0] < 0. && net[2] > 0.);
     assert!((result.objective - value).abs() < 1e-5);
 }
+/// Both machines could run at once if the case did not exclude it.
+#[test]
+fn running_excluded_units_together_is_infeasible() {
+    let mut case = pumped_case();
+    free_units(&mut case);
+    let both = Controls {
+        commitment: vec![vec![false, true, false, false]; 2],
+        unit_flow: vec![vec![0., 20., 0., 0.]; 2],
+        ..Default::default()
+    };
+    let validate = |case: &ScheduleCase| {
+        let problem = SchedulingProblem::new(case).unwrap();
+        problem.reconstruct(&both).unwrap().validation
+    };
+    let excluded = validate(&case);
+    assert!(!excluded.feasible);
+    assert_eq!(excluded.operating_limits, f64::INFINITY);
+    case.system.commitment_exclusions.clear();
+    assert!(validate(&case).feasible);
+}
 #[test]
 fn commitment_search_can_choose_pumping_then_generation() {
     let mut case = pumped_case();

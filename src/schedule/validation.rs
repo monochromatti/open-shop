@@ -1,18 +1,20 @@
-//! Independent check of a reconstructed schedule against every physical law and
-//! operating limit.
+//! Independent check of a reconstructed schedule against the physical laws and
+//! operating limits. The caller adds the errors of reserves and of the limits
+//! on means over windows (`LimitEquations::assess`).
 //!
 //! ```text
 //! Water balance (m³/s)
 //!   river        ΔS / (3600 Δt) = release − arrival
-//!   withdrawal   constant over each operating interval
+//!   withdrawal   nonnegative and constant over each operating interval
 //!   reservoir    ΔV / (3600 Δt) = inflow + river net + Σ q + Σ Q
 //!   junction     Σ q + Σ Q = 0
 //!   free fall    Q = D(h, b)
 //! Pressure (m)
 //!   tunnel       Δh = r Q |Q|, or the law of its passage
 //! Operating limits (excess divided by the scale of the quantity)
-//!   rivers, storage, junction heads, tunnel flows, machines, unit and plant
-//!   output, head differences, states and exclusions
+//!   initial storage, storage, junction heads, river and tunnel flows
+//!   gate positions, machines, unit and plant output, head differences
+//!   states, exclusions, interlocks, level windows and moment limits
 //! ```
 //!
 //! Each law is one method, which records its largest error in [`Validation`].
@@ -125,7 +127,7 @@ impl Checks<'_> {
         }
     }
 
-    /// A commanded withdrawal is held over its operating interval.
+    /// A commanded withdrawal is nonnegative and held over its operating interval.
     fn withdrawals(&mut self) {
         for &e in &self.problem.routing.outlets {
             let mesh = self.problem.layout.outlet(e).unwrap();
@@ -325,8 +327,9 @@ impl Checks<'_> {
         }
     }
 
-    /// Differences between two water levels: of means while units run, and of
-    /// the levels at the start of the interval in which a unit starts.
+    /// Differences between two water levels: of interval means, always or while
+    /// units run, or of the levels at the start of the interval in which a unit
+    /// starts.
     fn head_differences(&mut self) {
         let on = &self.values.controls.commitment;
         let starting_level = |node: usize, j: usize| match self.case.system.reservoirs.get(node) {
