@@ -200,6 +200,20 @@ before the 45-second allowance and returned at 50.1 s (the other two returned at
 completion linear program delayed the first verified schedule by 0.35 s but
 raised final income by 694.
 
+Upgrading `piqp` to `c734fdc` (unified block factorization with `faer`,
+conjugate-residual linear refinement, leaf elimination before minimum-degree
+ordering, and deadline checks during setup and long factorizations) gave the
+following alternating `schedule` runs on four cores (income is the mean across
+rounds):
+
+| Case | Allowance (s) | First schedule before → after (s) | Return time before → after (s) | Income before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Tokke–Vinje, 1 September 2024, 14 days (3 rounds) | 45 | 23.65–26.11 → 21.98–23.10 | 45.47–50.09 → 45.44–45.55 | 12,679,011 → 12,682,199 |
+| Tokke–Vinje, 10 October 2022, 14 days (3 rounds) | 45 | 31.32–33.39 → 23.05–25.70 | 45.46–45.51 → 45.37–45.41 | 47,789,628 → 47,791,866 |
+| Tokke–Vinje, 1 September 2024, 7 days (2 rounds) | 30 | 11.58–11.63 → 7.23–7.40 | 30.24–30.32 → 30.20–30.21 | 5,774,243 → 5,774,572 |
+| `small-forebay-distributed`, 14 days (2 rounds) | 30 | 11.04–11.40 → 11.15–11.16 | 30.11–30.12 → 30.11–30.12 | 789,764 → 789,763 |
+| `distributed`, 14 days (2 rounds) | 15 | 2.70–2.71 → 2.62–2.65 | 15.16–15.18 → 15.15–15.16 | 1,013,093 → 1,012,980 |
+
 ## What did not help
 
 | Idea | Result |

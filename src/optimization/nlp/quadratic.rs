@@ -32,7 +32,10 @@ pub(crate) fn matrix(nrows: usize, columns: &[Vec<(usize, f64)>]) -> Result<CscM
 }
 
 pub(crate) fn failure(error: piqp::Error) -> Error {
-    Error::Solver(error.to_string())
+    match error {
+        piqp::Error::TimeLimit => Error::TimeLimit,
+        other => Error::Solver(other.to_string()),
+    }
 }
 
 /// Solve one program.
@@ -113,5 +116,16 @@ mod tests {
         assert_eq!(warm.status, Status::Solved);
         assert!((warm.x[0] - 0.5).abs() < 1e-6, "x0={}", warm.x[0]);
         assert!((warm.x[1] - 1.7).abs() < 1e-6, "x1={}", warm.x[1]);
+    }
+
+    #[test]
+    fn expired_deadline_during_setup_returns_time_limit() {
+        let problem = Problem::new(CscMatrix::from_rows(&[[1., 0.], [0., 1.]]), vec![0.; 2])
+            .bounds(vec![-1.; 2], vec![1.; 2]);
+        let expired = Settings {
+            deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+            ..settings()
+        };
+        assert!(matches!(solve(&problem, expired), Err(Error::TimeLimit)));
     }
 }
