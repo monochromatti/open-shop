@@ -199,7 +199,10 @@ impl PreparedProblem<'_> {
             Ok(objective_upper_bound(result.best_bound, income_unit))
         };
         if !closed(upper_bound) && !remaining().is_zero() {
-            upper_bound = smallest(upper_bound, solve()?);
+            // The narrowed volumes only preserve schedules earning at least
+            // `feasible`, so a lower bound here proves no schedule beats it.
+            let linear_scip = solve()?.map(|b| feasible.map_or(b, |v| b.max(v)));
+            upper_bound = smallest(upper_bound, linear_scip);
             if !closed(upper_bound) && remaining().as_secs_f64() > 0.01 {
                 let pressure = network.constrain_envelopes(self, &model, &heads)?;
                 let gate_cost =
