@@ -28,13 +28,14 @@
 
 use super::{
     curves::upper_envelope,
-    cuts::{EnergyRows, GRAVITY, Store, TunnelStep, UnitRows, UnitStep},
+    cuts::{EnergyRows, Store, TunnelStep, UnitRows, UnitStep},
     gates::{Branch, Gates, Position},
     hydraulics::Network,
     passages::{End, PassageStep},
     relaxation::{storage_residual_bounds, tunnel_residual_bounds},
     surface::{PowerSurface, Reach},
 };
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::{EQUATION, LINEAR};
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve, UnitMode,
@@ -803,8 +804,8 @@ impl<'a, 'm> Account<'a, 'm> {
                     start,
                     datum: self.datum[r],
                     unit,
-                    // One m³ falling one metre yields 0.00981 / 3600 MWh.
-                    price: price * GRAVITY * s,
+                    // One m³ falling one metre yields `WATER_WEIGHT / 3600` MWh.
+                    price: price * WATER_WEIGHT * s,
                 });
                 let v = self.network.storage[r][t] * (volume.max - volume.min) + volume.min;
                 let chord = (content(range.max) - content(range.min)) / (range.max - range.min);

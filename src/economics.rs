@@ -1,6 +1,7 @@
 //! Monetary accounting in the case's currency and physical units.
 
 use crate::Error;
+use crate::hydraulics::physics::WATER_WEIGHT;
 use serde::{Deserialize, Serialize};
 
 /// Electrical energy in MWh per m³ at a supplied reference net head and
@@ -16,7 +17,7 @@ pub fn energy_conversion_factor(head: f64, efficiency: f64) -> Result<f64, Error
             "reference head must be finite and nonnegative and efficiency must be in (0, 1]".into(),
         ));
     }
-    Ok((0.00981 / 3600.) * head * efficiency)
+    Ok((WATER_WEIGHT / 3600.) * head * efficiency)
 }
 
 /// Value per m³ at a supplied energy price and conversion factor. Add a

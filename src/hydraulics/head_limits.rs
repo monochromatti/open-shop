@@ -6,6 +6,7 @@
 //! requires no extra hydraulic time steps and retains derivatives of the
 //! stationary head when the held discharge changes.
 
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::{Bounds, Efficiency, Unit, UnitMode};
 use num_dual::DualNum;
 use std::sync::Arc;
@@ -39,10 +40,10 @@ impl MachineDomain {
     pub fn shaft_power_bounds(self, flow: Bounds, head: Bounds) -> Bounds {
         let lower = [flow.min, head.min.max(0.), self.efficiency_bounds.min]
             .into_iter()
-            .fold(0.00981_f64.next_down(), |a, b| (a * b).next_down().max(0.));
+            .fold(WATER_WEIGHT.next_down(), |a, b| (a * b).next_down().max(0.));
         let upper = [flow.max, head.max.max(0.), self.efficiency_bounds.max]
             .into_iter()
-            .fold(0.00981_f64.next_up(), |a, b| (a * b).next_up());
+            .fold(WATER_WEIGHT.next_up(), |a, b| (a * b).next_up());
         Bounds::new(lower, upper)
     }
 }
@@ -347,9 +348,9 @@ impl HeadEnvelope {
                     let (minimum, maximum, at_min, at_max) = cubic_range(
                         [
                             D::from(0.),
-                            q * e[0] * 0.00981,
-                            q * e[1] * 0.00981,
-                            q * e[2] * 0.00981,
+                            q * e[0] * WATER_WEIGHT,
+                            q * e[1] * WATER_WEIGHT,
+                            q * e[2] * WATER_WEIGHT,
                         ],
                         left,
                         right,
@@ -369,8 +370,8 @@ impl HeadEnvelope {
                     let (_, maximum, _, at_max) = cubic_range(
                         [
                             -e[0] * up,
-                            q0 * 0.00981 - e[1] * up,
-                            q1 * 0.00981 - e[2] * up,
+                            q0 * WATER_WEIGHT - e[1] * up,
+                            q1 * WATER_WEIGHT - e[2] * up,
                             D::from(0.),
                         ],
                         left,
@@ -379,8 +380,8 @@ impl HeadEnvelope {
                     let (_, minimum, _, at_min) = cubic_range(
                         [
                             e[0] * down,
-                            e[1] * down - q0 * 0.00981,
-                            e[2] * down - q1 * 0.00981,
+                            e[1] * down - q0 * WATER_WEIGHT,
+                            e[2] * down - q1 * WATER_WEIGHT,
                             D::from(0.),
                         ],
                         left,

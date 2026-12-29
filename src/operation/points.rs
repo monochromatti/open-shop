@@ -378,7 +378,7 @@ impl OperatingPoints {
     }
 
     pub fn for_sensitivity(&self, p: &PreparedProblem<'_>, schedule: &Schedule) -> Self {
-        let columns = observation_columns(p, schedule);
+        let columns = p.routing.physical_columns(schedule);
         let mut result = self.clone();
         self.level_crossings(p, &schedule.storage, &columns, |event| {
             let LevelCrossing {
@@ -531,7 +531,7 @@ impl OperatingPoints {
         schedule: &Schedule,
         deadline: crate::deadline::Deadline,
     ) -> Result<(Self, Vec<f64>), Error> {
-        let columns = observation_columns(p, schedule);
+        let columns = p.routing.physical_columns(schedule);
         let paths = if p.routing.has_dispersion {
             p.routing.storage_paths(&p.layout, schedule, deadline)?
         } else {
@@ -1014,19 +1014,9 @@ impl OperatingPoints {
             })
             .transpose()?;
         let initial_columns = start.map(|v| {
-            let mut columns: Vec<_> = v
-                .flow
-                .iter()
-                .flatten()
-                .copied()
-                .chain(v.tunnel_flow.iter().flatten().copied())
-                .chain(
-                    p.routing
-                        .outlets
-                        .iter()
-                        .flat_map(|&e| v.river_withdrawal[e].iter().copied()),
-                )
-                .collect();
+            let mut columns =
+                p.routing
+                    .primary_column_values(&v.flow, &v.tunnel_flow, &v.river_withdrawal);
             p.routing.complete_columns(&mut columns);
             columns
         });
@@ -1478,7 +1468,7 @@ impl OperatingPoints {
 
     pub fn residual(&self, p: &PreparedProblem<'_>, schedule: &Schedule) -> Result<f64, Error> {
         Ok(self
-            .residuals(p, schedule, &observation_columns(p, schedule))?
+            .residuals(p, schedule, &p.routing.physical_columns(schedule))?
             .into_iter()
             .fold(0., f64::max))
     }
@@ -1633,22 +1623,4 @@ impl OperatingPoints {
         }
         Ok(residuals)
     }
-}
-
-fn observation_columns(p: &PreparedProblem<'_>, schedule: &Schedule) -> Vec<f64> {
-    let mut columns: Vec<_> = schedule
-        .unit_flow
-        .iter()
-        .flatten()
-        .copied()
-        .chain(schedule.tunnel_flow.iter().flatten().copied())
-        .chain(
-            p.routing
-                .outlets
-                .iter()
-                .flat_map(|&e| schedule.river_withdrawal[e].iter().copied()),
-        )
-        .collect();
-    p.routing.complete_columns(&mut columns);
-    columns
 }

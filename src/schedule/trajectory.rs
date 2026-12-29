@@ -373,20 +373,7 @@ fn validate(
         feasible: true,
         ..Default::default()
     };
-    let mut columns: Vec<_> = schedule
-        .unit_flow
-        .iter()
-        .flatten()
-        .copied()
-        .chain(schedule.tunnel_flow.iter().flatten().copied())
-        .chain(
-            routing
-                .outlets
-                .iter()
-                .flat_map(|&r| schedule.river_withdrawal[r].iter().copied()),
-        )
-        .collect();
-    routing.complete_columns(&mut columns);
+    let columns = routing.physical_columns(schedule);
     result.operating_limits = result
         .operating_limits
         .max(problem.limits.residual_between(case, routing, &columns))
@@ -683,7 +670,6 @@ fn validate(
     result
 }
 
-/// Total variation of physical gate positions, with the declared initial position.
 impl PreparedProblem<'_> {
     #[cfg(test)]
     pub(crate) fn reconstruct_on_mesh(

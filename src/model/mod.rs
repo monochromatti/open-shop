@@ -4,6 +4,7 @@ pub(crate) mod junctions;
 pub(crate) mod prepared;
 pub(crate) mod time_layout;
 
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::{Error, History};
 use serde::{Deserialize, Serialize};
 
@@ -523,7 +524,7 @@ impl Unit {
         {
             return Err(Error::Input("power requires physical hydraulic efficiency in [0,1], strictly positive for pumping".into()));
         }
-        let hydraulic = 0.00981 * flow * head;
+        let hydraulic = WATER_WEIGHT * flow * head;
         let electrical = &self.electrical_efficiency;
         match self.mode {
             UnitMode::Pump => electrical.motor_input(self.power, hydraulic / eta),
@@ -539,7 +540,7 @@ impl Unit {
         } else {
             self.efficiency.trial_value(flow, head)
         };
-        let hydraulic = 0.00981 * flow * head;
+        let hydraulic = WATER_WEIGHT * flow * head;
         let electrical = &self.electrical_efficiency;
         match self.mode {
             UnitMode::Pump => electrical.motor_input(self.power, hydraulic / eta),

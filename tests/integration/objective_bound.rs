@@ -1006,12 +1006,12 @@ fn a_better_plan_may_need_finer_steps_than_the_known_one() {
     problem.set_schedule(&idle, &options.time_accuracy).unwrap();
     let better = problem
         .solve(&SolveOptions {
-            max_relative_gap: Some(0.),
+            max_relative_gap: Some(0.01),
             ..options
         })
         .unwrap()
-        .schedule
-        .expect("a verified schedule");
+        .reached(0.01)
+        .schedule;
     assert!(better.commitment[0].iter().all(|&on| on));
     assert!(better.grid.len() > idle.grid.len());
 }

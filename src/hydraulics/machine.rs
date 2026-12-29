@@ -1,5 +1,6 @@
 //! Hydraulic work balances, pump characteristics and electrical conversion.
 
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::{
     Bounds, Efficiency, Error, Extrapolation, TableCurve, Unit, UnitMode,
     numerics::curve::Derivatives2,
@@ -443,8 +444,8 @@ pub(crate) fn net_head_bounds(
 /// hold for duration-weighted averages. A pump with no positive efficiency
 /// floor may have an unbounded ratio despite its finite power rating.
 pub(crate) fn power_per_discharge_bounds(u: &Unit, flow: Bounds, head: Bounds) -> Bounds {
-    let hydraulic_min = 0.00981 * head.min.max(0.);
-    let hydraulic_max = 0.00981 * head.max.max(0.);
+    let hydraulic_min = WATER_WEIGHT * head.min.max(0.);
+    let hydraulic_max = WATER_WEIGHT * head.max.max(0.);
     let mut efficiency_min = u.minimum_efficiency;
     let mut efficiency_max = 1.;
     if let Some(curve) = &u.pump_characteristic {
@@ -503,13 +504,13 @@ pub(crate) fn power_per_discharge_bounds(u: &Unit, flow: Bounds, head: Bounds) -
 
 /// Mechanical power delivered to a generator shaft (MW).
 pub(crate) fn shaft_power<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, h: D) -> D {
-    q * h * 0.00981 * hydraulic_efficiency(u, q, h)
+    q * h * WATER_WEIGHT * hydraulic_efficiency(u, q, h)
 }
 
 /// Power and flow are positive magnitudes. Pumping adds work to the water;
 /// generation extracts work. No reciprocal efficiency occurs in this residual.
 pub(crate) fn power_balance<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, h: D, p: D) -> D {
-    let hydraulic = q * h * 0.00981;
+    let hydraulic = q * h * WATER_WEIGHT;
     let eta = hydraulic_efficiency(u, q, h);
     match u.mode {
         UnitMode::Pump => hydraulic - p * eta * u.electrical_efficiency.at(p),

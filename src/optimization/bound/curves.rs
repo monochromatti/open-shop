@@ -1,6 +1,7 @@
 //! Algebraic forms of the same interpolants used by physical reconstruction.
 
 use crate::hydraulics::passage::PreparedPassage;
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::LINEAR;
 use crate::{Bounds, StorageCurve, TableCurve, TurbineTable};
 use oximo::prelude::*;
@@ -296,7 +297,7 @@ pub(crate) fn power_planes(
     ];
     const B2: [[f64; 3]; 3] = [[1., 0., 0.], [1., 0.5, 0.], [1., 1., 1.]];
     let (discharge, heads) = knots(table, flow, head);
-    let factor = 0.00981 * electrical_max;
+    let factor = WATER_WEIGHT * electrical_max;
     // Choose directions from the measured surface. The intercepts below
     // certify these slopes on the entire box, including every crossed knot.
     use num_dual::Dual64;
@@ -423,7 +424,7 @@ pub(super) fn peak_conversion(
             }
         }
     }
-    0.00981 * electrical_max * (peak + LINEAR * peak.abs().max(1.))
+    WATER_WEIGHT * electrical_max * (peak + LINEAR * peak.abs().max(1.))
 }
 
 /// The points of a curve on its upper concave envelope. The abscissas do not
@@ -510,7 +511,7 @@ mod tests {
                     let h = head.min + (head.max - head.min) * f64::from(i) / 80.;
                     for j in 0..=90 {
                         let q = 1. + f64::from(j) / 10.;
-                        let actual = 0.00981 * 0.97 * h * table.efficiency(q, h).unwrap();
+                        let actual = WATER_WEIGHT * 0.97 * h * table.efficiency(q, h).unwrap();
                         assert!(actual <= peak);
                     }
                 }

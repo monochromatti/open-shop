@@ -2,7 +2,7 @@
 
 These Lean 4 proofs establish selected identities and counterexamples for the
 mathematical model. They do not verify the Rust program, floating-point arithmetic,
-SCIP or Ipopt. Assumptions are explicit arguments to each
+SCIP or the local nonlinear solver. Assumptions are explicit arguments to each
 theorem. In particular, efficiency bounds, nonnegative volumes, causal response
 functions and exact probability normalization are hypotheses, not inferred
 properties of arbitrary input files.

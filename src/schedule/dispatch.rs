@@ -229,19 +229,11 @@ impl PreparedProblem<'_> {
         let initial = start.map(|s| DispatchInitial::new(self, s)).transpose()?;
         let mut points = self.operating_points.operating_boundaries(self);
         if let Some(start) = initial.as_ref() {
-            let mut columns: Vec<_> = start
-                .flow
-                .iter()
-                .flatten()
-                .copied()
-                .chain(start.tunnel_flow.iter().flatten().copied())
-                .chain(
-                    self.routing
-                        .outlets
-                        .iter()
-                        .flat_map(|&e| start.river_withdrawal[e].iter().copied()),
-                )
-                .collect();
+            let mut columns = self.routing.primary_column_values(
+                &start.flow,
+                &start.tunnel_flow,
+                &start.river_withdrawal,
+            );
             self.routing.complete_columns(&mut columns);
             if let Some(refined) = points.with_level_crossings(self, &start.storage, &columns) {
                 points = refined;

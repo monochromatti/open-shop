@@ -23,6 +23,7 @@
 //! curvature is unbounded, are left out of the model.
 
 use crate::hydraulics::passage::PreparedPassage;
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::{
     Bounds, Error, TableCurve, TurbineTable, Unit, numerics::LinearForm,
     numerics::curve::Derivatives2,
@@ -62,7 +63,6 @@ pub(crate) enum PhysicalFunction {
     PassageDemand(Arc<PreparedPassage>),
     /// Machine loss `q²`.
     MachineLoss,
-    /// Outlet level `max(h, floor)`.
     /// Plant discharge and receiving level to the level behind the machines.
     OutletLevel(Arc<PreparedPassage>),
     /// Mean level over a linear storage path between volumes `(v₀, v₁)`.
@@ -171,8 +171,8 @@ impl PhysicalFunction {
             Self::Production(_) if u.mode == crate::UnitMode::Pump => {
                 -p * u.electrical_efficiency.at(p) * jump
             }
-            Self::Production(_) => q * h * 0.00981 * u.electrical_efficiency.at(p) * jump,
-            _ => q * h * 0.00981 * jump,
+            Self::Production(_) => q * h * WATER_WEIGHT * u.electrical_efficiency.at(p) * jump,
+            _ => q * h * WATER_WEIGHT * jump,
         }
     }
 
@@ -204,9 +204,9 @@ impl PhysicalFunction {
                         -p * u.electrical_efficiency.at(p) * jump
                     }
                     Self::Production(_) => {
-                        knot * h * 0.00981 * u.electrical_efficiency.at(p) * jump
+                        knot * h * WATER_WEIGHT * u.electrical_efficiency.at(p) * jump
                     }
-                    _ => knot * h * 0.00981 * jump,
+                    _ => knot * h * WATER_WEIGHT * jump,
                 };
                 (scaled != 0.0 && scaled.is_finite()).then_some((knot, scaled))
             })
