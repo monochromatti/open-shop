@@ -47,12 +47,22 @@ pub(crate) struct Output<'a> {
 impl Output<'_> {
     /// Largest total flow and power, at least 1, by which residuals are scaled.
     pub fn scales(&self, units: &[crate::Unit]) -> [f64; 2] {
-        let total = |value: fn(&crate::Unit) -> f64| {
-            let values = self.members.iter().map(|&g| value(&units[g]));
-            values.sum::<f64>().max(1.)
-        };
-        [total(|u| u.flow.max), total(|u| u.power.max)]
+        output_scales(units, &self.members)
     }
+}
+
+/// The output range of units that do or do not run. Without them the least is zero.
+pub(crate) fn output_range(range: Bounds, on: bool) -> Bounds {
+    Bounds::new(if on { range.min } else { 0. }, range.max)
+}
+
+/// Largest total flow and power of some units, at least 1.
+pub(crate) fn output_scales(units: &[crate::Unit], members: &[usize]) -> [f64; 2] {
+    let total = |value: fn(&crate::Unit) -> f64| {
+        let values = members.iter().map(|&g| value(&units[g]));
+        values.sum::<f64>().max(1.)
+    };
+    [total(|u| u.flow.max), total(|u| u.power.max)]
 }
 #[derive(Clone)]
 pub(crate) struct ReservoirData {

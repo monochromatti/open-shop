@@ -6,6 +6,7 @@ never imports or executes upstream Python/pySHOP. Upstream files stay external.
 The resulting generation/hydraulic profile is NOT a complete SHOP case import.
 See the generated metadata for every restriction, policy and excluded attribute.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -25,7 +26,9 @@ import subprocess
 
 from case_json import schedule_case
 
-SOURCE_URL = "https://gitlab.sintef.no/energy/open-modelling-tools/open-datasets/tokke-vinje-watercourse"
+SOURCE_URL = (
+    "https://gitlab.sintef.no/energy/open-modelling-tools/open-datasets/tokke-vinje-watercourse"
+)
 PINNED_COMMIT = "ba2f2fc1f95d18978a04dd2c658aeef79126981b"
 UTC = dt.timezone.utc
 RIVER_MINIMUM_FILES = {
@@ -58,18 +61,14 @@ def yaml_data(path):
         # reimplemented and no scientific Python environment is required.
         script = "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), permitted_classes: [], aliases: false))"
         return json.loads(
-            subprocess.check_output(
-                ["ruby", "-ryaml", "-rjson", "-e", script, str(path)]
-            )
+            subprocess.check_output(["ruby", "-ryaml", "-rjson", "-e", script, str(path)])
         )
     return yaml.safe_load(path.read_text())
 
 
 def timestamp(value):
     parsed = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    return (
-        parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-    )
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
 def linear(xs, ys, value):
@@ -96,9 +95,7 @@ def literal(node, env):
         value = [literal(x, env) for x in node.elts]
         return tuple(value) if isinstance(node, ast.Tuple) else value
     if isinstance(node, ast.Dict):
-        return {
-            literal(k, env): literal(v, env) for k, v in zip(node.keys, node.values)
-        }
+        return {literal(k, env): literal(v, env) for k, v in zip(node.keys, node.values)}
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
         value = literal(node.operand, env)
         return -value if isinstance(node.op, ast.USub) else value
@@ -157,9 +154,7 @@ def topology(source):
                     kw = {x.arg: literal(x.value, env) for x in call.keywords}
                     xx = [x / xs[-1] * 100 for x in xs]
                     percentages = list(
-                        range(
-                            kw["start_percent"], kw["end_percent"] + 1, kw["interval"]
-                        )
+                        range(kw["start_percent"], kw["end_percent"] + 1, kw["interval"])
                     )
                     env[node.targets[0].id] = {
                         "x": percentages,
@@ -171,10 +166,7 @@ def topology(source):
         if not isinstance(call.func, ast.Attribute):
             continue
         operation = call.func.attr
-        if (
-            isinstance(call.func.value, ast.Name)
-            and call.func.value.id == "create_final_topology"
-        ):
+        if isinstance(call.func.value, ast.Name) and call.func.value.id == "create_final_topology":
             kw = {}
             for key in call.keywords:
                 try:
@@ -203,20 +195,12 @@ def topology(source):
                         instruction["hrls"],
                     ):
                         obj = copy.deepcopy(old)
-                        obj.update(
-                            max_vol=round(old["max_vol"] * fraction, 1), lrl=lo, hrl=hi
-                        )
+                        obj.update(max_vol=round(old["max_vol"] * fraction, 1), lrl=lo, hrl=hi)
                         curve = obj.setdefault("vol_head", {"ref": 0})
-                        if (
-                            old.get("vol_head")
-                            and lo == old.get("lrl")
-                            and hi == old.get("hrl")
-                        ):
+                        if old.get("vol_head") and lo == old.get("lrl") and hi == old.get("hrl"):
                             curve["x"] = [round(x * fraction, 1) for x in curve["x"]]
                         else:
-                            original_x = old.get("vol_head", {}).get(
-                                "x", [0.0, old["max_vol"]]
-                            )
+                            original_x = old.get("vol_head", {}).get("x", [0.0, old["max_vol"]])
                             curve.update(
                                 x=[
                                     round(original_x[0] * fraction, 1),
@@ -260,15 +244,11 @@ def topology(source):
                     }
                 for connection in data["connections"]:
                     for side in ("from", "to"):
-                        connection[side] = renamed(
-                            connection[side + "_type"], connection[side]
-                        )
+                        connection[side] = renamed(connection[side + "_type"], connection[side])
             elif operation == "update_attributes_in_yaml":
                 for update in kw["updates"]:
                     obj = (
-                        data["model"]
-                        .setdefault(update["type"], {})
-                        .setdefault(update["name"], {})
+                        data["model"].setdefault(update["type"], {}).setdefault(update["name"], {})
                     )
                     deep_update(obj, update["attributes"])
             elif operation == "apply_reservoir_heuristics_in_yaml":
@@ -278,9 +258,7 @@ def topology(source):
                     y0, y1 = curve["y"][-2:]
                     extra = 0.1 * x1
                     curve["x"].append(round(x1 + extra, 2 if extra > 0.01 else 4))
-                    curve["y"].append(
-                        round(y1 + 0.99 * (y1 - y0) / (x1 - x0) * extra, 2)
-                    )
+                    curve["y"].append(round(y1 + 0.99 * (y1 - y0) / (x1 - x0) * extra, 2))
             elif operation == "apply_river_heuristics_in_yaml":
                 base = kw["base_model_flow_cost"]
                 x0, x1 = base["x"][-2:]
@@ -288,8 +266,7 @@ def topology(source):
                 curvature = (y1 - y0) / (x1 - x0) ** 2
                 edges = kw["q_intervals"]
                 marginal = [1.0] + [
-                    round(curvature * (a + b - 2 * x0))
-                    for a, b in zip(edges[1:-1], edges[2:])
+                    round(curvature * (a + b - 2 * x0)) for a, b in zip(edges[1:-1], edges[2:])
                 ]
                 for name in kw["river_names"]:
                     obj = data["model"]["river"][name]
@@ -314,13 +291,11 @@ def topology(source):
                     for width, suffix in zip(lengths, suffixes):
                         discharge = round(3 * width * (y1 - y0) ** 1.5, 2)
                         discharge = max(discharge, round((x1 - x0) / 0.0864, 2))
-                        data["model"]["river"]["s_" + name + suffix][
-                            "up_head_flow_curve"
-                        ] = [{"ref": 0, "x": [y0, y1], "y": [0.0, discharge]}]
+                        data["model"]["river"]["s_" + name + suffix]["up_head_flow_curve"] = [
+                            {"ref": 0, "x": [y0, y1], "y": [0.0, discharge]}
+                        ]
             elif operation == "apply_generator_heuristics_in_yaml":
-                generator_parameters = {
-                    x["generator_name"]: x for x in kw["generators_attributes"]
-                }
+                generator_parameters = {x["generator_name"]: x for x in kw["generators_attributes"]}
                 for name, params in generator_parameters.items():
                     obj = data["model"]["generator"][name]
                     nominal = obj["turb_eff_curves"][0]["ref"]
@@ -343,10 +318,7 @@ def topology(source):
                         }
                     ]
                     obj["p_min"] = round(
-                        obj["p_max"]
-                        * base["y"][0]
-                        * flows[0]
-                        / (base["y"][-1] * flows[-1]),
+                        obj["p_max"] * base["y"][0] * flows[0] / (base["y"][-1] * flows[-1]),
                         1,
                     )
                     obj["gen_eff_curve"]["x"][0] = obj["p_min"]
@@ -374,9 +346,7 @@ def topology(source):
     # Repeated notebook connections denote one graph edge; no duplicate flow.
     unique = {}
     for connection in data["connections"]:
-        unique[tuple(connection[k] for k in ("from_type", "from", "to_type", "to"))] = (
-            connection
-        )
+        unique[tuple(connection[k] for k in ("from_type", "from", "to_type", "to"))] = connection
     data["connections"] = list(unique.values())
     expected = {"reservoir": 17, "plant": 9, "generator": 14, "river": 37, "tunnel": 5}
     reconstructed = {k: len(v) for k, v in data["model"].items()}
@@ -392,9 +362,7 @@ def level_samples(source, at):
         with path.open(encoding="utf-8-sig") as stream:
             name = stream.readline().lstrip("#").split(",")[0].split(" ")[0]
             name = name.translate(
-                str.maketrans(
-                    {"æ": "ae", "ø": "oe", "å": "aa", "Æ": "Ae", "Ø": "Oe", "Å": "Aa"}
-                )
+                str.maketrans({"æ": "ae", "ø": "oe", "å": "aa", "Æ": "Ae", "Ø": "Oe", "Å": "Aa"})
             )
             if name == "Kjela":
                 name = "Kjelavatn"
@@ -438,9 +406,7 @@ def level_samples(source, at):
         {
             "Hyljelihyl": {"policy": "upstream documented constant 704.2 m"},
             "Vatjern": {"policy": "upstream documented constant 836.5 m"},
-            "Vaamarvatn": {
-                "policy": "upstream documented proportional Totak extension"
-            },
+            "Vaamarvatn": {"policy": "upstream documented proportional Totak extension"},
         }
     )
     return result, evidence
@@ -463,9 +429,7 @@ def historical_inputs(source, at, hours):
     price_hours = hours + VALUATION_HOURS
     end = at + dt.timedelta(hours=price_hours)
     prices = {}
-    with (
-        source / "data/input_data/SEnDHub/Historical_day_ahead_price.csv"
-    ).open() as stream:
+    with (source / "data/input_data/SEnDHub/Historical_day_ahead_price.csv").open() as stream:
         for row in csv.DictReader(stream):
             time = timestamp(row["date"])
             if at <= time < end:
@@ -484,10 +448,7 @@ def historical_inputs(source, at, hours):
                 # Bandak's long-term inflow exceed its published volume.
                 if 1991 <= time.year <= 2020:
                     sums[time.year] += 0.0036 * float(row["Combined inflow (m3/s)"] or 0.0)
-                if (
-                    at <= time < at + dt.timedelta(hours=hours)
-                    and row["Combined inflow (m3/s)"]
-                ):
+                if at <= time < at + dt.timedelta(hours=hours) and row["Combined inflow (m3/s)"]:
                     hourly[time] = float(row["Combined inflow (m3/s)"])
         mean = sum(sums.values()) / len(sums)
         factors[station] = {
@@ -535,9 +496,7 @@ def read_seasonal_rule(path):
             )
     dates = [(r["month"], r["day"]) for r in result]
     if not dates or dates[0] != (1, 1) or any(a >= b for a, b in zip(dates, dates[1:])):
-        raise ValueError(
-            f"environmental rules need an ordered January baseline: {path}"
-        )
+        raise ValueError(f"environmental rules need an ordered January baseline: {path}")
     return result
 
 
@@ -622,9 +581,7 @@ def apply_operating_rules(case, source, at, hours, inflows):
     missing = (set(VEST_RIVERS) | {VEST_NAME}) - rivers
     units = [g["name"] for g in case["generators"] if g["plant"] == "Lio"]
     if missing or units != ["Lio_G1"]:
-        raise ValueError(
-            f"unexpected Vest source terms: {units}, missing {missing}"
-        )
+        raise ValueError(f"unexpected Vest source terms: {units}, missing {missing}")
     rule = read_seasonal_rule(folder / "qmin_7891.csv")
     times, values = seasonal_series(rule, at, hours)
     rates = inflows.get(VEST_NAME, [])[:hours]
@@ -678,9 +635,7 @@ def mouth_width(tunnel):
     tunnel with the source's length L and loss factor R under Manning friction,
     R = 10.29 n^2 L / D^(16/3).
     """
-    diameter = (
-        10.29 * ROCK_ROUGHNESS**2 * tunnel["length"] / tunnel["loss_factor"]
-    ) ** (3 / 16)
+    diameter = (10.29 * ROCK_ROUGHNESS**2 * tunnel["length"] / tunnel["loss_factor"]) ** (3 / 16)
     return round(diameter, 2)
 
 
@@ -789,8 +744,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                 "vmax": vmax,
                 "inflow": rates[0],
                 "regulated_max": regulated,
-                "water_value": terminal_price
-                * (energy[origins[name]][0] - downstream),
+                "water_value": terminal_price * (energy[origins[name]][0] - downstream),
                 "level_curve": {"x": curve["x"], "y": curve["y"]},
             }
         )
@@ -805,8 +759,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
     reservoirs = {r["name"]: r for r in case["reservoirs"]}
     node_head_bounds = {
         name: tuple(
-            linear(r["level_curve"]["x"], r["level_curve"]["y"], v)
-            for v in (r["vmin"], r["vmax"])
+            linear(r["level_curve"]["x"], r["level_curve"]["y"], v) for v in (r["vmin"], r["vmax"])
         )
         for name, r in reservoirs.items()
     }
@@ -853,8 +806,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
             n
             for n in model["generator"]
             if any(
-                e["from"] == n and e["to"] == name and e["from_type"] == "generator"
-                for e in edges
+                e["from"] == n and e["to"] == name and e["from_type"] == "generator" for e in edges
             )
         ]
         inputs = [
@@ -919,16 +871,10 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
             and e["to_type"] in ("reservoir", "river")
         ]
         if len(outputs) == 1:
-            downstream = (
-                "Bandak"
-                if outputs[0]["to"] == "r_Vest_Vassdraget"
-                else outputs[0]["to"]
-            )
+            downstream = "Bandak" if outputs[0]["to"] == "r_Vest_Vassdraget" else outputs[0]["to"]
         elif name == "Hogga" and not outputs:
             downstream = "__Hogga_tail_boundary"
-            case["boundaries"].append(
-                {"name": downstream, "head": plant["outlet_line"]}
-            )
+            case["boundaries"].append({"name": downstream, "head": plant["outlet_line"]})
         else:
             raise ValueError(f"ambiguous plant output: {name}")
         if downstream in reservoirs:
@@ -947,8 +893,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
         if operating_head_max <= 0:
             raise ValueError(f"nonpositive physical head domain: {name}")
         total = sum(
-            max(c["x"][-1] for c in model["generator"][u]["turb_eff_curves"])
-            for u in units
+            max(c["x"][-1] for c in model["generator"][u]["turb_eff_curves"]) for u in units
         )
         loss = plant["main_loss"]
         if len(loss) != 1 or loss[0] <= 0:
@@ -961,9 +906,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
         group_map[name] = []
         for number, members in sorted(groups.items()):
             coefficient = (
-                plant["penstock_loss"][number - 1]
-                if number <= len(plant["penstock_loss"])
-                else 0.0
+                plant["penstock_loss"][number - 1] if number <= len(plant["penstock_loss"]) else 0.0
             )
             group_name = name if len(groups) == 1 else name + f"_penstock_{number}"
             group_map[name].append(group_name)
@@ -973,9 +916,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                     max(c["x"][-1] for c in model["generator"][u]["turb_eff_curves"])
                     for u in members
                 )
-                node = loss_intake(
-                    "__" + group_name + "_intake", intake, coefficient, cap
-                )
+                node = loss_intake("__" + group_name + "_intake", intake, coefficient, cap)
                 tunnel("__" + group_name + "_loss", intake, node, coefficient, cap)
             plant_case = {
                 "name": group_name,
@@ -1031,9 +972,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
                 )
     for name, obj in model["tunnel"].items():
         incoming = [e for e in edges if e["to"] == name and e["to_type"] == "tunnel"]
-        outgoing = [
-            e for e in edges if e["from"] == name and e["from_type"] == "tunnel"
-        ]
+        outgoing = [e for e in edges if e["from"] == name and e["from_type"] == "tunnel"]
         if len(incoming) != 1 or len(outgoing) != 1:
             raise ValueError(f"ambiguous tunnel: {name}")
         a = incoming[0]["from"]
@@ -1047,9 +986,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
             if node in reservoirs:
                 r = reservoirs[node]
                 c = r["level_curve"]
-                return linear(c["x"], c["y"], r["vmin"]), linear(
-                    c["x"], c["y"], r["vmax"]
-                )
+                return linear(c["x"], c["y"], r["vmin"]), linear(c["x"], c["y"], r["vmax"])
             j = next(j for j in case["junctions"] if j["name"] == node)
             return j["hmin"], j["hmax"]
 
@@ -1060,12 +997,10 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
         }
         # A dry end acts at its mouth elevation, not at the lower lake level.
         alo, ahi = (
-            max(h, mouths.get("source_mouth", {"elevation": h})["elevation"])
-            for h in head_range(a)
+            max(h, mouths.get("source_mouth", {"elevation": h})["elevation"]) for h in head_range(a)
         )
         blo, bhi = (
-            max(h, mouths.get("target_mouth", {"elevation": h})["elevation"])
-            for h in head_range(b)
+            max(h, mouths.get("target_mouth", {"elevation": h})["elevation"]) for h in head_range(b)
         )
         cap = math.sqrt(max(abs(ahi - blo), abs(bhi - alo)) / obj["loss_factor"]) + 1e-6
         tunnel(name, a, b, obj["loss_factor"], cap, mouths)
@@ -1145,20 +1080,35 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
     capacity = sum(r["capacity"] for r in case["rivers"] if r["target"] == VEST_NAME)
     capacity += sum(g["qmax"] for g in case["generators"] if g["plant"] in outfall_plants)
     capacity += max(rates)
-    case["rivers"].append({
-        "name": VEST_NAME, "source": "auto", "target": "Bandak", "law": "junction",
-        "capacity": capacity, "inflow": rates[0], "water_value": 0.0,
-        "deterministic_delay": 0.0,
-    })
-    case["operations"].append({
-        "object": VEST_NAME, "attribute": "inflow",
-        "times": list(map(float, range(hours))), "values": rates,
-    })
-    river_meta.append({
-        "name": VEST_NAME, "source": "mixed", "target": "Bandak",
-        "source_attributes": list(model["river"][VEST_NAME]),
-        "capacity_policy": "sum of upstream reach capacities, unit qmax and maximum dated local inflow",
-    })
+    case["rivers"].append(
+        {
+            "name": VEST_NAME,
+            "source": "auto",
+            "target": "Bandak",
+            "law": "junction",
+            "capacity": capacity,
+            "inflow": rates[0],
+            "water_value": 0.0,
+            "deterministic_delay": 0.0,
+        }
+    )
+    case["operations"].append(
+        {
+            "object": VEST_NAME,
+            "attribute": "inflow",
+            "times": list(map(float, range(hours))),
+            "values": rates,
+        }
+    )
+    river_meta.append(
+        {
+            "name": VEST_NAME,
+            "source": "mixed",
+            "target": "Bandak",
+            "source_attributes": list(model["river"][VEST_NAME]),
+            "capacity_policy": "sum of upstream reach capacities, unit qmax and maximum dated local inflow",
+        }
+    )
     if any(r["target"] == sink_name for r in case["rivers"]):
         # River arrival is delivered out of the modeled watercourse. This head
         # is unused by the supplied upstream-only river discharge laws.
@@ -1169,8 +1119,7 @@ def compile_case(data, params, levels, prices, inflows, hours, source):
         "terminal_price_EUR_MWh": terminal_price,
         "pressurized_domain_restrictions": restrictions,
         "dry_tunnel_mouths": [
-            {"tunnel": name, "end": end, **mouth}
-            for (name, end), mouth in dry_starts.items()
+            {"tunnel": name, "end": end, **mouth} for (name, end), mouth in dry_starts.items()
         ],
         "hydraulic_head_bound_provenance": intake_bound_provenance,
         "original_to_compiled_plants": group_map,
@@ -1198,19 +1147,13 @@ def main():
     at = timestamp(args.start)
     if at.minute or at.second or at.microsecond:
         raise ValueError("historical case start must be an exact UTC hour")
-    if (
-        not args.hours
-        or any(h <= 0 for h in args.hours)
-        or len(set(args.hours)) != len(args.hours)
-    ):
+    if not args.hours or any(h <= 0 for h in args.hours) or len(set(args.hours)) != len(args.hours):
         raise ValueError("horizons must be distinct positive integer hours")
     commit = subprocess.check_output(
         ["git", "-C", str(args.source), "rev-parse", "HEAD"], text=True
     ).strip()
     if commit != PINNED_COMMIT:
-        raise ValueError(
-            f"expected reviewed source commit {PINNED_COMMIT}, got {commit}"
-        )
+        raise ValueError(f"expected reviewed source commit {PINNED_COMMIT}, got {commit}")
     unchanged = subprocess.run(
         [
             "git",
@@ -1232,9 +1175,7 @@ def main():
         raise ValueError("reviewed source checkout has modified tracked files")
     data, params, original = topology(args.source)
     levels, level_provenance = level_samples(args.source, at)
-    prices, inflows, stations = historical_inputs(
-        args.source, at, max(args.hours)
-    )
+    prices, inflows, stations = historical_inputs(args.source, at, max(args.hours))
     args.output.mkdir(parents=True, exist_ok=True)
     metadata = {
         "source_url": SOURCE_URL,
@@ -1324,9 +1265,7 @@ def main():
         actual = {key for obj in objects.values() for key in obj}
         unknown = actual - metadata["attribute_coverage"][kind].keys()
         if unknown:
-            raise ValueError(
-                f"unclassified source {kind} attributes: {sorted(unknown)}"
-            )
+            raise ValueError(f"unclassified source {kind} attributes: {sorted(unknown)}")
     metadata["time_series_coverage"] = {
         "Historical_day_ahead_price.csv": "exact dated hourly price samples",
         "combined_DETD_Sildre.csv": "documented station assignment; annual volumes scaled by the 1991-2020 mean of the same combined series",
@@ -1357,9 +1296,9 @@ def main():
                 "No current extra environmental maximum-storage schedule is supplied in the reviewed raw inputs; physical nominal maxima remain in force.",
             ]
         )
-        metadata["time_series_coverage"][
-            "environmental_constraints"
-        ] = "included: five bypass minimum-flow schedules, three minimum-storage schedules and the Vest reach minimum release; conditional waivers and soft semantics excluded"
+        metadata["time_series_coverage"]["environmental_constraints"] = (
+            "included: five bypass minimum-flow schedules, three minimum-storage schedules and the Vest reach minimum release; conditional waivers and soft semantics excluded"
+        )
     metadata["operating_rule_policy"] = {
         "enabled": args.profile == "operating",
         "hard_minimum_semantics": True,
@@ -1369,20 +1308,15 @@ def main():
         "maximum_storage": "no current additional raw environmental maximum rule supplied",
     }
     tracked = (
-        subprocess.check_output(
-            ["git", "-C", str(args.source), "ls-files", "-z"], text=True
-        )
+        subprocess.check_output(["git", "-C", str(args.source), "ls-files", "-z"], text=True)
         .rstrip("\0")
         .split("\0")
     )
     metadata["source_file_inventory"] = [
-        {"path": name, "checkout_bytes": (args.source / name).stat().st_size}
-        for name in tracked
+        {"path": name, "checkout_bytes": (args.source / name).stat().st_size} for name in tracked
     ]
     for hours in args.hours:
-        case, coverage = compile_case(
-            data, params, levels, prices, inflows, hours, args.source
-        )
+        case, coverage = compile_case(data, params, levels, prices, inflows, hours, args.source)
         if args.profile == "operating":
             coverage["operating_rules"] = apply_operating_rules(
                 case, args.source, at, hours, inflows

@@ -9,9 +9,9 @@ guide and design in [docs/python-api.md](docs/python-api.md). Read
 
 - Use plain language. Explain unfamiliar hydraulic or numerical terms on first
   use; name the physical quantity or mathematical operation. Prefer `river
-  junction`, `interval release`, `constraint_residuals`, `trial_solution`,
-  and `validate_replay` to obscure workflow or auditing vocabulary. Reserve
-  "certificate" for an actual mathematical proof or bound.
+  junction`, `interval release` and `validate_replay` to obscure workflow or
+  auditing vocabulary. Reserve "certificate" for an actual mathematical proof or
+  bound.
 - Keep equations and their derivatives together in substantive modules.
   Extract functions for mathematical operations or reusable numerical methods,
   not chains of minor preparation steps. Avoid decision trees driven by

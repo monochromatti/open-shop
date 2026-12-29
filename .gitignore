@@ -1,5 +1,7 @@
 .depot
 /results/
+/result
+/result-*
 /data/
 examples/tokke_vinje/data/
 examples/tokke_vinje/generated/

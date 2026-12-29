@@ -16,6 +16,7 @@
 //! Every equality is imposed within `EQUATION_RADIUS` after scaling.
 
 use crate::hydraulics::passage::{OutletStage, PreparedPassage};
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::LINEAR;
 use crate::{
     Bounds, Efficiency, ElectricalEfficiency, Error, PreparedProblem, ReferenceLevel, StorageCurve,
@@ -583,7 +584,7 @@ impl<'m> Network<'_, 'm> {
                         let eta_var = efficiency[[index + i, t]];
                         constraint!(model, eta_var >= unit.minimum_efficiency * on);
                         equation(model, eta_var - on * eta);
-                        let hydraulic = (h * q) * (0.00981 * self.head_unit / pscale);
+                        let hydraulic = (h * q) * (WATER_WEIGHT * self.head_unit / pscale);
                         if range.min < 0. {
                             constraint!(model, hydraulic >= 0.);
                         }

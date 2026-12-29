@@ -18,7 +18,10 @@ def run(executable, arguments, timeout):
     try:
         result = subprocess.run(
             [executable, *map(str, arguments)],
-            capture_output=True, text=True, timeout=timeout, check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return None, {"seconds": time.monotonic() - started, "error": "process timeout"}
@@ -67,12 +70,20 @@ def restrict(case, witness, rng):
 
     for u, unit in enumerate(system.get("units", [])):
         if rng.random() < 0.55 and not unit.get("pump_characteristic"):
-            add(f"{unit['name']} given flow", dict(flow=dict(through=[unit["name"]])),
-                [witness["unit_flow"][u][t] for t in cells], ("min", "max"))
+            add(
+                f"{unit['name']} given flow",
+                dict(flow=dict(through=[unit["name"]])),
+                [witness["unit_flow"][u][t] for t in cells],
+                ("min", "max"),
+            )
     for e, tunnel in enumerate(system.get("tunnels", [])):
         if tunnel.get("gate") and rng.random() < 0.5:
-            add(f"{tunnel['name']} given opening", dict(opening=tunnel["name"]),
-                [witness["tunnel_opening"][e][t] for t in cells], ("min", "max"))
+            add(
+                f"{tunnel['name']} given opening",
+                dict(opening=tunnel["name"]),
+                [witness["tunnel_opening"][e][t] for t in cells],
+                ("min", "max"),
+            )
     for r, river in enumerate(system.get("rivers", [])):
         if rng.random() < 0.45:
             minima = []
@@ -81,8 +92,12 @@ def restrict(case, witness, rng):
                 volume = sum(witness["river_arrival_volume"][r][start:end])
                 mean = volume / (3600.0 * (case["grid"][j + 1] - case["grid"][j]))
                 minima.append(max(0.0, mean * rng.uniform(0.5, 0.9)))
-            add(f"{river['name']} least arrival", dict(flow=dict(arriving=[river["name"]])),
-                minima, ("min",))
+            add(
+                f"{river['name']} least arrival",
+                dict(flow=dict(arriving=[river["name"]])),
+                minima,
+                ("min",),
+            )
     return case
 
 
@@ -92,10 +107,16 @@ def save(path, data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--schedule", type=pathlib.Path, required=True, help="compiled schedule example")
+    parser.add_argument(
+        "--schedule", type=pathlib.Path, required=True, help="compiled schedule example"
+    )
     parser.add_argument("--replan", type=pathlib.Path, help="compiled rolling_horizon example")
-    parser.add_argument("--input", type=pathlib.Path, action="append",
-                        help="native case JSON; repeat for a diverse case corpus")
+    parser.add_argument(
+        "--input",
+        type=pathlib.Path,
+        action="append",
+        help="native case JSON; repeat for a diverse case corpus",
+    )
     parser.add_argument("--output", type=pathlib.Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--count", type=int, default=24)
@@ -103,8 +124,14 @@ def main():
     parser.add_argument("--reference-seconds", type=float, default=60.0)
     args = parser.parse_args()
     args.output = args.output.resolve()
-    if args.output.is_relative_to(ROOT) or args.count < 1 or not 0 < args.seconds <= args.reference_seconds:
-        parser.error("use an output directory outside the repository and positive ordered allowances")
+    if (
+        args.output.is_relative_to(ROOT)
+        or args.count < 1
+        or not 0 < args.seconds <= args.reference_seconds
+    ):
+        parser.error(
+            "use an output directory outside the repository and positive ordered allowances"
+        )
     args.output.mkdir(parents=True, exist_ok=True)
     for executable in (args.schedule, args.replan):
         if executable is not None and not executable.is_file():
@@ -124,7 +151,9 @@ def main():
             original = directory / "reference_case.json"
             save(original, case)
             reference, record["reference"] = run(
-                args.schedule, [original, args.reference_seconds], args.reference_seconds + 15,
+                args.schedule,
+                [original, args.reference_seconds],
+                args.reference_seconds + 15,
             )
             if reference is not None and reference["validation"]["feasible"]:
                 witness = directory / "reference_schedule.json"
@@ -132,17 +161,27 @@ def main():
                 candidate = directory / "case.json"
                 save(candidate, restrict(case, reference, rng))
                 result, record["solve"] = run(
-                    args.schedule, [candidate, args.seconds], args.seconds + 15,
+                    args.schedule,
+                    [candidate, args.seconds],
+                    args.seconds + 15,
                 )
                 if result is not None:
                     save(directory / "schedule.json", result)
                     record["solve"].update(
-                        feasible=result["validation"]["feasible"], objective=result["objective"],
+                        feasible=result["validation"]["feasible"],
+                        objective=result["objective"],
                     )
                 if args.replan and len(case["grid"]) > 2:
                     scenario = ("forecast", "outage", "restriction")[i % 3]
                     replanned, record["replan"] = run(
-                        args.replan, [original, witness, args.seconds, scenario, directory / "restart_case.json"],
+                        args.replan,
+                        [
+                            original,
+                            witness,
+                            args.seconds,
+                            scenario,
+                            directory / "restart_case.json",
+                        ],
                         2 * args.seconds + 20,
                     )
                     if replanned:

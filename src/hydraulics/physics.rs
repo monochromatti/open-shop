@@ -4,6 +4,10 @@
 
 use std::ops::{Add, Mul, Sub};
 
+/// Weight of water per volume, `ρg` in MN/m³. A flow `q` in m³/s falling `h`
+/// metres carries the hydraulic power `WATER_WEIGHT q h` in MW.
+pub(crate) const WATER_WEIGHT: f64 = 0.00981;
+
 pub(crate) trait Scalar:
     Copy
     + Add<Output = Self>

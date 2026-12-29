@@ -8,6 +8,7 @@ mod observe;
 pub(crate) mod refinement;
 mod state;
 pub(crate) mod trajectory;
+mod validation;
 
 use crate::{
     BoundScope, Controls, Error, Limit, LimitOutcome, ObjectiveBound, ObjectiveComponents,

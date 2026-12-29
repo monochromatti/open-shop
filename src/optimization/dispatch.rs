@@ -46,7 +46,7 @@ use super::{
 use crate::operation::limit_equations::LimitVariables;
 use crate::operation::limit_equations::OperatingExpressions;
 use crate::operation::limits::{Part, State};
-use crate::operation::points::OperatingPoints;
+use crate::operation::points::{HeldDispatch, OperatingPoints};
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve, UnitMode, deadline::Deadline,
     hydraulics::passage::TunnelLaw, numerics::LinearForm, river::TransferEquation,
@@ -200,17 +200,15 @@ pub(crate) fn assemble(
         .interlocks
         .constrain(&m, &units.on, &f.gate_states(), zero, f.nc);
     let volumes = f.volumes();
-    points.constrain(
-        problem,
-        &m,
-        &volumes,
-        &columns,
-        &units.flow,
+    let held = HeldDispatch {
         controls,
-        &f.gate_positions(),
-        f.start,
-        &mut f.laws,
-    )?;
+        storage: &volumes,
+        flow: &units.flow,
+        gate: &f.gate_positions(),
+        columns: &columns,
+        start: f.start,
+    };
+    f.laws.extend(points.constrain(problem, &m, held)?);
     let layout = &problem.layout;
     let operating_power = f.operating_means(&units.power)?;
     let operating_flow = f.operating_means(&units.flow)?;

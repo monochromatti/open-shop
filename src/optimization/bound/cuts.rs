@@ -11,6 +11,7 @@
 
 use super::passages::PassageStep;
 use super::surface::{Plane, PowerSurface, Reach};
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL};
 use crate::{Bounds, StorageCurve, optimization::nlp::quadratic};
 use oximo::expr::VarId;
@@ -111,9 +112,6 @@ pub(super) struct EnergyRows {
     pub energy_scale: f64,
 }
 
-/// Power of one m³/s · m of energy flux, MW.
-pub(super) const GRAVITY: f64 = 0.00981;
-
 impl EnergyRows {
     /// Tangents and unit planes violated by a point of the master.
     ///
@@ -127,7 +125,7 @@ impl EnergyRows {
         let part =
             budget / (self.tunnels.len() + self.passages.len() + units * steps).max(1) as f64;
         let excess = |t: usize| {
-            (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * GRAVITY)
+            (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * WATER_WEIGHT)
         };
         for step in &self.tunnels {
             let share = step.chosen.map_or(1., &x);
@@ -137,14 +135,14 @@ impl EnergyRows {
             let q = x(step.flow) * self.flow_scale / share;
             let loss = x(step.loss) * self.energy_scale;
             let law = share * step.resistance * q.abs().powi(3);
-            if loss < law - excess(step.t) / GRAVITY {
+            if loss < law - excess(step.t) / WATER_WEIGHT {
                 rows.push(self.loss_tangent(step, q));
             }
         }
         // One m³/s is worth the energy of a head of ordinary size.
         let head = self.energy_scale / self.flow_scale;
         for step in &self.passages {
-            let tolerance = excess(step.t) / GRAVITY / head;
+            let tolerance = excess(step.t) / WATER_WEIGHT / head;
             rows.extend(step.violated(&x, self.flow_scale, tolerance));
         }
         for unit in self.units.iter().flatten() {

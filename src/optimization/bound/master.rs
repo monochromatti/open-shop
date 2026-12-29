@@ -7,6 +7,7 @@ use super::{
     cuts::Cut,
     gates::{Gates, Position},
 };
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Bounds, Controls, Error, Plant, PreparedProblem, Schedule, Tunnel, Unit,
@@ -221,7 +222,7 @@ fn conversion_bounds(unit: &crate::Unit, flow: Bounds, head: Bounds) -> Bounds {
         let electrical = unit.electrical_efficiency.range(unit.power);
         let peak = curves::peak_conversion(table, flow, head, electrical.max);
         bounds.max = (bounds.max * best).min(peak);
-        bounds.min = (0.00981
+        bounds.min = (WATER_WEIGHT
             * head.min.max(0.)
             * efficiency.min.clamp(unit.minimum_efficiency, best)
             * electrical.min)

@@ -353,10 +353,8 @@ In order of value to Python:
    rolling horizon.
 2. **Cancellation.** Let `SolveOptions` carry a stop flag that `Deadline` checks. A solve could then end at once after Ctrl-C, and it allows progress
    reports.
-3. **`observe(schedule, quantity, measure, window)`.** Python repeats the means,
-   changes and ranges that the core uses for limits. One definition is safer.
-4. **Past arrivals from past releases**, computed by the river equations.
-5. **Limits on reserves in the one form of `Limit`.** Requirements, maxima and
+3. **Past arrivals from past releases**, computed by the river equations.
+4. **Limits on reserves in the one form of `Limit`.** Requirements, maxima and
    shortfall prices would then be ordinary limits, with a price for each direction.
-6. **Errors that name the limit or object as data**, not only in the message, also
+5. **Errors that name the limit or object as data**, not only in the message, also
    when no schedule is feasible.

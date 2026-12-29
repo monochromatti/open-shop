@@ -105,14 +105,27 @@ impl Validation {
     pub(crate) fn limit(&mut self, excess: f64) {
         self.operating_limits = self.operating_limits.max(excess);
     }
+    /// Record a rule that a schedule keeps or breaks.
+    pub(crate) fn require(&mut self, kept: bool) {
+        self.limit(if kept { 0. } else { f64::INFINITY });
+    }
+    /// Record an error of a pressure law, metres.
+    pub(crate) fn pressure(&mut self, error: f64) {
+        self.pressure_balance = self.pressure_balance.max(magnitude(error));
+    }
     /// Record an error of a water balance, m³/s.
     pub(crate) fn balance(&mut self, error: f64) {
-        let error = if error.is_finite() {
-            error.abs()
-        } else {
-            f64::INFINITY
-        };
-        self.water_balance = self.water_balance.max(error);
+        self.water_balance = self.water_balance.max(magnitude(error));
+    }
+}
+
+/// Size of an equation error. An undefined one is infinite, since `f64::max`
+/// would ignore it.
+fn magnitude(error: f64) -> f64 {
+    if error.is_finite() {
+        error.abs()
+    } else {
+        f64::INFINITY
     }
 }
 

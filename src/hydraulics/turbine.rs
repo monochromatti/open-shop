@@ -460,14 +460,21 @@ impl TurbineTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hydraulics::physics::WATER_WEIGHT;
     use num_dual::{second_derivative, second_partial_derivative};
     fn generation_data(t: &TurbineTable, q: f64, h: f64) -> Derivatives2 {
-        let (value, dq, dh, cross) =
-            second_partial_derivative(|(q, h)| q * h * t.trial_efficiency(q, h) * 0.00981, (q, h));
-        let (_, _, qq) =
-            second_derivative(|q| q * h * t.trial_efficiency(q, h.into()) * 0.00981, q);
-        let (_, _, hh) =
-            second_derivative(|h| h * q * t.trial_efficiency(q.into(), h) * 0.00981, h);
+        let (value, dq, dh, cross) = second_partial_derivative(
+            |(q, h)| q * h * t.trial_efficiency(q, h) * WATER_WEIGHT,
+            (q, h),
+        );
+        let (_, _, qq) = second_derivative(
+            |q| q * h * t.trial_efficiency(q, h.into()) * WATER_WEIGHT,
+            q,
+        );
+        let (_, _, hh) = second_derivative(
+            |h| h * q * t.trial_efficiency(q.into(), h) * WATER_WEIGHT,
+            h,
+        );
         Derivatives2 {
             value,
             gradient: [dq, dh],

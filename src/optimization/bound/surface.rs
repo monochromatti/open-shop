@@ -16,6 +16,7 @@
 //! commitment model that also holds when the unit is off.
 
 use super::curves;
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::LINEAR;
 use crate::{Bounds, Efficiency, ElectricalEfficiency, Unit};
 
@@ -235,7 +236,7 @@ fn power(unit: &Unit, flow: Bounds, head: Bounds) -> Polynomial {
     let mut monomial = [[0.; 4]; 5];
     for (i, row) in efficiency.iter().enumerate() {
         for (j, &e) in row.iter().enumerate() {
-            let e = 0.00981 * e;
+            let e = WATER_WEIGHT * e;
             monomial[i][j] += q0 * n0 * e;
             monomial[i + 1][j] += w * n0 * e;
             monomial[i][j + 1] += q0 * d * e;
