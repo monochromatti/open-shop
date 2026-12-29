@@ -13,7 +13,7 @@
 //! A distance that must exceed the error of one level is the next level up.
 //!
 //! **Income.** A search is asked for a relative gap. Its approximations are
-//! refined until each kind overstates income by at most `SHARE` of that gap.
+//! refined until each kind overstates income by at most `GAP_SHARE` of that gap.
 //! The amount is divided equally over the places where the kind occurs.
 
 /// Greatest violation of a scaled limit in an accepted schedule.
@@ -41,10 +41,10 @@ pub(crate) const INCOME: f64 = 100. * PHYSICAL;
 pub(crate) const ROUNDING: f64 = 64. * f64::EPSILON;
 
 /// Share of the requested gap that one kind of approximation may use.
-pub(crate) const SHARE: f64 = 0.1;
+pub(crate) const GAP_SHARE: f64 = 0.1;
 
 /// Income that one kind of approximation may overstate. It cannot be
 /// resolved below the accuracy of the limits.
 pub(crate) fn budget(gap: f64, income: f64) -> f64 {
-    (SHARE * gap).max(PHYSICAL) * income.abs()
+    (GAP_SHARE * gap).max(PHYSICAL) * income.abs()
 }

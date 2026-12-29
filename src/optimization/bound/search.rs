@@ -22,7 +22,7 @@ use super::{
     master::CommandColumns,
     program::Program,
 };
-use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
+use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
 use crate::{Bounds, Error, deadline::Deadline};
 use oximo::{
     ScipOptions, ScipSetting,
@@ -159,7 +159,7 @@ impl State {
         let stores = self.energy.stores.iter();
         stores
             .map(|store| (self.excess(store, &x), store))
-            .filter(|(excess, _)| *excess > SHARE * gap)
+            .filter(|(excess, _)| *excess > GAP_SHARE * gap)
             .filter_map(|(excess, store)| Some((excess, store, node_range(context, store.volume)?)))
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, store, range)| (store, range))
