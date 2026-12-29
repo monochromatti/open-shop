@@ -1400,10 +1400,10 @@ impl PreparedPassage {
     }
     /// A line `a + s (H − H_min)` above `N(H, Q)` over the receiving levels, as
     /// `[a, s]`. `N` is convex where the losses do not depend on the level.
-    /// Otherwise `N(x) ≤ N(b)` for `x` in a small interval `[a, b]`, and the
-    /// line has to lie above that value at `a`.
+    /// Otherwise `N(x) ≤ N(b)` for `x` in an interval `[a, b]`, and best-first
+    /// halving bounds the largest overshoot above the chord.
     pub fn line_above_outlet(&self, flow: f64, receiving: Bounds) -> [f64; 2] {
-        const SAMPLES: usize = 64;
+        use crate::numerics::accuracy::{LINEAR, ROUNDING};
         let level = |h: f64| self.outlet_level(flow, h);
         let width = receiving.max - receiving.min;
         let (low, high) = (level(receiving.min), level(receiving.max));
@@ -1416,15 +1416,25 @@ impl PreparedPassage {
             Stage::Measured(e) => e.curves.levels().len() == 1,
             Stage::Gate => false,
         });
-        let at = |i: usize| i as f64 / SAMPLES as f64;
-        let excess =
-            |i: usize| level(receiving.min + at(i) * width) - low - (high - low) * at(i - 1);
-        let shift = if convex {
+        let slope = (high - low) / width;
+        let rise = high - low;
+        let shift = if convex || rise <= 0. {
             0.
         } else {
-            (1..=SAMPLES).map(excess).fold(0., f64::max)
+            let chord = |h: f64| low + slope * (h - receiving.min);
+            let tol = (LINEAR * rise).max(ROUNDING * high.abs().max(1.));
+            crate::numerics::interval_upper_bound(
+                receiving,
+                tol,
+                LINEAR * width,
+                128,
+                level,
+                |a, _fa, _b, fb| fb - chord(a),
+                |x, fx| fx - chord(x),
+            )
+            .max(0.)
         };
-        [low + shift, (high - low) / width]
+        [low + shift, slope]
     }
     /// The elements from the receiving water to the machines.
     pub fn outlet_stages(&self) -> impl Iterator<Item = OutletStage<'_>> {

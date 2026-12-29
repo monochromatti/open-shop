@@ -610,32 +610,6 @@ pub(crate) struct StorageDomains {
 /// Maximum interval halvings when bounding a lake's end-of-step volume.
 const VOLUME_HALVINGS: usize = 64;
 
-#[derive(Clone, Copy)]
-struct VolumeCell {
-    /// Proven lower bound on `side * V_1` for any `side * V_0` in `[a, b]`.
-    floor: f64,
-    a: f64,
-    b: f64,
-}
-
-impl Ord for VolumeCell {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Min-heap by `floor` so the cell with the smallest lower bound is halved first.
-        other.floor.total_cmp(&self.floor)
-    }
-}
-impl PartialOrd for VolumeCell {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl PartialEq for VolumeCell {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for VolumeCell {}
-
 /// The tunnels at one lake over one step.
 struct TunnelInflow<'a> {
     problem: &'a PreparedProblem<'a>,
@@ -736,32 +710,16 @@ impl TunnelInflow<'_> {
             }
             (lo, hi)
         };
-        if u_max - u_min <= tol {
-            return side * bracket(u_min, u_max).0;
-        }
-        let mut best = bracket(u_min, u_min).1.min(bracket(u_max, u_max).1);
-        let mut open = std::collections::BinaryHeap::new();
-        open.push(VolumeCell {
-            floor: bracket(u_min, u_max).0,
-            a: u_min,
-            b: u_max,
-        });
-        for _ in 0..VOLUME_HALVINGS {
-            let Some(&top) = open.peek() else {
-                break;
-            };
-            if top.floor >= best - tol || top.b - top.a <= tol {
-                return side * top.floor;
-            }
-            let cell = open.pop().unwrap();
-            let mid = 0.5 * (cell.a + cell.b);
-            best = best.min(bracket(mid, mid).1);
-            for (a, b) in [(cell.a, mid), (mid, cell.b)] {
-                let floor = bracket(a, b).0;
-                open.push(VolumeCell { floor, a, b });
-            }
-        }
-        side * open.peek().unwrap().floor
+        let min_u1 = -crate::numerics::interval_upper_bound(
+            Bounds::new(u_min, u_max),
+            tol,
+            tol,
+            VOLUME_HALVINGS,
+            |_| (),
+            |a, (), b, ()| -bracket(a, b).0,
+            |x, ()| -bracket(x, x).1,
+        );
+        side * min_u1
     }
 }
 
