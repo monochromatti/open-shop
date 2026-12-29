@@ -302,9 +302,44 @@ enough: the relaxation often lets a side fall for free, and the actual best
 direction has other sides. And a fixed time for calling events simultaneous fails,
 since it must match the slack within which a limit counts as binding.
 
-Full Tokke–Vinje weeks from a 30 s search return no prices at all, with or without
-this. Their dispatch is not first-order optimal, with residuals far above the
-tolerance. The same holds for most synthetic cases after 8 s.
+Most solves return no prices at all, with or without this, because their dispatch
+is not first-order optimal. The next section says why.
+
+Dispatching again with a little more or less water is no simple replacement. On
+the exact coincidences it matched 359 of 520 reference values with 0.001 m³/s of
+extra inflow and 47 of 200 with 0.1 m³/s.
+
+### Why most schedules have no prices
+
+Eighteen synthetic watercourses of 24 and 72 h, solved for 2 s. Seven closed the
+income gap early and went on to `refine_final`. Their residuals were at most 7·10⁻⁸
+and five had prices. Ten ran out of time without that step, and none had prices.
+One found no schedule. A longer limit does not help, since the search uses all of it.
+
+Three things stand in the way. The prototypes below are not in the code.
+
+1. **No time for the last refinement.** It only gets what the search leaves.
+   Reserving a fifth of the limit lowered residuals from about 10⁻² to between
+   10⁻¹² and 10⁻⁷ in four cases, with equal or slightly higher income.
+2. **It stops after a change of steps or checked instants.** The income solve
+   gains, the finer replay finds an exceeded limit, and the repair costs more than
+   the gain. The starting schedule is then returned, and income is never optimized
+   with the new limit included. Doing so raised 24 h of
+   `small-forebay-distributed` by 0.03%. In four 60 s runs of a Tokke–Vinje week
+   it raised income by 0.006 to 0.009% three times and changed nothing once.
+3. **The test is stricter than the prices need.** Prices at residuals up to 2·10⁻⁷
+   differed from those after more refinement by 10⁻⁸ of the largest price. At
+   10⁻² one was 40% off.
+
+With the first two, seven instead of five of the eighteen cases had prices after
+5 s, and twelve instead of seven would with a tolerance of 10⁻⁶. What remains:
+
+- `distributed`, `fixed` over 72 h, `small-forebay-distributed` and Tokke–Vinje
+  still end far from first-order optimal. On Tokke–Vinje the steps of dispatch
+  shrink to 10⁻⁴ of the ranges, for a reason not yet found.
+- A fixed share takes time from the search. `fixed` over 72 h lost 0.2% at a limit
+  of 2.5 s, though not at 8 s, and `small-forebay-distributed` over 72 h lost 0.4%
+  in one run of 5 s. Its income also varies by 0.2% between runs without this.
 
 ## What did not help
 
