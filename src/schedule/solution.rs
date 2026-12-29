@@ -105,6 +105,10 @@ impl Validation {
     pub(crate) fn limit(&mut self, excess: f64) {
         self.operating_limits = self.operating_limits.max(excess);
     }
+    /// Record an error of a pressure law, metres.
+    pub(crate) fn pressure(&mut self, error: f64) {
+        self.pressure_balance = self.pressure_balance.max(error.abs());
+    }
     /// Record an error of a water balance, m³/s.
     pub(crate) fn balance(&mut self, error: f64) {
         let error = if error.is_finite() {
