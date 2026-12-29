@@ -19,13 +19,15 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(classify({"validation": {"feasible": False}}), "replay_failure")
 
     def test_first_verified_from_schedule_log(self):
-        log = "0.040s Proposal { termination: \"Optimal\" }\nsolve first_verified=1.250 elapsed=3.000 objective=10\n"
+        log = '0.040s Proposal { termination: "Optimal" }\nsolve first_verified=1.250 elapsed=3.000 objective=10\n'
         self.assertEqual(first_verified(log), 1.25)
         self.assertIsNone(first_verified("solve first_verified=none elapsed=3.000 objective=0\n"))
         self.assertIsNone(first_verified("Error: TimeLimit\n"))
 
     def test_bounded_runs(self):
-        line = "objective=100.00 upper=100.50 gap=0.500% first_verified=1.250s bounding=1s elapsed=3s"
+        line = (
+            "objective=100.00 upper=100.50 gap=0.500% first_verified=1.250s bounding=1s elapsed=3s"
+        )
         on = parse_bounded(line, 0)
         self.assertEqual(on["outcome"], "verified_on_target")
         self.assertAlmostEqual(on["relative_gap"], 0.005)
@@ -98,9 +100,7 @@ class Watercourses(unittest.TestCase):
             max_delay = max(curve["edges"][-1] for curve in curves)
             self.assertLessEqual(river["history"]["times"][0], -max_delay)
         varying = [
-            r["inflow"]["values"]
-            for r in system["reservoirs"]
-            if isinstance(r.get("inflow"), dict)
+            r["inflow"]["values"] for r in system["reservoirs"] if isinstance(r.get("inflow"), dict)
         ]
         self.assertTrue(varying)
         self.assertTrue(all(len(v) == 48 and len(set(v)) > 1 for v in varying))

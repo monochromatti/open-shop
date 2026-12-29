@@ -5,11 +5,14 @@ This script grants no rights to redistribute upstream material. It fetches a
 pinned public revision and bypasses optional Git LFS assets, which this example
 does not need. Existing directories are verified, never reset or overwritten.
 """
+
 import argparse
 import pathlib
 import subprocess
 
-SOURCE_URL = "https://gitlab.sintef.no/energy/open-modelling-tools/open-datasets/tokke-vinje-watercourse.git"
+SOURCE_URL = (
+    "https://gitlab.sintef.no/energy/open-modelling-tools/open-datasets/tokke-vinje-watercourse.git"
+)
 PINNED_COMMIT = "ba2f2fc1f95d18978a04dd2c658aeef79126981b"
 
 
@@ -22,8 +25,7 @@ def main():
     parser.add_argument(
         "--source",
         type=pathlib.Path,
-        default=pathlib.Path(__file__).resolve().parent
-        / "data/tokke-vinje-watercourse",
+        default=pathlib.Path(__file__).resolve().parent / "data/tokke-vinje-watercourse",
     )
     args = parser.parse_args()
     if args.source.exists():

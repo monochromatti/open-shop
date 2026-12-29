@@ -13,19 +13,21 @@ editing, build incrementally instead:
 
 ```sh
 nix develop
-cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo nextest run -p straum
 cargo run -p straum --example reservoir
 cargo run -p straum --example schedule -- examples/data/tabulated_cascade.json
 ```
 
+`nix fmt` formats the Rust, Python, Nix and TOML files. The flake check runs the
+same formatters and fails if a file would change.
+
 For the Python package, continue in the same shell:
 
 ```sh
 cd python && uv sync && . .venv/bin/activate
 maturin develop
-ruff format --check && ruff check && ty check && pytest
+ruff check && ty check && pytest
 ```
 
 Integration tests share one executable, `tests/integration`. Add a new file

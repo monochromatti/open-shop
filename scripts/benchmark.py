@@ -38,7 +38,8 @@ def parse_bounded(text, exit_code):
     )
     gap = number("gap")
     record = {
-        "objective": number("objective"), "upper_bound": number("upper"),
+        "objective": number("objective"),
+        "upper_bound": number("upper"),
         "relative_gap": None if gap is None else gap / 100,
         "first_verified_seconds": number("first_verified"),
     }
@@ -62,8 +63,11 @@ def measure(binary, case, seconds, output, gap=None):
         result = subprocess.run(command, stdout=out, stderr=err)
     elapsed = time.monotonic() - started
     record = {
-        "case": case.name, "binary": str(binary), "output": str(output),
-        "seconds": elapsed, "exit": result.returncode,
+        "case": case.name,
+        "binary": str(binary),
+        "output": str(output),
+        "seconds": elapsed,
+        "exit": result.returncode,
     }
     if gap is not None:
         record.update(parse_bounded(output.read_text(), result.returncode))
@@ -94,17 +98,25 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--input", action="append", type=Path, default=[])
     parser.add_argument("--hours", nargs="*", type=int, default=[24, 168, 336])
-    parser.add_argument("--watercourse", action="append", choices=CASES,
-                        help="synthetic watercourse to run; repeat for several, default all")
+    parser.add_argument(
+        "--watercourse",
+        action="append",
+        choices=CASES,
+        help="synthetic watercourse to run; repeat for several, default all",
+    )
     parser.add_argument("--seconds", type=float, default=30)
     parser.add_argument("--repeat", type=int, default=1)
-    parser.add_argument("--gap", type=float, help="run bounded binaries (check_gap) to this relative gap")
+    parser.add_argument(
+        "--gap", type=float, help="run bounded binaries (check_gap) to this relative gap"
+    )
     parser.add_argument("--fixtures", action="store_true", help="add examples/data/parity cases")
     args = parser.parse_args()
     args.output.mkdir(parents=True)
     cases = list(args.input)
     if args.fixtures:
-        cases += sorted((Path(__file__).resolve().parents[1] / "examples/data/parity").glob("*.json"))
+        cases += sorted(
+            (Path(__file__).resolve().parents[1] / "examples/data/parity").glob("*.json")
+        )
     for hours in args.hours:
         for kind in args.watercourse or CASES:
             path = args.output / f"{kind}-{hours}.json"
