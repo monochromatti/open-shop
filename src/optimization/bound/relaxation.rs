@@ -687,7 +687,7 @@ impl TunnelInflow<'_> {
         let (u_min, u_max) = (low(start), high(start));
         let tunnel_span = seconds * (high(any) - low(any));
         let span = (u_max - u_min).max(tunnel_span).max(1.);
-        let tol = SHARE * SHARE * span;
+        let tol = SHARE.powi(3) * span;
         if tunnel_span <= tol {
             return side * (u_min + seconds * (low(rest) + low(any)));
         }
