@@ -1236,7 +1236,10 @@ impl<'a, 'f> Sqp<'a, 'f> {
                 return Ok(Step::Stop(SolverStatus::TimeLimit));
             }
             reduced.limit_step(qp, self.trust_radius);
-            let sol = elastic.solve(&mut self.qp_solver, reduced, &model)?;
+            let sol = match elastic.solve(&mut self.qp_solver, reduced, &model) {
+                Err(Error::TimeLimit) => return Ok(Step::Stop(SolverStatus::TimeLimit)),
+                sol => sol?,
+            };
             if sol.status == Status::TimeLimit {
                 return Ok(Step::Stop(SolverStatus::TimeLimit));
             }
