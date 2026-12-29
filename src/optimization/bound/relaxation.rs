@@ -607,9 +607,34 @@ pub(crate) struct StorageDomains {
     pub mean_level: Vec<Vec<Bounds>>,
 }
 
-/// Cells of the initial volume and trial volumes in each.
-const VOLUME_CELLS: usize = 128;
-const VOLUME_TRIALS: usize = 5;
+/// Maximum interval halvings when bounding a lake's end-of-step volume.
+const VOLUME_HALVINGS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct VolumeCell {
+    /// Proven lower bound on `side * V_1` for any `side * V_0` in `[a, b]`.
+    floor: f64,
+    a: f64,
+    b: f64,
+}
+
+impl Ord for VolumeCell {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Min-heap by `floor` so the cell with the smallest lower bound is halved first.
+        other.floor.total_cmp(&self.floor)
+    }
+}
+impl PartialOrd for VolumeCell {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for VolumeCell {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for VolumeCell {}
 
 /// The tunnels at one lake over one step.
 struct TunnelInflow<'a> {
@@ -673,35 +698,70 @@ impl TunnelInflow<'_> {
 
     /// Limit on the volume after the step from volumes in `start`, with the
     /// other net inflow in `rest`: the least, or else the greatest.
+    ///
+    /// Multiplying volumes and inflows by `side` turns both into minimizing
+    /// `u_1 = side * V_1` over `u_0 = side * V_0 in [u_min, u_max]`. For any
+    /// slice `[a, b]` of `u_0`, `u_1 - rhs(a, b, u_1)` is strictly increasing
+    /// in `u_1` (slope >= 1), so bisection brackets its unique root `[lo, hi]`,
+    /// where `lo` is a valid lower bound on `u_1` for all `u_0 in [a, b]`.
+    /// Best-first halving over `[u_min, u_max]` tightens that lower bound to
+    /// tolerance without fixed uniform slicing.
     fn limit(&self, start: Bounds, rest: Bounds, least: bool) -> f64 {
-        // Volumes and inflows times `side`, so that the least is sought.
         let side = if least { 1. } else { -1. };
         let low = |b: Bounds| if least { b.min } else { -b.max };
         let high = |b: Bounds| if least { b.max } else { -b.min };
         let seconds = 3600. * self.problem.mesh.dt[self.t];
         let any = self.at(None);
-        let width = (high(start) - low(start)) / VOLUME_CELLS as f64;
-        let mut limit = f64::INFINITY;
-        for k in 0..VOLUME_CELLS {
-            let from = low(start) + k as f64 * width;
-            let base = from + seconds * low(rest);
-            let mut found = base + seconds * low(any);
-            if found >= limit {
-                break;
-            }
-            let mut trial = base + seconds * high(any);
-            for _ in 0..VOLUME_TRIALS {
-                let level = self.mean_level(side * (from + width), side * trial, least);
-                let after = base + seconds * low(self.at(Some(level)));
-                found = found.max(after.min(trial));
-                if after >= trial {
+        let (u_min, u_max) = (low(start), high(start));
+        let span = (u_max - u_min)
+            .max(seconds * (high(any) - low(any)))
+            .max(1.);
+        let tol = crate::numerics::accuracy::LINEAR * span;
+        let bracket = |a: f64, b: f64| -> (f64, f64) {
+            let base = a + seconds * low(rest);
+            let mut lo = base + seconds * low(any);
+            let mut hi = base + seconds * high(any);
+            for _ in 0..52 {
+                if hi - lo <= tol {
                     break;
                 }
-                trial = after + 0.1 * (trial - after);
+                let mid = 0.5 * (lo + hi);
+                let level = self.mean_level(side * b, side * mid, least);
+                let rhs = base + seconds * low(self.at(Some(level)));
+                if mid <= rhs {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
-            limit = limit.min(found);
+            (lo, hi)
+        };
+        if u_max - u_min <= tol {
+            return side * bracket(u_min, u_max).0;
         }
-        side * limit
+        let mut best = bracket(u_min, u_min).1.min(bracket(u_max, u_max).1);
+        let mut open = std::collections::BinaryHeap::new();
+        open.push(VolumeCell {
+            floor: bracket(u_min, u_max).0,
+            a: u_min,
+            b: u_max,
+        });
+        for _ in 0..VOLUME_HALVINGS {
+            let Some(&top) = open.peek() else {
+                break;
+            };
+            if top.floor >= best - tol || top.b - top.a <= tol {
+                return side * top.floor;
+            }
+            let cell = open.pop().unwrap();
+            let mid = 0.5 * (cell.a + cell.b);
+            best = best.min(bracket(mid, mid).1);
+            for (a, b) in [(cell.a, mid), (mid, cell.b)] {
+                let floor = bracket(a, b).0;
+                open.push(VolumeCell { floor, a, b });
+            }
+        }
+        side * open.peek().unwrap().floor
     }
 }
 

@@ -229,8 +229,9 @@ Five exact tightenings in the linear relaxation narrowed reservoir level and
 tunnel flow ranges without adding linear program rows: propagating junction
 water-balance bounds onto incident tunnels, using head-reachable tunnel branch
 ranges in the energy envelopes, bounding total storage over tunnel-connected
-lakes so internal tunnels cancel during reduced-cost volume narrowing, refining
-the volume cells of passive-tunnel propagation (16 → 128 cells), and running at
+lakes so internal tunnels cancel during reduced-cost volume narrowing, solving
+the passive-tunnel step bound by bisection and best-first halving instead of
+coarse uniform volume slices, and running at
 most one extra rough cut round before volume narrowing when time allows (within
 a fifth of the remaining allowance). On Tokke–Vinje March 2024, this shrank
 Våmarvatn's reachable level range from 677.0–687.8 m down to 677.0–682.1 m
