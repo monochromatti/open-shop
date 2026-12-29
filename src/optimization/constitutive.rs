@@ -80,6 +80,8 @@ pub(crate) enum PhysicalFunction {
     ),
     /// Flow routed to one delay response, as a function of the release.
     Transfer(Arc<crate::river::transport::ReleaseFraction>),
+    /// `min(x, 0)` at `x = 0`, where the two sides have different slopes.
+    NegativePart,
     /// Piecewise-linear table of one input.
     Table(Arc<TableCurve>),
     /// Discharge of a free outfall, of the source level and the gate opening.
@@ -121,7 +123,7 @@ impl PhysicalFunction {
             _ => unreachable!("this physical function uses analytic derivatives"),
         }
     }
-    fn gradient(&self, x: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn gradient(&self, x: [f64; 3]) -> [f64; 3] {
         match self {
             Self::Efficiency(_)
             | Self::Production(_)
@@ -154,8 +156,12 @@ impl PhysicalFunction {
             Slopes::Sensitivity => passage.determined_slopes(gradient, x[1]),
         }
     }
-    /// Coefficient of min(dq, 0) missing from the right Jacobian.
-    fn discharge_kink(&self, [q, h, p]: [f64; 3]) -> f64 {
+    /// Coefficient of `min(dx, 0)` missing from the right Jacobian, for the
+    /// first input `x`.
+    fn one_sided_slope(&self, [q, h, p]: [f64; 3]) -> f64 {
+        if let Self::NegativePart = self {
+            return 1.;
+        }
         let (Self::Production(u) | Self::ShaftPower(u) | Self::Efficiency(u)) = self else {
             return 0.;
         };
@@ -178,7 +184,7 @@ impl PhysicalFunction {
 
     /// Nearby interior knots `(knot, jump_coeff)` within `radius` of the first
     /// input: concave discharge knots of a turbine table, where `jump_coeff` at
-    /// `q == knot` equals `discharge_kink`, or level knots of an outlet rating.
+    /// `q == knot` equals `one_sided_slope`, or level knots of an outlet rating.
     fn nearby_kinks(&self, [q, h, p]: [f64; 3], radius: f64) -> Vec<(f64, f64)> {
         if let Self::Outfall(passage) = self {
             let (level, opening) = (q, h);
@@ -219,7 +225,7 @@ impl PhysicalFunction {
     fn is_linear(&self) -> bool {
         matches!(self,Self::StorageMean(c) if matches!(&**c,crate::StorageCurve::Polynomial{curvature,..} if *curvature==0.))
     }
-    fn value(&self, x: [f64; 3]) -> f64 {
+    pub(crate) fn value(&self, x: [f64; 3]) -> f64 {
         match self {
             Self::TunnelLoss => x[0] * x[0].abs(),
             Self::GateDrive(loss) => x[0] * x[1] / loss,
@@ -233,6 +239,7 @@ impl PhysicalFunction {
             Self::Production(u) => crate::hydraulics::machine::power_balance(u, x[0], x[1], x[2]),
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::StorageMean(c) => c.mean_data(x[0], x[1]).value,
+            Self::NegativePart => x[0].min(0.),
             Self::Table(c) => c.extended_value(x[0]),
             Self::Outfall(p) => p.free_discharge(x[0], x[1]),
             Self::Characteristic(c) => c.trial_discharge(x[1]),
@@ -275,6 +282,10 @@ impl PhysicalFunction {
                 hessian: [[0., 1. / loss, 0.], [1. / loss, 0., 0.], [0.; 3]],
             },
             Self::Transfer(c) => c.data(x[0]).into(),
+            Self::NegativePart => Derivatives {
+                gradient: [0.; 3],
+                hessian: [[0.; 3]; 3],
+            },
             Self::StorageMean(c) => c.mean_data(x[0], x[1]).into(),
             Self::Characteristic(c) => c.discharge_data(x[1]).into(),
             Self::MinimumFlow(c) => c.envelope_data(x[1], false).into(),
@@ -301,7 +312,7 @@ pub(crate) struct Term {
     pub weight: f64,
 }
 impl Term {
-    fn unary(function: PhysicalFunction, input: LinearForm, weight: f64) -> Self {
+    pub(crate) fn unary(function: PhysicalFunction, input: LinearForm, weight: f64) -> Self {
         Self {
             function,
             inputs: [input, LinearForm::default(), LinearForm::default()],
@@ -875,8 +886,8 @@ impl Nlp {
         }
     }
 
-    /// Nonzero one-sided discharge corrections by constraint and flow variable.
-    pub(crate) fn discharge_kinks(
+    /// Nonzero one-sided corrections by constraint and variable.
+    pub(crate) fn one_sided_slopes(
         &self,
         x: &[f64],
     ) -> Result<BTreeMap<usize, BTreeMap<usize, f64>>, Error> {
@@ -885,17 +896,17 @@ impl Nlp {
             for term in &eq.terms {
                 let jump = term
                     .function
-                    .discharge_kink(term.inputs.each_ref().map(|v| v.value(x)));
+                    .one_sided_slope(term.inputs.each_ref().map(|v| v.value(x)));
                 if jump != 0. {
-                    // Machine discharges are positive multiples of individual
-                    // flow variables. A held flow can occur in several cells.
+                    // These inputs are positive multiples of single variables.
+                    // A held flow can occur in several cells.
                     let [(column, scale)] = term.inputs[0].coefficients.as_slice() else {
                         return Err(Error::Model(
-                            "expected a single turbine flow coordinate".into(),
+                            "expected a single variable at a change of slope".into(),
                         ));
                     };
                     if *scale <= 0. || !jump.is_finite() {
-                        return Err(Error::Model("invalid turbine slope correction".into()));
+                        return Err(Error::Model("invalid change of slope".into()));
                     }
                     *rows
                         .entry(self.base_info.m as usize + i)

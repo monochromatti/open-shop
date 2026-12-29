@@ -261,15 +261,15 @@ impl<P: SqpProblem> SqpProblem for Dimensionless<'_, P> {
 }
 
 impl Dimensionless<'_, crate::optimization::constitutive::Nlp> {
-    /// Changes of slope at `y` by row and flow.
-    pub fn discharge_kinks(
+    /// Changes of slope at `y` by row and variable.
+    pub fn one_sided_slopes(
         &self,
         y: &[f64],
     ) -> Result<BTreeMap<usize, BTreeMap<usize, f64>>, Error> {
-        let mut kinks = self.problem.discharge_kinks(&self.point(y))?;
+        let mut kinks = self.problem.one_sided_slopes(&self.point(y))?;
         for (&row, changes) in &mut kinks {
-            for (&flow, change) in changes {
-                *change *= self.rows[row] * self.units[flow];
+            for (&column, change) in changes {
+                *change *= self.rows[row] * self.units[column];
             }
         }
         Ok(kinks)

@@ -861,3 +861,159 @@ fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
         Err(Error::Infeasible(_))
     ));
 }
+
+/// Lower falls through a knot after three quarters of an hour, at a storage vertex of
+/// Lake. The net head peaks there and power reaches its limit. The loss and the
+/// gain of inflow must match replays at the largest discharge the limit allows,
+/// also when the two events are not exactly at the same time.
+#[test]
+fn inflow_values_hold_where_two_reservoirs_change_at_once() {
+    use crate::{Controls, Element, History, River, RiverTransport, TableCurve};
+    let line = |elevation, slope| StorageCurve::Polynomial {
+        reference_volume: 0.,
+        elevation,
+        slope,
+        curvature: 0.,
+    };
+    let table = |points: [(f64, f64); 3]| {
+        let (volume, level) = points.into_iter().unzip();
+        StorageCurve::Table(TableCurve::new(volume, level).unwrap())
+    };
+    let slope = 40. / 25_200.;
+    let straight = table([0., 30_000., 100_000.].map(|v| (v, 460. + slope * v)));
+    let even = table([(0., 40.), (64_800., 130.), (100_800., 180.)]);
+    let bent = table([(0., 40.), (64_800., 130.), (100_800., 250.)]);
+    let steep = line(130. - 64_800. / 300., 1. / 300.);
+    let sill = Some(Element::Sill { level: 130. }.into());
+    // Levels of Lake and Lower, arrivals into Lake until then, and
+    // the outlet of the plant between them.
+    let cases = [
+        ("rate, line", line(460., slope), even.clone(), 20., None),
+        ("rate, table", straight.clone(), even, 20., None),
+        ("knot, line", line(460., slope), bent.clone(), 0., None),
+        ("knot, table", straight.clone(), bent, 0., None),
+        ("sill", straight, steep, 0., sill),
+    ];
+    let grids = [vec![0., 0.75, 1.], vec![0., 1.], vec![0., 1.]];
+    // A knot reached this many hours late.
+    let delays = [0., 1e-9, -1e-7, 1e-5];
+    let deadline = Deadline::default();
+    let replay = |problem: &SchedulingProblem<'_>, q: f64| {
+        let refined = problem.problem.on_components_before(&grids, 1, deadline);
+        let controls = Controls {
+            commitment: vec![vec![true]; 2],
+            unit_flow: vec![vec![q], vec![20.]],
+            river_withdrawal: vec![vec![0.]],
+            ..Default::default()
+        };
+        refined
+            .unwrap()
+            .reconstruct_before(&controls, deadline)
+            .unwrap()
+    };
+    for ((name, lake, lower, arrivals, outlet), delay) in cases
+        .iter()
+        .flat_map(|case| delays.map(|delay| (case, delay)))
+    {
+        let level = 460. + slope * (40_000. + 2700. * (2.75 + arrivals - 8.));
+        let peak = 0.00981 * 0.9 * 8. * (level - 130.);
+        let case = |added: [f64; 2]| {
+            let reservoir =
+                |name: &str, level: &StorageCurve, initial_storage, inflow: f64| Reservoir {
+                    inflow: inflow.into(),
+                    history: Default::default(),
+                    name: name.into(),
+                    storage: Bounds::new(0., 100_000.),
+                    initial_storage,
+                    level: level.clone(),
+                    water_value: 0.,
+                };
+            let unit = |name: &str, plant: &str, flow, power| {
+                let (power, head) = (Bounds::new(0., power), Bounds::new(1., 500.));
+                Unit::new(name, plant, flow, power, head, Efficiency::constant(0.9))
+            };
+            let mut station = Plant::new("Station", "Lake", "Lower");
+            station.outlet.clone_from(outlet);
+            let mut case = ScheduleCase::new(
+                HydroSystem {
+                    reservoirs: vec![
+                        reservoir("Lake", lake, 40_000., 2.75 + added[0]),
+                        reservoir("Lower", lower, 75_600. + 14_400. * delay, 8. + added[1]),
+                        reservoir("Top", &line(900., 0.), 50_000., 0.),
+                    ],
+                    boundaries: vec![Boundary {
+                        name: "Sea".into(),
+                        head: (-200.0).into(),
+                    }],
+                    plants: vec![station, Plant::new("Down", "Lower", "Sea")],
+                    units: vec![
+                        unit("Unit", "Station", Bounds::new(1., 40.), peak),
+                        unit("DownUnit", "Down", Bounds::new(20., 20.), 200.),
+                    ],
+                    rivers: vec![River {
+                        name: "Feed".into(),
+                        source: "Top".into(),
+                        target: "Lake".into(),
+                        capacity: 30.,
+                        minimum_flow: 0.,
+                        switching: Default::default(),
+                        transport: RiverTransport::Fixed { delay: 0.75 },
+                        allocation: 1.,
+                        inflow: 0.0.into(),
+                        water_value: 0.,
+                        history: History::steps(vec![-1., 0.], vec![*arrivals]),
+                    }],
+                    ..Default::default()
+                },
+                vec![0., 1.],
+                vec![100.],
+            );
+            prescribe(&mut case, "Unit", vec![true]);
+            prescribe(&mut case, "DownUnit", vec![true]);
+            let none = Limit::new("No release", Quantity::flow("Feed")).equal(0.);
+            case.limits.push(none);
+            case
+        };
+        // The schedule with the largest discharge within the power limit.
+        let best = |problem: &SchedulingProblem<'_>| {
+            let (mut lo, mut hi) = (7., 9.);
+            for _ in 0..50 {
+                let q = (lo + hi) / 2.;
+                if replay(problem, q).validation.operating_limits <= 1e-9 {
+                    lo = q
+                } else {
+                    hi = q
+                }
+            }
+            replay(problem, lo)
+        };
+        let base = case([0.; 2]);
+        let problem = SchedulingProblem::new(&base).unwrap();
+        let schedule = best(&problem);
+        assert!(
+            schedule.validation.feasible,
+            "{name}: {:?}",
+            schedule.validation
+        );
+        let values = problem.inflow_values(&schedule, &SolveOptions::default());
+        let values = values.unwrap();
+        for r in 0..2 {
+            const STEP: f64 = 1e-3;
+            let secant = |rate: f64| {
+                let case = case(std::array::from_fn(|i| if i == r { rate } else { 0. }));
+                let income = best(&SchedulingProblem::new(&case).unwrap()).objective;
+                (income - schedule.objective) / (3600. * rate)
+            };
+            let expected = [-STEP, STEP].map(secant);
+            let (loss, gain) = values.directions(r, 0).unwrap();
+            let price = values.prices().unwrap()[r][0];
+            for (found, expected) in [loss, gain, price, price]
+                .into_iter()
+                .zip(expected.repeat(2))
+            {
+                let error = (found - expected).abs();
+                assert!(error < 2e-5, "{name} {delay} {r}: {found} {expected}");
+            }
+        }
+    }
+}

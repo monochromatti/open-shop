@@ -275,12 +275,17 @@ checks its own stationarity and complementary slackness.
 
 At an interior discharge knot of a linearly interpolated turbine efficiency
 curve, the marginal output for decreasing flow can differ from that for
-increasing flow. The pricing program bounds both possibilities. This can
-overstate the stationarity residual. Before reporting a directional value,
-Straum checks that the flow changes use the correct slopes and still
-attain the predicted gain. If this check fails, `directions` returns an error.
-This treatment concerns exact discharge knots. Nearby points use their
-current segment, and other table coordinates retain their usual derivatives.
+increasing flow. The same holds where one reservoir crosses a knot of its level
+table, or the sill of an outlet, at the moment another pressure system changes.
+The pricing program bounds both possibilities. This can overstate the
+stationarity residual. Before reporting a directional value, Straum solves
+again with the slopes of that direction. If the gain is not the same,
+`directions` returns an error. Where both reservoirs change slope at once, a
+gain can be worth more than a loss. No single price then exists, and `prices()`
+returns `None`.
+Discharge knots must be exact, and level crossings within 10⁻⁶ hours of the
+other event. Nearby points use their current segment, and other table
+coordinates retain their usual derivatives.
 
 An infeasible linearization or failed numerical solve returns an error.
 These checks apply to the entire dispatch. They cannot establish local

@@ -1311,9 +1311,9 @@ bound. In that case we retain the pressure observation at its replay
 time and assign no event-time derivative.
 Pricing uses the sampled chord to locate the same event as replay.
 The second equation uses the instantaneous arrival rate from river
-routing. These derivatives describe an isolated crossing while the
-order of events is unchanged. They do not cover tangencies or changes
-in event order.
+routing. These derivatives describe a crossing while the order of the
+events in its own pressure system is unchanged. They do not cover
+tangencies or changes in that order.
 
 An interior discharge knot in a linear efficiency table needs two
 slopes. Let $a_-$ and $a_+$ denote the slopes from the left and right,
@@ -1321,10 +1321,21 @@ interpolated in head as in @eq:headwiseefficiency. The contribution from
 a change $d_q$ in discharge is
 $
   a_+ d_q + (a_- - a_+) min(d_q, 0).
-$
+$ <eq:onesided>
+A crossing can also coincide with an event of another pressure system. Two
+quantities then have different slopes for a loss and a gain. First, the rate
+$dot(V)_r$ may change at $tau$. An earlier crossing sees the rate before it,
+and a later one the rate after it. The sign of $delta C$ decides which, so
+$d V_r$ takes the form of @eq:onesided in $delta C$. Second, a limit is also observed at
+the time of the other event, which does not move. The crossing reservoir is
+then at its knot, and its level has the slope of either side. The same holds
+for an outlet whose sill it reaches: below the sill the level behind the
+machines does not follow the water outside. Events within $10^(-6)$ hours
+count as coincident, since both limits are then active to the tolerance.
+
 All hydraulic cells sharing a discharge decision must take the same
-side of the knot. We introduce one variable $w$ per such decision,
-substitute it for $min(d_q,0)$ throughout, and impose $w<=0$ and
+side of the knot. We introduce one variable $w$ per such decision or
+level, substitute it for $min(d_q,0)$ throughout, and impose $w<=0$ and
 $w<=d_q$. This relaxation contains every physical first-order direction.
 It uses two linear inequalities per knot regardless of how many cells
 share the decision.
@@ -1344,7 +1355,7 @@ $abs(d_1) <= 0.01$. Dropping that bound would overstate the available
 improvement by a factor of 100 for an objective proportional to $d_1$.
 We evaluate the residual after recovering the multipliers of the eliminated
 equations.
-At a discharge knot it bounds first-order improvement from above, since
+With one-sided slopes it bounds first-order improvement from above, since
 $abs(min(d_q,0)) <= abs(d_q)$ and every physical direction in the box
 remains admissible.
 
@@ -1366,10 +1377,10 @@ to currency per cubic metre.
 At a kink, multipliers can be nonunique. Removing the unit box and
 setting the rate equation's right side to $+1$ and $-1$ in turn yields
 the lower and upper supporting prices. For each direction we check
-stationarity and complementary slackness. At discharge knots we also
-replace $w$ by $min(d_q,0)$ in the computed direction and recheck all
-active rows. If the direction is feasible and its objective agrees with
-the dual bound, it attains that bound on the original directional graph.
+stationarity and complementary slackness. Where slopes differ we then
+solve again with every $w$ on the side of the computed direction, that is
+$w=0$ or $w=d_q$. If this gives the same value, an actual direction attains
+the bound.
 Otherwise we withhold the directional result. Under local regularity
 these prices estimate the gain from addition and loss from removal at
 fixed commitment. Neither enters search pruning.
