@@ -608,8 +608,8 @@ pub(crate) struct StorageDomains {
 }
 
 /// Cells of the initial volume and trial volumes in each.
-const VOLUME_CELLS: usize = 16;
-const VOLUME_TRIALS: usize = 3;
+const VOLUME_CELLS: usize = 128;
+const VOLUME_TRIALS: usize = 5;
 
 /// The tunnels at one lake over one step.
 struct TunnelInflow<'a> {

@@ -367,6 +367,45 @@ impl<'m> Master<'m> {
                 column_bounds.push(bounds);
             }
         }
+        // Narrow tunnel flow ranges to what their junctions can balance.
+        let system = &problem.case().system;
+        let nr = system.reservoirs.len();
+        let nu = system.units.len();
+        let junctions = nr..nr + topology.junctions.len();
+        for t in 0..nt {
+            loop {
+                let mut changed = false;
+                for n in junctions.clone() {
+                    let mut total = Bounds::new(0., 0.);
+                    for &(g, sign) in &topology.incidence[n] {
+                        total = total.add_scaled(sign, column_bounds[g * nt + t]);
+                    }
+                    for &(e, sign) in &topology.tunnel_incidence[n] {
+                        total = total.add_scaled(sign, column_bounds[(nu + e) * nt + t]);
+                    }
+                    for &(e, sign) in &topology.tunnel_incidence[n] {
+                        let col = (nu + e) * nt + t;
+                        let current = column_bounds[col];
+                        // `sign * q_e == -(total - sign * q_e)`
+                        let rest = Bounds::new(
+                            total.min - (sign * current.min).min(sign * current.max),
+                            total.max - (sign * current.min).max(sign * current.max),
+                        );
+                        let allowed = Bounds::new(0., 0.).add_scaled(-sign, rest);
+                        let lo = current.min.max(allowed.min);
+                        let hi = current.max.min(allowed.max);
+                        if lo <= hi && (lo > current.min + 1e-12 || hi < current.max - 1e-12) {
+                            column_bounds[col] = Bounds::new(lo, hi);
+                            model.set_bounds(tunnel[[e, t]], lo / flow_scale, hi / flow_scale)?;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
         for (e, &r) in routing.outlets.iter().enumerate() {
             for (t, &j) in mesh.interval.iter().enumerate() {
                 // Only the controllable portion is withdrawn from storage.

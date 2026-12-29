@@ -563,7 +563,25 @@ impl<'a, 'm> Account<'a, 'm> {
         }
         let (from, to) = (step.head[a], step.head[b]);
         let q = self.network.tunnel[e][t];
-        let flow = self.master.tunnel_bounds(problem, e, t);
+        let rated = self.master.tunnel_bounds(problem, e, t);
+        let positions = &problem.data.operating.tunnels[e][step.j].positions;
+        let flow = if branches.is_empty() {
+            Bounds::new(0., 0.)
+        } else {
+            let mut lo = branches
+                .iter()
+                .map(|b| b.range.min)
+                .fold(f64::INFINITY, f64::min);
+            let mut hi = branches
+                .iter()
+                .map(|b| b.range.max)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if positions.iter().any(|p| !p.open) {
+                lo = lo.min(0.);
+                hi = hi.max(0.);
+            }
+            Bounds::new(lo.max(rated.min), hi.min(rated.max))
+        };
         let (x, loss) = (entering * s, lost * s);
         let most = flow.min.abs().max(flow.max.abs());
         let reach = |h: Bounds| most * h.min.abs().max(h.max.abs()) / s;

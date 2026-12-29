@@ -165,34 +165,40 @@ impl Master<'_> {
             .iter()
             .map(|&flow| extract_linear(&arena, flow.id).expect("flows are linear"))
             .collect();
-        let volumes = |(r, lake): (usize, &crate::Reservoir)| {
-            let mut constant = lake.initial_storage;
-            let mut terms = Vec::new();
+        let group_bounds = |members: &[usize]| {
+            let mut constant: f64 = members
+                .iter()
+                .map(|&r| system.reservoirs[r].initial_storage)
+                .sum();
+            let mut terms: Vec<(usize, f64)> = Vec::new();
             let mut row = vec![Bounds::new(constant, constant)];
             for t in 0..nt {
-                let inflow = problem.data.operating.reservoirs[r].inflow[mesh.interval[t]];
-                let mut net = problem.routing.reservoir_net[r][t].clone();
-                net.constant += inflow;
-                for &(g, sign) in &topology.incidence[r] {
-                    net.add_scaled(&LinearForm::variable(g * nt + t, sign), 1.);
-                }
-                for &(e, sign) in &topology.tunnel_incidence[r] {
-                    net.add_scaled(&LinearForm::variable((nu + e) * nt + t, sign), 1.);
-                }
                 let seconds = 3600. * mesh.dt[t];
-                constant += seconds * net.constant;
-                for (&k, &a) in &net.coefficients {
-                    constant += seconds * a * flows[k].constant;
-                    let columns = flows[k].coeffs.iter();
-                    terms.extend(columns.map(|&(v, c)| (v.index(), seconds * a * c)));
+                for &r in members {
+                    let inflow = problem.data.operating.reservoirs[r].inflow[mesh.interval[t]];
+                    let mut net = problem.routing.reservoir_net[r][t].clone();
+                    net.constant += inflow;
+                    for &(g, sign) in &topology.incidence[r] {
+                        net.add_scaled(&LinearForm::variable(g * nt + t, sign), 1.);
+                    }
+                    for &(e, sign) in &topology.tunnel_incidence[r] {
+                        net.add_scaled(&LinearForm::variable((nu + e) * nt + t, sign), 1.);
+                    }
+                    constant += seconds * net.constant;
+                    for (&k, &a) in &net.coefficients {
+                        constant += seconds * a * flows[k].constant;
+                        let columns = flows[k].coeffs.iter();
+                        terms.extend(columns.map(|&(v, c)| (v.index(), seconds * a * c)));
+                    }
                 }
-                // A delayed release arrives over several steps.
+                // Delayed releases and internal tunnels between members cancel here.
                 terms.sort_unstable_by_key(|&(j, _)| j);
                 terms.dedup_by(|next, first| {
                     let same = next.0 == first.0;
                     first.1 += if same { next.1 } else { 0. };
                     same
                 });
+                terms.retain(|&(_, a)| a.abs() > 0.);
                 let opposite: Vec<_> = terms.iter().map(|&(j, a)| (j, -a)).collect();
                 row.push(Bounds::new(
                     constant - largest(&opposite, columns, budget),
@@ -201,7 +207,59 @@ impl Master<'_> {
             }
             row
         };
-        system.reservoirs.iter().enumerate().map(volumes).collect()
+        let nr = system.reservoirs.len();
+        let mut rows: Vec<Vec<Bounds>> = (0..nr)
+            .map(|r| {
+                let mut row = group_bounds(&[r]);
+                let limits = &problem.data.operating.reservoirs[r];
+                for (t, range) in row.iter_mut().enumerate().skip(1) {
+                    let allowed = match mesh.vertices.binary_search(&t) {
+                        Ok(j) => limits.storage[j],
+                        Err(_) => limits.interval_storage[mesh.interval[t]],
+                    };
+                    range.min = range.min.max(allowed.min);
+                    range.max = range.max.min(allowed.max);
+                }
+                row
+            })
+            .collect();
+
+        // Connected components of reservoirs linked by tunnels (directly or via junctions):
+        // summing their balances cancels internal tunnel flows whose reduced cost is zero.
+        let nodes = nr + topology.junctions.len() + system.boundaries.len();
+        let mut parent: Vec<usize> = (0..nodes).collect();
+        let find = |parent: &mut [usize], mut x: usize| {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        for &(a, b) in &topology.tunnel_nodes {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
+        let mut groups: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for r in 0..nr {
+            groups.entry(find(&mut parent, r)).or_default().push(r);
+        }
+        for members in groups.into_values().filter(|g| g.len() > 1) {
+            let total = group_bounds(&members);
+            for t in 1..=nt {
+                let sum_min: f64 = members.iter().map(|&r| rows[r][t].min).sum();
+                let sum_max: f64 = members.iter().map(|&r| rows[r][t].max).sum();
+                for &r in &members {
+                    let other_min = sum_min - rows[r][t].min;
+                    let other_max = sum_max - rows[r][t].max;
+                    rows[r][t].max = rows[r][t].max.min(total[t].max - other_min);
+                    rows[r][t].min = rows[r][t].min.max(total[t].min - other_max);
+                }
+            }
+        }
+        rows
     }
 }
 

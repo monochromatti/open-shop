@@ -259,11 +259,38 @@ impl Cuts<'_> {
     /// verified one can lose, in units of the objective.
     fn priced(&self, deadline: Deadline) -> Option<(f64, Vec<Priced>, f64)> {
         let value = self.feasible?;
-        let program = Program::new(self.model, self.implied_upper, SHARE * SHARE)?;
-        let (bound, columns) = program
-            .optimum(deadline)?
-            .priced(self.model, &program.ranges())?;
-        let upper = objective_upper_bound(Some(bound), self.income_unit)?;
+        let cut_limit = deadline.within(Instant::now(), deadline.remaining() / 5.);
+        let mut best: Option<(f64, Vec<Priced>)> = None;
+        let mut accuracy = SHARE * SHARE;
+        for round in 0..2 {
+            let limit = if round == 0 { deadline } else { cut_limit };
+            let Some(program) = Program::new(self.model, self.implied_upper, accuracy) else {
+                break;
+            };
+            let Some(solution) = program.optimum(limit) else {
+                break;
+            };
+            let Some((bound, columns)) = solution.priced(self.model, &program.ranges()) else {
+                break;
+            };
+            let Some(upper) = objective_upper_bound(Some(bound), self.income_unit) else {
+                break;
+            };
+            if best.as_ref().is_none_or(|(b, _)| upper < *b) {
+                best = Some((upper, columns));
+            }
+            if round == 1 || cut_limit.check().is_err() {
+                break;
+            }
+            let allowed = budget(self.gap.max(SHARE * SHARE), value);
+            let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
+            if rows.is_empty() {
+                break;
+            }
+            self.add(rows);
+            accuracy *= SHARE;
+        }
+        let (upper, columns) = best?;
         let budget = (upper - value + bound_margin(value)).max(0.) / self.income_unit;
         Some((upper.max(value), columns, budget))
     }
