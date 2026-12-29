@@ -107,16 +107,21 @@ impl Validation {
     }
     /// Record an error of a pressure law, metres.
     pub(crate) fn pressure(&mut self, error: f64) {
-        self.pressure_balance = self.pressure_balance.max(error.abs());
+        self.pressure_balance = self.pressure_balance.max(magnitude(error));
     }
     /// Record an error of a water balance, m³/s.
     pub(crate) fn balance(&mut self, error: f64) {
-        let error = if error.is_finite() {
-            error.abs()
-        } else {
-            f64::INFINITY
-        };
-        self.water_balance = self.water_balance.max(error);
+        self.water_balance = self.water_balance.max(magnitude(error));
+    }
+}
+
+/// Size of an equation error. An undefined one is infinite, since `f64::max`
+/// would ignore it.
+fn magnitude(error: f64) -> f64 {
+    if error.is_finite() {
+        error.abs()
+    } else {
+        f64::INFINITY
     }
 }
 

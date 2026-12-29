@@ -707,6 +707,34 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
     assert!(checked.validation.pressure_balance > 0.01);
 }
 
+/// The square of so large a flow overflows, and the loss `0 · ∞` of a lossless
+/// tunnel is then undefined.
+#[test]
+fn an_undefined_pressure_error_counts_as_infinite() {
+    let mut case = reservoir_case();
+    prescribe(&mut case, "Unit", vec![false]);
+    case.system.tunnels = vec![
+        crate::Tunnel::new("Link", "Lake", "Joint", 50., crate::Passage::default()),
+        crate::Tunnel::new("Pipe", "Joint", "Sea", 50., crate::Element::loss(1.)),
+    ];
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let controls = Controls {
+        commitment: vec![vec![false]],
+        unit_flow: vec![vec![0.]],
+        tunnel_opening: vec![vec![1.]; 2],
+        ..Default::default()
+    };
+    let mut schedule = problem.reconstruct(&controls).unwrap();
+    assert!(schedule.validation.pressure_balance < 1e-6);
+    let joint = vec![schedule.head[1].clone()];
+    schedule.tunnel_flow[0][0] = 1e200;
+    let checked =
+        crate::schedule::trajectory::evaluate(&problem.problem, schedule, joint, None, 1e-7)
+            .unwrap();
+    assert!(!checked.validation.feasible);
+    assert_eq!(checked.validation.pressure_balance, f64::INFINITY);
+}
+
 #[test]
 fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
     use crate::optimization::bound::Relaxation;
