@@ -49,14 +49,13 @@ use crate::{
 };
 use oximo::{expr::Expr, prelude::*};
 use std::{
-    cell::Cell,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
 type Var<'m> = Expr<'m, Affine>;
-/// One entry per instant and object, present where the object needs a variable.
-type Observed<'m> = Vec<Vec<Option<Var<'m>>>>;
+/// Variables by instant and object, present where the object needs one.
+type Observed<'m> = IndexedVar<'m, (usize, usize)>;
 
 /// Discrete controls and expressions of the dispatch that the equations at the
 /// instants use.
@@ -74,7 +73,8 @@ pub(crate) struct HeldDispatch<'a, 'm> {
 }
 
 struct Variables<'m> {
-    head: Observed<'m>,
+    /// Instants at the same storage vertex share a head.
+    head: Vec<Vec<Option<Var<'m>>>>,
     tunnel_flow: Observed<'m>,
     pump_flow: Observed<'m>,
     unit_head: Observed<'m>,
@@ -192,59 +192,51 @@ impl<'m> Variables<'m> {
         let s = &p.case().system;
         let (nu, nt) = (s.units.len(), s.tunnels.len());
         let nodes = s.reservoirs.len() + p.data.topology.junctions.len();
-        let count = Cell::new(0);
-        let next = || count.replace(count.get() + 1);
-        // Number the variables of a kind by instant, then by object. Declaring
-        // them takes the count, so that the next kind starts from zero.
-        let rows = |n: usize, number: &mut dyn FnMut(&OperatingPoint, usize) -> Option<usize>| {
-            let row = |point: &Arc<OperatingPoint>| (0..n).map(|i| number(point, i)).collect();
-            points.iter().map(row).collect::<Vec<Vec<_>>>()
-        };
         let runs = |point: &OperatingPoint, g: usize| {
             point.has_unit(p, g) && controls.unit_on[g][p.mesh.interval[point.interval]]
+        };
+        let limited = |point: &OperatingPoint, g: usize| {
+            let j = p.mesh.interval[point.interval];
+            plant_power_limited(p, controls, p.data.topology.unit_plants[g], j)
         };
 
         // Instants at the same storage vertex share its head, such as the left and
         // right limits of an operating boundary. Vertex 0 has the initial storage.
         let mut shared = HashMap::new();
-        let heads = rows(nodes, &mut |point, n| {
+        let mut count = 0;
+        let mut next = || {
+            count += 1;
+            count - 1
+        };
+        let mut number = |point: &OperatingPoint, n: usize| {
             let vertex = point.storage_vertex(n);
             let needed = point.has_node(p, n) && has_head_variable(p, n) && vertex != Some(0);
             needed.then(|| match vertex {
-                Some(v) => *shared.entry((n, v)).or_insert_with(next),
+                Some(v) => *shared.entry((n, v)).or_insert_with(&mut next),
                 None => next(),
             })
-        });
-        variable!(m, head[i in 0..count.take()]);
-        let tunnel_flows = rows(nt, &mut |point, e| {
-            (point.has_tunnel(p, e) && has_flow_variable(p, e)).then(next)
-        });
-        variable!(m, tunnel_flow[i in 0..count.take()]);
-        let pump_flows = rows(nu, &mut |point, g| {
-            (s.units[g].pump_characteristic.is_some() && point.has_unit(p, g)).then(next)
-        });
-        variable!(m, pump_flow[i in 0..count.take()]);
-        let unit_heads = rows(nu, &mut |point, g| runs(point, g).then(next));
-        variable!(m, unit_head[i in 0..count.take()]);
-        let powers = rows(nu, &mut |point, g| {
-            let (plant, j) = (
-                p.data.topology.unit_plants[g],
-                p.mesh.interval[point.interval],
-            );
-            (runs(point, g) && plant_power_limited(p, controls, plant, j)).then(next)
-        });
-        variable!(m, power[i in 0..count.take()]);
-
-        let take = |rows: Vec<Vec<Option<usize>>>, x: &IndexedVar<'m, usize>| -> Observed<'m> {
-            let row = |row: Vec<Option<usize>>| row.iter().map(|i| i.map(|i| x[[i]])).collect();
-            rows.into_iter().map(row).collect()
         };
+        let heads: Vec<Vec<_>> = (points.iter())
+            .map(|point| (0..nodes).map(|n| number(point, n)).collect())
+            .collect();
+        variable!(m, head[i in 0..count]);
+
+        let nk = points.len();
+        variable!(m, tunnel_flow[k in 0..nk, e in 0..nt
+            if points[k].has_tunnel(p, e) && has_flow_variable(p, e)]);
+        variable!(m, pump_flow[k in 0..nk, g in 0..nu
+            if s.units[g].pump_characteristic.is_some() && points[k].has_unit(p, g)]);
+        variable!(m, unit_head[k in 0..nk, g in 0..nu if runs(&points[k], g)]);
+        variable!(m, power[k in 0..nk, g in 0..nu
+            if runs(&points[k], g) && limited(&points[k], g)]);
         Self {
-            head: take(heads, &head),
-            tunnel_flow: take(tunnel_flows, &tunnel_flow),
-            pump_flow: take(pump_flows, &pump_flow),
-            unit_head: take(unit_heads, &unit_head),
-            power: take(powers, &power),
+            head: (heads.iter())
+                .map(|row| row.iter().map(|i| i.map(|i| head[[i]])).collect())
+                .collect(),
+            tunnel_flow,
+            pump_flow,
+            unit_head,
+            power,
         }
     }
 }
@@ -511,7 +503,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
                     let mesh = p.layout.plant(p.data.topology.unit_plants[g]);
                     return Ok(self.held.flow[g][at.point.rate_cell(mesh)]);
                 }
-                let Some(flow) = self.x.pump_flow[at.k][g] else {
+                let Some(flow) = self.x.pump_flow.get_at([at.k, g]) else {
                     return Ok(self.zero);
                 };
                 let scale = u.flow.max.max(1.);
@@ -536,7 +528,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             let interval = &p.data.operating.tunnels[e][at.j];
             let position = &interval.positions[self.held.controls.gate_position[e][at.j]];
             let limits = interval.flow(position);
-            let Some(flow) = self.x.tunnel_flow[at.k][e] else {
+            let Some(flow) = self.x.tunnel_flow.get_at([at.k, e]) else {
                 self.tunnel_between_levels(at, e, position, limits, [head[a], head[b]])?;
                 continue;
             };
@@ -632,7 +624,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             }
             for &(e, sign) in &topology.tunnel_incidence[node] {
                 let capacity = s.tunnels[e].capacity.max(1.);
-                net = net + self.x.tunnel_flow[at.k][e].unwrap() * (sign * capacity);
+                net = net + self.x.tunnel_flow[[at.k, e]] * (sign * capacity);
                 scale = scale.max(capacity);
             }
             constraint!(m, net / scale == 0.);
@@ -651,7 +643,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         let topology = &p.data.topology;
         let mut power = vec![self.zero; unit_flow.len()];
         for (g, u) in p.case().system.units.iter().enumerate() {
-            let Some(net_head) = self.x.unit_head[at.k][g] else {
+            let Some(net_head) = self.x.unit_head.get_at([at.k, g]) else {
                 continue;
             };
             let limits = &p.data.operating.units[g][at.j];
@@ -682,7 +674,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             ));
 
             let machine = self.machines[g].clone();
-            let Some(output) = self.x.power[at.k][g] else {
+            let Some(output) = self.x.power.get_at([at.k, g]) else {
                 self.laws
                     .extend(Equation::power_limits(machine, q, h, limits, domain));
                 continue;
@@ -764,7 +756,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
                     flow: limits.flow,
                 });
                 let flow = self.held.flow[g][self.points[k].rate_cell(mesh)];
-                let head = |k: usize| scaled(self.x.unit_head[k][g].unwrap(), 1.);
+                let head = |k: usize| scaled(self.x.unit_head[[k, g]], 1.);
                 let components = [
                     (HeadLimit::UpperPower, power_scale),
                     (HeadLimit::LowerPower, power_scale),
