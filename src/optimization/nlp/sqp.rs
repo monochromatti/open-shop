@@ -40,7 +40,7 @@
 mod definitions;
 pub(crate) mod tangent;
 
-use crate::numerics::accuracy::{INCOME, LINEAR, ROUNDING, SHARE, linear};
+use crate::numerics::accuracy::{INCOME, LINEAR, ROUNDING, TENTH, linear};
 use crate::{
     Error, SolveOptions,
     deadline::Deadline,
@@ -592,7 +592,7 @@ impl ElasticQp {
 
 /// Weight of `½ ‖s‖²` in the local model, which makes its optimum unique. At
 /// the largest step it is worth this share of a machine's energy per variable.
-const PROXIMAL: f64 = SHARE * INCOME;
+const PROXIMAL: f64 = TENTH * INCOME;
 /// Price of a violation relative to the steepest income. A price above every
 /// multiplier makes the program obey each limit that it can.
 const PENALTY: f64 = 10.;
@@ -912,7 +912,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             .iter()
             .zip(&self.iterate.x)
             .map(|(a, b)| (a - b).abs());
-        self.trust_radius = SHARE * distance.fold(0., f64::max);
+        self.trust_radius = TENTH * distance.fold(0., f64::max);
         self.funnel = 0.5 * self.iterate.v_l1;
         self.iterate = verified;
         true
@@ -935,7 +935,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
     fn gains(&self, f: f64, predicted: f64) -> bool {
         let gain = self.iterate.f - f;
         let resolution = self.tolerance * (1. + self.iterate.f.abs());
-        gain >= SHARE * predicted || (predicted <= resolution && gain >= -resolution)
+        gain >= TENTH * predicted || (predicted <= resolution && gain >= -resolution)
     }
 
     /// Change of income that the solve may leave.
@@ -1200,7 +1200,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             // The solve ends by what this program predicts.
             (
                 add_diagonal(&reduced.p_upper, PROXIMAL)?,
-                (SHARE * self.sufficient()).max(linear(self.tolerance)),
+                (TENTH * self.sufficient()).max(linear(self.tolerance)),
             )
         };
         Ok(LocalModel {
@@ -1293,7 +1293,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
             } else {
                 // Where no reduction is predicted, any reduction is accepted.
                 let ratio = (it.v_l1 - merit.v_l1) / (it.v_l1 - left_l1).max(0.);
-                (merit.v_inf <= tol || ratio >= SHARE, ratio)
+                (merit.v_inf <= tol || ratio >= TENTH, ratio)
             };
             if !accepted {
                 if settled {

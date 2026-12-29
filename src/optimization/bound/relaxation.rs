@@ -678,7 +678,7 @@ impl TunnelInflow<'_> {
     /// Best-first halving over `[u_min, u_max]` tightens that lower bound to
     /// tolerance without fixed uniform slicing.
     fn limit(&self, start: Bounds, rest: Bounds, least: bool) -> f64 {
-        use crate::numerics::accuracy::SHARE;
+        use crate::numerics::accuracy::TENTH;
         let side = if least { 1. } else { -1. };
         let low = |b: Bounds| if least { b.min } else { -b.max };
         let high = |b: Bounds| if least { b.max } else { -b.min };
@@ -687,7 +687,7 @@ impl TunnelInflow<'_> {
         let (u_min, u_max) = (low(start), high(start));
         let tunnel_span = seconds * (high(any) - low(any));
         let span = (u_max - u_min).max(tunnel_span).max(1.);
-        let tol = SHARE.powi(4) * span;
+        let tol = TENTH.powi(4) * span;
         if tunnel_span <= tol {
             return side * (u_min + seconds * (low(rest) + low(any)));
         }

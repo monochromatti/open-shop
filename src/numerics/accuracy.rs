@@ -13,7 +13,7 @@
 //! A distance that must exceed the error of one level is the next level up.
 //!
 //! **Income.** A search is asked for a relative gap. Its approximations are
-//! refined until each kind overstates income by at most `SHARE` of that gap.
+//! refined until each kind overstates income by at most a `TENTH` of that gap.
 //! The amount is divided equally over the places where the kind occurs.
 
 /// Greatest violation of a scaled limit in an accepted schedule.
@@ -24,13 +24,13 @@ pub(crate) const PHYSICAL: f64 = 1e-7;
 pub(crate) const HEAD: f64 = 100.;
 pub(crate) const FLOW: f64 = 100.;
 /// Residual of the nonlinear equations in dispatch, by default.
-pub(crate) const EQUATION: f64 = 0.1 * PHYSICAL;
+pub(crate) const EQUATION: f64 = TENTH * PHYSICAL;
 /// Residual of linear and quadratic programs.
-pub(crate) const LINEAR: f64 = 0.1 * EQUATION;
+pub(crate) const LINEAR: f64 = TENTH * EQUATION;
 /// Residual of a linear or quadratic program that serves a calculation with
 /// accuracy `tolerance`.
 pub(crate) fn linear(tolerance: f64) -> f64 {
-    0.1 * tolerance
+    TENTH * tolerance
 }
 /// Income at stake from limits exceeded by `PHYSICAL`, relative to all
 /// income. A scarce resource can be worth many times its share.
@@ -40,11 +40,12 @@ pub(crate) const INCOME: f64 = 100. * PHYSICAL;
 /// carry no information.
 pub(crate) const ROUNDING: f64 = 64. * f64::EPSILON;
 
-/// Share of the requested gap that one kind of approximation may use.
-pub(crate) const SHARE: f64 = 0.1;
+/// One tenth: the factor between successive accuracy levels, and the share of
+/// a requested gap or predicted gain used in acceptance checks.
+pub(crate) const TENTH: f64 = 0.1;
 
 /// Income that one kind of approximation may overstate. It cannot be
 /// resolved below the accuracy of the limits.
 pub(crate) fn budget(gap: f64, income: f64) -> f64 {
-    (SHARE * gap).max(PHYSICAL) * income.abs()
+    (TENTH * gap).max(PHYSICAL) * income.abs()
 }

@@ -13,7 +13,7 @@ use super::{
     relative_gap,
     search::{order_equal_units, search},
 };
-use crate::numerics::accuracy::{LINEAR, PHYSICAL, SHARE, budget};
+use crate::numerics::accuracy::{LINEAR, PHYSICAL, TENTH, budget};
 use crate::optimization::{commitment, master::Master};
 use crate::{Bounds, Controls, Error, PreparedProblem, deadline::Deadline};
 use oximo::{ScipOptions, prelude::*, solvers::Scip};
@@ -273,7 +273,7 @@ impl Cuts<'_> {
         let cut_limit =
             deadline.within(Instant::now(), deadline.remaining() * PRICED_CUT_TIME_SHARE);
         let mut best: Option<(f64, Vec<Priced>)> = None;
-        let mut accuracy = SHARE * SHARE;
+        let mut accuracy = TENTH * TENTH;
         for round in 0..PRICED_CUT_ROUNDS {
             let limit = if round == 0 { deadline } else { cut_limit };
             let Some(program) = Program::new(self.model, self.implied_upper, accuracy) else {
@@ -294,13 +294,13 @@ impl Cuts<'_> {
             if round + 1 == PRICED_CUT_ROUNDS || cut_limit.check().is_err() {
                 break;
             }
-            let allowed = budget(self.gap.max(SHARE * SHARE), value);
+            let allowed = budget(self.gap.max(TENTH * TENTH), value);
             let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
             if rows.is_empty() {
                 break;
             }
             self.add(rows);
-            accuracy *= SHARE;
+            accuracy *= TENTH;
         }
         let (upper, columns) = best?;
         let budget = (upper - value + bound_margin(value)).max(0.) / self.income_unit;
@@ -321,8 +321,8 @@ impl Cuts<'_> {
         // A linear program between cuts only shows where to cut and which
         // plan to try, so each is solved ten times as accurately as the one
         // before. Successive bounds are compared to a share of the gap.
-        let finest = SHARE * budget(self.gap, 1.);
-        let mut accuracy = SHARE * SHARE;
+        let finest = TENTH * budget(self.gap, 1.);
+        let mut accuracy = TENTH * TENTH;
         for _ in 0..CUT_ROUNDS {
             if limit.check().is_err() {
                 break;
@@ -354,7 +354,7 @@ impl Cuts<'_> {
                 break;
             }
             self.add(rows);
-            accuracy *= SHARE;
+            accuracy *= TENTH;
             last = bound;
         }
         Ok(smallest)
@@ -399,7 +399,7 @@ impl Cuts<'_> {
             if let Some(start) = waiting {
                 dispatcher.complete(start);
             }
-            let accuracy = SHARE * budget(self.gap, 1.);
+            let accuracy = TENTH * budget(self.gap, 1.);
             let program = Program::new(self.model, self.implied_upper, accuracy);
             search(
                 self.model,
