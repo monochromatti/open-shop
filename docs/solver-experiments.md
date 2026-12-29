@@ -309,37 +309,59 @@ Dispatching again with a little more or less water is no simple replacement. On
 the exact coincidences it matched 359 of 520 reference values with 0.001 m³/s of
 extra inflow and 47 of 200 with 0.1 m³/s.
 
-### Why most schedules have no prices
+### Why most schedules had no prices
 
 Eighteen synthetic watercourses of 24 and 72 h, solved for 2 s. Seven closed the
-income gap early and went on to `refine_final`. Their residuals were at most 7·10⁻⁸
-and five had prices. Ten ran out of time without that step, and none had prices.
-One found no schedule. A longer limit does not help, since the search uses all of it.
+income gap early and were dispatched once more to the first-order conditions. Their
+residuals were at most 7·10⁻⁸ and five had prices. Ten ran out of time without that
+step, and none had prices. One found no schedule. A longer limit did not help,
+since the search used all of it. Five things stood in the way:
 
-Three things stand in the way. The prototypes below are not in the code.
+1. **No time for the last refinement.** It only got what the search left. A plan
+   that is the best so far is now refined at once on the thread that found it.
+2. **It stopped after a change of steps or instants.** The income solve gained, the
+   finer replay found an exceeded limit, and the repair cost more than the gain. The
+   starting schedule was returned without another solve that knew the limit. This
+   raised income over 24 h of `small-forebay-distributed` by 0.03%.
+3. **Pricing did not know limits that bind within a step.** Dispatch adds the
+   instants at which a reservoir with dispersed arrivals is fullest or emptiest,
+   but the schedule does not record them. With them, nine small cases that dispatch
+   had solved to optimality went from residuals of 0.1 to 0.3 to 10⁻¹¹.
+4. **The test was stricter than the prices need.** Mixing the controls of nearby
+   optima gave 177 schedules with residuals between 10⁻⁸ and 10⁻⁵. Their prices
+   differed from those at the optimum by at most 4·10⁻⁷ of the largest price, and
+   by 4·10⁻⁸ below 10⁻⁶. Above 10⁻⁵, some were off by 14%.
+   The limit is now 10⁻⁶, but stays 10⁻⁸ where a loss and a gain can differ. There
+   a residual below 10⁻⁶ hid differences of 4% between the two.
+5. **`directions` failed at the least residual**, for eight of ten schedules with
+   prices. A direction without limit gains any amount from it. Pricing now takes the
+   residual out of the derivatives of income.
 
-1. **No time for the last refinement.** It only gets what the search leaves.
-   Reserving a fifth of the limit lowered residuals from about 10⁻² to between
-   10⁻¹² and 10⁻⁷ in four cases, with equal or slightly higher income.
-2. **It stops after a change of steps or checked instants.** The income solve
-   gains, the finer replay finds an exceeded limit, and the repair costs more than
-   the gain. The starting schedule is then returned, and income is never optimized
-   with the new limit included. Doing so raised 24 h of
-   `small-forebay-distributed` by 0.03%. In four 60 s runs of a Tokke–Vinje week
-   it raised income by 0.006 to 0.009% three times and changed nothing once.
-3. **The test is stricter than the prices need.** Prices at residuals up to 2·10⁻⁷
-   differed from those after more refinement by 10⁻⁸ of the largest price. At
-   10⁻² one was 40% off.
+| 5 s, four processors | Before | After |
+|---|---:|---:|
+| Synthetic cases with prices, of 18 | 5 | 12 |
+| `small-forebay-distributed`, 24 h, residual | 8.7 | 7·10⁻⁴ |
 
-With the first two, seven instead of five of the eighteen cases had prices after
-5 s, and twelve instead of seven would with a tolerance of 10⁻⁶. What remains:
+Runs that alternate both versions, median income after against before:
 
-- `distributed`, `fixed` over 72 h, `small-forebay-distributed` and Tokke–Vinje
-  still end far from first-order optimal. On Tokke–Vinje the steps of dispatch
-  shrink to 10⁻⁴ of the ranges, for a reason not yet found.
-- A fixed share takes time from the search. `fixed` over 72 h lost 0.2% at a limit
-  of 2.5 s, though not at 8 s, and `small-forebay-distributed` over 72 h lost 0.4%
-  in one run of 5 s. Its income also varies by 0.2% between runs without this.
+| Case | Limit, s | Runs | Difference |
+|---|---:|---:|---:|
+| Tokke–Vinje, 168 h | 45 | 3 | +0.0003% |
+| `small-forebay-distributed`, 72 h | 10 | 4 | +0.02% |
+| `distributed`, 72 h | 10 | 4 | −0.01% |
+| `small-forebay-distributed`, 72 h, two processors | 6 | 3 | −0.4% |
+| Three other 72 h cases, two processors | 6 | 3 | 0 to +0.002% |
+
+With two processors, refining a plan keeps the only dispatch thread from others.
+The first schedule comes as early as before.
+
+Reserving a fixed share of the time for the refinement was worse. It takes time
+from a search that has found no schedule yet, and `fixed` over 72 h lost 0.2% at a
+limit of 2.5 s.
+
+`distributed`, `fixed` and `small-forebay-distributed` over 72 h and Tokke–Vinje
+still end far from first-order optimal. On Tokke–Vinje the residual is about 2,000,
+and the steps of dispatch shrink to 10⁻⁴ of the ranges, for a reason not yet found.
 
 ## What did not help
 

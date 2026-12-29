@@ -779,7 +779,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             Search::Tighten(schedule, bound.upper_bound),
             expired,
             0.,
-            &|_| None,
+            &|_, _| {},
         )
         .unwrap();
     assert_eq!(interrupted.upper_bound, bound.upper_bound);
@@ -789,7 +789,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             Search::Bound(schedule, BoundScope::Case),
             expired,
             0.,
-            &|_| None,
+            &|_, _| {},
         ),
         Err(Error::TimeLimit)
     ));

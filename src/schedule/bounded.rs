@@ -39,7 +39,7 @@ impl PreparedProblem<'_> {
         let schedule = self.feasible_start(schedule)?;
         let deadline = Deadline::after(Instant::now(), allowance.as_secs_f64());
         let relaxation =
-            self.solve_relaxation(Search::Bound(&schedule, scope), deadline, 0., &|_| None)?;
+            self.solve_relaxation(Search::Bound(&schedule, scope), deadline, 0., &|_, _| {})?;
         ObjectiveBound::new(self, &schedule, scope, &relaxation)
     }
 
@@ -75,7 +75,7 @@ impl PreparedProblem<'_> {
         {
             let search = Search::Tighten(schedule, relaxation.upper_bound);
             if let Ok(tighter) =
-                self.solve_relaxation(search, deadline, max_relative_gap, &|_| None)
+                self.solve_relaxation(search, deadline, max_relative_gap, &|_, _| {})
                 && tighter.upper_bound < relaxation.upper_bound
             {
                 found.relaxation = Ok(tighter);

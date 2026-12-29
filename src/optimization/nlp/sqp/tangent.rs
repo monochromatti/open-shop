@@ -1,6 +1,6 @@
 //! First-order sensitivity on the active constraints of a fixed dispatch.
 use super::*;
-use crate::optimization::nlp::dimensionless::Dimensionless;
+use crate::{numerics::accuracy::PHYSICAL, optimization::nlp::dimensionless::Dimensionless};
 use std::collections::BTreeMap;
 
 /// A column `x` whose loss and gain have different slopes, with a column `w` in
@@ -26,6 +26,12 @@ pub(crate) struct Tangent {
     one_sided: Vec<OneSided>,
 }
 
+/// Stationarity residual up to which a dispatch has prices, relative to the
+/// tolerance of its equations. Up to ten times this residual, prices agreed with
+/// those of the converged dispatch to six digits. Beyond, some were wrong by
+/// several per cent.
+const RESIDUAL: f64 = 100.;
+
 /// Sides that one search may compare before it gives up.
 const NODES: usize = 100;
 
@@ -34,6 +40,8 @@ struct Sensitivity {
     gain: f64,
     direction: Vec<f64>,
     lambda: Vec<f64>,
+    /// `∇f + ∇cᵀλ`, whose absolute sum is the stationarity residual.
+    residual: Vec<f64>,
     stationarity: f64,
     complementarity: f64,
 }
@@ -61,7 +69,8 @@ impl Tangent {
                 .chain(&jac)
                 .chain(x)
                 .any(|v| !v.is_finite())
-            || s.violations(x, &values).0 > tol
+            // Replay accepts limits exceeded by this much. They count as binding.
+            || s.violations(x, &values).0 > tol.max(PHYSICAL)
         {
             return Err(Error::Model(
                 "infeasible or undefined dispatch linearization".into(),
@@ -252,6 +261,7 @@ impl Tangent {
             gain,
             direction: expanded.d,
             lambda,
+            residual,
             stationarity,
             complementarity,
         }))
@@ -328,10 +338,30 @@ impl Tangent {
         Err(Error::Model("too many one-sided slopes to compare".into()))
     }
 
+    /// Greatest stationarity residual of a dispatch with prices. Where a loss and a
+    /// gain have different slopes, a much smaller residual can hide a difference of
+    /// several per cent between the two.
+    pub(crate) fn allowed_residual(&self) -> f64 {
+        if self.one_sided.is_empty() {
+            RESIDUAL * self.tolerance
+        } else {
+            self.tolerance
+        }
+    }
+
     /// Change of the objective in currency per unit of each fixed variable,
     /// with the residuals of stationarity and complementarity.
-    pub(crate) fn adjoint(&self) -> Result<(Vec<f64>, f64, f64), Error> {
+    ///
+    /// A directional change has no limit, so even the least residual would let it
+    /// improve income forever. An allowed one is therefore taken out of the
+    /// gradient. The dispatch is then exactly stationary for these multipliers.
+    pub(crate) fn adjoint(&mut self) -> Result<(Vec<f64>, f64, f64), Error> {
         let s = self.solve(None, &[])?.ok_or_else(inconsistent)?;
+        if s.stationarity <= self.allowed_residual() {
+            for (gradient, residual) in self.gradient.iter_mut().zip(&s.residual) {
+                *gradient -= residual;
+            }
+        }
         Ok((
             self.fixed
                 .iter()
@@ -362,7 +392,7 @@ fn inconsistent() -> Error {
 #[test]
 fn stationarity_keeps_the_box_on_dependent_states() {
     // d₂ = 100 d₁. The best unit-box direction has d₁ = 0.01.
-    let tangent = Tangent {
+    let mut tangent = Tangent {
         income_unit: 1.,
         tolerance: 1e-8,
         gradient: vec![-1., 0.],
@@ -374,4 +404,56 @@ fn stationarity_keeps_the_box_on_dependent_states() {
     };
     let (_, residual, _) = tangent.adjoint().unwrap();
     assert!((residual - 0.01).abs() < 1e-8, "{residual}");
+}
+
+#[test]
+fn a_change_has_a_value_despite_a_residual_within_the_tolerance() {
+    // d₁ + d₂ = d₀, where one unit of d₁ earns 1 and one of d₂ earns 10⁻⁹ more.
+    // Moving from d₁ to d₂ without limit would earn any amount.
+    let mut tangent = Tangent {
+        income_unit: 1.,
+        tolerance: 1e-8,
+        gradient: vec![0., -1., -1. - 1e-9],
+        equalities: vec![
+            (0, vec![(0, 1.)], 0.),
+            (1, vec![(1, 1.), (2, 1.), (0, -1.)], 0.),
+        ],
+        inequalities: vec![],
+        fixed: vec![0, usize::MAX, usize::MAX],
+        slack: vec![],
+        one_sided: vec![],
+    };
+    let (_, residual, _) = tangent.adjoint().unwrap();
+    assert!(residual > 0. && residual <= 1e-8, "{residual}");
+    for sign in [-1., 1.] {
+        let value = tangent.directional(0, sign).unwrap();
+        assert!((value - 1.).abs() < 1e-6, "{value}");
+    }
+}
+
+#[test]
+fn a_small_residual_does_not_hide_a_difference_between_loss_and_gain() {
+    // d₁ = d₀ earns 1 per unit, and a loss costs 5·10⁻⁷ less than a gain earns.
+    let kink = 5e-7;
+    let mut tangent = Tangent {
+        income_unit: 1.,
+        tolerance: 1e-8,
+        gradient: vec![0., -1., kink],
+        equalities: vec![(0, vec![(0, 1.)], 0.), (1, vec![(1, 1.), (0, -1.)], 0.)],
+        inequalities: vec![
+            (2, vec![(2, 1.)], f64::NEG_INFINITY, 0.),
+            (3, vec![(2, 1.), (1, -1.)], f64::NEG_INFINITY, 0.),
+        ],
+        fixed: vec![0, usize::MAX, usize::MAX],
+        slack: vec![(0., 0.); 2],
+        one_sided: vec![OneSided {
+            column: 1,
+            part: 2,
+            row: 0,
+        }],
+    };
+    let (_, residual, _) = tangent.adjoint().unwrap();
+    assert!(residual > tangent.allowed_residual(), "{residual}");
+    let [loss, gain] = [-1., 1.].map(|sign| tangent.directional(0, sign).unwrap());
+    assert!((gain - loss - kink).abs() < 0.1 * kink, "{loss} {gain}");
 }

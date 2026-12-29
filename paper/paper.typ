@@ -1315,6 +1315,11 @@ routing. These derivatives describe a crossing while the order of the
 events in its own pressure system is unchanged. They do not cover
 tangencies or changes in that order. The end of the horizon counts as such an event.
 
+With dispersed arrivals, a reservoir can be fullest or emptiest within a
+hydraulic step, and limits can bind there. These instants move as well, but the
+level does not change at them, so their motion has no first-order effect. We
+observe the limits at the instants of the supplied schedule.
+
 An interior discharge knot in a linear efficiency table needs two
 slopes. Let $a_-$ and $a_+$ denote the slopes from the left and right,
 interpolated in head as in @eq:headwiseefficiency. The contribution from
@@ -1380,8 +1385,10 @@ can carry a large multiplier. In the stationarity check we include each
 active inequality's nonnegative feasibility slack on the right-hand side so
 the dual linear program minimizes stationarity plus complementarity instead of
 splitting multipliers across strictly inactive parallel rows. We withhold
-prices if this residual or the complementarity error $sum_j abs(z_j s_j)$ at
-the supplied point exceeds the dispatch tolerance. This also withholds them where
+prices if this residual exceeds a hundred times the dispatch tolerance, or that
+tolerance itself where there are one-sided slopes, or if the
+complementarity error $sum_j abs(z_j s_j)$ at the supplied point exceeds that
+tolerance. This also withholds them where
 a gain is worth more than a loss, since no single price then exists.
 
 For a rate held over $Delta_t$ hours, the multiplier $y_u$ of its fixing
@@ -1393,7 +1400,11 @@ to currency per cubic metre.
 
 At a kink, multipliers can be nonunique. Removing the unit box and
 setting the rate equation's right side to $+1$ and $-1$ in turn yields
-the lower and upper supporting prices. For each direction we check
+the lower and upper supporting prices. Without the box, a direction that
+gains the least residual $r = nabla f + A^top y + G^top z$ could be followed
+forever. We therefore use $nabla f - r$, for which the multipliers $y$ and $z$ are
+exact. This changes the derivatives by $r$, whose absolute sum is the residual.
+For each direction we check
 stationarity and complementary slackness.
 
 With one-sided slopes the linear program only bounds the value from above, since
@@ -2508,9 +2519,13 @@ when this bound falls to a requested share of income. It bounds the gain of the
 local model, not of the nonlinear problem. During the search over commitments,
 a plan is first solved to the accuracy required of the time steps. If finer
 steps then show a smaller error, a second solve goes to that error. Below it,
-two plans cannot be told apart. The best plan found is last solved to the
-first-order conditions. A repair can cost income, so we repeat it and the solve
-while that raises income.
+two plans cannot be told apart. A plan that is the best so far is solved to the
+first-order conditions at once, while the search goes on. Left to the end, this
+solve would have no time whenever the search uses all of it. A repair can cost
+income, so we repeat it and the solve while that raises income. When a repair
+changed the time steps or added an instant at which a limit binds, the best plan is
+also solved for income once more, since the previous solve did not know of that
+limit.
 
 A solve can use at most half of the remaining time, so that a time limit leaves
 room to check and repair its result. This coordination of restoration and mesh refinement is related to the

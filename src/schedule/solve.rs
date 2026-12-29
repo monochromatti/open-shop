@@ -57,7 +57,8 @@ pub enum SearchStep {
     WarmStart(Option<Trial>),
     /// Nonlinear dispatch of one plan of the search.
     Dispatch(Option<Trial>),
-    /// Final dispatch from the result's own controls.
+    /// Dispatch once more, as accurately as possible, from the controls of the
+    /// best schedule so far.
     Refinement(Option<Trial>),
 }
 
@@ -118,6 +119,13 @@ const INITIALIZATION_SHARE: f64 = 0.5;
 /// Controls to start from, with their time partitions and transport substeps
 /// if these are known.
 pub(super) type Start<'s> = (&'s Controls, Option<(&'s ScheduleTime, usize)>);
+
+/// The best verified schedule of a search so far.
+struct Incumbent {
+    schedule: Schedule,
+    /// Whether it was dispatched as accurately as possible.
+    refined: bool,
+}
 
 /// Result of a search: the best schedule, and an upper bound for the time steps
 /// of the case or the reason why there is none.
@@ -186,10 +194,14 @@ impl PreparedProblem<'_> {
         };
         let (relaxation, found) =
             self.search_plans(search, options, max_relative_gap, trace, deadline);
-        if let Some(plan) = found
-            && best.as_ref().is_none_or(|b| plan.objective > b.objective)
+        let mut refined = false;
+        if let Some(found) = found
+            && best
+                .as_ref()
+                .is_none_or(|b| found.schedule.objective > b.objective)
         {
-            best = Some(plan);
+            best = Some(found.schedule);
+            refined = found.refined;
         }
         if relaxation.as_ref().is_err_and(|e| !e.failed_attempt()) {
             return Err(relaxation.err().unwrap());
@@ -206,10 +218,10 @@ impl PreparedProblem<'_> {
             trace.record(SearchStep::Dispatch(result.as_ref().ok().map(Trial::of)));
             Some(result?)
         } else {
-            // The search values plans only as accurately as it needs to compare them.
-            best.or(reference)
-                .map(|plan| self.refine_final(plan, options, trace, deadline))
-                .transpose()?
+            match best.or(reference) {
+                Some(plan) if !refined => Some(self.refine_final(plan, options, trace, deadline)?),
+                best => best,
+            }
         };
         Ok(Found {
             schedule,
@@ -253,6 +265,10 @@ impl PreparedProblem<'_> {
 
     /// Search the plans of the case, each dispatched on its own adaptive time
     /// steps. Returns the best verified schedule.
+    ///
+    /// Plans are valued only as accurately as it takes to compare them. A plan
+    /// that turns out to be the best so far is dispatched once more, as accurately
+    /// as possible, while the search goes on.
     fn search_plans(
         &self,
         search: Search<'_>,
@@ -260,43 +276,65 @@ impl PreparedProblem<'_> {
         max_relative_gap: f64,
         trace: &mut Trace,
         deadline: Deadline,
-    ) -> (Result<Relaxation, Error>, Option<Schedule>) {
+    ) -> (Result<Relaxation, Error>, Option<Incumbent>) {
+        let known = match &search {
+            Search::Improve(plan, _) => plan.objective,
+            _ => f64::NEG_INFINITY,
+        };
         // The search values plans here, on other threads.
-        let shared = std::sync::Mutex::new((trace, None::<Schedule>));
-        let dispatch = |candidate: &Candidate| -> Option<f64> {
-            let mut budget = options.clone();
-            budget.time_limit = deadline.remaining();
-            if budget.time_limit <= 0.01 {
-                return None;
-            }
-            let mut value: Option<f64> = None;
-            let mut consider = |plan: &Schedule| {
+        let shared = std::sync::Mutex::new((trace, None::<Incumbent>));
+        let dispatch = |candidate: &Candidate, report: &dyn Fn(f64)| {
+            let budget = || SolveOptions {
+                time_limit: deadline.remaining(),
+                ..options.clone()
+            };
+            // Whether the plan is the best so far.
+            let consider = |plan: &Schedule, refined: bool| {
                 let trial = Trial::of(plan);
                 let (trace, best) = &mut *shared.lock().unwrap();
+                let income = best.as_ref().map_or(known, |b| b.schedule.objective);
+                let better = plan.objective >= income;
                 if trial.verified {
-                    value = Some(value.map_or(plan.objective, |v| v.max(plan.objective)));
-                    if best.as_ref().is_none_or(|s| plan.objective >= s.objective) {
-                        *best = Some(plan.clone());
+                    report(plan.objective);
+                    if better {
+                        *best = Some(Incumbent {
+                            schedule: plan.clone(),
+                            refined,
+                        });
                     }
                 }
-                trace.record(SearchStep::Dispatch(Some(trial)));
+                trace.record(if refined {
+                    SearchStep::Refinement(Some(trial))
+                } else {
+                    SearchStep::Dispatch(Some(trial))
+                });
+                trial.verified && better
             };
+            let mut found = |plan: &Schedule| {
+                consider(plan, false);
+            };
+            if deadline.remaining() <= 0.01 {
+                return;
+            }
             let result = match &candidate.controls {
                 Some(controls) => self.refine_until(
                     controls,
                     Some(&candidate.plan),
-                    &budget,
+                    &budget(),
                     deadline,
-                    &mut consider,
+                    &mut found,
                 ),
-                None => {
-                    self.dispatch_plan(candidate.plan.clone(), &budget, deadline, &mut consider)
-                }
+                None => self.dispatch_plan(candidate.plan.clone(), &budget(), deadline, &mut found),
             };
-            if let Ok(plan) = result {
-                consider(&plan);
+            if let Ok(plan) = result
+                && consider(&plan, false)
+                && deadline.remaining() > 0.01
+                && let Ok(start) = StartingPoint::from_schedule(self, &plan)
+                && let Ok(plan) =
+                    self.dispatch(start.controls.clone(), Some(&start), &budget(), deadline)
+            {
+                consider(&plan, true);
             }
-            value
         };
         let relaxation = self.solve_relaxation(search, deadline, max_relative_gap, &dispatch);
         (relaxation, shared.into_inner().unwrap().1)

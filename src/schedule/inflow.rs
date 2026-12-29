@@ -36,7 +36,7 @@ impl InflowValues {
     /// Currency/m³ by reservoir and operating interval. Returns None when
     /// the dispatch fails either first-order test. These are local estimates.
     pub fn prices(&self) -> Option<&[Vec<f64>]> {
-        (self.stationarity_residual <= self.tolerance
+        (self.stationarity_residual <= self.tangent.allowed_residual()
             && self.complementarity_residual <= self.tolerance)
             .then_some(&self.prices)
     }
@@ -91,9 +91,9 @@ impl SchedulingProblem<'_> {
             return Err(Error::Input("schedule mesh does not match case".into()));
         }
         let start = StartingPoint::from_schedule(&p, schedule)?;
-        let points = p
-            .operating_points
-            .for_sensitivity(&p, schedule, options.tolerance)?;
+        let points =
+            p.operating_points
+                .for_sensitivity(&p, schedule, options.tolerance, deadline)?;
         let mut columns = Vec::new();
         let mut dispatch = assemble(
             &p,
@@ -103,7 +103,7 @@ impl SchedulingProblem<'_> {
             deadline,
             Some(&mut columns),
         )?;
-        let (tangent, x) = Tangent::new(&mut dispatch.problem, options.tolerance)?;
+        let (mut tangent, x) = Tangent::new(&mut dispatch.problem, options.tolerance)?;
         let physical =
             dispatch
                 .variables

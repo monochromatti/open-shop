@@ -462,9 +462,17 @@ impl OperatingPoints {
         paths: &[crate::river::StoragePath],
     ) -> Option<Self> {
         let crossings = self.with_level_crossings(p, &schedule.storage, columns);
-        if paths.is_empty() {
-            return crossings;
-        }
+        let full = crossings.as_ref().unwrap_or(self);
+        full.with_storage_extrema(p, paths).or(crossings)
+    }
+
+    /// Pressure observations where a reservoir is fullest or emptiest within a
+    /// hydraulic step.
+    pub fn with_storage_extrema(
+        &self,
+        p: &PreparedProblem<'_>,
+        paths: &[crate::river::StoragePath],
+    ) -> Option<Self> {
         let mut events = vec![Vec::new(); p.mesh.dt.len()];
         for (r, path) in paths.iter().enumerate() {
             let grid = &p.layout.node(r).grid;
@@ -480,8 +488,20 @@ impl OperatingPoints {
                 }
             }
         }
-        let full = crossings.as_ref().unwrap_or(self);
-        full.with_events(p, events).or(crossings)
+        self.with_events(p, events)
+    }
+
+    /// Volumes within the hydraulic steps, where rivers disperse their flow.
+    fn storage_paths(
+        p: &PreparedProblem<'_>,
+        schedule: &Schedule,
+        deadline: crate::deadline::Deadline,
+    ) -> Result<Vec<crate::river::StoragePath>, Error> {
+        if p.routing.has_dispersion {
+            p.routing.storage_paths(&p.layout, schedule, deadline)
+        } else {
+            Ok(vec![])
+        }
     }
 
     /// Every operating point of a schedule, with its flows.
@@ -491,11 +511,7 @@ impl OperatingPoints {
         deadline: crate::deadline::Deadline,
     ) -> Result<(Self, Vec<f64>), Error> {
         let columns = p.routing.physical_columns(schedule);
-        let paths = if p.routing.has_dispersion {
-            p.routing.storage_paths(&p.layout, schedule, deadline)?
-        } else {
-            vec![]
-        };
+        let paths = Self::storage_paths(p, schedule, deadline)?;
         let points = p
             .operating_points
             .with_trajectory(p, schedule, &columns, &paths)

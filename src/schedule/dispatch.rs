@@ -210,6 +210,7 @@ impl PreparedProblem<'_> {
             excess: f64::INFINITY,
             accuracy: options.time_accuracy.relative_objective,
             best: None,
+            new_steps: false,
         };
         match run.run(start, found) {
             Err(error) if error.failed_replay() && run.best.is_some() => Ok(run.best.unwrap()),
@@ -217,6 +218,9 @@ impl PreparedProblem<'_> {
         }
     }
 
+    /// Dispatch on the present steps, and add the instants at which replay
+    /// exceeds a limit until none does. `gain` is the share of income that the
+    /// solve may leave.
     pub(super) fn dispatch_on_grid(
         &self,
         controls: DiscreteControls,
@@ -265,13 +269,22 @@ impl PreparedProblem<'_> {
             {
                 best_feasible = Some(feasible);
             }
+            let out_of_time = options.time_limit - started.elapsed().as_secs_f64() <= 0.01;
+            // The best dispatch takes a solve for income with the instants that
+            // the last one lacked.
+            if result.validation.feasible && gain == 0. && remaining != gain && !out_of_time {
+                warm = Some(StartingPoint::from_schedule(self, &result)?);
+                remaining = gain;
+                last = Some(result);
+                continue;
+            }
             if result.validation.feasible {
                 return Ok(match best_feasible {
                     Some(b) if b.objective > result.objective => b,
                     _ => result,
                 });
             }
-            if options.time_limit - started.elapsed().as_secs_f64() <= 0.01 {
+            if out_of_time {
                 return Ok(best_feasible.unwrap_or(result));
             }
             let Some(refined) = points.with_violations(self, &result, deadline)? else {
@@ -365,6 +378,8 @@ struct Improvement<'a, 'c> {
     /// Share of income that the last solve may have left.
     accuracy: f64,
     best: Option<Schedule>,
+    /// Whether the steps changed since the last solve for income.
+    new_steps: bool,
 }
 
 /// What a solve is for.
@@ -587,10 +602,12 @@ impl Improvement<'_, '_> {
             .as_ref()
             .map_or(f64::INFINITY, |s| result.objective - s.objective);
         // A repair costs income, so its result is not as accurate as the solve
-        // before it. Repeat both while that raises income.
+        // before it. Repeat both while that raises income. The best dispatch
+        // takes a solve for income on the steps that revealed the violation.
+        let unsolved = self.purpose == Purpose::Optimum && self.new_steps;
         let settled = result.solver_status == Some(nlp::SolverStatus::Optimal)
             || if goal == Goal::Limits {
-                gain <= accuracy.max(INCOME) * income
+                gain <= accuracy.max(INCOME) * income && !unsolved
             } else {
                 self.accuracy <= 2. * accuracy
             };
@@ -605,7 +622,8 @@ impl Improvement<'_, '_> {
     /// Raise the income of an accepted schedule. Near the time limit, keep
     /// time to check the result on finer steps and to repair the violations
     /// that these expose.
-    fn improve(&self, result: &Schedule) -> Result<Schedule, Error> {
+    fn improve(&mut self, result: &Schedule) -> Result<Schedule, Error> {
+        self.new_steps = false;
         let point = StartingPoint::from_schedule(self.problem(), result)?;
         self.solve(Some(&point), self.remaining() / 2., Goal::Income)
     }
@@ -671,6 +689,7 @@ impl Improvement<'_, '_> {
             .map(|limits| steps.with_limits(limits, self.deadline))
             .transpose()?;
         self.steps = Some(steps);
+        self.new_steps |= !same_steps;
         // Only return to the limits after a change of steps, so that the steps
         // can settle. Limits alone move so little that an improved schedule can
         // keep its income, so solve for it again.

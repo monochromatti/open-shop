@@ -7,6 +7,7 @@
 //! not move, the level of the crossing reservoir has the slope of either side.
 
 use super::{LevelCrossing, OperatingPoint, OperatingPoints};
+use crate::deadline::Deadline;
 use crate::{
     Bounds, Controls, Error, PreparedProblem, Schedule,
     hydraulics::{PressureSystems, machine_head},
@@ -187,13 +188,17 @@ impl Observed<'_> {
 }
 
 impl OperatingPoints {
-    /// Add the level crossings of a schedule, with their motion in time. The
-    /// tolerance is that within which pricing treats a limit as binding.
+    /// Add the level crossings of a schedule, with their motion in time, and the
+    /// instants within hydraulic steps at which a reservoir is fullest or
+    /// emptiest. The level does not change there, so the motion of these instants
+    /// has no first-order effect. The tolerance is that within which pricing
+    /// treats a limit as binding.
     pub fn for_sensitivity(
         &self,
         p: &PreparedProblem<'_>,
         schedule: &Schedule,
         tolerance: f64,
+        deadline: Deadline,
     ) -> Result<Self, Error> {
         let observed = Observed {
             p,
@@ -204,7 +209,9 @@ impl OperatingPoints {
             tolerance,
         };
         let reservoirs = &p.case().system.reservoirs;
-        let mut fixed = self.points.clone();
+        let paths = Self::storage_paths(p, schedule, deadline)?;
+        let full = self.with_storage_extrema(p, &paths);
+        let mut fixed = full.as_ref().unwrap_or(self).points.clone();
         let mut crossings = Vec::new();
         self.level_crossings(p, &schedule.storage, &observed.columns, |event| {
             let (point, crossing) = observed.moving_point(&event, crossings.len());

@@ -515,3 +515,98 @@ fn pricing_checks_balance_at_the_replayed_storage() {
     s.storage[0][1] += 0.01;
     assert!(problem.inflow_values(&s, &options).is_err());
 }
+
+#[test]
+fn a_solved_cascade_has_prices_between_gain_and_loss_everywhere() {
+    let case: ScheduleCase =
+        serde_json::from_str(include_str!("../../examples/data/cascade.json")).unwrap();
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let options = SolveOptions::default();
+    let schedule = problem.solve(&options).unwrap().schedule.unwrap();
+    let values = problem.inflow_values(&schedule, &options).unwrap();
+    let residual = values.stationarity_residual();
+    let prices = values.prices().unwrap_or_else(|| panic!("{residual}"));
+    let largest = prices.iter().flatten().fold(0., |a: f64, b| a.max(b.abs()));
+    for (r, row) in prices.iter().enumerate() {
+        for (j, price) in row.iter().enumerate() {
+            let (loss, gain) = values.directions(r, j).unwrap();
+            let error = 1e-5 * largest;
+            assert!(
+                gain - error <= *price && *price <= loss + error,
+                "{r} {j}: {gain} {price} {loss}"
+            );
+        }
+    }
+}
+
+/// A lake above a small forebay, joined by a river that spreads its flow over
+/// half an hour. The forebay is fullest and emptiest within hydraulic steps.
+fn forebay_that_fills_within_a_step(extra: [f64; 2]) -> ScheduleCase {
+    let level = |elevation, slope, reference| {
+        json!({"kind": "polynomial", "elevation": elevation, "slope": slope,
+               "reference_volume": reference, "curvature": 0.})
+    };
+    let unit = |name: &str, flow: [f64; 2], head: [f64; 2], best: [f64; 2]| {
+        json!({"name": name, "plant": name, "flow": {"min": flow[0], "max": flow[1]},
+               "power": {"min": 1., "max": 50.}, "head": {"min": head[0], "max": head[1]},
+               "efficiency": {"kind": "quadratic", "peak": 0.92, "best_flow": best[0],
+                              "flow_curvature": best[1]}})
+    };
+    let inflow = |rate: f64, extra: f64| json!({"times": [0., 1.], "values": [rate + extra, rate]});
+    let case = json!({
+        "grid": [0., 1., 2., 3., 4.],
+        "prices": {"times": [0., 1., 2., 3.], "values": [30., 60., 25., 80.]},
+        "system": {
+            "reservoirs": [
+                {"name": "Lake", "inflow": inflow(6., extra[0]), "initial_storage": 3e6,
+                 "storage": {"min": 1e6, "max": 4e6}, "water_value": 0.004,
+                 "level": level(450., 2.5e-5, 3e6)},
+                {"name": "Forebay", "inflow": inflow(1., extra[1]), "initial_storage": 500.,
+                 "storage": {"min": 0., "max": 1000.}, "level": level(100., 0.01, 0.)}],
+            "boundaries": [{"name": "Tailwater", "head": 350.}, {"name": "Sea", "head": 20.}],
+            "units": [unit("Upper", [5., 15.], [40., 150.], [12., 4e-4]),
+                      unit("Lower", [5., 20.], [70., 100.], [30., 1e-4])],
+            "plants": [
+                {"name": "Upper", "source": "Lake", "target": "Tailwater",
+                 "discharge_river": "River"},
+                {"name": "Lower", "source": "Forebay", "target": "Sea"}],
+            "rivers": [
+                {"name": "River", "source": "Outfall", "target": "Forebay", "capacity": 20.,
+                 "water_value": 0.002, "history": {"times": [-4., 0.], "values": [10.]},
+                 "transport": {"kind": "distributed", "curves": [
+                    {"reference_flow": 0., "edges": [0., 0.5], "weights": [1.]}]}}]}
+    });
+    serde_json::from_value(case).unwrap()
+}
+
+#[test]
+fn prices_count_limits_that_bind_within_a_hydraulic_step() {
+    let options = SolveOptions::default();
+    let case = forebay_that_fills_within_a_step([0.; 2]);
+    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.solve(&options).unwrap().schedule.unwrap();
+    let values = problem.inflow_values(&schedule, &options).unwrap();
+    let residual = values.stationarity_residual();
+    let prices = values.prices().unwrap_or_else(|| panic!("{residual}"));
+
+    // Dispatch again with a little less and more water in the first hour.
+    let rate = 1e-3;
+    let income = |reservoir: usize, sign: f64| {
+        let mut extra = [0.; 2];
+        extra[reservoir] = sign * rate;
+        let case = forebay_that_fills_within_a_step(extra);
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let controls = schedule.controls().unwrap();
+        problem.refine(&controls, &options).unwrap().objective
+    };
+    for (reservoir, price) in prices.iter().enumerate() {
+        let (loss, gain) = values.directions(reservoir, 0).unwrap();
+        let slope = (income(reservoir, 1.) - income(reservoir, -1.)) / (2. * 3600. * rate);
+        for value in [price[0], loss, gain] {
+            assert!(
+                (value - slope).abs() < 1e-3 * slope.abs(),
+                "{reservoir}: {value} {slope}"
+            );
+        }
+    }
+}

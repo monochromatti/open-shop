@@ -74,7 +74,8 @@ One `solve` call chooses commitments, restores hydraulic feasibility and
 refines income. One search tree covers unit states, listed gate positions and
 river operating states, and every operating interval is available for
 switching. Nonlinear dispatch and replay value complete plans in parallel, and
-a saved schedule sets the value to exceed. The search stops at a gap of
+a saved schedule sets the value to exceed. A plan that is the best so far is
+dispatched once more, as accurately as possible, while the search goes on. The search stops at a gap of
 `time_accuracy.relative_objective`, since time steps resolve income no further,
 and gives no optimality guarantee; use [objective bounds](#objective-bounds) to
 enforce one. Call `refine` only when the supplied discrete decisions must stay
@@ -270,9 +271,10 @@ The stationarity residual measures first-order improvement in scaled
 dispatch coordinates. A nearly binding limit can hide profitable movement
 if its multiplier is large. The complementarity residual sums the absolute
 products of the multipliers and the original slacks, relative to the most
-that the largest machine earns in one interval. If either residual exceeds
-`options.tolerance`, `prices()` returns `None`, and `directions` fails if the
-controls do have a profitable change. Each directional solve also checks its
+that the largest machine earns in one interval. If the first exceeds a hundred
+times `options.tolerance`, or that tolerance itself where a loss and a gain can
+differ, or if the second exceeds it, `prices()` returns `None`,
+and `directions` fails if the controls do have a profitable change. Each directional solve also checks its
 own stationarity and complementary slackness.
 
 At an interior discharge knot of a linearly interpolated turbine efficiency
