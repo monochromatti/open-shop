@@ -51,6 +51,11 @@ impl Output<'_> {
     }
 }
 
+/// The output range of units that do or do not run. Without them the least is zero.
+pub(crate) fn output_range(range: Bounds, on: bool) -> Bounds {
+    Bounds::new(if on { range.min } else { 0. }, range.max)
+}
+
 /// Largest total flow and power of some units, at least 1.
 pub(crate) fn output_scales(units: &[crate::Unit], members: &[usize]) -> [f64; 2] {
     let total = |value: fn(&crate::Unit) -> f64| {

@@ -4,7 +4,9 @@
 use crate::hydraulics::passage::TunnelLaw;
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{
-    Bounds, Error, PreparedProblem, Schedule, numerics::LinearForm, operation::data::output_scales,
+    Bounds, Error, PreparedProblem, Schedule,
+    numerics::LinearForm,
+    operation::data::{output_range, output_scales},
     river::Routing,
 };
 use std::sync::Arc;
@@ -259,6 +261,26 @@ impl OperatingPoint {
         Ok((state, power))
     }
 
+    /// Whether the pressure system of a node, tunnel or unit is observed here.
+    fn has_node(&self, p: &PreparedProblem<'_>, n: usize) -> bool {
+        self.groups[p.layout.component(n)]
+    }
+    fn has_tunnel(&self, p: &PreparedProblem<'_>, e: usize) -> bool {
+        let (a, b) = p.data.topology.tunnel_nodes[e];
+        self.groups[p.layout.component(a).min(p.layout.component(b))]
+    }
+    fn has_unit(&self, p: &PreparedProblem<'_>, g: usize) -> bool {
+        self.plants[p.data.topology.unit_plants[g]]
+    }
+    /// Vertex of its storage path at which the point is, if the node is a reservoir.
+    fn storage_vertex(&self, node: usize) -> Option<usize> {
+        let (cell, fraction, _) = self.storage.get(node)?;
+        match *fraction {
+            0. => Some(*cell),
+            1. => Some(*cell + 1),
+            _ => None,
+        }
+    }
     /// Whether the point lies within a step over which dispersed arrivals bend
     /// the storage path. Its extremes then move with the flows, while those of
     /// a straight path stay at the vertices that the balance already limits.
@@ -837,7 +859,7 @@ impl OperatingPoints {
             let operating_t = p.mesh.interval[t];
             let (state, power) = point.evaluate(p, &pressure, &controls, schedule, columns)?;
             for (r, reservoir) in s.reservoirs.iter().enumerate() {
-                if point.groups[p.layout.component(r)] && point.on_curved_storage(p, r) {
+                if point.has_node(p, r) && point.on_curved_storage(p, r) {
                     let limits = p.data.operating.reservoirs[r].interval_storage[operating_t];
                     excess = excess.max(limits.excess(
                         point.volume(r, &schedule.storage[r], columns),
@@ -846,7 +868,7 @@ impl OperatingPoints {
                 }
             }
             for (g, u) in s.units.iter().enumerate() {
-                if !point.plants[p.data.topology.unit_plants[g]] {
+                if !point.has_unit(p, g) {
                     continue;
                 }
                 let on = controls.commitment[g][operating_t];
@@ -883,21 +905,11 @@ impl OperatingPoints {
                 let power_sum = members.iter().map(|&g| power[g]).sum();
                 let [qs, ps] = output_scales(&s.units, members);
                 excess = excess
-                    .max(
-                        crate::Bounds::new(if on { limits.flow.min } else { 0. }, limits.flow.max)
-                            .excess(q, qs),
-                    )
-                    .max(
-                        crate::Bounds::new(
-                            if on { limits.power.min } else { 0. },
-                            limits.power.max,
-                        )
-                        .excess(power_sum, ps),
-                    );
+                    .max(output_range(limits.flow, on).excess(q, qs))
+                    .max(output_range(limits.power, on).excess(power_sum, ps));
             }
             for (e, &q) in state.tunnel_flow.iter().enumerate() {
-                let (a, b) = p.data.topology.tunnel_nodes[e];
-                if !point.groups[p.layout.component(a).min(p.layout.component(b))] {
+                if !point.has_tunnel(p, e) {
                     continue;
                 }
                 let interval = &p.data.operating.tunnels[e][operating_t];
@@ -909,11 +921,10 @@ impl OperatingPoints {
                 excess = excess.max(limits.excess(q, s.tunnels[e].capacity.max(1.)));
             }
             for (j, ranges) in p.data.operating.junctions.iter().enumerate() {
-                if !point.groups[p.layout.component(s.reservoirs.len() + j)] {
-                    continue;
+                let node = s.reservoirs.len() + j;
+                if point.has_node(p, node) {
+                    excess = excess.max(ranges[operating_t].excess(state.head[node], HEAD));
                 }
-                excess = excess
-                    .max(ranges[operating_t].excess(state.head[s.reservoirs.len() + j], HEAD));
             }
             residuals[i] = excess;
         }

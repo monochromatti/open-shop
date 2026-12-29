@@ -38,8 +38,8 @@ use crate::{
         head_limits::{HeadEnvelope, HeadLimit},
         machine_head,
     },
-    numerics::LinearForm,
-    operation::data::{TunnelPosition, output_scales},
+    numerics::{LinearForm, time_grid::TimeDiscretization},
+    operation::data::{TunnelPosition, output_range, output_scales},
     optimization::{
         constitutive::{Equation, PhysicalFunction, Term},
         dispatch::DispatchInitial,
@@ -49,6 +49,7 @@ use crate::{
 };
 use oximo::{expr::Expr, prelude::*};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -144,28 +145,6 @@ impl OperatingPoints {
     }
 }
 
-impl OperatingPoint {
-    fn has_node(&self, p: &PreparedProblem<'_>, n: usize) -> bool {
-        self.groups[p.layout.component(n)]
-    }
-    fn has_tunnel(&self, p: &PreparedProblem<'_>, e: usize) -> bool {
-        let (a, b) = p.data.topology.tunnel_nodes[e];
-        self.groups[p.layout.component(a).min(p.layout.component(b))]
-    }
-    fn has_unit(&self, p: &PreparedProblem<'_>, g: usize) -> bool {
-        self.plants[p.data.topology.unit_plants[g]]
-    }
-    /// Vertex of the storage path of reservoir `r`, if the point is at one.
-    fn storage_vertex(&self, r: usize) -> Option<usize> {
-        let (cell, fraction, _) = &self.storage[r];
-        match *fraction {
-            0. => Some(*cell),
-            1. => Some(*cell + 1),
-            _ => None,
-        }
-    }
-}
-
 /// Whether a head needs a variable. Affine level laws are already explicit at
 /// prescribed reservoir volumes, and so is a constant level.
 fn has_head_variable(p: &PreparedProblem<'_>, node: usize) -> bool {
@@ -211,104 +190,64 @@ impl<'m> Variables<'m> {
         controls: &DiscreteControls,
     ) -> Self {
         let s = &p.case().system;
-        let (nn, nu) = (
-            s.reservoirs.len() + p.data.topology.junctions.len(),
-            s.units.len(),
-        );
-        // Number the variables by instant, then by object.
-        let number = |n: usize, needed: &dyn Fn(&OperatingPoint, usize) -> bool| {
-            let mut count = 0;
-            let rows: Vec<Vec<Option<usize>>> = points
-                .iter()
-                .map(|point| {
-                    (0..n)
-                        .map(|i| {
-                            needed(point, i).then(|| {
-                                count += 1;
-                                count - 1
-                            })
-                        })
-                        .collect()
-                })
-                .collect();
-            (rows, count)
+        let (nu, nt) = (s.units.len(), s.tunnels.len());
+        let nodes = s.reservoirs.len() + p.data.topology.junctions.len();
+        let count = Cell::new(0);
+        let next = || count.replace(count.get() + 1);
+        // Number the variables of a kind by instant, then by object.
+        let rows = |n: usize, number: &mut dyn FnMut(&OperatingPoint, usize) -> Option<usize>| {
+            let row = |point: &Arc<OperatingPoint>| (0..n).map(|i| number(point, i)).collect();
+            points.iter().map(row).collect::<Vec<Vec<_>>>()
         };
         let runs = |point: &OperatingPoint, g: usize| {
             point.has_unit(p, g) && controls.unit_on[g][p.mesh.interval[point.interval]]
         };
 
-        let (heads, nh) = Self::number_heads(p, points, nn);
-        variable!(m, head[k in 0..nh]);
-        let (tunnels, nt) = number(s.tunnels.len(), &|point, e| {
-            point.has_tunnel(p, e) && has_flow_variable(p, e)
+        // Instants at the same storage vertex share its head, such as the left and
+        // right limits of an operating boundary. Vertex 0 has the initial storage.
+        let mut shared = HashMap::new();
+        let head = rows(nodes, &mut |point, n| {
+            let vertex = point.storage_vertex(n);
+            let needed = point.has_node(p, n) && has_head_variable(p, n) && vertex != Some(0);
+            needed.then(|| match vertex {
+                Some(v) => *shared.entry((n, v)).or_insert_with(next),
+                None => next(),
+            })
         });
-        variable!(m, tunnel_flow[k in 0..nt]);
-        let (pumps, np) = number(nu, &|point, g| {
-            s.units[g].pump_characteristic.is_some() && point.has_unit(p, g)
+        let tunnel_flow = rows(nt, &mut |point, e| {
+            (point.has_tunnel(p, e) && has_flow_variable(p, e)).then(next)
         });
-        variable!(m, pump_flow[k in 0..np]);
-        let (running, nrun) = number(nu, &runs);
-        variable!(m, unit_head[k in 0..nrun]);
-        let (limited, nl) = number(nu, &|point, g| {
+        let pump_flow = rows(nu, &mut |point, g| {
+            (s.units[g].pump_characteristic.is_some() && point.has_unit(p, g)).then(next)
+        });
+        let unit_head = rows(nu, &mut |point, g| runs(point, g).then(next));
+        let power = rows(nu, &mut |point, g| {
             let (plant, j) = (
                 p.data.topology.unit_plants[g],
                 p.mesh.interval[point.interval],
             );
-            runs(point, g) && plant_power_limited(p, controls, plant, j)
+            (runs(point, g) && plant_power_limited(p, controls, plant, j)).then(next)
         });
-        variable!(m, power[k in 0..nl]);
 
-        let take = |rows: Vec<Vec<Option<usize>>>, x: &IndexedVar<'m, usize>| -> Observed<'m> {
-            rows.into_iter()
-                .map(|row| row.into_iter().map(|i| i.map(|i| x[[i]])).collect())
-                .collect()
+        variable!(m, observed[i in 0..count.get()]);
+        let take = |rows: Vec<Vec<Option<usize>>>| -> Observed<'m> {
+            let row =
+                |row: Vec<Option<usize>>| row.iter().map(|i| i.map(|i| observed[[i]])).collect();
+            rows.into_iter().map(row).collect()
         };
         Self {
-            head: take(heads, &head),
-            tunnel_flow: take(tunnels, &tunnel_flow),
-            pump_flow: take(pumps, &pump_flow),
-            unit_head: take(running, &unit_head),
-            power: take(limited, &power),
+            head: take(head),
+            tunnel_flow: take(tunnel_flow),
+            pump_flow: take(pump_flow),
+            unit_head: take(unit_head),
+            power: take(power),
         }
-    }
-
-    /// Instants at the same storage vertex share its head, such as the left and
-    /// right limits of an operating boundary. Vertex 0 has the initial storage.
-    fn number_heads(
-        p: &PreparedProblem<'_>,
-        points: &[Arc<OperatingPoint>],
-        nodes: usize,
-    ) -> (Vec<Vec<Option<usize>>>, usize) {
-        let nr = p.case().system.reservoirs.len();
-        let mut count = 0;
-        let mut next = || {
-            count += 1;
-            count - 1
-        };
-        let mut shared = HashMap::new();
-        let rows = points
-            .iter()
-            .map(|point| {
-                (0..nodes)
-                    .map(|n| {
-                        if !point.has_node(p, n) || !has_head_variable(p, n) {
-                            return None;
-                        }
-                        match (n < nr).then(|| point.storage_vertex(n)).flatten() {
-                            Some(0) => None,
-                            Some(v) => Some(*shared.entry((n, v)).or_insert_with(&mut next)),
-                            None => Some(next()),
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        (rows, count)
     }
 }
 
-fn index(x: Var<'_>) -> usize {
-    x.var_id().unwrap().index()
+/// `scale x`, as an input of a physical law.
+fn scaled(x: Var<'_>, scale: f64) -> LinearForm {
+    LinearForm::variable(x.var_id().unwrap().index(), scale)
 }
 
 fn middle(range: Bounds) -> f64 {
@@ -324,20 +263,15 @@ fn starting_controls(
 ) -> crate::Controls {
     let mut result = start.controls.clone();
     result.commitment.clone_from(&controls.unit_on);
-    for (row, on) in result.unit_flow.iter_mut().zip(&controls.unit_on) {
-        for (q, on) in row.iter_mut().zip(on) {
-            if !on {
-                *q = 0.;
-            }
+    for (g, on) in controls.unit_on.iter().enumerate() {
+        for (j, _) in on.iter().enumerate().filter(|(_, on)| !**on) {
+            result.unit_flow[g][j] = 0.;
         }
     }
-    let gates = result.tunnel_opening.iter_mut();
-    for ((row, intervals), chosen) in gates
-        .zip(&p.data.operating.tunnels)
-        .zip(&controls.gate_position)
-    {
-        for ((opening, interval), &position) in row.iter_mut().zip(intervals).zip(chosen) {
-            let position = &interval.positions[position];
+    for (e, intervals) in p.data.operating.tunnels.iter().enumerate() {
+        for (j, interval) in intervals.iter().enumerate() {
+            let position = &interval.positions[controls.gate_position[e][j]];
+            let opening = &mut result.tunnel_opening[e][j];
             if !position.contains(*opening) {
                 *opening = position.opening;
             }
@@ -380,35 +314,38 @@ impl<'a, 'm> PointEquations<'a, 'm> {
     /// Step values of the starting point, from which its pressure at an instant
     /// is solved.
     fn starting_reference(
-        p: &PreparedProblem<'_>,
+        p: &'a PreparedProblem<'a>,
         start: &DispatchInitial,
         point: &OperatingPoint,
         columns: &[f64],
     ) -> HydraulicState {
         let layout = &p.layout;
+        let at = |rows: &[Vec<f64>], mesh: &dyn Fn(usize) -> &'a TimeDiscretization| {
+            let value = |(i, row): (usize, &Vec<f64>)| row[point.rate_cell(mesh(i))];
+            rows.iter().enumerate().map(value).collect()
+        };
         let storage = start.storage.iter().enumerate();
-        let head = start.head.iter().enumerate();
-        let tunnel_flow = start.tunnel_flow.iter().enumerate();
-        let outlets = p.routing.outlets.iter();
-        let unit_flow = start.flow.iter().enumerate();
+        let withdrawal =
+            |&e: &usize| start.river_withdrawal[e][point.rate_cell(layout.outlet(e).unwrap())];
         HydraulicState {
             storage: storage
                 .map(|(r, row)| point.volume(r, row, columns))
                 .collect(),
-            head: head
-                .map(|(n, row)| row[point.rate_cell(layout.node(n))])
-                .collect(),
-            tunnel_flow: tunnel_flow
-                .map(|(e, row)| row[point.rate_cell(layout.tunnel(e))])
-                .collect(),
-            river_withdrawal: outlets
-                .map(|&e| start.river_withdrawal[e][point.rate_cell(layout.outlet(e).unwrap())])
-                .collect(),
-            unit_flow: unit_flow
-                .map(|(g, row)| row[point.rate_cell(layout.unit_flow(g))])
-                .collect(),
+            head: at(&start.head, &|n| layout.node(n)),
+            tunnel_flow: at(&start.tunnel_flow, &|e| layout.tunnel(e)),
+            river_withdrawal: p.routing.outlets.iter().map(withdrawal).collect(),
+            unit_flow: at(&start.flow, &|g| layout.unit_flow(g)),
             iterations: 0,
         }
+    }
+
+    /// Keep a variable in `range` and start it at `guess`, which are `scale`
+    /// times its values.
+    fn bound(&self, x: Var<'m>, range: Bounds, guess: f64, scale: f64) -> Result<(), Error> {
+        self.m.set_bounds(x, range.min / scale, range.max / scale)?;
+        let guess = guess.clamp(range.min, range.max);
+        self.m.set_initial(x, guess / scale)?;
+        Ok(())
     }
 
     /// Initial value of a variable: from the pressure state at the instant,
@@ -528,11 +465,10 @@ impl<'a, 'm> PointEquations<'a, 'm> {
                 },
                 level.trial_level(reservoir.initial_storage),
             );
-            m.set_bounds(head, lo, hi)?;
-            m.set_initial(head, guess.clamp(lo, hi))?;
+            self.bound(head, Bounds::new(lo, hi), guess, 1.)?;
             let v = nlp::linear_form(m, volume)?;
             self.laws.push(Equation {
-                linear: LinearForm::variable(index(head), -1.),
+                linear: scaled(head, -1.),
                 terms: vec![Term {
                     function: PhysicalFunction::StorageMean(self.levels[r].clone()),
                     inputs: [v.clone(), v, Default::default()],
@@ -556,16 +492,14 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             middle(range),
         );
         let head = self.x.head[at.k][node].unwrap();
-        self.m.set_bounds(head, range.min, range.max)?;
-        self.m
-            .set_initial(head, guess.clamp(range.min, range.max))?;
+        self.bound(head, range, guess, 1.)?;
         Ok(head.into())
     }
 
     /// Discharge of each unit, m³/s. An adjustable machine has one held flow
     /// control, shared by all instants of its operating interval.
     fn unit_flows(&self, at: &Instant<'_>) -> Result<Vec<Expr<'m>>, Error> {
-        let (p, m) = (self.problem, self.m);
+        let p = self.problem;
         let units = p.case().system.units.iter().enumerate();
         units
             .map(|(g, u)| {
@@ -577,15 +511,12 @@ impl<'a, 'm> PointEquations<'a, 'm> {
                     return Ok(self.zero);
                 };
                 let scale = u.flow.max.max(1.);
-                let (range, guess) = if self.held.controls.unit_on[g][at.j] {
-                    let limits = p.data.operating.units[g][at.j].flow;
-                    let guess = self.unit_flow_guess(at, g, limits);
-                    (limits, guess.clamp(limits.min, limits.max))
+                let range = if self.held.controls.unit_on[g][at.j] {
+                    p.data.operating.units[g][at.j].flow
                 } else {
-                    (Bounds::new(0., 0.), 0.)
+                    Bounds::new(0., 0.)
                 };
-                m.set_bounds(flow, range.min / scale, range.max / scale)?;
-                m.set_initial(flow, guess / scale)?;
+                self.bound(flow, range, self.unit_flow_guess(at, g, range), scale)?;
                 Ok(Expr::from(flow * scale))
             })
             .collect()
@@ -613,14 +544,13 @@ impl<'a, 'm> PointEquations<'a, 'm> {
                 |start| start.tunnel_flow[e][cell],
                 0.,
             );
-            m.set_bounds(flow, limits.min / scale, limits.max / scale)?;
-            m.set_initial(flow, guess.clamp(limits.min, limits.max) / scale)?;
+            self.bound(flow, limits, guess, scale)?;
             self.laws.extend(Equation::tunnel(
                 p,
                 e,
                 position,
                 [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?],
-                LinearForm::variable(index(flow), scale),
+                scaled(flow, scale),
                 self.opening(at, e)?,
             ));
         }
@@ -723,15 +653,11 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             let limits = &p.data.operating.units[g][at.j];
             let domain = p.data.operating.machine_domains[g];
             let flow_scale = u.flow.max.max(1.);
-            let head_guess = at
-                .state
-                .as_ref()
-                .map_or(middle(u.head), |state| {
-                    machine_head(p, g, &state.head, &state.unit_flow)
-                })
-                .clamp(u.head.min, u.head.max);
-            m.set_bounds(net_head, u.head.min, u.head.max)?;
-            m.set_initial(net_head, head_guess)?;
+            let head_guess = at.state.as_ref().map_or(middle(u.head), |state| {
+                machine_head(p, g, &state.head, &state.unit_flow)
+            });
+            let head_guess = head_guess.clamp(u.head.min, u.head.max);
+            self.bound(net_head, u.head, head_guess, 1.)?;
             if u.head.min < 0. {
                 constraint!(m, unit_flow[g] * net_head / flow_scale >= 0.);
             }
@@ -741,7 +667,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             let plant_flow = members.iter().fold(self.zero, |sum, &g| sum + unit_flow[g]);
             let (a, b) = topology.unit_nodes[g];
             let q = nlp::linear_form(m, unit_flow[g])?;
-            let h = LinearForm::variable(index(net_head), 1.);
+            let h = scaled(net_head, 1.);
             self.laws.push(Equation::machine_head(
                 u,
                 topology.outlets[plant].as_ref(),
@@ -760,13 +686,12 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             let scale = u.power.max.max(1.);
             let guess = u.trial_power(self.unit_flow_guess(at, g, u.flow), head_guess);
             let guess = if guess.is_finite() {
-                guess.clamp(limits.power.min, limits.power.max)
+                guess
             } else {
                 middle(limits.power)
             };
-            m.set_bounds(output, limits.power.min / scale, limits.power.max / scale)?;
-            m.set_initial(output, guess / scale)?;
-            let output_form = LinearForm::variable(index(output), scale);
+            self.bound(output, limits.power, guess, scale)?;
+            let output_form = scaled(output, scale);
             self.laws.extend(Equation::production(
                 machine,
                 q,
@@ -792,11 +717,11 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             }
             let limits = &p.data.operating.plants[i][at.j];
             let on = members.iter().any(|&g| controls.unit_on[g][at.j]);
-            let least = |range: Bounds| if on { range.min } else { 0. };
             let total = |rows: &[Expr<'m>]| members.iter().fold(self.zero, |v, &g| v + rows[g]);
             let [flow_scale, power_scale] = output_scales(units, members);
             let limit = |total: Expr<'m>, range: Bounds, scale: f64| {
-                constraint!(m, total / scale >= least(range) / scale);
+                let range = output_range(range, on);
+                constraint!(m, total / scale >= range.min / scale);
                 constraint!(m, total / scale <= range.max / scale);
             };
             if members
@@ -818,8 +743,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         for (g, u) in p.case().system.units.iter().enumerate() {
             let mesh = p.layout.plant(p.data.topology.unit_plants[g]);
             let required = p.data.operating.machine_domains[g].head_span_required;
-            let flow_scale = u.flow.max.max(1.);
-            let power_scale = u.power.max.max(1.);
+            let (flow_scale, power_scale) = (u.flow.max.max(1.), u.power.max.max(1.));
             let observed: Vec<_> = (0..self.points.len())
                 .filter(|&k| self.points[k].has_unit(p, g))
                 .collect();
@@ -836,17 +760,14 @@ impl<'a, 'm> PointEquations<'a, 'm> {
                     flow: limits.flow,
                 });
                 let flow = self.held.flow[g][self.points[k].rate_cell(mesh)];
-                let head =
-                    |k: usize| LinearForm::variable(index(self.x.unit_head[k][g].unwrap()), 1.);
+                let head = |k: usize| scaled(self.x.unit_head[k][g].unwrap(), 1.);
                 let components = [
                     (HeadLimit::UpperPower, power_scale),
                     (HeadLimit::LowerPower, power_scale),
                     (HeadLimit::Efficiency, 1.),
                     (HeadLimit::Flow, flow_scale),
                 ];
-                for ((component, scale), _) in
-                    components.into_iter().zip(required).filter(|(_, r)| *r)
-                {
+                for (component, scale) in (0..4).filter(|&i| required[i]).map(|i| components[i]) {
                     self.laws.push(Equation {
                         linear: Default::default(),
                         terms: vec![Term {

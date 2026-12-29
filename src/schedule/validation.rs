@@ -26,7 +26,7 @@ use crate::{
     model::Topology,
     numerics::accuracy::HEAD,
     operation::{
-        data::{OperatingData, Output},
+        data::{OperatingData, Output, output_range},
         limits::{Part, State},
     },
 };
@@ -79,22 +79,19 @@ pub(super) fn validate(
     result
 }
 
-fn is_finite(schedule: &Schedule) -> bool {
-    schedule.objective.is_finite()
-        && schedule
-            .storage
-            .iter()
-            .chain(&schedule.unit_flow)
-            .chain(&schedule.unit_power)
-            .chain(&schedule.unit_head)
-            .chain(&schedule.head)
-            .chain(&schedule.tunnel_flow)
-            .chain(&schedule.tunnel_opening)
-            .chain(&schedule.river_storage)
-            .chain(&schedule.river_withdrawal)
-            .chain(&schedule.river_arrival_volume)
-            .chain(&schedule.river_release)
-            .all(|row| row.iter().all(|v| v.is_finite()))
+fn is_finite(s: &Schedule) -> bool {
+    let nodes = [&s.storage, &s.head];
+    let units = [&s.unit_flow, &s.unit_power, &s.unit_head];
+    let tunnels = [&s.tunnel_flow, &s.tunnel_opening];
+    let rivers = [
+        &s.river_storage,
+        &s.river_withdrawal,
+        &s.river_arrival_volume,
+        &s.river_release,
+    ];
+    let mut values = (nodes.iter().chain(&units).chain(&tunnels).chain(&rivers))
+        .flat_map(|rows| rows.iter().flatten());
+    s.objective.is_finite() && values.all(|v| v.is_finite())
 }
 
 impl Checks<'_> {
@@ -109,12 +106,10 @@ impl Checks<'_> {
                     .partition_point(|t| t <= time)
                     .saturating_sub(1)
                     .min(case.intervals() - 1);
-                self.errors.limit(
-                    Bounds::new(0., self.operating.river_capacity[r][period]).excess(
-                        rate.value(&self.columns),
-                        case.system.rivers[r].capacity.max(1.),
-                    ),
-                );
+                let capacity = Bounds::new(0., self.operating.river_capacity[r][period]);
+                let scale = case.system.rivers[r].capacity.max(1.);
+                self.errors
+                    .limit(capacity.excess(rate.value(&self.columns), scale));
             }
             let storage = &schedule.river_storage[r];
             for (t, dt) in self.problem.layout.river_arrival(r).dt.iter().enumerate() {
@@ -211,10 +206,9 @@ impl Checks<'_> {
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let interval = &self.operating.tunnels[e][j];
                 let opening = self.schedule.tunnel_opening[e][t];
-                let Some(position) = interval.position_of(opening) else {
-                    self.errors.limit(f64::INFINITY);
-                    continue;
-                };
+                let position = interval.position_of(opening);
+                self.errors.require(position.is_some());
+                let Some(position) = position else { continue };
                 let q = self.schedule.tunnel_flow[e][t];
                 let head = |n: usize| self.schedule.head[n][layout.node(n).cell_at(mesh.grid[t])];
                 let law = TunnelLaw::new(self.problem, e, opening);
@@ -245,9 +239,8 @@ impl Checks<'_> {
             let [flow_scale, power_scale] = output.scales(&self.case.system.units);
             self.errors.limit(output.states.residual(&running));
             for (t, limits) in output.intervals.iter().enumerate() {
-                if limits.forced.is_some_and(|state| state != running[t]) {
-                    self.errors.limit(f64::INFINITY);
-                }
+                self.errors
+                    .require(limits.forced.is_none_or(|state| state == running[t]));
                 let ranges = [
                     (
                         &self.values.unit_flow,
@@ -272,9 +265,8 @@ impl Checks<'_> {
                     let total =
                         |t: usize| -> f64 { output.members.iter().map(|&g| rows[g][t]).sum() };
                     let value = total(t);
-                    let least = if running[t] { range.min } else { 0. };
-                    self.errors
-                        .limit(Bounds::new(least, range.max).excess(value, scale));
+                    let range = output_range(range, running[t]);
+                    self.errors.limit(range.excess(value, scale));
                     if let Some(fixed) = fixed {
                         self.errors.limit((value - fixed).abs() / scale);
                     }
@@ -332,29 +324,28 @@ impl Checks<'_> {
     /// starts.
     fn head_differences(&mut self) {
         let on = &self.values.controls.commitment;
-        let starting_level = |node: usize, j: usize| match self.case.system.reservoirs.get(node) {
-            Some(r) => r.level.trial_level(self.values.storage[node][j]),
-            None => self.values.head[node][j],
-        };
         for limit in &self.operating.heads {
             for (j, bounds) in limit.bounds.iter().enumerate() {
-                let applies = match limit.when {
+                let mean = |node: usize| self.values.head[node][j];
+                let initial = |node: usize| match self.case.system.reservoirs.get(node) {
+                    Some(r) => r.level.trial_level(self.values.storage[node][j]),
+                    None => mean(node),
+                };
+                let (applies, level): (bool, &dyn Fn(usize) -> f64) = match limit.when {
                     Some(State::Starting(g)) => {
-                        self.operating.unit_states[g].transitions(&on[g], j).0
+                        let (start, _) = self.operating.unit_states[g].transitions(&on[g], j);
+                        (start, &initial)
                     }
-                    Some(State::Running(Part::Unit(g))) => on[g][j],
-                    Some(State::Running(Part::Plant(p))) => {
-                        self.topology.plant_units[p].iter().any(|&g| on[g][j])
-                    }
-                    _ => true,
+                    Some(State::Running(Part::Unit(g))) => (on[g][j], &mean),
+                    Some(State::Running(Part::Plant(p))) => (
+                        self.topology.plant_units[p].iter().any(|&g| on[g][j]),
+                        &mean,
+                    ),
+                    _ => (true, &mean),
                 };
                 if !applies {
                     continue;
                 }
-                let level = |node: usize| match limit.when {
-                    Some(State::Starting(_)) => starting_level(node, j),
-                    _ => self.values.head[node][j],
-                };
                 self.errors
                     .limit(bounds.excess(level(limit.from) - level(limit.to), HEAD));
             }
@@ -368,9 +359,8 @@ impl Checks<'_> {
             let Some(river) = river else { continue };
             let on = river.on(release);
             let mut forced = river.forced.iter().zip(&on);
-            if forced.any(|(forced, on)| forced.is_some_and(|f| f != *on)) {
-                self.errors.limit(f64::INFINITY);
-            }
+            self.errors
+                .require(forced.all(|(forced, on)| forced.is_none_or(|f| f == *on)));
             self.errors.limit(river.states.residual(&on));
         }
     }
@@ -379,15 +369,10 @@ impl Checks<'_> {
     fn exclusions(&mut self) {
         let on = &self.values.controls.commitment;
         for groups in &self.topology.exclusions {
-            let running = |t: usize| {
-                let groups = groups.iter();
-                groups
-                    .filter(|group| group.iter().any(|&g| on[g][t]))
-                    .count()
-            };
-            if (0..self.case.intervals()).any(|t| running(t) > 1) {
-                self.errors.limit(f64::INFINITY);
-            }
+            let runs = |group: &Vec<usize>, t: usize| group.iter().any(|&g| on[g][t]);
+            let running = |t: usize| groups.iter().filter(|group| runs(group, t)).count();
+            self.errors
+                .require((0..self.case.intervals()).all(|t| running(t) <= 1));
         }
     }
 

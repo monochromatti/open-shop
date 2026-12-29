@@ -105,6 +105,10 @@ impl Validation {
     pub(crate) fn limit(&mut self, excess: f64) {
         self.operating_limits = self.operating_limits.max(excess);
     }
+    /// Record a rule that a schedule keeps or breaks.
+    pub(crate) fn require(&mut self, kept: bool) {
+        self.limit(if kept { 0. } else { f64::INFINITY });
+    }
     /// Record an error of a pressure law, metres.
     pub(crate) fn pressure(&mut self, error: f64) {
         self.pressure_balance = self.pressure_balance.max(magnitude(error));
