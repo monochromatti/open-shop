@@ -194,7 +194,8 @@ impl<'m> Variables<'m> {
         let nodes = s.reservoirs.len() + p.data.topology.junctions.len();
         let count = Cell::new(0);
         let next = || count.replace(count.get() + 1);
-        // Number the variables of a kind by instant, then by object.
+        // Number the variables of a kind by instant, then by object. Declaring
+        // them takes the count, so that the next kind starts from zero.
         let rows = |n: usize, number: &mut dyn FnMut(&OperatingPoint, usize) -> Option<usize>| {
             let row = |point: &Arc<OperatingPoint>| (0..n).map(|i| number(point, i)).collect();
             points.iter().map(row).collect::<Vec<Vec<_>>>()
@@ -206,7 +207,7 @@ impl<'m> Variables<'m> {
         // Instants at the same storage vertex share its head, such as the left and
         // right limits of an operating boundary. Vertex 0 has the initial storage.
         let mut shared = HashMap::new();
-        let head = rows(nodes, &mut |point, n| {
+        let heads = rows(nodes, &mut |point, n| {
             let vertex = point.storage_vertex(n);
             let needed = point.has_node(p, n) && has_head_variable(p, n) && vertex != Some(0);
             needed.then(|| match vertex {
@@ -214,33 +215,36 @@ impl<'m> Variables<'m> {
                 None => next(),
             })
         });
-        let tunnel_flow = rows(nt, &mut |point, e| {
+        variable!(m, head[i in 0..count.take()]);
+        let tunnel_flows = rows(nt, &mut |point, e| {
             (point.has_tunnel(p, e) && has_flow_variable(p, e)).then(next)
         });
-        let pump_flow = rows(nu, &mut |point, g| {
+        variable!(m, tunnel_flow[i in 0..count.take()]);
+        let pump_flows = rows(nu, &mut |point, g| {
             (s.units[g].pump_characteristic.is_some() && point.has_unit(p, g)).then(next)
         });
-        let unit_head = rows(nu, &mut |point, g| runs(point, g).then(next));
-        let power = rows(nu, &mut |point, g| {
+        variable!(m, pump_flow[i in 0..count.take()]);
+        let unit_heads = rows(nu, &mut |point, g| runs(point, g).then(next));
+        variable!(m, unit_head[i in 0..count.take()]);
+        let powers = rows(nu, &mut |point, g| {
             let (plant, j) = (
                 p.data.topology.unit_plants[g],
                 p.mesh.interval[point.interval],
             );
             (runs(point, g) && plant_power_limited(p, controls, plant, j)).then(next)
         });
+        variable!(m, power[i in 0..count.take()]);
 
-        variable!(m, observed[i in 0..count.get()]);
-        let take = |rows: Vec<Vec<Option<usize>>>| -> Observed<'m> {
-            let row =
-                |row: Vec<Option<usize>>| row.iter().map(|i| i.map(|i| observed[[i]])).collect();
+        let take = |rows: Vec<Vec<Option<usize>>>, x: &IndexedVar<'m, usize>| -> Observed<'m> {
+            let row = |row: Vec<Option<usize>>| row.iter().map(|i| i.map(|i| x[[i]])).collect();
             rows.into_iter().map(row).collect()
         };
         Self {
-            head: take(head),
-            tunnel_flow: take(tunnel_flow),
-            pump_flow: take(pump_flow),
-            unit_head: take(unit_head),
-            power: take(power),
+            head: take(heads, &head),
+            tunnel_flow: take(tunnel_flows, &tunnel_flow),
+            pump_flow: take(pump_flows, &pump_flow),
+            unit_head: take(unit_heads, &unit_head),
+            power: take(powers, &power),
         }
     }
 }
