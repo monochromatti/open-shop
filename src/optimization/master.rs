@@ -358,13 +358,31 @@ impl<'m> Master<'m> {
                     problem.node_head_bounds(b, j),
                 );
                 let bounds = problem.tunnel_flows(e, j, source, target, interval.flows());
+                columns.push((tunnel[[e, t]] * flow_scale).into());
+                column_bounds.push(bounds);
+            }
+        }
+        // Narrow tunnel flow ranges to what their junctions can balance, then
+        // write the converged bounds onto the model columns once.
+        let system = &problem.case().system;
+        let nr = system.reservoirs.len();
+        let nu = system.units.len();
+        tighten_junction_flows(
+            &topology.incidence,
+            &topology.tunnel_incidence,
+            nr..nr + topology.junctions.len(),
+            nu,
+            nt,
+            column_bounds,
+        );
+        for e in 0..system.tunnels.len() {
+            for t in 0..nt {
+                let bounds = column_bounds[(nu + e) * nt + t];
                 model.set_bounds(
                     tunnel[[e, t]],
                     bounds.min / flow_scale,
                     bounds.max / flow_scale,
                 )?;
-                columns.push((tunnel[[e, t]] * flow_scale).into());
-                column_bounds.push(bounds);
             }
         }
         for (e, &r) in routing.outlets.iter().enumerate() {
@@ -614,5 +632,91 @@ impl<'m> Master<'m> {
             }
         }
         Ok(storage_domains)
+    }
+}
+
+/// Propagates junction water-balance equations onto incident tunnel flow bounds.
+fn tighten_junction_flows(
+    incidence: &[Vec<(usize, f64)>],
+    tunnel_incidence: &[Vec<(usize, f64)>],
+    junctions: std::ops::Range<usize>,
+    units: usize,
+    steps: usize,
+    column_bounds: &mut [Bounds],
+) {
+    const MAX_SWEEPS: usize = 32;
+    for t in 0..steps {
+        for _ in 0..MAX_SWEEPS {
+            let mut changed = false;
+            for n in junctions.clone() {
+                let mut total = Bounds::new(0., 0.);
+                for &(g, sign) in &incidence[n] {
+                    total = total.add_scaled(sign, column_bounds[g * steps + t]);
+                }
+                for &(e, sign) in &tunnel_incidence[n] {
+                    total = total.add_scaled(sign, column_bounds[(units + e) * steps + t]);
+                }
+                for &(e, sign) in &tunnel_incidence[n] {
+                    let col = (units + e) * steps + t;
+                    let current = column_bounds[col];
+                    // `sign * q_e == -(total - sign * q_e)`
+                    let rest = Bounds::new(
+                        total.min - (sign * current.min).min(sign * current.max),
+                        total.max - (sign * current.min).max(sign * current.max),
+                    );
+                    let allowed = Bounds::new(0., 0.).add_scaled(-sign, rest);
+                    let lo = current.min.max(allowed.min);
+                    let hi = current.max.min(allowed.max);
+                    let tol =
+                        crate::numerics::accuracy::LINEAR * (current.max - current.min).max(1.);
+                    if lo <= hi && (lo > current.min + tol || hi < current.max - tol) {
+                        column_bounds[col] = Bounds::new(lo, hi);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn junction_balance_tightens_oversized_intake_tunnel_across_hops() {
+        // Reservoir 0 -> Junction 1 -> Junction 2 -> Turbine 0 (0..50 m³/s).
+        // Both tunnels are rated ±200 m³/s, so junction balance must narrow
+        // both to [0, 50] m³/s without allowing reverse flow.
+        let mut incidence = vec![vec![], vec![], vec![(0, -1.)]];
+        let tunnel_incidence = vec![vec![(0, -1.)], vec![(0, 1.), (1, -1.)], vec![(1, 1.)]];
+        let mut bounds = vec![
+            Bounds::new(0., 50.),     // unit 0
+            Bounds::new(-200., 200.), // tunnel 0
+            Bounds::new(-200., 200.), // tunnel 1
+        ];
+        let close = |actual: Bounds, expected: Bounds| {
+            assert!(actual.min <= expected.min && actual.max >= expected.max);
+            assert!((actual.min - expected.min).abs() < 1e-11);
+            assert!((actual.max - expected.max).abs() < 1e-11);
+        };
+        tighten_junction_flows(&incidence, &tunnel_incidence, 1..3, 1, 1, &mut bounds);
+        close(bounds[1], Bounds::new(0., 50.));
+        close(bounds[2], Bounds::new(0., 50.));
+
+        // Adding a pump (positive sign into J2, 0..30 m³/s) allows up to 30 m³/s reverse flow.
+        incidence[2].push((1, 1.));
+        let mut bounds = vec![
+            Bounds::new(0., 50.),     // turbine 0
+            Bounds::new(0., 30.),     // pump 1
+            Bounds::new(-200., 200.), // tunnel 0
+            Bounds::new(-200., 200.), // tunnel 1
+        ];
+        tighten_junction_flows(&incidence, &tunnel_incidence, 1..3, 2, 1, &mut bounds);
+        close(bounds[2], Bounds::new(-30., 50.));
+        close(bounds[3], Bounds::new(-30., 50.));
     }
 }

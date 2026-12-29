@@ -60,32 +60,119 @@ pub(super) fn outfall_tables(
 }
 
 /// Tables below and above an increasing function `f` of the water level, which
-/// bends most just above `sill`. Between neighbouring levels of a fine sample
-/// `a < b` it lies in `[f(a), f(b)]`. The largest distance of such an interval
-/// from the table's chord separates both tables from the chords.
+/// bends most just above `sill`. Each segment's chord deviation is bounded by
+/// best-first halving, and the segment with the largest deviation is split
+/// until the error is small or the knot cap is reached.
 pub(super) fn bracket(f: impl Fn(f64) -> f64, sill: f64, range: Bounds) -> [TableCurve; 2] {
-    const KNOTS: usize = 24;
-    const SAMPLES: usize = 256;
+    const MAX_SEGMENTS: usize = 24;
+    const TARGET_SHARE: f64 = 1e-4;
+    const CHORD_HALVINGS: usize = 64;
     let base = sill.clamp(range.min, range.max);
-    let level = |i: usize| base + (range.max - base) * (i as f64 / KNOTS as f64).powi(2);
-    let mut levels: Vec<f64> = (0..=KNOTS).map(level).collect();
-    levels.insert(0, range.min);
-    levels.dedup();
-    let mut distance = 0_f64;
-    for pair in levels.windows(2) {
-        let (low, high) = (f(pair[0]), f(pair[1]));
-        let chord = |i: usize| low + (high - low) * i as f64 / SAMPLES as f64;
-        let mut before = low;
-        for i in 1..=SAMPLES {
-            let share = i as f64 / SAMPLES as f64;
-            let after = f(pair[0] + share * (pair[1] - pair[0]));
-            distance = distance.max(after - chord(i - 1)).max(chord(i) - before);
-            before = after;
+    let mut initial = vec![range.min, base, range.max];
+    initial.dedup();
+    let span = f(range.max) - f(range.min);
+    if initial.len() < 2 || span <= LINEAR {
+        if initial.len() < 2 {
+            initial.push(range.min + 1.);
+        }
+        let values: Vec<f64> = initial.iter().map(|&h| f(h)).collect();
+        let shift = span.max(0.);
+        return [-shift, shift].map(|s| {
+            TableCurve::new(initial.clone(), values.iter().map(|&y| y + s).collect())
+                .expect("levels increase")
+        });
+    }
+    let chord_error = |x0: f64, f0: f64, x1: f64, f1: f64| -> f64 {
+        let width = x1 - x0;
+        if width <= 0. {
+            return 0.;
+        }
+        let slope = (f1 - f0) / width;
+        let chord = |x: f64| f0 + slope * (x - x0);
+        crate::numerics::interval_upper_bound(
+            Bounds::new(x0, x1),
+            LINEAR * span,
+            LINEAR * width,
+            CHORD_HALVINGS,
+            &f,
+            |a, fa, b, fb| (fb - chord(a)).max(chord(b) - fa),
+            |x, fx| (fx - chord(x)).abs(),
+        )
+    };
+    #[derive(Clone, Copy)]
+    struct Segment {
+        error: f64,
+        x0: f64,
+        f0: f64,
+        x1: f64,
+        f1: f64,
+    }
+    impl Ord for Segment {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.error.total_cmp(&other.error)
         }
     }
+    impl PartialOrd for Segment {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl PartialEq for Segment {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other).is_eq()
+        }
+    }
+    impl Eq for Segment {}
+
+    let mut segments = std::collections::BinaryHeap::new();
+    for pair in initial.windows(2) {
+        let (x0, x1) = (pair[0], pair[1]);
+        let (f0, f1) = (f(x0), f(x1));
+        segments.push(Segment {
+            error: chord_error(x0, f0, x1, f1),
+            x0,
+            f0,
+            x1,
+            f1,
+        });
+    }
+    let target = TARGET_SHARE * span;
+    while segments.len() < MAX_SEGMENTS {
+        let Some(&top) = segments.peek() else {
+            break;
+        };
+        if top.error <= target || top.x1 - top.x0 <= LINEAR * (range.max - range.min) {
+            break;
+        }
+        let seg = segments.pop().unwrap();
+        let mid = 0.5 * (seg.x0 + seg.x1);
+        let fm = f(mid);
+        for (x0, f0, x1, f1) in [(seg.x0, seg.f0, mid, fm), (mid, fm, seg.x1, seg.f1)] {
+            segments.push(Segment {
+                error: chord_error(x0, f0, x1, f1),
+                x0,
+                f0,
+                x1,
+                f1,
+            });
+        }
+    }
+    let distance = segments.peek().map_or(0., |s| s.error);
+    let mut ordered: Vec<Segment> = segments.into_vec();
+    ordered.sort_unstable_by(|a, b| a.x0.total_cmp(&b.x0));
+    let mut levels = Vec::with_capacity(ordered.len() + 1);
+    let mut values = Vec::with_capacity(ordered.len() + 1);
+    for seg in &ordered {
+        levels.push(seg.x0);
+        values.push(seg.f0);
+    }
+    if let Some(last) = ordered.last() {
+        levels.push(last.x1);
+        values.push(last.f1);
+    }
     [-distance, distance].map(|shift| {
-        let values = levels.iter().map(|&h| f(h) + shift).collect();
-        TableCurve::new(levels.clone(), values).expect("levels increase")
+        let shifted = values.iter().map(|&y| y + shift).collect();
+        TableCurve::new(levels.clone(), shifted).expect("levels increase")
     })
 }
 
@@ -475,6 +562,13 @@ mod tests {
                 assert!(high - low <= 0.02 * most + 1e-9, "{low} {high} {most}");
             }
         }
+        // Degenerate zero-width and constant-function ranges must not panic.
+        let [low, high] = bracket(|h| h * h, 100., Bounds::new(100., 100.));
+        assert_eq!(low.extended_value(100.), 10_000.);
+        assert_eq!(high.extended_value(100.), 10_000.);
+        let [low, high] = bracket(|_| 5., 100., Bounds::new(98., 106.));
+        assert_eq!(low.extended_value(102.), 5.);
+        assert_eq!(high.extended_value(102.), 5.);
     }
     use crate::{DischargeInterpolation, Extrapolation, TurbineOptions};
 

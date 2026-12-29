@@ -225,10 +225,40 @@ with three rounds and an allowance of 45 s (income is the mean across rounds):
 
 Only the income of the 2024 case changed by more than the spread between rounds.
 
+Five exact tightenings narrowed reservoir level and tunnel flow ranges in the
+linear relaxation: four without adding linear program rows (propagating
+junction water-balance bounds onto incident tunnels, using head-reachable
+tunnel branch ranges in the energy envelopes, bounding total storage over
+directly tunnel-connected lakes so internal tunnels cancel when narrowing
+level ranges from row prices, and solving the passive-tunnel step bound by
+bisection and best-first halving instead of coarse uniform volume slices),
+plus running at most one extra rough cut round before narrowing when time
+allows (within a fifth of the remaining allowance). On Tokke–Vinje March 2024,
+this shrank Våmarvatn's reachable level range from 677.0–687.8 m down to
+677.0–682.1 m (plan-fixed) and 677.0–682.9 m (case-wide). Paired
+`objective_bound` runs on identical saved schedules:
+
+| Case | Allowance (s) | Scope | Upper bound before → after | Gap before → after |
+| --- | ---: | --- | ---: | ---: |
+| Tokke–Vinje, 15 March 2024, 7 days | 15 | Case | 1,761,598 → 1,753,406 | 9.68% → 9.17% |
+| Tokke–Vinje, 15 March 2024, 7 days | 45 | Case | 1,761,424 → 1,744,428 | 9.67% → 8.61% |
+| Tokke–Vinje, 15 March 2024, 7 days | 45 | Plan | 1,684,589 → 1,660,466 | 4.88% → 3.38% |
+| Tokke–Vinje, 15 April 2020, 7 days | 45 | Case | 98,176 → 97,729 | 17.37% → 16.84% |
+| Tokke–Vinje, 15 April 2020, 7 days | 45 | Plan | 86,534 → 84,765 | 3.46% → 1.34% |
+| Tokke–Vinje, 1 September 2024, 14 days | 45 | Case | 12,753,852 → 12,737,678 | 0.64% → 0.51% |
+| `small-forebay`, 7 days | 15 | Case | 457,172 → 457,165 | 4.96% → 4.96% |
+| `small-forebay`, 14 days | 15 | Case | 793,926 → 793,922 | 5.58% → 5.58% |
+
+On two alternating cold `schedule` runs of fourteen-day Tokke–Vinje (1
+September 2024, 45 s allowance; actual return time 45.0 s in all runs),
+first-schedule time was unchanged within spread (19.41–20.24 s → 19.58–20.73 s)
+and verified income rose from 12,683,576 to 12,687,059.
+
 ## What did not help
 
 | Idea | Result |
 | --- | --- |
+| Run three rough cut rounds before volume narrowing (up to a third of remaining time) | Lowered the 45 s March 2024 bound by another 0.1–0.2%, but starved the main cut loop on a 15 s allowance (gap jumped from 9.68% to 15.70%); capping at two rounds within a fifth of the allowance kept gains at both 15 s and 45 s |
 | Reach the limits first, then raise income | First schedule after 4 instead of 24 seconds over fourteen days, with 12 to 17% less income. Two of three plans did not recover |
 | Accept 1% instead of 0.1% error in the first solve | At most 3 seconds earlier, up to 0.05% less income |
 | Keep the active limits of the previous step | No consistent difference |

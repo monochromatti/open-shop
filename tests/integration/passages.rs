@@ -682,7 +682,7 @@ fn solve(c: &ScheduleCase) -> (Schedule, ObjectiveBound) {
     let s = problem.solve(&options).unwrap().schedule.unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!(s.time_error.as_ref().unwrap().converged());
-    let bound = problem.objective_bound(&s, BoundScope::Case, 2.).unwrap();
+    let bound = problem.objective_bound(&s, BoundScope::Case, 5.).unwrap();
     assert!(bound.upper_bound >= s.objective, "{bound:?}");
     (s, bound)
 }

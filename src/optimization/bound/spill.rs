@@ -34,8 +34,8 @@ use crate::hydraulics::passage::PreparedPassage;
 use crate::{Bounds, PreparedProblem, StorageCurve, TableCurve, river::HeadRule};
 use oximo::prelude::*;
 
-/// Pieces between two knots of the rating on a parabolic level curve.
-const PIECES: usize = 8;
+/// Maximum pieces between two knots of the rating on a parabolic level curve.
+const MAX_PIECES: usize = 64;
 
 /// A table below the least discharge of an outfall at the levels in `range`,
 /// or none if its gate can shut.
@@ -90,11 +90,21 @@ fn forced_release(rating: &TableCurve, level: &StorageCurve, range: Bounds) -> V
     // curvature `c` a chord of length `d` misses it by `R′ |c| d² / 4`.
     let mut excess = 0_f64;
     if let StorageCurve::Polynomial { curvature, .. } = level {
+        let rate = steepest(rating).max(0.) * curvature.abs() / 4.;
+        let target = crate::numerics::accuracy::PHYSICAL * release(range.max).max(1.);
         let mut fine = Vec::new();
         for pair in knots.windows(2) {
-            let d = (pair[1] - pair[0]) / PIECES as f64;
-            fine.extend((0..PIECES).map(|k| pair[0] + k as f64 * d));
-            excess = excess.max(steepest(rating) * curvature.abs() * d * d / 4.);
+            let width = pair[1] - pair[0];
+            let pieces = if rate > 0. && width > 0. {
+                (width * (rate / target).sqrt())
+                    .ceil()
+                    .clamp(1., MAX_PIECES as f64) as usize
+            } else {
+                1
+            };
+            let d = width / pieces as f64;
+            fine.extend((0..pieces).map(|k| pair[0] + k as f64 * d));
+            excess = excess.max(rate * d * d);
         }
         fine.push(range.max);
         knots = fine;
