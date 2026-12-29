@@ -607,11 +607,6 @@ pub(crate) struct StorageDomains {
     pub mean_level: Vec<Vec<Bounds>>,
 }
 
-/// Relative accuracy of a lake's end-of-step volume bound.
-const VOLUME_ACCURACY: f64 = 1e-4;
-/// Maximum interval halvings when bounding a lake's end-of-step volume.
-const VOLUME_HALVINGS: usize = 24;
-
 /// The tunnels at one lake over one step.
 struct TunnelInflow<'a> {
     problem: &'a PreparedProblem<'a>,
@@ -683,6 +678,7 @@ impl TunnelInflow<'_> {
     /// Best-first halving over `[u_min, u_max]` tightens that lower bound to
     /// tolerance without fixed uniform slicing.
     fn limit(&self, start: Bounds, rest: Bounds, least: bool) -> f64 {
+        use crate::numerics::accuracy::SHARE;
         let side = if least { 1. } else { -1. };
         let low = |b: Bounds| if least { b.min } else { -b.max };
         let high = |b: Bounds| if least { b.max } else { -b.min };
@@ -691,15 +687,16 @@ impl TunnelInflow<'_> {
         let (u_min, u_max) = (low(start), high(start));
         let tunnel_span = seconds * (high(any) - low(any));
         let span = (u_max - u_min).max(tunnel_span).max(1.);
-        let tol = VOLUME_ACCURACY * span;
+        let tol = SHARE * SHARE * span;
         if tunnel_span <= tol {
             return side * (u_min + seconds * (low(rest) + low(any)));
         }
+        let max_splits = f64::MANTISSA_DIGITS as usize;
         let bracket = |a: f64, b: f64| -> (f64, f64) {
             let base = a + seconds * low(rest);
             let mut lo = base + seconds * low(any);
             let mut hi = base + seconds * high(any);
-            for _ in 0..52 {
+            for _ in 0..max_splits {
                 if hi - lo <= tol {
                     break;
                 }
@@ -718,7 +715,7 @@ impl TunnelInflow<'_> {
             Bounds::new(u_min, u_max),
             tol,
             tol,
-            VOLUME_HALVINGS,
+            max_splits,
             |_| (),
             |a, (), b, ()| -bracket(a, b).0,
             |x, ()| -bracket(x, x).1,
