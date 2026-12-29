@@ -66,11 +66,15 @@ pub(super) fn outfall_tables(
 pub(super) fn bracket(f: impl Fn(f64) -> f64, sill: f64, range: Bounds) -> [TableCurve; 2] {
     const MAX_SEGMENTS: usize = 24;
     const TARGET_SHARE: f64 = 1e-4;
+    const CHORD_HALVINGS: usize = 64;
     let base = sill.clamp(range.min, range.max);
     let mut initial = vec![range.min, base, range.max];
     initial.dedup();
     let span = f(range.max) - f(range.min);
     if initial.len() < 2 || span <= LINEAR {
+        if initial.len() < 2 {
+            initial.push(range.min + 1.);
+        }
         let values: Vec<f64> = initial.iter().map(|&h| f(h)).collect();
         let shift = span.max(0.);
         return [-shift, shift].map(|s| {
@@ -89,7 +93,7 @@ pub(super) fn bracket(f: impl Fn(f64) -> f64, sill: f64, range: Bounds) -> [Tabl
             Bounds::new(x0, x1),
             LINEAR * span,
             LINEAR * width,
-            64,
+            CHORD_HALVINGS,
             &f,
             |a, fa, b, fb| (fb - chord(a)).max(chord(b) - fa),
             |x, fx| (fx - chord(x)).abs(),
@@ -558,6 +562,13 @@ mod tests {
                 assert!(high - low <= 0.02 * most + 1e-9, "{low} {high} {most}");
             }
         }
+        // Degenerate zero-width and constant-function ranges must not panic.
+        let [low, high] = bracket(|h| h * h, 100., Bounds::new(100., 100.));
+        assert_eq!(low.extended_value(100.), 10_000.);
+        assert_eq!(high.extended_value(100.), 10_000.);
+        let [low, high] = bracket(|_| 5., 100., Bounds::new(98., 106.));
+        assert_eq!(low.extended_value(102.), 5.);
+        assert_eq!(high.extended_value(102.), 5.);
     }
     use crate::{DischargeInterpolation, Extrapolation, TurbineOptions};
 

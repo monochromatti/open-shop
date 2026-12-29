@@ -225,18 +225,18 @@ with three rounds and an allowance of 45 s (income is the mean across rounds):
 
 Only the income of the 2024 case changed by more than the spread between rounds.
 
-Five exact tightenings in the linear relaxation narrowed reservoir level and
-tunnel flow ranges without adding linear program rows: propagating junction
-water-balance bounds onto incident tunnels, using head-reachable tunnel branch
-ranges in the energy envelopes, bounding total storage over tunnel-connected
-lakes so internal tunnels cancel during reduced-cost volume narrowing, solving
-the passive-tunnel step bound by bisection and best-first halving instead of
-coarse uniform volume slices, and running at
-most one extra rough cut round before volume narrowing when time allows (within
-a fifth of the remaining allowance). On Tokke–Vinje March 2024, this shrank
-Våmarvatn's reachable level range from 677.0–687.8 m down to 677.0–682.1 m
-(plan-fixed) and 677.0–682.9 m (case-wide). Paired `objective_bound` runs on
-identical saved schedules:
+Five exact tightenings narrowed reservoir level and tunnel flow ranges in the
+linear relaxation: four without adding linear program rows (propagating
+junction water-balance bounds onto incident tunnels, using head-reachable
+tunnel branch ranges in the energy envelopes, bounding total storage over
+directly tunnel-connected lakes so internal tunnels cancel when narrowing
+level ranges from row prices, and solving the passive-tunnel step bound by
+bisection and best-first halving instead of coarse uniform volume slices),
+plus running at most one extra rough cut round before narrowing when time
+allows (within a fifth of the remaining allowance). On Tokke–Vinje March 2024,
+this shrank Våmarvatn's reachable level range from 677.0–687.8 m down to
+677.0–682.1 m (plan-fixed) and 677.0–682.9 m (case-wide). Paired
+`objective_bound` runs on identical saved schedules:
 
 | Case | Allowance (s) | Scope | Upper bound before → after | Gap before → after |
 | --- | ---: | --- | ---: | ---: |
@@ -250,9 +250,9 @@ identical saved schedules:
 | `small-forebay`, 14 days | 15 | Case | 793,926 → 793,922 | 5.58% → 5.58% |
 
 On two alternating cold `schedule` runs of fourteen-day Tokke–Vinje (1
-September 2024, 45 s), first-schedule time was unchanged within spread
-(19.41–20.24 s → 19.58–20.73 s) and verified income rose from 12,683,576 to
-12,687,059.
+September 2024, 45 s allowance; actual return time 45.0 s in all runs),
+first-schedule time was unchanged within spread (19.41–20.24 s → 19.58–20.73 s)
+and verified income rose from 12,683,576 to 12,687,059.
 
 ## What did not help
 

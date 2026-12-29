@@ -224,29 +224,9 @@ impl Master<'_> {
             })
             .collect();
 
-        // Connected components of reservoirs linked by tunnels (directly or via junctions):
-        // summing their balances cancels internal tunnel flows whose reduced cost is zero.
-        let nodes = nr + topology.junctions.len() + system.boundaries.len();
-        let mut parent: Vec<usize> = (0..nodes).collect();
-        let find = |parent: &mut [usize], mut x: usize| {
-            while parent[x] != x {
-                parent[x] = parent[parent[x]];
-                x = parent[x];
-            }
-            x
-        };
-        for &(a, b) in &topology.tunnel_nodes {
-            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-            if ra != rb {
-                parent[rb] = ra;
-            }
-        }
-        let mut groups: std::collections::BTreeMap<usize, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for r in 0..nr {
-            groups.entry(find(&mut parent, r)).or_default().push(r);
-        }
-        for members in groups.into_values().filter(|g| g.len() > 1) {
+        // Groups of reservoirs directly linked by tunnels: summing their water
+        // balances cancels internal tunnel flows whose reduced cost is zero.
+        for members in direct_tunnel_groups(&topology.tunnel_nodes, nr) {
             let total = group_bounds(&members);
             for t in 1..=nt {
                 let sum_min: f64 = members.iter().map(|&r| rows[r][t].min).sum();
@@ -261,6 +241,32 @@ impl Master<'_> {
         }
         rows
     }
+}
+
+/// Connected components of reservoirs of size >= 2 linked directly by tunnels.
+fn direct_tunnel_groups(tunnel_nodes: &[(usize, usize)], reservoirs: usize) -> Vec<Vec<usize>> {
+    let mut parent: Vec<usize> = (0..reservoirs).collect();
+    let find = |parent: &mut [usize], mut x: usize| {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+    for &(a, b) in tunnel_nodes {
+        if a < reservoirs && b < reservoirs {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for r in 0..reservoirs {
+        groups.entry(find(&mut parent, r)).or_default().push(r);
+    }
+    groups.into_values().filter(|g| g.len() > 1).collect()
 }
 
 #[cfg(test)]
@@ -317,5 +323,13 @@ mod tests {
         assert_eq!(largest(&out, &columns, 3.), 8.);
         assert_eq!(largest(&out, &columns, 9.), 12.);
         assert_eq!(largest(&out, &columns, 1e9), 110.);
+    }
+
+    #[test]
+    fn direct_tunnel_groups_merges_only_directly_linked_reservoirs() {
+        // Reservoirs 0, 1, 2, 3; junction 4; boundary (Sea) 5.
+        // 0--1 directly linked; 2 and 3 both spill to Sea (5) and connect via junction 4.
+        let tunnels = vec![(0, 1), (2, 5), (3, 5), (2, 4), (3, 4)];
+        assert_eq!(direct_tunnel_groups(&tunnels, 4), vec![vec![0, 1]]);
     }
 }

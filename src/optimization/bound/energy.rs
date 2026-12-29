@@ -580,7 +580,8 @@ impl<'a, 'm> Account<'a, 'm> {
                 lo = lo.min(0.);
                 hi = hi.max(0.);
             }
-            Bounds::new(lo.max(rated.min), hi.min(rated.max))
+            let (lo, hi) = (lo.max(rated.min), hi.min(rated.max));
+            if lo <= hi { Bounds::new(lo, hi) } else { rated }
         };
         let (x, loss) = (entering * s, lost * s);
         let most = flow.min.abs().max(flow.max.abs());
@@ -608,7 +609,6 @@ impl<'a, 'm> Account<'a, 'm> {
         step.leaving[b] = step.leaving[b] - x + loss;
 
         // R|q|³ is convex: no loss exceeds its chord at the largest R.
-        let positions = &problem.data.operating.tunnels[e][step.j].positions;
         let open = positions.iter().filter(|p| p.open);
         let largest = open.map(|p| p.resistance_max).fold(0., f64::max);
         // Near its sill a passage has no largest R, but the ends limit the loss.

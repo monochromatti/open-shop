@@ -178,5 +178,27 @@ mod tests {
             |_x, fx| fx,
         );
         assert!((1. ..=1. + 1e-8).contains(&endpoint));
+
+        // Zero-width range and zero-halving cap both return valid upper bounds.
+        let point = interval_upper_bound(
+            crate::Bounds::new(0.5, 0.5),
+            1e-9,
+            1e-9,
+            64,
+            |x| -x * x,
+            |_a, fa, _b, fb| fa.max(fb),
+            |_x, fx| fx,
+        );
+        assert_eq!(point, -0.25);
+        let unsplit = interval_upper_bound(
+            crate::Bounds::new(0., 1.),
+            1e-9,
+            1e-9,
+            0,
+            |x| x.powf(0.25),
+            |a, _fa, _b, fb| fb - a,
+            |x, fx| fx - x,
+        );
+        assert!(unsplit >= exact);
     }
 }

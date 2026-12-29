@@ -1421,13 +1421,14 @@ impl PreparedPassage {
         let shift = if convex || rise <= 0. {
             0.
         } else {
+            const OUTLET_HALVINGS: usize = 128;
             let chord = |h: f64| low + slope * (h - receiving.min);
             let tol = (LINEAR * rise).max(ROUNDING * high.abs().max(1.));
             crate::numerics::interval_upper_bound(
                 receiving,
                 tol,
                 LINEAR * width,
-                128,
+                OUTLET_HALVINGS,
                 level,
                 |a, _fa, _b, fb| fb - chord(a),
                 |x, fx| fx - chord(x),
@@ -1908,5 +1909,31 @@ impl PreparedProblem<'_> {
         let flow = passage.flow_range(gate.range, source, target);
         let within = |q: f64| q.clamp(capacity.min, capacity.max);
         Bounds::new(within(flow.min), within(flow.max))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_above_outlet_encloses_a_level_dependent_outlet() {
+        let section = Section::rectangle(3., 2.).unwrap();
+        let passage = PreparedPassage::outfall(&Passage::new(vec![
+            Element::reach(100., section.clone(), 40., 45.),
+            Element::gate(100.2, section),
+        ]));
+        let receiving = Bounds::new(100.5, 105.5);
+        let flow = 12.;
+        let [a, slope] = passage.line_above_outlet(flow, receiving);
+        for i in 0..=500 {
+            let h = receiving.min + (receiving.max - receiving.min) * f64::from(i) / 500.;
+            let actual = passage.outlet_level(flow, h);
+            let upper = a + slope * (h - receiving.min);
+            assert!(
+                upper + 1e-9 >= actual,
+                "line {upper} below outlet level {actual} at h={h}"
+            );
+        }
     }
 }

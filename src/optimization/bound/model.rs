@@ -198,10 +198,17 @@ impl PreparedProblem<'_> {
                 .map_err(|error| Error::Solver(error.to_string()))?;
             Ok(objective_upper_bound(result.best_bound, income_unit))
         };
+        let narrowed_floor = |bound: Option<f64>| {
+            if known.is_some() {
+                bound.map(|b| feasible.map_or(b, |v| b.max(v)))
+            } else {
+                bound
+            }
+        };
         if !closed(upper_bound) && !remaining().is_zero() {
-            // The narrowed volumes only preserve schedules earning at least
-            // `feasible`, so a lower bound here proves no schedule beats it.
-            let linear_scip = solve()?.map(|b| feasible.map_or(b, |v| b.max(v)));
+            // Narrowed volumes only preserve schedules earning at least
+            // `feasible`, so a lower bound there proves no schedule beats it.
+            let linear_scip = narrowed_floor(solve()?);
             upper_bound = smallest(upper_bound, linear_scip);
             if !closed(upper_bound) && remaining().as_secs_f64() > 0.01 {
                 let pressure = network.constrain_envelopes(self, &model, &heads)?;
@@ -209,7 +216,7 @@ impl PreparedProblem<'_> {
                     network.constrain(self, &model, &pressure, &target_levels, &gates)?;
                 objective!(model, Max, (value - gate_cost) / income_unit);
                 if remaining().as_secs_f64() > 0.01 {
-                    coupled_upper_bound = solve()?.map(|b| feasible.map_or(b, |v| b.max(v)));
+                    coupled_upper_bound = narrowed_floor(solve()?);
                     upper_bound = smallest(upper_bound, coupled_upper_bound);
                 }
             }
@@ -260,11 +267,14 @@ impl Cuts<'_> {
     /// from its best end, and the income that a schedule better than the
     /// verified one can lose, in units of the objective.
     fn priced(&self, deadline: Deadline) -> Option<(f64, Vec<Priced>, f64)> {
+        const PRICED_CUT_ROUNDS: usize = 2;
+        const PRICED_CUT_TIME_SHARE: f64 = 0.2;
         let value = self.feasible?;
-        let cut_limit = deadline.within(Instant::now(), deadline.remaining() / 5.);
+        let cut_limit =
+            deadline.within(Instant::now(), deadline.remaining() * PRICED_CUT_TIME_SHARE);
         let mut best: Option<(f64, Vec<Priced>)> = None;
         let mut accuracy = SHARE * SHARE;
-        for round in 0..2 {
+        for round in 0..PRICED_CUT_ROUNDS {
             let limit = if round == 0 { deadline } else { cut_limit };
             let Some(program) = Program::new(self.model, self.implied_upper, accuracy) else {
                 break;
@@ -281,7 +291,7 @@ impl Cuts<'_> {
             if best.as_ref().is_none_or(|(b, _)| upper < *b) {
                 best = Some((upper, columns));
             }
-            if round == 1 || cut_limit.check().is_err() {
+            if round + 1 == PRICED_CUT_ROUNDS || cut_limit.check().is_err() {
                 break;
             }
             let allowed = budget(self.gap.max(SHARE * SHARE), value);
