@@ -47,6 +47,16 @@ pub(crate) fn solve_similar(
     problem: &Problem,
     settings: Settings,
 ) -> Result<Solution, Error> {
+    solve_similar_from(previous, problem, settings, None)
+}
+
+/// Like [`solve_similar`], optionally starting from a primal/dual `guess`.
+pub(crate) fn solve_similar_from(
+    previous: &mut Option<Solver>,
+    problem: &Problem,
+    settings: Settings,
+    guess: Option<&Solution>,
+) -> Result<Solution, Error> {
     let reused = previous.take().and_then(|mut solver| {
         solver.set_settings(settings).ok()?;
         solver.update(problem).ok()?;
@@ -57,7 +67,10 @@ pub(crate) fn solve_similar(
         None => Solver::new(problem, settings).map_err(failure)?,
     };
     let solver = previous.insert(solver);
-    Ok(solver.solve().clone())
+    match guess {
+        Some(guess) => solver.solve_from(guess).cloned().map_err(failure),
+        None => Ok(solver.solve().clone()),
+    }
 }
 
 #[cfg(test)]
@@ -80,5 +93,31 @@ mod tests {
             assert!((solution.x[0] - x).abs() < 1e-7);
             assert!((solution.x[1] - a * x).abs() < 1e-7);
         }
+    }
+
+    #[test]
+    fn warm_starting_from_a_nearby_solution_reaches_the_same_optimum() {
+        let mut solver = None;
+        let first = Problem::new(CscMatrix::from_rows(&[[2., 0.], [0., 2.]]), vec![-2., -4.])
+            .inequalities(CscMatrix::from_rows(&[[1., 1.]]), vec![-10.], vec![2.5])
+            .bounds(vec![0., 0.], vec![10., 10.]);
+        let cold = solve_similar_from(&mut solver, &first, settings(), None).unwrap();
+        assert_eq!(cold.status, Status::Solved);
+
+        // Add a second inequality and warm-start by padding the dual vectors.
+        let second = Problem::new(CscMatrix::from_rows(&[[2., 0.], [0., 2.]]), vec![-2., -4.])
+            .inequalities(
+                CscMatrix::from_rows(&[[1., 1.], [1., 0.]]),
+                vec![-10., -10.],
+                vec![2.5, 1.0],
+            )
+            .bounds(vec![0., 0.], vec![10., 10.]);
+        let mut guess = cold;
+        guess.z_lower.push(0.);
+        guess.z_upper.push(0.);
+        let warm = solve_similar_from(&mut solver, &second, settings(), Some(&guess)).unwrap();
+        assert_eq!(warm.status, Status::Solved);
+        assert!((warm.x[0] - 0.75).abs() < 1e-6);
+        assert!((warm.x[1] - 1.75).abs() < 1e-6);
     }
 }

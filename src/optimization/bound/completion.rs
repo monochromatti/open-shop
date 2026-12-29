@@ -120,6 +120,32 @@ impl Completion {
         }
     }
 
+    /// Fast first-plan candidate when rounding `point` succeeds with no
+    /// propagation conflicts, avoiding the completion linear program before
+    /// the first dispatch. Returns `None` on the first conflict.
+    pub fn quick_candidate(
+        program: &Program,
+        point: &[f64],
+        columns: &CommandColumns,
+    ) -> Option<Candidate> {
+        let states: Vec<_> = columns.alternatives().collect();
+        let x = |v: VarId| point[v.index()];
+        let mut nearest: Vec<_> = states.iter().map(|g| g.nearest(x)).collect();
+        nearest.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+        let wanted: Vec<_> = nearest.into_iter().flat_map(|(values, _)| values).collect();
+        let mut decisions = Decisions::new(program.clone());
+        while let Some((state, value)) = decisions.next(&wanted) {
+            if !decisions.decide(state, value) || decisions.has_conflicts() {
+                return None;
+            }
+        }
+        let mut rounded = point.to_vec();
+        for &(state, _) in &wanted {
+            rounded[state.index()] = decisions.value(state);
+        }
+        Some(columns.candidate(|v| rounded[v.index()]))
+    }
+
     pub fn candidate(&self, columns: &CommandColumns) -> Candidate {
         let mut candidate = columns.candidate(|v| self.plan[v.index()]);
         if let (Some(laws), Some(controls)) = (&self.laws, &mut candidate.controls) {

@@ -466,6 +466,7 @@ impl ElasticQp {
     ) -> Result<Solution, Error> {
         let (h_l, h_u) = (&reduced.h_l, &reduced.h_u);
         let (m_g, tolerance) = (h_l.len(), model.settings.eps_abs);
+        let mut prev: Option<(Vec<usize>, Solution)> = None;
 
         // Each pass adds the slacks or a row, so the loop ends.
         loop {
@@ -476,7 +477,41 @@ impl ElasticQp {
             // Only the trust radius differs from the previous solve.
             program.x_lower[..reduced.n_red].copy_from_slice(&reduced.s_l);
             program.x_upper[..reduced.n_red].copy_from_slice(&reduced.s_u);
-            let mut res = quadratic::solve_similar(solver, &program, model.settings)?;
+            let guess = prev.as_ref().map(|(old_rows, old_sol)| {
+                let n = program.c.len();
+                let m = self.ws_rows.len();
+                let mut x = vec![0.0; n];
+                let mut x_lower_z = vec![0.0; n];
+                let mut x_upper_z = vec![0.0; n];
+                let k = reduced.n_red.min(old_sol.x.len());
+                x[..k].copy_from_slice(&old_sol.x[..k]);
+                x_lower_z[..k].copy_from_slice(&old_sol.x_lower_z[..k]);
+                x_upper_z[..k].copy_from_slice(&old_sol.x_upper_z[..k]);
+                let mut z_lower = vec![0.0; m];
+                let mut z_upper = vec![0.0; m];
+                let mut i_old = 0usize;
+                for (i_new, &r_new) in self.ws_rows.iter().enumerate() {
+                    while i_old < old_rows.len() && old_rows[i_old] < r_new {
+                        i_old += 1;
+                    }
+                    if i_old < old_rows.len() && old_rows[i_old] == r_new {
+                        z_lower[i_new] = old_sol.z_lower[i_old];
+                        z_upper[i_new] = old_sol.z_upper[i_old];
+                    }
+                }
+                Solution {
+                    status: old_sol.status,
+                    x,
+                    y: old_sol.y.clone(),
+                    z_lower,
+                    z_upper,
+                    x_lower_z,
+                    x_upper_z,
+                    info: old_sol.info,
+                }
+            });
+            let mut res =
+                quadratic::solve_similar_from(solver, &program, model.settings, guess.as_ref())?;
 
             if res.status == Status::TimeLimit {
                 return Ok(res);
@@ -485,6 +520,7 @@ impl ElasticQp {
                 self.slack = true;
                 continue;
             }
+            let raw = (res.status == Status::Solved).then(|| res.clone());
             res.x.truncate(reduced.n_red);
             res.x_lower_z.truncate(reduced.n_red);
             res.x_upper_z.truncate(reduced.n_red);
@@ -496,12 +532,20 @@ impl ElasticQp {
                 }
                 let crossed =
                     |r: usize| self.g_s[r] < h_l[r] - tolerance || self.g_s[r] > h_u[r] + tolerance;
-                if (0..m_g).any(|r| !self.active[r] && crossed(r)) {
+                let n_crossed = (0..m_g).filter(|&r| !self.active[r] && crossed(r)).count();
+                if n_crossed > 0 {
                     // The next optimum may cross rows close to this one.
                     for (r, active) in self.active.iter_mut().enumerate() {
                         let distance = (self.g_s[r] - h_l[r]).min(h_u[r] - self.g_s[r]);
                         *active |= distance < self.margin;
                     }
+                    // Warm-start only when few rows were crossed; a large jump
+                    // causes PIQP's warm start to stall and fall back to cold start.
+                    prev = if n_crossed * 20 <= self.ws_rows.len() {
+                        raw.map(|r| (self.ws_rows.clone(), r))
+                    } else {
+                        None
+                    };
                     continue;
                 }
             }

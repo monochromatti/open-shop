@@ -165,6 +165,14 @@ impl Decisions {
         }
     }
 
+    pub fn has_conflicts(&self) -> bool {
+        self.learned > 0
+    }
+
+    pub fn value(&self, column: VarId) -> f64 {
+        self.program.lb[column.index()]
+    }
+
     /// No point of the program obeys the decisions in force. Learn from the
     /// row that shows it, or exclude just these decisions if there is none,
     /// and withdraw them all. False if the program has no plan at all.
