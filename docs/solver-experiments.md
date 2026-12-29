@@ -214,6 +214,17 @@ rounds):
 | `small-forebay-distributed`, 14 days (2 rounds) | 30 | 11.04–11.40 → 11.15–11.16 | 30.11–30.12 → 30.11–30.12 | 789,764 → 789,763 |
 | `distributed`, 14 days (2 rounds) | 15 | 2.70–2.71 → 2.62–2.65 | 15.16–15.18 → 15.15–15.16 | 1,013,093 → 1,012,980 |
 
+Upgrading `piqp` further to `50095ae` (pivot shifts, recovery from a standstill
+and a faster setup) gave the following alternating `schedule` runs on four cores,
+with three rounds and an allowance of 45 s (income is the mean across rounds):
+
+| Case | First schedule before → after (s) | Return time before → after (s) | Income before → after |
+| --- | ---: | ---: | ---: |
+| Tokke–Vinje, 2 September 2024, 14 days | 22.96–25.28 → 21.11–23.05 | 46.34–46.51 → 46.39–46.56 | 12,689,874 → 12,692,071 |
+| Tokke–Vinje, 3 October 2022, 14 days | 21.44–24.46 → 21.92–23.08 | 46.30–46.34 → 46.29–46.52 | 63,328,696 → 63,335,881 |
+
+Only the income of the 2024 case changed by more than the spread between rounds.
+
 ## What did not help
 
 | Idea | Result |
