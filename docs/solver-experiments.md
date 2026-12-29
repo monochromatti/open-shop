@@ -254,6 +254,93 @@ September 2024, 45 s allowance; actual return time 45.0 s in all runs),
 first-schedule time was unchanged within spread (19.41–20.24 s → 19.58–20.73 s)
 and verified income rose from 12,683,576 to 12,687,059.
 
+### Order of the equations at the operating instants
+
+The instants at a storage vertex share one head. Its level law used to be written
+by the first of them, and is now written after all instants. The problem is the
+same, but its variables and rows have another order. That made no consistent
+difference in time or income. Alternating both versions, old to new, over three
+rounds each:
+
+| Case | Limit (s) | First schedule (s) | Income |
+|---|---:|---:|---:|
+| Tokke–Vinje, 1 September 2024, 14 days | 45 | 20.20–22.77 → 20.59–22.81 | 12,681,067–12,684,408 → 12,683,275–12,688,331 |
+| Tokke–Vinje, 10 October 2022, 14 days | 45 | 24.77–26.02 → 24.84–27.43 | 47,805,142–47,807,751 → 47,794,366–47,794,367 |
+| Tokke–Vinje, 10 October 2022, 14 days, later | 45 | 28.45–33.60 → 28.80–31.21 | 47,786,589–47,788,173 → 47,784,242–47,788,277 |
+| Tokke–Vinje, 1 September 2024, 7 days | 30 | 8.91–10.91 → 8.04–9.84 | 5,775,100–5,775,193 → 5,775,194 |
+| Tokke–Vinje, 15 March 2024, 7 days | 30 | 12.08–12.50 → 12.16–13.11 | 1,600,481 → 1,600,614 |
+| `distributed`, 7 days | 20 | 3.22–3.63 → 3.27–3.92 | 493,708–493,839 → 493,840 |
+| `small-forebay-distributed`, 7 days | 20 | 2.01–2.81 → 1.92–2.63 | 451,809 → 451,809 |
+| `mixed-valley`, 7 days | 20 | 0.56–0.63 → 0.55–0.58 | 658,801 → 658,801 |
+
+Income in October depends on how many improvements finish in time. The machine was
+slower in the later rounds, and both versions then earned the same.
+
+The order can still decide whether a dispatch succeeds. The test
+`a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges` starts with
+two reservoirs exactly on level knots. With the laws of the vertices written before
+those of the instants, the solver stops there and finds no step, in all four
+orders of the variables tried. With the laws written after them it succeeds in all
+four. The laws therefore come last, but a start on a knot remains a weak spot of the
+solver.
+
+### Inflow values where two events meet
+
+Random cases with a power limit that binds where a reservoir crosses a level knot
+or a sill, at or near a change in the filling rate or a knot of another reservoir.
+Loss, gain and price are compared with replays after steps of 10⁻⁷ to 10⁻² m³/s.
+
+| Events | Values | One slope | Both, one confirming solve | Best over both sides |
+|---|---:|---:|---:|---:|
+| At the same time, 10 kinds | 1,174 | 655 wrong | 442 refused | all right |
+| 10⁻⁶ to 10⁻³ h apart | 360 | not measured | 35 wrong | 12 refused |
+
+Of the 348 values returned for events apart, 338 lie within what those steps give.
+The other ten follow the larger step to within a few per cent.
+Two things mattered. Confirming the relaxed direction by one more solve is not
+enough: the relaxation often lets a side fall for free, and the actual best
+direction has other sides. And a fixed time for calling events simultaneous fails,
+since it must match the slack within which a limit counts as binding.
+
+Most solves return no prices at all, with or without this, because their dispatch
+is not first-order optimal. The next section says why.
+
+Dispatching again with a little more or less water is no simple replacement. On
+the exact coincidences it matched 359 of 520 reference values with 0.001 m³/s of
+extra inflow and 47 of 200 with 0.1 m³/s.
+
+### Why most schedules have no prices
+
+Eighteen synthetic watercourses of 24 and 72 h, solved for 2 s. Seven closed the
+income gap early and went on to `refine_final`. Their residuals were at most 7·10⁻⁸
+and five had prices. Ten ran out of time without that step, and none had prices.
+One found no schedule. A longer limit does not help, since the search uses all of it.
+
+Three things stand in the way. The prototypes below are not in the code.
+
+1. **No time for the last refinement.** It only gets what the search leaves.
+   Reserving a fifth of the limit lowered residuals from about 10⁻² to between
+   10⁻¹² and 10⁻⁷ in four cases, with equal or slightly higher income.
+2. **It stops after a change of steps or checked instants.** The income solve
+   gains, the finer replay finds an exceeded limit, and the repair costs more than
+   the gain. The starting schedule is then returned, and income is never optimized
+   with the new limit included. Doing so raised 24 h of
+   `small-forebay-distributed` by 0.03%. In four 60 s runs of a Tokke–Vinje week
+   it raised income by 0.006 to 0.009% three times and changed nothing once.
+3. **The test is stricter than the prices need.** Prices at residuals up to 2·10⁻⁷
+   differed from those after more refinement by 10⁻⁸ of the largest price. At
+   10⁻² one was 40% off.
+
+With the first two, seven instead of five of the eighteen cases had prices after
+5 s, and twelve instead of seven would with a tolerance of 10⁻⁶. What remains:
+
+- `distributed`, `fixed` over 72 h, `small-forebay-distributed` and Tokke–Vinje
+  still end far from first-order optimal. On Tokke–Vinje the steps of dispatch
+  shrink to 10⁻⁴ of the ranges, for a reason not yet found.
+- A fixed share takes time from the search. `fixed` over 72 h lost 0.2% at a limit
+  of 2.5 s, though not at 8 s, and `small-forebay-distributed` over 72 h lost 0.4%
+  in one run of 5 s. Its income also varies by 0.2% between runs without this.
+
 ## What did not help
 
 | Idea | Result |

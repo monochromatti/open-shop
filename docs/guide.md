@@ -262,25 +262,32 @@ not rerun the commitment search or change the saved schedule.
 One sparse linear program estimates all shadow prices. At the onset of spill,
 adding water can earn nothing while losing water reduces future income.
 The single price can lie anywhere between those values. Use `directions`
-for two additional linear programs that distinguish removal from addition.
+to distinguish removal from addition. It solves a linear program for each,
+and a few more where their slopes differ.
 
 A feasible plan can still have profitable changes to its continuous controls.
 The stationarity residual measures first-order improvement in scaled
 dispatch coordinates. A nearly binding limit can hide profitable movement
 if its multiplier is large. The complementarity residual sums the absolute
 products of the multipliers and the original slacks, relative to the most
-that the largest machine earns in one interval. If either residual exceeds `options.tolerance`, `prices()`
-returns `None` and directional queries fail. Each directional solve also
-checks its own stationarity and complementary slackness.
+that the largest machine earns in one interval. If either residual exceeds
+`options.tolerance`, `prices()` returns `None`, and `directions` fails if the
+controls do have a profitable change. Each directional solve also checks its
+own stationarity and complementary slackness.
 
 At an interior discharge knot of a linearly interpolated turbine efficiency
 curve, the marginal output for decreasing flow can differ from that for
-increasing flow. The pricing program bounds both possibilities. This can
-overstate the stationarity residual. Before reporting a directional value,
-Straum checks that the flow changes use the correct slopes and still
-attain the predicted gain. If this check fails, `directions` returns an error.
-This treatment concerns exact discharge knots. Nearby points use their
-current segment, and other table coordinates retain their usual derivatives.
+increasing flow. The same holds where a reservoir crosses a knot of its level
+table, or the sill of an outlet, at the time of a step or a change in the
+filling rate of another reservoir. The two count as simultaneous when the net
+head differs so little between them that a limit binds at both.
+`directions` compares the slopes on both sides and reports the best actual
+change in each direction. A gain can then be worth more than a loss. No single
+price exists in that case, and `prices()` returns `None`.
+Discharge must lie exactly on its knot. Nearby points use their current
+segment, and other table coordinates retain their usual derivatives. Values are
+unreliable where a reservoir crosses a knot within about 10⁻⁶ hours of the end
+of the horizon or of a change in its own filling rate.
 
 An infeasible linearization or failed numerical solve returns an error.
 These checks apply to the entire dispatch. They cannot establish local

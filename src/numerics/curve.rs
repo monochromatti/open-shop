@@ -153,6 +153,11 @@ impl TableCurve {
         }
         Ok(self.mean_data(before, after).value)
     }
+    /// Slopes just below and just above `x`.
+    pub(crate) fn slopes_at(&self, x: f64) -> [f64; 2] {
+        let below = self.x.partition_point(|&v| v < x).saturating_sub(1);
+        [below.min(self.x.len() - 2), self.segment(x)].map(|i| self.slope(i))
+    }
     /// End-secant continuation is used only for nonlinear solver trial points.
     /// Physical bounds on the table domain are enforced by the reservoir model.
     pub(crate) fn mean_data(&self, a: f64, b: f64) -> Derivatives2 {

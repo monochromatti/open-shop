@@ -4,6 +4,7 @@ use crate::{
     deadline::Deadline,
     optimization::{dispatch::assemble, nlp::sqp::tangent::Tangent, start::StartingPoint},
 };
+use std::sync::OnceLock;
 
 /// Local shadow prices on a fixed hydraulic grid. At a kink the adjoint is
 /// one admissible price. Use `directions` to distinguish losses from gains.
@@ -12,6 +13,8 @@ pub struct InflowValues {
     complementarity_residual: f64,
     tolerance: f64,
     tangent: Tangent,
+    /// Whether no direction improves income, once it is known.
+    stationary: OnceLock<bool>,
     columns: Vec<Vec<usize>>,
     seconds: Vec<f64>,
     linear: Vec<f64>,
@@ -38,9 +41,13 @@ impl InflowValues {
             .then_some(&self.prices)
     }
     /// Marginal loss for water removed and gain for water added, in currency/m³.
-    /// Solves two directional linear programs on the same active constraints.
+    /// Solves a linear program on the active constraints for each direction, and a
+    /// few more where a loss and a gain have different slopes. The two can exist
+    /// where no single price does.
     pub fn directions(&self, reservoir: usize, interval: usize) -> Result<(f64, f64), Error> {
-        if self.prices().is_none() {
+        // Without a single price, the dispatch can still be a local optimum.
+        let stationary = || self.tangent.is_stationary().unwrap_or(false);
+        if self.prices().is_none() && !*self.stationary.get_or_init(stationary) {
             return Err(Error::Model("dispatch fails first-order checks".into()));
         }
         let &col = self
@@ -84,12 +91,15 @@ impl SchedulingProblem<'_> {
             return Err(Error::Input("schedule mesh does not match case".into()));
         }
         let start = StartingPoint::from_schedule(&p, schedule)?;
+        let points = p
+            .operating_points
+            .for_sensitivity(&p, schedule, options.tolerance)?;
         let mut columns = Vec::new();
         let mut dispatch = assemble(
             &p,
             &start.controls,
             Some(&start),
-            &p.operating_points.for_sensitivity(&p, schedule),
+            &points,
             deadline,
             Some(&mut columns),
         )?;
@@ -130,6 +140,7 @@ impl SchedulingProblem<'_> {
             complementarity_residual,
             tolerance: options.tolerance,
             tangent,
+            stationary: OnceLock::new(),
             columns,
             seconds,
             linear,
