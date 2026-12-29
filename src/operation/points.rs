@@ -26,6 +26,46 @@ struct LevelCrossing<'a> {
     speed: f64, // signed storage change on this segment in m³/h
 }
 
+/// What a schedule adds to the instants of the time steps. Replay judges a schedule
+/// at every one of them, so pricing has to hold its limits there as well, and to
+/// know how each kind moves with the water.
+enum StorageEvent<'a> {
+    /// A level passes a knot of its table or an outlet sill.
+    Crossing(LevelCrossing<'a>),
+    /// A reservoir stops filling or emptying within a hydraulic step. A limit can
+    /// bind at several such times in one step.
+    Extremum {
+        interval: usize,
+        fraction: f64,
+        reservoir: usize,
+    },
+}
+
+impl StorageEvent<'_> {
+    /// Interval, fraction of it and reservoir.
+    fn location(&self) -> (usize, f64, usize) {
+        match *self {
+            Self::Crossing(LevelCrossing {
+                interval,
+                fraction,
+                reservoir,
+                ..
+            })
+            | Self::Extremum {
+                interval,
+                fraction,
+                reservoir,
+            } => (interval, fraction, reservoir),
+        }
+    }
+}
+
+/// Interval of the operating mesh that holds a time, and the fraction of it.
+fn locate(p: &PreparedProblem<'_>, time: f64) -> (usize, f64) {
+    let t = p.mesh.cell_at(time);
+    (t, ((time - p.mesh.grid[t]) / p.mesh.dt[t]).clamp(0., 1.))
+}
+
 #[derive(Clone)]
 pub(crate) struct OperatingPoint {
     pub interval: usize,
@@ -434,10 +474,10 @@ impl OperatingPoints {
                             let alpha = (knot - a) / (b - a);
                             let f = segment[0].0 + width * alpha;
                             let time = grid.grid[t] + f * grid.dt[t];
-                            let k = p.mesh.cell_at(time);
+                            let (interval, fraction) = locate(p, time);
                             visit(LevelCrossing {
-                                interval: k,
-                                fraction: ((time - p.mesh.grid[k]) / p.mesh.dt[k]).clamp(0., 1.),
+                                interval,
+                                fraction,
                                 reservoir: r,
                                 volume: knot,
                                 segment,
@@ -451,9 +491,36 @@ impl OperatingPoints {
         }
     }
 
-    /// Pressure observations at the extrema of the reconstructed water path.
-    /// Moving an observation does not insert a hydraulic vertex or change
-    /// the transport grid.
+    /// Visit every instant that a schedule adds to those of the time steps.
+    fn storage_events(
+        &self,
+        p: &PreparedProblem<'_>,
+        schedule: &Schedule,
+        columns: &[f64],
+        paths: &[crate::river::StoragePath],
+        mut visit: impl FnMut(StorageEvent<'_>),
+    ) {
+        self.level_crossings(p, &schedule.storage, columns, |crossing| {
+            visit(StorageEvent::Crossing(crossing));
+        });
+        for (reservoir, path) in paths.iter().enumerate() {
+            let grid = &p.layout.node(reservoir).grid;
+            for time in path.turning_points() {
+                // The instants of the time steps include those at their ends.
+                if grid.binary_search_by(|t| t.total_cmp(&time)).is_err() {
+                    let (interval, fraction) = locate(p, time);
+                    visit(StorageEvent::Extremum {
+                        interval,
+                        fraction,
+                        reservoir,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The instants at which replay judges a schedule. They insert no hydraulic
+    /// vertex and do not change the transport grid.
     pub fn with_trajectory(
         &self,
         p: &PreparedProblem<'_>,
@@ -461,33 +528,11 @@ impl OperatingPoints {
         columns: &[f64],
         paths: &[crate::river::StoragePath],
     ) -> Option<Self> {
-        let crossings = self.with_level_crossings(p, &schedule.storage, columns);
-        let full = crossings.as_ref().unwrap_or(self);
-        full.with_storage_extrema(p, paths).or(crossings)
-    }
-
-    /// Pressure observations where a reservoir is fullest or emptiest within a
-    /// hydraulic step.
-    pub fn with_storage_extrema(
-        &self,
-        p: &PreparedProblem<'_>,
-        paths: &[crate::river::StoragePath],
-    ) -> Option<Self> {
         let mut events = vec![Vec::new(); p.mesh.dt.len()];
-        for (r, path) in paths.iter().enumerate() {
-            let grid = &p.layout.node(r).grid;
-            for (cell, w) in path.cells.iter().zip(grid.windows(2)) {
-                for time in [cell.minimum.0, cell.maximum.0] {
-                    if w[0] < time && time < w[1] {
-                        let t = p.mesh.cell_at(time);
-                        events[t].push((
-                            ((time - p.mesh.grid[t]) / p.mesh.dt[t]).clamp(0., 1.),
-                            p.layout.component(r),
-                        ));
-                    }
-                }
-            }
-        }
+        self.storage_events(p, schedule, columns, paths, |event| {
+            let (interval, fraction, reservoir) = event.location();
+            events[interval].push((fraction, p.layout.component(reservoir)));
+        });
         self.with_events(p, events)
     }
 

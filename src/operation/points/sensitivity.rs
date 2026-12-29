@@ -6,7 +6,7 @@
 //! reservoir fills can change there. At the time of the other event, which does
 //! not move, the level of the crossing reservoir has the slope of either side.
 
-use super::{LevelCrossing, OperatingPoint, OperatingPoints};
+use super::{LevelCrossing, OperatingPoint, OperatingPoints, StorageEvent};
 use crate::deadline::Deadline;
 use crate::{
     Bounds, Controls, Error, PreparedProblem, Schedule,
@@ -188,11 +188,8 @@ impl Observed<'_> {
 }
 
 impl OperatingPoints {
-    /// Add the level crossings of a schedule, with their motion in time, and the
-    /// instants within hydraulic steps at which a reservoir is fullest or
-    /// emptiest. The level does not change there, so the motion of these instants
-    /// has no first-order effect. The tolerance is that within which pricing
-    /// treats a limit as binding.
+    /// The instants at which replay judges a schedule, with their motion in time.
+    /// The tolerance is that within which pricing treats a limit as binding.
     pub fn for_sensitivity(
         &self,
         p: &PreparedProblem<'_>,
@@ -210,21 +207,31 @@ impl OperatingPoints {
         };
         let reservoirs = &p.case().system.reservoirs;
         let paths = Self::storage_paths(p, schedule, deadline)?;
-        let full = self.with_storage_extrema(p, &paths);
-        let mut fixed = full.as_ref().unwrap_or(self).points.clone();
+        let mut still = vec![Vec::new(); p.mesh.dt.len()];
         let mut crossings = Vec::new();
-        self.level_crossings(p, &schedule.storage, &observed.columns, |event| {
-            let (point, crossing) = observed.moving_point(&event, crossings.len());
-            // Replay still checks pressure at this time. A strict crossing needs
-            // admissible volumes on both sides of the knot. Roundoff at a full or
-            // empty reservoir cannot define a moving event.
-            let bounds = reservoirs[event.reservoir].storage;
-            if event.volume <= bounds.min || event.volume >= bounds.max {
-                fixed.push(Arc::new(point));
-            } else {
-                crossings.push((point, crossing, event.speed));
+        self.storage_events(p, schedule, &observed.columns, &paths, |event| {
+            let (interval, fraction, reservoir) = event.location();
+            let bounds = reservoirs[reservoir].storage;
+            match event {
+                // Replay still checks pressure at a crossing at the end of the
+                // storage range. A strict crossing needs admissible volumes on both
+                // sides of the knot. Roundoff at a full or empty reservoir cannot
+                // define a moving event.
+                StorageEvent::Crossing(event)
+                    if bounds.min < event.volume && event.volume < bounds.max =>
+                {
+                    let (point, crossing) = observed.moving_point(&event, crossings.len());
+                    crossings.push((point, crossing, event.speed));
+                }
+                // The level does not change at its extremum, so the motion of that
+                // instant has no first-order effect.
+                StorageEvent::Crossing(_) | StorageEvent::Extremum { .. } => {
+                    still[interval].push((fraction, p.layout.component(reservoir)));
+                }
             }
         });
+        let fixed = self.with_events(p, still);
+        let fixed = fixed.as_ref().unwrap_or(self).points.iter().cloned();
         let mut changes = crossings.len();
         let mut moving = Vec::new();
         for (mut point, mut crossing, speed) in crossings {
@@ -251,7 +258,7 @@ impl OperatingPoints {
             point.crossing = Some(Arc::new(crossing));
             moving.push(Arc::new(point));
         }
-        let mut points: Vec<_> = fixed.into_iter().chain(moving.iter().cloned()).collect();
+        let mut points: Vec<_> = fixed.chain(moving.iter().cloned()).collect();
         for crossing_point in moving {
             let crossing = crossing_point.crossing.as_ref().unwrap();
             let (r, knot) = (crossing.reservoir, crossing.volume);

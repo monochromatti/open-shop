@@ -1,11 +1,12 @@
 //! First-order sensitivity on the active constraints of a fixed dispatch.
 use super::*;
-use crate::{numerics::accuracy::PHYSICAL, optimization::nlp::dimensionless::Dimensionless};
+use crate::optimization::nlp::dimensionless::Dimensionless;
 use std::collections::BTreeMap;
 
 /// A column `x` whose loss and gain have different slopes, with a column `w` in
 /// place of `min(dx, 0)`. The inequality at `row` is `w ≤ 0`, and the next one
 /// is `w ≤ dx`. One of them is tight in every actual direction.
+#[derive(Clone)]
 struct OneSided {
     /// Column of `x`.
     column: usize,
@@ -14,6 +15,7 @@ struct OneSided {
     row: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct Tangent {
     /// Currency per unit of the scaled objective.
     income_unit: f64,
@@ -31,6 +33,12 @@ pub(crate) struct Tangent {
 /// those of the converged dispatch to six digits. Beyond, some were wrong by
 /// several per cent.
 const RESIDUAL: f64 = 100.;
+
+/// Distance from a limit within which it can bind. The dispatch stops short of a
+/// limit where the income at stake is within its tolerance. If the limits within
+/// that tolerance do not explain a dispatch, those within this distance may. One of
+/// them binds if its multiplier exceeds its slack.
+const NEAR: f64 = 1e-4;
 
 /// Sides that one search may compare before it gives up.
 const NODES: usize = 100;
@@ -69,12 +77,8 @@ impl Tangent {
                 .chain(&jac)
                 .chain(x)
                 .any(|v| !v.is_finite())
-            // Replay accepts limits exceeded by this much. They count as binding.
-            || s.violations(x, &values).0 > tol.max(PHYSICAL)
         {
-            return Err(Error::Model(
-                "infeasible or undefined dispatch linearization".into(),
-            ));
+            return Err(Error::Model("undefined dispatch linearization".into()));
         }
         let kinks = model.one_sided_slopes(x)?;
         let mut negative_parts = BTreeMap::new();
@@ -88,7 +92,7 @@ impl Tangent {
             .zip(s.g_l.iter().chain(&s.x_l).zip(s.g_u.iter().chain(&s.x_u)))
             .enumerate()
         {
-            let (l, u) = (v - lo <= tol, hi - v <= tol);
+            let (l, u) = (v - lo <= NEAR, hi - v <= NEAR);
             if !l && !u && lo != hi {
                 continue;
             }
@@ -176,7 +180,9 @@ impl Tangent {
         let relax = if change.is_none() { 1. } else { 0. };
         let rows = self.inequalities.iter().zip(&self.slack).enumerate();
         let inequalities: Vec<_> = rows
-            .filter(|(i, _)| !tight.contains(i))
+            .filter(|(i, ((_, _, lo, hi), _))| {
+                !tight.contains(i) && (lo.is_finite() || hi.is_finite())
+            })
             .map(|(_, ((id, row, lo, hi), &(below, above)))| {
                 let (lo, hi) = (lo - relax * below.max(0.), hi + relax * above.max(0.));
                 (*id, row.clone(), lo, hi)
@@ -238,24 +244,22 @@ impl Tangent {
             }
         }
         let stationarity: f64 = residual.iter().map(|x| x.abs()).sum();
-        // Income at stake in the slacks, with a violated limit counted or not.
-        let at_stake = |distance: fn(f64) -> f64| -> f64 {
-            let multipliers = &lambda[self.equalities.len()..];
-            let slack = self.slack.iter().zip(multipliers);
-            slack
-                .map(|(&(l, u), &z)| {
-                    if z < 0. {
-                        -z * distance(l)
-                    } else {
-                        z * distance(u)
-                    }
-                })
-                .sum()
-        };
-        let complementarity = at_stake(f64::abs);
+        // Income at stake in the slacks. A limit exceeded by what replay accepts
+        // leaves none.
+        let multipliers = &lambda[self.equalities.len()..];
+        let slack = self.slack.iter().zip(multipliers);
+        let complementarity: f64 = slack
+            .map(|(&(l, u), &z)| {
+                if z < 0. {
+                    -z * l.max(0.)
+                } else {
+                    z * u.max(0.)
+                }
+            })
+            .sum();
         let gain = match change {
             Some((col, sign)) => sign * lambda[self.fixed[col]],
-            None => stationarity + at_stake(|slack| slack.max(0.)),
+            None => stationarity + complementarity,
         };
         Ok(Some(Sensitivity {
             gain,
@@ -355,8 +359,22 @@ impl Tangent {
     /// A directional change has no limit, so even the least residual would let it
     /// improve income forever. An allowed one is therefore taken out of the
     /// gradient. The dispatch is then exactly stationary for these multipliers.
+    /// Only the limits that bind remain for the directions.
     pub(crate) fn adjoint(&mut self) -> Result<(Vec<f64>, f64, f64), Error> {
-        let s = self.solve(None, &[])?.ok_or_else(inconsistent)?;
+        let mut wider = self.clone();
+        self.release(None);
+        let mut s = self.solve(None, &[])?.ok_or_else(inconsistent)?;
+        // Where a loss and a gain have different slopes, events are simultaneous
+        // within the tolerance, and so are the limits there.
+        if s.stationarity > self.allowed_residual()
+            && self.one_sided.is_empty()
+            && let Ok(Some(near)) = wider.solve(None, &[])
+            && near.stationarity <= self.allowed_residual()
+            && near.complementarity <= self.tolerance
+        {
+            wider.release(Some(&near.lambda));
+            (*self, s) = (wider, near);
+        }
         if s.stationarity <= self.allowed_residual() {
             for (gradient, residual) in self.gradient.iter_mut().zip(&s.residual) {
                 *gradient -= residual;
@@ -370,6 +388,22 @@ impl Tangent {
             s.stationarity,
             s.complementarity,
         ))
+    }
+
+    /// Drop the limits whose slack exceeds the tolerance, and their multiplier if
+    /// the multipliers are known.
+    fn release(&mut self, lambda: Option<&[f64]>) {
+        let first = self.equalities.len();
+        let rows = self.inequalities.iter_mut().zip(&mut self.slack);
+        for (i, ((_, _, lo, hi), (below, above))) in rows.enumerate() {
+            let z = lambda.map_or(0., |lambda| lambda[first + i]);
+            if *below > self.tolerance.max(-z) {
+                (*lo, *below) = (f64::NEG_INFINITY, 0.);
+            }
+            if *above > self.tolerance.max(z) {
+                (*hi, *above) = (f64::INFINITY, 0.);
+            }
+        }
     }
 
     /// Whether no actual direction improves the objective.
@@ -456,4 +490,32 @@ fn a_small_residual_does_not_hide_a_difference_between_loss_and_gain() {
     assert!(residual > tangent.allowed_residual(), "{residual}");
     let [loss, gain] = [-1., 1.].map(|sign| tangent.directional(0, sign).unwrap());
     assert!((gain - loss - kink).abs() < 0.1 * kink, "{loss} {gain}");
+}
+
+#[test]
+fn a_limit_just_out_of_reach_binds_only_with_a_multiplier() {
+    // d₁ = d₀ earns 10⁻³ per unit, and d₂ earns nothing. The dispatch stopped
+    // 10⁻⁶ short of the largest value of each.
+    let mut tangent = Tangent {
+        income_unit: 1.,
+        tolerance: 1e-8,
+        gradient: vec![0., -1e-3, 0.],
+        equalities: vec![(0, vec![(0, 1.)], 0.)],
+        inequalities: vec![
+            (1, vec![(1, 1.), (0, -1.)], f64::NEG_INFINITY, 0.),
+            (2, vec![(2, 1.), (0, -1.)], f64::NEG_INFINITY, 0.),
+        ],
+        fixed: vec![0, usize::MAX, usize::MAX],
+        slack: vec![(0., 1e-6); 2],
+        one_sided: vec![],
+    };
+    let (_, residual, at_stake) = tangent.adjoint().unwrap();
+    assert!(
+        residual <= 1e-8 && at_stake <= 1e-8,
+        "{residual} {at_stake}"
+    );
+    let bounds = tangent.inequalities.iter().map(|(.., hi)| *hi);
+    assert_eq!(bounds.collect::<Vec<_>>(), [0., f64::INFINITY]);
+    let gain = tangent.directional(0, 1.).unwrap();
+    assert!((gain - 1e-3).abs() < 1e-8, "{gain}");
 }

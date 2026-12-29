@@ -269,9 +269,9 @@ and a few more where their slopes differ.
 A feasible plan can still have profitable changes to its continuous controls.
 The stationarity residual measures first-order improvement in scaled
 dispatch coordinates. A nearly binding limit can hide profitable movement
-if its multiplier is large. The complementarity residual sums the absolute
-products of the multipliers and the original slacks, relative to the most
-that the largest machine earns in one interval. If the first exceeds a hundred
+if its multiplier is large. The complementarity residual sums the products of
+the multipliers and the slacks, relative to the most that the largest machine
+earns in one interval. If the first exceeds a hundred
 times `options.tolerance`, or that tolerance itself where a loss and a gain can
 differ, or if the second exceeds it, `prices()` returns `None`,
 and `directions` fails if the controls do have a profitable change. Each directional solve also checks its
@@ -291,7 +291,8 @@ segment, and other table coordinates retain their usual derivatives. Values are
 unreliable where a reservoir crosses a knot within about 10⁻⁶ hours of the end
 of the horizon or of a change in its own filling rate.
 
-An infeasible linearization or failed numerical solve returns an error.
+A schedule whose storage or heads do not follow from its controls, or that
+exceeds a limit in replay, returns an error, and so does a failed numerical solve.
 These checks apply to the entire dispatch. They cannot establish local
 uniqueness, global optimality or accuracy across changes in commitment.
 

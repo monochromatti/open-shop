@@ -1315,10 +1315,11 @@ routing. These derivatives describe a crossing while the order of the
 events in its own pressure system is unchanged. They do not cover
 tangencies or changes in that order. The end of the horizon counts as such an event.
 
-With dispersed arrivals, a reservoir can be fullest or emptiest within a
-hydraulic step, and limits can bind there. These instants move as well, but the
-level does not change at them, so their motion has no first-order effect. We
-observe the limits at the instants of the supplied schedule.
+With dispersed arrivals, the volume of a reservoir can turn within a hydraulic
+step, more than once, and limits can bind at each peak and trough. These instants
+move as well, but the level does not change at them, so their motion has no
+first-order effect. We observe the limits at the instants of the supplied schedule.
+They are the ones at which replay judges it.
 
 An interior discharge knot in a linear efficiency table needs two
 slopes. Let $a_-$ and $a_+$ denote the slopes from the left and right,
@@ -1387,9 +1388,16 @@ the dual linear program minimizes stationarity plus complementarity instead of
 splitting multipliers across strictly inactive parallel rows. We withhold
 prices if this residual exceeds a hundred times the dispatch tolerance, or that
 tolerance itself where there are one-sided slopes, or if the
-complementarity error $sum_j abs(z_j s_j)$ at the supplied point exceeds that
-tolerance. This also withholds them where
+complementarity error $sum_j z_j max(s_j, 0)$ at the supplied point exceeds that
+tolerance. A limit exceeded by what replay accepts has no slack to gain from.
+This also withholds prices where
 a gain is worth more than a loss, since no single price then exists.
+
+The dispatch can stop further than $epsilon$ from a limit whose multiplier is so
+small that little income is at stake. If the limits within $epsilon$ leave too large
+a residual, and there are no one-sided slopes, we solve the linear program again with
+those within $10^(-4)$. Of these, a limit binds if $z_j > s_j$. We drop the others
+before computing the values of a loss and a gain.
 
 For a rate held over $Delta_t$ hours, the multiplier $y_u$ of its fixing
 equation gives the price per cubic metre

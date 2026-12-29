@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     deadline::Deadline,
+    numerics::accuracy::{HEAD, PHYSICAL},
     optimization::{dispatch::assemble, nlp::sqp::tangent::Tangent, start::StartingPoint},
 };
 use std::sync::OnceLock;
@@ -27,8 +28,9 @@ impl InflowValues {
         self.stationarity_residual
     }
 
-    /// Sum of absolute multiplier–slack products at the supplied dispatch,
-    /// relative to the value of the largest machine's energy in one interval.
+    /// Sum of multiplier–slack products at the supplied dispatch, relative to the
+    /// value of the largest machine's energy in one interval. A limit that is
+    /// slightly exceeded has no slack.
     pub fn complementarity_residual(&self) -> f64 {
         self.complementarity_residual
     }
@@ -67,8 +69,9 @@ impl InflowValues {
 impl SchedulingProblem<'_> {
     /// Differentiate the supplied dispatch on its hydraulic mesh to compute
     /// local water prices. Terminal cut data and initial storage stay fixed.
-    /// Returns an error for an infeasible linearization. A feasible schedule
-    /// may still fail the first-order checks, see [InflowValues::prices].
+    /// Returns an error if replay of the controls exceeds a limit or gives other
+    /// states. A feasible schedule may still fail the first-order checks, see
+    /// [InflowValues::prices].
     /// The time limit applies to preparation, not the native LP call.
     pub fn inflow_values(
         &self,
@@ -113,6 +116,11 @@ impl SchedulingProblem<'_> {
                 "infeasible dispatch for inflow pricing".into(),
             ));
         }
+        if !same_states(&p, schedule, &physical, options.tolerance) {
+            return Err(Error::Input(
+                "schedule storage or heads do not follow from its controls".into(),
+            ));
+        }
 
         let (dual, stationarity_residual, complementarity_residual) = tangent.adjoint()?;
         // The dispatch minimizes negative income.
@@ -147,4 +155,21 @@ impl SchedulingProblem<'_> {
             prices,
         })
     }
+}
+
+/// Whether two schedules on the same steps have the same volumes and heads. Volumes
+/// sum the flows, while heads solve equations.
+fn same_states(p: &PreparedProblem<'_>, a: &Schedule, b: &Schedule, tolerance: f64) -> bool {
+    let close = |a: &[f64], b: &[f64], error: f64| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= error)
+    };
+    let rows = |a: &[Vec<f64>], b: &[Vec<f64>], error: &dyn Fn(usize) -> f64| {
+        let mut rows = a.iter().zip(b).enumerate();
+        a.len() == b.len() && rows.all(|(i, (a, b))| close(a, b, error(i)))
+    };
+    let volume = |r: usize| {
+        let range = p.case().system.reservoirs[r].storage;
+        tolerance * (range.max - range.min).max(1.)
+    };
+    rows(&a.storage, &b.storage, &volume) && rows(&a.head, &b.head, &|_| HEAD * PHYSICAL)
 }

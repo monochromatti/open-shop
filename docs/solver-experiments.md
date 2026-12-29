@@ -363,6 +363,43 @@ limit of 2.5 s.
 still end far from first-order optimal. On Tokke–Vinje the residual is about 2,000,
 and the steps of dispatch shrink to 10⁻⁴ of the ranges, for a reason not yet found.
 
+### Dispatch and pricing must state the same problem
+
+Dispatch solves the problem of a schedule and pricing differentiates it, but each
+wrote it down for itself. A limit that only one of them knew stayed unnoticed. Yet
+it shows: dispatch reports an optimum, and pricing finds a direction with more
+income. `an_optimal_dispatch_is_stationary_for_pricing` now compares the two for
+varied small cascades. Such cascades revealed three disagreements:
+
+1. **Several peaks in one step.** The common list of instants had only the highest
+   and lowest volume of a hydraulic step. A forebay can be full twice in one step,
+   and pricing then missed one of the limits. It found residuals up to 0.03 for 3 of
+   515 optimal dispatches. The list now has every time at which the volume turns.
+   Replay, dispatch and pricing all take their instants from it.
+2. **Two scales for one limit.** Replay accepted an excess of 6·10⁻⁸ of a reservoir.
+   Pricing related it to the volume of an interval, found 1.1·10⁻⁷ and returned an
+   error, for 9 of 240 cascades. Now only replay judges limits, and pricing checks
+   that storage and heads follow from the controls.
+3. **Limits just out of reach.** Dispatch can stop 10⁻⁵ of a range short of a limit
+   where almost no income is at stake. Pricing only knew limits within 10⁻⁸. If those
+   do not explain a dispatch, it now tries the limits within 10⁻⁴, and keeps those
+   whose multiplier exceeds their slack. Trying them at once failed where two events
+   nearly coincide, since the limit then seems to bind at both.
+
+Of 240 random cascades, 215 now have prices instead of 200. Dispatching again with
+slightly more and less inflow gives the same prices, up to the noise of the
+differences.
+
+The remaining residuals, up to 4·10⁻⁴ in a thousand cascades, are errors of the
+dispatch. It holds a limit at the time of an earlier iterate's peak, 10⁻⁴ to 6·10⁻⁴ h
+from the peak of the final one. Near a peak, an error in time changes the volume only
+to second order, so replay accepts it. With the instants of dispatch the residual is
+10⁻¹¹.
+
+Limits moved inward because finer steps exceed them are a difference too, since
+pricing uses the physical ones. They do not explain Tokke–Vinje: 39 power limits had
+moved there, and pricing with them left the residual at 1,700.
+
 ## What did not help
 
 | Idea | Result |

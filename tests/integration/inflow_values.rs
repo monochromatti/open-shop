@@ -610,3 +610,134 @@ fn prices_count_limits_that_bind_within_a_hydraulic_step() {
         }
     }
 }
+
+/// Uniform numbers in ranges, the same for the same seed (SplitMix64).
+struct Draw(u64);
+
+impl Draw {
+    fn between(&mut self, low: f64, high: f64) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        low + (high - low) * ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn chance(&mut self, share: f64) -> bool {
+        self.between(0., 1.) < share
+    }
+}
+
+/// A lake and a small forebay, with levels, arrivals, a tunnel, prices and power
+/// limits that differ by seed. The forebay often fills, empties or passes a knot of
+/// its level table within a hydraulic step.
+fn varied_cascade(seed: u64) -> ScheduleCase {
+    let mut draw = Draw(seed);
+    let hours = 4 + usize::from(draw.chance(0.5));
+    let times: Vec<_> = (0..=hours).collect();
+    let prices: Vec<_> = (0..hours).map(|_| draw.between(15., 95.)).collect();
+    let level = |draw: &mut Draw, elevation: f64, volume: f64, rise: f64| {
+        let slope = rise / volume;
+        if draw.chance(0.5) {
+            let curvature = draw.between(0., 0.4) * slope / volume;
+            return json!({"kind": "polynomial", "elevation": elevation, "slope": slope,
+                          "reference_volume": 0., "curvature": curvature});
+        }
+        let knot = draw.between(0.35, 0.65);
+        let below = draw.between(0.6, 1.4) * rise * knot;
+        json!({"kind": "table", "x": [0., knot * volume, volume],
+               "y": [elevation, elevation + below, elevation + rise.max(below) * 1.2]})
+    };
+    let (lake, forebay) = (4e6, draw.between(1500., 8000.));
+    let lag = draw.between(0.2, 2.5);
+    let transport = if draw.chance(0.6) {
+        json!({"kind": "distributed", "curves": [
+            {"reference_flow": 0., "edges": [0., lag], "weights": [1.]}]})
+    } else {
+        json!({"kind": "fixed", "delay": lag})
+    };
+    let mut unit = |name: &str, flow: [f64; 2], head: [f64; 2], best: f64| {
+        let largest = if draw.chance(0.5) { 50. } else { 0.75 * best };
+        json!({"name": name, "plant": name, "flow": {"min": flow[0], "max": flow[1]},
+               "power": {"min": 0.5, "max": largest},
+               "head": {"min": head[0], "max": head[1]},
+               "efficiency": {"kind": "quadratic", "peak": 0.92, "best_flow": best,
+                              "flow_curvature": 4e-4}})
+    };
+    let units = [
+        unit("Upper", [3., 15.], [40., 150.], 12.),
+        unit("Lower", [3., 20.], [60., 115.], 15.),
+    ];
+    let tunnel = draw.chance(0.35);
+    let source = if tunnel { "Intake" } else { "Forebay" };
+    let mut system = json!({
+        "reservoirs": [
+            {"name": "Lake", "inflow": draw.between(0., 8.),
+             "initial_storage": lake * draw.between(0.4, 0.6),
+             "storage": {"min": 0., "max": lake}, "water_value": draw.between(0.003, 0.007),
+             "level": level(&mut draw, 440., lake, 40.)},
+            {"name": "Forebay", "inflow": draw.between(0., 3.),
+             "initial_storage": forebay * draw.between(0.3, 0.7),
+             "storage": {"min": 0., "max": forebay},
+             "level": level(&mut draw, 100., forebay, 8.)}],
+        "boundaries": [{"name": "Tailwater", "head": 350.}, {"name": "Sea", "head": 20.}],
+        "units": units,
+        "plants": [
+            {"name": "Upper", "source": "Lake", "target": "Tailwater",
+             "discharge_river": "River"},
+            {"name": "Lower", "source": source, "target": "Sea"}],
+        "rivers": [
+            {"name": "River", "source": "Outfall", "target": "Forebay", "capacity": 20.,
+             "water_value": 0.002, "transport": transport,
+             "history": {"times": [-4., 0.], "values": [draw.between(6., 12.)]}}]
+    });
+    if tunnel {
+        let factor = draw.between(0.005, 0.02);
+        system["tunnels"] = json!([
+            {"name": "Headrace", "source": "Forebay", "target": "Intake", "capacity": 25.,
+             "passage": [{"kind": "loss", "factor": factor}]}]);
+    }
+    serde_json::from_value(json!({
+        "grid": times,
+        "prices": {"times": times[..hours], "values": prices},
+        "system": system
+    }))
+    .unwrap()
+}
+
+/// Dispatch and pricing each state the problem of a schedule: one to solve it, the
+/// other to differentiate it. If pricing lacks a limit or an instant, it finds more
+/// income in a dispatch that is optimal.
+///
+/// Dispatch locates the time at which a reservoir is fullest or emptiest only to
+/// about the square root of its accuracy in storage. That leaves residuals of up to
+/// 4·10⁻⁴ in a thousand of these cascades. The limits that pricing once lacked left
+/// 5·10⁻³ to 3·10⁻².
+#[test]
+fn an_optimal_dispatch_is_stationary_for_pricing() {
+    let options = SolveOptions::default();
+    let (mut optimal, mut priced) = (0, 0);
+    for seed in 0..40 {
+        let case = varied_cascade(seed);
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let hours = case.grid.len() - 1;
+        let controls = Controls {
+            commitment: vec![vec![true; hours]; 2],
+            unit_flow: vec![vec![9.; hours]; 2],
+            river_withdrawal: vec![vec![0.; hours]],
+            tunnel_opening: vec![vec![1.; hours]; case.system.tunnels.len()],
+            ..Default::default()
+        };
+        let schedule = problem.refine(&controls, &options).unwrap();
+        if schedule.solver_status != Some(SolverStatus::Optimal) {
+            continue;
+        }
+        let values = problem.inflow_values(&schedule, &options);
+        let values = values.unwrap_or_else(|error| panic!("{seed}: {error}"));
+        let residual = values.stationarity_residual();
+        assert!(residual < 1e-3, "{seed}: {residual}");
+        optimal += 1;
+        priced += usize::from(values.prices().is_some());
+    }
+    assert!(optimal >= 15 && priced >= 15, "{optimal} {priced}");
+}

@@ -175,6 +175,18 @@ pub(crate) struct StoragePath {
     pub vertices: Vec<(f64, f64)>,
 }
 
+impl StoragePath {
+    /// Every time at which the volume turns, and where a constant one begins.
+    pub fn turning_points(&self) -> impl Iterator<Item = f64> {
+        self.vertices.windows(3).filter_map(|w| {
+            let [(_, before), (time, volume), (_, after)] = [w[0], w[1], w[2]];
+            let peak = volume > before && volume >= after;
+            let trough = volume < before && volume <= after;
+            (peak || trough).then_some(time)
+        })
+    }
+}
+
 /// Extrema of one hydraulic cell, each given as (hours, m³).
 pub(crate) struct StorageCell {
     pub minimum: (f64, f64),
