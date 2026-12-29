@@ -254,6 +254,35 @@ September 2024, 45 s allowance; actual return time 45.0 s in all runs),
 first-schedule time was unchanged within spread (19.41–20.24 s → 19.58–20.73 s)
 and verified income rose from 12,683,576 to 12,687,059.
 
+### Order of the equations at the operating instants
+
+Each storage vertex now has its own head and level law. Before, the instants at a
+vertex shared a head, and the first one wrote the law. The problem is the same,
+but its variables and rows have another order. Alternating both versions, old to
+new, over three rounds each:
+
+| Case | Limit (s) | First schedule (s) | Income |
+|---|---:|---:|---:|
+| Tokke–Vinje, 1 September 2024, 14 days | 45 | 20.20–22.77 → 20.59–22.81 | 12,681,067–12,684,408 → 12,683,275–12,688,331 |
+| Tokke–Vinje, 10 October 2022, 14 days | 45 | 24.77–26.02 → 24.84–27.43 | 47,805,142–47,807,751 → 47,794,366–47,794,367 |
+| Tokke–Vinje, 10 October 2022, 14 days, later | 45 | 28.45–33.60 → 28.80–31.21 | 47,786,589–47,788,173 → 47,784,242–47,788,277 |
+| Tokke–Vinje, 1 September 2024, 7 days | 30 | 8.91–10.91 → 8.04–9.84 | 5,775,100–5,775,193 → 5,775,194 |
+| Tokke–Vinje, 15 March 2024, 7 days | 30 | 12.08–12.50 → 12.16–13.11 | 1,600,481 → 1,600,614 |
+| `distributed`, 7 days | 20 | 3.22–3.63 → 3.27–3.92 | 493,708–493,839 → 493,840 |
+| `small-forebay-distributed`, 7 days | 20 | 2.01–2.81 → 1.92–2.63 | 451,809 → 451,809 |
+| `mixed-valley`, 7 days | 20 | 0.56–0.63 → 0.55–0.58 | 658,801 → 658,801 |
+
+Income in October depends on how many improvements finish in time. The machine was
+slower in the later rounds, and both versions then earned the same.
+
+The order can still decide whether a dispatch succeeds. The test
+`a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges` starts with
+two reservoirs exactly on level knots. With the laws of the vertices written before
+those of the instants, the solver stops there and finds no step, in all four
+orders of the variables tried. With the laws written after them it succeeds in all
+four. The laws therefore come last, but a start on a knot remains a weak spot of the
+solver.
+
 ## What did not help
 
 | Idea | Result |

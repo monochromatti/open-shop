@@ -32,7 +32,7 @@
 
 use super::{OperatingPoint, OperatingPoints};
 use crate::{
-    Bounds, Error, PreparedProblem, StorageCurve, Unit,
+    Bounds, Error, PreparedProblem, Reservoir, StorageCurve, Unit,
     hydraulics::{
         HydraulicState, PressureSystems,
         head_limits::{HeadEnvelope, HeadLimit},
@@ -48,10 +48,7 @@ use crate::{
     },
 };
 use oximo::{expr::Expr, prelude::*};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashSet, sync::Arc};
 
 type Var<'m> = Expr<'m, Affine>;
 /// Variables by instant and object, present where the object needs one.
@@ -73,8 +70,11 @@ pub(crate) struct HeldDispatch<'a, 'm> {
 }
 
 struct Variables<'m> {
-    /// Instants at the same storage vertex share a head.
-    head: Vec<Vec<Option<Var<'m>>>>,
+    /// By reservoir and storage vertex. All instants at a vertex have its head,
+    /// such as the left and right limits of an operating boundary.
+    vertex_head: Observed<'m>,
+    /// Heads of junctions, and of reservoirs between vertices.
+    head: Observed<'m>,
     tunnel_flow: Observed<'m>,
     pump_flow: Observed<'m>,
     unit_head: Observed<'m>,
@@ -99,8 +99,6 @@ struct PointEquations<'a, 'm> {
     zero: Expr<'m>,
     machines: Vec<Arc<Unit>>,
     levels: Vec<Arc<StorageCurve>>,
-    /// Reservoir vertices whose head already has its level law.
-    level_laws: HashSet<(usize, usize)>,
     laws: Vec<Equation>,
 }
 
@@ -125,7 +123,6 @@ impl OperatingPoints {
             held,
             machines: units.cloned().map(Arc::new).collect(),
             levels: reservoirs.map(|r| Arc::new(r.level.clone())).collect(),
-            level_laws: HashSet::new(),
             laws: Vec::new(),
         };
         let states = f.starting_states()?;
@@ -140,6 +137,7 @@ impl OperatingPoints {
             let power = f.running_units(&at, &head, &flow)?;
             f.plant_totals(&at, &flow, &power);
         }
+        f.vertex_levels()?;
         f.head_spans()?;
         Ok(f.laws)
     }
@@ -200,28 +198,24 @@ impl<'m> Variables<'m> {
             plant_power_limited(p, controls, p.data.topology.unit_plants[g], j)
         };
 
-        // Instants at the same storage vertex share its head, such as the left and
-        // right limits of an operating boundary. Vertex 0 has the initial storage.
-        let mut shared = HashMap::new();
-        let mut count = 0;
-        let mut next = || {
-            count += 1;
-            count - 1
+        // Vertex 0 has the initial storage.
+        let nr = s.reservoirs.len();
+        let nv = (0..nr)
+            .map(|r| p.layout.node(r).grid.len())
+            .max()
+            .unwrap_or(0);
+        let needed = |point: &OperatingPoint, n: usize| {
+            point.has_node(p, n) && has_head_variable(p, n) && point.storage_vertex(n) != Some(0)
         };
-        let mut number = |point: &OperatingPoint, n: usize| {
-            let vertex = point.storage_vertex(n);
-            let needed = point.has_node(p, n) && has_head_variable(p, n) && vertex != Some(0);
-            needed.then(|| match vertex {
-                Some(v) => *shared.entry((n, v)).or_insert_with(&mut next),
-                None => next(),
-            })
-        };
-        let heads: Vec<Vec<_>> = (points.iter())
-            .map(|point| (0..nodes).map(|n| number(point, n)).collect())
+        let vertices: HashSet<_> = (0..nr)
+            .flat_map(|r| points.iter().map(move |point| (r, point)))
+            .filter(|(r, point)| needed(point, *r))
+            .filter_map(|(r, point)| Some((r, point.shared_vertex(r)?)))
             .collect();
-        variable!(m, head[i in 0..count]);
-
+        variable!(m, vertex_head[r in 0..nr, v in 0..nv if vertices.contains(&(r, v))]);
         let nk = points.len();
+        variable!(m, head[k in 0..nk, n in 0..nodes
+            if needed(&points[k], n) && points[k].shared_vertex(n).is_none()]);
         variable!(m, tunnel_flow[k in 0..nk, e in 0..nt
             if points[k].has_tunnel(p, e) && has_flow_variable(p, e)]);
         variable!(m, pump_flow[k in 0..nk, g in 0..nu
@@ -230,9 +224,8 @@ impl<'m> Variables<'m> {
         variable!(m, power[k in 0..nk, g in 0..nu
             if runs(&points[k], g) && limited(&points[k], g)]);
         Self {
-            head: (heads.iter())
-                .map(|row| row.iter().map(|i| i.map(|i| head[[i]])).collect())
-                .collect(),
+            vertex_head,
+            head,
             tunnel_flow,
             pump_flow,
             unit_head,
@@ -414,13 +407,55 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         Ok(head)
     }
 
+    /// `H = level(V)` at the storage vertices that instants observe.
+    fn vertex_levels(&mut self) -> Result<(), Error> {
+        let p = self.problem;
+        for (r, reservoir) in p.case().system.reservoirs.iter().enumerate() {
+            for v in 0..p.layout.node(r).grid.len() {
+                if let Some(head) = self.x.vertex_head.get_at([r, v]) {
+                    let start = self.held.start;
+                    let guess = start.map_or(reservoir.initial_storage, |s| s.storage[r][v]);
+                    let guess = reservoir.level.trial_level(guess);
+                    self.level_law(r, head, self.held.storage[r][v], guess)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `head = level(volume)` of reservoir `r`
+    fn level_law(
+        &mut self,
+        r: usize,
+        head: Var<'m>,
+        volume: Expr<'m>,
+        guess: f64,
+    ) -> Result<(), Error> {
+        let Reservoir { level, storage, .. } = &self.problem.case().system.reservoirs[r];
+        let range = Bounds::new(
+            level.trial_level(storage.min),
+            level.trial_level(storage.max),
+        );
+        self.bound(head, range, guess, 1.)?;
+        let v = nlp::linear_form(self.m, volume)?;
+        self.laws.push(Equation {
+            linear: scaled(head, -1.),
+            terms: vec![Term {
+                function: PhysicalFunction::StorageMean(self.levels[r].clone()),
+                inputs: [v.clone(), v, Default::default()],
+                weight: 1.,
+            }],
+            bounds: Bounds::new(0., 0.),
+        });
+        Ok(())
+    }
+
     /// `H = level(V(k))`
     fn reservoir_head(&mut self, at: &Instant<'_>, r: usize) -> Result<Expr<'m>, Error> {
-        let (p, m, point, zero) = (self.problem, self.m, at.point, self.zero);
+        let (p, point, zero) = (self.problem, at.point, self.zero);
         let reservoir = &p.case().system.reservoirs[r];
         let level = &reservoir.level;
-        let vertex = point.storage_vertex(r);
-        if vertex == Some(0) {
+        if point.storage_vertex(r) == Some(0) {
             return Ok(zero + level.trial_level(reservoir.initial_storage));
         }
         // At a transverse level crossing V_c(t) = K, implicit
@@ -443,36 +478,24 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         {
             return Ok(zero + elevation + (volume - reference_volume) * slope);
         }
-        let lo = level.trial_level(reservoir.storage.min);
-        let hi = level.trial_level(reservoir.storage.max);
-        if lo == hi {
-            return Ok(zero + lo);
+        if !has_head_variable(p, r) {
+            return Ok(zero + level.trial_level(reservoir.storage.min));
         }
-        let head = self.x.head[at.k][r].unwrap();
-        let first = vertex.is_none_or(|v| self.level_laws.insert((r, v)));
-        if first {
-            let (cell, f, _) = &point.storage[r];
-            let guess = self.guess(
-                at,
-                |state| state.head[r],
-                |start| {
-                    let v = &start.storage[r];
-                    level.trial_level(v[*cell] * (1. - *f) + v[*cell + 1] * *f)
-                },
-                level.trial_level(reservoir.initial_storage),
-            );
-            self.bound(head, Bounds::new(lo, hi), guess, 1.)?;
-            let v = nlp::linear_form(m, volume)?;
-            self.laws.push(Equation {
-                linear: scaled(head, -1.),
-                terms: vec![Term {
-                    function: PhysicalFunction::StorageMean(self.levels[r].clone()),
-                    inputs: [v.clone(), v, Default::default()],
-                    weight: 1.,
-                }],
-                bounds: Bounds::new(0., 0.),
-            });
+        if let Some(v) = point.shared_vertex(r) {
+            return Ok(self.x.vertex_head[[r, v]].into());
         }
+        let head = self.x.head[[at.k, r]];
+        let (cell, f, _) = &point.storage[r];
+        let guess = self.guess(
+            at,
+            |state| state.head[r],
+            |start| {
+                let v = &start.storage[r];
+                level.trial_level(v[*cell] * (1. - *f) + v[*cell + 1] * *f)
+            },
+            level.trial_level(reservoir.initial_storage),
+        );
+        self.level_law(r, head, volume, guess)?;
         Ok(head.into())
     }
 
@@ -487,7 +510,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             |start| start.head[node][cell],
             middle(range),
         );
-        let head = self.x.head[at.k][node].unwrap();
+        let head = self.x.head[[at.k, node]];
         self.bound(head, range, guess, 1.)?;
         Ok(head.into())
     }

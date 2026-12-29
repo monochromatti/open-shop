@@ -281,6 +281,14 @@ impl OperatingPoint {
             _ => None,
         }
     }
+    /// Vertex whose head the point shares with others. A point that moves with a
+    /// level crossing leaves the vertex, so it needs its own head.
+    fn shared_vertex(&self, node: usize) -> Option<usize> {
+        match self.crossing {
+            Some(_) => None,
+            None => self.storage_vertex(node),
+        }
+    }
     /// Whether the point lies within a step over which dispersed arrivals bend
     /// the storage path. Its extremes then move with the flows, while those of
     /// a straight path stay at the vertices that the balance already limits.
