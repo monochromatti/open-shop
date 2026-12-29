@@ -142,8 +142,8 @@ impl Decisions {
             .map(Outcome::Restart)
     }
 
-    /// Set an undecided column. False if the program has no plan at all.
-    pub fn decide(&mut self, column: VarId, value: f64) -> bool {
+    /// Set an undecided column and propagate without learning from conflicts.
+    fn try_decide(&mut self, column: VarId, value: f64) -> Result<(), Conflict> {
         let column = column.index();
         self.level += 1;
         let before = (self.program.lb[column], self.program.ub[column]);
@@ -159,18 +159,34 @@ impl Decisions {
             },
             Reason::Decision,
         );
-        match self.propagate(&[], scan_from) {
+        self.propagate(&[], scan_from)
+    }
+
+    /// Set an undecided column. False if the program has no plan at all.
+    pub fn decide(&mut self, column: VarId, value: f64) -> bool {
+        match self.try_decide(column, value) {
             Ok(()) => true,
             Err(conflict) => self.learn(conflict),
         }
     }
 
-    pub fn has_conflicts(&self) -> bool {
-        self.learned > 0
-    }
-
-    pub fn value(&self, column: VarId) -> f64 {
-        self.program.lb[column.index()]
+    /// Round `wanted` decisions via propagation only, returning `point` with
+    /// those columns fixed to their propagated values, or `None` on the first
+    /// conflict without running conflict analysis.
+    pub fn round_without_conflict(
+        program: Program,
+        point: &[f64],
+        wanted: &[(VarId, f64)],
+    ) -> Option<Vec<f64>> {
+        let mut decisions = Self::new(program);
+        while let Some((column, value)) = decisions.next(wanted) {
+            decisions.try_decide(column, value).ok()?;
+        }
+        let mut rounded = point.to_vec();
+        for &(state, _) in wanted {
+            rounded[state.index()] = decisions.program.lb[state.index()];
+        }
+        Some(rounded)
     }
 
     /// No point of the program obeys the decisions in force. Learn from the

@@ -181,10 +181,10 @@ fourteen-day Tokke–Vinje without changing equations or tolerances. Alternating
 
 Two further changes cut first-schedule time on fourteen-day Tokke–Vinje:
 warm-starting the dispatch quadratic program solver from the previous
-active-limit pass when at most 5% of rows are newly crossed, and dispatching a
-conflict-free rounded on/off plan directly before running the completion linear
-program while no verified schedule exists yet. Alternating `schedule` runs on
-four cores (income is the mean across rounds):
+active-limit pass when newly crossed rows are at most 5% of the active rows, and
+dispatching a conflict-free rounded on/off plan directly before running the
+completion linear program while no verified schedule exists yet. Alternating
+`schedule` runs on four cores (income is the mean across rounds):
 
 | Case | Allowance (s) | First schedule before → after (s) | Return time before → after (s) | Income before → after |
 | --- | ---: | ---: | ---: | ---: |
@@ -193,6 +193,12 @@ four cores (income is the mean across rounds):
 | Tokke–Vinje, 1 September 2024, 7 days (2 rounds) | 30 | 11.54–12.33 → 10.97–11.28 | 30.19–30.24 → 30.44–30.95 | 5,775,022 → 5,774,243 |
 | `small-forebay-distributed`, 14 days (2 rounds) | 30 | 10.97–11.60 → 11.15–11.38 | 30.11–30.12 → 30.10–30.11 | 789,764 → 789,764 |
 | `distributed`, 14 days (2 rounds) | 15 | 2.18–2.27 → 2.54–2.62 | 15.14–15.28 → 15.15–15.16 | 1,012,353 → 1,013,047 |
+
+On 1 September 2024, one of the three rounds started a final dispatch step just
+before the 45-second allowance and returned at 50.1 s (the other two returned at
+45.5 s). On `distributed`, dispatching the directly rounded plan before the
+completion linear program delayed the first verified schedule by 0.35 s but
+raised final income by 694.
 
 ## What did not help
 
@@ -207,8 +213,8 @@ four cores (income is the mean across rounds):
 | Relax the inner quadratic program residual from $10^{-9}$ to $10^{-8}$ | Same iteration count (45–50 Newton steps) and no consistent speed-up |
 | Eliminate inequality multipliers in dispatch quadratic programs too | Slower on 1 September 2024 than keeping full systems in dispatch, because reduced storage-chain inequalities are denser than bound envelopes |
 | Eliminate both equality and inequality multipliers in bound linear programs | Up to 2 seconds earlier on 10 October 2022, but added a deterministic 4.5-second overrun on 1 September 2024 (49.4–49.8 s vs 45 s) from heavier uninterruptible setup |
-| Remove intermediate allocations and triplet re-sorting in quadratic program reduction | Difference stayed within run-to-run spread on fourteen-day Tokke–Vinje, as reduction is a small share of dispatch time |
-| Limit concurrent completion workers to one before the first verified schedule | 0.6 s faster on 1 September 2024 and `small-forebay-distributed`, but 3.5 s slower on 10 October 2022 because a later, tighter linear program finished dispatch before the first one |
+| Remove intermediate allocations and re-sorting of sparse matrix entries in quadratic program reduction | Difference stayed within run-to-run spread on fourteen-day Tokke–Vinje, as reduction is a small share of dispatch time |
+| Limit completion to one thread at a time before the first verified schedule | 0.6 s faster on 1 September 2024 and `small-forebay-distributed`, but 3.5 s slower on 10 October 2022 because a later, tighter linear program finished dispatch before the first one |
 | Fewer initial rows for stored energy and unit power (−15%) | The first linear program takes as long as before |
 | Choose on/off plans from the multipliers of a dispatch | Promised 1%, but lowered income in 13 of 14 trials. A price holds for small changes of flow only |
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |

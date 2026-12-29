@@ -122,27 +122,17 @@ impl Completion {
 
     /// Fast first-plan candidate when rounding `point` succeeds with no
     /// propagation conflicts, avoiding the completion linear program before
-    /// the first dispatch. Returns `None` on the first conflict.
+    /// the first dispatch. Continuous columns stay at `point` without
+    /// linearized tunnel or unit laws, so dispatch still verifies and adjusts
+    /// flows while `Completion::near` runs afterward. Returns `None` on the
+    /// first conflict.
     pub fn quick_candidate(
         program: &Program,
         point: &[f64],
         columns: &CommandColumns,
     ) -> Option<Candidate> {
         let states: Vec<_> = columns.alternatives().collect();
-        let x = |v: VarId| point[v.index()];
-        let mut nearest: Vec<_> = states.iter().map(|g| g.nearest(x)).collect();
-        nearest.sort_by(|(_, a), (_, b)| a.total_cmp(b));
-        let wanted: Vec<_> = nearest.into_iter().flat_map(|(values, _)| values).collect();
-        let mut decisions = Decisions::new(program.clone());
-        while let Some((state, value)) = decisions.next(&wanted) {
-            if !decisions.decide(state, value) || decisions.has_conflicts() {
-                return None;
-            }
-        }
-        let mut rounded = point.to_vec();
-        for &(state, _) in &wanted {
-            rounded[state.index()] = decisions.value(state);
-        }
+        let rounded = quick_round(program, point, &states)?;
         Some(columns.candidate(|v| rounded[v.index()]))
     }
 
@@ -161,6 +151,22 @@ impl Completion {
     }
 }
 
+/// Desired whole values of `states` near `point`, ordered from nearest to
+/// farthest.
+fn wanted_order(point: &[f64], states: &[Alternatives]) -> Vec<(VarId, f64)> {
+    let x = |v: VarId| point[v.index()];
+    let mut nearest: Vec<_> = states.iter().map(|g| g.nearest(x)).collect();
+    nearest.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+    nearest.into_iter().flat_map(|(values, _)| values).collect()
+}
+
+/// Round `states` near `point` via propagation only, returning `None` on the
+/// first conflict.
+fn quick_round(program: &Program, point: &[f64], states: &[Alternatives]) -> Option<Vec<f64>> {
+    let wanted = wanted_order(point, states);
+    Decisions::round_without_conflict(program.clone(), point, &wanted)
+}
+
 /// The solution of `program` for a plan near `point`. Unless `restart`, give up at
 /// the first complete plan without a solution.
 fn nearest_plan(
@@ -173,10 +179,7 @@ fn nearest_plan(
 ) -> Option<Vec<f64>> {
     let mut decisions = Decisions::new(program.clone());
     loop {
-        let x = |v: VarId| point[v.index()];
-        let mut nearest: Vec<_> = states.iter().map(|g| g.nearest(x)).collect();
-        nearest.sort_by(|(_, a), (_, b)| a.total_cmp(b));
-        let wanted: Vec<_> = nearest.into_iter().flat_map(|(values, _)| values).collect();
+        let wanted = wanted_order(&point, states);
         while let Some((state, value)) = decisions.next(&wanted) {
             if abandon() || !decisions.decide(state, value) {
                 return None;
@@ -361,5 +364,39 @@ mod tests {
         );
         assert_eq!(plan, [0.; 20]);
         assert!(asked < 1000, "{asked}");
+    }
+
+    #[test]
+    fn quick_round_uses_propagated_values_and_bails_on_conflicts_or_exclusions() {
+        let model = Model::new("quick");
+        variable!(model, a, Bin);
+        variable!(model, b, Bin);
+        // Choosing a = 1 forces b = 0.
+        constraint!(model, a + b <= 1.);
+        objective!(model, Max, a + b);
+        let program = Program::new(&model, &[], 1e-6).unwrap();
+        let states = [
+            Alternatives {
+                columns: vec![VarId(0)],
+            },
+            Alternatives {
+                columns: vec![VarId(1)],
+            },
+        ];
+
+        // Nearest values are a = 1 (distance 0.1) then b = 1 (distance 0.4).
+        // Deciding a = 1 propagates b = 0 without conflict, overriding b's
+        // nearest value.
+        let rounded = quick_round(&program, &[0.9, 0.6], &states).unwrap();
+        assert_eq!(rounded, [1.0, 0.0]);
+
+        // Excluding (a = 1, b = 0) via `a - b <= 0` makes deciding a = 1 force
+        // both b >= 1 and b <= 0, causing a conflict so quick_round returns None.
+        let mut excluded = program.clone();
+        excluded.exclude(Cut {
+            terms: vec![(VarId(0), 1.0), (VarId(1), -1.0)],
+            upper: 0.0,
+        });
+        assert!(quick_round(&excluded, &[0.9, 0.6], &states).is_none());
     }
 }
