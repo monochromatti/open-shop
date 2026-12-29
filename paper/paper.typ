@@ -1313,7 +1313,7 @@ Pricing uses the sampled chord to locate the same event as replay.
 The second equation uses the instantaneous arrival rate from river
 routing. These derivatives describe a crossing while the order of the
 events in its own pressure system is unchanged. They do not cover
-tangencies or changes in that order.
+tangencies or changes in that order. The end of the horizon counts as such an event.
 
 An interior discharge knot in a linear efficiency table needs two
 slopes. Let $a_-$ and $a_+$ denote the slopes from the left and right,
@@ -1325,18 +1325,34 @@ $ <eq:onesided>
 A crossing can also coincide with an event of another pressure system. Two
 quantities then have different slopes for a loss and a gain. First, the rate
 $dot(V)_r$ may change at $tau$. An earlier crossing sees the rate before it,
-and a later one the rate after it. The sign of $delta C$ decides which, so
-$d V_r$ takes the form of @eq:onesided in $delta C$. Second, a limit is also observed at
+and a later one the rate after it. A gain in $C$ makes a rising crossing earlier
+and a falling one later. With $dot(V)_r^+$ and $dot(V)_r^-$ the rates that a gain
+and a loss see,
+$
+  d V_r = delta V_r - dot(V)_r^+ / dot(C) delta C
+    + (dot(V)_r^+ - dot(V)_r^-) / dot(C) min(delta C, 0).
+$
+Second, a limit is also observed at
 the time of the other event, which does not move. The crossing reservoir is
 then at its knot, and its level has the slope of either side. The same holds
 for an outlet whose sill it reaches: below the sill the level behind the
-machines does not follow the water outside. Events within $10^(-6)$ hours
-count as coincident, since both limits are then active to the tolerance.
+machines does not follow the water outside.
+Events need not coincide exactly. We treat a limit as binding when its slack is
+below the dispatch tolerance $epsilon$. If the net head $h$ of a machine
+differs by less than
+$
+  epsilon max(w_h, w_q h \/ q)
+$
+between the two events, where $w_h$ and $w_q$ are the ranges of its head and
+discharge, a limit on its power or head binds at both. The events then count as
+simultaneous. The values describe changes in inflow large enough to move one
+event past the other.
 
 All hydraulic cells sharing a discharge decision must take the same
-side of the knot. We introduce one variable $w$ per such decision or
-level, substitute it for $min(d_q,0)$ throughout, and impose $w<=0$ and
-$w<=d_q$. This relaxation contains every physical first-order direction.
+side of the knot. Let $d_s$ be the change that selects the side: $d_q$ for a
+decision, $delta C$ at a crossing, or $d V_r$ of a reservoir at its knot where
+the instant moves with another crossing. We introduce one variable $w$ for each $d_s$, substitute it for
+$min(d_s,0)$ throughout, and impose $w<=0$ and $w<=d_s$. This relaxation contains every physical first-order direction.
 It uses two linear inequalities per knot regardless of how many cells
 share the decision.
 
@@ -1356,7 +1372,7 @@ improvement by a factor of 100 for an objective proportional to $d_1$.
 We evaluate the residual after recovering the multipliers of the eliminated
 equations.
 With one-sided slopes it bounds first-order improvement from above, since
-$abs(min(d_q,0)) <= abs(d_q)$ and every physical direction in the box
+$abs(min(d_s,0)) <= abs(d_s)$ and every physical direction in the box
 remains admissible.
 
 A nearly binding limit with slack $s_j$
@@ -1365,7 +1381,8 @@ active inequality's nonnegative feasibility slack on the right-hand side so
 the dual linear program minimizes stationarity plus complementarity instead of
 splitting multipliers across strictly inactive parallel rows. We withhold
 prices if this residual or the complementarity error $sum_j abs(z_j s_j)$ at
-the supplied point exceeds the dispatch tolerance.
+the supplied point exceeds the dispatch tolerance. This also withholds them where
+a gain is worth more than a loss, since no single price then exists.
 
 For a rate held over $Delta_t$ hours, the multiplier $y_u$ of its fixing
 equation gives the price per cubic metre
@@ -1377,11 +1394,17 @@ to currency per cubic metre.
 At a kink, multipliers can be nonunique. Removing the unit box and
 setting the rate equation's right side to $+1$ and $-1$ in turn yields
 the lower and upper supporting prices. For each direction we check
-stationarity and complementary slackness. Where slopes differ we then
-solve again with every $w$ on the side of the computed direction, that is
-$w=0$ or $w=d_q$. If this gives the same value, an actual direction attains
-the bound.
-Otherwise we withhold the directional result. Under local regularity
+stationarity and complementary slackness.
+
+With one-sided slopes the linear program only bounds the value from above, since
+$w$ may lie below $min(d_s,0)$. The actual directions form a union of cones, one
+for each choice of $w=0$ or $w=d_s$ for every $s$. We compare them by branch and
+bound. First we solve with every $w$ on the side of the relaxed direction, which
+usually attains the bound. Otherwise we fix the side with the largest
+$min(d_s,0)-w$ in both ways and repeat. Where the relaxed residual is too large,
+the same search in the unit box, without a change in inflow, decides whether the
+dispatch is stationary.
+Under local regularity
 these prices estimate the gain from addition and loss from removal at
 fixed commitment. Neither enters search pruning.
 

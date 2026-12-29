@@ -12,7 +12,9 @@ use crate::{
 use std::sync::Arc;
 
 mod equations;
+mod sensitivity;
 pub(crate) use equations::HeldDispatch;
+use sensitivity::{CrossingDerivative, OneSidedLevel};
 
 struct LevelCrossing<'a> {
     interval: usize,
@@ -24,42 +26,12 @@ struct LevelCrossing<'a> {
     speed: f64, // signed storage change on this segment in m³/h
 }
 
-/// Time in hours within which a level crossing and another event coincide. Limits
-/// that far apart are equally active, so each needs the slopes on both sides.
-const COINCIDENCE: f64 = 1e-6;
-
-/// First variation of a pressure observation that moves with a level crossing,
-/// used only by pricing. The crossing is where `C = K`.
-struct CrossingDerivative {
-    reservoir: usize,
-    volume: f64,
-    /// Rate of storage of each reservoir over that of the crossing one, for an
-    /// increase of `C − K`.
-    rate_ratios: Vec<f64>,
-    chord_offset: LinearForm,
-}
-
-/// A level that changes at different rates for a loss and a gain, used only by
-/// pricing. With a volume `V` and a change `s`, it moves by
-/// `slope dV + drop min(ds, 0)`.
-#[derive(Clone)]
-struct OneSidedLevel {
-    reservoir: usize,
-    /// Volume at the instant, m³.
-    volume: f64,
-    slope: f64,
-    drop: f64,
-    /// Volume at which the level or an outlet changes slope. Then `s = V`. Without
-    /// one, the instant moves with a crossing that changes the rate of storage,
-    /// and `s` is the volume of the crossing reservoir.
-    knot: Option<f64>,
-}
-
 #[derive(Clone)]
 pub(crate) struct OperatingPoint {
     pub interval: usize,
     pub fraction: f64,
     time: f64,
+    /// Motion with a level crossing and levels with two slopes, for pricing.
     crossing: Option<Arc<CrossingDerivative>>,
     one_sided: Vec<OneSidedLevel>,
     owners: Vec<bool>,
@@ -127,21 +99,6 @@ fn membership_from_owners(
         }
     }
     (groups, plants)
-}
-
-/// Rate of storage of reservoir `r` at a time, m³/h.
-fn storage_rate(
-    p: &PreparedProblem<'_>,
-    schedule: &Schedule,
-    columns: &[f64],
-    r: usize,
-    time: f64,
-) -> f64 {
-    let (mesh, v) = (p.layout.node(r), &schedule.storage[r]);
-    let t = mesh.cell_at(time);
-    let (start, end) = (mesh.grid[t], mesh.grid[t + 1]);
-    let paths = &p.routing.paths;
-    (v[t + 1] - v[t]) / mesh.dt[t] + paths.storage_correction_rate(r, start, end, time, columns)
 }
 
 fn precompute_level_cuts(case: &crate::ScheduleCase) -> Arc<[Vec<f64>]> {
@@ -448,109 +405,6 @@ impl OperatingPoints {
             events[event.interval].push((event.fraction, p.layout.component(event.reservoir)));
         });
         self.with_events(p, events)
-    }
-
-    pub fn for_sensitivity(&self, p: &PreparedProblem<'_>, schedule: &Schedule) -> Self {
-        let columns = p.routing.physical_columns(schedule);
-        let mut result = self.clone();
-        let mut crossings = Vec::new();
-        self.level_crossings(p, &schedule.storage, &columns, |event| {
-            let LevelCrossing {
-                interval,
-                fraction,
-                reservoir: r,
-                volume,
-                segment,
-                alpha,
-                speed,
-            } = event;
-            let mut owners = vec![false; p.layout.components.count + 1];
-            owners[p.layout.component(r)] = true;
-            let mut point = OperatingPoint::new(
-                &p.routing,
-                &p.layout,
-                &p.mesh,
-                (interval, fraction),
-                owners,
-                &p.data.topology,
-                p.case(),
-            );
-            // Replay still checks pressure at this time. A strict crossing
-            // needs admissible volumes on both sides of the knot. Roundoff
-            // at a full or empty reservoir cannot define a moving event.
-            let bounds = p.case().system.reservoirs[r].storage;
-            if volume <= bounds.min || volume >= bounds.max {
-                result.points.push(Arc::new(point));
-                return;
-            }
-            // Replay locates the crossing on the sampled storage chord.
-            // Pressure uses the actual integrated arrival wave at that time.
-            let mut chord_offset = segment[0].1.clone().scaled(1. - alpha);
-            chord_offset.add_scaled(&segment[1].1, alpha);
-            chord_offset.add_scaled(&point.storage[r].2, -1.);
-            // An earlier crossing sees the rates before it, a later one those
-            // after it. An increase of C − K delays a falling crossing's time
-            // and advances a rising one.
-            let mut rate_ratios = Vec::new();
-            for (i, reservoir) in p.case().system.reservoirs.iter().enumerate() {
-                let ratio = |time| storage_rate(p, schedule, &columns, i, time) / speed;
-                let [before, after] = [-COINCIDENCE, COINCIDENCE].map(|dt| ratio(point.time + dt));
-                let [loss, gain] = if speed > 0. {
-                    [after, before]
-                } else {
-                    [before, after]
-                };
-                let same_grid = p.layout.component(i) == p.layout.component(r);
-                let smooth = (gain - loss).abs() <= 1e-5 * (gain.abs() + loss.abs());
-                if same_grid || smooth || point.storage_vertex(i) == Some(0) {
-                    rate_ratios.push(ratio(point.time));
-                } else {
-                    rate_ratios.push(gain);
-                    let volume = point.volume(i, &schedule.storage[i], &columns);
-                    let [_, slope] = reservoir.level.slopes_at(volume);
-                    point.one_sided.push(OneSidedLevel {
-                        reservoir: i,
-                        volume,
-                        slope,
-                        drop: slope * (gain - loss),
-                        knot: None,
-                    });
-                }
-            }
-            crossings.push((r, volume, point.time));
-            point.crossing = Some(Arc::new(CrossingDerivative {
-                reservoir: r,
-                volume,
-                rate_ratios,
-                chord_offset,
-            }));
-            result.points.push(Arc::new(point));
-        });
-        for (r, knot, time) in crossings {
-            for point in &mut result.points {
-                let moves = point.crossing.as_ref().is_some_and(|c| c.reservoir == r);
-                let coincides = (point.time - time).abs() <= COINCIDENCE;
-                if moves || !coincides || !point.has_node(p, r) || point.storage_vertex(r).is_some()
-                {
-                    continue;
-                }
-                let volume = point.volume(r, &schedule.storage[r], &columns);
-                let [below, above] = p.case().system.reservoirs[r].level.slopes_at(knot);
-                Arc::make_mut(point).one_sided.push(OneSidedLevel {
-                    reservoir: r,
-                    volume,
-                    slope: above,
-                    drop: below - above,
-                    knot: Some(knot),
-                });
-            }
-        }
-        result.points.sort_by(|a, b| {
-            a.interval
-                .cmp(&b.interval)
-                .then(a.fraction.total_cmp(&b.fraction))
-        });
-        result
     }
 
     fn level_crossings(

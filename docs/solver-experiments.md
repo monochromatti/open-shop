@@ -256,10 +256,11 @@ and verified income rose from 12,683,576 to 12,687,059.
 
 ### Order of the equations at the operating instants
 
-Each storage vertex now has its own head and level law. Before, the instants at a
-vertex shared a head, and the first one wrote the law. The problem is the same,
-but its variables and rows have another order. Alternating both versions, old to
-new, over three rounds each:
+The instants at a storage vertex share one head. Its level law used to be written
+by the first of them, and is now written after all instants. The problem is the
+same, but its variables and rows have another order. That made no consistent
+difference in time or income. Alternating both versions, old to new, over three
+rounds each:
 
 | Case | Limit (s) | First schedule (s) | Income |
 |---|---:|---:|---:|
@@ -282,6 +283,28 @@ those of the instants, the solver stops there and finds no step, in all four
 orders of the variables tried. With the laws written after them it succeeds in all
 four. The laws therefore come last, but a start on a knot remains a weak spot of the
 solver.
+
+### Inflow values where two events meet
+
+Random cases with a power limit that binds where a reservoir crosses a level knot
+or a sill, at or near a change in the filling rate or a knot of another reservoir.
+Loss, gain and price are compared with replays after steps of 10⁻⁷ to 10⁻² m³/s.
+
+| Events | Values | One slope | Both, one confirming solve | Best over both sides |
+|---|---:|---:|---:|---:|
+| At the same time, 10 kinds | 1,174 | 655 wrong | 442 refused | all right |
+| 10⁻⁶ to 10⁻³ h apart | 360 | not measured | 35 wrong | 12 refused |
+
+Of the 348 values returned for events apart, 338 lie within what those steps give.
+The other ten follow the larger step to within a few per cent.
+Two things mattered. Confirming the relaxed direction by one more solve is not
+enough: the relaxation often lets a side fall for free, and the actual best
+direction has other sides. And a fixed time for calling events simultaneous fails,
+since it must match the slack within which a limit counts as binding.
+
+Full Tokke–Vinje weeks from a 30 s search return no prices at all, with or without
+this. Their dispatch is not first-order optimal, with residuals far above the
+tolerance. The same holds for most synthetic cases after 8 s.
 
 ## What did not help
 
