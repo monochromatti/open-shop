@@ -209,8 +209,7 @@ impl PreparedProblem<'_> {
                     network.constrain(self, &model, &pressure, &target_levels, &gates)?;
                 objective!(model, Max, (value - gate_cost) / income_unit);
                 if remaining().as_secs_f64() > 0.01 {
-                    coupled_upper_bound =
-                        solve()?.filter(|&b| feasible.is_none_or(|value| b >= value));
+                    coupled_upper_bound = solve()?.map(|b| feasible.map_or(b, |v| b.max(v)));
                     upper_bound = smallest(upper_bound, coupled_upper_bound);
                 }
             }
