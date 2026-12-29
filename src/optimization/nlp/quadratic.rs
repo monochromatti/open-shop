@@ -37,15 +37,16 @@ pub(crate) fn failure(error: piqp::Error) -> Error {
 
 /// Solve one program.
 pub(crate) fn solve(problem: &Problem, settings: Settings) -> Result<Solution, Error> {
-    solve_similar(&mut None, problem, settings)
+    solve_similar(&mut None, problem, settings, None)
 }
 
 /// Solve a program with the elimination order of the previous one if their
-/// nonzeros are in the same places.
+/// nonzeros are in the same places, optionally starting from a primal/dual `guess`.
 pub(crate) fn solve_similar(
     previous: &mut Option<Solver>,
     problem: &Problem,
     settings: Settings,
+    guess: Option<&Solution>,
 ) -> Result<Solution, Error> {
     let reused = previous.take().and_then(|mut solver| {
         solver.set_settings(settings).ok()?;
@@ -57,7 +58,10 @@ pub(crate) fn solve_similar(
         None => Solver::new(problem, settings).map_err(failure)?,
     };
     let solver = previous.insert(solver);
-    Ok(solver.solve().clone())
+    match guess {
+        Some(guess) => solver.solve_from(guess).cloned().map_err(failure),
+        None => Ok(solver.solve().clone()),
+    }
 }
 
 #[cfg(test)]
@@ -74,11 +78,40 @@ mod tests {
             let problem = Problem::new(CscMatrix::from_rows(&[[1., 0.], [0., 1.]]), vec![0.; 2])
                 .equalities(CscMatrix::from_rows(&[[1., a]]), vec![1.])
                 .bounds(vec![-10.; 2], vec![10.; 2]);
-            let solution = solve_similar(&mut solver, &problem, settings()).unwrap();
+            let solution = solve_similar(&mut solver, &problem, settings(), None).unwrap();
             assert_eq!(solution.status, Status::Solved);
             let x = 1. / (1. + a * a);
             assert!((solution.x[0] - x).abs() < 1e-7);
             assert!((solution.x[1] - a * x).abs() < 1e-7);
         }
+    }
+
+    #[test]
+    fn warm_starting_after_adding_a_binding_inequality_finds_the_new_optimum() {
+        let mut solver = None;
+        // Minimize (x0 - 1)^2 + (x1 - 2)^2 subject to x0 + x1 <= 2.2:
+        // optimum is (0.6, 1.6).
+        let first = Problem::new(CscMatrix::from_rows(&[[2., 0.], [0., 2.]]), vec![-2., -4.])
+            .inequalities(CscMatrix::from_rows(&[[1., 1.]]), vec![-10.], vec![2.2])
+            .bounds(vec![0., 0.], vec![10., 10.]);
+        let cold = solve_similar(&mut solver, &first, settings(), None).unwrap();
+        assert_eq!(cold.status, Status::Solved);
+
+        // Add a binding inequality x0 <= 0.5 violated by (0.6, 1.6) and
+        // warm-start by zero-padding the new row's duals; optimum moves to (0.5, 1.7).
+        let second = Problem::new(CscMatrix::from_rows(&[[2., 0.], [0., 2.]]), vec![-2., -4.])
+            .inequalities(
+                CscMatrix::from_rows(&[[1., 1.], [1., 0.]]),
+                vec![-10., -10.],
+                vec![2.2, 0.5],
+            )
+            .bounds(vec![0., 0.], vec![10., 10.]);
+        let mut guess = cold;
+        guess.z_lower.push(0.);
+        guess.z_upper.push(0.);
+        let warm = solve_similar(&mut solver, &second, settings(), Some(&guess)).unwrap();
+        assert_eq!(warm.status, Status::Solved);
+        assert!((warm.x[0] - 0.5).abs() < 1e-6, "x0={}", warm.x[0]);
+        assert!((warm.x[1] - 1.7).abs() < 1e-6, "x1={}", warm.x[1]);
     }
 }

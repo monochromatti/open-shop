@@ -156,6 +156,17 @@ impl Dispatcher {
                             }
                             // A complete plan from the tree takes precedence.
                             let abandon = || work.plan_waits() || deadline.check().is_err();
+                            // Before any schedule is verified, dispatch a conflict-free
+                            // rounded plan directly without waiting on the completion LP.
+                            // `Completion::near` still runs below so `plan.improve` can
+                            // refine it; `dispatched` skips re-dispatching if unchanged.
+                            if !found.load(Ordering::Relaxed)
+                                && !abandon()
+                                && let Some(candidate) =
+                                    Completion::quick_candidate(&program, &point, &columns)
+                            {
+                                value(candidate);
+                            }
                             let near = |laws| {
                                 let (program, point) = (program.clone(), point.clone());
                                 Completion::near(program, point, &columns, laws, deadline, abandon)

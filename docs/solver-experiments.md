@@ -179,6 +179,27 @@ fourteen-day Tokke–Vinje without changing equations or tolerances. Alternating
 | Tokke–Vinje, 1 September 2024, 7 days (2 rounds) | 30 | 11.44–15.48 → 11.19–11.83 | 30.20–30.35 → 30.34 | 5,774,197 → 5,774,999 |
 | `distributed`, 14 days (2 rounds) | 15 | 2.13–2.16 → 2.02–2.31 | 15.11–15.13 → 15.17–15.22 | 1,012,723 → 1,012,728 |
 
+Two further changes cut first-schedule time on fourteen-day Tokke–Vinje:
+warm-starting the dispatch quadratic program solver from the previous
+active-limit pass when newly crossed rows are at most 5% of the active rows, and
+dispatching a conflict-free rounded on/off plan directly before running the
+completion linear program while no verified schedule exists yet. Alternating
+`schedule` runs on four cores (income is the mean across rounds):
+
+| Case | Allowance (s) | First schedule before → after (s) | Return time before → after (s) | Income before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Tokke–Vinje, 1 September 2024, 14 days (3 rounds) | 45 | 28.02–28.47 → 23.29–23.94 | 45.45–45.48 → 45.49–50.13 | 12,676,190 → 12,679,011 |
+| Tokke–Vinje, 10 October 2022, 14 days (3 rounds) | 45 | 32.30–34.49 → 31.42–32.24 | 45.30–45.45 → 45.38–45.53 | 47,795,373 → 47,789,628 |
+| Tokke–Vinje, 1 September 2024, 7 days (2 rounds) | 30 | 11.54–12.33 → 10.97–11.28 | 30.19–30.24 → 30.44–30.95 | 5,775,022 → 5,774,243 |
+| `small-forebay-distributed`, 14 days (2 rounds) | 30 | 10.97–11.60 → 11.15–11.38 | 30.11–30.12 → 30.10–30.11 | 789,764 → 789,764 |
+| `distributed`, 14 days (2 rounds) | 15 | 2.18–2.27 → 2.54–2.62 | 15.14–15.28 → 15.15–15.16 | 1,012,353 → 1,013,047 |
+
+On 1 September 2024, one of the three rounds started a final dispatch step just
+before the 45-second allowance and returned at 50.1 s (the other two returned at
+45.5 s). On `distributed`, dispatching the directly rounded plan before the
+completion linear program delayed the first verified schedule by 0.35 s but
+raised final income by 694.
+
 ## What did not help
 
 | Idea | Result |
@@ -188,9 +209,12 @@ fourteen-day Tokke–Vinje without changing equations or tolerances. Alternating
 | Keep the active limits of the previous step | No consistent difference |
 | Keep all limits in every quadratic program | 7 to 9 seconds later over fourteen days |
 | Widen the initial active-limit margin in dispatch quadratic programs (5% or 10% of step reach) | 1 to 3 seconds slower over fourteen days on two Tokke–Vinje weeks; fewer retries did not offset larger factorizations |
+| Warm-start every active-limit pass in dispatch quadratic programs unconditionally | Saved 4.4 s on 1 September 2024, but slowed 10 October 2022 by 3.8 s when the first pass added thousands of newly crossed rows and stalled before restarting cold |
 | Relax the inner quadratic program residual from $10^{-9}$ to $10^{-8}$ | Same iteration count (45–50 Newton steps) and no consistent speed-up |
 | Eliminate inequality multipliers in dispatch quadratic programs too | Slower on 1 September 2024 than keeping full systems in dispatch, because reduced storage-chain inequalities are denser than bound envelopes |
 | Eliminate both equality and inequality multipliers in bound linear programs | Up to 2 seconds earlier on 10 October 2022, but added a deterministic 4.5-second overrun on 1 September 2024 (49.4–49.8 s vs 45 s) from heavier uninterruptible setup |
+| Remove intermediate allocations and re-sorting of sparse matrix entries in quadratic program reduction | Difference stayed within run-to-run spread on fourteen-day Tokke–Vinje, as reduction is a small share of dispatch time |
+| Limit completion to one thread at a time before the first verified schedule | 0.6 s faster on 1 September 2024 and `small-forebay-distributed`, but 3.5 s slower on 10 October 2022 because a later, tighter linear program finished dispatch before the first one |
 | Fewer initial rows for stored energy and unit power (−15%) | The first linear program takes as long as before |
 | Choose on/off plans from the multipliers of a dispatch | Promised 1%, but lowered income in 13 of 14 trials. A price holds for small changes of flow only |
 | Plan again with the laws near a verified schedule | 0.01 to 0.07% less income |

@@ -457,6 +457,49 @@ impl ElasticQp {
             .bounds(x_l, x_u))
     }
 
+    /// Map a previous active-limit pass's solution into the expanded problem,
+    /// zero-padding newly added rows and any elastic slack columns. Both
+    /// `old_rows` and `new_rows` must be strictly ascending.
+    fn warm_start_guess(
+        old_rows: &[usize],
+        old_sol: &Solution,
+        new_rows: &[usize],
+        n_red: usize,
+        n_vars: usize,
+    ) -> Solution {
+        debug_assert!(old_rows.windows(2).all(|w| w[0] < w[1]));
+        debug_assert!(new_rows.windows(2).all(|w| w[0] < w[1]));
+        let mut x = vec![0.0; n_vars];
+        let mut x_lower_z = vec![0.0; n_vars];
+        let mut x_upper_z = vec![0.0; n_vars];
+        let k = n_red.min(old_sol.x.len());
+        x[..k].copy_from_slice(&old_sol.x[..k]);
+        x_lower_z[..k].copy_from_slice(&old_sol.x_lower_z[..k]);
+        x_upper_z[..k].copy_from_slice(&old_sol.x_upper_z[..k]);
+        let mut z_lower = vec![0.0; new_rows.len()];
+        let mut z_upper = vec![0.0; new_rows.len()];
+        let mut i_old = 0usize;
+        for (i_new, &r_new) in new_rows.iter().enumerate() {
+            while i_old < old_rows.len() && old_rows[i_old] < r_new {
+                i_old += 1;
+            }
+            if i_old < old_rows.len() && old_rows[i_old] == r_new {
+                z_lower[i_new] = old_sol.z_lower[i_old];
+                z_upper[i_new] = old_sol.z_upper[i_old];
+            }
+        }
+        Solution {
+            status: old_sol.status,
+            x,
+            y: old_sol.y.clone(),
+            z_lower,
+            z_upper,
+            x_lower_z,
+            x_upper_z,
+            info: old_sol.info,
+        }
+    }
+
     /// The optimum for all rows, without the slacks.
     fn solve(
         &mut self,
@@ -466,6 +509,7 @@ impl ElasticQp {
     ) -> Result<Solution, Error> {
         let (h_l, h_u) = (&reduced.h_l, &reduced.h_u);
         let (m_g, tolerance) = (h_l.len(), model.settings.eps_abs);
+        let mut prev: Option<(Vec<usize>, Solution)> = None;
 
         // Each pass adds the slacks or a row, so the loop ends.
         loop {
@@ -476,13 +520,24 @@ impl ElasticQp {
             // Only the trust radius differs from the previous solve.
             program.x_lower[..reduced.n_red].copy_from_slice(&reduced.s_l);
             program.x_upper[..reduced.n_red].copy_from_slice(&reduced.s_u);
-            let mut res = quadratic::solve_similar(solver, &program, model.settings)?;
+            let guess = prev.as_ref().map(|(old_rows, old_sol)| {
+                Self::warm_start_guess(
+                    old_rows,
+                    old_sol,
+                    &self.ws_rows,
+                    reduced.n_red,
+                    program.c.len(),
+                )
+            });
+            let mut res =
+                quadratic::solve_similar(solver, &program, model.settings, guess.as_ref())?;
 
             if res.status == Status::TimeLimit {
                 return Ok(res);
             }
             if res.status != Status::Solved && !self.slack {
                 self.slack = true;
+                prev = None;
                 continue;
             }
             res.x.truncate(reduced.n_red);
@@ -496,12 +551,19 @@ impl ElasticQp {
                 }
                 let crossed =
                     |r: usize| self.g_s[r] < h_l[r] - tolerance || self.g_s[r] > h_u[r] + tolerance;
-                if (0..m_g).any(|r| !self.active[r] && crossed(r)) {
+                let n_crossed = (0..m_g).filter(|&r| !self.active[r] && crossed(r)).count();
+                if n_crossed > 0 {
                     // The next optimum may cross rows close to this one.
                     for (r, active) in self.active.iter_mut().enumerate() {
                         let distance = (self.g_s[r] - h_l[r]).min(h_u[r] - self.g_s[r]);
                         *active |= distance < self.margin;
                     }
+                    // Warm-start only when newly crossed rows are a small share
+                    // of the active set; a larger jump causes PIQP's warm start
+                    // to stall and fall back to cold start.
+                    prev = (n_crossed.saturating_mul(WARM_START_GROWTH_DIVISOR)
+                        <= self.ws_rows.len())
+                    .then(|| (self.ws_rows.clone(), res));
                     continue;
                 }
             }
@@ -538,6 +600,9 @@ const PENALTY: f64 = 10.;
 const LANDING_STEPS: f64 = 3.;
 /// PIQP iteration limit per subproblem.
 const QP_MAX_ITERATIONS: usize = 250;
+/// Warm-start the next active-limit pass only when newly crossed rows are at
+/// most `1 / WARM_START_GROWTH_DIVISOR` (5%) of the current active rows.
+const WARM_START_GROWTH_DIVISOR: usize = 20;
 
 /// Current point `x` with objective `f`, constraint values `g = c(x)`, the
 /// ∞- and 1-norms of the bound and constraint violation, and the constraint
