@@ -80,7 +80,7 @@ use crate::{
     Bounds, Error, PreparedProblem, Schedule, StorageCurve, UnitMode,
     deadline::Deadline,
     hydraulics::passage::TunnelLaw,
-    numerics::{accuracy::TENTH, time_grid::TimeDiscretization},
+    numerics::{accuracy::GAP_SHARE, time_grid::TimeDiscretization},
     operation::data::GateLaw,
     optimization::nlp::linear_expression,
 };
@@ -271,7 +271,7 @@ impl<'p> LocalLaws<'p> {
                 resistance: Bounds::new(branch.resistance, branch.resistance_max),
                 openings: opening,
                 adjustable: first && opening.min < opening.max,
-                reach: TENTH * branch.range.min.abs().max(branch.range.max.abs()),
+                reach: GAP_SHARE * branch.range.min.abs().max(branch.range.max.abs()),
             })
         };
         let mut conduits = Vec::new();
@@ -417,7 +417,7 @@ impl<'p> LocalLaws<'p> {
             let q = range.min + (range.max - range.min) * i as f64 / FLOWS as f64;
             (q, power(q, gross).min(most))
         });
-        let step = TENTH * TENTH * gross.abs().max(1.);
+        let step = GAP_SHARE * GAP_SHARE * gross.abs().max(1.);
         let (a, b) = self.problem.data.topology.unit_nodes[g];
         lines(&upper_envelope(curve)).into_iter().map(move |line| {
             let rise = power(line.middle, gross + step) - power(line.middle, gross - step);
