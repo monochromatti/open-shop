@@ -607,8 +607,10 @@ pub(crate) struct StorageDomains {
     pub mean_level: Vec<Vec<Bounds>>,
 }
 
+/// Relative accuracy of a lake's end-of-step volume bound.
+const VOLUME_ACCURACY: f64 = 1e-4;
 /// Maximum interval halvings when bounding a lake's end-of-step volume.
-const VOLUME_HALVINGS: usize = 64;
+const VOLUME_HALVINGS: usize = 24;
 
 /// The tunnels at one lake over one step.
 struct TunnelInflow<'a> {
@@ -687,10 +689,12 @@ impl TunnelInflow<'_> {
         let seconds = 3600. * self.problem.mesh.dt[self.t];
         let any = self.at(None);
         let (u_min, u_max) = (low(start), high(start));
-        let span = (u_max - u_min)
-            .max(seconds * (high(any) - low(any)))
-            .max(1.);
-        let tol = crate::numerics::accuracy::LINEAR * span;
+        let tunnel_span = seconds * (high(any) - low(any));
+        let span = (u_max - u_min).max(tunnel_span).max(1.);
+        let tol = VOLUME_ACCURACY * span;
+        if tunnel_span <= tol {
+            return side * (u_min + seconds * (low(rest) + low(any)));
+        }
         let bracket = |a: f64, b: f64| -> (f64, f64) {
             let base = a + seconds * low(rest);
             let mut lo = base + seconds * low(any);
