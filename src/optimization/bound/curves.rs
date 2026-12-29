@@ -65,7 +65,7 @@ pub(super) fn outfall_tables(
 /// until the error is small or the knot cap is reached.
 pub(super) fn bracket(f: impl Fn(f64) -> f64, sill: f64, range: Bounds) -> [TableCurve; 2] {
     const MAX_SEGMENTS: usize = 24;
-    const TARGET_SHARE: f64 = 1e-3;
+    const TARGET_SHARE: f64 = 1e-4;
     let base = sill.clamp(range.min, range.max);
     let mut initial = vec![range.min, base, range.max];
     initial.dedup();

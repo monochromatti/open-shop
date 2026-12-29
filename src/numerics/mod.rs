@@ -177,6 +177,6 @@ mod tests {
             |_a, _fa, _b, fb| fb,
             |_x, fx| fx,
         );
-        assert!(endpoint >= 1. && endpoint <= 1. + 1e-8);
+        assert!((1. ..=1. + 1e-8).contains(&endpoint));
     }
 }
