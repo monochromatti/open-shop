@@ -105,20 +105,15 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
     let base = PreparedProblem::new(&case).unwrap();
     let coarse = vec![0., 1.];
     let fine = vec![0., 0.25, 0.5, 0.75, 1.];
-    let layout = crate::model::time_layout::HydraulicLayout::local(
-        &case,
-        &base.data.topology,
-        &[coarse, fine.clone()],
-    )
-    .unwrap();
-    let mesh = crate::numerics::time_grid::TimeDiscretization::new(&case.grid, &fine).unwrap();
-    let problem = base
-        .on_layout_before(mesh, layout, 1, Deadline::default())
-        .unwrap();
+    let steps = crate::model::time_layout::TimeSteps {
+        components: vec![coarse, fine],
+        transport_substeps: 1,
+    };
+    let problem = base.on_steps(&steps, Deadline::default()).unwrap();
     let discrete = crate::optimization::start::DiscreteControls {
         unit_on: vec![vec![true]],
         gate_position: vec![vec![0]],
-        river_on: vec![],
+        river_on: vec![vec![]; case.system.rivers.len()],
     };
     let dispatch = build_dispatch(
         &problem,
@@ -153,14 +148,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         tunnel_opening: vec![vec![1.]],
         ..Default::default()
     };
-    let physical = problem
-        .reconstruct_layout(
-            &controls,
-            &problem.layout,
-            &problem.routing,
-            Deadline::default(),
-        )
-        .unwrap();
+    let physical = problem.integrate(&controls, Deadline::default()).unwrap();
     for (r, row) in variables.storage.iter().enumerate() {
         let spec = &case.system.reservoirs[r];
         for (t, variable) in row.iter().enumerate() {
@@ -175,7 +163,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
     }
     for (t, variable) in variables.tunnel_flow[0].iter().enumerate() {
         let q = result.x[variable.index()] * variables.tunnel_flow_scale[0];
-        assert!((q - physical.columns[problem.routing.columns.tunnels[0].start + t]).abs() < 1e-5);
+        assert!((q - physical.columns[problem.routing.discharges.tunnel(0, t)]).abs() < 1e-5);
     }
     // Reserve activation uses the plant's head-overlap cells, while the
     // scheduled adjustable discharge stays on the operating interval.
@@ -196,9 +184,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         activation_hours: 1.,
     });
     let reserve_base = PreparedProblem::new(&reserve_case).unwrap();
-    let reserve_problem = reserve_base
-        .on_components_before(&[vec![0., 1.], fine], 1, Deadline::default())
-        .unwrap();
+    let reserve_problem = reserve_base.on_steps(&steps, Deadline::default()).unwrap();
     let local = reserve_problem
         .dispatch_on_grid(
             discrete,
@@ -251,10 +237,7 @@ fn refined_hydraulics_preserve_original_setpoints_ramps_targets_and_energy() {
     let p = PreparedProblem::new(&case).unwrap();
     let coarse = p.reconstruct(&controls).unwrap();
     let fine = p
-        .on_mesh(
-            &[0., 0.125, 0.5, 0.75, 1.5, 2.],
-            p.routing.transport_substeps,
-        )
+        .on_mesh(&[0., 0.125, 0.5, 0.75, 1.5, 2.], 1)
         .unwrap()
         .reconstruct(&controls)
         .unwrap();
@@ -281,7 +264,7 @@ fn refined_hydraulics_preserve_original_setpoints_ramps_targets_and_energy() {
     case.limits[0] = ramp(9.);
     let p = PreparedProblem::new(&case).unwrap();
     let invalid = p
-        .on_mesh(&fine.grid, p.routing.transport_substeps)
+        .on_mesh(&fine.grid, 1)
         .unwrap()
         .reconstruct(&controls)
         .unwrap();
@@ -374,11 +357,9 @@ fn refined_dispatch_holds_discharge_and_charges_startup_once() {
         ..Default::default()
     };
     let p = PreparedProblem::new(&case).unwrap();
-    let fine = p
-        .on_mesh(&[0., 0.3, 1., 1.2, 1.5, 2.], p.routing.transport_substeps)
-        .unwrap();
+    let fine = p.on_mesh(&[0., 0.3, 1., 1.2, 1.5, 2.], 1).unwrap();
     let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.validation);
     for &q in &result.unit_flow[0][2..] {
         assert!((q - 10.).abs() < 1e-5);
     }
@@ -420,11 +401,9 @@ fn fixed_speed_pump_flows_follow_each_hydraulic_step_without_new_controls() {
         ..Default::default()
     };
     let p = PreparedProblem::new(&case).unwrap();
-    let fine = p
-        .on_mesh(&[0., 0.1, 0.4, 1.], p.routing.transport_substeps)
-        .unwrap();
+    let fine = p.on_mesh(&[0., 0.1, 0.4, 1.], 1).unwrap();
     let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.validation);
     let mut storage = 3e6;
     for (t, w) in result.grid.windows(2).enumerate() {
         let h0 = 20. + 20e-6 * storage;
@@ -450,16 +429,11 @@ fn refined_dispatch_restores_feasibility_in_a_small_reservoir_with_delayed_arriv
         ..Default::default()
     };
     let p = PreparedProblem::new(&case).unwrap();
-    let fine = p
-        .on_mesh(
-            &[0., 0.1, 0.5, 0.75, 1., 1.25, 1.5],
-            p.routing.transport_substeps,
-        )
-        .unwrap();
+    let fine = p.on_mesh(&[0., 0.1, 0.5, 0.75, 1., 1.25, 1.5], 1).unwrap();
     let initial = fine.reconstruct(&controls).unwrap();
     assert!(!initial.validation.feasible);
     let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.validation);
     assert!(
         result.storage[1]
             .iter()
@@ -524,11 +498,7 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
     let mut previous_error = f64::INFINITY;
     for steps in [1, 2, 4, 8, 16] {
         let grid: Vec<_> = (0..=steps).map(|k| 0.5 * k as f64 / steps as f64).collect();
-        let result = p
-            .on_mesh(&grid, p.routing.transport_substeps)
-            .unwrap()
-            .reconstruct(&controls)
-            .unwrap();
+        let result = p.on_mesh(&grid, 1).unwrap().reconstruct(&controls).unwrap();
         assert!(result.validation.feasible, "{:?}", result.validation);
         let (replay, estimate) = p
             .validate_replay(&result, &crate::TimeAccuracy::default())
@@ -564,13 +534,12 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
     }
     assert!(previous_error < 0.2);
     let optimized = p.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(optimized.validation.feasible, "{:?}", optimized.validation);
-    assert!(optimized.time_error.as_ref().unwrap().converged());
+    assert!(optimized.is_verified(), "{:?}", optimized.replay);
     assert!(
         (optimized.storage[0].last().unwrap() - exact).abs() < 1.,
         "end {:?}, exact {exact}, error {:?}",
         optimized.storage[0].last(),
-        optimized.time_error
+        optimized.replay
     );
     let (checked, error) = p
         .validate_replay(&optimized, &crate::TimeAccuracy::default())
@@ -583,8 +552,7 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
     let p = PreparedProblem::new(&case).unwrap();
     assert!(!p.reconstruct(&controls).unwrap().validation.feasible);
     let result = p.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
-    assert!(result.time_error.as_ref().unwrap().converged());
+    assert!(result.is_verified(), "{:?}", result.replay);
     let exact = 500. * (-3.6f64).exp();
     assert!((result.storage[0].last().unwrap() - exact).abs() < 1.);
     assert!(result.storage[0].iter().all(|&v| v > 0.));
@@ -657,13 +625,10 @@ fn validation_finds_lost_water_and_flow_through_a_closed_gate() {
         .unwrap()
         .schedule
         .expect("verified schedule");
-    assert!(result.validation.feasible, "{:?}", result.validation);
     let check = |change: &dyn Fn(&mut Schedule)| {
-        let mut changed = result.clone();
+        let mut changed = result.clone().into_inner();
         change(&mut changed);
-        crate::schedule::trajectory::evaluate(&problem.problem, changed, vec![], None, 1e-7)
-            .unwrap()
-            .validation
+        evaluated(&problem.problem, &changed).validation
     };
     // 36 m³ vanish within the hour.
     let lost = check(&|s| s.storage[0][1] -= 36.);
@@ -674,6 +639,42 @@ fn validation_finds_lost_water_and_flow_through_a_closed_gate() {
         s.tunnel_flow[0][0] += 0.01;
     });
     assert!(!leak.feasible && leak.water_balance < 1e-8);
+}
+
+#[test]
+fn validation_finds_more_flow_over_a_crest_than_its_level_permits() {
+    let mut case = reservoir_case();
+    let crest = crate::Element::opening(90., crate::Section::channel(0.1).unwrap());
+    let weir = crate::Tunnel::new("Weir", "Lake", "Brook", 50., crest);
+    case.system.tunnels = vec![weir];
+    case.system.rivers = vec![crate::River {
+        name: "Brook".into(),
+        source: "Below the weir".into(),
+        target: "Sea".into(),
+        capacity: 50.,
+        minimum_flow: 0.,
+        switching: Default::default(),
+        transport: Default::default(),
+        allocation: 1.,
+        inflow: 0.0.into(),
+        water_value: 0.,
+        history: Default::default(),
+    }];
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let controls = crate::Controls {
+        commitment: vec![vec![true]],
+        unit_flow: vec![vec![10.]],
+        river_withdrawal: vec![vec![0.]],
+        tunnel_opening: vec![vec![1.]],
+        ..Default::default()
+    };
+    let mut changed = problem.reconstruct(&controls).unwrap();
+    assert!(changed.validation.feasible, "{:?}", changed.validation);
+    changed.storage[0][1] -= 36.;
+    changed.tunnel_flow[0][0] += 0.01;
+    let validation = evaluated(&problem.problem, &changed).validation;
+    // Its own discharge falls slightly with the level.
+    assert!(!validation.feasible && (validation.water_balance - 0.01).abs() < 1e-3);
 }
 
 #[test]
@@ -695,16 +696,30 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
         .solve(&SolveOptions::default())
         .unwrap()
         .schedule
-        .expect("verified schedule");
-    assert!(result.validation.feasible, "{:?}", result.validation);
+        .expect("verified schedule")
+        .into_inner();
     result.tunnel_flow[0][0] += 1e-5;
     result.storage[0][1] -= 3600. * 1e-5;
-    let checked =
-        crate::schedule::trajectory::evaluate(&problem.problem, result, vec![], None, 1e-7)
-            .unwrap();
+    let checked = evaluated(&problem.problem, &result);
     assert!(!checked.validation.feasible);
     assert!(checked.validation.water_balance < 1e-8);
     assert!(checked.validation.pressure_balance > 0.01);
+}
+
+/// Assess the states and flows of a schedule again after a change.
+fn evaluated(problem: &PreparedProblem<'_>, schedule: &crate::Schedule) -> crate::Schedule {
+    let states = crate::hydraulics::HydraulicTrajectory {
+        storage: schedule.storage.clone(),
+        junction_head: schedule.head[problem.data.topology.nodes.junctions()].to_vec(),
+        columns: problem.routing.discharges.values(
+            &schedule.unit_flow,
+            &schedule.tunnel_flow,
+            &schedule.river_withdrawal,
+        ),
+        iterations: 0,
+    };
+    let controls = schedule.controls().unwrap();
+    crate::schedule::trajectory::evaluate(problem, &controls, states, 1e-7).unwrap()
 }
 
 /// The square of so large a flow overflows, and the loss `0 · ∞` of a lossless
@@ -726,11 +741,8 @@ fn an_undefined_pressure_error_counts_as_infinite() {
     };
     let mut schedule = problem.reconstruct(&controls).unwrap();
     assert!(schedule.validation.pressure_balance < 1e-6);
-    let joint = vec![schedule.head[1].clone()];
     schedule.tunnel_flow[0][0] = 1e200;
-    let checked =
-        crate::schedule::trajectory::evaluate(&problem.problem, schedule, joint, None, 1e-7)
-            .unwrap();
+    let checked = evaluated(&problem.problem, &schedule);
     assert!(!checked.validation.feasible);
     assert_eq!(checked.validation.pressure_balance, f64::INFINITY);
 }
@@ -805,7 +817,6 @@ fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
         .unwrap()
         .schedule
         .expect("verified schedule");
-    assert!(schedule.validation.feasible);
 
     // Verified schedule with no time left for the first bound is kept without a bound.
     let compared = session

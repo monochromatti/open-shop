@@ -680,14 +680,14 @@ fn submerged() -> Limit {
 }
 ```
 
-## Tunnel outfalls
+## Tunnels that discharge into a river
 
 Setting `discharge_river` sends the water of a tunnel into that reach while
-`target` remains the pressure reference. Outfall flow is nonnegative in the
+`target` remains the pressure reference. The flow is nonnegative in the
 declared direction; reverse flow cannot become a negative river release.
 The source loses water once, and the receiving reservoir gains it through the
 reach's arrival response. River inventory accounts for the intervening water.
-A closed outfall tunnel still disconnects pressure. Ordinary tunnels remain
+A shut gate still separates the levels. Other tunnels remain
 bidirectional. A limit can name the tunnel or the arrivals from its river.
 
 ## Waits after closing a gate

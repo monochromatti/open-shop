@@ -55,19 +55,13 @@ pub fn river(name: &str, source: &str, target: &str, capacity: f64) -> River {
     }
 }
 
-/// A schedule of the case that satisfies every physical and operating limit.
-pub fn solve(case: &ScheduleCase) -> Schedule {
-    let schedule = try_solve(case).unwrap();
-    assert!(
-        schedule.validation.feasible,
-        "{:?}, status {:?}",
-        schedule.validation, schedule.solver_status
-    );
-    schedule
+/// A verified schedule of the case.
+pub fn solve(case: &ScheduleCase) -> VerifiedSchedule {
+    try_solve(case).unwrap()
 }
 
 /// What the solver returns, if a verified schedule was found.
-pub fn try_solve(case: &ScheduleCase) -> Result<Schedule, Error> {
+pub fn try_solve(case: &ScheduleCase) -> Result<VerifiedSchedule, Error> {
     SchedulingProblem::new(case)?
         .solve(&SolveOptions::default())?
         .schedule
@@ -168,7 +162,7 @@ pub fn rate(name: &str, quantity: Quantity) -> Limit {
 
 /// A verified schedule whose finite bound reached the requested gap.
 pub struct ReachedSchedule {
-    pub schedule: Schedule,
+    pub schedule: VerifiedSchedule,
     pub bound: ObjectiveBound,
 }
 

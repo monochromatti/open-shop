@@ -6,7 +6,7 @@
 //! ```text
 //!   f ≤ z(t) ≤ f + max_change
 //! ```
-use super::limits::{Measured, Place, ResolvedLimit, Window};
+use super::limits::{Place, ResolvedLimit, Window};
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{Bounds, Error, ScheduleCase, numerics::LinearForm, river::Routing};
 
@@ -50,9 +50,7 @@ impl LevelEquations {
                 let hi = past.max.max(r.storage.max);
                 r.level.validate(Bounds::new(lo, hi), &r.name)?;
             }
-            let own = limits.iter().filter(|l| {
-                l.place == Place::LevelRange && matches!(l.measured, Measured::Level(k) if k == i)
-            });
+            let own = limits.iter().filter(|l| l.place == Place::LevelRange(i));
             for (limit, times) in own.filter_map(|l| match l.input.observed() {
                 Window::Periods(times) => Some((l, times)),
                 _ => None,

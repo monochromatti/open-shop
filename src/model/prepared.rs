@@ -4,7 +4,10 @@ use crate::{
     Error, ScheduleCase, ScheduleTime,
     deadline::Deadline,
     economics::water_value_change,
-    model::{Topology, time_layout::HydraulicLayout},
+    model::{
+        Node, Topology,
+        time_layout::{HydraulicLayout, TimeSteps},
+    },
     numerics::{LinearForm, time_grid::TimeDiscretization},
     operation::{
         data::OperatingData, gate_interlocks::GateInterlocks, level_windows::LevelEquations,
@@ -27,10 +30,14 @@ pub(crate) struct PreparedCase<'a> {
 }
 
 /// One finite-dimensional model. No saved-plan or solver state.
+/// Only `discretize` builds one, so its parts share `layout`.
 pub(crate) struct PreparedProblem<'a> {
     pub data: Arc<PreparedCase<'a>>,
-    pub mesh: TimeDiscretization,
     pub layout: HydraulicLayout,
+    /// All steps of `layout` in one partition.
+    pub mesh: TimeDiscretization,
+    /// The time partitions of schedules on this model.
+    pub time: ScheduleTime,
     pub routing: Routing,
     pub limits: LimitEquations,
     pub level_windows: LevelEquations,
@@ -43,12 +50,18 @@ impl<'a> PreparedProblem<'a> {
     /// mid-range junction head and fixed boundary head.
     pub fn initial_heads(&self) -> Vec<f64> {
         let s = &self.case().system;
-        s.reservoirs
-            .iter()
-            .map(|r| r.level.trial_level(r.initial_storage))
-            .chain((self.data.operating.junctions.iter()).map(|j| (j[0].min + j[0].max) / 2.))
-            .chain(self.data.operating.boundary_heads(0))
-            .collect()
+        let operating = &self.data.operating;
+        let head = |node| match node {
+            Node::Reservoir(r) => {
+                let reservoir = &s.reservoirs[r];
+                reservoir.level.trial_level(reservoir.initial_storage)
+            }
+            Node::Junction(j) => {
+                (operating.junctions[j][0].min + operating.junctions[j][0].max) / 2.
+            }
+            Node::Boundary(b) => operating.boundaries[b][0],
+        };
+        self.data.topology.nodes.iter().map(head).collect()
     }
 
     pub fn new(case: &'a ScheduleCase) -> Result<Self, Error> {
@@ -75,7 +88,6 @@ impl<'a> PreparedProblem<'a> {
                 reserves: Arc::new(reserves),
                 terminal: Arc::new(terminal),
             }),
-            mesh,
             layout,
             substeps,
             Deadline::default(),
@@ -91,56 +103,24 @@ impl<'a> PreparedProblem<'a> {
         let case = self.case();
         let mesh = TimeDiscretization::new(&case.grid, grid)?;
         let layout = HydraulicLayout::common(case, &self.data.topology, &mesh)?;
-        self.on_layout_before(mesh, layout, transport_substeps, Deadline::default())
+        let data = Arc::clone(&self.data);
+        Self::discretize(data, layout, transport_substeps, Deadline::default())
     }
 
-    /// Every time in the operating grid and in the given ones.
-    pub fn common_grid(&self, grids: &[Vec<f64>]) -> Vec<f64> {
-        let mut common = self.case().grid.clone();
-        common.extend(grids.iter().flatten());
-        common.sort_unstable_by(f64::total_cmp);
-        common.dedup();
-        common
-    }
-
-    pub fn on_components_before(
-        &self,
-        grids: &[Vec<f64>],
-        transport_substeps: usize,
-        deadline: Deadline,
-    ) -> Result<Self, Error> {
+    /// The same case on other steps.
+    pub fn on_steps(&self, steps: &TimeSteps, deadline: Deadline) -> Result<Self, Error> {
         deadline.check()?;
-        let layout = HydraulicLayout::local(self.case(), &self.data.topology, grids)?;
-        let mesh = TimeDiscretization::new(&self.case().grid, &self.common_grid(grids))?;
-        self.on_layout_before(mesh, layout, transport_substeps, deadline)
+        let layout = HydraulicLayout::local(self.case(), &self.data.topology, &steps.components)?;
+        let data = Arc::clone(&self.data);
+        Self::discretize(data, layout, steps.transport_substeps, deadline)
     }
 
-    pub fn on_time_before(
-        &self,
-        time: &ScheduleTime,
-        transport_substeps: usize,
-        deadline: Deadline,
-    ) -> Result<Self, Error> {
+    /// The same case on exactly the time partitions of a schedule.
+    pub fn on_time(&self, time: &ScheduleTime, deadline: Deadline) -> Result<Self, Error> {
         deadline.check()?;
         let layout = HydraulicLayout::from_time(self.case(), &self.data.topology, time)?;
-        let mesh = TimeDiscretization::new(&self.case().grid, &time.observation_grid())?;
-        self.on_layout_before(mesh, layout, transport_substeps, deadline)
-    }
-
-    pub fn on_layout_before(
-        &self,
-        mesh: TimeDiscretization,
-        layout: HydraulicLayout,
-        transport_substeps: usize,
-        deadline: Deadline,
-    ) -> Result<Self, Error> {
-        Self::discretize(
-            Arc::clone(&self.data),
-            mesh,
-            layout,
-            transport_substeps,
-            deadline,
-        )
+        let data = Arc::clone(&self.data);
+        Self::discretize(data, layout, time.transport_substeps(), deadline)
     }
 
     /// The same time steps with other operating limits.
@@ -149,16 +129,14 @@ impl<'a> PreparedProblem<'a> {
         data.operating = operating;
         Self::discretize(
             Arc::new(data),
-            self.mesh.clone(),
             self.layout.clone(),
-            self.routing.transport_substeps,
+            self.time.transport_substeps(),
             deadline,
         )
     }
 
     fn discretize(
         data: Arc<PreparedCase<'a>>,
-        mesh: TimeDiscretization,
         layout: HydraulicLayout,
         transport_substeps: usize,
         deadline: Deadline,
@@ -178,6 +156,8 @@ impl<'a> PreparedProblem<'a> {
             deadline,
         )?;
         deadline.check()?;
+        let mesh = layout.common_mesh()?;
+        let time = layout.schedule_time(topology, routing.transport_substeps);
         let limits = LimitEquations::new(case, &routing, topology, operating, &layout)?;
         let level_windows = LevelEquations::new(case, &operating.limits, &routing, &layout)?;
         let operating_points = OperatingPoints::new(case, &routing, &mesh, &layout, topology);
@@ -185,8 +165,9 @@ impl<'a> PreparedProblem<'a> {
             water_value_change(topology, &routing, operating, &layout, &data.terminal);
         Ok(Self {
             data,
-            mesh,
             layout,
+            mesh,
+            time,
             routing,
             limits,
             level_windows,

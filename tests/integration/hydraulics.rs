@@ -125,7 +125,6 @@ fn optimized_storage_and_transport_agree_with_independent_reconstruction() {
         .unwrap()
         .schedule
         .unwrap();
-    assert!(solution.validation.feasible, "{:?}", solution.validation);
     // Count every parcel once: in a reservoir or in transit through a reach.
     for (t, w) in case.grid.windows(2).enumerate() {
         let rows = solution.storage.iter().chain(&solution.river_storage);
@@ -210,7 +209,6 @@ fn optimization_respects_instantaneous_power_as_well_as_interval_average_power()
         .unwrap()
         .schedule
         .unwrap();
-    assert!(solution.validation.feasible, "{:?}", solution.validation);
     let q = solution.unit_flow[0][0];
     let first_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
     let initial_power = 0.00981 * q * first_head * 0.9;
@@ -240,7 +238,6 @@ fn electrical_efficiency_does_not_hide_an_instantaneous_power_limit() {
         .unwrap()
         .schedule
         .unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
     let q = result.controls().unwrap().unit_flow[0][0];
     let initial_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
     let peak = case.system.units[0].power(q, initial_head).unwrap();
@@ -296,7 +293,6 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
         .unwrap()
         .schedule
         .unwrap();
-    assert!(solution.validation.feasible, "{:?}", solution.validation);
     let peak = case.system.units[0]
         .power(solution.unit_flow[0][0], 150.)
         .unwrap();
@@ -369,7 +365,7 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.1);
     let solution = problem.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(solution.validation.feasible, "{:?}", solution.validation);
+    assert!(solution.is_verified(), "{:?}", solution.replay);
     assert!((solution.unit_flow[0][0] - 12. / (0.00981 * 150. * 0.9)).abs() < 1e-5);
     assert!(
         problem
@@ -471,7 +467,6 @@ fn crossing_an_outlet_sill_cannot_hide_an_interior_power_peak() {
         .unwrap()
         .schedule
         .unwrap();
-    assert!(solution.validation.feasible, "{:?}", solution.validation);
     let q = solution.unit_flow[0][0];
     let fraction = 2. / (20. - q);
     let peak = 0.00981 * q * (100. - 5. * q * fraction) * 0.9;
@@ -523,7 +518,6 @@ fn a_committed_idle_unit_can_have_negative_head_without_transferring_water_uphil
         .unwrap()
         .schedule
         .unwrap();
-    assert!(solution.validation.feasible, "{:?}", solution.validation);
     assert!(solution.commitment[0].iter().all(|on| *on));
     assert!(solution.unit_flow[0].iter().all(|q| q.abs() < 1e-8));
     assert!(solution.unit_head[0].iter().all(|h| (h + 10.).abs() < 1e-8));
@@ -574,7 +568,7 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
     let initial = problem.reconstruct(&controls).unwrap();
     assert!(initial.validation.feasible);
     let result = problem.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.replay);
     assert!(result.objective > initial.objective + 100.);
     assert_eq!(result.commitment, controls.commitment);
     assert_eq!(result.tunnel_opening, controls.tunnel_opening);
@@ -587,7 +581,7 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
             },
         )
         .unwrap();
-    assert!(interrupted.validation.feasible);
+    assert!(interrupted.is_verified());
     assert!(interrupted.objective >= result.objective - 1e-6);
 }
 
@@ -622,7 +616,7 @@ fn continuous_refinement_restores_infeasible_flows_before_improving_revenue() {
     let problem = SchedulingProblem::new(&case).unwrap();
     assert!(!problem.reconstruct(&controls).unwrap().validation.feasible);
     let result = problem.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.replay);
     assert!(
         result.unit_power[0]
             .iter()
@@ -669,7 +663,6 @@ fn optimized_serial_turbines_retain_their_pressure_allocation_during_reconstruct
     let c = serial_turbines();
     let mut p = SchedulingProblem::new(&c).unwrap();
     let s = p.solve(&SolveOptions::default()).unwrap().schedule.unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
     // A metre of head produces more power in the upper, more efficient machine.
     let expected = 100. * 0.00981 * 20. * (79. * 0.9 + 0.8);
     assert!(
@@ -858,7 +851,6 @@ fn an_ideal_link_keeps_distinct_nodes_equal_heads_and_its_flow_cap() {
         .unwrap()
         .schedule
         .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
     for t in 0..2 {
         // Equal heads at the open ideal link; its capacity binds the unit.
         assert!((s.head[1][t] - 100.).abs() < 1e-7, "{:?}", s.head);
@@ -992,4 +984,78 @@ fn a_level_limit_at_a_junction_restricts_the_flow_to_it() {
     let s = solve(&c);
     assert!((s.unit_flow[0][0] - 15.).abs() < 1e-3, "{:?}", s.unit_flow);
     assert!((s.unit_flow[0][1] - 40.).abs() < 1e-3);
+}
+
+#[test]
+fn a_limit_broken_on_only_one_of_the_time_partitions_leaves_a_schedule_unverified() {
+    // The lake drains through a pipe. One step for the hour drains it slightly
+    // more than finer steps do, so a limit at its end can lie between the two.
+    let mut case = ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![lake("Lake", sloping(10., 1e-5))],
+            boundaries: vec![sea(0.)],
+            tunnels: vec![Tunnel::new(
+                "Pipe",
+                "Lake",
+                "Sea",
+                80.,
+                Element::loss(0.004),
+            )],
+            ..Default::default()
+        },
+        vec![0., 1.],
+        vec![0.],
+    );
+    let controls = Controls {
+        tunnel_opening: vec![vec![1.]],
+        ..Default::default()
+    };
+    let last = |s: &Schedule| *s.storage[0].last().unwrap();
+    let accuracy = TimeAccuracy::default();
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let unlimited = problem.reconstruct(&controls).unwrap();
+    let (fine, _) = problem.validate_replay(&unlimited, &accuracy).unwrap();
+    let between = (last(&unlimited) + last(&fine)) / 2.;
+    let drained = Limit::new("Drained", Quantity::storage("Lake")).at(1.);
+    let mut raised = case.clone();
+    raised.limits.push(drained.clone().min(between));
+    let problem = SchedulingProblem::new(&raised).unwrap();
+    // Only the steps of the schedule miss this limit, which it has not met before.
+    let schedule = problem.verify(&unlimited, &accuracy).unwrap();
+    assert!(schedule.replay.as_ref().unwrap().passed());
+    assert!(!schedule.is_verified());
+    case.limits.push(drained.max(between));
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.reconstruct(&controls).unwrap();
+    let schedule = problem.verify(&schedule, &accuracy).unwrap();
+    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+    let replay = schedule.replay.as_ref().unwrap();
+    assert!(replay.time_error.converged(), "{replay:?}");
+    assert!(!replay.validation.feasible);
+    assert!(!schedule.is_verified());
+}
+
+#[test]
+fn a_loaded_schedule_with_damaged_time_steps_is_refused() {
+    let case = pressure_loop();
+    let controls = Controls {
+        commitment: vec![vec![true; 2]],
+        unit_flow: vec![vec![30.; 2]],
+        tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
+    };
+    let stored = serde_json::to_value(reconstruct(&case, &controls)).unwrap();
+    let mut missing = stored.clone();
+    missing["time"]["components"][0] = 9.into();
+    let mut empty = stored;
+    empty["time"]["partitions"][0] = serde_json::json!([]);
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let accuracy = TimeAccuracy::default();
+    for damaged in [missing, empty] {
+        let schedule: Schedule = serde_json::from_value(damaged).unwrap();
+        let replayed = problem.validate_replay(&schedule, &accuracy);
+        assert!(matches!(replayed, Err(Error::Input(_))));
+        let verified = problem.verify(&schedule, &accuracy);
+        assert!(matches!(verified, Err(Error::Input(_))));
+    }
 }

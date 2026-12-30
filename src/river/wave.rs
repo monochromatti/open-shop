@@ -24,13 +24,7 @@ impl RiverWave {
                 "river releases must be finite and nonnegative".into(),
             ));
         }
-        Self::from_affine_releases(
-            grid,
-            release.iter().map(|&constant| LinearForm {
-                constant,
-                ..Default::default()
-            }),
-        )
+        Self::from_affine_releases(grid, release.iter().map(|&rate| LinearForm::constant(rate)))
     }
 
     pub(crate) fn from_affine_releases(
@@ -291,10 +285,7 @@ impl RiverWave {
     /// One polynomial with known coefficients per interval. Constant rows
     /// keep the wave constant; otherwise all rows are raised to one degree.
     pub(crate) fn from_rows(grid: &[f64], rows: &[Vec<f64>]) -> Result<Self, Error> {
-        let constant = |&constant: &f64| LinearForm {
-            constant,
-            ..Default::default()
-        };
+        let constant = |&rate: &f64| LinearForm::constant(rate);
         if rows.iter().all(|row| row.len() == 1) {
             return Self::from_affine_releases(grid, rows.iter().flatten().map(constant));
         }
@@ -317,14 +308,7 @@ impl RiverWave {
             self.grid.clone(),
             self.bernstein_values(columns)
                 .into_iter()
-                .map(|row| {
-                    row.into_iter()
-                        .map(|constant| LinearForm {
-                            constant,
-                            ..Default::default()
-                        })
-                        .collect()
-                })
+                .map(|row| row.into_iter().map(LinearForm::constant).collect())
                 .collect(),
         )
     }

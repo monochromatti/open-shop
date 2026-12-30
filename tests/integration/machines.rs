@@ -274,7 +274,6 @@ fn an_electrical_efficiency_table_needs_only_the_on_state_power_range() {
         .unwrap()
         .schedule
         .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
     // Low price: off with exactly zero power and flow. High price: full power,
     // with shaft power 10 / 0.95 MW delivered by 0.00981 q 100 m 0.9.
     assert_eq!((s.unit_power[0][0], s.unit_flow[0][0]), (0., 0.));
@@ -365,7 +364,6 @@ fn a_pump_motor_table_sets_electrical_input_without_changing_the_water() {
             .unwrap()
             .schedule
             .unwrap();
-        assert!(s.validation.feasible, "{:?}", s.validation);
         let mut upper = 10e6;
         let mut lower = 10e6;
         for t in 0..3 {

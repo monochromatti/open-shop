@@ -17,9 +17,9 @@ use crate::{
     Error, ScheduleCase, deadline::Deadline, model::Topology, model::time_layout::HydraulicLayout,
     numerics::time_grid::TimeDiscretization,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
-use crate::numerics::{LinearForm, accuracy::PHYSICAL};
+use crate::numerics::LinearForm;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReleaseSeries {
@@ -71,39 +71,83 @@ pub(crate) enum TransferEquation {
         partition_end: bool,
     },
 }
-/// Flat columns of physical discharge, in object order. Each range
-/// belongs to that object's own interval partition.
+
+/// Flat columns of physical discharge: the flows of units, the flows of tunnels
+/// and the withdrawals into rivers. Each object has one column for every step
+/// of its own partition, and a river that starts at a junction has none.
 pub(crate) struct DischargeColumns {
-    pub units: Vec<std::ops::Range<usize>>,
-    pub tunnels: Vec<std::ops::Range<usize>>,
-    pub outlets: Vec<std::ops::Range<usize>>,
+    pub units: Vec<Range<usize>>,
+    pub tunnels: Vec<Range<usize>>,
+    pub withdrawals: Vec<Range<usize>>,
     pub len: usize,
 }
+
 impl DischargeColumns {
-    fn new(case: &ScheduleCase, layout: &HydraulicLayout, outlets: &[usize]) -> Self {
-        let mut next = 0;
-        let mut range = |mesh: &TimeDiscretization| {
-            let start = next;
-            next += mesh.dt.len();
-            start..next
+    /// Columns for objects with the given numbers of steps.
+    pub fn new(
+        units: impl IntoIterator<Item = usize>,
+        tunnels: impl IntoIterator<Item = usize>,
+        withdrawals: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        let mut len = 0;
+        let mut range = |steps: usize| {
+            let start = len;
+            len += steps;
+            start..len
         };
-        let units = (0..case.system.units.len())
-            .map(|g| range(layout.unit_flow(g)))
-            .collect();
-        let tunnels = (0..case.system.tunnels.len())
-            .map(|e| range(layout.tunnel(e)))
-            .collect();
-        let outlets = outlets
-            .iter()
-            .map(|&e| range(layout.outlet(e).unwrap()))
-            .collect();
         Self {
-            units,
-            tunnels,
-            outlets,
-            len: next,
+            units: units.into_iter().map(&mut range).collect(),
+            tunnels: tunnels.into_iter().map(&mut range).collect(),
+            withdrawals: withdrawals.into_iter().map(&mut range).collect(),
+            len,
         }
     }
+
+    pub fn unit(&self, g: usize, step: usize) -> usize {
+        column(&self.units[g], step)
+    }
+    pub fn tunnel(&self, e: usize, step: usize) -> usize {
+        column(&self.tunnels[e], step)
+    }
+    pub fn withdrawal(&self, r: usize, step: usize) -> usize {
+        column(&self.withdrawals[r], step)
+    }
+
+    /// Unit and step of a column, if it is the flow of a unit.
+    pub fn unit_at(&self, column: usize) -> Option<(usize, usize)> {
+        let g = self.units.iter().position(|r| r.contains(&column))?;
+        Some((g, column - self.units[g].start))
+    }
+    pub fn is_withdrawal(&self, column: usize) -> bool {
+        self.withdrawals.iter().any(|r| r.contains(&column))
+    }
+
+    /// Column values, in m³/s, from the rows of every unit, tunnel and river.
+    pub fn values<T: Clone>(
+        &self,
+        flow: &[Vec<T>],
+        tunnel: &[Vec<T>],
+        withdrawal: &[Vec<T>],
+    ) -> Vec<T> {
+        let mut values = Vec::with_capacity(self.len);
+        for (ranges, rows) in [
+            (&self.units, flow),
+            (&self.tunnels, tunnel),
+            (&self.withdrawals, withdrawal),
+        ] {
+            assert_eq!(ranges.len(), rows.len());
+            for (range, row) in ranges.iter().zip(rows).filter(|(r, _)| !r.is_empty()) {
+                assert_eq!(range.len(), row.len());
+                values.extend_from_slice(row);
+            }
+        }
+        values
+    }
+}
+
+fn column(steps: &Range<usize>, step: usize) -> usize {
+    assert!(step < steps.len());
+    steps.start + step
 }
 
 pub(crate) struct Routing {
@@ -111,14 +155,11 @@ pub(crate) struct Routing {
     pub transport_substeps: usize,
     pub has_dispersion: bool,
     pub has_projection: bool,
-    pub primary_columns: usize,
-    pub columns: DischargeColumns,
-    /// Derived river-flow and released-transfer equations, in upstream-to-downstream order.
+    /// The discharges on which every river flow depends.
+    pub discharges: DischargeColumns,
+    /// Derived river-flow and released-transfer equations, in upstream-to-downstream
+    /// order. Each adds one column after the discharges.
     pub transfers: Vec<TransferEquation>,
-    /// Reservoir-source reach indices, in decision-variable order.
-    pub outlets: Vec<usize>,
-    /// Columns are unit flows, tunnel flows, then reservoir river releases;
-    /// each block is interval-major. Shared reference fluxes follow these inputs.
     pub releases: Vec<ReleaseSeries>,
     /// Mean downstream arrival rate, reach by hydraulic cell, m³/s.
     pub arrivals: Vec<Vec<LinearForm>>,
@@ -231,145 +272,18 @@ impl Routing {
     ) -> Result<Self, Error> {
         deadline.check()?;
         let s = &case.system;
-        let (start, end) = (case.grid[0], *case.grid.last().unwrap());
-        let reservoirs: HashMap<_, _> = s
-            .reservoirs
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.name.as_str(), i))
-            .collect();
-        let mut names = HashMap::new();
-        let mut outlets = Vec::new();
-        let mut outlet_index = vec![None; s.rivers.len()];
-        let mut upstream = vec![Vec::new(); s.rivers.len()];
-        let mut outgoing: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        let junctions = s.junctions();
-        for (i, r) in s.rivers.iter().enumerate() {
-            if r.name.is_empty()
-                || names.insert(r.name.as_str(), i).is_some()
-                || r.source.is_empty()
-                || r.target.is_empty()
-                || r.source == r.target
-                || s.reservoirs.iter().any(|n| n.name == r.name)
-                || s.boundaries.iter().any(|n| n.name == r.name)
-                || [&r.source, &r.target]
-                    .iter()
-                    .any(|n| junctions.contains(&n.as_str()))
-                || s.boundaries.iter().any(|n| n.name == r.source)
-                || !r.capacity.is_finite()
-                || r.capacity <= 0.
-                || !r.allocation.is_finite()
-                || !(0. ..=1.).contains(&r.allocation)
-                || !r.water_value.is_finite()
-            {
-                return Err(Error::Input(format!(
-                    "{}: invalid river endpoints, capacity, delay or allocation",
-                    r.name
-                )));
-            }
-            r.transport.validate(r.capacity, end)?;
-            // Releases may be negative by the rounding error of their polynomials.
-            r.history.validate(&r.name, start)?;
-            let tolerance = PHYSICAL * r.capacity.max(1.);
-            if r.history
-                .values
-                .iter()
-                .any(|row| extrema(row).any(|(_, rate)| rate < -tolerance))
-            {
-                return Err(Error::Input(format!(
-                    "{}: past releases must be nonnegative",
-                    r.name
-                )));
-            }
-            if let crate::RiverTransport::Distributed { curves } = &r.transport
-                && curves.len() > 1
-                && r.history
-                    .values
-                    .iter()
-                    .any(|row| row.len() > 1 || row[0] > curves.last().unwrap().reference_flow())
-            {
-                return Err(Error::Input(format!(
-                    "{}: a delay that depends on flow needs past releases held within its flow range",
-                    r.name
-                )));
-            }
-            if reservoirs.contains_key(r.source.as_str()) {
-                if r.allocation != 1. {
-                    return Err(Error::Input(format!(
-                        "{}: allocation applies only at river junctions",
-                        r.name
-                    )));
-                }
-                outlet_index[i] = Some(outlets.len());
-                outlets.push(i);
-            } else {
-                outgoing.entry(&r.source).or_default().push(i);
-                upstream[i] = s
-                    .rivers
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(j, u)| (u.target == r.source).then_some(j))
-                    .collect();
-            }
-        }
-        for (name, edges) in &outgoing {
-            if (edges.iter().map(|&i| s.rivers[i].allocation).sum::<f64>() - 1.).abs() > 1e-12 {
-                return Err(Error::Input(format!(
-                    "{name}: outgoing river allocations must sum to one"
-                )));
-            }
-        }
-        for r in &s.rivers {
-            if !reservoirs.contains_key(r.target.as_str())
-                && !s.boundaries.iter().any(|b| b.name == r.target)
-                && !outgoing.contains_key(r.target.as_str())
-            {
-                return Err(Error::Input(format!(
-                    "{}: river target {} has no outgoing reach",
-                    r.name, r.target
-                )));
-            }
-        }
-        for (i, r) in s.rivers.iter().enumerate() {
-            if outlet_index[i].is_none()
-                && upstream[i].is_empty()
-                && operating.river_inflow[i].iter().all(|q| *q == 0.)
-                && !topology.unit_outfalls.contains(&Some(i))
-                && !topology.tunnel_outfalls.contains(&Some(i))
-            {
-                return Err(Error::Input(format!(
-                    "{}: river source {} has no incoming reach, outfall or inflow",
-                    r.name, r.source
-                )));
-            }
-        }
-        let mut order = Vec::new();
-        let mut visited = vec![false; s.rivers.len()];
-        while order.len() < s.rivers.len() {
-            let before = order.len();
-            for i in 0..s.rivers.len() {
-                if !visited[i] && upstream[i].iter().all(|&j| visited[j]) {
-                    order.push(i);
-                    visited[i] = true;
-                }
-            }
-            if order.len() == before {
-                return Err(Error::Input(
-                    "river cycles require an intervening reservoir".into(),
-                ));
-            }
-        }
-        let columns = DischargeColumns::new(case, layout, &outlets);
+        let steps = |mesh: &TimeDiscretization| mesh.dt.len();
+        let columns = DischargeColumns::new(
+            (0..s.units.len()).map(|g| steps(layout.unit_flow(g))),
+            (0..s.tunnels.len()).map(|e| steps(layout.tunnel(e))),
+            (0..s.rivers.len()).map(|r| layout.withdrawal(r).map_or(0, steps)),
+        );
         paths::build(
             case,
             topology,
             operating,
             layout,
             columns,
-            outlets,
-            &outlet_index,
-            &upstream,
-            &order,
             transport_substeps,
             deadline,
         )
@@ -413,48 +327,31 @@ impl Routing {
     }
 
     pub fn physical_columns(&self, schedule: &crate::Schedule) -> Vec<f64> {
-        let mut columns = self.primary_column_values(
+        self.with_transfers(self.discharges.values(
             &schedule.unit_flow,
             &schedule.tunnel_flow,
             &schedule.river_withdrawal,
-        );
-        self.complete_columns(&mut columns);
-        columns
+        ))
     }
 
-    /// Primary column values in m³/s: unit flows, tunnel flows and outlet
-    /// withdrawals, each by interval. `withdrawal` is indexed by river.
-    pub fn primary_column_values(
-        &self,
-        flow: &[Vec<f64>],
-        tunnel: &[Vec<f64>],
-        withdrawal: &[Vec<f64>],
-    ) -> Vec<f64> {
-        flow.iter()
-            .flatten()
-            .chain(tunnel.iter().flatten())
-            .chain(self.outlets.iter().flat_map(|&r| &withdrawal[r]))
-            .copied()
-            .collect()
-    }
-
-    /// Complete physical routing values in dependency order. This is also used
-    /// to validate a solver result independently of its lifted transfer variables.
-    pub fn complete_columns(&self, columns: &mut Vec<f64>) {
-        debug_assert_eq!(columns.len(), self.primary_columns);
+    /// The discharges followed by the transfers that depend on them. This is
+    /// also used to validate a solver result independently of its lifted
+    /// transfer variables.
+    pub fn with_transfers(&self, mut columns: Vec<f64>) -> Vec<f64> {
+        assert_eq!(columns.len(), self.discharges.len);
         for e in &self.transfers {
             let value = match e {
-                TransferEquation::Linear { flow } => flow.value(columns),
+                TransferEquation::Linear { flow } => flow.value(&columns),
                 TransferEquation::Fraction { flow, fraction, .. } => {
-                    fraction.data(flow.value(columns)).value
+                    fraction.data(flow.value(&columns)).value
                 }
             };
             columns.push(value);
         }
+        columns
     }
 }
 
-/// Interior stationary point of a quadratic on [0,1], from its three values.
 /// Partition each release into reference-distribution fluxes. Only J−1
 /// nonlinear fluxes are needed: the last equals total release minus the others.
 /// Every arrival and inventory observation reuses this partition, so its size
@@ -462,7 +359,7 @@ impl Routing {
 fn reference_fluxes(
     transport: &crate::RiverTransport,
     series: &mut ReleaseSeries,
-    primary_columns: usize,
+    discharges: usize,
     transfers: &mut Vec<TransferEquation>,
 ) -> Vec<Vec<LinearForm>> {
     let references = match transport {
@@ -480,7 +377,7 @@ fn reference_fluxes(
             // nonlinear reference partitioning so each transfer term stays scalar
             // and the remainder flux does not re-expand upstream terms.
             if references.len() > 1 && q.coefficients.len() > 2 {
-                let index = primary_columns + transfers.len();
+                let index = discharges + transfers.len();
                 transfers.push(TransferEquation::Linear { flow: q.clone() });
                 *q = LinearForm::variable(index, 1.);
             }
@@ -494,12 +391,9 @@ fn reference_fluxes(
                     coefficients,
                 };
                 let column = if q.coefficients.is_empty() {
-                    LinearForm {
-                        constant: fraction.data(q.constant).value,
-                        ..Default::default()
-                    }
+                    LinearForm::constant(fraction.data(q.constant).value)
                 } else {
-                    let index = primary_columns + transfers.len();
+                    let index = discharges + transfers.len();
                     transfers.push(TransferEquation::Fraction {
                         flow: q.clone(),
                         fraction: std::sync::Arc::new(fraction),
@@ -644,11 +538,11 @@ mod tests {
             )
             .unwrap();
         assert!(
-            resolved.validation.feasible,
+            resolved.is_verified(),
             "{:?} {:?}",
-            resolved.validation, resolved.time_error
+            resolved.validation,
+            resolved.replay
         );
-        assert!(resolved.time_error.as_ref().unwrap().converged());
         // The basins need finer steps than the lake above them.
         assert!(resolved.time.node(1).len() > resolved.time.node(0).len());
         // Verify physical conservation over the entire watercourse, including
@@ -698,7 +592,6 @@ mod tests {
                     .all(|(a, b)| (a - b).abs() < 1e-5)
             );
         }
-        assert!(saved.validation.feasible && saved.time_error.as_ref().unwrap().converged());
         let k = resolved.time.node(1).iter().position(|&t| t == 2.).unwrap();
         let initial = resolved.storage[1][k];
         restored.advance(2.).unwrap();
@@ -760,27 +653,21 @@ mod tests {
             vec![fine.clone(), c.grid.clone()],
             vec![c.grid.clone(), fine.clone()],
         ] {
-            let layout = HydraulicLayout::local(&c, &p.data.topology, &grids).unwrap();
-            let routing = Routing::on_layout(
-                &c,
-                &p.data.topology,
-                &p.data.operating,
-                &layout,
-                2,
-                Deadline::default(),
-            )
-            .unwrap();
-            let mut local = p
-                .reconstruct_layout(&controls, &layout, &routing, Deadline::default())
-                .unwrap();
-            routing.complete_columns(&mut local.columns);
+            let steps = crate::model::time_layout::TimeSteps {
+                components: grids,
+                transport_substeps: 2,
+            };
+            let refined = p.on_steps(&steps, Deadline::default()).unwrap();
+            let (layout, routing) = (&refined.layout, &refined.routing);
+            let local = refined.integrate(&controls, Deadline::default()).unwrap();
+            let values = routing.with_transfers(local.columns);
             let receiver = layout.node(1);
             for (k, w) in receiver.grid.windows(2).enumerate() {
                 let mut volume = 0.;
                 for (i, river) in c.system.rivers.iter().enumerate() {
                     let source = layout.node(0);
-                    let columns = &routing.columns;
-                    let range = [&columns.tunnels[0], &columns.outlets[0]][i].clone();
+                    let columns = &routing.discharges;
+                    let range = [&columns.tunnels[0], &columns.withdrawals[1]][i].clone();
                     let series = river
                         .history
                         .times
@@ -792,7 +679,7 @@ mod tests {
                                 .grid
                                 .windows(2)
                                 .map(|w| (w[0], w[1]))
-                                .zip(local.columns[range].iter().copied()),
+                                .zip(values[range].iter().copied()),
                         );
                     let expected: f64 = series
                         .map(|(release, q)| {
@@ -803,8 +690,7 @@ mod tests {
                         })
                         .sum();
                     assert!(
-                        (routing.arrivals[i][k].value(&local.columns) * 3600. * receiver.dt[k]
-                            - expected)
+                        (routing.arrivals[i][k].value(&values) * 3600. * receiver.dt[k] - expected)
                             .abs()
                             < 1e-7
                     );
@@ -912,8 +798,7 @@ mod tests {
         for subdivisions in [1, 3, 8] {
             c.transport_substeps = subdivisions;
             let routing = prepare_routing(&c).unwrap();
-            let mut x = vec![4., 8., 0., 0., 6., 0.];
-            routing.complete_columns(&mut x);
+            let x = routing.with_transfers(vec![4., 8., 0., 0., 6., 0.]);
             let transport = &c.system.rivers[2].transport;
             for (t, w) in c.grid.windows(2).enumerate() {
                 let arrived: f64 = intervals
@@ -997,8 +882,7 @@ mod tests {
         for n in [1, 4, 32] {
             c.transport_substeps = n;
             let routing = prepare_routing(&c).unwrap();
-            let mut x = vec![10., 0., 0.];
-            routing.complete_columns(&mut x);
+            let x = routing.with_transfers(vec![10., 0., 0.]);
             let mut volume = 0.;
             let mut error = 0.0_f64;
             for (t, w) in c.grid.windows(2).enumerate() {
@@ -1083,9 +967,8 @@ mod tests {
                 // Projection counts are tied to operating intervals, not
                 // to the number of pressure states that report the arrivals.
                 let routing = Routing::new(&c, &topology, &operating, &mesh, 4).unwrap();
-                let mut columns: Vec<_> =
-                    mesh.hold(&source).unwrap().into_iter().flatten().collect();
-                routing.complete_columns(&mut columns);
+                let source = mesh.hold(&source).unwrap();
+                let columns = routing.with_transfers(source.into_iter().flatten().collect());
                 let rates: Vec<Vec<_>> = routing
                     .arrivals
                     .iter()

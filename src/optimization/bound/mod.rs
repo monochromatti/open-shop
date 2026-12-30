@@ -51,7 +51,7 @@ pub(crate) use master::Candidate;
 
 pub(crate) use relaxation::StorageDomains;
 
-use crate::{Error, Schedule, numerics::accuracy::INCOME};
+use crate::{Error, Schedule, VerifiedSchedule, numerics::accuracy::INCOME};
 use serde::{Deserialize, Serialize};
 
 /// A cold search needs a complete set of control decisions. A bound-only
@@ -60,33 +60,39 @@ pub(crate) enum Search<'a> {
     /// No verified incumbent yet; may carry a warm-start candidate to dispatch
     /// in parallel with the relaxation.
     Cold(Option<Box<Candidate>>),
-    Improve(&'a Schedule, BoundScope),
+    Improve(&'a VerifiedSchedule, BoundScope),
+    /// Any feasible schedule on its own steps.
     Bound(&'a Schedule, BoundScope),
     /// Optional second pass on the same case grid, with its existing upper bound.
-    Tighten(&'a Schedule, f64),
+    Tighten(&'a VerifiedSchedule, f64),
 }
 
 /// On/off state by unit and operating interval.
 type Commitment = Vec<Vec<bool>>;
 
 impl Search<'_> {
-    /// The verified objective to beat.
-    pub(crate) fn value(&self) -> Option<f64> {
+    /// The schedule to compare with.
+    fn plan(&self) -> Option<&Schedule> {
         match *self {
             Search::Cold(_) => None,
-            Search::Tighten(plan, _) | Search::Improve(plan, _) | Search::Bound(plan, _) => {
-                Some(plan.objective)
-            }
+            Search::Tighten(plan, _) | Search::Improve(plan, _) => Some(plan),
+            Search::Bound(plan, _) => Some(plan),
         }
+    }
+
+    /// The objective to beat.
+    pub(crate) fn value(&self) -> Option<f64> {
+        self.plan().map(|plan| plan.objective)
     }
 
     /// The commitment to hold fixed when the bound is restricted to the
     /// schedule's unit commitment.
     fn fixed_commitment(&self) -> Result<Option<Commitment>, Error> {
+        let fixed = BoundScope::ScheduleUnitCommitment;
         match *self {
-            Search::Improve(plan, BoundScope::ScheduleUnitCommitment)
-            | Search::Bound(plan, BoundScope::ScheduleUnitCommitment) => {
-                plan.controls().map(|c| Some(c.commitment))
+            Search::Improve(_, scope) | Search::Bound(_, scope) if scope == fixed => {
+                let controls = self.plan().map(Schedule::controls).transpose()?;
+                Ok(controls.map(|c| c.commitment))
             }
             _ => Ok(None),
         }
@@ -107,11 +113,11 @@ pub enum BoundScope {
 }
 
 /// An upper bound on the income of every schedule on the time steps of the case,
-/// compared with a verified one.
+/// compared with a feasible one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObjectiveBound {
     pub scope: BoundScope,
-    /// Income of the verified schedule on its own time steps.
+    /// Income of the feasible schedule on its own time steps.
     pub feasible_value: f64,
     /// Income of the same controls on the time steps of the case, which the bound
     /// concerns. It differs from `feasible_value` by the error of these steps.

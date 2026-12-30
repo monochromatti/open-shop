@@ -11,7 +11,7 @@
 use crate::{
     Controls, Error, PreparedProblem, ScheduleCase, SolveOptions,
     deadline::Deadline,
-    numerics::LinearForm,
+    numerics::VariableForm,
     optimization::{
         bound::{Candidate, Search},
         constitutive::{Equation, PhysicalFunction},
@@ -281,7 +281,7 @@ pub(crate) fn dispatch_solution(solution: &NlpSolution) {
 /// Inputs at which to evaluate a physical function: at the start, and spread
 /// over what the ranges of the columns allow. The values show a changed law
 /// however its data are stored, but only near these points.
-fn samples(problem: &NlProblem, inputs: &[LinearForm; 3]) -> [[f64; 3]; 9] {
+fn samples(problem: &NlProblem, inputs: &[VariableForm; 3]) -> [[f64; 3]; 9] {
     // Multiples of these fill a cube evenly (powers of 1 / 1.2207…, the root
     // of x⁴ = x + 1).
     const STEPS: [f64; 3] = [
@@ -320,7 +320,7 @@ fn line(text: &mut String, line: fmt::Arguments<'_>) {
     writeln!(text, "{line}").expect("a string takes any text");
 }
 
-fn form(form: &LinearForm) -> String {
+fn form(form: &VariableForm) -> String {
     let coefficients = form.coefficients.iter();
     Terms(form.constant, coefficients.map(|(&j, &a)| (j, a))).to_string()
 }

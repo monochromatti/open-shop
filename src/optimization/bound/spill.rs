@@ -1,6 +1,6 @@
 //! Release that a reservoir's level forces, as rows of the linear master.
 //!
-//! A free outfall releases at least `R(h̄)`, its discharge at the mean level `h̄`
+//! A free fall releases at least `R(h̄)`, its discharge at the mean level `h̄`
 //! of a step through the narrowest opening of its gate. A spillway has no gate
 //! and `R = 0` up to its crest, so water stored above the crest must spill.
 //! With `V̄` the mean volume of the step:
@@ -11,7 +11,7 @@
 //!   q ≥ L(V̄) − δ max R′
 //! ```
 //!
-//! `R` is a table here, or lies just above one (`curves::outfall_tables`).
+//! `R` is a table here, or lies just above one (`curves::free_fall_tables`).
 //!
 //! The level is a mean over the step, and not the level at the mean volume.
 //! Write `level(V) − level(V̄) = σ(V) (V − V̄)` with `σ` a slope of the level
@@ -27,23 +27,24 @@
 //! length. Other paths may use the whole reachable range.
 
 use super::{
-    curves::{outfall_tables, upper_envelope},
+    curves::{free_fall_tables, upper_envelope},
     hydraulics::Network,
 };
 use crate::hydraulics::passage::PreparedPassage;
+use crate::model::PreparedTunnel;
 use crate::{Bounds, PreparedProblem, StorageCurve, TableCurve, river::HeadRule};
 use oximo::prelude::*;
 
 /// Maximum pieces between two knots of the rating on a parabolic level curve.
 const MAX_PIECES: usize = 64;
 
-/// A table below the least discharge of an outfall at the levels in `range`,
+/// A table below the least discharge of a free fall at the levels in `range`,
 /// or none if its gate can shut.
 fn least_rating(passage: &PreparedPassage, opening: f64, range: Bounds) -> Option<TableCurve> {
     let law = passage.least_law(opening)?;
     let Some(rating) = passage.rating() else {
         return (law.sill() < range.max).then(|| {
-            let [below, _] = outfall_tables(passage, opening, range);
+            let [below, _] = free_fall_tables(passage, opening, range);
             below
         });
     };
@@ -164,12 +165,13 @@ impl<'m> Network<'_, 'm> {
     pub(super) fn force_spill(&self, problem: &PreparedProblem<'_>, model: &'m Model) {
         let system = &problem.case().system;
         for (e, tunnel) in system.tunnels.iter().enumerate() {
-            let topology = &problem.data.topology;
-            let r = topology.tunnel_nodes[e].0;
-            let passage = topology.passages[e].as_ref().filter(|p| p.falls());
-            let (Some(passage), true) = (passage, r < system.reservoirs.len()) else {
+            let PreparedTunnel::Fall(fall) = &problem.data.topology.tunnels[e] else {
                 continue;
             };
+            let (r, passage) = (fall.source, &fall.passage);
+            if r >= system.reservoirs.len() {
+                continue;
+            }
             let unit = tunnel.capacity.max(1.).recip();
             let level = &system.reservoirs[r].level;
             let reachable = system.reservoirs[r].storage;

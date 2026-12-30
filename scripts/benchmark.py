@@ -24,9 +24,15 @@ def classify(schedule):
     """Outcome of a `schedule` run from its JSON output (empty if none)."""
     if not schedule:
         return "expired_unverified"
-    error = (schedule.get("time_error") or {}).get("normalized_max")
-    feasible = schedule.get("validation", {}).get("feasible", False)
-    return "verified" if feasible and error is not None and error <= 1 else "replay_failure"
+    replay = schedule.get("replay") or {}
+    feasible = all(s.get("validation", {}).get("feasible", False) for s in (schedule, replay))
+    return "verified" if feasible and normalized_error(schedule) <= 1 else "replay_failure"
+
+
+def normalized_error(schedule):
+    """Largest difference that finer steps made, relative to the accuracy."""
+    replay = schedule.get("replay") or {}
+    return replay.get("time_error", {}).get("normalized_max", float("inf"))
 
 
 def parse_bounded(text, exit_code):
@@ -77,7 +83,7 @@ def measure(binary, case, seconds, output, gap=None):
     except ValueError:
         schedule = {}
     record["outcome"] = classify(schedule)
-    record["normalized_error"] = (schedule.get("time_error") or {}).get("normalized_max")
+    record["normalized_error"] = normalized_error(schedule) if schedule.get("replay") else None
     record["objective"] = schedule.get("objective") if record["outcome"] == "verified" else None
     record["first_verified_seconds"] = first_verified(output.with_suffix(".log").read_text())
     return record

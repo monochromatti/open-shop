@@ -1,8 +1,8 @@
 //! Equipment limits at hydraulic vertices, with controls held over each
 //! operating interval. Instantaneous pressure equations do not advance storage.
 
-use crate::hydraulics::passage::TunnelLaw;
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
+use crate::operation::limits::Directed;
 use crate::{
     Bounds, Error, PreparedProblem, Schedule,
     numerics::LinearForm,
@@ -50,7 +50,7 @@ pub(crate) struct OperatingRanges {
     /// Power of each plant, MW.
     pub plant_power: Vec<Vec<Bounds>>,
     /// Power that activated reserve lacks, by unit, MW upward and downward.
-    pub reserve_shortfall: Vec<Vec<[f64; 2]>>,
+    pub reserve_shortfall: Vec<Vec<Directed<f64>>>,
 }
 
 fn membership_from_owners(
@@ -62,23 +62,24 @@ fn membership_from_owners(
     // A machine needs its two endpoint pressure systems at an observation;
     // no unrelated pressure system or plant is introduced by that time.
     let mut groups = owners.to_vec();
-    let mut plants = vec![false; topology.plant_units.len()];
-    for (i, members) in topology.plant_units.iter().enumerate() {
-        let (a, b) = topology.unit_nodes[members[0]];
-        let (a, b) = (layout.component(a), layout.component(b));
+    let mut plants = vec![false; topology.plants.len()];
+    for (i, plant) in topology.plants.iter().enumerate() {
+        let [a, b] = plant.ends;
+        let (a, b) = (layout.components.group([a]), layout.components.group([b]));
         if owners[a] || owners[b] {
             plants[i] = true;
             groups[a] = true;
             groups[b] = true;
         }
     }
-    for (i, members) in topology.plant_units.iter().enumerate() {
+    for (i, plant) in topology.plants.iter().enumerate() {
+        let members = &plant.units;
         if members
             .iter()
             .any(|&g| case.system.units[g].pump_characteristic.is_some())
         {
-            let (a, b) = topology.unit_nodes[members[0]];
-            if groups[layout.component(a).min(layout.component(b))] {
+            let [a, b] = plant.ends;
+            if groups[layout.components.group([a, b])] {
                 plants[i] = true;
             }
         }
@@ -242,11 +243,13 @@ impl OperatingPoint {
 
     /// Whether the pressure system of a node, tunnel or unit is observed here.
     fn has_node(&self, p: &PreparedProblem<'_>, n: usize) -> bool {
-        self.groups[p.layout.component(n)]
+        self.groups[p.layout.components.group([n])]
     }
     fn has_tunnel(&self, p: &PreparedProblem<'_>, e: usize) -> bool {
-        let (a, b) = p.data.topology.tunnel_nodes[e];
-        self.groups[p.layout.component(a).min(p.layout.component(b))]
+        self.groups[p
+            .layout
+            .components
+            .group(p.data.topology.tunnels[e].nodes())]
     }
     fn has_unit(&self, p: &PreparedProblem<'_>, g: usize) -> bool {
         self.plants[p.data.topology.unit_plants[g]]
@@ -283,8 +286,8 @@ impl OperatingPoints {
         topology: &crate::model::Topology,
     ) -> Self {
         let mut events = vec![Vec::new(); mesh.dt.len()];
-        for c in 0..=layout.components.count {
-            let grid = layout.component_mesh(c);
+        for c in 0..layout.components.groups() {
+            let grid = layout.group_mesh(c);
             for &time in &grid.grid {
                 let k = mesh.cell_at(time);
                 events[k].push((((time - mesh.grid[k]) / mesh.dt[k]).clamp(0., 1.), c));
@@ -302,7 +305,7 @@ impl OperatingPoints {
                     let k = mesh.cell_at(time);
                     events[k].push((
                         ((time - mesh.grid[k]) / mesh.dt[k]).clamp(0., 1.),
-                        layout.component(r),
+                        layout.components.group([r]),
                     ));
                 }
             }
@@ -326,7 +329,7 @@ impl OperatingPoints {
             let mut first = 0;
             while first < row.len() {
                 let f = row[first].0;
-                let mut owners = vec![false; layout.components.count + 1];
+                let mut owners = vec![false; layout.components.groups()];
                 let mut end = first;
                 while end < row.len() && (row[end].0 - f).abs() <= 32. * f64::EPSILON {
                     owners[row[end].1] = true;
@@ -392,7 +395,8 @@ impl OperatingPoints {
                             let time = grid.grid[t] + f * grid.dt[t];
                             let k = p.mesh.cell_at(time);
                             let fraction = (time - p.mesh.grid[k]) / p.mesh.dt[k];
-                            events[k].push((fraction.clamp(0., 1.), p.layout.component(r)));
+                            events[k]
+                                .push((fraction.clamp(0., 1.), p.layout.components.group([r])));
                         }
                     }
                 }
@@ -424,7 +428,7 @@ impl OperatingPoints {
                         let t = p.mesh.cell_at(time);
                         events[t].push((
                             ((time - p.mesh.grid[t]) / p.mesh.dt[t]).clamp(0., 1.),
-                            p.layout.component(r),
+                            p.layout.components.group([r]),
                         ));
                     }
                 }
@@ -475,11 +479,11 @@ impl OperatingPoints {
                 })
                 .collect(),
             interval_storage: vec![vec![empty; intervals]; lakes.len()],
-            tunnel_flow: vec![vec![empty; intervals]; topology.tunnel_nodes.len()],
+            tunnel_flow: vec![vec![empty; intervals]; topology.tunnels.len()],
             junction_head: vec![vec![empty; intervals]; topology.junctions.len()],
             unit_power: vec![vec![empty; intervals]; units.len()],
             unit_flow: vec![vec![unbounded; intervals]; units.len()],
-            plant_power: vec![vec![empty; intervals]; topology.plant_units.len()],
+            plant_power: vec![vec![empty; intervals]; topology.plants.len()],
             reserve_shortfall: p
                 .data
                 .reserves
@@ -490,16 +494,16 @@ impl OperatingPoints {
             range.min = range.min.min(value);
             range.max = range.max.max(value);
         };
-        let nr = lakes.len();
         for (e, flow) in schedule.tunnel_flow.iter().enumerate() {
             for (&q, &t) in flow.iter().zip(&p.layout.tunnel(e).interval) {
                 include(&mut ranges.tunnel_flow[e][t], q);
             }
         }
         for (j, row) in ranges.junction_head.iter_mut().enumerate() {
-            for (&h, &t) in schedule.head[nr + j]
+            let node = topology.nodes.junction(j);
+            for (&h, &t) in schedule.head[node]
                 .iter()
-                .zip(&p.layout.node(nr + j).interval)
+                .zip(&p.layout.node(node).interval)
             {
                 include(&mut row[t], h);
             }
@@ -527,7 +531,8 @@ impl OperatingPoints {
         };
         // Limits hold for the means over the hydraulic steps, and at every
         // instant.
-        for (i, members) in topology.plant_units.iter().enumerate() {
+        for (i, plant) in topology.plants.iter().enumerate() {
+            let members = &plant.units;
             for (s, &t) in p.layout.plant(i).interval.iter().enumerate() {
                 let running = |g: &&usize| controls.commitment[**g][t];
                 for &g in members.iter().filter(running) {
@@ -542,18 +547,19 @@ impl OperatingPoints {
         for point in &full.points {
             let t = p.mesh.interval[point.interval];
             let (state, power) = point.evaluate(p, &pressure, &controls, schedule, &columns)?;
-            let solved = |node: usize| point.groups[p.layout.component(node)];
-            for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
-                if solved(a.min(b)) {
+            for e in 0..topology.tunnels.len() {
+                if point.has_tunnel(p, e) {
                     include(&mut ranges.tunnel_flow[e][t], state.tunnel_flow[e]);
                 }
             }
             for (j, row) in ranges.junction_head.iter_mut().enumerate() {
-                if solved(nr + j) {
-                    include(&mut row[t], state.head[nr + j]);
+                let node = topology.nodes.junction(j);
+                if point.has_node(p, node) {
+                    include(&mut row[t], state.head[node]);
                 }
             }
-            for (i, members) in topology.plant_units.iter().enumerate() {
+            for (i, plant) in topology.plants.iter().enumerate() {
+                let members = &plant.units;
                 let running = |g: &&usize| controls.commitment[**g][t];
                 if !point.plants[i] || !members.iter().any(|g| running(&g)) {
                     continue;
@@ -609,7 +615,7 @@ impl OperatingPoints {
         if events.iter().all(Vec::is_empty) {
             return None;
         }
-        let n_owners = p.layout.components.count + 1;
+        let n_owners = p.layout.components.groups();
         let eps = 32. * f64::EPSILON;
         let mut merged = Vec::with_capacity(self.points.len() + 16);
         let mut changed = false;
@@ -783,7 +789,8 @@ impl OperatingPoints {
                     excess = excess.max(u.head.excess(h, HEAD));
                 }
             }
-            for (j, members) in p.data.topology.plant_units.iter().enumerate() {
+            for (j, plant) in p.data.topology.plants.iter().enumerate() {
+                let members = &plant.units;
                 if !point.plants[j] {
                     continue;
                 }
@@ -802,14 +809,14 @@ impl OperatingPoints {
                 }
                 let interval = &p.data.operating.tunnels[e][operating_t];
                 let opening = controls.tunnel_opening[e][operating_t];
-                let limits = match TunnelLaw::new(p, e, opening) {
+                let limits = match p.data.topology.tunnels[e].law(opening) {
                     Some(_) => interval.flows(),
                     None => crate::Bounds::new(0., 0.),
                 };
                 excess = excess.max(limits.excess(q, s.tunnels[e].capacity.max(1.)));
             }
             for (j, ranges) in p.data.operating.junctions.iter().enumerate() {
-                let node = s.reservoirs.len() + j;
+                let node = p.data.topology.nodes.junction(j);
                 if point.has_node(p, node) {
                     excess = excess.max(ranges[operating_t].excess(state.head[node], HEAD));
                 }

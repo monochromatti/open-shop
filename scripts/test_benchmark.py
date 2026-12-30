@@ -12,10 +12,18 @@ from watercourses import CASES  # noqa: E402
 class Outcomes(unittest.TestCase):
     def test_schedule_runs(self):
         self.assertEqual(classify({}), "expired_unverified")
-        good = {"validation": {"feasible": True}, "time_error": {"normalized_max": 0.5}}
-        self.assertEqual(classify(good), "verified")
-        coarse = {"validation": {"feasible": True}, "time_error": {"normalized_max": 3}}
-        self.assertEqual(classify(coarse), "replay_failure")
+
+        def run(replay_feasible, error):
+            replay = {
+                "validation": {"feasible": replay_feasible},
+                "time_error": {"normalized_max": error},
+            }
+            return {"validation": {"feasible": True}, "replay": replay}
+
+        self.assertEqual(classify(run(True, 0.5)), "verified")
+        self.assertEqual(classify(run(True, 3)), "replay_failure")
+        self.assertEqual(classify(run(False, 0.5)), "replay_failure")
+        self.assertEqual(classify({"validation": {"feasible": True}}), "replay_failure")
         self.assertEqual(classify({"validation": {"feasible": False}}), "replay_failure")
 
     def test_first_verified_from_schedule_log(self):

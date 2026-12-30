@@ -105,6 +105,8 @@ pub(super) struct PassageStep {
     pub openings: Bounds,
     pub source: End,
     pub target: End,
+    /// Whether water falls freely at the end of the passage.
+    pub falls: bool,
     pub passage: Arc<PreparedPassage>,
 }
 
@@ -119,7 +121,7 @@ impl PassageStep {
     /// Whether the supplying end is the source, for each side of the flow to be
     /// bounded. Nothing but zero lies below the release through a shut gate.
     fn directions(&self, narrow: &Option<PassageLaw<'_>>) -> impl Iterator<Item = bool> + use<> {
-        let both = !self.passage.falls() || narrow.is_some();
+        let both = !self.falls || narrow.is_some();
         [Some(true), both.then_some(false)].into_iter().flatten()
     }
 
@@ -143,7 +145,7 @@ impl PassageStep {
             let sample = side.sample();
             let across = [0., 0.5, 1.].map(|share| [at(supply, share), at(receive, 1. - share)]);
             let mut points = across.to_vec();
-            if !self.passage.falls() {
+            if !self.falls {
                 let most = supply.max - receive.min;
                 for from in [at(supply, 0.5), supply.max] {
                     let near = DROPS.map(|d| (from - d * most).clamp(receive.min, receive.max));
@@ -584,6 +586,7 @@ mod tests {
                 openings,
                 source: end(source),
                 target: end(target),
+                falls: false,
                 passage: Arc::clone(&passage),
             };
             let (wide, narrow) = (passage.law(openings.max), passage.law(openings.min));

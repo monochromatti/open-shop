@@ -181,6 +181,17 @@ fn a_sluice_gate_opens_as_far_as_the_required_release_needs() {
     assert!(upper >= s.objective - 1e-6 && upper - s.objective < 0.05);
 }
 #[test]
+fn an_outlet_into_a_river_cannot_return_water() {
+    let mut c = outlet_case(
+        vec![reservoir("Lake", 105., 1e6, 0.)],
+        outlet("Lake", "Sea", crest(100.)),
+    );
+    let back = Limit::new("Return", Quantity::flow("Outlet")).max(-1.);
+    c.limits.push(back.window(Window::Intervals));
+    let error = SchedulingProblem::new(&c).err().unwrap().to_string();
+    assert!(error.contains("no possible value"), "{error}");
+}
+#[test]
 fn outlets_that_cannot_describe_the_release_are_rejected() {
     let lakes = || vec![reservoir("Lake", 105., 1e6, 0.)];
     let rejected = |r: (Tunnel, River)| SchedulingProblem::new(&outlet_case(lakes(), r)).is_err();
@@ -624,4 +635,40 @@ fn water_can_fall_into_a_river_from_a_pressure_junction() {
         assert!((lake - shaft - 0.05 * q * q).abs() < 1e-5);
         assert!((passage.free_discharge(1., shaft).unwrap() - q).abs() < 1e-5);
     }
+}
+
+/// The level of a junction above a crest lies between the crest and the lake.
+#[test]
+fn a_tunnel_and_a_crest_in_series_carry_the_same_flow() {
+    let crest = Element::opening(90., Section::channel(0.5).unwrap());
+    let mut c = outlet_case(
+        vec![
+            reservoir("Lake", 100., 1e6, 0.),
+            reservoir("Lower", 20., 1e6, 0.),
+        ],
+        outlet("Hub", "Lower", crest),
+    );
+    c.system.tunnels.push(Tunnel::new(
+        "Feeder",
+        "Lake",
+        "Hub",
+        100.,
+        Element::loss(0.5),
+    ));
+    let s = reconstruct(
+        &c,
+        &Controls {
+            tunnel_opening: vec![vec![1.; 2]; 2],
+            river_withdrawal: vec![vec![0.; 2]],
+            ..Default::default()
+        },
+    );
+    assert!(s.validation.feasible, "{:?}", s.validation);
+    let q = s.tunnel_flow[1][0];
+    // H_lake − H_hub = 0.5 Q², and Q = √(2g/3)·(2/3)·w·(H_hub − 90)^1.5.
+    let hub = 100. - 0.5 * q * q;
+    let released = (2f64 / 3.).powf(1.5) * 9.81f64.sqrt() * 0.5 * (hub - 90.).powf(1.5);
+    assert!(q > 1. && (q - released).abs() < 1e-6, "{q} {released}");
+    assert!((s.tunnel_flow[0][0] - q).abs() < 1e-8);
+    assert!((s.river_release[0][0] - q).abs() < 1e-8);
 }

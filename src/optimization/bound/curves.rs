@@ -48,9 +48,9 @@ pub(crate) fn table<'m>(
     linear(x, domain, curve.coordinates(), &ordinates)
 }
 
-/// Tables below and above the discharge of a free outfall with a fixed opening,
+/// Tables below and above the discharge of a free fall with a fixed opening,
 /// over a range of source levels.
-pub(super) fn outfall_tables(
+pub(super) fn free_fall_tables(
     passage: &PreparedPassage,
     opening: f64,
     range: Bounds,
@@ -544,16 +544,16 @@ mod tests {
 
     /// Weirs bend upwards, submerged gates downwards.
     #[test]
-    fn tables_enclose_the_discharge_of_an_outfall() {
+    fn tables_enclose_the_discharge_of_a_free_fall() {
         use crate::{Element, Passage, Section};
         let section = Section::rectangle(2., 1.).unwrap();
-        let passage = PreparedPassage::outfall(&Passage::new(vec![
+        let passage = PreparedPassage::falling(&Passage::new(vec![
             Element::reach(100., section.clone(), 50., 40.),
             Element::gate(100.5, section),
         ]));
         let range = Bounds::new(98., 106.);
         for opening in [0., 0.3, 1.] {
-            let [below, above] = outfall_tables(&passage, opening, range);
+            let [below, above] = free_fall_tables(&passage, opening, range);
             let most = passage.free_discharge(range.max, opening);
             for i in 0..=5000 {
                 let level = range.min + f64::from(i) / 5000. * (range.max - range.min);

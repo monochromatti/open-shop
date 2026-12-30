@@ -43,13 +43,16 @@ use super::{
     commitment, nlp,
     start::{DiscreteControls, StartingPoint},
 };
-use crate::operation::limit_equations::LimitVariables;
-use crate::operation::limit_equations::OperatingExpressions;
-use crate::operation::limits::{Part, State};
+use crate::model::{Node, PreparedTunnel};
+use crate::operation::limit_equations::{LimitVariables, OperatingExpressions};
+use crate::operation::limits::State;
 use crate::operation::points::{HeldDispatch, OperatingPoints};
 use crate::{
-    Bounds, Error, PreparedProblem, StorageCurve, UnitMode, deadline::Deadline,
-    hydraulics::passage::TunnelLaw, numerics::LinearForm, river::TransferEquation,
+    Bounds, Error, PreparedProblem, StorageCurve, UnitMode,
+    deadline::Deadline,
+    numerics::VariableForm,
+    optimization::{Var, rows},
+    river::TransferEquation,
 };
 use oximo::{expr::Expr, prelude::*};
 use std::sync::Arc;
@@ -59,21 +62,7 @@ pub(crate) struct Dispatch {
     pub variables: DispatchVariables,
 }
 
-type Var<'m> = Expr<'m, Affine>;
 type Rows<'m> = Vec<Vec<Expr<'m>>>;
-
-/// Views into a batch of variables, with one contiguous interval range per object.
-fn rows<T: Copy>(lengths: &[usize], mut element: impl FnMut(usize) -> T) -> Vec<Vec<T>> {
-    let mut first = 0;
-    lengths
-        .iter()
-        .map(|&n| {
-            let row = (first..first + n).map(&mut element).collect();
-            first += n;
-            row
-        })
-        .collect()
-}
 
 /// Decision variables, each on its object's hydraulic partition.
 struct Variables<'m> {
@@ -159,7 +148,7 @@ pub(crate) fn build_dispatch(
     };
     let zero = f.zero;
 
-    let mut columns = f.primary_columns()?;
+    let mut columns = f.columns()?;
     let (transfer, reference_columns) = f.transfers(&mut columns)?;
     let river_transition_cost = f.river_states(&columns);
     f.release_capacity(&columns)?;
@@ -254,7 +243,6 @@ impl<'m> Variables<'m> {
             s.units.len(),
             problem.case().intervals(),
         );
-        let routing = &problem.routing;
         let nv: Vec<_> = (0..nr).map(|r| layout.node(r).grid.len()).collect();
         variable!(m,0.0 <= vv[k in 0..nv.iter().sum::<usize>()] <= 1.0);
         let storage = rows(&nv, |k| vv[[k]]);
@@ -288,15 +276,25 @@ impl<'m> Variables<'m> {
             .collect();
         variable!(m,qt_flat[k in 0..nqt.iter().sum::<usize>()]);
         let nhj: Vec<_> = (0..problem.data.topology.junctions.len())
-            .map(|j| layout.node(nr + j).dt.len())
+            .map(|j| {
+                layout
+                    .node(problem.data.topology.nodes.junction(j))
+                    .dt
+                    .len()
+            })
             .collect();
         variable!(m,hj_flat[k in 0..nhj.iter().sum::<usize>()]);
         // A withdrawal is commanded, and held over each operating interval.
-        variable!(m,qr[k in 0..routing.outlets.len(),j in 0..nc]);
-        let withdrawal = (routing.outlets.iter().enumerate())
-            .map(|(k, &e)| {
-                let intervals = &layout.outlet(e).unwrap().interval;
-                intervals.iter().map(|&j| qr[[k, j]]).collect()
+        let commands: Vec<_> = (0..s.rivers.len())
+            .map(|r| layout.withdrawal(r).map_or(0, |_| nc))
+            .collect();
+        variable!(m,qr_flat[k in 0..commands.iter().sum::<usize>()]);
+        let withdrawal = rows(&commands, |k| qr_flat[[k]])
+            .into_iter()
+            .enumerate()
+            .map(|(r, commands)| {
+                let intervals = layout.withdrawal(r).map_or(&[][..], |mesh| &mesh.interval);
+                intervals.iter().map(|&j| commands[j]).collect()
             })
             .collect();
 
@@ -408,34 +406,33 @@ impl<'a, 'm> Formulation<'a, 'm> {
 
     /// Routing columns `x` in m³/s: unit flows, tunnel flows and commanded
     /// withdrawals.
-    fn primary_columns(&self) -> Result<Vec<Expr<'m>>, Error> {
+    fn columns(&self) -> Result<Vec<Expr<'m>>, Error> {
         let (m, problem, scale) = (self.m, self.problem, &self.scale);
         let operating = &problem.data.operating;
-        let mut columns = Vec::new();
-        for (g, row) in self.x.flow.iter().enumerate() {
-            for &q in row {
-                columns.push(Expr::from(q * scale.unit[g]));
-            }
-        }
-        for (e, row) in self.x.tunnel.iter().enumerate() {
-            for &flow in row {
-                columns.push((flow * scale.tunnel[e]).into());
-            }
-        }
-        for (k, &e) in problem.routing.outlets.iter().enumerate() {
+        for (r, row) in self.x.withdrawal.iter().enumerate() {
             self.deadline.check()?;
-            let mesh = problem.layout.outlet(e).unwrap();
-            for (t, &withdrawal) in self.x.withdrawal[k].iter().enumerate() {
-                let greatest = operating.greatest_withdrawal(e, mesh.interval[t]) / scale.river[e];
+            let Some(mesh) = problem.layout.withdrawal(r) else {
+                continue;
+            };
+            for (t, &withdrawal) in row.iter().enumerate() {
+                let greatest = operating.greatest_withdrawal(r, mesh.interval[t]) / scale.river[r];
                 m.set_bounds(withdrawal, 0., greatest)?;
                 let guess = self
                     .start
-                    .map_or(0., |p| p.river_withdrawal[e][t] / scale.river[e]);
+                    .map_or(0., |p| p.river_withdrawal[r][t] / scale.river[r]);
                 m.set_initial(withdrawal, guess.clamp(0., greatest))?;
-                columns.push(Expr::from(withdrawal * scale.river[e]));
             }
         }
-        Ok(columns)
+        let flows = |rows: &[Vec<Var<'m>>], scale: &[f64]| -> Vec<Vec<Expr<'m>>> {
+            let rows = rows.iter().zip(scale);
+            rows.map(|(row, &scale)| row.iter().map(|&q| (q * scale).into()).collect())
+                .collect()
+        };
+        Ok(problem.routing.discharges.values(
+            &flows(&self.x.flow, &scale.unit),
+            &flows(&self.x.tunnel, &scale.tunnel),
+            &flows(&self.x.withdrawal, &scale.river),
+        ))
     }
 
     /// Routed transfer `F = fraction(release)`. Returns the transfer
@@ -447,8 +444,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let (m, zero, flow_scale) = (self.m, self.zero, self.scale.flow);
         let routing = &self.problem.routing;
         variable!(m,rf[k in 0..routing.transfers.len()]);
-        let mut reference = self.start.map_or(vec![0.; routing.primary_columns], |p| {
-            routing.primary_column_values(&p.flow, &p.tunnel_flow, &p.river_withdrawal)
+        let mut reference = self.start.map_or(vec![0.; routing.discharges.len], |p| {
+            (routing.discharges).values(&p.flow, &p.tunnel_flow, &p.river_withdrawal)
         });
         for (k, equation) in routing.transfers.iter().enumerate() {
             self.deadline.check()?;
@@ -467,7 +464,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     m.set_initial(rf[[k]], value / flow_scale)?;
                     let input = release(columns, flow);
                     self.laws.push(Equation {
-                        linear: LinearForm::variable(var_index(rf[[k]]), -flow_scale),
+                        linear: VariableForm::variable(var_index(rf[[k]]), -flow_scale),
                         terms: vec![unary(
                             PhysicalFunction::Transfer(fraction.clone()),
                             nlp::linear_form(m, input)?,
@@ -486,10 +483,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
     fn river_states(&self, columns: &[Expr<'m>]) -> Expr<'m> {
         let (zero, limits) = (self.zero, &self.problem.limits);
         let operating = &self.problem.data.operating;
-        let states = |k: usize| {
-            let river = operating.river_states[limits.rivers[k].river].as_ref();
-            &river.unwrap().states
-        };
         let indicator = |on: bool| zero + if on { 1. } else { 0. };
         let river_on: Rows<'m> = self
             .controls
@@ -501,17 +494,14 @@ impl<'a, 'm> Formulation<'a, 'm> {
             .controls
             .river_on
             .iter()
-            .enumerate()
-            .map(|(k, row)| {
+            .zip(&operating.river_states)
+            .map(|(row, river)| {
+                let mut prior = river.as_ref().is_some_and(|r| r.states.initial.on);
                 row.iter()
-                    .enumerate()
-                    .map(|(t, &on)| {
-                        let prior = if t == 0 {
-                            states(k).initial.on
-                        } else {
-                            row[t - 1]
-                        };
-                        indicator(on && !prior)
+                    .map(|&on| {
+                        let started = on && !prior;
+                        prior = on;
+                        indicator(started)
                     })
                     .collect()
             })
@@ -522,19 +512,15 @@ impl<'a, 'm> Formulation<'a, 'm> {
     /// Every routed release within the river capacity of its interval.
     fn release_capacity(&self, columns: &[Expr<'m>]) -> Result<(), Error> {
         let (m, flow_scale) = (self.m, self.scale.flow);
-        let (case, operating) = (self.problem.case(), &self.problem.data.operating);
+        let operating = &self.problem.data.operating;
         for (i, series) in self.problem.routing.releases.iter().enumerate() {
             self.deadline.check()?;
             for (k, rate) in series.rates.iter().enumerate() {
-                let period = case
-                    .grid
-                    .partition_point(|time| *time <= series.grid[k])
-                    .saturating_sub(1)
-                    .min(self.nc - 1);
+                let j = self.problem.layout.operating.cell_at(series.grid[k]);
                 let release = nlp::linear_expression(rate, columns, self.zero);
                 constraint!(
                     m,
-                    release / flow_scale <= operating.river_capacity[i][period] / flow_scale
+                    release / flow_scale <= operating.river_capacity[i][j] / flow_scale
                 );
             }
         }
@@ -567,10 +553,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 )));
             }
             for (t, &volume) in v[r].iter().enumerate() {
-                let bounds = match mesh.vertices.binary_search(&t) {
-                    Ok(j) => limits.storage[j],
-                    Err(_) => limits.interval_storage[mesh.interval[t]],
-                };
+                let bounds = limits.storage_at(mesh, t);
                 m.set_bounds(
                     volume,
                     (bounds.min - base) / range,
@@ -588,7 +571,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             storage_paths[r].reserve(mesh.dt.len());
             for t in 0..mesh.dt.len() {
                 let mut local_net = zero + limits.inflow[mesh.interval[t]];
-                for &(g, sign) in &topology.incidence[r] {
+                for &(g, sign) in &topology.unit_incidence[r] {
                     local_net =
                         local_net + self.unit_flow_at(g, mesh.grid[t]) * (sign * scale.unit[g]);
                 }
@@ -678,13 +661,13 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             reservoir.level.trial_level(reservoir.initial_storage),
                         )?;
                         self.laws.push(Equation {
-                            linear: LinearForm::variable(var_index(level), -1.),
+                            linear: VariableForm::variable(var_index(level), -1.),
                             terms: vec![unary(
                                 PhysicalFunction::Table(Arc::new(c.clone())),
-                                LinearForm {
-                                    constant: reservoir.storage.min,
-                                    coefficients: [(var_index(storage), range)].into(),
-                                },
+                                VariableForm::new(
+                                    reservoir.storage.min,
+                                    [(var_index(storage), range)].into(),
+                                ),
                                 1.,
                             )],
                             bounds: Bounds::new(0., 0.),
@@ -702,11 +685,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
     /// Junctions store no water: incident unit and tunnel flows sum to zero.
     fn junction_balance(&self) -> Result<(), Error> {
         let (m, zero, scale, problem) = (self.m, self.zero, &self.scale, self.problem);
-        let s = &problem.case().system;
         let topology = &problem.data.topology;
-        let nr = s.reservoirs.len();
         for (j, ranges) in problem.data.operating.junctions.iter().enumerate() {
-            let node = nr + j;
+            let node = topology.nodes.junction(j);
             let mesh = problem.layout.node(node);
             for t in 0..mesh.dt.len() {
                 let (head, range) = (self.x.junction_head[j][t], ranges[mesh.interval[t]]);
@@ -715,7 +696,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let guess = self.start.map_or(middle, |p| p.head[node][t]);
                 m.set_initial(head, guess.clamp(range.min, range.max))?;
                 let mut net = zero;
-                for &(g, sign) in &topology.incidence[node] {
+                for &(g, sign) in &topology.unit_incidence[node] {
                     net = net + self.unit_flow_at(g, mesh.grid[t]) * (sign * scale.unit[g]);
                 }
                 for &(e, sign) in &topology.tunnel_incidence[node] {
@@ -738,7 +719,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let (m, zero, problem) = (self.m, self.zero, self.problem);
         let s = &problem.case().system;
         let layout = &problem.layout;
-        let mut head = Vec::new();
+        let mut levels = Vec::new();
         for (r, reservoir) in s.reservoirs.iter().enumerate() {
             self.deadline.check()?;
             let c = &reservoir.level;
@@ -771,29 +752,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         .start
                         .map_or(c.trial_mean_level(before, after), |p| p.head[r][t]);
                     m.set_initial(level, guess.clamp(lo, hi))?;
-                    let path = {
-                        let arena = m.arena();
-                        vertices
-                            .iter()
-                            .map(|(fraction, volume)| {
-                                let linear = oximo::expr::extract_linear(&arena, volume.id())
-                                    .ok_or_else(|| {
-                                        Error::Model("storage path must be affine".into())
-                                    })?;
-                                Ok((
-                                    *fraction,
-                                    LinearForm {
-                                        constant: linear.constant,
-                                        coefficients: linear
-                                            .coeffs
-                                            .iter()
-                                            .map(|(v, c)| (v.index(), *c))
-                                            .collect(),
-                                    },
-                                ))
-                            })
-                            .collect::<Result<Vec<_>, Error>>()?
-                    };
+                    let path = (vertices.iter())
+                        .map(|&(fraction, volume)| Ok((fraction, nlp::linear_form(m, volume)?)))
+                        .collect::<Result<_, Error>>()?;
                     self.laws.push(
                         StorageHeadEquation {
                             curve: self.x.curves[k].clone(),
@@ -811,22 +772,22 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 };
                 values.push(level);
             }
-            head.push(values);
+            levels.push(values);
         }
-        head.extend(
-            self.x
-                .junction_head
-                .iter()
-                .map(|row| row.iter().map(|&h| Expr::from(h)).collect()),
-        );
-        let first_boundary = s.reservoirs.len() + problem.data.topology.junctions.len();
-        head.extend(
-            (self.problem.data.operating.boundaries.iter().enumerate()).map(|(i, heads)| {
-                let cells = &layout.node(first_boundary + i).interval;
-                cells.iter().map(|&j| zero + heads[j]).collect()
-            }),
-        );
-        Ok(head)
+        let nodes = problem.data.topology.nodes;
+        let head = |node| match node {
+            Node::Reservoir(r) => std::mem::take(&mut levels[r]),
+            Node::Junction(j) => (self.x.junction_head[j].iter())
+                .map(|&h| h.into())
+                .collect(),
+            Node::Boundary(b) => {
+                let cells = layout.node(nodes.boundary(b)).interval.iter();
+                cells
+                    .map(|&j| zero + problem.data.operating.boundaries[b][j])
+                    .collect()
+            }
+        };
+        Ok(nodes.iter().map(head).collect())
     }
 
     /// Level-band windows: every sampled mean level lies within
@@ -855,7 +816,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let volume = path[j].1 * (1. - w) + path[j + 1].1 * w;
                 let input = nlp::linear_form(m, volume)?;
                 self.laws.push(Equation {
-                    linear: LinearForm::variable(var_index(floor), -1.),
+                    linear: VariableForm::variable(var_index(floor), -1.),
                     terms: vec![Term {
                         function: PhysicalFunction::StorageMean(curve.clone()),
                         inputs: [input.clone(), input, Default::default()],
@@ -879,7 +840,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let selected = |e: usize, j: usize| {
             &problem.data.operating.tunnels[e][j].positions[self.controls.gate_position[e][j]]
         };
-        let count = (0..topology.tunnel_nodes.len())
+        let count = (0..topology.tunnels.len())
             .flat_map(|e| (0..self.nc).map(move |j| (e, j)))
             .filter(|&(e, j)| selected(e, j).continuous())
             .count();
@@ -911,20 +872,19 @@ impl<'a, 'm> Formulation<'a, 'm> {
         for (e, row) in self.x.tunnel.iter().enumerate() {
             let mesh = layout.tunnel(e);
             let scale = self.scale.tunnel[e];
-            let (source, target) = topology.tunnel_nodes[e];
+            let tunnel = &topology.tunnels[e];
             for (t, &tunnel_flow) in row.iter().enumerate() {
                 let j = mesh.interval[t];
                 let interval = &problem.data.operating.tunnels[e][j];
                 let law = &interval.positions[self.controls.gate_position[e][j]];
                 let limits = interval.flow(law);
                 let (mut lower, upper) = (limits.min / scale, limits.max / scale);
-                let falls = topology.passages[e].as_ref().filter(|p| p.falls());
-                if let Some(passage) = falls {
+                if let PreparedTunnel::Fall(fall) = tunnel {
                     // The discharge rises with the level. If the highest feasible
                     // level is still dry, the slope above the crest would predict
                     // negative spill as the level falls.
-                    let highest = problem.node_head_bounds(source, j).max;
-                    if passage.free_discharge(highest, law.range.max) == 0. {
+                    let highest = problem.node_head_bounds(fall.source, j).max;
+                    if fall.passage.free_discharge(highest, law.range.max) == 0. {
                         m.fix(tunnel_flow, 0.)?;
                         continue;
                     }
@@ -935,9 +895,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 m.set_bounds(tunnel_flow, lower, upper)?;
                 let guess = self.start.map_or_else(
                     || {
-                        TunnelLaw::new(problem, e, law.opening).map_or(0., |law| {
-                            law.discharge(initial_head[source], initial_head[target])
-                        })
+                        (tunnel.law(law.opening))
+                            .map_or(0., |law| law.discharge(|n| initial_head[n]))
                     },
                     |p| p.tunnel_flow[e][t],
                 );
@@ -945,15 +904,14 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     tunnel_flow,
                     (guess / scale).clamp(limits.min / scale, upper),
                 )?;
-                let head = |node: usize| nlp::linear_form(m, head_at(node, mesh.grid[t]));
                 self.laws.extend(Equation::tunnel(
                     problem,
                     e,
                     law,
-                    [head(source)?, head(target)?],
-                    LinearForm::variable(var_index(tunnel_flow), scale),
-                    self.x.gate[e][j].map(|b| LinearForm::variable(var_index(b), 1.)),
-                ));
+                    |n| nlp::linear_form(m, head_at(n, mesh.grid[t])),
+                    VariableForm::variable(var_index(tunnel_flow), scale),
+                    self.x.gate[e][j].map(|b| VariableForm::variable(var_index(b), 1.)),
+                )?);
             }
         }
         Ok(())
@@ -991,7 +949,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             let plant = topology.unit_plants[g];
             let mesh = layout.plant(plant);
             let machine = Arc::new(u.clone());
-            let (source, target) = topology.unit_nodes[g];
+            let [source, target] = topology.plant_of(g).ends;
             let unit_scale = self.scale.unit[g];
             let mut energy = Vec::new();
             let mut initial_power = 0.;
@@ -1034,7 +992,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     };
                     let upstream = node_guess(source, initial_head[source]);
                     let receiving = node_guess(target, initial_head[target]);
-                    let total_flow = topology.plant_units[plant]
+                    let total_flow = topology.plants[plant]
+                        .units
                         .iter()
                         .map(|&i| {
                             self.start
@@ -1043,14 +1002,13 @@ impl<'a, 'm> Formulation<'a, 'm> {
                                 })
                         })
                         .sum();
-                    let downstream = topology.outlet_level(plant, total_flow, receiving);
                     let q0 = self
                         .start
                         .map_or((u.flow.min + u.flow.max) / 2., q_guess)
                         .clamp(u.flow.min, u.flow.max);
-                    let h0 = ((upstream - downstream - u.loss_factor * q0 * q0)
-                        * u.mode.power_sign())
-                    .clamp(u.head.min, u.head.max);
+                    let h0 = topology.plants[plant]
+                        .net_head(u, q0, total_flow, [upstream, receiving])
+                        .clamp(u.head.min, u.head.max);
                     m.set_initial(head_var, h0)?;
                     let guess = u.trial_power(q0, h0);
                     let p0 = if guess.is_finite() {
@@ -1062,16 +1020,16 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     if u.head.min < 0. {
                         constraint!(m, flow * head_var / unit_scale >= 0.);
                     }
-                    let q_form = LinearForm::variable(var_index(q), unit_scale);
-                    let h_form = LinearForm::variable(var_index(head_var), 1.);
-                    let mut plant_flow = LinearForm::default();
-                    for &i in &topology.plant_units[plant] {
+                    let q_form = VariableForm::variable(var_index(q), unit_scale);
+                    let h_form = VariableForm::variable(var_index(head_var), 1.);
+                    let mut plant_flow = VariableForm::default();
+                    for &i in &topology.plants[plant].units {
                         let q = var_index(self.unit_flow_at(i, mesh.grid[t]));
                         plant_flow.coefficients.insert(q, self.scale.unit[i]);
                     }
                     self.laws.push(Equation::machine_head(
                         u,
-                        topology.outlets[plant].as_ref(),
+                        topology.plants[plant].outlet.as_ref(),
                         h_form.clone(),
                         [
                             nlp::linear_form(m, head_at(source, mesh.grid[t]))?,
@@ -1104,7 +1062,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                                     .clamp(limits.power.min / scale, limits.power.max / scale),
                             )?;
                             self.laws.push(Equation {
-                                linear: LinearForm::variable(var_index(power_var), -1.),
+                                linear: VariableForm::variable(var_index(power_var), -1.),
                                 terms: std::mem::take(&mut energy),
                                 bounds: Bounds::new(0., 0.),
                             });
@@ -1116,7 +1074,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             machine.clone(),
                             q_form,
                             h_form,
-                            LinearForm::variable(var_index(power_var), scale),
+                            VariableForm::variable(var_index(power_var), scale),
                             unit_scale,
                             scale,
                             operating.machine_domains[g],
@@ -1198,15 +1156,13 @@ impl<'a, 'm> Formulation<'a, 'm> {
         bounds: Bounds,
     ) -> Result<Equation, Error> {
         let s = &self.problem.case().system;
-        let nr = s.reservoirs.len();
         let mut equation = Equation {
             linear: Default::default(),
             terms: Vec::new(),
             bounds,
         };
         for (node, sign) in nodes.into_iter().zip([1., -1.]) {
-            if node < nr {
-                let r = &s.reservoirs[node];
+            if let Some(r) = s.reservoirs.get(node) {
                 let range = r.storage.max - r.storage.min;
                 let vertex = self.problem.layout.node(node).vertices[j];
                 let volume = nlp::linear_form(
@@ -1219,9 +1175,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     weight: sign,
                 });
             } else {
-                let heads = &self.problem.data.operating.boundaries
-                    [node - nr - self.problem.data.topology.junctions.len()];
-                equation.linear.constant += sign * heads[j];
+                // The level of a boundary, which has one value.
+                equation.linear.constant += sign * self.problem.node_head_bounds(node, j).min;
             }
         }
         Ok(equation)
@@ -1232,16 +1187,14 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let (m, problem) = (self.m, self.problem);
         let operating = &problem.data.operating;
         let on = &self.controls.unit_on;
-        for limit in &operating.heads {
+        for limit in &operating.head_differences {
             for (j, &bounds) in limit.bounds.iter().enumerate() {
                 let applies = match limit.when {
                     None => true,
-                    Some(State::Running(Part::Unit(g))) => on[g][j],
-                    Some(State::Running(Part::Plant(p))) => {
-                        let members = &problem.data.topology.plant_units[p];
-                        members.iter().any(|&g| on[g][j])
+                    Some(State::Running(machine)) => {
+                        let units = machine.units(&problem.data.topology.plants);
+                        units.iter().any(|&g| on[g][j])
                     }
-                    Some(State::Running(_)) => unreachable!("only units and plants run"),
                     Some(State::Starting(g)) => operating.unit_states[g].transitions(&on[g], j).0,
                 };
                 if !applies || !(bounds.min.is_finite() || bounds.max.is_finite()) {
@@ -1270,12 +1223,12 @@ impl<'a, 'm> Formulation<'a, 'm> {
         self.problem
             .data
             .topology
-            .plant_units
+            .plants
             .iter()
-            .map(|members| {
+            .map(|plant| {
                 (0..self.nc)
                     .map(|j| {
-                        let on = members.iter().any(|&g| commitment[g][j]);
+                        let on = plant.units.iter().any(|&g| commitment[g][j]);
                         self.zero + if on { 1. } else { 0. }
                     })
                     .collect()
@@ -1486,7 +1439,7 @@ fn var_index(var: Var<'_>) -> usize {
     var.var_id().unwrap().index()
 }
 
-fn unary(function: PhysicalFunction, input: LinearForm, weight: f64) -> Term {
+fn unary(function: PhysicalFunction, input: VariableForm, weight: f64) -> Term {
     Term {
         function,
         inputs: [input, Default::default(), Default::default()],

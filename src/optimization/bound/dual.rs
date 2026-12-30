@@ -23,7 +23,10 @@
 //! The volume is linear in the flows, so its largest value under this one
 //! budget moves the flows with the most water per unit of income first.
 
-use crate::{Bounds, PreparedProblem, numerics::LinearForm, optimization::master::Master};
+use crate::{
+    Bounds, PreparedProblem, model::PreparedTunnel, numerics::LinearForm,
+    optimization::master::Master,
+};
 use oximo::{Model, core::ObjectiveSense, expr::extract_linear};
 
 /// The end of a column's range that the row prices favour, the other end,
@@ -158,7 +161,8 @@ impl Master<'_> {
     ) -> Vec<Vec<Bounds>> {
         let (mesh, topology) = (&problem.mesh, &problem.data.topology);
         let system = &problem.case().system;
-        let (nt, nu) = (mesh.dt.len(), system.units.len());
+        let discharges = &problem.routing.discharges;
+        let nt = mesh.dt.len();
         let arena = model.arena();
         let flows: Vec<_> = self
             .columns
@@ -178,11 +182,11 @@ impl Master<'_> {
                     let inflow = problem.data.operating.reservoirs[r].inflow[mesh.interval[t]];
                     let mut net = problem.routing.reservoir_net[r][t].clone();
                     net.constant += inflow;
-                    for &(g, sign) in &topology.incidence[r] {
-                        net.add_scaled(&LinearForm::variable(g * nt + t, sign), 1.);
+                    for &(g, sign) in &topology.unit_incidence[r] {
+                        net.add_scaled(&LinearForm::variable(discharges.unit(g, t), sign), 1.);
                     }
                     for &(e, sign) in &topology.tunnel_incidence[r] {
-                        net.add_scaled(&LinearForm::variable((nu + e) * nt + t, sign), 1.);
+                        net.add_scaled(&LinearForm::variable(discharges.tunnel(e, t), sign), 1.);
                     }
                     constant += seconds * net.constant;
                     for (&k, &a) in &net.coefficients {
@@ -213,10 +217,7 @@ impl Master<'_> {
                 let mut row = group_bounds(&[r]);
                 let limits = &problem.data.operating.reservoirs[r];
                 for (t, range) in row.iter_mut().enumerate().skip(1) {
-                    let allowed = match mesh.vertices.binary_search(&t) {
-                        Ok(j) => limits.storage[j],
-                        Err(_) => limits.interval_storage[mesh.interval[t]],
-                    };
+                    let allowed = limits.storage_at(mesh, t);
                     range.min = range.min.max(allowed.min);
                     range.max = range.max.min(allowed.max);
                 }
@@ -226,7 +227,7 @@ impl Master<'_> {
 
         // Groups of reservoirs directly linked by tunnels: summing their water
         // balances cancels internal tunnel flows whose reduced cost is zero.
-        for members in direct_tunnel_groups(&topology.tunnel_nodes, nr) {
+        for members in direct_tunnel_groups(&topology.tunnels, nr) {
             let total = group_bounds(&members);
             for t in 1..=nt {
                 let sum_min: f64 = members.iter().map(|&r| rows[r][t].min).sum();
@@ -244,7 +245,7 @@ impl Master<'_> {
 }
 
 /// Connected components of reservoirs of size >= 2 linked directly by tunnels.
-fn direct_tunnel_groups(tunnel_nodes: &[(usize, usize)], reservoirs: usize) -> Vec<Vec<usize>> {
+fn direct_tunnel_groups(tunnels: &[PreparedTunnel], reservoirs: usize) -> Vec<Vec<usize>> {
     let mut parent: Vec<usize> = (0..reservoirs).collect();
     let find = |parent: &mut [usize], mut x: usize| {
         while parent[x] != x {
@@ -253,12 +254,12 @@ fn direct_tunnel_groups(tunnel_nodes: &[(usize, usize)], reservoirs: usize) -> V
         }
         x
     };
-    for &(a, b) in tunnel_nodes {
+    for tunnel in tunnels {
+        let Some(link) = tunnel.link() else { continue };
+        let [a, b] = link.ends;
         if a < reservoirs && b < reservoirs {
             let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-            if ra != rb {
-                parent[rb] = ra;
-            }
+            parent[rb] = ra;
         }
     }
     let mut groups: std::collections::BTreeMap<usize, Vec<usize>> =
@@ -272,6 +273,7 @@ fn direct_tunnel_groups(tunnel_nodes: &[(usize, usize)], reservoirs: usize) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{hydraulics::passage::LossLaw, model::Link};
     use oximo::prelude::*;
 
     #[test]
@@ -329,7 +331,13 @@ mod tests {
     fn direct_tunnel_groups_merges_only_directly_linked_reservoirs() {
         // Reservoirs 0, 1, 2, 3; junction 4; boundary (Sea) 5.
         // 0--1 directly linked; 2 and 3 both spill to Sea (5) and connect via junction 4.
-        let tunnels = vec![(0, 1), (2, 5), (3, 5), (2, 4), (3, 4)];
+        let tunnels = [(0, 1), (2, 5), (3, 5), (2, 4), (3, 4)].map(|(a, b)| {
+            PreparedTunnel::Link(Link {
+                ends: [a, b],
+                river: None,
+                loss: LossLaw::Pressurized(0.),
+            })
+        });
         assert_eq!(direct_tunnel_groups(&tunnels, 4), vec![vec![0, 1]]);
     }
 }

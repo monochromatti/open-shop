@@ -6,13 +6,15 @@ use super::{
     history::{InitialState, UnitHistory},
     history::{Previous, previous_sum},
     limits::{
-        ChangeLimit, FREE, Measure, Measured, Narrowing, Part, Place, ResolvedLimit, State,
-        intersect, possible, resolve,
+        Directed, Direction, FREE, Machine, Measure, Measured, Narrowing, Place, ResolvedLimit,
+        State, Stored, Stream, intersect, level_range, resolve,
     },
 };
+use crate::numerics::time_grid::TimeDiscretization;
 use crate::{
     Bounds, Error, ScheduleCase,
-    model::{Topology, junctions::head_ranges},
+    hydraulics::passage::LossLaw,
+    model::{Link, PreparedTunnel, Topology, junctions::head_ranges},
     operation::points::OperatingRanges,
 };
 use std::{borrow::Cow, sync::Arc};
@@ -26,19 +28,19 @@ pub(crate) struct OutputInterval {
     pub forced: Option<bool>,
     pub fixed_flow: Option<f64>,
     pub fixed_power: Option<f64>,
-    pub flow_change: ChangeLimit,
-    pub power_change: ChangeLimit,
+    pub flow_change: Directed<Option<f64>>,
+    pub power_change: Directed<Option<f64>>,
     /// Least power in the interval before, from which a stop falls to zero.
     pub stopping_power_min: f64,
     /// Power in MW that activation must reach beyond the reserve of a unit,
     /// upward and downward. Zero, but for a solve on coarser steps than its
     /// check.
-    pub reserve_margin: [f64; 2],
+    pub reserve_margin: Directed<f64>,
 }
 /// The machines that a unit or plant consists of, and what the limits and the
 /// history say of their total output.
 pub(crate) struct Output<'a> {
-    pub part: Part,
+    pub machine: Machine,
     pub members: Cow<'a, [usize]>,
     pub intervals: &'a [OutputInterval],
     pub previous: &'a PreviousOutput,
@@ -72,7 +74,7 @@ pub(crate) struct ReservoirData {
 }
 /// Limit on the difference between two water levels, m.
 #[derive(Clone)]
-pub(crate) struct HeadLimit {
+pub(crate) struct HeadDifferenceLimit {
     pub from: usize,
     pub to: usize,
     pub when: Option<State>,
@@ -88,13 +90,48 @@ pub(crate) struct HeadLimit {
 pub(crate) struct TunnelPosition {
     pub opening: f64,
     /// Whether water can pass.
-    pub open: bool,
+    pub conducts: bool,
     pub resistance: f64,
     pub range: Bounds,
     /// Largest resistance over `range`. Infinite for a passage.
     pub resistance_max: f64,
 }
 impl TunnelPosition {
+    /// `highest` is the highest level at the ends of the tunnel, m.
+    fn new(tunnel: &PreparedTunnel, range: Bounds, highest: f64) -> Self {
+        let opening = range.max;
+        let (conducts, [resistance, resistance_max]) = match tunnel {
+            PreparedTunnel::Link(Link {
+                loss: LossLaw::Pressurized(factor),
+                ..
+            }) => {
+                // No flow meets the resistance of a shut gate. It is that of an
+                // open one here.
+                let at = |b: f64| if b > 0. { factor / b } else { *factor };
+                (opening > 0., [at(range.max), at(range.min)])
+            }
+            // Near the sill the resistance has no greatest value.
+            PreparedTunnel::Link(Link {
+                loss: LossLaw::MixedRegime(passage),
+                ..
+            }) if passage.conducts(opening) => {
+                let least = passage.law(opening).least_loss(highest);
+                (true, [least, f64::INFINITY])
+            }
+            // No loss links the levels at the two ends of a free fall.
+            PreparedTunnel::Fall(fall) if fall.passage.conducts(opening) => {
+                (true, [0., f64::INFINITY])
+            }
+            _ => (false, [0.; 2]),
+        };
+        Self {
+            opening,
+            conducts,
+            resistance,
+            range,
+            resistance_max,
+        }
+    }
     pub fn continuous(&self) -> bool {
         self.range.min < self.range.max
     }
@@ -111,40 +148,10 @@ impl TunnelPosition {
     }
 }
 
-/// The loss law of an adjustable gate, to find its opening.
-#[derive(Clone)]
-pub(crate) struct GateLaw {
-    /// Without `passage` the loss is `loss_factor / b · Q|Q|`.
-    pub loss_factor: f64,
-    pub passage: Option<std::sync::Arc<crate::hydraulics::passage::PreparedPassage>>,
-}
-impl GateLaw {
-    pub fn new(problem: &crate::PreparedProblem<'_>, e: usize) -> Self {
-        Self {
-            loss_factor: problem.data.topology.loss_factors[e],
-            passage: problem.data.topology.passages[e].clone(),
-        }
-    }
-    /// The opening in `range` that passes `flow` between two heads, or else the
-    /// one that comes nearest.
-    pub fn opening(&self, range: Bounds, source: f64, target: f64, flow: f64) -> f64 {
-        if let Some(passage) = &self.passage {
-            return passage.opening_for(range, range.max, &[[source, target, flow]]);
-        }
-        let drop = source - target;
-        if flow * drop > 0. {
-            (self.loss_factor * flow * flow.abs() / drop).clamp(range.min, range.max)
-        } else {
-            // Only the least flow comes near a flow against the drop.
-            range.min
-        }
-    }
-}
-
 impl TunnelInterval {
     /// Range of the flow at one position.
     pub fn flow(&self, position: &TunnelPosition) -> Bounds {
-        let capacity = if position.open { self.capacity } else { 0. };
+        let capacity = if position.conducts { self.capacity } else { 0. };
         Bounds::new(if self.one_way { 0. } else { -capacity }, capacity)
     }
     /// Range of the flow at every position.
@@ -210,7 +217,7 @@ pub(crate) struct OperatingData {
     pub boundaries: Vec<Vec<f64>>,
     /// Head that each junction may have at every moment of each interval, m.
     pub junctions: Vec<Vec<Bounds>>,
-    pub heads: Vec<HeadLimit>,
+    pub head_differences: Vec<HeadDifferenceLimit>,
     pub units: Vec<Vec<OutputInterval>>,
     pub machine_domains: Vec<crate::hydraulics::head_limits::MachineDomain>,
     pub plants: Vec<Vec<OutputInterval>>,
@@ -227,11 +234,31 @@ pub(crate) struct OperatingData {
     pub river_states: Vec<Option<RiverStates>>,
 }
 
+impl ReservoirData {
+    /// Range of the storage at the edge `t` of a time step. Within an operating
+    /// interval that of the interval applies.
+    pub fn storage_at(&self, mesh: &TimeDiscretization, t: usize) -> Bounds {
+        match mesh.vertices.binary_search(&t) {
+            Ok(j) => self.storage[j],
+            Err(_) => self.interval_storage[mesh.interval[t]],
+        }
+    }
+}
+
 impl OperatingData {
     /// The most that can be withdrawn from a reservoir into river `r` in
     /// interval `t`, m³/s: the capacity left by natural inflow.
     pub fn greatest_withdrawal(&self, r: usize, t: usize) -> f64 {
         self.river_capacity[r][t] - self.river_inflow[r][t]
+    }
+
+    /// Whether each river with two states runs in each interval, from the mean
+    /// flows of all rivers. The row of any other river is empty.
+    pub fn rivers_on(&self, flow: &[Vec<f64>]) -> Vec<Vec<bool>> {
+        let on = |(states, flow): (&Option<RiverStates>, &Vec<f64>)| {
+            states.as_ref().map_or(vec![], |states| states.on(flow))
+        };
+        self.river_states.iter().zip(flow).map(on).collect()
     }
 }
 
@@ -269,7 +296,7 @@ impl RiverStates {
         grid: &[f64],
     ) -> Result<Option<Self>, Error> {
         let invalid = |message: &str| Error::Input(format!("{}: {message}", river.name));
-        let state = |m: &Measured| matches!(m, Measured::Running(p) if *p == Part::River(index));
+        let state = |m: &Measured| matches!(m, Measured::Flowing(r) if *r == index);
         let running = Narrowing::new(limits, Measure::Value, state);
         let minimum = river.minimum_flow;
         if minimum == 0. {
@@ -365,7 +392,7 @@ fn check_prescribed_states(
         }
     }
     for (p, plant) in system.plants.iter().enumerate() {
-        let members = &topology.plant_units[p];
+        let members = &topology.plants[p].units;
         if broken(row(members), &plant_states[p]) {
             return conflict(&plant.name, "minimum operating times");
         }
@@ -452,12 +479,8 @@ impl OperatingData {
                 let (flow, admitted) = (&mut limits.flow, fine.unit_flow[g][t]);
                 flow.min = flow.min.max(admitted.min).min(flow.max);
                 flow.max = flow.max.min(admitted.max).max(flow.min);
-                for (margin, missing) in limits
-                    .reserve_margin
-                    .iter_mut()
-                    .zip(fine.reserve_shortfall[g][t])
-                {
-                    *margin += missing;
+                for direction in Direction::BOTH {
+                    limits.reserve_margin[direction] += fine.reserve_shortfall[g][t][direction];
                 }
                 moved |= before != (limits.power, limits.flow, limits.reserve_margin);
             }
@@ -485,14 +508,14 @@ struct OutputLimits<'a> {
 }
 
 impl<'a> OutputLimits<'a> {
-    fn new(limits: &'a [ResolvedLimit], part: Part, name: &'a str) -> Self {
-        let running = |m: &Measured| matches!(m, Measured::Running(p) if *p == part);
+    fn new(limits: &'a [ResolvedLimit], machine: Machine, name: &'a str) -> Self {
+        let running = |m: &Measured| matches!(m, Measured::Running(of) if *of == machine);
         Self {
             name,
-            flow: Narrowing::flow(limits, part, Measure::Value),
-            power: Narrowing::power(limits, part, Measure::Value),
-            flow_rate: Narrowing::flow(limits, part, Measure::Rate),
-            power_rate: Narrowing::power(limits, part, Measure::Rate),
+            flow: Narrowing::flow(limits, machine, Measure::Value),
+            power: Narrowing::power(limits, machine, Measure::Value),
+            flow_rate: Narrowing::flow(limits, machine, Measure::Rate),
+            power_rate: Narrowing::power(limits, machine, Measure::Rate),
             running: Narrowing::new(limits, Measure::Value, running),
         }
     }
@@ -552,13 +575,18 @@ impl<'a> OutputLimits<'a> {
             flow_change,
             power_change,
             stopping_power_min: self.power.range_before(grid[0]).min.max(least_power),
-            reserve_margin: [0.; 2],
+            reserve_margin: Directed::default(),
         })
     }
 
     /// Permitted changes of flow and power to the interval `t`. A change is
     /// measured between the middles of the intervals.
-    fn changes(&self, grid: &[f64], t: usize, previous: PreviousOutput) -> [ChangeLimit; 2] {
+    fn changes(
+        &self,
+        grid: &[f64],
+        t: usize,
+        previous: PreviousOutput,
+    ) -> [Directed<Option<f64>>; 2] {
         let end = grid[t] + (grid[t + 1] - grid[t]) / 2.;
         let start = |previous: Option<Previous>| {
             if t > 0 {
@@ -575,23 +603,18 @@ impl<'a> OutputLimits<'a> {
 }
 
 impl OperatingData {
-    /// Water level of every boundary in one interval.
-    pub fn boundary_heads(&self, interval: usize) -> impl Iterator<Item = f64> + '_ {
-        self.boundaries.iter().map(move |heads| heads[interval])
-    }
-
     /// The output of every unit, then of every plant.
     pub fn outputs<'a>(&'a self, topology: &'a Topology) -> impl Iterator<Item = Output<'a>> {
         let units = (0..self.units.len()).map(|g| Output {
-            part: Part::Unit(g),
+            machine: Machine::Unit(g),
             members: Cow::Owned(vec![g]),
             intervals: &self.units[g],
             previous: &self.unit_previous[g],
             states: &self.unit_states[g],
         });
         units.chain((0..self.plants.len()).map(|p| Output {
-            part: Part::Plant(p),
-            members: Cow::Borrowed(&topology.plant_units[p]),
+            machine: Machine::Plant(p),
+            members: Cow::Borrowed(&topology.plants[p].units),
             intervals: &self.plants[p],
             previous: &self.plant_previous[p],
             states: &self.plant_states[p],
@@ -611,8 +634,8 @@ impl OperatingData {
             .collect::<Result<_, _>>()?;
 
         // A unit is a group of one machine.
-        let output = |part, name, switching, members: &[usize], ranges| {
-            let own = OutputLimits::new(&limits, part, name);
+        let output = |machine, name, switching, members: &[usize], ranges| {
+            let own = OutputLimits::new(&limits, machine, name);
             let histories = members.iter().map(|&g| &system.units[g].history);
             let initial = UnitHistory::state(&histories.clone().collect::<Vec<_>>());
             let previous = PreviousOutput::new(histories, hours)?;
@@ -632,7 +655,7 @@ impl OperatingData {
             .enumerate()
             .map(|(g, u)| {
                 output(
-                    Part::Unit(g),
+                    Machine::Unit(g),
                     &u.name,
                     &u.switching,
                     &[g],
@@ -644,13 +667,13 @@ impl OperatingData {
             .iter()
             .enumerate()
             .map(|(p, plant)| {
-                let members = &topology.plant_units[p];
+                let members = &topology.plants[p].units;
                 let total = |value: fn(&crate::Unit) -> f64| {
                     Bounds::new(0., members.iter().map(|&g| value(&system.units[g])).sum())
                 };
                 let ranges = [total(|u| u.flow.max), total(|u| u.power.max)];
                 output(
-                    Part::Plant(p),
+                    Machine::Plant(p),
                     &plant.name,
                     &plant.switching,
                     members,
@@ -672,12 +695,12 @@ impl OperatingData {
             let volumes = Narrowing::new(
                 &limits,
                 Measure::Value,
-                |m| matches!(m, Measured::Storage(i) if *i == r),
+                |m| matches!(m, Measured::Stored(Stored::Volume(i)) if *i == r),
             );
             let levels = Narrowing::new(
                 &limits,
                 Measure::Value,
-                |m| matches!(m, Measured::Level(i) if *i == r),
+                |m| matches!(m, Measured::Stored(Stored::Level(i)) if *i == r),
             );
             let physical = reservoir.storage;
             // The level rises with the volume, so its range is one of volumes.
@@ -740,39 +763,35 @@ impl OperatingData {
         let head = (grid[..nt].iter())
             .map(|&time| {
                 head_ranges(case, topology, |node| {
-                    let level = |m: &Measured| matches!(m, Measured::Level(n) if *n == node);
+                    let level = |m: &Measured| matches!(m, Measured::NodeHead(n) if *n == node);
                     Narrowing::new(&limits, Measure::Value, level).range(time)
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let junctions = (0..topology.junctions.len())
-            .map(|j| {
-                head.iter()
-                    .map(|h| h[system.reservoirs.len() + j])
-                    .collect()
-            })
+            .map(|j| head.iter().map(|h| h[topology.nodes.junction(j)]).collect())
             .collect();
-        let heads = limits
+        let head_differences = limits
             .iter()
             .filter_map(|l| match l.measured {
-                Measured::Head(from, to) => Some(HeadLimit {
-                    from,
-                    to,
-                    when: l.when,
-                    bounds: grid[..nt].iter().map(|&t| l.bounds(t)).collect(),
-                    possible: possible(case, l),
-                }),
+                Measured::Head(from, to) => {
+                    let [a, b] = [from, to].map(|n| level_range(case, topology.nodes, n));
+                    Some(HeadDifferenceLimit {
+                        from,
+                        to,
+                        when: l.when,
+                        bounds: grid[..nt].iter().map(|&t| l.bounds(t)).collect(),
+                        possible: Bounds::new(a.min - b.max, a.max - b.min),
+                    })
+                }
                 _ => None,
             })
             .collect();
         // Range at every moment of the flow in one tunnel or into one river.
-        let flow_at_all_times = |part: Part, time: f64| {
+        let flow_at_all_times = |stream: Stream, time: f64| {
             limits
                 .iter()
-                .filter(|l| {
-                    l.place == Place::Moments
-                        && matches!(&l.measured, Measured::Flow { through, .. } if through[..] == [part])
-                })
+                .filter(|l| l.place == Place::Moments(stream))
                 .fold(FREE, |range, l| intersect(range, l.bounds(time)))
         };
 
@@ -781,7 +800,7 @@ impl OperatingData {
             let opening = |m: &Measured| matches!(m, Measured::Opening(tunnel) if *tunnel == e);
             let gate = Narrowing::new(&limits, Measure::Value, opening);
             let invalid = |message: &str| Error::Input(format!("{}: {message}", tunnel.name));
-            let (source, target) = topology.tunnel_nodes[e];
+            let prepared = &topology.tunnels[e];
             if tunnel.gate.is_none() && !gate.is_empty() {
                 return Err(invalid("a limit on the opening needs a gate"));
             }
@@ -791,63 +810,38 @@ impl OperatingData {
             };
             let mut intervals = Vec::new();
             for (&time, head) in grid.iter().zip(&head) {
-                let flow = flow_at_all_times(Part::Tunnel(e), time);
+                let flow = flow_at_all_times(Stream::Tunnel(e), time);
                 let mut admitted = gate.range(time);
                 if let Some(opening) = gate.prescribed(time)? {
                     admitted = intersect(admitted, Bounds::new(opening, opening));
                 }
+                let source = head[prepared.source()];
+                if let PreparedTunnel::Fall(_) = prepared
+                    && let Some(rated) = tunnel.passage.rated_levels()
+                    && !(rated.contains(source.min) && rated.contains(source.max))
+                {
+                    return Err(invalid("every rating must cover the levels of the source"));
+                }
+                let highest = prepared.nodes().map(|n| head[n].max);
+                let highest = highest.fold(f64::NEG_INFINITY, f64::max);
                 let mut positions = Vec::new();
-                for &range in &openings {
-                    let range = intersect(range, admitted);
+                for range in openings.iter().map(|&range| intersect(range, admitted)) {
                     if range.min > range.max {
                         continue;
                     }
-                    let factor = topology.loss_factors[e];
-                    let resistance = |opening: f64| match opening {
-                        0. => factor,
-                        opening => factor / opening,
-                    };
-                    let resistance_max = resistance(range.min);
-                    if !resistance_max.is_finite() {
+                    (tunnel.passage.validate_openings(range)).map_err(invalid)?;
+                    let position = TunnelPosition::new(prepared, range, highest);
+                    if prepared.passage().is_none() && !position.resistance_max.is_finite() {
                         return Err(invalid("nonfinite tunnel resistance"));
                     }
-                    positions.push(TunnelPosition {
-                        opening: range.max,
-                        open: range.max > 0.,
-                        resistance: resistance(range.max),
-                        range,
-                        resistance_max,
-                    });
+                    positions.push(position);
                 }
                 if positions.is_empty() {
                     return Err(invalid("limits leave no permitted opening"));
                 }
-                for position in &positions {
-                    (tunnel.passage.validate_openings(position.range)).map_err(invalid)?;
-                }
-                if let Some(law) = &topology.passages[e] {
-                    // A passage has no resistance of its own. State the least
-                    // over all levels; near its sill it has no greatest.
-                    let highest = head[source].max.max(head[target].max);
-                    if let Some(rated) = tunnel.passage.rated_levels().filter(|_| law.falls())
-                        && !(rated.contains(head[source].min) && rated.contains(highest))
-                    {
-                        return Err(invalid("every rating must cover the levels of the source"));
-                    }
-                    for position in &mut positions {
-                        position.open = law.conducts(position.opening);
-                        if position.open {
-                            position.resistance_max = f64::INFINITY;
-                        }
-                        // The levels at the two ends of a free fall are not linked.
-                        if position.open && !law.falls() {
-                            position.resistance = law.law(position.opening).least_loss(highest);
-                        }
-                    }
-                }
                 intervals.push(TunnelInterval {
                     capacity: tunnel.capacity.min(flow.min.abs().max(flow.max.abs())),
-                    one_way: topology.tunnel_outfalls[e].is_some(),
+                    one_way: prepared.river().is_some(),
                     positions,
                 });
             }
@@ -865,9 +859,21 @@ impl OperatingData {
             });
             river_states.push(RiverStates::new(river, prior, &limits, r, grid)?);
             let inflow = river.inflow.intervals(&river.name, grid, nonnegative)?;
+            let prepared = &topology.rivers[r];
+            if prepared.source.is_none()
+                && prepared.upstream.is_empty()
+                && prepared.units.is_empty()
+                && prepared.tunnels.is_empty()
+                && inflow.iter().all(|q| *q == 0.)
+            {
+                let source = &river.source;
+                return Err(invalid(&format!(
+                    "river source {source} has no incoming reach, plant, tunnel or inflow"
+                )));
+            }
             let mut capacity = Vec::new();
             for (t, &time) in grid[..nt].iter().enumerate() {
-                let limited = flow_at_all_times(Part::River(r), time);
+                let limited = flow_at_all_times(Stream::Entering(r), time);
                 let greatest = river.capacity.min(limited.max);
                 if inflow[t] > greatest || limited.min > greatest {
                     return Err(invalid(
@@ -889,7 +895,7 @@ impl OperatingData {
             prices,
             boundaries,
             junctions,
-            heads,
+            head_differences,
             units,
             plants,
             unit_previous,
@@ -927,24 +933,5 @@ mod tests {
         let mut limits = fixed;
         move_inward(&mut limits, fixed, fixed, Bounds::new(10.1, 10.1));
         assert_eq!((limits.min, limits.max), (10., 10.));
-    }
-
-    #[test]
-    fn the_opening_inverts_the_loss_and_stops_at_the_range() {
-        let range = Bounds::new(0.1, 1.);
-        let gate = GateLaw {
-            loss_factor: 0.02,
-            passage: None,
-        };
-        for opening in [0.1, 0.17, 0.3, 0.62, 1.] {
-            for flow in [-8., 8f64] {
-                let drop = 0.02 / opening * flow * flow.abs();
-                let found = gate.opening(range, 50. + drop, 50., flow);
-                assert!((found - opening).abs() < 1e-12, "{found} {opening}");
-            }
-        }
-        assert_eq!(gate.opening(range, 50.01, 50., 8.), range.max);
-        assert_eq!(gate.opening(range, 90., 50., 0.1), range.min);
-        assert_eq!(gate.opening(range, 40., 50., 8.), range.min);
     }
 }

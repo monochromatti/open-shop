@@ -1,8 +1,10 @@
 //! Linear pressure and power envelopes shared by both stages of global search.
 
+use crate::hydraulics::passage::LossLaw;
 use crate::numerics::accuracy::EQUATION;
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve,
+    model::Node,
     optimization::bound::hydraulics::{Network, PressureVariables},
     optimization::nlp::linear_expression,
 };
@@ -58,9 +60,8 @@ impl<'m> Network<'_, 'm> {
     ) -> Result<Vec<Vec<Bounds>>, Error> {
         let system = &problem.case().system;
         let topology = &problem.data.topology;
-        let count = system.reservoirs.len()
-            + problem.data.topology.junctions.len()
-            + system.boundaries.len();
+        let nodes = topology.nodes;
+        let count = nodes.len();
         problem
             .mesh
             .interval
@@ -84,15 +85,19 @@ impl<'m> Network<'_, 'm> {
                 // bounds include zero, so cycles cannot tighten a path.
                 for _ in 1..count {
                     let mut changed = false;
-                    for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
+                    for (e, prepared) in topology.tunnels.iter().enumerate() {
                         let tunnel = &problem.data.operating.tunnels[e][j];
                         let spec = &problem.case().system.tunnels[e];
                         // A shut gate and a free fall leave the ends unlinked.
-                        if topology.falls(e) || tunnel.positions.iter().any(|p| !p.open) {
+                        let Some(link) = prepared.link() else {
+                            continue;
+                        };
+                        let [a, b] = link.ends;
+                        if tunnel.positions.iter().any(|p| !p.conducts) {
                             continue;
                         }
                         // A dry passage lets the lower level fall freely.
-                        if let Some(passage) = &topology.passages[e] {
+                        if let LossLaw::MixedRegime(passage) = &link.loss {
                             let narrowest = tunnel.positions.iter().map(|p| p.range.min);
                             let law = passage.law(narrowest.fold(1., f64::min));
                             for (from, to, sign) in [(a, b, -1.), (b, a, 1.)] {
@@ -117,14 +122,7 @@ impl<'m> Network<'_, 'm> {
                             .fold(0., f64::max);
                         let loss =
                             ((resistance * tunnel.capacity).next_up() * tunnel.capacity).next_up();
-                        let drop = Bounds::new(
-                            if topology.tunnel_outfalls[e].is_some() {
-                                0.
-                            } else {
-                                -loss
-                            },
-                            loss,
-                        );
+                        let drop = Bounds::new(if link.river.is_some() { 0. } else { -loss }, loss);
                         for (from, to, sign) in [(a, b, -1.), (b, a, 1.)] {
                             let limit = heads[from].add_scaled(sign, drop);
                             let h = &mut heads[to];
@@ -144,12 +142,11 @@ impl<'m> Network<'_, 'm> {
                             }
                         }
                     }
-                    for n in system.reservoirs.len()..count - system.boundaries.len() {
+                    for (n, junction) in nodes.junctions().zip(&topology.junctions) {
                         let range = junction_heads(problem, n, j, &heads);
                         if range.min > range.max {
                             return Err(Error::Infeasible(format!(
-                                "no head balances junction {} in interval {j}",
-                                topology.junctions[n - system.reservoirs.len()]
+                                "no head balances junction {junction} in interval {j}",
                             )));
                         }
                         if range.min > heads[n].min || range.max < heads[n].max {
@@ -215,19 +212,21 @@ impl<'m> Network<'_, 'm> {
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
         let nr = s.reservoirs.len();
-        variable!(model, head_scaled[n in 0..nr+problem.data.topology.junctions.len(),t in 0..nt]);
-        let head: Vec<Vec<Expr<'_>>> = (0..nr + problem.data.topology.junctions.len())
-            .map(|n| {
-                (0..nt)
+        variable!(model, head_scaled[n in problem.data.topology.nodes.balanced(),t in 0..nt]);
+        let nodes = problem.data.topology.nodes;
+        let head: Vec<Vec<Expr<'_>>> = (nodes.iter().enumerate())
+            .map(|(n, node)| match node {
+                Node::Boundary(b) => {
+                    let heads = &problem.data.operating.boundaries[b];
+                    let cells = mesh.interval.iter();
+                    cells.map(|&j| self.zero + heads[j]).collect()
+                }
+                _ => (0..nt)
                     .map(|t| (head_scaled[[n, t]] * self.head_unit).into())
-                    .collect()
+                    .collect(),
             })
-            .chain(problem.data.operating.boundaries.iter().map(|heads| {
-                let cells = mesh.interval.iter();
-                cells.map(|&j| self.zero + heads[j]).collect()
-            }))
             .collect();
-        for n in 0..nr + problem.data.topology.junctions.len() {
+        for n in nodes.balanced() {
             for (t, row) in domains.iter().enumerate() {
                 let b = row[n];
                 model.set_bounds(
@@ -247,22 +246,23 @@ impl<'m> Network<'_, 'm> {
         }
 
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
-            let (a, b) = problem.data.topology.tunnel_nodes[e];
-            // The drop envelopes below assume submerged ends. The planes
-            // around a passage are already in the model.
-            if problem.data.topology.passages[e].is_some() {
+            // The drop envelopes below assume a full tunnel. The planes around a
+            // passage are already in the model.
+            let Some(link) = problem.data.topology.tunnels[e].link() else {
                 continue;
-            }
+            };
+            let LossLaw::Pressurized(_) = link.loss else {
+                continue;
+            };
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let interval = &intervals[j];
-                let source = domains[t][a];
-                let target = domains[t][b];
+                let [source, target] = link.ends.map(|n| domains[t][n]);
                 let drop = Bounds::new(source.min - target.max, source.max - target.min);
                 let capacity = interval.flows();
                 let flows: Vec<_> = interval
                     .positions
                     .iter()
-                    .map(|gate| problem.tunnel_flow_range(e, gate, source, target, capacity))
+                    .map(|gate| problem.tunnel_flow_range(e, gate, |n| domains[t][n], capacity))
                     .collect();
                 // Support lines bound all allowed gate positions. At a closed
                 // gate any head drop in the physical box is allowed.
@@ -290,8 +290,8 @@ impl<'m> Network<'_, 'm> {
                         range.min = range.min.min(b.min);
                         range.max = range.max.max(b.max);
                     }
-                    let residual =
-                        (head[a][t] - head[b][t] - self.tunnel[e][t] * slope) / self.head_unit;
+                    let [a, b] = link.ends.map(|n| head[n][t]);
+                    let residual = (a - b - self.tunnel[e][t] * slope) / self.head_unit;
                     constraint!(model, residual >= range.min / self.head_unit);
                     constraint!(model, residual <= range.max / self.head_unit);
                 }
@@ -317,8 +317,8 @@ impl<'m> Network<'_, 'm> {
         let nt = mesh.dt.len();
         variable!(model, on_head[g in 0..s.units.len(),t in 0..nt]);
         for (g, unit) in s.units.iter().enumerate() {
-            let (source, target) = problem.data.topology.unit_nodes[g];
-            let plant_id = problem.data.topology.unit_plants[g];
+            let plant = problem.data.topology.plant_of(g);
+            let [source, target] = plant.ends;
             let pscale = unit.power.max.max(1.);
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let a = domains[t][source];
@@ -343,21 +343,22 @@ impl<'m> Network<'_, 'm> {
                 // The level behind the machines lies between `E_low`, for no
                 // flow, and a line `E_high` for the greatest flow. Generation
                 // gains the most head from the lower one, pumping the least.
-                let topology = &problem.data.topology;
-                let limit: f64 = topology.plant_units[plant_id]
+                let limit: f64 = plant
+                    .units
                     .iter()
                     .map(|&g| problem.data.operating.units[g][j].flow.max)
                     .sum();
-                let least = topology.outlet_levels(plant_id, Bounds::new(0., 0.), b);
+                let least = plant.outlet_levels(Bounds::new(0., 0.), b);
                 let low_outlet = if least.min >= least.max {
                     self.zero + least.min
                 } else {
                     head[target][t]
                 };
-                let [base, slope] = topology.outlets[plant_id]
+                let [base, slope] = plant
+                    .outlet
                     .as_ref()
                     .map_or([b.min, 1.], |outlet| outlet.line_above_outlet(limit, b));
-                let high_outlet = if topology.outlets[plant_id].is_none() {
+                let high_outlet = if plant.outlet.is_none() {
                     head[target][t]
                 } else {
                     self.zero + base + (head[target][t] - b.min) * slope
@@ -515,16 +516,18 @@ pub(super) fn tunnel_residual_bounds(flow: Bounds, resistance: f64, slope: f64) 
 fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bounds]) -> Bounds {
     let topology = &problem.data.topology;
     let mut drawn = Bounds::new(0., 0.);
-    for &(g, sign) in &topology.incidence[n] {
+    for &(g, sign) in &topology.unit_incidence[n] {
         let flow = Bounds::new(0., problem.data.operating.units[g][j].flow.max.max(0.));
         drawn = drawn.add_scaled(-sign, flow);
     }
     let mut supplies = Vec::new();
     for &(e, _) in &topology.tunnel_incidence[n] {
-        if topology.tunnel_outfalls[e].is_some() || topology.passages[e].is_some() {
+        let Some(link) = topology.tunnels[e].receiving_link() else {
             return heads[n];
-        }
-        let (a, b) = topology.tunnel_nodes[e];
+        };
+        let LossLaw::Pressurized(_) = link.loss else {
+            return heads[n];
+        };
         let positions = &problem.data.operating.tunnels[e][j].positions;
         let open = positions.iter().filter(|p| p.opening > 0.);
         let least = open.map(|p| p.resistance).fold(f64::INFINITY, f64::min);
@@ -537,11 +540,7 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
             })
             .fold(0., f64::max);
         let capacity = problem.data.operating.tunnels[e][j].capacity;
-        supplies.push((
-            heads[if a == n { b } else { a }],
-            [least, greatest],
-            capacity,
-        ));
+        supplies.push((heads[link.across(n)], [least, greatest], capacity));
     }
     let flow = |drop: f64, resistance: f64| match drop {
         0. => 0.,
@@ -622,21 +621,19 @@ impl TunnelInflow<'_> {
     fn at(&self, level: Option<f64>) -> Bounds {
         let problem = self.problem;
         let topology = &problem.data.topology;
-        let (nt, nu) = (problem.mesh.dt.len(), problem.case().system.units.len());
         let j = problem.mesh.interval[self.t];
         let mut net = Bounds::new(0., 0.);
         for &(e, sign) in &topology.tunnel_incidence[self.r] {
-            let mut range = self.flow[(nu + e) * nt + self.t];
+            let mut range = self.flow[problem.routing.discharges.tunnel(e, self.t)];
             if let Some(level) = level {
-                let (a, b) = topology.tunnel_nodes[e];
-                let end = |n: usize| {
+                let head = |n: usize| {
                     if n == self.r {
                         Bounds::new(level, level)
                     } else {
                         self.heads[n]
                     }
                 };
-                range = problem.tunnel_flows(e, j, end(a), end(b), range);
+                range = problem.tunnel_flows(e, j, head, range);
             }
             net = net.add_scaled(sign, range);
         }
@@ -750,12 +747,7 @@ impl StorageDomains {
         let mut rest: Vec<Vec<Bounds>> = Vec::with_capacity(nr);
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
             let limits = &problem.data.operating.reservoirs[r];
-            let mut volume: Vec<_> = (0..=nt)
-                .map(|t| match mesh.vertices.binary_search(&t) {
-                    Ok(j) => limits.storage[j],
-                    Err(_) => limits.interval_storage[mesh.interval[t]],
-                })
-                .collect();
+            let mut volume: Vec<_> = (0..=nt).map(|t| limits.storage_at(mesh, t)).collect();
             volume[0] = Bounds::new(reservoir.initial_storage, reservoir.initial_storage);
             for (range, known) in volume.iter_mut().zip(known.iter().flat_map(|k| &k[r])) {
                 range.min = range.min.max(known.min - pads[r]);
@@ -767,13 +759,15 @@ impl StorageDomains {
                 let net = routing.reservoir_net[r][t]
                     .bounds(flow)
                     .add_scaled(1., Bounds::new(inflow, inflow));
-                topology.incidence[r].iter().fold(net, |net, &(g, sign)| {
-                    net.add_scaled(sign, flow[g * nt + t])
-                })
+                topology.unit_incidence[r]
+                    .iter()
+                    .fold(net, |net, &(g, sign)| {
+                        net.add_scaled(sign, flow[routing.discharges.unit(g, t)])
+                    })
             };
             rest.push((0..nt).map(net).collect());
         }
-        let nodes = nr + problem.data.topology.junctions.len() + system.boundaries.len();
+        let nodes = problem.data.topology.nodes.len();
         // Change of volume over a step, whatever the levels.
         let change: Vec<Vec<Bounds>> = (0..nr)
             .map(|r| {

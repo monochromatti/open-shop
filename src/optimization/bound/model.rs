@@ -105,9 +105,7 @@ impl PreparedProblem<'_> {
 
         // Conservation of water, commitment and income.
         let model = Model::new("hydropower objective bound");
-        let mut master = Master::new(self, &model);
-        let generation = master.commitment(self, &model, fixed.as_deref())?;
-        master.routing(self, &model)?;
+        let (master, generation) = Master::new(self, &model, fixed.as_deref())?;
         let storage = master.water_balance(self, &model, known.as_ref().map(|k| &k.volumes[..]))?;
         let mut value =
             generation.energy + generation.value + master.inventory_value(self, &model)?;
