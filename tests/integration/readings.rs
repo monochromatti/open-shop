@@ -22,6 +22,17 @@ fn cascade() -> ScheduleCase {
 }
 
 #[test]
+fn a_schedule_with_a_changed_grid_is_not_read() {
+    let case = cascade();
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut schedule = solve(&case).into_inner();
+    let end = schedule.grid.len() - 1;
+    schedule.grid[end - 1] = (schedule.grid[end - 1] + schedule.grid[end]) / 2.;
+    let level = [read(Level("Upper A".into()))];
+    assert!(problem.observe(&schedule, &level).is_err());
+}
+
+#[test]
 fn readings_equal_what_limits_report() {
     let mut case = cascade();
     let periods = Window::Periods(vec![0., 1., 2., 3.]);

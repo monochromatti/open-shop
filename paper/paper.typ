@@ -2629,7 +2629,8 @@ tunnel and the smallest of an outflowing one, and $Q^"max" (H)$ the opposite.
 Heads with $Q^"min" (H) > q^"max"$ or $Q^"max" (H) < q^"min"$ cannot occur. We
 bisect for the two limits and keep the excluded side of each. A gate that can
 close has infinite largest resistance, so it needs no exception, and each flow
-stays within its capacity. We skip junctions with an outfall or a passage.
+stays within its capacity. An outfall through a full tunnel only takes water, so its
+term is at most zero. We skip junctions with a free fall or a passage.
 Each pass includes this step.
 Apply the resulting ranges to the turbine head and power bounds.
 
