@@ -31,28 +31,28 @@ guide and design in [docs/python-api.md](docs/python-api.md). Read
 
 ## Reading and reasoning
 
-Context is limited, and what fills it early is missing when it matters. Decide
-what you need to know before you read, and read only that.
+Everything you read stays in your context and competes for attention with the
+problem itself. A session that began by printing the bound and search modules,
+the paper and the experiment log was nearly full before it had reasoned about
+its question, and most of what it had read did not bear on the answer. What is
+summarized away later is often the detail that mattered.
 
-- Start from the question. Write down what would settle it, then look for that.
-  Stop reading when you can answer, and reason from what you have.
-- Go from outline to detail. Module headers in `src` state the equations and the
-  method, and `CONTRIBUTING.md` lists the modules. Read a header first, and a
-  function body only for a question that the header leaves open.
-- Search before opening. `docs/solver-experiments.md`, `paper/paper.typ` and the
-  larger source files are too long to read whole: list their headings or search
-  for a term, then read that section. Limit the output of commands, logs, issues
-  and branch lists in the same way.
-- Read in small steps. Several large reads at once cannot be stopped when the
-  first already answers the question. Do not print again what you have seen.
-- Use a subagent for a search across many files or papers when only the
-  conclusion matters. Ask for the conclusion with file and line references.
-- In long work, keep short notes outside the repository: findings, their sources
-  and open questions. Continue from the notes instead of reading again.
-- Derive before you experiment. State the mechanism, what it predicts and which
-  result would refute it, and compare with the ideas that already failed. Then
-  run the smallest experiment that decides. Say what is derived, what is
-  measured and what is a guess.
+The repository is written so that little reading goes far. Module headers state
+the variables, equations and method, so they usually explain a module better
+than its code does. The paper and `docs/solver-experiments.md` are reference
+works: each question concerns a section or two of them. Reading in small steps
+pays because each answer changes what is worth reading next, while a large batch
+is chosen before anything is known. A subagent that searches many files costs
+this context only its conclusion, and notes kept outside the repository survive
+when the context does not.
+
+Thinking is cheap here and experiments are not. Runs are noisy and take minutes,
+and many plausible ideas in the experiment log failed for a reason that could
+have been derived first. A price, for example, holds for small changes of flow
+only, so it cannot value a whole on/off switch. A mechanism with a prediction
+makes even a failed run informative, whereas a result without one is hard to
+tell from noise. Readers build on these conclusions, so they need to know which
+parts were derived, measured or guessed.
 
 ## Verification
 
