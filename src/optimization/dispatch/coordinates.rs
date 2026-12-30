@@ -212,15 +212,13 @@ impl DispatchVariables {
             .iter()
             .map(|row| row.iter().map(|i| x[i.index()]).collect())
             .collect();
-        let nr = case.system.reservoirs.len();
-        let nj = problem.data.topology.junctions.len();
-        let head_guess = if nj == 0 {
+        let nodes = problem.data.topology.nodes;
+        let head_guess = if nodes.junctions().is_empty() {
             None
         } else {
-            let mut head =
-                vec![vec![0.; problem.mesh.dt.len()]; nr + nj + case.system.boundaries.len()];
-            for (j, row) in junction_head.iter().enumerate() {
-                head[nr + j] = layout.node(nr + j).project_rates(row, &problem.mesh)?;
+            let mut head = vec![vec![0.; problem.mesh.dt.len()]; nodes.len()];
+            for (n, row) in nodes.junctions().zip(&junction_head) {
+                head[n] = layout.node(n).project_rates(row, &problem.mesh)?;
             }
             Some(crate::HeadGuess {
                 grid: problem.mesh.grid.clone(),

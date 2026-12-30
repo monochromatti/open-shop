@@ -357,7 +357,7 @@ impl<'a> Integrals<'a> {
         sum.flow.constant += past;
         let mut mean = Sum::default();
         mean.add(&sum, 1. / (b - a));
-        let mut range = possible(case, limit);
+        let mut range = possible(case, self.topology, limit);
         if a < start {
             let past = past / (b - a);
             let share = (to - from).max(0.) / (b - a);
@@ -440,7 +440,7 @@ impl<'a> Integrals<'a> {
         }
         Ok(Term {
             sum,
-            possible: possible(self.case, limit),
+            possible: possible(self.case, self.topology, limit),
         })
     }
 

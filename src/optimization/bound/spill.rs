@@ -164,10 +164,9 @@ impl<'m> Network<'_, 'm> {
     pub(super) fn force_spill(&self, problem: &PreparedProblem<'_>, model: &'m Model) {
         let system = &problem.case().system;
         for (e, tunnel) in system.tunnels.iter().enumerate() {
-            let topology = &problem.data.topology;
-            let r = topology.tunnel_nodes[e].0;
-            let passage = topology.passages[e].as_ref().filter(|p| p.falls());
-            let (Some(passage), true) = (passage, r < system.reservoirs.len()) else {
+            let prepared = &problem.data.topology.tunnels[e];
+            let r = prepared.source;
+            let (Some(passage), true) = (prepared.fall(), r < system.reservoirs.len()) else {
                 continue;
             };
             let unit = tunnel.capacity.max(1.).recip();

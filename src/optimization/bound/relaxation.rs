@@ -58,9 +58,8 @@ impl<'m> Network<'_, 'm> {
     ) -> Result<Vec<Vec<Bounds>>, Error> {
         let system = &problem.case().system;
         let topology = &problem.data.topology;
-        let count = system.reservoirs.len()
-            + problem.data.topology.junctions.len()
-            + system.boundaries.len();
+        let nodes = topology.nodes;
+        let count = nodes.len();
         problem
             .mesh
             .interval
@@ -84,15 +83,18 @@ impl<'m> Network<'_, 'm> {
                 // bounds include zero, so cycles cannot tighten a path.
                 for _ in 1..count {
                     let mut changed = false;
-                    for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
+                    for (e, prepared) in topology.tunnels.iter().enumerate() {
                         let tunnel = &problem.data.operating.tunnels[e][j];
                         let spec = &problem.case().system.tunnels[e];
                         // A shut gate and a free fall leave the ends unlinked.
-                        if topology.falls(e) || tunnel.positions.iter().any(|p| !p.open) {
+                        let (a, Some(b)) = (prepared.source, prepared.target) else {
+                            continue;
+                        };
+                        if tunnel.positions.iter().any(|p| !p.open) {
                             continue;
                         }
                         // A dry passage lets the lower level fall freely.
-                        if let Some(passage) = &topology.passages[e] {
+                        if let Some(passage) = prepared.passage() {
                             let narrowest = tunnel.positions.iter().map(|p| p.range.min);
                             let law = passage.law(narrowest.fold(1., f64::min));
                             for (from, to, sign) in [(a, b, -1.), (b, a, 1.)] {
@@ -118,7 +120,7 @@ impl<'m> Network<'_, 'm> {
                         let loss =
                             ((resistance * tunnel.capacity).next_up() * tunnel.capacity).next_up();
                         let drop = Bounds::new(
-                            if topology.tunnel_outfalls[e].is_some() {
+                            if prepared.outfall.is_some() {
                                 0.
                             } else {
                                 -loss
@@ -144,12 +146,11 @@ impl<'m> Network<'_, 'm> {
                             }
                         }
                     }
-                    for n in system.reservoirs.len()..count - system.boundaries.len() {
+                    for (n, junction) in nodes.junctions().zip(&topology.junctions) {
                         let range = junction_heads(problem, n, j, &heads);
                         if range.min > range.max {
                             return Err(Error::Infeasible(format!(
-                                "no head balances junction {} in interval {j}",
-                                topology.junctions[n - system.reservoirs.len()]
+                                "no head balances junction {junction} in interval {j}",
                             )));
                         }
                         if range.min > heads[n].min || range.max < heads[n].max {
@@ -216,7 +217,7 @@ impl<'m> Network<'_, 'm> {
         let nt = mesh.dt.len();
         let nr = s.reservoirs.len();
         variable!(model, head_scaled[n in 0..nr+problem.data.topology.junctions.len(),t in 0..nt]);
-        let head: Vec<Vec<Expr<'_>>> = (0..nr + problem.data.topology.junctions.len())
+        let head: Vec<Vec<Expr<'_>>> = (problem.data.topology.nodes.balanced())
             .map(|n| {
                 (0..nt)
                     .map(|t| (head_scaled[[n, t]] * self.head_unit).into())
@@ -227,7 +228,7 @@ impl<'m> Network<'_, 'm> {
                 cells.map(|&j| self.zero + heads[j]).collect()
             }))
             .collect();
-        for n in 0..nr + problem.data.topology.junctions.len() {
+        for n in problem.data.topology.nodes.balanced() {
             for (t, row) in domains.iter().enumerate() {
                 let b = row[n];
                 model.set_bounds(
@@ -247,16 +248,15 @@ impl<'m> Network<'_, 'm> {
         }
 
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
-            let (a, b) = problem.data.topology.tunnel_nodes[e];
+            let tunnel = &problem.data.topology.tunnels[e];
             // The drop envelopes below assume submerged ends. The planes
             // around a passage are already in the model.
-            if problem.data.topology.passages[e].is_some() {
+            if tunnel.passage().is_some() {
                 continue;
             }
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let interval = &intervals[j];
-                let source = domains[t][a];
-                let target = domains[t][b];
+                let [source, target] = tunnel.ends(|n| domains[t][n]);
                 let drop = Bounds::new(source.min - target.max, source.max - target.min);
                 let capacity = interval.flows();
                 let flows: Vec<_> = interval
@@ -290,8 +290,8 @@ impl<'m> Network<'_, 'm> {
                         range.min = range.min.min(b.min);
                         range.max = range.max.max(b.max);
                     }
-                    let residual =
-                        (head[a][t] - head[b][t] - self.tunnel[e][t] * slope) / self.head_unit;
+                    let [a, b] = tunnel.ends(|n| head[n][t]);
+                    let residual = (a - b - self.tunnel[e][t] * slope) / self.head_unit;
                     constraint!(model, residual >= range.min / self.head_unit);
                     constraint!(model, residual <= range.max / self.head_unit);
                 }
@@ -521,10 +521,11 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
     }
     let mut supplies = Vec::new();
     for &(e, _) in &topology.tunnel_incidence[n] {
-        if topology.tunnel_outfalls[e].is_some() || topology.passages[e].is_some() {
+        let tunnel = &topology.tunnels[e];
+        let (Some(_), None, Some(far)) = (tunnel.receiver(), tunnel.passage(), tunnel.across(n))
+        else {
             return heads[n];
-        }
-        let (a, b) = topology.tunnel_nodes[e];
+        };
         let positions = &problem.data.operating.tunnels[e][j].positions;
         let open = positions.iter().filter(|p| p.opening > 0.);
         let least = open.map(|p| p.resistance).fold(f64::INFINITY, f64::min);
@@ -537,11 +538,7 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
             })
             .fold(0., f64::max);
         let capacity = problem.data.operating.tunnels[e][j].capacity;
-        supplies.push((
-            heads[if a == n { b } else { a }],
-            [least, greatest],
-            capacity,
-        ));
+        supplies.push((heads[far], [least, greatest], capacity));
     }
     let flow = |drop: f64, resistance: f64| match drop {
         0. => 0.,
@@ -627,7 +624,6 @@ impl TunnelInflow<'_> {
         for &(e, sign) in &topology.tunnel_incidence[self.r] {
             let mut range = self.flow[problem.routing.columns.tunnel(e, self.t)];
             if let Some(level) = level {
-                let (a, b) = topology.tunnel_nodes[e];
                 let end = |n: usize| {
                     if n == self.r {
                         Bounds::new(level, level)
@@ -635,7 +631,8 @@ impl TunnelInflow<'_> {
                         self.heads[n]
                     }
                 };
-                range = problem.tunnel_flows(e, j, end(a), end(b), range);
+                let [source, target] = topology.tunnels[e].ends(end);
+                range = problem.tunnel_flows(e, j, source, target, range);
             }
             net = net.add_scaled(sign, range);
         }
@@ -772,7 +769,7 @@ impl StorageDomains {
             };
             rest.push((0..nt).map(net).collect());
         }
-        let nodes = nr + problem.data.topology.junctions.len() + system.boundaries.len();
+        let nodes = problem.data.topology.nodes.len();
         // Change of volume over a step, whatever the levels.
         let change: Vec<Vec<Bounds>> = (0..nr)
             .map(|r| {

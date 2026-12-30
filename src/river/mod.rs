@@ -375,7 +375,7 @@ impl Routing {
                 && upstream[i].is_empty()
                 && operating.river_inflow[i].iter().all(|q| *q == 0.)
                 && !topology.unit_outfalls.contains(&Some(i))
-                && !topology.tunnel_outfalls.contains(&Some(i))
+                && !topology.tunnels.iter().any(|t| t.outfall == Some(i))
             {
                 return Err(Error::Input(format!(
                     "{}: river source {} has no incoming reach, outfall or inflow",

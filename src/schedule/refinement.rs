@@ -228,7 +228,9 @@ impl TimeRefinement {
                     grid,
                     self.events
                         .iter()
-                        .filter_map(|&(r, t)| (layout.component(r) == c).then_some(t))
+                        .filter_map(|&(r, t)| {
+                            (layout.components.component(r) == Some(c)).then_some(t)
+                        })
                         .collect(),
                     minimum_spacing,
                 )
@@ -374,7 +376,7 @@ impl PreparedProblem<'_> {
             let mesh = TimeDiscretization::new(shared, new)?;
             let before = TimeDiscretization::new(shared, old)?;
             let (a, b) = self.data.topology.unit_nodes[g];
-            let components = [self.layout.component(a), self.layout.component(b)];
+            let components = [a, b].map(|n| self.layout.components.component(n));
             for (t, cells) in mesh.cells.iter().enumerate() {
                 let energy: f64 = cells
                     .clone()
@@ -387,10 +389,7 @@ impl PreparedProblem<'_> {
                 let j = self.layout.operating.cell_at(mesh.grid[cells.start]);
                 let defect = ((energy - old) * self.data.operating.prices[j]).abs()
                     / (accuracy.relative_objective * coarse.objective.abs().max(1.));
-                for &c in &components {
-                    if c >= grids.len() {
-                        continue;
-                    }
+                for c in components.into_iter().flatten() {
                     let k = grids[c]
                         .partition_point(|&x| x <= mesh.grid[cells.start])
                         .saturating_sub(1)

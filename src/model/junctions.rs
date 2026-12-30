@@ -22,6 +22,7 @@
 use super::{HydroSystem, ScheduleCase, Topology};
 use crate::{
     Bounds, Error, UnitMode,
+    hydraulics::passage::LossLaw,
     operation::limits::{intersect, level_range},
 };
 use std::collections::HashSet;
@@ -53,20 +54,23 @@ pub(crate) fn head_ranges(
     limit: impl Fn(usize) -> Bounds,
 ) -> Result<Vec<Bounds>, Error> {
     let s = &case.system;
-    let junctions = s.reservoirs.len()..s.reservoirs.len() + topology.junctions.len();
-    let mut head: Vec<_> = (0..junctions.end + s.boundaries.len())
+    let junctions = topology.nodes.junctions();
+    let mut head: Vec<_> = (0..topology.nodes.len())
         .map(|n| match junctions.contains(&n) {
             true => Bounds::new(f64::INFINITY, f64::NEG_INFINITY),
-            false => level_range(case, n),
+            false => level_range(case, topology.nodes, n),
         })
         .collect();
     // Least drop of the head from the first node to the second.
     let mut drops = Vec::new();
-    for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
-        drops.extend([(a, b, 0.), (b, a, 0.)]);
-        // Water that falls into a river leaves above the last floor.
-        let floor = s.tunnels[e].passage.highest_floor();
-        if let Some(floor) = floor.filter(|_| topology.falls(e) && junctions.contains(&a)) {
+    for (tunnel, prepared) in s.tunnels.iter().zip(&topology.tunnels) {
+        let a = prepared.source;
+        if let Some(b) = prepared.target {
+            drops.extend([(a, b, 0.), (b, a, 0.)]);
+        } else if let Some(floor) = tunnel.passage.highest_floor()
+            && junctions.contains(&a)
+        {
+            // Water that falls into a river leaves above the last floor.
             head[a].min = head[a].min.min(floor);
         }
     }
@@ -92,12 +96,12 @@ pub(crate) fn head_ranges(
         head[n] = intersect(head[n], limit(n));
     }
     for _ in junctions.clone() {
-        for (e, &(a, b)) in topology.tunnel_nodes.iter().enumerate() {
-            let tunnel = &s.tunnels[e];
-            if tunnel.gate.is_some() || topology.passages[e].is_some() {
+        for (tunnel, prepared) in s.tunnels.iter().zip(&topology.tunnels) {
+            let (LossLaw::Resistance(factor), None) = (&prepared.loss, &tunnel.gate) else {
                 continue;
-            }
-            let loss = topology.loss_factors[e] * tunnel.capacity.powi(2);
+            };
+            let [a, b] = prepared.ends(|n| n);
+            let loss = factor * tunnel.capacity.powi(2);
             for (n, other) in [(a, b), (b, a)] {
                 if junctions.contains(&n) {
                     let near = Bounds::new(head[other].min - loss, head[other].max + loss);

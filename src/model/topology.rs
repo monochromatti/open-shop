@@ -1,32 +1,141 @@
 //! Validate the physical data and resolve named endpoints into incidence arrays.
 
-use super::{Bounds, ScheduleCase};
+use super::{Bounds, HydroSystem, ScheduleCase};
 use crate::Error;
-use crate::hydraulics::passage::PreparedPassage;
-use std::collections::HashMap;
+use crate::hydraulics::passage::{LossLaw, PreparedPassage, TunnelLaw};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 pub(crate) struct Topology {
     /// Names of the points between tunnels and plants.
     pub junctions: Vec<String>,
+    pub nodes: Nodes,
     pub unit_nodes: Vec<(usize, usize)>,
     pub unit_plants: Vec<usize>,
     pub plant_units: Vec<Vec<usize>>,
     pub exclusions: Vec<Vec<Vec<usize>>>,
     pub incidence: Vec<Vec<(usize, f64)>>,
-    /// Source and target. A tunnel that ends in a river meets no level there:
-    /// its target is then the source, and its law ignores it.
-    pub tunnel_nodes: Vec<(usize, usize)>,
-    pub tunnel_outfalls: Vec<Option<usize>>,
-    /// The loss factor `R` of tunnels whose law is `R / b · Q|Q|`, else zero.
-    pub loss_factors: Vec<f64>,
-    /// The law of every other tunnel.
-    pub passages: Vec<Option<std::sync::Arc<PreparedPassage>>>,
+    pub tunnels: Vec<PreparedTunnel>,
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
     pub unit_outfalls: Vec<Option<usize>>,
     /// What the water passes from the machines of each plant to its target.
-    pub outlets: Vec<Option<std::sync::Arc<PreparedPassage>>>,
+    pub outlets: Vec<Option<Arc<PreparedPassage>>>,
     /// The reservoir from which a river starts. None after a river junction.
     pub river_sources: Vec<Option<usize>>,
+}
+
+/// Numbering of the nodes: reservoirs, then junctions, then boundaries.
+#[derive(Clone, Copy)]
+pub(crate) struct Nodes {
+    reservoirs: usize,
+    junctions: usize,
+    boundaries: usize,
+}
+
+/// A node, by its index among those of its kind.
+pub(crate) enum Node {
+    Reservoir(usize),
+    Junction(usize),
+    Boundary(usize),
+}
+
+impl HydroSystem {
+    pub(crate) fn nodes(&self) -> Nodes {
+        Nodes {
+            reservoirs: self.reservoirs.len(),
+            junctions: self.junctions().len(),
+            boundaries: self.boundaries.len(),
+        }
+    }
+}
+
+impl Nodes {
+    pub fn len(self) -> usize {
+        self.boundaries().end
+    }
+    pub fn junction(self, j: usize) -> usize {
+        self.reservoirs + j
+    }
+    pub fn boundary(self, b: usize) -> usize {
+        self.reservoirs + self.junctions + b
+    }
+    pub fn junctions(self) -> Range<usize> {
+        self.junction(0)..self.boundary(0)
+    }
+    pub fn boundaries(self) -> Range<usize> {
+        self.boundary(0)..self.boundary(self.boundaries)
+    }
+    /// Reservoirs and junctions, which balance the water that enters and leaves.
+    pub fn balanced(self) -> Range<usize> {
+        0..self.boundary(0)
+    }
+    /// Reservoirs and boundaries, which have a free water surface.
+    pub fn surfaces(self) -> impl Iterator<Item = usize> + Clone {
+        (0..self.reservoirs).chain(self.boundaries())
+    }
+    pub fn node(self, n: usize) -> Node {
+        match n {
+            n if n < self.junction(0) => Node::Reservoir(n),
+            n if n < self.boundary(0) => Node::Junction(n - self.junction(0)),
+            n => Node::Boundary(n - self.boundary(0)),
+        }
+    }
+}
+
+/// The ends of a tunnel and the law of its losses.
+pub(crate) struct PreparedTunnel {
+    pub source: usize,
+    /// The node whose level the water meets. None if it falls freely from the
+    /// end of the tunnel into a river.
+    pub target: Option<usize>,
+    /// The river that takes the water, if the target does not.
+    pub outfall: Option<usize>,
+    pub loss: LossLaw,
+}
+
+impl PreparedTunnel {
+    pub fn passage(&self) -> Option<&Arc<PreparedPassage>> {
+        match &self.loss {
+            LossLaw::Resistance(_) => None,
+            LossLaw::Passage(passage) => Some(passage),
+        }
+    }
+    /// The passage from which water falls freely into a river.
+    pub fn fall(&self) -> Option<&Arc<PreparedPassage>> {
+        self.passage().filter(|_| self.falls())
+    }
+    pub fn falls(&self) -> bool {
+        self.target.is_none()
+    }
+    /// The law at an opening of the gate, or none if no water then passes.
+    pub fn law(&self, opening: f64) -> Option<TunnelLaw<'_>> {
+        match &self.loss {
+            LossLaw::Resistance(r) => (opening > 0.).then(|| TunnelLaw::Resistance(r / opening)),
+            LossLaw::Passage(passage) if !passage.conducts(opening) => None,
+            LossLaw::Passage(passage) if self.falls() => Some(TunnelLaw::Fall(passage, opening)),
+            LossLaw::Passage(passage) => Some(TunnelLaw::Passage(passage.law(opening))),
+        }
+    }
+    /// The nodes whose levels the tunnel meets.
+    pub fn nodes(&self) -> impl Iterator<Item = usize> + Clone {
+        [self.source].into_iter().chain(self.target)
+    }
+    /// The node at the other end than `n`.
+    pub fn across(&self, n: usize) -> Option<usize> {
+        if n == self.source {
+            self.target
+        } else {
+            Some(self.source)
+        }
+    }
+    /// The node that takes the water, if no river does.
+    pub fn receiver(&self) -> Option<usize> {
+        self.target.filter(|_| self.outfall.is_none())
+    }
+    /// A quantity at both ends, for the law of the tunnel. A free fall has no
+    /// level at its end, and its law ignores the second value.
+    pub fn ends<T>(&self, at: impl Fn(usize) -> T) -> [T; 2] {
+        [at(self.source), at(self.target.unwrap_or(self.source))]
+    }
 }
 
 impl ScheduleCase {
@@ -117,7 +226,7 @@ impl ScheduleCase {
         }
         let mut unit_plants = Vec::new();
         let mut plant_units = vec![Vec::new(); s.plants.len()];
-        let mut incidence = vec![Vec::new(); s.reservoirs.len() + junctions.len()];
+        let mut incidence = vec![Vec::new(); s.nodes().balanced().len()];
         let mut unit_nodes = Vec::new();
         let mut unit_names = HashMap::new();
         let mut unit_outfalls = Vec::new();
@@ -213,7 +322,7 @@ impl ScheduleCase {
                     )));
                 }
             }
-            let prepare = |passage| std::sync::Arc::new(PreparedPassage::new(passage));
+            let prepare = |passage| Arc::new(PreparedPassage::new(passage));
             outlets.push(p.outlet.as_ref().map(prepare));
         }
         let mut exclusions = Vec::new();
@@ -259,8 +368,7 @@ impl ScheduleCase {
             }
             exclusions.push(groups);
         }
-        let mut tunnel_nodes = Vec::new();
-        let mut tunnel_outfalls = Vec::new();
+        let mut tunnels = Vec::new();
         let mut tunnel_incidence = vec![Vec::new(); incidence.len()];
         let mut tunnel_names = HashMap::new();
         for (i, tunnel) in s.tunnels.iter().enumerate() {
@@ -276,8 +384,8 @@ impl ScheduleCase {
             }
             let river = |name: &str| s.rivers.iter().position(|r| r.name == name);
             // Water falls into a target that is no node but a river.
-            let node = nodes.get(tunnel.target.as_str()).copied();
-            let fall = river(&tunnel.target).filter(|_| node.is_none());
+            let target = nodes.get(tunnel.target.as_str()).copied();
+            let fall = river(&tunnel.target).filter(|_| target.is_none());
             if let Some(gate) = &tunnel.gate {
                 gate.validate(&tunnel.name, self.grid[0])?;
                 // Shut is a state without a pressure law, not the end of a range.
@@ -311,9 +419,9 @@ impl ScheduleCase {
             let source = *nodes
                 .get(tunnel.source.as_str())
                 .ok_or_else(|| Error::Input(format!("{}: unknown source", tunnel.name)))?;
-            let target = node
-                .or(fall.map(|_| source))
-                .ok_or_else(|| Error::Input(format!("{}: unknown target", tunnel.name)))?;
+            if target.or(fall).is_none() {
+                return Err(Error::Input(format!("{}: unknown target", tunnel.name)));
+            }
             if fall.is_some() {
                 if tunnel.discharge_river.is_some() {
                     return Err(Error::Input(format!(
@@ -321,7 +429,7 @@ impl ScheduleCase {
                         tunnel.name
                     )));
                 }
-            } else if source == target {
+            } else if target == Some(source) {
                 return Err(Error::Input(format!(
                     "{}: identical tunnel endpoints",
                     tunnel.name
@@ -337,16 +445,24 @@ impl ScheduleCase {
                 })
                 .transpose()?
                 .or(fall);
-            tunnel_outfalls.push(outfall);
-            for (node, sign) in [(source, -1.), (target, 1.)] {
-                if sign > 0. && outfall.is_some() {
-                    continue;
-                }
-                if node < tunnel_incidence.len() {
-                    tunnel_incidence[node].push((i, sign));
+            let prepared = PreparedTunnel {
+                source,
+                target,
+                outfall,
+                loss: match passage.loss_factor() {
+                    Some(factor) => LossLaw::Resistance(factor),
+                    None if fall.is_some() => {
+                        LossLaw::Passage(Arc::new(PreparedPassage::outfall(passage)))
+                    }
+                    None => LossLaw::Passage(Arc::new(PreparedPassage::new(passage))),
+                },
+            };
+            for (node, sign) in [(Some(source), -1.), (prepared.receiver(), 1.)] {
+                if let Some(row) = node.and_then(|n| tunnel_incidence.get_mut(n)) {
+                    row.push((i, sign));
                 }
             }
-            tunnel_nodes.push((source, target));
+            tunnels.push(prepared);
         }
         // An ideal (zero-resistance) open link equates its end heads; conservation
         // then determines its flow. That holds only on a forest of ideal links
@@ -363,18 +479,19 @@ impl ScheduleCase {
             }
             n
         }
-        for (tunnel, &(a, b)) in s.tunnels.iter().zip(&tunnel_nodes) {
+        for (tunnel, prepared) in s.tunnels.iter().zip(&tunnels) {
             if !tunnel.passage.elements.is_empty() {
                 continue;
             }
             // An outfall leaves the target balance, so conservation would not
             // determine an ideal link's flow.
-            if tunnel.discharge_river.is_some() {
+            if prepared.outfall.is_some() {
                 return Err(Error::Input(format!(
                     "{}: a zero-resistance link cannot discharge into a river",
                     tunnel.name
                 )));
             }
+            let [a, b] = prepared.ends(|n| n);
             let (ra, rb) = (find(&mut root, a), find(&mut root, b));
             if ra == rb || (fixed[ra] && fixed[rb]) {
                 return Err(Error::Input(format!(
@@ -387,26 +504,13 @@ impl ScheduleCase {
         }
         Ok(Topology {
             junctions: junctions.into_iter().map(String::from).collect(),
+            nodes: s.nodes(),
             unit_nodes,
             unit_plants,
             plant_units,
             exclusions,
             incidence,
-            passages: (s.tunnels.iter().zip(&tunnel_nodes))
-                .map(|(tunnel, (a, b))| {
-                    let prepare = match tunnel.passage.loss_factor() {
-                        Some(_) => return None,
-                        None if a == b => PreparedPassage::outfall,
-                        None => PreparedPassage::new,
-                    };
-                    Some(std::sync::Arc::new(prepare(&tunnel.passage)))
-                })
-                .collect(),
-            loss_factors: (s.tunnels.iter())
-                .map(|tunnel| tunnel.passage.loss_factor().unwrap_or(0.))
-                .collect(),
-            tunnel_nodes,
-            tunnel_outfalls,
+            tunnels,
             river_sources: s
                 .rivers
                 .iter()
@@ -420,10 +524,6 @@ impl ScheduleCase {
 }
 
 impl Topology {
-    /// Whether water falls freely from the end of tunnel `e` into a river.
-    pub fn falls(&self, e: usize) -> bool {
-        self.passages[e].as_ref().is_some_and(|p| p.falls())
-    }
     /// Water level behind the machines of a plant, for its total discharge and
     /// the level of its target.
     pub fn outlet_level<D: crate::hydraulics::passage::Number>(

@@ -159,10 +159,9 @@ fn has_head_variable(p: &PreparedProblem<'_>, node: usize) -> bool {
 /// Whether a tunnel needs a flow variable. A tunnel between two prescribed
 /// heads does not: its law at the capacity limits the heads and the opening.
 fn has_flow_variable(p: &PreparedProblem<'_>, e: usize) -> bool {
-    let nr = p.case().system.reservoirs.len();
-    let junctions = nr..nr + p.data.topology.junctions.len();
-    let (a, b) = p.data.topology.tunnel_nodes[e];
-    junctions.contains(&a) || junctions.contains(&b)
+    let topology = &p.data.topology;
+    let mut nodes = topology.tunnels[e].nodes();
+    nodes.any(|n| topology.nodes.junctions().contains(&n))
 }
 
 /// Whether the power limits of plant `i` in operating interval `j` are tighter
@@ -193,7 +192,7 @@ impl<'m> Variables<'m> {
     ) -> Self {
         let s = &p.case().system;
         let (nu, nt) = (s.units.len(), s.tunnels.len());
-        let nodes = s.reservoirs.len() + p.data.topology.junctions.len();
+        let nodes = p.data.topology.nodes.balanced().len();
         let runs = |point: &OperatingPoint, g: usize| {
             point.has_unit(p, g) && controls.unit_on[g][p.mesh.interval[point.interval]]
         };
@@ -395,7 +394,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         let (p, zero) = (self.problem, self.zero);
         let nr = p.case().system.reservoirs.len();
         let mut head = Vec::new();
-        for n in 0..nr + p.data.topology.junctions.len() {
+        for n in p.data.topology.nodes.balanced() {
             head.push(if !at.point.has_node(p, n) {
                 zero
             } else if n < nr {
@@ -536,7 +535,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
     /// `Δh = r Q |Q|`, or the law of the passage and its gate.
     fn tunnels(&mut self, at: &Instant<'_>, head: &[Expr<'m>]) -> Result<(), Error> {
         let (p, m) = (self.problem, self.m);
-        for (e, &(a, b)) in p.data.topology.tunnel_nodes.iter().enumerate() {
+        for (e, tunnel) in p.data.topology.tunnels.iter().enumerate() {
             if !at.point.has_tunnel(p, e) {
                 continue;
             }
@@ -544,7 +543,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             let position = &interval.positions[self.held.controls.gate_position[e][at.j]];
             let limits = interval.flow(position);
             let Some(flow) = self.x.tunnel_flow.get_at([at.k, e]) else {
-                self.tunnel_between_levels(at, e, position, limits, [head[a], head[b]])?;
+                self.tunnel_between_levels(at, e, position, limits, tunnel.ends(|n| head[n]))?;
                 continue;
             };
             let scale = p.case().system.tunnels[e].capacity.max(1.);
@@ -556,11 +555,12 @@ impl<'a, 'm> PointEquations<'a, 'm> {
                 0.,
             );
             self.bound(flow, limits, guess, scale)?;
+            let [source, target] = tunnel.ends(|n| nlp::linear_form(m, head[n]));
             self.laws.extend(Equation::tunnel(
                 p,
                 e,
                 position,
-                [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?],
+                [source?, target?],
                 scaled(flow, scale),
                 self.opening(at, e)?,
             ));
@@ -588,7 +588,8 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         if !position.open {
             return Ok(());
         }
-        if p.data.topology.passages[e].is_none() && !position.continuous() {
+        let tunnel = &p.data.topology.tunnels[e];
+        if tunnel.passage().is_none() && !position.continuous() {
             let drop = |q: f64| position.resistance * q * q.abs();
             let difference = source - target;
             if drop(limits.min).is_finite() {
@@ -601,8 +602,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         }
         // The residual of the law at a limit has the sign of the
         // flow in excess of it. Omit limits that no heads can reach.
-        let (a, b) = p.data.topology.tunnel_nodes[e];
-        let [from, to] = [a, b].map(|n| p.node_head_bounds(n, at.j));
+        let [from, to] = tunnel.ends(|n| p.node_head_bounds(n, at.j));
         let any = Bounds::new(f64::NEG_INFINITY, f64::INFINITY);
         let flow = p.tunnel_flow_range(e, position, from, to, any);
         let below = (limits.max, Bounds::new(f64::NEG_INFINITY, 0.));
@@ -626,8 +626,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
     fn junction_balance(&self, at: &Instant<'_>, unit_flow: &[Expr<'m>]) {
         let (p, m) = (self.problem, self.m);
         let (s, topology) = (&p.case().system, &p.data.topology);
-        let nr = s.reservoirs.len();
-        for node in nr..nr + topology.junctions.len() {
+        for node in topology.nodes.junctions() {
             if !at.point.has_node(p, node) {
                 continue;
             }

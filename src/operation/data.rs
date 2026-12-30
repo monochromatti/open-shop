@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     Bounds, Error, ScheduleCase,
+    hydraulics::passage::LossLaw,
     model::{Topology, junctions::head_ranges},
     operation::points::OperatingRanges,
 };
@@ -108,36 +109,6 @@ impl TunnelPosition {
             crate::hydraulics::physics::tunnel_discharge_bounds(source, target, r, capacity)
         });
         Bounds::new(a.min.min(b.min), a.max.max(b.max))
-    }
-}
-
-/// The loss law of an adjustable gate, to find its opening.
-#[derive(Clone)]
-pub(crate) struct GateLaw {
-    /// Without `passage` the loss is `loss_factor / b · Q|Q|`.
-    pub loss_factor: f64,
-    pub passage: Option<std::sync::Arc<crate::hydraulics::passage::PreparedPassage>>,
-}
-impl GateLaw {
-    pub fn new(problem: &crate::PreparedProblem<'_>, e: usize) -> Self {
-        Self {
-            loss_factor: problem.data.topology.loss_factors[e],
-            passage: problem.data.topology.passages[e].clone(),
-        }
-    }
-    /// The opening in `range` that passes `flow` between two heads, or else the
-    /// one that comes nearest.
-    pub fn opening(&self, range: Bounds, source: f64, target: f64, flow: f64) -> f64 {
-        if let Some(passage) = &self.passage {
-            return passage.opening_for(range, range.max, &[[source, target, flow]]);
-        }
-        let drop = source - target;
-        if flow * drop > 0. {
-            (self.loss_factor * flow * flow.abs() / drop).clamp(range.min, range.max)
-        } else {
-            // Only the least flow comes near a flow against the drop.
-            range.min
-        }
     }
 }
 
@@ -755,11 +726,7 @@ impl OperatingData {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let junctions = (0..topology.junctions.len())
-            .map(|j| {
-                head.iter()
-                    .map(|h| h[system.reservoirs.len() + j])
-                    .collect()
-            })
+            .map(|j| head.iter().map(|h| h[topology.nodes.junction(j)]).collect())
             .collect();
         let heads = limits
             .iter()
@@ -769,7 +736,7 @@ impl OperatingData {
                     to,
                     when: l.when,
                     bounds: grid[..nt].iter().map(|&t| l.bounds(t)).collect(),
-                    possible: possible(case, l),
+                    possible: possible(case, topology, l),
                 }),
                 _ => None,
             })
@@ -790,7 +757,7 @@ impl OperatingData {
             let opening = |m: &Measured| matches!(m, Measured::Opening(tunnel) if *tunnel == e);
             let gate = Narrowing::new(&limits, Measure::Value, opening);
             let invalid = |message: &str| Error::Input(format!("{}: {message}", tunnel.name));
-            let (source, target) = topology.tunnel_nodes[e];
+            let prepared = &topology.tunnels[e];
             if tunnel.gate.is_none() && !gate.is_empty() {
                 return Err(invalid("a limit on the opening needs a gate"));
             }
@@ -811,7 +778,11 @@ impl OperatingData {
                     if range.min > range.max {
                         continue;
                     }
-                    let factor = topology.loss_factors[e];
+                    // A passage has no resistance of its own.
+                    let factor = match prepared.loss {
+                        LossLaw::Resistance(factor) => factor,
+                        LossLaw::Passage(_) => 0.,
+                    };
                     let resistance = |opening: f64| match opening {
                         0. => factor,
                         opening => factor / opening,
@@ -834,12 +805,14 @@ impl OperatingData {
                 for position in &positions {
                     (tunnel.passage.validate_openings(position.range)).map_err(invalid)?;
                 }
-                if let Some(law) = &topology.passages[e] {
-                    // A passage has no resistance of its own. State the least
-                    // over all levels; near its sill it has no greatest.
-                    let highest = head[source].max.max(head[target].max);
-                    if let Some(rated) = tunnel.passage.rated_levels().filter(|_| law.falls())
-                        && !(rated.contains(head[source].min) && rated.contains(highest))
+                if let Some(law) = prepared.passage() {
+                    // State the least resistance over all levels. Near the sill
+                    // it has no greatest.
+                    let [source, target] = prepared.ends(|n| head[n]);
+                    let highest = source.max.max(target.max);
+                    if let Some(rated) = tunnel.passage.rated_levels()
+                        && prepared.falls()
+                        && !(rated.contains(source.min) && rated.contains(highest))
                     {
                         return Err(invalid("every rating must cover the levels of the source"));
                     }
@@ -849,14 +822,14 @@ impl OperatingData {
                             position.resistance_max = f64::INFINITY;
                         }
                         // The levels at the two ends of a free fall are not linked.
-                        if position.open && !law.falls() {
+                        if position.open && !prepared.falls() {
                             position.resistance = law.law(position.opening).least_loss(highest);
                         }
                     }
                 }
                 intervals.push(TunnelInterval {
                     capacity: tunnel.capacity.min(flow.min.abs().max(flow.max.abs())),
-                    one_way: topology.tunnel_outfalls[e].is_some(),
+                    one_way: prepared.outfall.is_some(),
                     positions,
                 });
             }
@@ -936,24 +909,5 @@ mod tests {
         let mut limits = fixed;
         move_inward(&mut limits, fixed, fixed, Bounds::new(10.1, 10.1));
         assert_eq!((limits.min, limits.max), (10., 10.));
-    }
-
-    #[test]
-    fn the_opening_inverts_the_loss_and_stops_at_the_range() {
-        let range = Bounds::new(0.1, 1.);
-        let gate = GateLaw {
-            loss_factor: 0.02,
-            passage: None,
-        };
-        for opening in [0.1, 0.17, 0.3, 0.62, 1.] {
-            for flow in [-8., 8f64] {
-                let drop = 0.02 / opening * flow * flow.abs();
-                let found = gate.opening(range, 50. + drop, 50., flow);
-                assert!((found - opening).abs() < 1e-12, "{found} {opening}");
-            }
-        }
-        assert_eq!(gate.opening(range, 50.01, 50., 8.), range.max);
-        assert_eq!(gate.opening(range, 90., 50., 0.1), range.min);
-        assert_eq!(gate.opening(range, 40., 50., 8.), range.min);
     }
 }

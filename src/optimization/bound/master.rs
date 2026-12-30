@@ -11,7 +11,8 @@ use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Bounds, Controls, Error, Plant, PreparedProblem, Schedule, Tunnel, Unit,
-    operation::{data::GateLaw, limits::Place},
+    hydraulics::passage::LossLaw,
+    operation::limits::Place,
     optimization::{
         master::Master,
         start::{DiscreteControls, StartingPoint},
@@ -95,9 +96,8 @@ impl<'m> Master<'m> {
     ) -> Vec<Throttle> {
         let mut result = Vec::new();
         for (e, steps) in gates.branches.iter().enumerate() {
-            let law = GateLaw::new(problem, e);
-            let source = problem.data.topology.tunnel_nodes[e].0;
-            let falls = problem.data.topology.falls(e);
+            let tunnel = &problem.data.topology.tunnels[e];
+            let source = tunnel.source;
             for (j, cell) in problem.mesh.cells.iter().enumerate() {
                 for branch in &steps[cell.start] {
                     let lake = problem
@@ -105,7 +105,7 @@ impl<'m> Master<'m> {
                         .system
                         .reservoirs
                         .get(source)
-                        .filter(|_| falls);
+                        .filter(|_| tunnel.falls());
                     let ends = if let Some(lake) = lake {
                         let storage = self.storage[[source, cell.start]].var_id().unwrap();
                         Some(Ends::Level(storage, lake.storage, lake.level.clone()))
@@ -125,7 +125,7 @@ impl<'m> Master<'m> {
                             position: branch.position,
                             flow,
                             ends,
-                            law: law.clone(),
+                            law: tunnel.loss.clone(),
                             range: p,
                             flow_scale: self.flow_scale,
                             energy_scale,
@@ -360,7 +360,7 @@ struct Throttle {
     position: usize,
     flow: VarId,
     ends: Ends,
-    law: GateLaw,
+    law: LossLaw,
     range: Bounds,
     flow_scale: f64,
     energy_scale: f64,
@@ -603,10 +603,9 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
     };
     let root = |g: usize| {
         let n = topology.unit_nodes[g].0;
-        pipe(n).map_or(n, |e| {
-            let (a, b) = topology.tunnel_nodes[e];
-            if a == n { b } else { a }
-        })
+        pipe(n)
+            .and_then(|e| topology.tunnels[e].across(n))
+            .unwrap_or(n)
     };
     let equal_pipes = |a: Option<usize>, b: Option<usize>| {
         let (Some(a), Some(b)) = (a, b) else {

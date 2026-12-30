@@ -16,7 +16,10 @@
 //! narrows a range that the models use directly. [`Narrowing`] holds these.
 //! Every other limit becomes linear equations in `limit_equations`.
 use super::series::Series;
-use crate::{Bounds, Error, History, ScheduleCase};
+use crate::{
+    Bounds, Error, History, ScheduleCase,
+    model::{Node, Nodes, Topology},
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 
@@ -653,7 +656,7 @@ pub(crate) fn measured(case: &ScheduleCase, quantity: &Quantity) -> Result<Measu
     let level = |name: &str| {
         reservoir(name).or_else(|_| {
             position(s.boundaries.iter().map(|x| &x.name), name)
-                .map(|i| s.reservoirs.len() + s.junctions().len() + i)
+                .map(|i| s.nodes().boundary(i))
                 .ok_or_else(|| format!("no reservoir or boundary is named {name}"))
         })
     };
@@ -689,7 +692,7 @@ pub(crate) fn measured(case: &ScheduleCase, quantity: &Quantity) -> Result<Measu
         Quantity::Level(name) => {
             let junction = || s.junctions().iter().position(|n| n == name);
             let node = reservoir(name).ok();
-            let node = node.or_else(|| junction().map(|j| s.reservoirs.len() + j));
+            let node = node.or_else(|| junction().map(|j| s.nodes().junction(j)));
             Measured::Level(
                 node.ok_or_else(|| format!("no reservoir or junction is named {name}"))?,
             )
@@ -974,7 +977,7 @@ fn place(
 
 /// Values that the quantity can take within the horizon, from the physical
 /// data alone.
-pub(crate) fn possible(case: &ScheduleCase, limit: &ResolvedLimit) -> Bounds {
+pub(crate) fn possible(case: &ScheduleCase, topology: &Topology, limit: &ResolvedLimit) -> Bounds {
     let s = &case.system;
     let units = |part: Part, value: &dyn Fn(&crate::Unit) -> f64| -> f64 {
         match part {
@@ -1005,13 +1008,9 @@ pub(crate) fn possible(case: &ScheduleCase, limit: &ResolvedLimit) -> Bounds {
                     sum,
                     match part {
                         Part::Tunnel(e) => {
-                            let tunnel = &s.tunnels[e];
-                            let back = if tunnel.discharge_river.is_some() {
-                                0.
-                            } else {
-                                -tunnel.capacity
-                            };
-                            Bounds::new(back, tunnel.capacity)
+                            let capacity = s.tunnels[e].capacity;
+                            let one_way = topology.tunnels[e].outfall.is_some();
+                            Bounds::new(if one_way { 0. } else { -capacity }, capacity)
                         }
                         Part::River(r) => Bounds::new(0., s.rivers[r].capacity),
                         _ => Bounds::new(0., units(part, &|u| u.flow.max)),
@@ -1029,9 +1028,11 @@ pub(crate) fn possible(case: &ScheduleCase, limit: &ResolvedLimit) -> Bounds {
             Bounds::new(0., parts.iter().map(|&p| units(p, &|u| u.power.max)).sum())
         }
         Measured::Storage(r) => s.reservoirs[*r].storage,
-        Measured::Level(r) => level_range(case, *r),
+        Measured::Level(r) => level_range(case, topology.nodes, *r),
         Measured::Head(a, b) => {
-            let (a, b) = (level_range(case, *a), level_range(case, *b));
+            let (a, b) = [*a, *b]
+                .map(|n| level_range(case, topology.nodes, n))
+                .into();
             Bounds::new(a.min - b.max, a.max - b.min)
         }
         Measured::OpenGates(gates) => Bounds::new(0., gates.len() as f64),
@@ -1040,14 +1041,17 @@ pub(crate) fn possible(case: &ScheduleCase, limit: &ResolvedLimit) -> Bounds {
 }
 
 /// Levels that a reservoir or boundary can have.
-pub(crate) fn level_range(case: &ScheduleCase, node: usize) -> Bounds {
+pub(crate) fn level_range(case: &ScheduleCase, nodes: Nodes, node: usize) -> Bounds {
     let s = &case.system;
-    if let Some(r) = s.reservoirs.get(node) {
-        return Bounds::new(
-            r.level.trial_level(r.storage.min),
-            r.level.trial_level(r.storage.max),
-        );
+    match nodes.node(node) {
+        Node::Reservoir(r) => {
+            let r = &s.reservoirs[r];
+            Bounds::new(
+                r.level.trial_level(r.storage.min),
+                r.level.trial_level(r.storage.max),
+            )
+        }
+        Node::Boundary(b) => case.over_horizon(&s.boundaries[b].head),
+        Node::Junction(_) => unreachable!("the network bounds the level of a junction"),
     }
-    let h = &s.boundaries[node - s.reservoirs.len() - s.junctions().len()].head;
-    case.over_horizon(h)
 }

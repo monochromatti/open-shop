@@ -15,7 +15,7 @@
 //!
 //! Every equality is imposed within `EQUATION_RADIUS` after scaling.
 
-use crate::hydraulics::passage::{OutletStage, PreparedPassage};
+use crate::hydraulics::passage::{LossLaw, OutletStage, PreparedPassage};
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::LINEAR;
 use crate::{
@@ -279,10 +279,8 @@ impl<'m> Network<'_, 'm> {
         let next_continuous = std::cell::Cell::new(0);
         let mut cost = self.zero;
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
-            let (a, b) = problem.data.topology.tunnel_nodes[e];
+            let ends = &problem.data.topology.tunnels[e];
             let tunnel = &case.system.tunnels[e];
-            let passage = problem.data.topology.passages[e].as_ref();
-            let loss_factor = problem.data.topology.loss_factors[e];
             let mut previous = tunnel.previous_opening().map(|b| self.zero + b);
             let price = tunnel.movement_cost();
             // A continuous open range has position b and resistance r with
@@ -294,16 +292,15 @@ impl<'m> Network<'_, 'm> {
                 let k = next_continuous.replace(next_continuous.get() + 1);
                 let (b, r) = (gate_b[[k]], gate_r[[k]]);
                 model.set_bounds(b, gate.range.min, gate.range.max)?;
-                if passage.is_some() {
+                let LossLaw::Resistance(loss_factor) = ends.loss else {
                     // Its opening stays free within the range.
                     model.fix(r, gate.resistance)?;
                     return Ok((b.into(), self.zero + gate.resistance));
-                }
+                };
                 model.set_bounds(r, gate.resistance, gate.resistance_max)?;
                 equation(model, (r * b - loss_factor).into());
                 Ok((b.into(), r.into()))
             };
-            let falls = problem.data.topology.falls(e);
             let mut positions = Vec::new();
             for (j, interval) in intervals.iter().enumerate() {
                 let mut open = self.zero;
@@ -336,7 +333,7 @@ impl<'m> Network<'_, 'm> {
                     cost = cost + (opening - previous).abs() * price;
                 }
                 previous = Some(opening);
-                if falls {
+                if ends.falls() {
                     continue;
                 }
                 let scale = interval.capacity.max(1.);
@@ -344,16 +341,18 @@ impl<'m> Network<'_, 'm> {
                     let q = self.tunnel[e][t] / scale;
                     constraint!(model, q <= open * (interval.capacity / scale));
                     constraint!(model, -q <= open * (interval.capacity / scale));
-                    if passage.is_some() {
+                    if ends.passage().is_some() {
                         let cube = q.square() * q.abs() * resistance;
-                        let drop = (head[a][t] - head[b][t]) / self.head_unit;
+                        let [a, b] = ends.ends(|n| head[n][t]);
+                        let drop = (a - b) / self.head_unit;
                         constraint!(
                             model,
                             cube * (scale * (scale / self.head_unit)) - drop * q <= EQUATION_RADIUS
                         );
                         continue;
                     }
-                    let drop = (head[a][t] - head[b][t]) / self.head_unit;
+                    let [a, b] = ends.ends(|n| head[n][t]);
+                    let drop = (a - b) / self.head_unit;
                     let signed_square = q * q.abs();
                     equation(
                         model,
@@ -362,8 +361,8 @@ impl<'m> Network<'_, 'm> {
                     );
                 }
             }
-            if falls {
-                self.constrain_fall(problem, model, e, head, &positions);
+            if let Some(passage) = ends.fall() {
+                self.constrain_fall(problem, model, e, passage, head, &positions);
             }
         }
         Ok(cost)
@@ -711,11 +710,11 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         e: usize,
+        passage: &PreparedPassage,
         head: &[Vec<Expr<'m>>],
         positions: &[Vec<(Expr<'m>, Expr<'m>)>],
     ) {
-        let source = problem.data.topology.tunnel_nodes[e].0;
-        let passage = problem.data.topology.passages[e].as_ref().unwrap();
+        let source = problem.data.topology.tunnels[e].source;
         let scale = problem.case().system.tunnels[e].capacity.max(1.);
         let reachable = |j| problem.node_head_bounds(source, j);
         let widest = (0..positions.len())
@@ -821,8 +820,7 @@ impl<'m> Network<'_, 'm> {
             if node < s.reservoirs.len() {
                 levels[node][j]
             } else {
-                let boundary = node - s.reservoirs.len() - problem.data.topology.junctions.len();
-                self.zero + problem.data.operating.boundaries[boundary][j]
+                self.zero + problem.node_head_bounds(node, j).min
             }
         };
         // While its condition does not hold, a limit relaxes to the least or

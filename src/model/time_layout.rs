@@ -21,7 +21,7 @@ pub(crate) struct PressureComponents {
 impl PressureComponents {
     pub fn new(case: &crate::ScheduleCase, topology: &crate::model::Topology) -> Self {
         let system = &case.system;
-        let n = system.reservoirs.len() + topology.junctions.len();
+        let n = topology.nodes.balanced().len();
         let mut parent: Vec<_> = (0..n).collect();
         fn root(parent: &mut [usize], mut a: usize) -> usize {
             while parent[a] != a {
@@ -37,8 +37,10 @@ impl PressureComponents {
                 parent[b] = a;
             }
         };
-        for &(a, b) in &topology.tunnel_nodes {
-            join(a, b);
+        for tunnel in &topology.tunnels {
+            if let Some(b) = tunnel.target {
+                join(tunnel.source, b);
+            }
         }
         for (g, unit) in system.units.iter().enumerate() {
             if unit.pump_characteristic.is_some() {
@@ -63,13 +65,8 @@ impl PressureComponents {
                 .copied()
                 .into_iter()
                 .collect();
-            for (e, &outfall) in topology.tunnel_outfalls.iter().enumerate() {
-                if outfall == Some(i) {
-                    let (a, b) = topology.tunnel_nodes[e];
-                    if let Some(&c) = roots.get(a).or_else(|| roots.get(b)) {
-                        sources.push(c);
-                    }
-                }
+            for tunnel in topology.tunnels.iter().filter(|t| t.outfall == Some(i)) {
+                sources.extend(tunnel.nodes().find_map(|n| roots.get(n)));
             }
             for (g, &outfall) in topology.unit_outfalls.iter().enumerate() {
                 if outfall == Some(i) && system.units[g].pump_characteristic.is_some() {
@@ -179,6 +176,20 @@ impl PressureComponents {
         }
         debug_assert_eq!(order.len(), count + 1);
         Self { node, count, order }
+    }
+
+    /// The component of a node. A boundary has none.
+    pub fn component(&self, node: usize) -> Option<usize> {
+        self.node.get(node).copied()
+    }
+    /// The component of an object that meets these nodes. All that lies between
+    /// boundaries, whose levels are prescribed, forms one more group.
+    pub fn group(&self, nodes: impl IntoIterator<Item = usize>) -> usize {
+        let component = nodes.into_iter().find_map(|n| self.component(n));
+        component.unwrap_or(self.count)
+    }
+    pub fn groups(&self) -> usize {
+        self.count + 1
     }
 }
 
@@ -489,15 +500,9 @@ impl HydraulicLayout {
             .map(|&c| component_grid[c])
             .chain(std::iter::repeat_n(base, s.boundaries.len()))
             .collect();
-        let pressure_grid = |a: usize, b: usize| {
-            // At least one unknown-head endpoint determines the partition.
-            // If both are unknown, the pressure graph places them together.
-            if a < components.node.len() {
-                node_grid[a]
-            } else {
-                node_grid[b]
-            }
-        };
+        // At least one unknown-head endpoint determines the partition.
+        // If both are unknown, the pressure graph places them together.
+        let group_grid = |group: usize| component_grid.get(group).copied().unwrap_or(base);
         let unit_grid: Vec<_> = s
             .units
             .iter()
@@ -505,16 +510,16 @@ impl HydraulicLayout {
             .map(|(g, u)| {
                 let (a, b) = topology.unit_nodes[g];
                 if u.pump_characteristic.is_some() {
-                    pressure_grid(a, b)
+                    group_grid(components.group([a, b]))
                 } else {
                     base
                 }
             })
             .collect();
         let tunnel_grid: Vec<_> = topology
-            .tunnel_nodes
+            .tunnels
             .iter()
-            .map(|&(a, b)| pressure_grid(a, b))
+            .map(|tunnel| group_grid(components.group(tunnel.nodes())))
             .collect();
         // The intersection cells of two partitions are obtained by joining
         // their vertices. Intern the result so repeated partitions share data.
@@ -588,10 +593,10 @@ impl HydraulicLayout {
                 );
                 sources.extend(
                     topology
-                        .tunnel_outfalls
+                        .tunnels
                         .iter()
                         .enumerate()
-                        .filter_map(|(e, &r)| (r == Some(i)).then_some(tunnel_grid[e])),
+                        .filter_map(|(e, t)| (t.outfall == Some(i)).then_some(tunnel_grid[e])),
                 );
                 sources.extend(upstream[i].iter().map(|&j| emission[j].unwrap()));
                 emission[i] = Some(intern(&mut grids, sources)?);
@@ -659,19 +664,9 @@ impl HydraulicLayout {
             river_arrival: self.river_grid.clone(),
         }
     }
-    pub fn component_mesh(&self, c: usize) -> &TimeDiscretization {
-        &self.grids[self
-            .component_grid
-            .get(c)
-            .copied()
-            .unwrap_or(self.river_base)]
-    }
-    pub fn component(&self, node: usize) -> usize {
-        self.components
-            .node
-            .get(node)
-            .copied()
-            .unwrap_or(self.components.count)
+    pub fn group_mesh(&self, group: usize) -> &TimeDiscretization {
+        let grid = self.component_grid.get(group);
+        &self.grids[*grid.unwrap_or(&self.river_base)]
     }
 
     pub fn node(&self, node: usize) -> &TimeDiscretization {

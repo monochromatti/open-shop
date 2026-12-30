@@ -2,7 +2,7 @@
 
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::{
-    Bounds, Efficiency, Error, Extrapolation, TableCurve, Unit, UnitMode,
+    Bounds, Efficiency, Error, Extrapolation, TableCurve, Unit, UnitMode, model::Node,
     numerics::curve::Derivatives2,
 };
 use num_dual::DualNum;
@@ -349,20 +349,21 @@ pub(crate) fn hydraulic_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit,
 impl crate::PreparedProblem<'_> {
     /// Physical node head bounds for an operating interval.
     pub(crate) fn node_head_bounds(&self, node: usize, interval: usize) -> Bounds {
-        let s = &self.case().system;
-        if node < s.reservoirs.len() {
-            let storage = self.data.operating.reservoirs[node].interval_storage[interval];
-            let curve = &s.reservoirs[node].level;
-            Bounds::new(
-                curve.trial_level(storage.min),
-                curve.trial_level(storage.max),
-            )
-        } else if node < s.reservoirs.len() + self.data.topology.junctions.len() {
-            self.data.operating.junctions[node - s.reservoirs.len()][interval]
-        } else {
-            let boundary = node - s.reservoirs.len() - self.data.topology.junctions.len();
-            let head = self.data.operating.boundaries[boundary][interval];
-            Bounds::new(head, head)
+        let operating = &self.data.operating;
+        match self.data.topology.nodes.node(node) {
+            Node::Reservoir(r) => {
+                let storage = operating.reservoirs[r].interval_storage[interval];
+                let curve = &self.case().system.reservoirs[r].level;
+                Bounds::new(
+                    curve.trial_level(storage.min),
+                    curve.trial_level(storage.max),
+                )
+            }
+            Node::Junction(j) => operating.junctions[j][interval],
+            Node::Boundary(b) => {
+                let head = operating.boundaries[b][interval];
+                Bounds::new(head, head)
+            }
         }
     }
 

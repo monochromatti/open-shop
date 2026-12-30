@@ -1818,6 +1818,31 @@ impl PassageLaw<'_> {
     }
 }
 
+/// The losses of a tunnel at every opening of its gate.
+#[derive(Clone)]
+pub(crate) enum LossLaw {
+    /// `H_a − H_b = R / b · Q|Q|` at opening `b`.
+    Resistance(f64),
+    Passage(std::sync::Arc<PreparedPassage>),
+}
+impl LossLaw {
+    /// The opening in `range` that passes `flow` between two heads, or else the
+    /// one that comes nearest.
+    pub fn opening(&self, range: Bounds, source: f64, target: f64, flow: f64) -> f64 {
+        let drop = source - target;
+        match self {
+            Self::Passage(passage) => {
+                passage.opening_for(range, range.max, &[[source, target, flow]])
+            }
+            Self::Resistance(factor) if flow * drop > 0. => {
+                (factor * flow * flow.abs() / drop).clamp(range.min, range.max)
+            }
+            // Only the least flow comes near a flow against the drop.
+            Self::Resistance(_) => range.min,
+        }
+    }
+}
+
 /// The pressure law of an open tunnel at one gate position.
 pub(crate) enum TunnelLaw<'a> {
     /// `H_a − H_b = R Q|Q|`: always submerged.
@@ -1826,17 +1851,7 @@ pub(crate) enum TunnelLaw<'a> {
     /// `Q = D(H_a, b)`: water falls freely, whatever the level below.
     Fall(&'a PreparedPassage, f64),
 }
-impl<'a> TunnelLaw<'a> {
-    /// The law of tunnel `e` at an opening, or none if no water then passes.
-    pub fn new(p: &'a PreparedProblem<'_>, e: usize, opening: f64) -> Option<Self> {
-        let topology = &p.data.topology;
-        match &topology.passages[e] {
-            Some(passage) if !passage.conducts(opening) => None,
-            Some(passage) if passage.falls => Some(Self::Fall(passage, opening)),
-            Some(passage) => Some(Self::Passage(passage.law(opening))),
-            None => (opening > 0.).then(|| Self::Resistance(topology.loss_factors[e] / opening)),
-        }
-    }
+impl TunnelLaw<'_> {
     /// Zero where the flow satisfies the law. In metres; for a passage, metres
     /// of loss when it flows full; for a free fall, m³/s.
     pub fn residual<D: DualNum<Primitive = f64> + Copy>(&self, source: D, target: D, flow: D) -> D {
@@ -1901,7 +1916,7 @@ impl PreparedProblem<'_> {
         if !gate.open {
             return Bounds::new(0., 0.);
         }
-        let Some(passage) = &self.data.topology.passages[e] else {
+        let Some(passage) = self.data.topology.tunnels[e].passage() else {
             return gate.discharge_bounds(source, target, capacity);
         };
         let flow = passage.flow_range(gate.range, source, target);
@@ -1933,5 +1948,21 @@ mod tests {
                 "line {upper} below outlet level {actual} at h={h}"
             );
         }
+    }
+
+    #[test]
+    fn the_opening_inverts_the_loss_and_stops_at_the_range() {
+        let range = Bounds::new(0.1, 1.);
+        let gate = LossLaw::Resistance(0.02);
+        for opening in [0.1, 0.17, 0.3, 0.62, 1.] {
+            for flow in [-8., 8f64] {
+                let drop = 0.02 / opening * flow * flow.abs();
+                let found = gate.opening(range, 50. + drop, 50., flow);
+                assert!((found - opening).abs() < 1e-12, "{found} {opening}");
+            }
+        }
+        assert_eq!(gate.opening(range, 50.01, 50., 8.), range.max);
+        assert_eq!(gate.opening(range, 90., 50., 0.1), range.min);
+        assert_eq!(gate.opening(range, 40., 50., 8.), range.min);
     }
 }

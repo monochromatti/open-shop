@@ -79,9 +79,9 @@ use super::{
 use crate::{
     Bounds, Error, PreparedProblem, Schedule, StorageCurve, UnitMode,
     deadline::Deadline,
-    hydraulics::passage::TunnelLaw,
+    hydraulics::passage::{LossLaw, TunnelLaw},
+    model::Node,
     numerics::{accuracy::GAP_SHARE, time_grid::TimeDiscretization},
-    operation::data::GateLaw,
     optimization::nlp::linear_expression,
 };
 use oximo::{
@@ -121,7 +121,7 @@ struct Throttled {
     chosen: Option<VarId>,
     range: Bounds,
     flow: LinearTerms<'static>,
-    law: GateLaw,
+    law: LossLaw,
     /// Heads of the trajectory at the source and the target, with their changes.
     ends: [(f64, Row); 2],
 }
@@ -363,7 +363,7 @@ impl<'p> LocalLaws<'p> {
                 rows.extend(self.capacity_at_ends(conduit, w, &narrowest, &head));
             }
             if conduit.adjustable {
-                let (a, b) = problem.data.topology.tunnel_nodes[conduit.tunnel];
+                let tunnel = &problem.data.topology.tunnels[conduit.tunnel];
                 let end = |n: usize| {
                     let (t, mut change) = (conduit.t, Row::zero());
                     let volume = self.volume.get(n).map(|v| &v[t]);
@@ -376,8 +376,8 @@ impl<'p> LocalLaws<'p> {
                     chosen: conduit.chosen,
                     range: conduit.openings,
                     flow: conduit.flow.clone(),
-                    law: GateLaw::new(problem, conduit.tunnel),
-                    ends: [end(a), end(b)],
+                    law: tunnel.loss.clone(),
+                    ends: tunnel.ends(end),
                 });
             }
         }
@@ -442,7 +442,7 @@ impl<'p> LocalLaws<'p> {
     /// The laws at the widest and the narrowest opening.
     fn extreme_laws(&self, conduit: &Conduit) -> [Law<'_>; 2] {
         let (e, openings) = (conduit.tunnel, conduit.openings);
-        if let Some(passage) = &self.problem.data.topology.passages[e] {
+        if let Some(passage) = self.problem.data.topology.tunnels[e].passage() {
             return [openings.max, openings.min].map(|b| Law {
                 resistance: passage.full_loss(),
                 law: TunnelLaw::Passage(passage.law(b)),
@@ -483,10 +483,8 @@ impl<'p> LocalLaws<'p> {
     ) -> Vec<Row> {
         let (e, t) = (conduit.tunnel, conduit.t);
         let topology = &self.problem.data.topology;
-        let (a, b) = topology.tunnel_nodes[e];
-        let lakes = self.problem.case().system.reservoirs.len();
-        let junctions = lakes..lakes + topology.junctions.len();
-        if junctions.contains(&a) || junctions.contains(&b) {
+        let junctions = topology.nodes.junctions();
+        if (topology.tunnels[e].nodes()).any(|n| junctions.contains(&n)) {
             return Vec::new();
         }
         let interval = self.problem.mesh.interval[t];
@@ -516,7 +514,7 @@ impl<'p> LocalLaws<'p> {
         at: usize,
     ) -> Drive {
         let (e, t) = (conduit.tunnel, conduit.t);
-        let (a, b) = self.problem.data.topology.tunnel_nodes[e];
+        let [a, b] = self.problem.data.topology.tunnels[e].ends(|n| n);
         let h = [head[a][t], head[b][t]];
         let (reference, slopes) = match &law.law {
             TunnelLaw::Passage(passage) => {
@@ -573,24 +571,20 @@ impl<'p> LocalLaws<'p> {
         h: f64,
         volume: Option<&LinearTerms<'static>>,
     ) {
-        let system = &self.problem.case().system;
-        let lakes = system.reservoirs.len();
-        let junctions = self.problem.data.topology.junctions.len();
+        let nodes = self.problem.data.topology.nodes;
         if let Some(volume) = volume {
-            let lake = &system.reservoirs[n];
+            let lake = &self.problem.case().system.reservoirs[n];
             let (reference, slope) = tangent(&lake.level, h, lake.storage);
             row.add_change(factor * slope, volume, reference);
-        } else if n < lakes + junctions {
-            let column = self.columns + t * junctions + (n - lakes);
+        } else if let Node::Junction(j) = nodes.node(n) {
+            let column = self.columns + t * nodes.junctions().len() + j;
             row.terms.push((column, factor));
         }
     }
 
     /// Ranges of the junctions' head changes, by step and junction.
     fn junction_changes(&self, head: &[Vec<f64>]) -> Vec<Bounds> {
-        let system = &self.problem.case().system;
-        let lakes = system.reservoirs.len();
-        let junctions = lakes..lakes + self.problem.data.topology.junctions.len();
+        let junctions = self.problem.data.topology.nodes.junctions();
         let steps = self.heads.iter().enumerate();
         steps
             .flat_map(|(t, reachable)| {

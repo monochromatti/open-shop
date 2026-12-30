@@ -673,11 +673,9 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
 
 /// Assess the states and flows of a schedule again after a change.
 fn evaluated(problem: &PreparedProblem<'_>, schedule: &crate::Schedule) -> crate::Schedule {
-    let nr = problem.case().system.reservoirs.len();
-    let nj = problem.data.topology.junctions.len();
     let states = crate::hydraulics::HydraulicTrajectory {
         storage: schedule.storage.clone(),
-        junction_head: schedule.head[nr..nr + nj].to_vec(),
+        junction_head: schedule.head[problem.data.topology.nodes.junctions()].to_vec(),
         columns: problem.routing.columns.values(
             &schedule.unit_flow,
             &schedule.tunnel_flow,

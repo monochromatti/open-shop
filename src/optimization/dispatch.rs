@@ -50,7 +50,6 @@ use crate::operation::points::{HeldDispatch, OperatingPoints};
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve, UnitMode,
     deadline::Deadline,
-    hydraulics::passage::TunnelLaw,
     numerics::LinearForm,
     optimization::{Var, rows},
     river::TransferEquation,
@@ -277,7 +276,12 @@ impl<'m> Variables<'m> {
             .collect();
         variable!(m,qt_flat[k in 0..nqt.iter().sum::<usize>()]);
         let nhj: Vec<_> = (0..problem.data.topology.junctions.len())
-            .map(|j| layout.node(nr + j).dt.len())
+            .map(|j| {
+                layout
+                    .node(problem.data.topology.nodes.junction(j))
+                    .dt
+                    .len()
+            })
             .collect();
         variable!(m,hj_flat[k in 0..nhj.iter().sum::<usize>()]);
         // A withdrawal is commanded, and held over each operating interval.
@@ -691,11 +695,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
     /// Junctions store no water: incident unit and tunnel flows sum to zero.
     fn junction_balance(&self) -> Result<(), Error> {
         let (m, zero, scale, problem) = (self.m, self.zero, &self.scale, self.problem);
-        let s = &problem.case().system;
         let topology = &problem.data.topology;
-        let nr = s.reservoirs.len();
         for (j, ranges) in problem.data.operating.junctions.iter().enumerate() {
-            let node = nr + j;
+            let node = topology.nodes.junction(j);
             let mesh = problem.layout.node(node);
             for t in 0..mesh.dt.len() {
                 let (head, range) = (self.x.junction_head[j][t], ranges[mesh.interval[t]]);
@@ -808,10 +810,10 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 .iter()
                 .map(|row| row.iter().map(|&h| Expr::from(h)).collect()),
         );
-        let first_boundary = s.reservoirs.len() + problem.data.topology.junctions.len();
+        let nodes = problem.data.topology.nodes;
         head.extend(
             (self.problem.data.operating.boundaries.iter().enumerate()).map(|(i, heads)| {
-                let cells = &layout.node(first_boundary + i).interval;
+                let cells = &layout.node(nodes.boundary(i)).interval;
                 cells.iter().map(|&j| zero + heads[j]).collect()
             }),
         );
@@ -868,7 +870,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let selected = |e: usize, j: usize| {
             &problem.data.operating.tunnels[e][j].positions[self.controls.gate_position[e][j]]
         };
-        let count = (0..topology.tunnel_nodes.len())
+        let count = (0..topology.tunnels.len())
             .flat_map(|e| (0..self.nc).map(move |j| (e, j)))
             .filter(|&(e, j)| selected(e, j).continuous())
             .count();
@@ -900,19 +902,18 @@ impl<'a, 'm> Formulation<'a, 'm> {
         for (e, row) in self.x.tunnel.iter().enumerate() {
             let mesh = layout.tunnel(e);
             let scale = self.scale.tunnel[e];
-            let (source, target) = topology.tunnel_nodes[e];
+            let tunnel = &topology.tunnels[e];
             for (t, &tunnel_flow) in row.iter().enumerate() {
                 let j = mesh.interval[t];
                 let interval = &problem.data.operating.tunnels[e][j];
                 let law = &interval.positions[self.controls.gate_position[e][j]];
                 let limits = interval.flow(law);
                 let (mut lower, upper) = (limits.min / scale, limits.max / scale);
-                let falls = topology.passages[e].as_ref().filter(|p| p.falls());
-                if let Some(passage) = falls {
+                if let Some(passage) = tunnel.fall() {
                     // The discharge rises with the level. If the highest feasible
                     // level is still dry, the slope above the crest would predict
                     // negative spill as the level falls.
-                    let highest = problem.node_head_bounds(source, j).max;
+                    let highest = problem.node_head_bounds(tunnel.source, j).max;
                     if passage.free_discharge(highest, law.range.max) == 0. {
                         m.fix(tunnel_flow, 0.)?;
                         continue;
@@ -924,9 +925,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 m.set_bounds(tunnel_flow, lower, upper)?;
                 let guess = self.start.map_or_else(
                     || {
-                        TunnelLaw::new(problem, e, law.opening).map_or(0., |law| {
-                            law.discharge(initial_head[source], initial_head[target])
-                        })
+                        let [source, target] = tunnel.ends(|n| initial_head[n]);
+                        (tunnel.law(law.opening)).map_or(0., |law| law.discharge(source, target))
                     },
                     |p| p.tunnel_flow[e][t],
                 );
@@ -934,12 +934,13 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     tunnel_flow,
                     (guess / scale).clamp(limits.min / scale, upper),
                 )?;
-                let head = |node: usize| nlp::linear_form(m, head_at(node, mesh.grid[t]));
+                let [source, target] =
+                    tunnel.ends(|n| nlp::linear_form(m, head_at(n, mesh.grid[t])));
                 self.laws.extend(Equation::tunnel(
                     problem,
                     e,
                     law,
-                    [head(source)?, head(target)?],
+                    [source?, target?],
                     LinearForm::variable(var_index(tunnel_flow), scale),
                     self.x.gate[e][j].map(|b| LinearForm::variable(var_index(b), 1.)),
                 ));
@@ -1187,15 +1188,13 @@ impl<'a, 'm> Formulation<'a, 'm> {
         bounds: Bounds,
     ) -> Result<Equation, Error> {
         let s = &self.problem.case().system;
-        let nr = s.reservoirs.len();
         let mut equation = Equation {
             linear: Default::default(),
             terms: Vec::new(),
             bounds,
         };
         for (node, sign) in nodes.into_iter().zip([1., -1.]) {
-            if node < nr {
-                let r = &s.reservoirs[node];
+            if let Some(r) = s.reservoirs.get(node) {
                 let range = r.storage.max - r.storage.min;
                 let vertex = self.problem.layout.node(node).vertices[j];
                 let volume = nlp::linear_form(
@@ -1208,9 +1207,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     weight: sign,
                 });
             } else {
-                let heads = &self.problem.data.operating.boundaries
-                    [node - nr - self.problem.data.topology.junctions.len()];
-                equation.linear.constant += sign * heads[j];
+                equation.linear.constant += sign * self.problem.node_head_bounds(node, j).min;
             }
         }
         Ok(equation)

@@ -87,8 +87,8 @@ pub(super) fn build(
                         q.coefficients.insert(columns.unit(g, cell), 1.);
                     }
                 }
-                for (e, &outfall) in topology.tunnel_outfalls.iter().enumerate() {
-                    if outfall == Some(i) {
+                for (e, tunnel) in topology.tunnels.iter().enumerate() {
+                    if tunnel.outfall == Some(i) {
                         let k = columns.tunnel(e, layout.tunnel(e).cell_at(w[0]));
                         q.coefficients.insert(k, 1.);
                     }

@@ -22,7 +22,7 @@
 //! equals the exact Hessian wherever all blocks are convex. Passages, whose
 //! curvature is unbounded, are left out of the model.
 
-use crate::hydraulics::passage::PreparedPassage;
+use crate::hydraulics::passage::{LossLaw, PreparedPassage};
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::{
     Bounds, Error, TableCurve, TurbineTable, Unit, numerics::LinearForm,
@@ -326,34 +326,37 @@ impl Equation {
         if !position.open {
             return None;
         }
-        let topology = &problem.data.topology;
-        if let Some(passage) = &topology.passages[e] {
-            let opening = opening.unwrap_or_else(|| LinearForm {
-                constant: position.opening,
-                ..Default::default()
-            });
-            if !passage.falls() {
-                let passage = Arc::clone(passage);
-                return Some(Self::passage_pressure(
-                    source, target, flow, opening, passage,
-                ));
+        let tunnel = &problem.data.topology.tunnels[e];
+        Some(match &tunnel.loss {
+            LossLaw::Resistance(factor) => {
+                let mut difference = source;
+                difference.add_scaled(&target, -1.);
+                match opening {
+                    Some(b) => Self::gate_pressure(difference, flow, b, *factor),
+                    None => Self::tunnel_pressure(difference, flow, position.resistance),
+                }
             }
-            // Q = D(H_a, b)
-            return Some(Self {
-                linear: flow.scaled(-1.),
-                terms: vec![Term {
-                    function: PhysicalFunction::Outfall(Arc::clone(passage)),
-                    inputs: [source, opening, Default::default()],
-                    weight: 1.,
-                }],
-                bounds: Bounds::new(0., 0.),
-            });
-        }
-        let mut difference = source;
-        difference.add_scaled(&target, -1.);
-        Some(match opening {
-            Some(b) => Self::gate_pressure(difference, flow, b, topology.loss_factors[e]),
-            None => Self::tunnel_pressure(difference, flow, position.resistance),
+            LossLaw::Passage(passage) => {
+                let passage = Arc::clone(passage);
+                let opening = opening.unwrap_or_else(|| LinearForm {
+                    constant: position.opening,
+                    ..Default::default()
+                });
+                if tunnel.falls() {
+                    // Q = D(H_a, b)
+                    Self {
+                        linear: flow.scaled(-1.),
+                        terms: vec![Term {
+                            function: PhysicalFunction::Outfall(passage),
+                            inputs: [source, opening, Default::default()],
+                            weight: 1.,
+                        }],
+                        bounds: Bounds::new(0., 0.),
+                    }
+                } else {
+                    Self::passage_pressure(source, target, flow, opening, passage)
+                }
+            }
         })
     }
 

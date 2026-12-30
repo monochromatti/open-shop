@@ -199,7 +199,7 @@ pub(crate) fn observe(
     let s = &case.system;
     let found = measured(case, &limit.quantity).or_else(|message| match &limit.quantity {
         Quantity::Level(name) => (s.boundaries.iter().position(|b| b.name == *name))
-            .map(|i| Measured::Level(s.reservoirs.len() + s.junctions().len() + i))
+            .map(|i| Measured::Level(s.nodes().boundary(i)))
             .ok_or(message),
         _ => Err(message),
     });

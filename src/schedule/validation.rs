@@ -22,7 +22,7 @@
 use super::trajectory::{OperatingValues, any_running};
 use crate::{
     Bounds, PreparedProblem, Schedule, ScheduleCase, Validation,
-    hydraulics::{machine::machine_excess, passage::TunnelLaw},
+    hydraulics::machine::machine_excess,
     model::Topology,
     numerics::accuracy::HEAD,
     operation::{
@@ -185,9 +185,8 @@ impl Checks<'_> {
 
     /// `Σ q + Σ Q = 0` and the limits on the head.
     fn junctions(&mut self) {
-        let nr = self.case.system.reservoirs.len();
-        for (i, ranges) in self.operating.junctions.iter().enumerate() {
-            let node = nr + i;
+        let nodes = self.topology.nodes.junctions();
+        for (node, ranges) in nodes.zip(&self.operating.junctions) {
             for (t, &j) in self.problem.layout.node(node).interval.iter().enumerate() {
                 let [units, tunnels] = self.incident_flows(node, t);
                 self.errors.balance(units + tunnels);
@@ -203,7 +202,7 @@ impl Checks<'_> {
         let layout = &self.problem.layout;
         for (e, tunnel) in self.case.system.tunnels.iter().enumerate() {
             let mesh = layout.tunnel(e);
-            let nodes = self.topology.tunnel_nodes[e];
+            let prepared = &self.topology.tunnels[e];
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let interval = &self.operating.tunnels[e][j];
                 let opening = self.schedule.tunnel_opening[e][t];
@@ -212,11 +211,10 @@ impl Checks<'_> {
                 let Some(position) = position else { continue };
                 let q = self.schedule.tunnel_flow[e][t];
                 let head = |n: usize| self.schedule.head[n][layout.node(n).cell_at(mesh.grid[t])];
-                let law = TunnelLaw::new(self.problem, e, opening);
-                let error = law
-                    .as_ref()
-                    .map_or(0., |law| law.residual(head(nodes.0), head(nodes.1), q));
-                if let Some(TunnelLaw::Fall(..)) = law {
+                let law = prepared.law(opening);
+                let [source, target] = prepared.ends(head);
+                let error = (law.as_ref()).map_or(0., |law| law.residual(source, target, q));
+                if prepared.falls() {
                     self.errors.balance(error);
                 } else {
                     self.errors.pressure(error);

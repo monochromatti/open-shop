@@ -367,14 +367,11 @@ impl<'m> Master<'m> {
         );
         let nt = mesh.dt.len();
         for (e, intervals) in operating.tunnels.iter().enumerate() {
-            let (a, b) = topology.tunnel_nodes[e];
+            let ends = &topology.tunnels[e];
             for t in 0..nt {
                 let j = mesh.interval[t];
                 let interval = &intervals[j];
-                let (source, target) = (
-                    problem.node_head_bounds(a, j),
-                    problem.node_head_bounds(b, j),
-                );
+                let [source, target] = ends.ends(|n| problem.node_head_bounds(n, j));
                 let bounds = problem.tunnel_flows(e, j, source, target, interval.flows());
                 columns.push((tunnel[[e, t]] * flow_scale).into());
                 column_bounds.push(bounds);
@@ -383,11 +380,10 @@ impl<'m> Master<'m> {
         // Narrow tunnel flow ranges to what their junctions can balance, then
         // write the converged bounds onto the model columns once.
         let system = &problem.case().system;
-        let nr = system.reservoirs.len();
         tighten_junction_flows(
             &topology.incidence,
             &topology.tunnel_incidence,
-            nr..nr + topology.junctions.len(),
+            topology.nodes.junctions(),
             &routing.columns,
             nt,
             column_bounds,
@@ -583,7 +579,7 @@ impl<'m> Master<'m> {
             }
             model.fix(storage[[r, 0]], (reservoir.initial_storage - base) / range)?;
         }
-        for node in 0..nr + topology.junctions.len() {
+        for node in topology.nodes.balanced() {
             for t in 0..nt {
                 let mut net = zero;
                 for &(g, sign) in &topology.incidence[node] {

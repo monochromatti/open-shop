@@ -167,12 +167,9 @@ pub struct HeadGuess {
 impl HeadGuess {
     pub(crate) fn validate(&self, p: &PreparedProblem<'_>) -> Result<(), Error> {
         crate::numerics::time_grid::check_grid(&self.grid)?;
-        let system = &p.case().system;
-        let nodes =
-            system.reservoirs.len() + p.data.topology.junctions.len() + system.boundaries.len();
         if self.grid.first() != p.case().grid.first()
             || self.grid.last() != p.case().grid.last()
-            || self.head.len() != nodes
+            || self.head.len() != p.data.topology.nodes.len()
             || self
                 .head
                 .iter()
