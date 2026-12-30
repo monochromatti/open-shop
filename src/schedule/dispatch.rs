@@ -57,7 +57,7 @@ impl PreparedProblem<'_> {
     /// optimized only as far as the comparison with other plans needs.
     /// `found` receives each verified schedule. The result is the best of them,
     /// or without one the last attempt.
-    pub(crate) fn refine_until(
+    pub(super) fn refine_until(
         &self,
         controls: &crate::Controls,
         plan: Option<&DiscreteControls>,

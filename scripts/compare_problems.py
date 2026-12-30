@@ -2,13 +2,16 @@
 """Check that two revisions pass the same problems to the solvers.
 
 Give the `record` example built from each revision. For every case, the first
-finds controls. Both then record the first linear program of the plan search and
-dispatch these controls. The report names the first record that differs. Exit
-code: 0 if all are identical, 1 if some differ, 2 if some could not be compared.
+finds controls. Both then record the linear programs from which the plan search
+starts, and dispatch these controls. The report names the first record that
+differs. Exit code: 0 if all are identical, 1 if some differ, 2 if a case failed
+or none could be compared.
 """
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby, zip_longest
 import json
 import os
 from pathlib import Path
@@ -20,59 +23,61 @@ from watercourses import CASES, DATA
 
 # To find controls. More time gives better controls, not a better comparison.
 SEARCH_SECONDS = 5
+# Limit of each dispatch. One that needs a third of it fails, since the clock
+# could change its result.
+DISPATCH_SECONDS = 300
 
 
 def run(*command):
-    """Standard output of a command, and its last line of errors if it failed."""
+    """Standard output of a command, and its errors if it failed."""
     result = subprocess.run([str(c) for c in command], capture_output=True, text=True)
-    errors = result.stderr.strip().splitlines() or [f"exit code {result.returncode}"]
-    return result.stdout, errors[-1] if result.returncode else None
+    failure = " ".join(result.stderr.split()) if result.returncode else None
+    # The example itself exits with 1. A panic or a signal gives other codes.
+    if result.returncode not in (0, 1):
+        failure = f"crashed with exit code {result.returncode}: {failure}"
+    return result.stdout, failure
 
 
-def content(line):
-    """A line without the names that are only for the reader."""
-    return line.split("  # ")[0]
+def inconclusive(failure):
+    """A crash or a lack of time says nothing about the problems."""
+    return bool(failure) and (failure.startswith("crashed") or "TimeLimit" in failure)
 
 
-def differences(before, after):
-    """Pairs of lines that differ, by line number."""
-    before, after = before.splitlines(), after.splitlines()
-    length = max(len(before), len(after))
-    pairs = zip(*(lines + ["(none)"] * (length - len(lines)) for lines in (before, after)))
-    return [(i, a, b) for i, (a, b) in enumerate(pairs, 1) if content(a) != content(b)]
+def differences(*paths):
+    """Pairs of lines that differ, by line number, without the names after `#`."""
+    lines = [p.read_text().splitlines() if p.exists() else [] for p in paths]
+    pairs = enumerate(zip_longest(*lines, fillvalue="(missing)"), 1)
+    return [(i, a, b) for i, (a, b) in pairs if a.split("  # ")[0] != b.split("  # ")[0]]
 
 
 def compare(before, after):
     """What differs between two folders of records. Later records of one group
-    (the linear program, or the dispatches from one start) follow from earlier
+    (the linear programs, or the dispatches from one start) follow from earlier
     ones, so only the first of each group is described."""
     names = {p.relative_to(root) for root in (before, after) for p in root.rglob("*.txt")}
-    report, groups = [], set()
-    for name in sorted(names):
-        if name.parent in groups:
-            continue
-        paths = [before / name, after / name]
-        missing = [root.name for root, p in zip((before, after), paths) if not p.exists()]
-        if missing:
-            groups.add(name.parent)
-            report.append(f"{name.with_suffix('')} is missing in the {missing[0]}")
-            continue
-        found = differences(*(p.read_text() for p in paths))
-        if found:
-            groups.add(name.parent)
-            i, a, b = found[0]
-            report.append(f"{name.with_suffix('')} differs in {len(found)} lines, first {i}:")
-            report += [f"    - {a[:300]}", f"    + {b[:300]}"]
+    report = []
+    for _, group in groupby(sorted(names), key=lambda name: name.parent):
+        for name in group:
+            found = differences(before / name, after / name)
+            if found:
+                i, a, b = found[0]
+                # Rows can be long, so start shortly before the difference.
+                start = max(0, len(os.path.commonprefix([a, b])) - 200)
+                report.append(f"{name.with_suffix('')} differs in {len(found)} lines, first {i}:")
+                report += [f"    {sign} {x[start:][:300]}" for sign, x in (("-", a), ("+", b))]
+                break
     return report
 
 
-def check(case, binaries, output, seconds):
+def check(case, binaries, output):
     """Compare one case. Returns an outcome and lines that explain it."""
     folder = output / case.stem
     folder.mkdir()
     controls = folder / "controls.json"
     text, failure = run(binaries[0], "controls", case, SEARCH_SECONDS)
     notes, given = [], []
+    if failure and failure.startswith("crashed"):
+        return "failed", [f"no controls: {failure}"]
     if failure:
         # Many cases of the tests have no schedule by design.
         notes.append(f"no controls, so no dispatch: {failure}")
@@ -80,22 +85,23 @@ def check(case, binaries, output, seconds):
         controls.write_text(text)
         given = [controls]
     folders = [folder / "baseline", folder / "candidate"]
-    failures = []
-    for binary, records in zip(binaries, folders):
-        failures.append(run(binary, "problems", case, seconds, records, *given)[1])
-    # An invalid case fails the same way in both. Time running out says nothing.
-    if all(failures) and failures[0] == failures[1] and "TimeLimit" not in failures[0]:
-        return "not compared", [f"both fail: {failures[0]}"]
-    if any(failures):
-        names = ("baseline", "candidate")
-        return "failed", [f"{n} fails: {f}" for n, f in zip(names, failures) if f]
+    failures = [
+        run(binary, "problems", case, DISPATCH_SECONDS, records, *given)[1]
+        for binary, records in zip(binaries, folders)
+    ]
+    notes += [f"{r.name} fails: {f}" for r, f in zip(folders, failures) if f]
+    if any(map(inconclusive, failures)):
+        return "failed", notes
     report = compare(*folders)
-    if report:
-        return "differs", report + notes
+    if report or failures[0] != failures[1]:
+        return "differs", notes + report
+    # An invalid case fails the same way in both.
+    if any(failures):
+        return "rejected by both", notes
     # Keep the records only where there is something to look at.
     for records in folders:
         shutil.rmtree(records)
-    return ("identical" if given else "identical linear program"), notes
+    return ("identical" if given else "identical without dispatch"), notes
 
 
 def main():
@@ -104,39 +110,30 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="new folder for the records")
     parser.add_argument(
         "--input",
-        nargs="*",
+        nargs="+",
         type=Path,
         help="case JSON files, instead of the bundled and synthetic cases",
     )
-    parser.add_argument(
-        "--seconds",
-        type=float,
-        default=300,
-        help="limit of each dispatch. One that needs a third of it is not compared, "
-        "since the clock could change its result",
-    )
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
-    parser.add_argument("--verbose", action="store_true", help="list identical cases as well")
+    parser.add_argument("--verbose", action="store_true", help="list every case")
     args = parser.parse_args()
+    binaries = [b.resolve(strict=True) for b in args.binaries]
+    cases = [c.resolve(strict=True) for c in args.input or sorted(DATA.rglob("*.json"))]
+    if len({c.stem for c in cases}) < len(cases):
+        parser.error("cases need different file names")
     args.output.mkdir(parents=True)
-    cases = args.input
-    if cases is None:
-        cases = sorted(DATA.rglob("*.json"))
+    if not args.input:
         for name, case in CASES.items():
             path = args.output / f"{name}-24h.json"
             path.write_text(json.dumps(case(24)))
             cases.append(path)
-    if len({c.stem for c in cases}) < len(cases):
-        parser.error("cases need different file names")
-    binaries = [b.resolve(strict=True) for b in args.binaries]
-    counts = {}
+    counts = Counter()
     with ThreadPoolExecutor(args.jobs) as pool:
-        outcomes = pool.map(lambda c: check(c, binaries, args.output, args.seconds), cases)
+        outcomes = pool.map(lambda c: check(c, binaries, args.output), cases)
         for case, (outcome, lines) in zip(cases, outcomes):
-            counts[outcome] = counts.get(outcome, 0) + 1
+            counts[outcome] += 1
             if args.verbose or outcome in ("differs", "failed"):
-                print(f"{case.stem}: {outcome}")
-                print("".join(f"  {line}\n" for line in lines), end="", flush=True)
+                print(f"{case.stem}: {outcome}", *lines, sep="\n  ", flush=True)
     print(", ".join(f"{n} {outcome}" for outcome, n in sorted(counts.items())))
     compared = any(outcome.startswith("identical") for outcome in counts)
     sys.exit(1 if "differs" in counts else 2 if "failed" in counts or not compared else 0)

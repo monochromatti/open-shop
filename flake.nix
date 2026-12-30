@@ -233,7 +233,7 @@
             withDependencies
             // {
               doInstallCargoArtifacts = false;
-              # `record` compares revisions by hand. Compiling it here keeps it usable.
+              # No test uses the feature `record`, so compile it here.
               cargoClippyExtraArgs = "--workspace --all-targets --features straum/record -- -D warnings";
             }
           );
