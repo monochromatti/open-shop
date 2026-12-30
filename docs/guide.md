@@ -35,21 +35,21 @@ nix develop -c cargo run --release -p straum --example schedule -- case.json 60
 | Method | Purpose |
 | --- | --- |
 | `solve(&options)` | Search over discrete choices and nonlinear dispatch. Returns a `Solution`, or a `SolveError` that tells why there is none. |
-| `search(&options)` | The same search with a start or an observer, carried out by `run()`. |
+| `search(&options)` | The same search from a start, or telling its progress, carried out by `run()`. |
 | `violations(&schedule)` | What a schedule breaks, by name, time and distance. |
 | `refine(&controls, &options)` | Improve continuous dispatch with discrete choices fixed. Retain a better verified starting schedule. |
 | `reconstruct(&controls)` | Solve the hydraulic equations for prescribed controls, without optimization. |
-| `verify(&schedule, &accuracy)` | Reconstruct the controls on the schedule's own time partitions, and replay them on finer ones. |
+| `verify(&schedule, &accuracy)` | Reconstruct the controls on the schedule's own time partitions, and replay them on finer ones. Returns a `VerifiedSchedule`, or an `UnverifiedSchedule` with what it breaks. |
 | `validate_replay(&schedule, &accuracy)` | The finer schedule itself, with its integration error. |
 
 A `Solution` holds a `VerifiedSchedule`: it keeps every limit on its own time
 steps and on finer ones, and the finer steps change it by no more than the
-accuracy. It reads like a `Schedule`, and `into_inner()` gives one that can be
-changed. Only a search creates it. The other methods return a plain `Schedule`,
-whose `is_verified()` reads what was recorded; call `verify` again after a change.
-`schedule.validation` holds the errors on its own steps, and `schedule.replay`
-those on finer ones, which `refine` and `verify` record and `reconstruct` leaves
-empty. Neither establishes global optimality or a continuous-time error bound.
+accuracy. Only a search and `verify` create one. It reads like a `Schedule`, and
+`into_inner()` gives one that can be changed. The other methods return a plain
+`Schedule`. `schedule.validation` holds the errors on its own steps, and
+`schedule.replay` those on finer ones, which `refine` and `verify` record and
+`reconstruct` leaves empty. Neither establishes global optimality or a
+continuous-time error bound.
 `SolveOptions` sets the time allowance, optional target gap, search scope,
 iteration limit, nonlinear tolerance and time accuracy.
 
@@ -60,18 +60,15 @@ of any length helped), `iteration_limit`, `local_infeasibility`, `time_limit` or
 `evaluation_error`. Only the first two count as `converged()`. Check physical
 validation separately.
 
-The `log` of a solution or a failed search holds `first_verified`, when a schedule
-first passed reconstruction and finer replay, and `elapsed`, both measured after
-case preparation. Its `events` list each finished `WarmStart`, `Dispatch` and
-`Refinement` step with its `result`: a `Trial` with `verified`, objective, iterations,
-`solver_status` and the `worst` violation, or the message of a step that found no
-schedule. `bound_failure` says why there is no upper bound. To hear of the steps while
-the search runs, and so of a slow or stuck one, give it an observer:
+The `log` of a solution or a failed search lists each finished step in `events`,
+with the schedule that it found or why it found none. `log.first_verified()` tells
+when a schedule first passed every check, and `log.elapsed` how long the search took,
+both after case preparation. To hear of the steps while the search runs:
 
 ```rust,ignore
 let solution = problem
     .search(&options)
-    .observe(|event| eprintln!("{event}"))
+    .progress(|event| eprintln!("{event}"))
     .run()?;
 // 0.31 s, dispatch: 5023.18, not verified: Pond.storage is 12.40 m³ above its limit at hour 7
 // 0.52 s, dispatch: 5011.70, verified
@@ -97,12 +94,12 @@ method and [model scope](model-validity.md) for assumptions and limits.
 
 ## When a search finds no schedule
 
-`solve` returns a schedule that can be carried out, or an error by what to do next:
+`solve` returns a verified schedule, or an error whose kind tells you what to do next:
 
 | `SolveError` | Meaning |
 | --- | --- |
 | `Input` | The case, options or start are invalid. |
-| `Infeasible` | Proven: no schedule keeps every limit at the times where the operating grid allows changes. Relax a limit. A small pond without a spillway is a common cause: it must hold a release that arrives or stops within an interval. |
+| `Infeasible` | Proven: no schedule keeps every limit on the operating grid and time steps of the case. Relax a limit. A small pond without a spillway is a common cause: it must hold a release that arrives or stops within an interval. |
 | `NoSolution` | No attempt passed verification, but a schedule may exist. Allow more time, or see what stands in the way. |
 | `Failed` | An equation or a solver library failed, as its `cause` says. |
 
@@ -113,19 +110,14 @@ was `out_of_time`, and the `nearest` attempt, which broke its limits the least:
 match problem.solve(&options) {
     Ok(solution) => save(solution.schedule),
     Err(SolveError::NoSolution(search)) if search.out_of_time => retry_with_more_time(),
-    Err(error) => {
-        eprintln!("{error}");
-        if let Some(attempt) = error.search().and_then(|s| s.nearest.as_ref()) {
-            for v in &attempt.violations {
-                eprintln!("{} by {} {} at hour {}", v.name, v.amount, v.unit, v.time);
-            }
-        }
-    }
+    Err(error) => eprintln!("{error:?}"), // and what else the nearest attempt breaks
 }
 ```
 
 What the nearest attempt breaks is a clue to the limits in conflict, not a proof. An
-infeasible case can be refused before any attempt, and `nearest` is then `None`.
+infeasible case can be refused before any attempt, and `nearest` is then `None`. As
+`Display`, an error has the worst violation only. `Debug`, which `unwrap` and a failing
+`main` print, lists the others too.
 
 A `Violation` has the name of the broken limit, or of an object and its quantity where
 its own range is broken: `Pond.storage`, `Unit.flow`. Its `amount` is positive above the
@@ -133,9 +125,9 @@ limit and negative below it, in `unit`. Each name appears once, where it is fart
 outside, and the greatest distance relative to the scale of its quantity comes first.
 `since` is when it is first broken: a reservoir that runs empty also spoils the head and
 power after it, so what breaks first is often the cause.
-`problem.violations(&schedule)` gives the same for a schedule from `reconstruct`,
-`refine` or `verify`. If it keeps every limit on its own time steps, finer ones show
-where it does not between them.
+`problem.violations(&schedule)` gives the same for a schedule from `reconstruct` or
+`refine`. If it keeps every limit on its own time steps, finer ones show where it does
+not between them.
 
 ## Objective bounds
 
@@ -160,18 +152,17 @@ let options = straum::SolveOptions {
 };
 let solution = problem.solve(&options)?;
 match &solution.bound {
-    Some(bound) if bound.relative_gap <= 0.05 => println!("within the gap"),
-    Some(bound) => println!("gap {} too wide", bound.relative_gap),
-    None => println!("no upper bound: {:?}", solution.log.bound_failure),
+    Ok(bound) if bound.relative_gap <= 0.05 => println!("within the gap"),
+    Ok(bound) => println!("gap {} too wide", bound.relative_gap),
+    Err(reason) => println!("no upper bound: {reason}"),
 }
 ```
 
 The gap is `(upper_bound - feasible_value) / max(1, abs(feasible_value))`,
 checked after reconstruction and finer replay. The solution holds the best
-verified schedule even when its gap exceeds the target or no finite bound was
-found, and the search tightens a finite bound in the time that is left. All stages
-share one cooperative allowance: model translation and native solver calls may
-finish after it. `first_verified` includes rechecking a start.
+verified schedule even outside the gap, and the search tightens a finite bound in
+the time that is left. All stages share one cooperative allowance: model
+translation and native solver calls may finish after it.
 
 The bound covers all permitted commitments, whichever plans were tried, but
 only on the time steps of the case, not finer steps or continuous time. A
@@ -197,8 +188,8 @@ let next = Problem::new(&case)?.search(&options).start(&first).run()?;
 ```
 
 `start` takes a schedule or controls with the objects and operating grid of the case.
-`Start::for_case` moves them to a case with others, mapping by name and time, as when the
-horizon advances:
+For a case with others, as when the horizon advances, `start_for` maps them by name and
+time:
 
 ```rust,ignore
 let problem = Problem::new(&case)?;
@@ -206,19 +197,18 @@ let today = problem.solve(&options)?.schedule;
 
 let mut rest = problem.restart_case(&today, executed_through)?;
 rest.prices = new_prices;
-let start = Start::try_from(&today)?.for_case(&case, &rest, 0.)?;
+let start = problem.start_for(&today, &rest, 0.)?;
 let next = Problem::new(&rest)?.search(&options).start(start).run()?;
 ```
 
-With the same objects and the remaining operating intervals, the start keeps its time
-steps, reserve offers and guess of the heads. Otherwise only the decisions are mapped, as
-by `controls.for_case(&old_case, &new_case, shift)`. A start is adapted to the unit
-states and gate positions that the case allows, reconstructed (on finer steps where a
-hydraulic step fails), and repaired by nonlinear dispatch in parallel with the
-commitment search if the new inputs make its flows infeasible.
+With the same clock, objects and remaining operating intervals, the start keeps its time
+steps, reserve offers and heads. Otherwise only the decisions are mapped. A start is
+adapted to the unit states and gate positions that the case allows, reconstructed (on
+finer steps where a hydraulic step fails), and repaired by nonlinear dispatch in parallel
+with the commitment search if the new inputs make its flows infeasible.
 
-A `ScheduleCase`, a `Schedule` and a `Start` can be stored with Serde. To check a stored
-schedule, call `verify`.
+A `ScheduleCase` and a `Schedule` can be stored with Serde. To check a stored schedule,
+call `verify`.
 
 `problem.restart_case(&schedule, time)` continues from an operating boundary after
 the start. The elapsed prefix becomes storage,

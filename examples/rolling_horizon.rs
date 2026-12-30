@@ -3,7 +3,7 @@
 use serde_json::json;
 use std::{fs::File, time::Instant};
 use straum::{
-    Limit, Problem, Quantity, Schedule, ScheduleCase, SearchBuilder, Series, SolveOptions, Start,
+    Limit, Problem, Quantity, Schedule, ScheduleCase, SearchBuilder, Series, SolveOptions,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = args.next() {
         serde_json::to_writer_pretty(File::create(path)?, &forecast)?;
     }
-    let start = Start::try_from(&schedule)?.for_case(&case, &forecast, 0.)?;
+    let start = problem.start_for(&schedule, &forecast, 0.)?;
     let next = Problem::new(&forecast)?;
     let timed = |search: SearchBuilder<'_>| {
         let begun = Instant::now();

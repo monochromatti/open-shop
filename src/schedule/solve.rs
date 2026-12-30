@@ -10,16 +10,15 @@
 //! Every returned schedule passes independent reconstruction and replay.
 //! The search is that of `optimization::bound`, on the operating grid.
 //! Each step is recorded with its elapsed time in a `SearchLog`, and told to
-//! an observer as it finishes.
+//! `progress` as it finishes.
 
 use super::{
     outcome::{SearchEvent, SearchLog, SearchStep, Trial, excess},
-    search::Observer,
+    search::{Progress, Start},
 };
 use crate::optimization::bound::{Candidate, Relaxation, Search};
 use crate::{
-    BoundScope, Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions,
-    VerifiedSchedule,
+    Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, VerifiedSchedule,
     deadline::Deadline,
     optimization::start::{DiscreteControls, StartingPoint},
 };
@@ -28,19 +27,22 @@ use std::time::Instant;
 /// What is known of a search while it runs.
 pub(super) struct Trace<'o> {
     pub started: Instant,
+    pub deadline: Deadline,
     pub log: SearchLog,
     /// The unverified schedule that lies least far outside its limits.
     pub nearest: Option<Schedule>,
-    observer: Option<Observer<'o>>,
+    progress: Option<Progress<'o>>,
 }
 
 impl<'o> Trace<'o> {
-    pub(super) fn new(started: Instant, observer: Option<Observer<'o>>) -> Self {
+    pub(super) fn new(time_limit: f64, progress: Option<Progress<'o>>) -> Self {
+        let started = Instant::now();
         Self {
             started,
+            deadline: Deadline::after(started, time_limit),
             log: SearchLog::default(),
             nearest: None,
-            observer,
+            progress,
         }
     }
 
@@ -52,17 +54,13 @@ impl<'o> Trace<'o> {
     }
 
     fn record(&mut self, step: SearchStep, result: Result<Trial, String>) {
-        let elapsed = self.started.elapsed();
-        if result.as_ref().is_ok_and(|trial| trial.verified) {
-            self.log.first_verified.get_or_insert(elapsed);
-        }
         let event = SearchEvent {
-            elapsed,
+            elapsed: self.started.elapsed(),
             step,
             result,
         };
-        if let Some(observer) = &mut self.observer {
-            observer(&event);
+        if let Some(progress) = &mut self.progress {
+            progress(&event);
         }
         self.log.events.push(event);
     }
@@ -70,9 +68,6 @@ impl<'o> Trace<'o> {
 
 /// The warm start finishes by this share of the allowance.
 const INITIALIZATION_SHARE: f64 = 0.5;
-
-/// Controls to start from, with their time partitions if these are known.
-pub(super) type StartRef<'s> = (&'s Controls, Option<&'s ScheduleTime>);
 
 /// Result of a search: the best verified schedule, and an upper bound for the
 /// time steps of the case or the reason why there is none.
@@ -87,16 +82,15 @@ impl PreparedProblem<'_> {
     pub(super) fn search_schedule(
         &self,
         options: &SolveOptions,
-        start: Option<StartRef>,
-        scope: BoundScope,
+        start: Option<&Start>,
         max_relative_gap: f64,
         trace: &mut Trace<'_>,
     ) -> Result<Found, Error> {
-        options.validate()?;
-        let deadline = Deadline::after(trace.started, options.time_limit);
+        let deadline = trace.deadline;
         let mut reference = None;
         let mut adapted = None;
-        if let Some((controls, time)) = start {
+        if let Some(Start { controls, times }) = start {
+            let time = times.as_ref().map(|(_, steps)| steps);
             // Keep the second half of the time for commitment and dispatch.
             let half = Deadline::after(trace.started, options.time_limit * INITIALIZATION_SHARE);
             if let Some(mut projected) = controls.adapt(self) {
@@ -131,9 +125,10 @@ impl PreparedProblem<'_> {
                 trace.found(SearchStep::WarmStart, schedule, Trial::of(self, schedule));
             }
         }
-        let mut best = (reference.take_if(|s| s.is_verified())).and_then(VerifiedSchedule::new);
+        let verified = reference.take_if(|s| s.is_verified());
+        let mut best = verified.and_then(|s| VerifiedSchedule::new(s).ok());
         let search = match &best {
-            Some(plan) => Search::Improve(plan, scope),
+            Some(plan) => Search::Improve(plan, options.scope),
             None => {
                 let seed = match (&reference, &adapted) {
                     (Some(plan), _) => Candidate::from_schedule(self, plan).ok(),
@@ -151,7 +146,7 @@ impl PreparedProblem<'_> {
             best = Some(plan);
         }
         let relaxation = match relaxation {
-            Err(error) if !error.failed_attempt() => return Err(error),
+            Err(error) if best.is_none() && !error.failed_attempt() => return Err(error),
             attempted => attempted,
         };
         let schedule = if best.is_none()
@@ -166,7 +161,12 @@ impl PreparedProblem<'_> {
             self.conclude(SearchStep::Dispatch, result, trace)?
         } else if let Some(plan) = best.as_deref().or(reference.as_ref()) {
             // The search values plans only as accurately as it needs to compare them.
-            match (self.refine_final(plan, options, trace, deadline)?, best) {
+            let refined = match self.refine_final(plan, options, trace, deadline) {
+                // The log tells of it.
+                Err(_) if best.is_some() => None,
+                refined => refined?,
+            };
+            match (refined, best) {
                 (Some(refined), Some(best)) if refined.objective < best.objective => Some(best),
                 (refined, best) => refined.or(best),
             }
@@ -190,7 +190,7 @@ impl PreparedProblem<'_> {
         match result {
             Ok(schedule) => {
                 trace.found(step, &schedule, Trial::of(self, &schedule));
-                Ok(VerifiedSchedule::new(schedule))
+                Ok(VerifiedSchedule::new(schedule).ok())
             }
             Err(error) => {
                 trace.record(step, Err(error.to_string()));
@@ -247,7 +247,7 @@ impl PreparedProblem<'_> {
                 let trial = Trial::of(self, plan);
                 let (trace, best) = &mut *shared.lock().unwrap();
                 trace.found(SearchStep::Dispatch, plan, trial);
-                if let Some(plan) = VerifiedSchedule::new(plan.clone()) {
+                if let Ok(plan) = VerifiedSchedule::new(plan.clone()) {
                     value = Some(value.map_or(plan.objective, |v| v.max(plan.objective)));
                     if best.as_ref().is_none_or(|s| plan.objective >= s.objective) {
                         *best = Some(plan);
@@ -267,6 +267,8 @@ impl PreparedProblem<'_> {
                 }
             };
             match result {
+                // `consider` has seen each verified plan.
+                Ok(plan) if plan.is_verified() => {}
                 Ok(plan) => consider(&plan),
                 Err(error) => {
                     let (trace, _) = &mut *shared.lock().unwrap();
@@ -316,13 +318,12 @@ impl PreparedProblem<'_> {
         trace: &mut Trace<'_>,
         deadline: Deadline,
     ) -> Result<Option<VerifiedSchedule>, Error> {
-        let remaining = options.time_limit - trace.started.elapsed().as_secs_f64();
-        if remaining <= 0.01 {
+        let mut budget = options.clone();
+        budget.time_limit = deadline.remaining();
+        if budget.time_limit <= 0.01 {
             return Ok(None);
         }
         let start = StartingPoint::from_schedule(self, plan)?;
-        let mut budget = options.clone();
-        budget.time_limit = remaining;
         let refined = self.dispatch(start.controls.clone(), Some(&start), &budget, deadline);
         self.conclude(SearchStep::Refinement, refined, trace)
     }

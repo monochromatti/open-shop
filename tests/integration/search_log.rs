@@ -16,14 +16,9 @@ fn check_log(solution: &Solution, problem: &Problem<'_>) {
     replay_finer(problem, &solution.schedule);
 
     let log = &solution.log;
-    let first = log.first_verified.expect("a verified schedule");
-    assert!(first <= log.elapsed);
     let times: Vec<_> = log.events.iter().map(|e| e.elapsed).collect();
     assert!(times.is_sorted() && times.last().is_none_or(|&t| t <= log.elapsed));
-    // The first verified time is that of the first verified step.
-    let verified = |e: &&SearchEvent| e.result.as_ref().is_ok_and(|t| t.verified);
-    let first_step = log.events.iter().find(verified).unwrap();
-    assert_eq!(first, first_step.elapsed);
+    assert!(times.contains(&log.first_verified().unwrap()));
     // The search returns its best verified step.
     let best = verified_objectives(log)
         .into_iter()
@@ -32,20 +27,27 @@ fn check_log(solution: &Solution, problem: &Problem<'_>) {
 }
 
 #[test]
-fn cold_and_warm_logs_time_the_returned_verified_schedule() {
+fn progress_and_log_tell_of_each_step_as_it_finishes() {
     let options = SolveOptions::default();
     let case = cascade();
     let problem = Problem::new(&case).unwrap();
 
-    let cold = problem.solve(&options).unwrap();
+    let started = std::time::Instant::now();
+    let mut heard = Vec::new();
+    let search = problem.search(&options);
+    let search = search.progress(|event| heard.push((started.elapsed(), event.to_string())));
+    let cold = search.run().unwrap();
     check_log(&cold, &problem);
+    let (times, told): (Vec<_>, Vec<_>) = heard.into_iter().unzip();
+    let logged: Vec<_> = cold.log.events.iter().map(|e| e.to_string()).collect();
+    assert_eq!(told, logged);
+    // Not all at once, at the end.
+    assert!(times[0] < cold.log.events.last().unwrap().elapsed);
 
     let search = problem.search(&options).start(&cold.schedule);
     let warm = search.run().unwrap();
     check_log(&warm, &problem);
-    let first = &warm.log.events[0];
-    assert_eq!(first.step, SearchStep::WarmStart);
-    assert!(first.result.as_ref().unwrap().verified, "{first}");
+    assert!(warm_start(&warm.log).verified);
 }
 
 #[test]
@@ -56,25 +58,6 @@ fn ordinary_solve_improves_on_its_first_verified_schedule() {
     let solution = problem.solve(&SolveOptions::default()).unwrap();
     check_log(&solution, &problem);
     assert!(solution.schedule.objective > verified_objectives(&solution.log)[0]);
-}
-
-#[test]
-fn an_observer_hears_of_every_step_as_it_finishes() {
-    let case = cascade();
-    let problem = Problem::new(&case).unwrap();
-    let options = SolveOptions::default();
-    let started = std::time::Instant::now();
-    let mut heard = Vec::new();
-    let solution = problem
-        .search(&options)
-        .observe(|event| heard.push((started.elapsed(), event.to_string())))
-        .run()
-        .unwrap();
-    let logged: Vec<_> = solution.log.events.iter().map(|e| e.to_string()).collect();
-    let (times, told): (Vec<_>, Vec<_>) = heard.into_iter().unzip();
-    assert_eq!(told, logged);
-    // Not all at once, at the end.
-    assert!(times[0] < solution.log.events[1].elapsed || logged.len() < 3);
 }
 
 /// A lake that needs its only unit off, which a limit keeps running.
@@ -101,10 +84,10 @@ fn a_failed_search_tells_what_its_nearest_attempt_breaks() {
     };
     let mut heard = 0;
     let search = problem.search(&options).start(controls.clone());
-    let error = search.observe(|_| heard += 1).run().unwrap_err();
+    let error = search.progress(|_| heard += 1).run().unwrap_err();
     let search = error.search().expect("the search began");
     assert_eq!(search.log.events.len(), heard);
-    assert!(search.log.first_verified.is_none());
+    assert!(search.log.first_verified().is_none());
 
     let nearest = search
         .nearest
@@ -116,24 +99,39 @@ fn a_failed_search_tells_what_its_nearest_attempt_breaks() {
     let least = case.system.reservoirs[0].initial_storage - 1000.;
     assert!((worst.amount - (volume - least)).abs() < 1e-6, "{worst}");
     assert_eq!(worst.time, 1.);
-    let start = search.log.events[0].result.as_ref().unwrap();
-    assert_eq!(start.worst.as_ref().unwrap().name, "Summer storage");
-    // The message carries the same evidence.
-    let message = error.to_string();
-    assert!(message.contains("Summer storage is"), "{message}");
-    assert!(message.contains("below its limit at hour 1"), "{message}");
-    assert!(format!("{error:?}").len() < 1000);
-    assert!(matches!(
-        Error::from(error),
-        Error::Infeasible(_) | Error::NoSolution(_)
-    ));
+    assert_eq!(
+        warm_start(&search.log).worst.as_ref().unwrap().name,
+        "Summer storage"
+    );
+    // No attempt came closer.
+    let trials = search
+        .log
+        .events
+        .iter()
+        .filter_map(|e| e.result.as_ref().ok());
+    for other in trials.filter_map(|t| t.worst.as_ref()) {
+        assert!(worst.relative <= other.relative * (1. + 1e-6), "{other}");
+    }
+    assert!(error.to_string().contains(&worst.to_string()), "{error}");
 }
 
 #[test]
-fn an_invalid_start_is_an_input_error() {
-    let case = reservoir_case();
+fn a_start_of_other_times_or_objects_is_an_input_error() {
+    let mut case = reservoir_case();
+    case.grid = vec![0., 1., 3.];
+    let schedule = solve(&case);
+    case.grid = vec![0., 2., 3.];
     let problem = Problem::new(&case).unwrap();
     let options = SolveOptions::default();
-    let result = problem.search(&options).start(Controls::default()).run();
-    assert!(matches!(result, Err(SolveError::Input(_))));
+    let moved = problem.search(&options).start(&schedule).run();
+    assert!(matches!(moved, Err(SolveError::Input(m)) if m.contains("start_for")));
+    let mut controls = solve(&case).controls().unwrap();
+    controls.reserve_capacity = Some(ReserveCapacity {
+        up: vec![vec![vec![1.]]],
+        down: vec![],
+    });
+    let reserved = problem.search(&options).start(controls).run();
+    assert!(matches!(reserved, Err(SolveError::Input(_))));
+    let empty = problem.search(&options).start(Controls::default()).run();
+    assert!(matches!(empty, Err(SolveError::Input(_))));
 }

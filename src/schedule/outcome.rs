@@ -13,8 +13,8 @@ use std::{fmt, time::Duration};
 pub struct Solution {
     pub schedule: VerifiedSchedule,
     /// Comparison with an upper bound on the income of every schedule on the
-    /// time steps of the case, when a finite bound was found in time.
-    pub bound: Option<ObjectiveBound>,
+    /// time steps of the case, or why there is none.
+    pub bound: Result<ObjectiveBound, String>,
     pub log: SearchLog,
 }
 
@@ -23,11 +23,16 @@ pub struct Solution {
 pub struct SearchLog {
     /// Steps in the order they finished.
     pub events: Vec<SearchEvent>,
-    /// When a schedule first passed reconstruction and finer replay.
-    pub first_verified: Option<Duration>,
     pub elapsed: Duration,
-    /// Why there is no upper bound, if there is none.
-    pub bound_failure: Option<String>,
+}
+
+impl SearchLog {
+    /// When a schedule was first verified.
+    pub fn first_verified(&self) -> Option<Duration> {
+        let mut events = self.events.iter();
+        let verified = |e: &&SearchEvent| e.result.as_ref().is_ok_and(|trial| trial.verified);
+        events.find(verified).map(|event| event.elapsed)
+    }
 }
 
 /// One finished step of a search.
@@ -67,10 +72,14 @@ impl fmt::Display for SearchEvent {
                 ..
             }) => write!(f, "{objective:.2}, verified"),
             Ok(Trial {
-                objective, worst, ..
+                objective,
+                replayed,
+                worst,
+                ..
             }) => match worst {
                 Some(worst) => write!(f, "{objective:.2}, not verified: {worst}"),
-                None => write!(f, "{objective:.2}, not verified on finer time steps"),
+                None if *replayed => write!(f, "{objective:.2}, not verified on finer time steps"),
+                None => write!(f, "{objective:.2}, not checked on finer time steps"),
             },
         }
     }
@@ -81,11 +90,12 @@ impl fmt::Display for SearchEvent {
 pub struct Trial {
     /// See [`Schedule::is_verified`].
     pub verified: bool,
+    /// Whether finer time steps were tried, which takes time to be left.
+    pub replayed: bool,
     pub objective: f64,
     pub iterations: usize,
     pub solver_status: Option<SolverStatus>,
-    /// The worst that the schedule breaks on its own time steps. `None` for an
-    /// unverified schedule that fails only on finer ones.
+    /// The worst that the schedule breaks on its own time steps.
     pub worst: Option<Violation>,
 }
 
@@ -97,6 +107,7 @@ impl Trial {
             .and_then(|found| found.into_iter().next());
         Self {
             verified: schedule.is_verified(),
+            replayed: schedule.replay.is_some(),
             objective: schedule.objective,
             iterations: schedule.iterations,
             solver_status: schedule.solver_status,
@@ -105,14 +116,59 @@ impl Trial {
     }
 }
 
-/// A schedule that did not pass verification, and what it breaks.
-#[derive(Clone, Debug)]
-pub struct Attempt {
+/// A schedule that is not verified, and what it breaks.
+#[derive(Clone)]
+pub struct UnverifiedSchedule {
     pub schedule: Schedule,
     /// The worst first, on finer time steps if the schedule keeps every limit
     /// on its own. Empty if finer steps only change it by more than the
-    /// accuracy.
+    /// accuracy, or there was no time to try them.
     pub violations: Vec<Violation>,
+}
+
+impl fmt::Display for UnverifiedSchedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(worst) = self.violations.first() else {
+            let finer = match self.schedule.replay {
+                Some(_) => "change the schedule too much",
+                None => "were not checked",
+            };
+            return write!(f, "every limit is kept, but finer time steps {finer}");
+        };
+        write!(f, "{worst}")?;
+        let first = (self.violations.iter()).min_by(|a, b| a.since.total_cmp(&b.since));
+        match first {
+            Some(first) if first.since < worst.since => {
+                let time = hour(first.since);
+                write!(f, ", after {} is broken at hour {time}", first.name)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The message and the other violations, rather than every trajectory.
+impl fmt::Debug for UnverifiedSchedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")?;
+        self.write_others(f)
+    }
+}
+
+impl std::error::Error for UnverifiedSchedule {}
+
+impl UnverifiedSchedule {
+    fn write_others(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const SHOWN: usize = 10;
+        let others = self.violations.get(1..).unwrap_or_default();
+        for violation in others.iter().take(SHOWN) {
+            write!(f, "\n  {violation}")?;
+        }
+        match others.len().saturating_sub(SHOWN) {
+            0 => Ok(()),
+            more => write!(f, "\n  and {more} more"),
+        }
+    }
 }
 
 /// What a search without a schedule leaves behind.
@@ -120,7 +176,7 @@ pub struct Attempt {
 pub struct FailedSearch {
     /// The attempt that broke its limits the least. What it breaks is a clue to
     /// what stands in the way, not a proof.
-    pub nearest: Option<Attempt>,
+    pub nearest: Option<UnverifiedSchedule>,
     /// Upper bound on the income of every schedule on the time steps of the
     /// case, when a finite bound was found in time.
     pub upper_bound: Option<f64>,
@@ -129,7 +185,7 @@ pub struct FailedSearch {
     pub log: SearchLog,
 }
 
-/// Why a search has no schedule, by what the caller can do about it.
+/// Why a search returned no schedule. Each kind calls for a different response.
 ///
 /// `Debug`, which `unwrap` and a failing `main` print, gives the message and
 /// what else the nearest attempt breaks.
@@ -208,74 +264,39 @@ impl fmt::Display for SolveError {
 
 impl fmt::Debug for SolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const SHOWN: usize = 10;
         write!(f, "{self}")?;
-        let nearest = self.search().and_then(|s| s.nearest.as_ref());
-        let others = nearest.map_or(&[][..], |a| a.violations.get(1..).unwrap_or_default());
-        for violation in others.iter().take(SHOWN) {
-            write!(f, "\n  {violation}")?;
-        }
-        match others.len().saturating_sub(SHOWN) {
-            0 => Ok(()),
-            more => write!(f, "\n  and {more} more"),
+        match self.search().and_then(|s| s.nearest.as_ref()) {
+            Some(nearest) => nearest.write_others(f),
+            None => Ok(()),
         }
     }
 }
 
-impl std::error::Error for SolveError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Failed { cause, .. } => Some(cause),
-            _ => None,
-        }
-    }
-}
+/// `Display` includes the cause of `Failed`, so that `source` has none to add.
+impl std::error::Error for SolveError {}
 
 impl FailedSearch {
     fn write_nearest(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(nearest) = &self.nearest else {
-            let failures = self.log.events.iter().rev();
-            return match failures.filter_map(|e| e.result.as_ref().err()).next() {
-                Some(message) => write!(f, "; the last attempt failed: {message}"),
-                None => Ok(()),
-            };
-        };
-        match nearest.violations.first() {
-            Some(worst) => {
-                write!(f, "; in the nearest attempt, {worst}")?;
-                let first = (nearest.violations.iter()).min_by(|a, b| a.since.total_cmp(&b.since));
-                match first {
-                    Some(first) if first.since < worst.since => {
-                        let time = hour(first.since);
-                        write!(f, ", after {} is broken at hour {time}", first.name)
-                    }
-                    _ => Ok(()),
-                }
-            }
-            None => write!(
-                f,
-                "; the nearest attempt keeps its limits, but changes on finer time steps"
-            ),
+        if let Some(nearest) = &self.nearest {
+            return write!(f, "; in the nearest attempt, {nearest}");
+        }
+        let failures = self.log.events.iter().rev();
+        match failures.filter_map(|e| e.result.as_ref().err()).next() {
+            Some(message) => write!(f, "; the last attempt failed: {message}"),
+            None => Ok(()),
         }
     }
 }
 
-/// A case that could not be prepared was not searched either.
+/// Of a call that is no search, and leaves nothing behind.
 impl From<Error> for SolveError {
     fn from(error: Error) -> Self {
-        Self::new(error, FailedSearch::default())
-    }
-}
-
-/// Keeps the kind of failure and its message, but not the log or the attempt.
-impl From<SolveError> for Error {
-    fn from(error: SolveError) -> Self {
-        let message = error.to_string();
         match error {
-            SolveError::Input(message) => Self::Input(message),
-            SolveError::Infeasible { reason, .. } => Self::Infeasible(reason),
-            SolveError::NoSolution(_) => Self::NoSolution(message),
-            SolveError::Failed { cause, .. } => cause,
+            Error::Input(message) => Self::Input(message),
+            cause => Self::Failed {
+                cause,
+                search: Box::default(),
+            },
         }
     }
 }

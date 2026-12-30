@@ -122,6 +122,9 @@ impl Term {
 struct Observation {
     limit: usize,
     window: [f64; 2],
+    /// Hour of a breach: the start of an operating interval, but the end of a
+    /// longer window, because only then is the window known to break the limit.
+    reported: f64,
     /// Hours over which a rate accumulates the change `sum`, otherwise 1.
     hours: f64,
     sum: Sum,
@@ -845,6 +848,10 @@ impl LimitEquations {
             self.observations.push(Observation {
                 limit: index,
                 window: assessed.window,
+                reported: match limit.input.observed() {
+                    Window::Intervals => a,
+                    _ => b,
+                },
                 hours,
                 sum,
                 sides,
@@ -1075,7 +1082,8 @@ impl LimitEquations {
                     f64::INFINITY
                 };
                 let subject = Subject::Flow(Part::River(river.river));
-                excess = excess.max(seen.note(subject, time, q - river.minimum, relative));
+                excess =
+                    excess.max(seen.found(subject, time, Some(q), q - river.minimum, relative));
             }
         }
         (outcomes, excess)
@@ -1101,7 +1109,7 @@ impl LimitEquations {
         for (o, &value) in self.observations.iter().zip(measured) {
             let distances = o.distances(value, o.applies(commitment, plants));
             let outcome = &mut outcomes[o.limit];
-            let (subject, time) = (Subject::Limit(o.limit), o.window[0]);
+            let (subject, time) = (Subject::Limit(o.limit), o.reported);
             for ((side, distance), sign) in o.sides.iter().zip(distances).zip([-1., 1.]) {
                 let Some(side) = side else { continue };
                 outcome.cost += side.cost * distance;

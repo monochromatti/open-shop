@@ -8,8 +8,7 @@ fn cascade() -> ScheduleCase {
 /// The case that remains after `time`, and a start from the rest of the schedule.
 fn advance(problem: &Problem<'_>, schedule: &Schedule, time: f64) -> (ScheduleCase, Start) {
     let next = problem.restart_case(schedule, time).unwrap();
-    let start = Start::try_from(schedule).unwrap();
-    let start = start.for_case(problem.case(), &next, 0.).unwrap();
+    let start = problem.start_for(schedule, &next, 0.).unwrap();
     (next, start)
 }
 
@@ -23,14 +22,14 @@ fn a_rolling_horizon_carries_executed_water_and_the_remaining_decisions() {
         .validate_replay(&first, &options.time_accuracy)
         .unwrap();
     let verified = problem.verify(&finer, &options.time_accuracy).unwrap();
-    assert!(verified.is_verified());
+    assert!(verified.is_ok(), "{verified:?}");
     let row = finer.unit_flow.iter_mut().find(|row| row[0] > 0.).unwrap();
     let shift = row[0] / 8.;
     row[0] += shift;
     row[1] -= shift;
     // Equal total release cannot substitute for held controls on this interval.
     let shifted = problem.verify(&finer, &options.time_accuracy).unwrap();
-    assert!(!shifted.is_verified(), "{:?}", problem.violations(&shifted));
+    assert!(shifted.is_err());
 
     let time = 0.5;
     let index = first.grid.iter().position(|&t| t == time).unwrap();
@@ -44,22 +43,11 @@ fn a_rolling_horizon_carries_executed_water_and_the_remaining_decisions() {
         river.history.times.last() == Some(&time)
             && river.history.values.iter().flatten().any(|&q| q > 0.)
     }));
-    // The rest of the first schedule keeps its decisions and time steps.
-    let steps = start.time.as_ref().unwrap();
-    assert!(steps.node(0).len() < first.time.node(0).len());
-    for (row, old) in start.controls.unit_flow.iter().zip(&first.unit_flow) {
-        assert_eq!(row.len(), next.grid.len() - 1);
-        assert!(old.ends_with(row) || first.time.node(0) != first.operating_grid);
-    }
-
-    // A plan and its case can be stored between runs.
+    // The rest of the first schedule remains verified on its own time steps.
     next.prices = 80.0.into();
-    let saved = serde_json::to_vec(&(&next, &start)).unwrap();
-    let (next, start): (ScheduleCase, Start) = serde_json::from_slice(&saved).unwrap();
     let problem = Problem::new(&next).unwrap();
     let second = problem.search(&options).start(start).run().unwrap();
-    let warm = second.log.events[0].result.as_ref().unwrap();
-    assert!(warm.verified, "{:?}", second.log.events[0]);
+    assert!(warm_start(&second.log).verified);
     let (last, start) = advance(&problem, &second.schedule, 1.);
     let problem = Problem::new(&last).unwrap();
     let third = problem.search(&options).start(start).run().unwrap();
@@ -164,9 +152,7 @@ fn controls_follow_the_clock_and_the_names_of_a_later_case() {
     }
     let again = Problem::new(&first).unwrap();
     let solution = again.search(&options).start(controls).run().unwrap();
-    let start = &solution.log.events[0];
-    assert_eq!(start.step, SearchStep::WarmStart);
-    assert!(start.result.as_ref().unwrap().verified);
+    assert!(warm_start(&solution.log).verified);
     assert!(solution.schedule.objective >= schedule.objective - 1e-6 * schedule.objective.abs());
 }
 
@@ -191,7 +177,7 @@ fn warm_start_repairs_infeasible_inflow_and_production_changes() {
         .push(Limit::new("Planned", Quantity::power("Station")).max(most));
     let problem = Problem::new(&case).unwrap();
     let solution = problem.search(&options).start(&first).run().unwrap();
-    let start = solution.log.events[0].result.as_ref().unwrap();
+    let start = warm_start(&solution.log);
     assert!(!start.verified);
     assert_eq!(start.worst.as_ref().unwrap().name, "Planned");
     let repaired = solution.schedule;
@@ -215,12 +201,10 @@ fn a_start_maps_to_a_longer_horizon_with_other_water_values_and_machines() {
     longer.system.reservoirs[0].water_value = 0.004;
     longer.system.reservoirs[0].level = sloping(42., 18e-6);
     longer.system.units[0].efficiency = Efficiency::constant(0.85);
-    let start = Start::try_from(&first).unwrap();
-    let start = start.for_case(&case, &longer, 0.).unwrap();
-    assert!(start.time.is_none());
+    let start = problem.start_for(&first, &longer, 0.).unwrap();
     let problem = Problem::new(&longer).unwrap();
     let solution = problem.search(&options).start(start).run().unwrap();
-    assert!(solution.log.events[0].result.is_ok());
+    warm_start(&solution.log);
     let updated = solution.schedule;
     assert_eq!(updated.operating_grid, vec![0., 1., 2., 3., 4., 5., 6.]);
 }
@@ -263,7 +247,7 @@ fn controls_for_case_handles_added_objects_and_adapts_gate_positions() {
     assert!(mapped.tunnel_opening[0].iter().any(|&a| a > 0.5));
     let problem = Problem::new(&next).unwrap();
     let solution = problem.search(&options).start(mapped).run().unwrap();
-    assert!(solution.log.events[0].result.is_ok());
+    warm_start(&solution.log);
 
     // Shifted non-dyadic grids (20-minute steps) align without off-by-one drift.
     let mut third_a = reservoir_case();

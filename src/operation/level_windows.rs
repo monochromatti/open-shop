@@ -21,8 +21,8 @@ pub(crate) struct StoragePoint {
 pub(crate) struct LevelBand {
     /// Index of the limit in the case.
     pub limit: usize,
-    /// Beginning of the period, hours.
-    pub start: f64,
+    /// End of the period within the horizon, hours.
+    pub end: f64,
     pub reservoir: usize,
     pub max_change: f64,
     pub floor: Bounds,
@@ -135,7 +135,7 @@ impl LevelEquations {
                     }
                     bands.push(LevelBand {
                         limit: index,
-                        start: w[0],
+                        end: w[1].min(end),
                         reservoir: i,
                         max_change,
                         cells: mesh.grid.partition_point(|&t| t < start.max(w[0]))
@@ -178,12 +178,7 @@ impl LevelEquations {
                     high = high.max(level);
                 }
                 let excess = (high - low - band.max_change).max(0.);
-                seen.note(
-                    Subject::Limit(band.limit),
-                    band.start,
-                    excess,
-                    excess / HEAD,
-                )
+                seen.note(Subject::Limit(band.limit), band.end, excess, excess / HEAD)
             })
             .fold(0., f64::max)
     }
@@ -228,7 +223,7 @@ impl LevelEquations {
             }
             let excess = (high.1 - low.1 - band.max_change).max(0.);
             let subject = Subject::Limit(band.limit);
-            let excess = seen.note(subject, band.start, excess, excess / HEAD);
+            let excess = seen.note(subject, band.end, excess, excess / HEAD);
             if excess > PHYSICAL {
                 events.extend(
                     [low.0, high.0]

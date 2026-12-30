@@ -867,7 +867,7 @@ fn the_bound_of_a_gated_passage_closes_to_a_hundredth_of_a_percent() {
 /// A bound below the income of a feasible plan is an error here.
 fn bound_without_a_plan(c: &ScheduleCase) -> f64 {
     let bound = match Problem::new(c).unwrap().solve(&with_gap(1e-2)) {
-        Ok(solution) => solution.bound.map(|b| b.upper_bound),
+        Ok(solution) => solution.bound.ok().map(|b| b.upper_bound),
         Err(error) => error.search().and_then(|s| s.upper_bound),
     };
     bound.expect("a finite bound")

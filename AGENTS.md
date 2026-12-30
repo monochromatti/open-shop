@@ -19,9 +19,8 @@ guide and design in [docs/python-api.md](docs/python-api.md). Read
 - Separate model preparation, numerical evaluation, solver coordination and
   file I/O. Core routines receive the immutable prepared model. A solve has no
   memory: the caller passes the start and keeps the schedule. Prepare topology
-  and sparse derivatives once;
-  reuse contiguous numerical buffers in repeated evaluations. Keep unsafe code
-  at documented native-library boundaries.
+  and sparse derivatives once; reuse contiguous numerical buffers in repeated
+  evaluations. Keep unsafe code at documented native-library boundaries.
 - Document units, array axes and control versus hydraulic time partitions.
   Derive transport intervals from hydraulic steps and arrival events.
   Validation must not silently relax physical restrictions.

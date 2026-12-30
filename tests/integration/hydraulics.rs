@@ -994,18 +994,22 @@ fn a_limit_broken_on_only_one_of_the_time_partitions_leaves_a_schedule_unverifie
     raised.limits.push(drained.clone().min(between));
     let problem = Problem::new(&raised).unwrap();
     // Only the steps of the schedule miss this limit, which it has not met before.
-    let schedule = problem.verify(&unlimited, &accuracy).unwrap();
-    assert!(schedule.replay.as_ref().unwrap().passed());
-    assert!(!schedule.is_verified());
+    let schedule = problem.verify(&unlimited, &accuracy).unwrap().unwrap_err();
+    assert!(schedule.schedule.replay.unwrap().passed());
+    assert_eq!(schedule.violations[0].name, "Drained");
     case.limits.push(drained.max(between));
     let problem = Problem::new(&case).unwrap();
     let schedule = problem.reconstruct(&controls).unwrap();
-    let schedule = problem.verify(&schedule, &accuracy).unwrap();
+    let broken = problem.verify(&schedule, &accuracy).unwrap().unwrap_err();
+    let UnverifiedSchedule {
+        schedule,
+        violations,
+    } = broken;
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     let replay = schedule.replay.as_ref().unwrap();
     assert!(replay.time_error.converged(), "{replay:?}");
     assert!(!replay.validation.feasible);
-    assert!(!schedule.is_verified());
+    assert_eq!(violations[0].name, "Drained");
 }
 
 #[test]

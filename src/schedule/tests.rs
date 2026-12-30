@@ -801,7 +801,6 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
 #[test]
 fn a_verified_schedule_is_a_solution_whatever_became_of_the_bound() {
     use super::solve::{Found, Trace};
-    use std::time::Instant;
     let case = reservoir_case();
     let problem = Problem::new(&case).unwrap();
     let options = SolveOptions::default();
@@ -811,15 +810,16 @@ fn a_verified_schedule_is_a_solution_whatever_became_of_the_bound() {
             schedule: schedule.cloned(),
             relaxation: Err(error),
         };
-        let trace = Trace::new(Instant::now(), None);
-        problem.problem.conclude_search(Ok(found), &options, trace)
+        let trace = Trace::new(options.time_limit, None);
+        problem
+            .problem
+            .conclude_search(Ok(found), options.scope, trace)
     };
     for error in [Error::TimeLimit, Error::Solver("failed".into())] {
         let reason = error.to_string();
         let solution = conclude(Some(&schedule), error).unwrap();
         assert_eq!(solution.schedule.objective, schedule.objective);
-        assert!(solution.bound.is_none());
-        assert_eq!(solution.log.bound_failure, Some(reason));
+        assert_eq!(solution.bound.unwrap_err(), reason);
     }
     // Without a schedule, the relaxation tells what the search has shown.
     assert!(matches!(

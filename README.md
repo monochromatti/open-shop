@@ -28,9 +28,9 @@ println!("{}", solution.schedule.objective);
 
 A returned schedule has already passed independent reconstruction and finer
 replay. A search that finds none returns an error that tells what its nearest
-attempt breaks. An earlier schedule can start the search for the next forecast
-or the rest of the horizon. See the [Rust user guide](docs/guide.md)
-and [Describing a watercourse](docs/watercourse.md).
+attempt breaks. To plan again for a new forecast or the rest of the horizon,
+start the next search from the earlier schedule. See the
+[Rust user guide](docs/guide.md) and [Describing a watercourse](docs/watercourse.md).
 
 A typed Python API is in `python/`. See its [guide and design](docs/python-api.md).
 

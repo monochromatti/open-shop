@@ -572,8 +572,7 @@ mod tests {
         let bytes = serde_json::to_vec(&resolved).unwrap();
         let restored: crate::Schedule = serde_json::from_slice(&bytes).unwrap();
         let accuracy = crate::TimeAccuracy::default();
-        let saved = p.verify(&restored, &accuracy).unwrap();
-        assert!(saved.is_verified());
+        let saved = p.verify(&restored, &accuracy).unwrap().unwrap();
         for r in 0..c.system.reservoirs.len() {
             let expected = resolved.time.node(r);
             let actual = saved.time.node(r);

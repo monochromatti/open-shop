@@ -249,11 +249,7 @@ fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
             .measure(Measure::Rate)
             .min(0.),
     );
-    let result = Problem::new(&c).unwrap().solve(&SolveOptions::default());
-    assert!(matches!(
-        result,
-        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
-    ));
+    assert!(unsolved(&c));
 }
 /// The level falls while the unit runs, so one discharge cannot give the same
 /// power throughout the interval.
@@ -264,11 +260,7 @@ fn power_held_at_every_moment_is_not_replaced_by_its_mean() {
     set_limits(&mut c, vec![power()]);
     assert!((solve(&c).unit_power[0][0] - 10.).abs() < 1e-6);
     set_limits(&mut c, vec![power().always()]);
-    let held = Problem::new(&c).unwrap().solve(&SolveOptions::default());
-    assert!(matches!(
-        held,
-        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
-    ));
+    assert!(unsolved(&c));
 }
 #[test]
 fn a_value_prescribed_while_running_does_not_start_the_unit() {

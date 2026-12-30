@@ -9,27 +9,30 @@
 //!   Summer level     a limit of the case with this name, in its own unit
 //! ```
 
-use super::{trajectory::OperatingValues, validation::validate};
+use super::{UnverifiedSchedule, trajectory::OperatingValues, validation::validate};
 use crate::{
-    Bounds, Error, Measure, PreparedProblem, Schedule, TimeAccuracy,
+    Bounds, Controls, Error, Measure, PreparedProblem, Schedule, TimeAccuracy,
     deadline::Deadline,
     model::Node,
     numerics::accuracy::PHYSICAL,
     operation::{
         breaches::{Breach, Breaches, Subject},
         limit_equations::LimitValues,
-        limits::{FlowOrPower, Machine, Measured, Part, Place, ResolvedLimit, Stored, intersect},
+        limits::{Machine, Measured, Part, ResolvedLimit, State, Stored, intersect},
     },
 };
 use serde::Serialize;
 use std::fmt;
+
+/// Relative rounding of a distance, also from a level to a volume and back.
+const ROUNDING: f64 = 1e-3;
 
 /// Something that lies outside its range or limit, where it does so the most.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Violation {
     /// Name of the limit, or of an object and its quantity: `Lake.storage`.
     pub name: String,
-    /// Hours.
+    /// Hour at which it is farthest outside.
     pub time: f64,
     /// Hour at which it is first broken. What breaks first can be the cause of
     /// the others: an empty reservoir also spoils the head and the power.
@@ -81,6 +84,13 @@ impl PreparedProblem<'_> {
         self.violations_on_steps(&finer)
     }
 
+    pub(super) fn unverified(&self, schedule: Schedule) -> UnverifiedSchedule {
+        UnverifiedSchedule {
+            violations: self.violations(&schedule).unwrap_or_default(),
+            schedule,
+        }
+    }
+
     pub(super) fn violations_on_steps(&self, schedule: &Schedule) -> Result<Vec<Violation>, Error> {
         if schedule.time == self.time {
             return self.name_breaches(schedule);
@@ -110,15 +120,7 @@ impl PreparedProblem<'_> {
         self.moment_excess(schedule, Deadline::default(), &mut seen)?;
 
         let mut violations: Vec<Violation> = Vec::new();
-        let breaches = seen.into_vec();
-        // A check of the span between two moments may not state the value, but
-        // the checks of the moments do.
-        let stated = |b: &Breach| {
-            b.value.is_some()
-                || !(breaches.iter()).any(|o| o.subject == b.subject && o.value.is_some())
-        };
-        let stated = breaches.iter().filter(|b| stated(b));
-        for named in stated.flat_map(|b| self.name_breach(b)) {
+        for named in (seen.into_vec().iter()).flat_map(|b| self.name_breach(b, &controls)) {
             let Some(known) = violations.iter_mut().find(|v| v.name == named.name) else {
                 violations.push(named);
                 continue;
@@ -133,120 +135,83 @@ impl PreparedProblem<'_> {
         Ok(violations)
     }
 
-    /// The limits of the case that the breach concerns, and the object if its
-    /// own range is left too or no limit states the range.
-    fn name_breach(&self, breach: &Breach) -> Vec<Violation> {
-        let at_end = |t: &&f64| **t == breach.time.next_up();
-        let time = self.case().grid.iter().find(at_end).unwrap_or(&breach.time);
-        let time = *time;
-        // Another range of the quantity counts if it is no farther away than
-        // the one that the check found broken.
-        let nearer = breach.amount.abs() * (1. + 1e-6);
+    /// The limits of the case that state the broken range, and the object if its
+    /// own range is left too or if these do not account for the whole distance.
+    fn name_breach(&self, breach: &Breach, controls: &Controls) -> Vec<Violation> {
+        let (object, unit) = self.object_name(breach.subject);
+        // Each with the share of the breach that it accounts for.
         let mut found = Vec::new();
-        let violation = |name: String, amount: f64, unit, relative: f64| Violation {
-            name,
-            time,
-            since: time,
-            amount,
-            unit,
-            relative,
-        };
-        let share = |distance: f64| {
-            if distance == breach.amount {
-                breach.relative
-            } else {
-                breach.relative * (distance / breach.amount).abs()
+        if let Some(value) = breach.value {
+            for limit in self.data.operating.limits.iter() {
+                if let Some((amount, whole)) = self.beyond(limit, breach, value, controls) {
+                    found.push((limit.input.name.clone(), amount, limit.unit(), whole));
+                }
             }
-        };
-        for limit in self.data.operating.limits.iter() {
-            let name = || limit.input.name.clone();
-            match self.beyond(limit, breach) {
-                // In another unit, so that sizes do not compare.
-                Some((distance, unit))
-                    if matches!(breach.subject, Subject::Volume(_)) && unit == "m" =>
-                {
-                    found.push(violation(name(), distance, unit, breach.relative));
-                }
-                Some((distance, unit)) if distance.abs() <= nearer => {
-                    found.push(violation(name(), distance, unit, share(distance)));
-                }
-                _ => {}
+            if let Some(own) = self.own_range(breach.subject) {
+                found.push((object.clone(), own.distance(value), unit, breach.amount));
             }
         }
-        let own = breach.value.zip(self.own_range(breach.subject));
-        let own = own.map(|(value, range)| range.distance(value));
-        let (name, unit) = self.object_name(breach.subject);
-        match own.filter(|d| *d != 0. && d.abs() <= nearer) {
-            Some(distance) => found.push(violation(name, distance, unit, share(distance))),
-            None if found.is_empty() => {
-                found.push(violation(name, breach.amount, unit, breach.relative));
-            }
-            None => {}
+        let mut found: Vec<_> = (found.into_iter())
+            .map(|(name, amount, unit, whole)| {
+                let share = if amount == whole { 1. } else { amount / whole };
+                (name, amount, unit, share.abs())
+            })
+            // Another check finds what lies farther away.
+            .filter(|(.., share)| *share <= 1. + ROUNDING)
+            .collect();
+        if !found.iter().any(|(.., share)| *share >= 1. - ROUNDING) {
+            found.push((object, breach.amount, unit, 1.));
         }
-        found
+        let end_of_interval = |t: &&f64| **t == breach.time.next_up();
+        let time = self.case().grid.iter().find(end_of_interval);
+        let time = *time.unwrap_or(&breach.time);
+        (found.into_iter())
+            .map(|(name, amount, unit, share)| Violation {
+                name,
+                time,
+                since: time,
+                amount,
+                unit,
+                relative: breach.relative * share,
+            })
+            .filter(|v| v.relative > PHYSICAL)
+            .collect()
     }
 
-    /// How far the quantity of a breach lies outside a limit on the range of
-    /// the same object, and the unit. `None` if it does not.
-    fn beyond(&self, limit: &ResolvedLimit, breach: &Breach) -> Option<(f64, &'static str)> {
-        // Equations of their own impose the other limits, and name them.
-        let rate = matches!(breach.subject, Subject::FlowRate(_) | Subject::PowerRate(_));
-        if limit.place != Place::Narrowing || (limit.input.measure == Measure::Rate) != rate {
+    /// How far a value lies outside a limit on its range, in the unit of the
+    /// limit, and the whole breach in this unit.
+    fn beyond(
+        &self,
+        limit: &ResolvedLimit,
+        breach: &Breach,
+        value: f64,
+        controls: &Controls,
+    ) -> Option<(f64, f64)> {
+        // The check of the outputs names rates and prescribed means.
+        if limit.narrows() != Some(breach.subject)
+            || limit.input.measure != Measure::Value
+            || limit.prescribes_mean()
+        {
             return None;
         }
-        // At a moment between two intervals the limits on both sides apply.
-        let before = breach.time.next_down();
-        let range = || limit.bounds(breach.time);
-        let both = || intersect(range(), limit.bounds(before));
-        let (distance, unit) = match (breach.subject, &limit.measured) {
-            (Subject::Volume(r), Measured::Stored(Stored::Volume(i))) if r == *i => {
-                (both().distance(breach.value?), "m³")
+        if let Some(State::Running(machine)) = limit.when {
+            let t = self.layout.operating.cell_at(breach.time);
+            let units = machine.units(&self.data.topology.plants);
+            if !units.iter().any(|&g| controls.commitment[g][t]) {
+                return None;
             }
-            (Subject::Volume(r), Measured::Stored(Stored::Level(i))) if r == *i => {
-                let curve = &self.case().system.reservoirs[r].level;
-                (both().distance(curve.trial_level(breach.value?)), "m")
-            }
-            (Subject::Level(n), Measured::NodeHead(m)) if n == *m => {
-                (range().distance(breach.value?), "m")
-            }
-            (Subject::Opening(e), Measured::Opening(i)) if e == *i => {
-                (range().distance(breach.value?), "")
-            }
-            (Subject::Running(m), Measured::Running(of)) if m == *of => {
-                (range().distance(breach.value?), "")
-            }
-            (Subject::Flowing(r), Measured::Flowing(i)) if r == *i => {
-                (range().distance(breach.value?), "")
-            }
-            (Subject::Flow(part), Measured::FlowOrPower(FlowOrPower::Flow { through, .. }))
-                if through[..] == [part] =>
-            {
-                (range().distance(breach.value?), "m³/s")
-            }
-            (Subject::Power(machine), Measured::FlowOrPower(FlowOrPower::Power(of)))
-                if of[..] == [machine] =>
-            {
-                (range().distance(breach.value?), "MW")
-            }
-            (
-                Subject::FlowRate(machine),
-                Measured::FlowOrPower(FlowOrPower::Flow { through, .. }),
-            ) if through[..] == [Part::Machine(machine)] => {
-                (range().distance(breach.value?), "m³/s per hour")
-            }
-            (Subject::PowerRate(machine), Measured::FlowOrPower(FlowOrPower::Power(of)))
-                if of[..] == [machine] =>
-            {
-                (range().distance(breach.value?), "MW per hour")
-            }
-            _ => return None,
-        };
-        // A limit with a condition does not bind a stopped machine.
-        let idle = limit.when.is_some() && breach.value == Some(0.);
-        // A prescribed mean leaves the moments free.
-        let missed = (distance - breach.amount).abs() <= 1e-6 * breach.amount.abs();
-        let applies = !idle && (!limit.prescribes_mean() || missed);
-        (distance != 0. && applies).then_some((distance, unit))
+        }
+        let mut range = limit.bounds(breach.time);
+        if let Subject::Volume(_) = breach.subject {
+            // Between two intervals the limits on both sides apply.
+            range = intersect(range, limit.bounds(breach.time.next_down()));
+        }
+        if let Measured::Stored(Stored::Level(r)) = limit.measured {
+            let level = |volume| self.case().system.reservoirs[r].level.trial_level(volume);
+            let whole = level(value) - level(value - breach.amount);
+            return Some((range.distance(level(value)), whole));
+        }
+        Some((range.distance(value), breach.amount))
     }
 
     /// Range that the object itself states, whatever the limits.
@@ -288,8 +253,6 @@ impl PreparedProblem<'_> {
             Subject::Level(n) => (format!("{}.level", node(n)), "m"),
             Subject::Flow(p) => (format!("{}.flow", part(p)), "m³/s"),
             Subject::Power(m) => (format!("{}.power", machine(m)), "MW"),
-            Subject::FlowRate(m) => (format!("{}.flow.rate", machine(m)), "m³/s per hour"),
-            Subject::PowerRate(m) => (format!("{}.power.rate", machine(m)), "MW per hour"),
             Subject::NetHead(g) => (format!("{}.head", s.units[g].name), "m"),
             Subject::Efficiency(g) => (format!("{}.efficiency", s.units[g].name), ""),
             Subject::Opening(e) => (format!("{}.opening", tunnel(e)), ""),

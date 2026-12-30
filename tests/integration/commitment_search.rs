@@ -150,7 +150,7 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
             "{optimum} {bound:?}"
         );
         assert!(bound.relative_gap <= 1e-5);
-        assert!(report.log.first_verified.unwrap() <= report.log.elapsed);
+        assert!(report.log.first_verified().unwrap() <= report.log.elapsed);
     }
 }
 

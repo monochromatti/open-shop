@@ -61,9 +61,23 @@ pub fn solve(case: &ScheduleCase) -> VerifiedSchedule {
 }
 
 /// What the solver returns, if a verified schedule was found.
-pub fn try_solve(case: &ScheduleCase) -> Result<VerifiedSchedule, Error> {
+pub fn try_solve(case: &ScheduleCase) -> Result<VerifiedSchedule, SolveError> {
     let solution = Problem::new(case)?.solve(&SolveOptions::default())?;
     Ok(solution.schedule)
+}
+
+/// Whether the search ends without a schedule, proven to be impossible or not.
+pub fn unsolved(case: &ScheduleCase) -> bool {
+    matches!(
+        try_solve(case),
+        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
+    )
+}
+
+/// What became of the start of a search.
+pub fn warm_start(log: &SearchLog) -> &Trial {
+    assert_eq!(log.events[0].step, SearchStep::WarmStart);
+    log.events[0].result.as_ref().unwrap()
 }
 
 /// The physical response of the case to prescribed controls.

@@ -309,15 +309,17 @@ class Case[T: Time = datetime]:
                 replaces the warm-start schedule while keeping the continued
                 observations and history.
             progress: Called with each step of the search as it finishes, such as
-                `print`.
+                `print`. An exception that it raises ends the wait, and the solver
+                thread runs on until its time limit.
 
         Raises:
             InputError: The case or starting schedule is invalid (for example,
                 mismatched clock types or time zones, or no shared components).
             InfeasibleError: No schedule can keep every limit.
-            NoSolutionError: No verified schedule was found in time. Like the other
-                errors of a search, it has the `nearest` attempt and its violations.
-            GapNotReachedError: The schedule was not shown to be within the gap.
+            NoSolutionError: No verified schedule was found. Like the other errors
+                of a search, it has the `nearest` attempt and its violations.
+            GapNotReachedError: The schedule was not shown to be within the gap. It
+                is in the `schedule` of the error.
         """
         case, core = self._for_core()
         earlier = start if start is not None else self._earlier
@@ -346,20 +348,13 @@ class Case[T: Time = datetime]:
         schedule = Schedule[T](solution, core)
         if gap is not None:
             if schedule.bound is None:
-                raise GapNotReachedError(
-                    f"the gap is unknown, without an upper bound: {schedule._bound_failure}",
-                    None,
-                    None,
-                    schedule,
-                )
+                reason = schedule._bound_failure
+                message = f"the gap is unknown, without an upper bound: {reason}"
+                raise GapNotReachedError(message, schedule)
             found = schedule.bound.gap
             if math.isnan(found) or found > gap:
-                raise GapNotReachedError(
-                    f"objective gap {found} exceeds requested {gap}",
-                    found,
-                    schedule.bound.upper,
-                    schedule,
-                )
+                message = f"objective gap {found} exceeds requested {gap}"
+                raise GapNotReachedError(message, schedule)
         return schedule
 
     def simulate[D: Decision](self, decisions: Mapping[D, Values]) -> Schedule[T]:

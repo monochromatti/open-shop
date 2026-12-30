@@ -21,7 +21,7 @@ struct MarketAssessment {
 }
 
 impl ReserveData {
-    fn capacity<'a>(
+    pub(crate) fn capacity<'a>(
         &self,
         case: &crate::ScheduleCase,
         capacity: Option<&'a ReserveCapacity>,

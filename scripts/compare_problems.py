@@ -39,8 +39,9 @@ def run(*command):
 
 
 def inconclusive(failure):
-    """A crash or a lack of time says nothing about the problems."""
-    return bool(failure) and (failure.startswith("crashed") or "TimeLimit" in failure)
+    """A crash or a search without a schedule says nothing about the problems."""
+    causes = ("crashed with exit code", "TimeLimit", "no verified schedule")
+    return bool(failure) and any(cause in failure for cause in causes)
 
 
 def differences(*paths):

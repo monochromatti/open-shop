@@ -23,9 +23,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let problem = Problem::new(&case)?;
     let solution = problem
         .search(&options)
-        .observe(|event| eprintln!("{event}"))
+        .progress(|event| eprintln!("{event}"))
         .run()?;
-    let first = (solution.log.first_verified)
+    let first = (solution.log.first_verified())
         .map_or_else(|| "none".into(), |t| format!("{:.3}", t.as_secs_f64()));
     eprintln!(
         "solve first_verified={first} elapsed={:.3} objective={}",

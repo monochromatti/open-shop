@@ -119,13 +119,7 @@ fn a_priced_tunnel_floor_charges_the_shortfall_without_moving_water() {
         .unwrap();
     assert!((parts.limit_cost - 43.2).abs() < 1e-6);
     // A smaller allowance than the shortfall cannot be met with a shut gate.
-    let s = Problem::new(&closed_tunnel(3.))
-        .unwrap()
-        .solve(&SolveOptions::default());
-    assert!(matches!(
-        s,
-        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
-    ));
+    assert!(unsolved(&closed_tunnel(3.)));
 }
 
 #[test]

@@ -51,8 +51,8 @@ pub use river::wave::RiverWave;
 pub use schedule::refinement::{Replay, TimeAccuracy, TimeIntegrationError};
 pub use schedule::solution::{Controls, HeadGuess, Schedule, Validation, VerifiedSchedule};
 pub use schedule::{
-    Attempt, FailedSearch, Problem, SearchBuilder, SearchEvent, SearchLog, SearchStep, Solution,
-    SolveError, Start, Trial, Violation,
+    FailedSearch, Problem, SearchBuilder, SearchEvent, SearchLog, SearchStep, Solution, SolveError,
+    Start, Trial, UnverifiedSchedule, Violation,
 };
 
 use serde::{Deserialize, Serialize};

@@ -244,7 +244,8 @@ class Schedule[T: Time = datetime]:
         """What the schedule breaks, the worst first.
 
         Each has the name of a limit, or of a quantity such as `lake.storage` that leaves the
-        range of its component, and appears once, where it is farthest outside.
+        range of its component, and appears once, where it is farthest outside. None does not
+        mean `verified`: finer time steps can change the schedule by more than the accuracy.
         """
         if self.verified:
             return ()
@@ -252,16 +253,13 @@ class Schedule[T: Time = datetime]:
         found: list[Violation[T]] = []
         for name, hour, since, amount, unit, relative in self._solution.violations():
             if name in totals and name in self.limits:
-                amount *= _unit(totals[name], self._length(name, hour))
+                windows = next(o["windows"] for o in self._summary["limits"] if o["name"] == name)
+                length = next(end - start for start, end in windows if end == hour)
+                amount *= _unit(totals[name], length)
                 unit = "m³" if totals[name].kind == "flow" else "MWh"
             times = self._time(hour), self._time(since)
             found.append(Violation(name, *times, amount, unit, relative))
         return tuple(found)
-
-    def _length(self, name: str, start: float) -> float:
-        """Hours of the window of a limit that begins at some hour."""
-        outcomes = (o for o in self._summary["limits"] if o["name"] == name)
-        return next((b - a for o in outcomes for a, b in o["windows"] if a == start), 1.0)
 
     @cached_property
     def log(self) -> tuple[SearchEvent, ...]:

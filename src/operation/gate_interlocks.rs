@@ -257,7 +257,7 @@ impl GateInterlocks {
                 for t in wait.initial.clone() {
                     if on[g][t] {
                         residual = residual.max(1.);
-                        seen.broken(subject, grid[t], 1., Bounds::new(0., 0.));
+                        seen.broken(subject, grid[t], 1., 0.);
                     }
                 }
                 for &e in &wait.tunnels {
@@ -269,7 +269,7 @@ impl GateInterlocks {
                             && let Some(p) = periods.clone().find(|&p| on[g][p])
                         {
                             residual = residual.max(1.);
-                            seen.broken(subject, grid[p], 1., Bounds::new(0., 0.));
+                            seen.broken(subject, grid[p], 1., 0.);
                         }
                         prior = current;
                     }

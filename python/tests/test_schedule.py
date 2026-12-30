@@ -1,5 +1,6 @@
 """Reading, simulating and bounding schedules, and what errors say."""
 
+import pickle
 import signal
 import time
 from datetime import timedelta
@@ -238,26 +239,17 @@ def test_a_simulation_says_what_it_breaks() -> None:
     assert "below its limit" in repr(empty)
     assert empty.trace(lake.level)[-1] < 60  # The curve continues below its first point.
     assert "lake.level" in empty._repr_html_()
-    assert base.solve().violations == ()
 
 
-def test_violations_name_states_ramps_and_totals() -> None:
-    broken = (
-        uneven()
-        .limit(
-            stopped=g1.running == 0,
-            ramp=station.power.rate().abs() <= 1,
-            daily=g1.flow.total(every="4h") <= 6e4,
-        )
-        .simulate({g1.flow: [20.0, 20.0, 0.0, 0.0, 0.0, 0.0]})
+def test_a_broken_total_has_the_unit_of_the_total() -> None:
+    limited = uneven().limit(
+        period=g1.flow.total(every="4h") <= 6e4, each=g1.flow.total(every="1h") <= 3e4
     )
+    broken = limited.simulate({g1.flow: [20.0, 20.0, 0.0, 0.0, 0.0, 0.0]})
     found = {v.name: v for v in broken.violations}
-    assert {"stopped", "ramp", "daily"} <= set(found)
-    assert "is not kept" in str(found["stopped"])
-    assert found["ramp"].unit == "MW per hour"
-    daily = found["daily"]
-    assert daily.unit == "m³"
-    assert daily.amount == pytest.approx(broken.limits["daily"].deviations[0])
+    for name in ("period", "each"):
+        assert found[name].unit == "m³"
+        assert found[name].amount == pytest.approx(max(broken.limits[name].deviations))
 
 
 def test_a_failed_search_leaves_its_nearest_attempt() -> None:
@@ -272,6 +264,8 @@ def test_a_failed_search_leaves_its_nearest_attempt() -> None:
     assert error.nearest is not None and not error.nearest.verified
     assert error.nearest.violations
     assert error.nearest.violations[0].name in str(error)
+    copy = pickle.loads(pickle.dumps(error))  # As a process pool does.
+    assert (type(copy), str(copy), copy.log) == (type(error), str(error), error.log)
 
 
 def test_a_search_tells_its_progress() -> None:
@@ -283,11 +277,15 @@ def test_a_search_tells_its_progress() -> None:
 
 
 def test_an_error_in_progress_ends_the_wait() -> None:
-    def fail(_: op.SearchEvent) -> None:
+    heard: list[op.SearchEvent] = []
+
+    def fail(event: op.SearchEvent) -> None:
+        heard.append(event)
         raise RuntimeError("stop")
 
     with pytest.raises(RuntimeError, match="stop"):
         base.solve(progress=fail, time_limit="2s")
+    assert len(heard) == 1
 
 
 def test_a_simulation_takes_back_what_a_schedule_says() -> None:
@@ -358,24 +356,13 @@ def test_an_interrupt_reaches_python_at_once() -> None:
     assert time.monotonic() - began < 2.0
 
 
-def test_a_verified_schedule_breaks_nothing() -> None:
-    """A limit that observes nothing in the case is not judged as if it always held."""
-    week = station.power.mean(every="1w", partial="drop") >= 20
-    schedule = base.limit(week=week).solve()
-    assert schedule.verified
-    assert schedule.violations == ()
-    passed = lake.storage.at(example.start + timedelta(hours=6)) <= 1.1e6
-    noon = base.continue_from(schedule, at=example.start + timedelta(hours=12))
-    later = noon.limit(passed=passed).solve()
-    assert later.violations == ()
-
-
 def test_a_gap_that_is_not_reached_is_reported() -> None:
     with pytest.raises(op.GapNotReachedError) as caught:
         market.case.solve(gap=1e-9, time_limit="3s")
-    assert caught.value.gap is not None and 1e-9 < caught.value.gap < 1
-    assert caught.value.upper_bound is not None and caught.value.upper_bound > 1000
-    assert caught.value.schedule is not None and caught.value.schedule.verified
+    schedule = caught.value.schedule
+    assert schedule.verified and schedule.log
+    assert schedule.bound is not None and 1e-9 < schedule.bound.gap < 1
+    assert schedule.bound.upper > 1000
 
 
 def test_a_finer_accuracy_is_accepted() -> None:

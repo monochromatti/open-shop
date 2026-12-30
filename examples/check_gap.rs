@@ -22,16 +22,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut search = problem.search(&options);
     if source != "cold" {
         let schedule: Schedule = serde_json::from_reader(File::open(source)?)?;
-        let schedule = problem.verify(&schedule, &options.time_accuracy)?;
-        if !schedule.is_verified() {
-            return Err("the saved schedule does not keep every limit".into());
-        }
-        search = search.start(&schedule);
+        search = search.start(&problem.verify(&schedule, &options.time_accuracy)??);
     }
     let result = search.run();
     let elapsed = start.elapsed().as_secs_f64();
     let timing = |log: &SearchLog| {
-        let first = log.first_verified;
+        let first = log.first_verified();
         let first = first.map_or_else(|| "none".into(), |t| format!("{:.3}s", t.as_secs_f64()));
         format!("first_verified={first} elapsed={elapsed:.3}s")
     };
@@ -48,13 +44,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     };
     let timing = timing(&solution.log);
-    let Some(bound) = solution.bound else {
+    let bound = solution.bound.inspect_err(|_| {
         println!(
             "objective={:.2} on_case_steps=none upper=none gap=none {timing}",
             solution.schedule.objective
         );
-        return Err("no finite upper bound".into());
-    };
+    })?;
     println!(
         "objective={:.2} on_case_steps={:.2} upper={:.2} gap={:.3}% {timing}",
         bound.feasible_value,

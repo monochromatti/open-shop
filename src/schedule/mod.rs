@@ -14,24 +14,25 @@ mod violations;
 use crate::{
     BoundScope, Controls, Error, Limit, LimitOutcome, ObjectiveBound, ObjectiveComponents,
     PreparedProblem, RiverReleaseHistory, Schedule, ScheduleCase, SolveOptions, TimeAccuracy,
-    TimeIntegrationError,
+    TimeIntegrationError, VerifiedSchedule,
 };
 use std::borrow::Cow;
 
 pub(crate) mod solution;
 mod solve;
-pub use continuation::Start;
 pub use outcome::{
-    Attempt, FailedSearch, SearchEvent, SearchLog, SearchStep, Solution, SolveError, Trial,
+    FailedSearch, SearchEvent, SearchLog, SearchStep, Solution, SolveError, Trial,
+    UnverifiedSchedule,
 };
-pub use search::SearchBuilder;
+pub use search::{SearchBuilder, Start};
 pub use violations::Violation;
 
 #[cfg(test)]
 mod tests;
 
 /// A scheduling case, checked and prepared. It does not change: a search
-/// returns its schedule, and [`Start`] carries one to another case.
+/// returns its schedule, and [`start_for`](Self::start_for) carries one to
+/// another case.
 pub struct Problem<'a> {
     pub(crate) problem: PreparedProblem<'a>,
 }
@@ -58,8 +59,8 @@ impl<'a> Problem<'a> {
         self.search(options).run()
     }
 
-    /// A search that can start from an earlier schedule and tell of each step
-    /// as it finishes. All steps share the time limit in `options`.
+    /// A search that can start from an earlier schedule and report each step as
+    /// it finishes.
     pub fn search<'p>(&'p self, options: &'p SolveOptions) -> SearchBuilder<'p> {
         SearchBuilder::new(&self.problem, options)
     }
@@ -67,7 +68,8 @@ impl<'a> Problem<'a> {
     /// What a schedule of this case breaks, by the name of the limit or of the
     /// object and its quantity, the worst first. Each name appears once, where
     /// it is farthest outside. A schedule that keeps every limit on its own time
-    /// steps but is not verified is replayed on finer ones.
+    /// steps but is not verified is replayed on finer ones. If these only change
+    /// it by more than the accuracy it breaks nothing, but is not verified either.
     pub fn violations(&self, schedule: &Schedule) -> Result<Vec<Violation>, Error> {
         self.problem.violations(schedule)
     }
@@ -86,11 +88,17 @@ impl<'a> Problem<'a> {
         self.problem.reconstruct(controls)
     }
 
-    /// Reconstruct the controls of a schedule on its own time steps, and replay them
-    /// on finer ones. [`Schedule::is_verified`] of the result covers both.
-    pub fn verify(&self, schedule: &Schedule, accuracy: &TimeAccuracy) -> Result<Schedule, Error> {
+    /// Reconstruct the controls of a schedule on its own time steps, and replay
+    /// them on finer ones. The inner error tells what the schedule breaks, the
+    /// outer one why it could not be checked.
+    pub fn verify(
+        &self,
+        schedule: &Schedule,
+        accuracy: &TimeAccuracy,
+    ) -> Result<Result<VerifiedSchedule, UnverifiedSchedule>, Error> {
         let controls = self.problem.held_controls(schedule)?;
-        self.problem.verify(&controls, &schedule.time, accuracy)
+        let checked = self.problem.verify(&controls, &schedule.time, accuracy)?;
+        Ok(VerifiedSchedule::new(checked).map_err(|s| self.problem.unverified(s)))
     }
 
     /// Independently integrate controls on finer hydraulic and transport partitions.
@@ -146,6 +154,22 @@ impl<'a> Problem<'a> {
         river: &str,
     ) -> Result<RiverReleaseHistory, Error> {
         self.problem.river_release_history(schedule, river)
+    }
+
+    /// The decisions of a schedule of this case as the start of a search in
+    /// `other`, with times mapped by `t_other = t_this + shift` hours.
+    ///
+    /// Without a shift, and if `other` has the same objects and the last
+    /// operating intervals of this case, or all of them, the start keeps the
+    /// time steps, reserve offers and heads. Otherwise the decisions are mapped
+    /// as by [`Controls::for_case`].
+    pub fn start_for(
+        &self,
+        schedule: &Schedule,
+        other: &ScheduleCase,
+        shift: f64,
+    ) -> Result<Start, Error> {
+        Start::for_case(schedule, &self.problem, other, shift)
     }
 
     /// Continue at an operating boundary after the start, preserving executed

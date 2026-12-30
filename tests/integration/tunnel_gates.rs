@@ -145,11 +145,7 @@ fn a_gate_can_combine_positions_and_ranges() {
     // 1 m³/s lies between the positions.
     let mut c = continuous(None, vec![1.; 2]);
     gate(&mut c).openings = vec![Opening::At(0.1), Opening::Between(Bounds::new(0.3, 0.6))];
-    let refused = Problem::new(&c).unwrap().solve(&SolveOptions::default());
-    assert!(matches!(
-        refused,
-        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
-    ));
+    assert!(unsolved(&c));
 }
 
 #[test]

@@ -69,11 +69,12 @@ declares variables, then calls one method per family in the order of the
 header. Add a linear restriction to the master, and write other equations
 in the header of their model with a method next to the related family.
 
-The numerical core receives a prepared immutable model. Remeshing shares the operating-grid data and
-rebuilds only the mesh-dependent equations. Take accuracies from
-`numerics/accuracy.rs`, which derives them from the permitted excess over a
-physical limit and from the requested gap in income. Solver coordinates are converted
-at the optimization boundary; JSON and file access stay in the examples.
+The numerical core receives a prepared immutable model. Remeshing shares the
+operating-grid data and rebuilds only the mesh-dependent equations. Take
+accuracies from `numerics/accuracy.rs`, which derives them from the permitted
+excess over a physical limit and from the requested gap in income. Solver
+coordinates are converted at the optimization boundary; JSON and file access
+stay in the examples.
 
 Before merging a change to code that builds or solves the optimization models,
 decide what it should do to them:

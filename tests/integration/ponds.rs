@@ -495,6 +495,6 @@ fn a_fixed_speed_pump_through_a_canal_conserves_water() {
     for j in 0..3 {
         assert!((total(j) - 1.6e4).abs() < 1e-3, "{}", total(j));
     }
-    let s = problem.verify(&s, &TimeAccuracy::default()).unwrap();
-    assert!(s.is_verified(), "{:?}", s.replay);
+    let checked = problem.verify(&s, &TimeAccuracy::default()).unwrap();
+    assert!(checked.is_ok(), "{checked:?}");
 }

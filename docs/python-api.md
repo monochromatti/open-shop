@@ -226,7 +226,8 @@ of the rest.
 
 A search that fails says why, and the error has the evidence: the `nearest` attempt with its
 `violations`, any `upper_bound`, whether the search was `out_of_time`, and the `log` of its
-steps. What the nearest attempt breaks is a clue, not a proof.
+steps. What the nearest attempt breaks is a clue, not a proof. If a `gap` was asked for and
+not reached, `GapNotReachedError` has the verified `schedule` with its `bound`.
 
 ```python
 try:

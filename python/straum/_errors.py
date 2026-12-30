@@ -23,7 +23,10 @@ class InputError(StraumError, ValueError):
 
 @dataclass(frozen=True)
 class SearchEvent:
-    """One finished step of a search. As a string it is one line."""
+    """One finished step of a search. As a string it is one line.
+
+    Its hours count from the start of the case, and totals are given as means.
+    """
 
     elapsed: float
     """Seconds since the search began."""
@@ -40,7 +43,11 @@ class SearchEvent:
 
 
 class SearchError(StraumError):
-    """A search that found no schedule, and what it leaves behind."""
+    """A search that found no schedule, and what it leaves behind.
+
+    The hours in the message count from the start of the case, and totals are given
+    as means. The violations of `nearest` have times and units of the case.
+    """
 
     def __init__(
         self,
@@ -61,6 +68,10 @@ class SearchError(StraumError):
         self.log = tuple(SearchEvent(*event) for event in log)
         """The steps of the search."""
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Another process gets the error without `nearest`, which holds native data."""
+        return type(self), (str(self), None, self.upper_bound, self.out_of_time), {"log": self.log}
+
 
 class InfeasibleError(SearchError):
     """No schedule can keep every limit at the times when decisions can change."""
@@ -70,19 +81,13 @@ class NoSolutionError(SearchError):
     """The search ended without a verified schedule. One may still exist."""
 
 
-class GapNotReachedError(NoSolutionError):
-    """A verified schedule exists, but its bound is looser than requested or missing."""
+class GapNotReachedError(StraumError):
+    """The search found a verified schedule, but did not show it to be within the gap."""
 
-    def __init__(
-        self,
-        message: str,
-        gap: float | None,
-        upper_bound: float | None,
-        schedule: Schedule[Any] | None = None,
-    ) -> None:
-        super().__init__(message, upper_bound=upper_bound)
-        self.gap = gap
+    def __init__(self, message: str, schedule: Schedule[Any]) -> None:
+        super().__init__(message)
         self.schedule = schedule
+        """With its `bound`, or None if there is no upper bound, and `log`."""
 
 
 class NumericalError(SearchError):

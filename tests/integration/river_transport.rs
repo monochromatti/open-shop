@@ -798,8 +798,8 @@ fn active_storage_limit_on_a_short_wave_can_be_optimized() {
     // Persisted plans must reconstruct and pass the same time-accuracy check.
     let restored: Schedule =
         serde_json::from_slice(&serde_json::to_vec(&schedule).unwrap()).unwrap();
-    let restored = problem.verify(&restored, &TimeAccuracy::default()).unwrap();
-    assert!(restored.is_verified());
+    let checked = problem.verify(&restored, &TimeAccuracy::default());
+    let restored = checked.unwrap().unwrap();
     assert!((restored.objective - schedule.objective).abs() < 1e-6);
 }
 

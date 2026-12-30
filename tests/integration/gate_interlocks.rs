@@ -173,11 +173,7 @@ fn prescribed_units_cannot_bypass_a_gate_closure_wait() {
     prescribe(&mut c, "Unit", vec![true; 4]);
     positions(&mut c, 0, vec![0.5], vec![0.]);
     wait(&mut c, 1.);
-    let result = Problem::new(&c).unwrap().solve(&SolveOptions::default());
-    assert!(matches!(
-        result,
-        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
-    ));
+    assert!(unsolved(&c));
 }
 
 #[test]

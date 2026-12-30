@@ -366,34 +366,6 @@ fn commitment_search_can_improve_on_supplied_controls() {
 }
 
 #[test]
-fn starting_controls_are_checked_against_the_current_case() {
-    let mut case = reservoir_case();
-    free_units(&mut case);
-    let controls = Controls {
-        commitment: vec![vec![true]],
-        unit_flow: vec![vec![10.]],
-        ..Default::default()
-    };
-    let options = SolveOptions::default();
-    let solve_from = |case: &ScheduleCase| {
-        let problem = Problem::new(case).unwrap();
-        problem.search(&options).start(controls.clone()).run()
-    };
-    assert!(solve_from(&case).is_ok());
-    // With the unit required to run, no schedule can meet this minimum storage.
-    prescribe(&mut case, "Unit", vec![true]);
-    case.limits.push(
-        Limit::new("Final storage", Quantity::storage("Lake"))
-            .at(1.)
-            .min(3e6),
-    );
-    assert!(matches!(
-        solve_from(&case),
-        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
-    ));
-}
-
-#[test]
 fn fixed_water_budget_can_require_flow_through_an_initially_level_tunnel() {
     let mut case = reservoir_case();
     free_units(&mut case);

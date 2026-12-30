@@ -36,36 +36,32 @@ fn a_schedule_within_its_limits_breaks_nothing() {
     let (schedule, violations) = violations(&three_hours(), &run(&[0., 6., 0.]));
     assert!(schedule.validation.feasible);
     assert!(violations.is_empty(), "{violations:?}");
+    // The names belong to one case.
+    let case = reservoir_case();
+    let other = Problem::new(&case).unwrap();
+    assert!(other.violations(&schedule).is_err());
 }
 
 #[test]
-fn an_own_range_carries_the_name_of_its_object() {
+fn an_own_range_and_a_limit_are_both_named_from_where_they_break() {
     let mut case = three_hours();
     let lake = &mut case.system.reservoirs[0];
-    lake.storage.min = lake.initial_storage - 30_000.;
-    let least = lake.storage.min;
-    let (schedule, violations) = violations(&case, &run(&[6., 6., 6.]));
-    let broken = named(&violations, "Lake.storage");
-    let lowest = schedule.storage[0].last().unwrap();
-    assert!((broken.amount - (lowest - least)).abs() < 1e-6, "{broken}");
-    assert_eq!((broken.time, broken.unit), (3., "m³"));
-    let size = format!("{:.0} m³ below its limit at hour 3", least - lowest);
-    assert_eq!(broken.to_string(), format!("Lake.storage is {size}"));
-}
-
-#[test]
-fn what_breaks_first_is_known_beside_what_breaks_the_most() {
-    let mut case = three_hours();
-    let start = case.system.reservoirs[0].initial_storage;
-    case.limits = vec![
-        Limit::new("Reserve", Quantity::storage("Lake"))
-            .always()
-            .min(start - 30_000.),
-    ];
-    let (_, found) = violations(&case, &run(&[6., 6., 6.]));
-    let broken = named(&found, "Reserve");
     // 21,600 m³ leave in each hour.
-    assert_eq!((broken.since, broken.time), (2., 3.));
+    lake.storage.min = lake.initial_storage - 50_000.;
+    let least = lake.initial_storage - 30_000.;
+    let reserve = Limit::new("Reserve", Quantity::storage("Lake"));
+    case.limits = vec![reserve.always().min(least)];
+    let (_, found) = violations(&case, &run(&[6., 6., 6.]));
+    for (name, since, amount) in [("Reserve", 2., -34_800.), ("Lake.storage", 3., -14_800.)] {
+        let broken = named(&found, name);
+        assert!((broken.amount - amount).abs() < 1e-6, "{broken}");
+        assert_eq!((broken.since, broken.time, broken.unit), (since, 3., "m³"));
+    }
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(
+        found[0].to_string(),
+        "Reserve is 34800 m³ below its limit at hour 3"
+    );
 }
 
 #[test]
@@ -99,10 +95,44 @@ fn a_limit_carries_its_own_name_and_unit() {
     // The range of the unit itself is not broken.
     assert!(!names.contains(&"Unit.flow"), "{names:?}");
     assert_eq!(names[0], "Maintenance");
-    assert_eq!(
-        named(&found, "Maintenance").to_string(),
-        "Maintenance is not kept at hour 1"
+}
+
+/// The limit is one of several ranges and rules for the same quantity.
+#[test]
+fn a_limit_is_named_with_its_own_distance_beside_a_worse_breach() {
+    let flow = || Quantity::flow("Unit");
+    let expect = |case: &ScheduleCase, flows: &[f64], expected: &[(&str, f64)]| {
+        let (_, found) = violations(case, &run(flows));
+        assert_eq!(found.len(), expected.len(), "{found:?}");
+        for (broken, (name, amount)) in found.iter().zip(expected) {
+            assert_eq!(broken.name, *name);
+            assert!((broken.amount - amount).abs() < 1e-6, "{broken:?}");
+        }
+    };
+    // The efficiency table ends at 8 m³/s.
+    let mut case = three_hours();
+    let unit = &mut case.system.units[0];
+    let efficiency = TableCurve::new(vec![5., 12., 20.], vec![0.9; 3]).unwrap();
+    let heads = vec![unit.head.min, unit.head.max];
+    let range = vec![Bounds::new(5., 8.); 2];
+    let table = TurbineTable::new(heads, vec![efficiency; 2], range, TurbineOptions::default());
+    unit.efficiency = Efficiency::Table(table.unwrap());
+    case.limits = vec![Limit::new("Quiet", flow()).max(9.9)];
+    let flows = [6., 10., 6.];
+    expect(&case, &flows, &[("Unit.flow", 2.), ("Quiet", 0.1)]);
+    // A stopped unit cannot meet the minimum, so the limit requires it to run.
+    let mut case = three_hours();
+    case.limits = vec![Limit::new("Environmental", flow()).min(6.)];
+    let flows = [6., 0., 6.];
+    expect(
+        &case,
+        &flows,
+        &[("Unit.running", -1.), ("Environmental", -6.)],
     );
+    // A rate counts between the middles of the intervals.
+    let most = Series::on_grid(&case.grid, vec![3., 5., 5.]);
+    case.limits = vec![rate("Ramp", flow()).max(most)];
+    expect(&case, &[6., 12., 12.], &[("Ramp", 2.)]);
 }
 
 #[test]
@@ -175,16 +205,10 @@ fn limits_on_windows_and_levels_are_named_too() {
     let (_, found) = violations(&case, &controls);
     let mean = named(&found, "Mean flow");
     assert!((mean.amount - 1.).abs() < 1e-6 && mean.unit == "m³/s");
+    // Only at its end is a period known to break the limit.
+    assert_eq!(mean.since, 3.);
     let bathing = named(&found, "Bathing");
     assert!((bathing.amount - (last - least)).abs() < 1e-6 && bathing.unit == "m");
     let range = named(&found, "Level range");
     assert!((range.amount - (first - last) / 2.).abs() < 1e-6 && range.unit == "m");
-}
-
-#[test]
-fn a_schedule_of_another_case_is_refused() {
-    let (schedule, _) = violations(&three_hours(), &run(&[0., 6., 0.]));
-    let case = reservoir_case();
-    let problem = Problem::new(&case).unwrap();
-    assert!(problem.violations(&schedule).is_err());
 }

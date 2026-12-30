@@ -20,9 +20,6 @@ pub(crate) enum Subject {
     Flow(Part),
     /// Power, MW.
     Power(Machine),
-    /// Changes of flow and power per hour.
-    FlowRate(Machine),
-    PowerRate(Machine),
     /// Net head of a unit, m.
     NetHead(usize),
     /// Hydraulic efficiency of a unit.
@@ -67,7 +64,7 @@ pub(crate) struct Breach {
     /// Hours. Just before the end of an interval if the range is that of the
     /// interval, because the next one can have another.
     pub time: f64,
-    /// The quantity itself, if the check states one.
+    /// The quantity itself, if several ranges or limits can concern it.
     pub value: Option<f64>,
     /// Distance from the range, negative below it.
     pub amount: f64,
@@ -86,6 +83,9 @@ impl Breaches {
     pub fn collected() -> Self {
         Self(Some(Vec::new()))
     }
+    pub fn wanted(&self) -> bool {
+        self.0.is_some()
+    }
     pub fn into_vec(self) -> Vec<Breach> {
         self.0.unwrap_or_default()
     }
@@ -101,10 +101,9 @@ impl Breaches {
         let relative = range.excess(value, scale);
         self.found(subject, time, Some(value), range.distance(value), relative)
     }
-    /// A rule that is broken, whatever the distance of `value` from `range`.
-    pub fn broken(&mut self, subject: Subject, time: f64, value: f64, range: Bounds) {
-        let amount = range.distance(value);
-        self.found(subject, time, Some(value), amount, f64::INFINITY);
+    /// A rule that is broken, whatever the distance of `value` from `wanted`.
+    pub fn broken(&mut self, subject: Subject, time: f64, value: f64, wanted: f64) {
+        self.found(subject, time, Some(value), value - wanted, f64::INFINITY);
     }
     /// A distance that a check has measured, without the value itself.
     pub fn note(&mut self, subject: Subject, time: f64, amount: f64, relative: f64) -> f64 {

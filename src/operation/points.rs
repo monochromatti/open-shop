@@ -883,9 +883,10 @@ impl OperatingPoints {
                 let (flow, below) = (Subject::Flow(Part::Machine(unit)), span.efficiency.max(0.));
                 let mut excess =
                     seen.note(Subject::Efficiency(g), time, -below, below)
-                        .max(seen.note(
+                        .max(seen.found(
                             flow,
                             time,
+                            Some(q),
                             span.flow,
                             span.flow.max(0.) / u.flow.max.max(1.),
                         ));

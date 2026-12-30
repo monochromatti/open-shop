@@ -10,7 +10,7 @@ use serde_json::json;
 use std::{collections::BTreeMap, sync::mpsc, thread, time::Duration};
 use straum::{
     Controls, Error, FailedSearch, Limit, ObjectiveBound, Problem, Schedule, ScheduleCase,
-    SearchEvent, SearchLog, SearchStep, SolveError, SolveOptions, Start, TimeAccuracy,
+    SearchEvent, SearchLog, SearchStep, SolveError, SolveOptions, TimeAccuracy,
 };
 
 pyo3::import_exception!(straum._errors, InputError);
@@ -68,7 +68,7 @@ fn raise_failed(problem: Problem<'static>, error: SolveError) -> PyErr {
         let nearest = nearest.map(|attempt| Solution {
             problem,
             schedule: attempt.schedule,
-            bound: None,
+            bound: Err("the search found no verified schedule".into()),
             log,
         });
         (message, nearest, upper_bound, out_of_time, steps)
@@ -137,7 +137,8 @@ type Measured = (Vec<(f64, f64)>, Vec<f64>);
 struct Solution {
     problem: Problem<'static>,
     schedule: Schedule,
-    bound: Option<ObjectiveBound>,
+    /// Or why there is none.
+    bound: Result<ObjectiveBound, String>,
     log: SearchLog,
 }
 
@@ -200,8 +201,8 @@ impl Solution {
             "verified": s.is_verified(),
             "limits": s.limits,
             "income": self.problem.objective_components(s).map_err(raise)?,
-            "bound": self.bound,
-            "bound_failure": self.log.bound_failure,
+            "bound": self.bound.as_ref().ok(),
+            "bound_failure": self.bound.as_ref().err(),
             "reserves": reserves,
         })
         .to_string())
@@ -247,7 +248,7 @@ fn solve(
     };
     let start = start.map(|s| {
         let earlier = s.get();
-        Start::try_from(&earlier.schedule)?.for_case(earlier.problem.case(), &case, shift)
+        (earlier.problem).start_for(&earlier.schedule, &case, shift)
     });
     let start = start.transpose().map_err(raise)?;
     let watching = progress.is_some();
@@ -258,7 +259,7 @@ fn solve(
             search = search.start(start);
         }
         if watching {
-            search = search.observe(|e| drop(sender.send(Message::Event(event(e)))));
+            search = search.progress(|e| drop(sender.send(Message::Event(event(e)))));
         }
         let result = search.run();
         Ok((problem, result))
@@ -292,11 +293,11 @@ fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
     interruptible(py, move || {
         let problem = Problem::from_owned(case)?;
         let schedule = problem.reconstruct(&controls)?;
-        let schedule = problem.verify(&schedule, &TimeAccuracy::default())?;
+        let checked = problem.verify(&schedule, &TimeAccuracy::default())?;
         Ok(Solution {
             problem,
-            schedule,
-            bound: None,
+            schedule: checked.map_or_else(|broken| broken.schedule, |s| s.into_inner()),
+            bound: Err("a simulation has no bound".into()),
             log: SearchLog::default(),
         })
     })

@@ -316,7 +316,7 @@ pub(crate) fn machine_excess(
     let admitted = match (&u.pump_characteristic, &u.efficiency) {
         (Some(pump), _) => {
             let error = q - pump.trial_discharge(h);
-            seen.note(flow, time, error, error.abs() / flow_scale)
+            seen.found(flow, time, Some(q), error, error.abs() / flow_scale)
         }
         (None, Efficiency::Table(table)) => {
             let [least, most] = [false, true].map(|upper| table.envelope_data(h, upper).value);
@@ -330,7 +330,7 @@ pub(crate) fn machine_excess(
     (seen.outside(flow, time, q, limits.flow, flow_scale))
         .max(seen.outside(power, time, p, limits.power, power_scale))
         .max(admitted)
-        .max(seen.note(Subject::NetHead(g), time, h, lifted))
+        .max(seen.found(Subject::NetHead(g), time, Some(h), h, lifted))
         .max(seen.outside(
             Subject::Efficiency(g),
             time,

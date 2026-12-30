@@ -306,12 +306,14 @@ impl PreparedProblem<'_> {
             for (t, cell) in path.cells.iter().enumerate() {
                 let bounds = self.data.operating.reservoirs[r].interval_storage
                     [self.layout.node(r).interval[t]];
-                let mut outside = |distance: f64, sign: f64, time: f64| {
-                    let distance = distance.max(0.);
-                    seen.note(Subject::Volume(r), time, sign * distance, distance / scale)
+                let mut outside = |(time, volume), range| {
+                    seen.outside(Subject::Volume(r), time, volume, range, scale)
                 };
-                let lower = outside(bounds.min - cell.minimum.1, -1., cell.minimum.0);
-                let upper = outside(cell.maximum.1 - bounds.max, 1., cell.maximum.0);
+                let lower = outside(cell.minimum, crate::Bounds::new(bounds.min, f64::INFINITY));
+                let upper = outside(
+                    cell.maximum,
+                    crate::Bounds::new(f64::NEG_INFINITY, bounds.max),
+                );
                 excess = excess.max(lower).max(upper);
                 // A violated interior extremum is a natural new integration vertex.
                 if lower > PHYSICAL {
@@ -557,9 +559,13 @@ impl PreparedProblem<'_> {
         deadline: Deadline,
         mode: ReplayMode,
     ) -> Result<Schedule, Error> {
-        let mut problem = (schedule.time != self.time)
-            .then(|| self.on_time(&schedule.time, deadline))
-            .transpose()?;
+        let mut problem = None;
+        if schedule.time != self.time {
+            problem = match self.on_time(&schedule.time, deadline) {
+                Err(Error::TimeLimit) => return Ok(schedule),
+                prepared => Some(prepared?),
+            };
+        }
         loop {
             if deadline.check().is_err() {
                 return Ok(schedule);

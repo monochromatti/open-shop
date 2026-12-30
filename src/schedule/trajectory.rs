@@ -247,6 +247,17 @@ impl PreparedProblem<'_> {
     pub fn objective_components(&self, schedule: &Schedule) -> Result<ObjectiveComponents, Error> {
         let case = self.case();
         self.check_objects(schedule)?;
+        let used = [
+            &schedule.storage,
+            &schedule.unit_power,
+            &schedule.unit_flow,
+            &schedule.river_release,
+            &schedule.river_storage,
+            &schedule.tunnel_opening,
+        ];
+        if used.into_iter().flatten().flatten().any(|v| !v.is_finite()) {
+            return Err(Error::Input("the schedule has undefined values".into()));
+        }
         let values = OperatingValues::new(schedule)?;
         // Recompute the limits from the physical arrays on this problem's steps.
         // A schedule on other steps, for example a finer replay, supplies the
@@ -288,8 +299,7 @@ impl PreparedProblem<'_> {
 }
 
 impl PreparedProblem<'_> {
-    /// Refuse a schedule of other objects or times than the case, or with
-    /// undefined values.
+    /// Refuse a schedule of other objects or times than the case.
     pub(super) fn check_objects(&self, schedule: &Schedule) -> Result<(), Error> {
         let case = self.case();
         let system = &case.system;
@@ -304,16 +314,6 @@ impl PreparedProblem<'_> {
             || schedule.plant_power.len() != system.plants.len()
             || schedule.tunnel_flow.len() != system.tunnels.len()
             || schedule.river_release.len() != system.rivers.len()
-            || schedule
-                .storage
-                .iter()
-                .chain(&schedule.unit_power)
-                .chain(&schedule.unit_flow)
-                .chain(&schedule.river_release)
-                .chain(&schedule.river_storage)
-                .chain(&schedule.tunnel_opening)
-                .flatten()
-                .any(|v| !v.is_finite())
         {
             return Err(Error::Input(
                 "schedule objects do not match the case".into(),
