@@ -34,7 +34,9 @@ guide and design in [docs/python-api.md](docs/python-api.md). Read
 Everything you read stays in context and competes with the problem for attention.
 Module headers state the equations and method, so they often answer a question
 without the code. The paper and experiment log are reference works, of which a
-question needs a section or two. Small reads pay off because each answer changes
+question needs a section or two. Read their table of contents first, with
+`grep -n '^=' paper/paper.typ` and `grep -n '^#' docs/solver-experiments.md`, and
+then only the sections you need. Small reads pay off because each answer changes
 what is worth reading next.
 
 Experiments are slow and noisy, and several failed ideas could have been ruled
