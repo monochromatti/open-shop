@@ -37,7 +37,7 @@ impl DispatchInitial {
         start: &StartingPoint,
     ) -> Result<Self, Error> {
         let controls = start.physical_controls(p)?;
-        let projected = start.on_time(&p.mesh.grid, &p.layout.schedule_time(&p.data.topology))?;
+        let projected = start.on_time(&p.mesh.grid, &p.time)?;
         Ok(Self {
             controls,
             storage: projected.storage,
@@ -275,8 +275,7 @@ impl DispatchVariables {
             .collect();
         let mut schedule = Schedule {
             grid: problem.mesh.grid.clone(),
-            time: problem.layout.schedule_time(&problem.data.topology),
-            transport_substeps: problem.routing.transport_substeps,
+            time: problem.time.clone(),
             operating_grid: case.grid.clone(),
             storage,
             unit_flow,

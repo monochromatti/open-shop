@@ -140,9 +140,12 @@ impl PreparedProblem<'_> {
                 "schedule operating grid does not match the case".into(),
             ));
         }
-        let time = (&schedule.time, schedule.transport_substeps);
-        self.warm_start(&schedule.controls()?, Some(time), Deadline::default())?
-            .filter(|s| s.validation.feasible && s.objective.is_finite())
-            .ok_or_else(|| Error::Input("objective bounds require a feasible schedule".into()))
+        self.warm_start(
+            &schedule.controls()?,
+            Some(&schedule.time),
+            Deadline::default(),
+        )?
+        .filter(|s| s.validation.feasible && s.objective.is_finite())
+        .ok_or_else(|| Error::Input("objective bounds require a feasible schedule".into()))
     }
 }

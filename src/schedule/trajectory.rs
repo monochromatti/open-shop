@@ -243,8 +243,8 @@ impl PreparedProblem<'_> {
             ));
         }
         let values = OperatingValues::new(schedule)?;
-        // Recompute the limits from the physical arrays on this problem's grid.
-        // A schedule on another grid, for example a finer replay, supplies the
+        // Recompute the limits from the physical arrays on this problem's steps.
+        // A schedule on other steps, for example a finer replay, supplies the
         // values that it reports.
         let mut columns = self.routing.primary_column_values(
             &schedule.unit_flow,
@@ -253,7 +253,7 @@ impl PreparedProblem<'_> {
         );
         let plant_units = &self.data.topology.plant_units;
         let commitment = &values.controls.commitment;
-        let cost = if columns.len() == self.routing.primary_columns {
+        let cost = if schedule.time == self.time {
             self.routing.complete_columns(&mut columns);
             let values = LimitValues {
                 columns: &columns,
@@ -361,7 +361,7 @@ impl PreparedProblem<'_> {
         grid: &[f64],
         transport_substeps: usize,
     ) -> Result<Schedule, Error> {
-        if self.mesh.grid == grid && self.routing.transport_substeps == transport_substeps {
+        if self.mesh.grid == grid && self.time.transport_substeps() == transport_substeps {
             self.reconstruct(controls)
         } else {
             self.on_mesh(grid, transport_substeps)?
@@ -427,13 +427,11 @@ impl PreparedProblem<'_> {
         let s = &self.case().system;
         let layout = &self.layout;
         let river_mesh = |e| layout.outlet(e).unwrap_or_else(|| layout.river_base());
-        let trajectory =
-            self.reconstruct_layout(controls, &self.layout, &self.routing, deadline)?;
+        let trajectory = self.integrate(controls, deadline)?;
         let mut columns = trajectory.columns;
         let mut schedule = Schedule {
             grid: self.mesh.grid.clone(),
-            time: self.layout.schedule_time(&self.data.topology),
-            transport_substeps: self.routing.transport_substeps,
+            time: self.time.clone(),
             operating_grid: self.case().grid.clone(),
             storage: trajectory.storage,
             unit_flow: self
@@ -563,34 +561,19 @@ mod tests {
             ..Default::default()
         };
         let grids = vec![vec![0., 0.25, 1., 1.75, 2.], vec![0., 0.5, 1., 1.25, 2.]];
-        let layout = crate::model::time_layout::HydraulicLayout::local(
-            &case,
-            &problem.data.topology,
-            &grids,
-        )
-        .unwrap();
-        let routing = crate::river::Routing::on_layout(
-            &case,
-            &problem.data.topology,
-            &problem.data.operating,
-            &layout,
-            1,
-            crate::deadline::Deadline::default(),
-        )
-        .unwrap();
-        let state = problem
-            .reconstruct_layout(
-                &controls,
-                &layout,
-                &routing,
-                crate::deadline::Deadline::default(),
-            )
-            .unwrap();
-        let flow = vec![state.columns[routing.columns.units[0].clone()].to_vec()];
+        let steps = crate::model::time_layout::TimeSteps {
+            components: grids,
+            transport_substeps: 1,
+        };
+        let deadline = crate::deadline::Deadline::default();
+        let local = problem.on_steps(&steps, deadline).unwrap();
+        let layout = &local.layout;
+        let state = local.integrate(&controls, deadline).unwrap();
+        let flow = vec![state.columns[local.routing.columns.units[0].clone()].to_vec()];
         let machine = super::MachineTrajectories::new(
             &case,
             &problem.data.topology,
-            &layout,
+            layout,
             &state.head,
             &flow,
         );

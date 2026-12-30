@@ -7,6 +7,7 @@ use crate::numerics::accuracy::PHYSICAL;
 use crate::{Error, PreparedProblem, Schedule};
 use crate::{
     deadline::Deadline,
+    model::time_layout::TimeSteps,
     numerics::time_grid::bisect,
     operation::points::{OperatingPoints, OperatingRanges},
 };
@@ -348,7 +349,7 @@ impl PreparedProblem<'_> {
         deadline: Deadline,
     ) -> Result<Vec<Vec<f64>>, Error> {
         use crate::numerics::time_grid::TimeDiscretization;
-        let grids = coarse.time.component_grids();
+        let grids = coarse.time.steps().components;
         let mut defects = self.local_time_defects(fine, accuracy, deadline)?;
         for g in 0..self.case().system.units.len() {
             // Compare energy on the coarser partition. This is that of `fine`
@@ -404,16 +405,16 @@ impl PreparedProblem<'_> {
             .collect())
     }
 
-    pub(crate) fn next_time_partitions(
+    pub(crate) fn next_steps(
         &self,
         coarse: &Schedule,
         replay: Option<(&Schedule, &TimeRefinement)>,
         accuracy: &TimeAccuracy,
         deadline: Deadline,
-    ) -> Result<(Vec<Vec<f64>>, usize), Error> {
-        let old = coarse.time.component_grids();
-        let mut substeps = coarse.transport_substeps;
-        let mut grids = if let Some((fine, refinement)) = replay {
+    ) -> Result<TimeSteps, Error> {
+        let old = coarse.time.steps();
+        let mut next = old.clone();
+        if let Some((fine, refinement)) = replay {
             let minimum_spacing = {
                 // Two rounded endpoint volumes enter ΔV/(3600·Δt).
                 // Allow for both roundoff terms and a replay bisection.
@@ -428,10 +429,11 @@ impl PreparedProblem<'_> {
             };
             // Each defect has its own remedy. Apply all in one round, because
             // a new partition can require another dispatch.
-            let mut next = refinement.event_grids(&self.layout, &old, minimum_spacing);
+            next.components =
+                refinement.event_grids(&self.layout, &old.components, minimum_spacing);
             let resolved = next == old && refinement.transport_defect <= 1.;
             if refinement.transport_defect > 1. {
-                substeps = refine_transport(substeps)?;
+                next.transport_substeps = refine_transport(old.transport_substeps)?;
             }
             if refinement.hydraulic_defect > 1. || resolved {
                 let split = self.refined_components(
@@ -441,21 +443,18 @@ impl PreparedProblem<'_> {
                     refinement.hydraulic_defect,
                     deadline,
                 )?;
-                for (grid, split) in next.iter_mut().zip(split) {
+                for (grid, split) in next.components.iter_mut().zip(split) {
                     grid.extend(split);
                     grid.sort_unstable_by(f64::total_cmp);
                     // An event close to a new vertex is already resolved.
                     grid.dedup_by(|b, a| *b - *a <= minimum_spacing);
                 }
             }
-            next
-        } else {
-            old.iter().map(|g| bisect(g)).collect()
-        };
-        if grids == old && substeps == coarse.transport_substeps {
-            grids = old.iter().map(|g| bisect(g)).collect();
         }
-        Ok((grids, substeps))
+        if next == old {
+            next.components = old.components.iter().map(|g| bisect(g)).collect();
+        }
+        Ok(next)
     }
 
     /// Rejected implicit steps reduce the step size only in their pressure
@@ -464,21 +463,20 @@ impl PreparedProblem<'_> {
     pub(crate) fn reconstruct_refining(
         &self,
         controls: &crate::Controls,
-        mut grids: Vec<Vec<f64>>,
-        substeps: usize,
+        mut steps: TimeSteps,
         deadline: Deadline,
     ) -> Result<(PreparedProblem<'_>, Schedule), Error> {
         // An inconsistent pressure equation cannot be repaired by indefinitely
         // halving time steps. Bound the number of rejections independently of
         // the requested time accuracy (also for unbudgeted public replay).
-        let mut rejected = vec![0; grids.len()];
+        let mut rejected = vec![0; steps.components.len()];
         loop {
             deadline.check()?;
-            let problem = self.on_components_before(&grids, substeps, deadline)?;
+            let problem = self.on_steps(&steps, deadline)?;
             match problem.reconstruct_before(controls, deadline) {
                 Ok(schedule) => return Ok((problem, schedule)),
                 Err(error @ Error::HydraulicStep { component, .. }) => {
-                    let Some(grid) = grids.get_mut(component) else {
+                    let Some(grid) = steps.components.get_mut(component) else {
                         return Err(error);
                     };
                     rejected[component] += 1;
@@ -516,10 +514,8 @@ impl PreparedProblem<'_> {
         deadline: Deadline,
         mode: ReplayMode,
     ) -> Result<Schedule, Error> {
-        let own_steps = schedule.time == self.layout.schedule_time(&self.data.topology)
-            && schedule.transport_substeps == self.routing.transport_substeps;
-        let mut problem = (!own_steps)
-            .then(|| self.on_time_before(&schedule.time, schedule.transport_substeps, deadline))
+        let mut problem = (schedule.time != self.time)
+            .then(|| self.on_time(&schedule.time, deadline))
             .transpose()?;
         loop {
             if deadline.check().is_err() {
@@ -531,18 +527,13 @@ impl PreparedProblem<'_> {
                 match current.replay_before(&schedule, accuracy, deadline) {
                     Ok(value) => value,
                     Err(Error::HydraulicStep { component, .. }) => {
-                        let mut grids = schedule.time.component_grids();
-                        if component >= grids.len() {
+                        let mut steps = schedule.time.steps();
+                        let Some(grid) = steps.components.get_mut(component) else {
                             schedule.validation.feasible = false;
                             return Ok(schedule);
-                        }
-                        grids[component] = bisect(&grids[component]);
-                        match self.reconstruct_refining(
-                            controls,
-                            grids,
-                            schedule.transport_substeps,
-                            deadline,
-                        ) {
+                        };
+                        *grid = bisect(grid);
+                        match self.reconstruct_refining(controls, steps, deadline) {
                             Ok((p, next)) => {
                                 problem = Some(p);
                                 schedule = next;
@@ -569,24 +560,21 @@ impl PreparedProblem<'_> {
                 schedule.validation.feasible &= fine.validation.feasible;
                 return Ok(schedule);
             }
-            let (grids, substeps) = match current.next_time_partitions(
-                &schedule,
-                Some((&fine, &refinement)),
-                accuracy,
-                deadline,
-            ) {
-                Ok(partitions) => partitions,
-                Err(error) if error.failed_attempt() && deadline.check().is_err() => {
-                    schedule.validation.feasible = false;
-                    return Ok(schedule);
-                }
-                Err(error) => return Err(error),
-            };
-            if grids == schedule.time.component_grids() && substeps == schedule.transport_substeps {
+            let steps =
+                match current.next_steps(&schedule, Some((&fine, &refinement)), accuracy, deadline)
+                {
+                    Ok(steps) => steps,
+                    Err(error) if error.failed_attempt() && deadline.check().is_err() => {
+                        schedule.validation.feasible = false;
+                        return Ok(schedule);
+                    }
+                    Err(error) => return Err(error),
+                };
+            if steps == schedule.time.steps() {
                 schedule.validation.feasible = false;
                 return Ok(schedule);
             }
-            match self.reconstruct_refining(controls, grids, substeps, deadline) {
+            match self.reconstruct_refining(controls, steps, deadline) {
                 Ok((p, next)) => {
                     problem = Some(p);
                     schedule = next;
@@ -634,7 +622,6 @@ impl PreparedProblem<'_> {
             || schedule.river_storage.len() != s.rivers.len()
             || schedule.tunnel_flow.len() != s.tunnels.len()
             || schedule.unit_flow.len() != s.units.len()
-            || schedule.transport_substeps == 0
             || !schedule.objective.is_finite()
             || schedule
                 .storage
@@ -651,15 +638,12 @@ impl PreparedProblem<'_> {
                 "replay requires finite storages, flows and objective matching the case".into(),
             ));
         }
-        let grids = schedule.time.component_grids();
-        let fine_grids: Vec<_> = grids.iter().map(|g| bisect(g)).collect();
+        let mut finer = schedule.time.steps();
+        for grid in &mut finer.components {
+            *grid = bisect(grid);
+        }
         let controls = self.held_controls(schedule, &mesh)?;
-        let (mut problem, mut replay) = self.reconstruct_refining(
-            &controls,
-            fine_grids,
-            schedule.transport_substeps,
-            deadline,
-        )?;
+        let (mut problem, mut replay) = self.reconstruct_refining(&controls, finer, deadline)?;
         let mut error = TimeIntegrationError::between(
             self.case(),
             schedule,
@@ -677,12 +661,9 @@ impl PreparedProblem<'_> {
             // First compare hydraulic partitions at the original projection.
             // Then compare projections on the finer hydraulic partition. The
             // returned trajectory, not just the error estimate, uses both.
-            let (transport, transported) = self.reconstruct_refining(
-                &controls,
-                replay.time.component_grids(),
-                refine_transport(schedule.transport_substeps)?,
-                deadline,
-            )?;
+            let mut finer = replay.time.steps();
+            finer.transport_substeps = refine_transport(finer.transport_substeps)?;
+            let (transport, transported) = self.reconstruct_refining(&controls, finer, deadline)?;
             let defect =
                 TimeIntegrationError::between(self.case(), &replay, &transported, accuracy, true)?;
             refinement.transport_defect = defect.normalized_max;
@@ -698,13 +679,9 @@ impl PreparedProblem<'_> {
             replay = transported;
         }
         if self.routing.has_dispersion {
-            let coarse = if self.layout.schedule_time(&self.data.topology) == schedule.time
-                && self.routing.transport_substeps == schedule.transport_substeps
-            {
-                None
-            } else {
-                Some(self.on_time_before(&schedule.time, schedule.transport_substeps, deadline)?)
-            };
+            let coarse = (schedule.time != self.time)
+                .then(|| self.on_time(&schedule.time, deadline))
+                .transpose()?;
             let excess = problem.storage_path_error(
                 &replay,
                 accuracy,

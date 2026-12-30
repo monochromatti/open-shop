@@ -27,7 +27,6 @@ pub(crate) struct Plan {
     /// Time partitions of the controls. Absent for controls supplied by the
     /// caller, which are reconstructed on the steps of the case.
     pub(crate) time: Option<crate::ScheduleTime>,
-    pub(crate) transport_substeps: usize,
     verified_with: Option<TimeAccuracy>,
 }
 
@@ -36,7 +35,6 @@ impl Plan {
         Self {
             controls,
             time: Some(schedule.time.clone()),
-            transport_substeps: schedule.transport_substeps,
             verified_with: Some(accuracy.clone()),
         }
     }
@@ -127,14 +125,13 @@ impl SchedulingProblem<'_> {
                     && start.time.is_some()
                 {
                     let problem = &next.problem;
-                    start.time = Some(problem.layout.schedule_time(&problem.data.topology));
+                    start.time = Some(problem.time.clone());
                 }
                 next.plan = Some(start);
             } else if let Ok(controls) = start.controls.for_case(self.case(), next.case(), 0.) {
                 next.plan = Some(Plan {
                     controls,
                     time: None,
-                    transport_substeps: next.problem.routing.transport_substeps,
                     verified_with: None,
                 });
             }
@@ -177,7 +174,6 @@ impl SchedulingProblem<'_> {
         self.plan = Some(Plan {
             controls,
             time: None,
-            transport_substeps: self.problem.routing.transport_substeps,
             verified_with: None,
         });
         Ok(())
@@ -218,11 +214,7 @@ impl SchedulingProblem<'_> {
         };
         let mut physical = self
             .problem
-            .on_time_before(
-                time,
-                plan.transport_substeps,
-                crate::deadline::Deadline::default(),
-            )?
+            .on_time(time, crate::deadline::Deadline::default())?
             .reconstruct_before(&plan.controls, crate::deadline::Deadline::default())?;
         let (fine, error) = self.validate_replay(&physical, accuracy)?;
         if !physical.validation.feasible || !fine.validation.feasible || !error.converged() {
@@ -291,13 +283,9 @@ impl PreparedProblem<'_> {
                 "restart schedule has a different operating grid".into(),
             ));
         }
-        let problem = self.on_time_before(
-            &schedule.time,
-            schedule.transport_substeps,
-            crate::deadline::Deadline::default(),
-        )?;
-        let controls = problem.held_controls(schedule, &problem.mesh)?;
         let deadline = crate::deadline::Deadline::default();
+        let problem = self.on_time(&schedule.time, deadline)?;
+        let controls = problem.held_controls(schedule, &problem.mesh)?;
         let physical = problem.reconstruct_before(&controls, deadline)?;
         if !physical.validation.feasible {
             return Err(Error::Input(
@@ -310,7 +298,7 @@ impl PreparedProblem<'_> {
         let mut next = original.clone();
         next.previous_interval_hours = Some(mesh.duration[previous]);
         next.grid.drain(..edge);
-        next.transport_substeps = physical.transport_substeps;
+        next.transport_substeps = physical.time.transport_substeps();
 
         // Exact history needs the routed release series, rather than hydraulic
         // cell averages, because a delayed inflow can change inside a cell.

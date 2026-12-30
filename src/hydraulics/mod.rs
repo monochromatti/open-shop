@@ -103,12 +103,8 @@ struct StepDomain<'a> {
 }
 
 impl<'a> StepDomain<'a> {
-    fn local(
-        p: &PreparedProblem<'_>,
-        layout: &'a HydraulicLayout,
-        routing: &'a Routing,
-        group: usize,
-    ) -> Self {
+    fn new(p: &'a PreparedProblem<'_>, group: usize) -> Self {
+        let (layout, routing) = (&p.layout, &p.routing);
         let s = &p.case().system;
         let nr = s.reservoirs.len();
         let reservoirs: Vec<_> = (0..nr).filter(|&r| layout.component(r) == group).collect();
@@ -668,7 +664,7 @@ impl<'a> PressureSystems<'a> {
         let junction = nr..nr + p.data.topology.junctions.len();
         let domains = (0..=p.layout.components.count)
             .map(|group| {
-                let mut domain = StepDomain::local(p, &p.layout, &p.routing, group);
+                let mut domain = StepDomain::new(p, group);
                 domain.mesh = &p.mesh;
                 domain.outlets.clear();
                 let mut explicit = Vec::new();
@@ -1010,9 +1006,9 @@ impl PreparedProblem<'_> {
             columns.extend(mean(row, grid, self.layout.outlet(e).unwrap())?);
         }
         let mut previous: Vec<_> = s.reservoirs.iter().map(|r| r.initial_storage).collect();
-        let fine_grids = fine.time.component_grids();
+        let fine_grids = fine.time.steps().components;
         for (group, row) in defects.iter_mut().enumerate() {
-            let domain = StepDomain::local(self, &self.layout, &self.routing, group);
+            let domain = StepDomain::new(self, group);
             if domain.reservoirs.is_empty()
                 && domain.junctions.is_empty()
                 && domain.tunnels.is_empty()
@@ -1097,14 +1093,13 @@ impl PreparedProblem<'_> {
     /// Integrate each connected pressure system on its own cells. Directed
     /// river dependencies are solved upstream first; any river feedback has
     /// already been included in a shared implicit pressure system.
-    pub(crate) fn reconstruct_layout(
+    pub(crate) fn integrate(
         &self,
         controls: &Controls,
-        layout: &HydraulicLayout,
-        routing: &Routing,
         deadline: Deadline,
     ) -> Result<HydraulicTrajectory, Error> {
         controls.validate(self)?;
+        let (layout, routing) = (&self.layout, &self.routing);
         let s = &self.case().system;
         let nr = s.reservoirs.len();
         let nj = self.data.topology.junctions.len();
@@ -1130,7 +1125,7 @@ impl PreparedProblem<'_> {
         }
         let mut previous: Vec<_> = s.reservoirs.iter().map(|r| r.initial_storage).collect();
         for &group in &layout.components.order {
-            let domain = StepDomain::local(self, layout, routing, group);
+            let domain = StepDomain::new(self, group);
             if domain.reservoirs.is_empty()
                 && domain.junctions.is_empty()
                 && domain.tunnels.is_empty()

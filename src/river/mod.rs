@@ -760,19 +760,13 @@ mod tests {
             vec![fine.clone(), c.grid.clone()],
             vec![c.grid.clone(), fine.clone()],
         ] {
-            let layout = HydraulicLayout::local(&c, &p.data.topology, &grids).unwrap();
-            let routing = Routing::on_layout(
-                &c,
-                &p.data.topology,
-                &p.data.operating,
-                &layout,
-                2,
-                Deadline::default(),
-            )
-            .unwrap();
-            let mut local = p
-                .reconstruct_layout(&controls, &layout, &routing, Deadline::default())
-                .unwrap();
+            let steps = crate::model::time_layout::TimeSteps {
+                components: grids,
+                transport_substeps: 2,
+            };
+            let refined = p.on_steps(&steps, Deadline::default()).unwrap();
+            let (layout, routing) = (&refined.layout, &refined.routing);
+            let mut local = refined.integrate(&controls, Deadline::default()).unwrap();
             routing.complete_columns(&mut local.columns);
             let receiver = layout.node(1);
             for (k, w) in receiver.grid.windows(2).enumerate() {

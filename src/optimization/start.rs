@@ -16,7 +16,6 @@ pub(crate) struct DiscreteControls {
 pub(crate) struct StartingPoint {
     pub grid: Vec<f64>,
     pub time: crate::ScheduleTime,
-    pub transport_substeps: usize,
     pub controls: DiscreteControls,
     pub storage: Vec<Vec<f64>>,
     pub flow: Vec<Vec<f64>>,
@@ -133,7 +132,6 @@ impl StartingPoint {
             },
             grid: result.grid.clone(),
             time: result.time.clone(),
-            transport_substeps: result.transport_substeps,
             storage: result.storage.clone(),
             flow: result.unit_flow.clone(),
             tunnel_flow: result.tunnel_flow.clone(),
@@ -159,7 +157,6 @@ impl StartingPoint {
         Ok(Self {
             grid: grid.to_vec(),
             time: time.clone(),
-            transport_substeps: self.transport_substeps,
             controls: self.controls.clone(),
             tunnel_opening: self.tunnel_opening.clone(),
             storage: map_rows(&self.storage, |r, row| {

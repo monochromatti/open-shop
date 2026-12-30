@@ -10,8 +10,6 @@ pub struct Schedule {
     /// rows use the native partitions recorded in `time`.
     pub grid: Vec<f64>,
     pub time: crate::ScheduleTime,
-    /// Transport subdivisions per junction cell or reservoir operating interval.
-    pub transport_substeps: usize,
     /// Original decision times, hours; controls remain held on these intervals.
     pub operating_grid: Vec<f64>,
     /// Reservoir by native node-grid vertex, m³.

@@ -95,6 +95,38 @@ fn prescribed_releases() -> Controls {
         ..Default::default()
     }
 }
+#[test]
+fn income_adds_up_when_only_the_river_transport_is_refined() {
+    // Releases arrive at whole hours, so finer transport needs no other steps.
+    let mut case = network(1);
+    case.grid = vec![0., 1., 2., 3.];
+    let hours = vec![0., 1., 2.];
+    case.limits[0] = Limit::new("Inlet release", Quantity::flow("Inlet"))
+        .equal(Series::steps(hours.clone(), vec![20., 0., 10.]));
+    for river in &mut case.system.rivers {
+        river.transport = RiverTransport::Distributed {
+            curves: vec![
+                DelayCurve::new(0., hours.clone(), vec![0.2, 0.8]).unwrap(),
+                DelayCurve::new(40., hours.clone(), vec![0.8, 0.2]).unwrap(),
+            ],
+        };
+    }
+    let arrivals = Quantity::Flow {
+        through: vec![],
+        arriving: vec!["Outlet".into()],
+        inflow: Series::default(),
+    };
+    case.limits
+        .push(Limit::new("Arrival", arrivals).min(LimitValue::priced(12., 0.01)));
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut options = SolveOptions::default();
+    options.time_accuracy.absolute_storage = 500.;
+    let schedule = problem.refine(&prescribed_releases(), &options).unwrap();
+    assert_eq!(schedule.grid, case.grid);
+    assert!(schedule.time.transport_substeps() > 1);
+    let parts = problem.objective_components(&schedule).unwrap();
+    assert!((parts.total() - schedule.objective).abs() < 1e-6);
+}
 fn unaveraged_step(pond_storage: f64) -> (ScheduleCase, Controls) {
     let reservoir = |name: &str, initial_storage, capacity, elevation| Reservoir {
         initial_storage,

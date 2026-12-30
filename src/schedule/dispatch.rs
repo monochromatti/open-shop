@@ -74,13 +74,7 @@ impl PreparedProblem<'_> {
         let (refined, physical) = match self.reconstruct_before(controls, deadline) {
             Ok(s) => (None, s),
             Err(Error::HydraulicStep { .. }) => {
-                let grids = self.layout.schedule_time(&self.data.topology);
-                match self.reconstruct_refining(
-                    controls,
-                    grids.component_grids(),
-                    self.routing.transport_substeps,
-                    deadline,
-                ) {
+                match self.reconstruct_refining(controls, self.time.steps(), deadline) {
                     Ok((finer, s)) => (Some(finer), s),
                     Err(error)
                         if let Some(plan) = plan
@@ -184,17 +178,14 @@ impl PreparedProblem<'_> {
         // steps within each operating interval. Accuracy is established later
         // by the same independent refinement used for every schedule.
         let steps = start
-            .filter(|p| {
-                p.time != self.layout.schedule_time(&self.data.topology)
-                    || p.transport_substeps != self.routing.transport_substeps
-            })
+            .filter(|p| p.time != self.time)
             .map(|p| {
-                let mut grids = p.time.component_grids();
-                for grid in &mut grids {
+                let mut steps = p.time.steps();
+                for grid in &mut steps.components {
                     let mesh = TimeDiscretization::new(&self.case().grid, grid)?;
                     *grid = mesh.coarsened_grid();
                 }
-                self.on_components_before(&grids, p.transport_substeps, deadline)
+                self.on_steps(&steps, deadline)
             })
             .transpose()?;
         let mut run = Improvement {
@@ -622,8 +613,7 @@ impl Improvement<'_, '_> {
             Check::Failed(component) => (None, component),
             Check::Accepted | Check::Final => return Ok(None),
         };
-        let mut grids = result.time.component_grids();
-        let mut transport_substeps = result.transport_substeps;
+        let mut steps = result.time.steps();
         let excess = fine
             .as_ref()
             .map_or(f64::INFINITY, |(fine, _)| fine.validation.operating_limits);
@@ -633,27 +623,24 @@ impl Improvement<'_, '_> {
         let limits_only = resolved && excess <= self.excess / 2.;
         self.excess = excess;
         if let Some(component) = component {
-            if let Some(grid) = grids.get_mut(component) {
+            if let Some(grid) = steps.components.get_mut(component) {
                 *grid = bisect(grid);
             }
         } else if !limits_only {
-            (grids, transport_substeps) = self.problem().next_time_partitions(
+            steps = self.problem().next_steps(
                 result,
                 fine.as_ref().map(|(fine, refinement)| (fine, refinement)),
                 &self.options.time_accuracy,
                 self.deadline,
             )?;
         }
-        let same_steps = grids == result.time.component_grids()
-            && transport_substeps == result.transport_substeps;
+        let same_steps = steps == result.time.steps();
         if same_steps && !resolved {
             return Ok(None);
         }
         let initial = fine.as_ref().map_or(result, |(fine, _)| fine);
         let point = StartingPoint::from_schedule(self.problem(), initial)?;
-        let steps = self
-            .case
-            .on_components_before(&grids, transport_substeps, self.deadline)?;
+        let steps = self.case.on_steps(&steps, self.deadline)?;
         if let Some(fine) = fine.as_ref().and_then(|(_, r)| r.ranges.as_ref()) {
             let coarse = OperatingPoints::operating_ranges(self.physics(), result, self.deadline)?;
             let physical = &self.case.data.operating;

@@ -115,9 +115,8 @@ impl Trace {
 /// The warm start finishes by this share of the allowance.
 const INITIALIZATION_SHARE: f64 = 0.5;
 
-/// Controls to start from, with their time partitions and transport substeps
-/// if these are known.
-pub(super) type Start<'s> = (&'s Controls, Option<(&'s ScheduleTime, usize)>);
+/// Controls to start from, with their time partitions if these are known.
+pub(super) type Start<'s> = (&'s Controls, Option<&'s ScheduleTime>);
 
 /// Result of a search: the best schedule, and an upper bound for the time steps
 /// of the case or the reason why there is none.
@@ -224,23 +223,17 @@ impl PreparedProblem<'_> {
     pub(super) fn warm_start(
         &self,
         controls: &Controls,
-        time: Option<(&ScheduleTime, usize)>,
+        time: Option<&ScheduleTime>,
         deadline: Deadline,
     ) -> Result<Option<Schedule>, Error> {
         let result = match time {
-            Some((grid, transport_substeps)) => self
-                .on_time_before(grid, transport_substeps, deadline)
+            Some(time) => self
+                .on_time(time, deadline)
                 .and_then(|problem| problem.reconstruct_before(controls, deadline)),
             None => match self.reconstruct_before(controls, deadline) {
-                Err(Error::HydraulicStep { .. }) => {
-                    let grids = self
-                        .layout
-                        .schedule_time(&self.data.topology)
-                        .component_grids();
-                    let substeps = self.routing.transport_substeps;
-                    self.reconstruct_refining(controls, grids, substeps, deadline)
-                        .map(|(_, schedule)| schedule)
-                }
+                Err(Error::HydraulicStep { .. }) => self
+                    .reconstruct_refining(controls, self.time.steps(), deadline)
+                    .map(|(_, schedule)| schedule),
                 other => other,
             },
         };

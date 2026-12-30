@@ -105,16 +105,11 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
     let base = PreparedProblem::new(&case).unwrap();
     let coarse = vec![0., 1.];
     let fine = vec![0., 0.25, 0.5, 0.75, 1.];
-    let layout = crate::model::time_layout::HydraulicLayout::local(
-        &case,
-        &base.data.topology,
-        &[coarse, fine.clone()],
-    )
-    .unwrap();
-    let mesh = crate::numerics::time_grid::TimeDiscretization::new(&case.grid, &fine).unwrap();
-    let problem = base
-        .on_layout_before(mesh, layout, 1, Deadline::default())
-        .unwrap();
+    let steps = crate::model::time_layout::TimeSteps {
+        components: vec![coarse, fine],
+        transport_substeps: 1,
+    };
+    let problem = base.on_steps(&steps, Deadline::default()).unwrap();
     let discrete = crate::optimization::start::DiscreteControls {
         unit_on: vec![vec![true]],
         gate_position: vec![vec![0]],
@@ -153,14 +148,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         tunnel_opening: vec![vec![1.]],
         ..Default::default()
     };
-    let physical = problem
-        .reconstruct_layout(
-            &controls,
-            &problem.layout,
-            &problem.routing,
-            Deadline::default(),
-        )
-        .unwrap();
+    let physical = problem.integrate(&controls, Deadline::default()).unwrap();
     for (r, row) in variables.storage.iter().enumerate() {
         let spec = &case.system.reservoirs[r];
         for (t, variable) in row.iter().enumerate() {
@@ -196,9 +184,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
         activation_hours: 1.,
     });
     let reserve_base = PreparedProblem::new(&reserve_case).unwrap();
-    let reserve_problem = reserve_base
-        .on_components_before(&[vec![0., 1.], fine], 1, Deadline::default())
-        .unwrap();
+    let reserve_problem = reserve_base.on_steps(&steps, Deadline::default()).unwrap();
     let local = reserve_problem
         .dispatch_on_grid(
             discrete,
@@ -251,10 +237,7 @@ fn refined_hydraulics_preserve_original_setpoints_ramps_targets_and_energy() {
     let p = PreparedProblem::new(&case).unwrap();
     let coarse = p.reconstruct(&controls).unwrap();
     let fine = p
-        .on_mesh(
-            &[0., 0.125, 0.5, 0.75, 1.5, 2.],
-            p.routing.transport_substeps,
-        )
+        .on_mesh(&[0., 0.125, 0.5, 0.75, 1.5, 2.], 1)
         .unwrap()
         .reconstruct(&controls)
         .unwrap();
@@ -281,7 +264,7 @@ fn refined_hydraulics_preserve_original_setpoints_ramps_targets_and_energy() {
     case.limits[0] = ramp(9.);
     let p = PreparedProblem::new(&case).unwrap();
     let invalid = p
-        .on_mesh(&fine.grid, p.routing.transport_substeps)
+        .on_mesh(&fine.grid, 1)
         .unwrap()
         .reconstruct(&controls)
         .unwrap();
@@ -374,9 +357,7 @@ fn refined_dispatch_holds_discharge_and_charges_startup_once() {
         ..Default::default()
     };
     let p = PreparedProblem::new(&case).unwrap();
-    let fine = p
-        .on_mesh(&[0., 0.3, 1., 1.2, 1.5, 2.], p.routing.transport_substeps)
-        .unwrap();
+    let fine = p.on_mesh(&[0., 0.3, 1., 1.2, 1.5, 2.], 1).unwrap();
     let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     for &q in &result.unit_flow[0][2..] {
@@ -420,9 +401,7 @@ fn fixed_speed_pump_flows_follow_each_hydraulic_step_without_new_controls() {
         ..Default::default()
     };
     let p = PreparedProblem::new(&case).unwrap();
-    let fine = p
-        .on_mesh(&[0., 0.1, 0.4, 1.], p.routing.transport_substeps)
-        .unwrap();
+    let fine = p.on_mesh(&[0., 0.1, 0.4, 1.], 1).unwrap();
     let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     let mut storage = 3e6;
@@ -450,12 +429,7 @@ fn refined_dispatch_restores_feasibility_in_a_small_reservoir_with_delayed_arriv
         ..Default::default()
     };
     let p = PreparedProblem::new(&case).unwrap();
-    let fine = p
-        .on_mesh(
-            &[0., 0.1, 0.5, 0.75, 1., 1.25, 1.5],
-            p.routing.transport_substeps,
-        )
-        .unwrap();
+    let fine = p.on_mesh(&[0., 0.1, 0.5, 0.75, 1., 1.25, 1.5], 1).unwrap();
     let initial = fine.reconstruct(&controls).unwrap();
     assert!(!initial.validation.feasible);
     let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
@@ -524,11 +498,7 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
     let mut previous_error = f64::INFINITY;
     for steps in [1, 2, 4, 8, 16] {
         let grid: Vec<_> = (0..=steps).map(|k| 0.5 * k as f64 / steps as f64).collect();
-        let result = p
-            .on_mesh(&grid, p.routing.transport_substeps)
-            .unwrap()
-            .reconstruct(&controls)
-            .unwrap();
+        let result = p.on_mesh(&grid, 1).unwrap().reconstruct(&controls).unwrap();
         assert!(result.validation.feasible, "{:?}", result.validation);
         let (replay, estimate) = p
             .validate_replay(&result, &crate::TimeAccuracy::default())

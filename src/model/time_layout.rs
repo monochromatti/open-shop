@@ -182,10 +182,21 @@ impl PressureComponents {
     }
 }
 
+/// Numerical resolution of a schedule, chosen apart from its decisions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TimeSteps {
+    /// Edges of the hydraulic steps of each pressure component, hours.
+    pub components: Vec<Vec<f64>>,
+    /// Transport subdivisions per junction cell or reservoir operating interval.
+    pub transport_substeps: usize,
+}
+
 /// Native time edges (hours) for the rows of a physical schedule. Multiple
-/// objects can share one partition without duplicating its vertices.
+/// objects can share one partition without duplicating its vertices. Two
+/// schedules of a case use the same numerical model if these are equal.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScheduleTime {
+    transport_substeps: usize,
     partitions: Vec<Vec<f64>>,
     base: usize,
     components: Vec<usize>,
@@ -199,7 +210,8 @@ pub struct ScheduleTime {
 }
 impl ScheduleTime {
     pub(crate) fn validate(&self, operating: &[f64]) -> Result<(), Error> {
-        if self.partitions.is_empty()
+        if self.transport_substeps == 0
+            || self.partitions.is_empty()
             || self.base >= self.partitions.len()
             || [
                 &self.components,
@@ -238,6 +250,11 @@ impl ScheduleTime {
     }
     pub(crate) fn validate_schedule(&self, s: &crate::Schedule) -> Result<(), Error> {
         self.validate(&s.operating_grid)?;
+        if s.grid != self.observation_grid() {
+            return Err(Error::Input(
+                "the schedule grid must be the union of its time partitions".into(),
+            ));
+        }
         let rows = [
             (&s.storage, &self.nodes, true),
             (&s.head, &self.nodes, false),
@@ -280,11 +297,8 @@ impl ScheduleTime {
         }
         Ok(())
     }
-    pub(crate) fn observation_grid(&self) -> Vec<f64> {
-        let mut grid: Vec<_> = self.partitions.iter().flatten().copied().collect();
-        grid.sort_unstable_by(f64::total_cmp);
-        grid.dedup();
-        grid
+    fn observation_grid(&self) -> Vec<f64> {
+        union(self.partitions.iter().map(Vec::as_slice))
     }
     pub(crate) fn advance(&mut self, time: f64) {
         let mut distinct: Vec<Vec<f64>> = Vec::new();
@@ -317,11 +331,16 @@ impl ScheduleTime {
             }
         }
     }
-    pub(crate) fn component_grids(&self) -> Vec<Vec<f64>> {
-        self.components
-            .iter()
-            .map(|&k| self.partitions[k].clone())
-            .collect()
+    pub(crate) fn steps(&self) -> TimeSteps {
+        let grid = |&k: &usize| self.partitions[k].clone();
+        TimeSteps {
+            components: self.components.iter().map(grid).collect(),
+            transport_substeps: self.transport_substeps,
+        }
+    }
+    /// Transport subdivisions per junction cell or reservoir operating interval.
+    pub fn transport_substeps(&self) -> usize {
+        self.transport_substeps
     }
     pub fn node(&self, n: usize) -> &[f64] {
         &self.partitions[self.nodes[n]]
@@ -344,6 +363,14 @@ impl ScheduleTime {
     pub fn river_arrival(&self, e: usize) -> &[f64] {
         &self.partitions[self.river_arrival[e]]
     }
+}
+
+/// Every time in the given grids.
+fn union<'g>(grids: impl Iterator<Item = &'g [f64]>) -> Vec<f64> {
+    let mut times: Vec<_> = grids.flatten().copied().collect();
+    times.sort_unstable_by(f64::total_cmp);
+    times.dedup();
+    times
 }
 
 /// Time partitions used by the physical quantities in a watercourse.
@@ -412,7 +439,7 @@ impl HydraulicLayout {
             time.components.clone(),
             time.base,
         )?;
-        if &layout.schedule_time(topology) != time {
+        if &layout.schedule_time(topology, time.transport_substeps) != time {
             return Err(Error::Input(
                 "time partitions do not match the watercourse".into(),
             ));
@@ -491,20 +518,15 @@ impl HydraulicLayout {
             .collect();
         // The intersection cells of two partitions are obtained by joining
         // their vertices. Intern the result so repeated partitions share data.
-        let union = |grids: &mut Vec<TimeDiscretization>,
-                     mut indices: Vec<usize>|
+        let intern = |grids: &mut Vec<TimeDiscretization>,
+                      mut indices: Vec<usize>|
          -> Result<usize, Error> {
             indices.sort_unstable();
             indices.dedup();
             if indices.len() == 1 {
                 return Ok(indices[0]);
             }
-            let mut grid: Vec<_> = indices
-                .iter()
-                .flat_map(|&k| grids[k].grid.iter().copied())
-                .collect();
-            grid.sort_unstable_by(f64::total_cmp);
-            grid.dedup();
+            let grid = union(indices.iter().map(|&k| &grids[k].grid[..]));
             if let Some(k) = grids.iter().position(|m| m.grid == grid) {
                 Ok(k)
             } else {
@@ -516,7 +538,7 @@ impl HydraulicLayout {
         let mut plant_grid = Vec::with_capacity(s.plants.len());
         for members in &topology.plant_units {
             let (a, b) = topology.unit_nodes[members[0]];
-            plant_grid.push(union(&mut grids, vec![node_grid[a], node_grid[b]])?);
+            plant_grid.push(intern(&mut grids, vec![node_grid[a], node_grid[b]])?);
         }
         let reservoir_grid = |name: &str| {
             s.reservoirs
@@ -572,7 +594,7 @@ impl HydraulicLayout {
                         .filter_map(|(e, &r)| (r == Some(i)).then_some(tunnel_grid[e])),
                 );
                 sources.extend(upstream[i].iter().map(|&j| emission[j].unwrap()));
-                emission[i] = Some(union(&mut grids, sources)?);
+                emission[i] = Some(intern(&mut grids, sources)?);
                 remaining -= 1;
             }
             if remaining == before {
@@ -604,8 +626,19 @@ impl HydraulicLayout {
         })
     }
 
-    pub fn schedule_time(&self, topology: &crate::model::Topology) -> ScheduleTime {
+    /// The steps at which all quantities change, for observations in common.
+    pub fn common_mesh(&self) -> Result<TimeDiscretization, Error> {
+        let grid = union(self.grids.iter().map(|m| &m.grid[..]));
+        TimeDiscretization::new(&self.operating.grid, &grid)
+    }
+
+    pub fn schedule_time(
+        &self,
+        topology: &crate::model::Topology,
+        transport_substeps: usize,
+    ) -> ScheduleTime {
         ScheduleTime {
+            transport_substeps,
             partitions: self.grids.iter().map(|m| m.grid.clone()).collect(),
             base: self.river_base,
             components: self.component_grid.clone(),

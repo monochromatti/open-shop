@@ -82,8 +82,7 @@ impl<'a> SchedulingProblem<'a> {
 
     fn start(&self) -> Option<solve::Start<'_>> {
         let plan = self.plan.as_ref()?;
-        let time = plan.time.as_ref().map(|t| (t, plan.transport_substeps));
-        Some((&plan.controls, time))
+        Some((&plan.controls, plan.time.as_ref()))
     }
 
     /// Improve continuous dispatch while holding discrete decisions fixed.
