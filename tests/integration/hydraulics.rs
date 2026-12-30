@@ -1042,3 +1042,28 @@ fn a_limit_broken_on_only_one_of_the_time_partitions_leaves_a_schedule_unverifie
     assert!(!replay.validation.feasible);
     assert!(!schedule.is_verified());
 }
+
+#[test]
+fn a_loaded_schedule_with_damaged_time_steps_is_refused() {
+    let case = pressure_loop();
+    let controls = Controls {
+        commitment: vec![vec![true; 2]],
+        unit_flow: vec![vec![30.; 2]],
+        tunnel_opening: vec![vec![1.; 2]; 2],
+        ..Default::default()
+    };
+    let stored = serde_json::to_value(reconstruct(&case, &controls)).unwrap();
+    let mut missing = stored.clone();
+    missing["time"]["components"][0] = 9.into();
+    let mut empty = stored;
+    empty["time"]["partitions"][0] = serde_json::json!([]);
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let accuracy = TimeAccuracy::default();
+    for damaged in [missing, empty] {
+        let schedule: Schedule = serde_json::from_value(damaged).unwrap();
+        let replayed = problem.validate_replay(&schedule, &accuracy);
+        assert!(matches!(replayed, Err(Error::Input(_))));
+        let verified = problem.verify(&schedule, &accuracy);
+        assert!(matches!(verified, Err(Error::Input(_))));
+    }
+}

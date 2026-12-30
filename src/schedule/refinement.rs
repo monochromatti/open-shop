@@ -650,11 +650,12 @@ impl PreparedProblem<'_> {
                 "replay requires finite storages, flows and objective matching the case".into(),
             ));
         }
+        // This also checks the time steps, which are used below.
+        let controls = self.held_controls(schedule)?;
         let mut finer = schedule.time.steps();
         for grid in &mut finer.components {
             *grid = bisect(grid);
         }
-        let controls = self.held_controls(schedule)?;
         let (mut problem, mut replay) = self.reconstruct_refining(&controls, finer, deadline)?;
         let mut error = TimeIntegrationError::between(
             self.case(),
