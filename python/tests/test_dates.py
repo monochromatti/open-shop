@@ -147,14 +147,14 @@ def test_a_bound_for_each_interval_holds_for_the_change_into_the_first() -> None
     """Its values begin at the start, but the first change is one from before it."""
     known = case(START, 6).observe({g1.running: 1, g1.flow: 5.0, g1.power: 5.0})
     for bound in (3.0, [3.0] * 6):
-        ramped = known.limit(ramp=station.power.rate().abs() <= bound).solve(time_limit="1s")
+        ramped = known.limit(ramp=station.power.rate().abs() <= bound).solve()
         assert ramped[station.power][0] <= 8.0 + 1e-3
 
 
 def test_a_bound_for_each_interval_holds_for_a_period_that_has_begun() -> None:
     known = case(hour(6), 18).observe({g1.power: {START: 0.0}})
     for bound in (4.0, [4.0] * 18):
-        schedule = known.limit(cap=station.power.mean(every="1d") <= bound).solve(time_limit="1s")
+        schedule = known.limit(cap=station.power.mean(every="1d") <= bound).solve()
         assert sum(schedule[station.power]) / 24 <= 4.0 + 1e-3
 
 

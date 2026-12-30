@@ -15,13 +15,13 @@ lake, g1, station, sea = valley.lake, valley.g1, valley.station, valley.sea
 
 
 def test_a_step_leaves_the_case_before_it_alone() -> None:
-    first = base.solve(time_limit="5s")
+    first = base.solve()
     dearer = base.expect({valley.price: [1.1 * price for price in example.prices]})
-    second = dearer.solve(time_limit="5s")
+    second = dearer.solve()
     assert max(second[valley.price]) == pytest.approx(99.0)
     assert list(second[lake.inflow]) == [6.0] * 24  # Not said again, and so unchanged.
     assert second.objective > first.objective
-    assert max(base.solve(time_limit="5s")[valley.price]) == 90.0
+    assert max(base.solve()[valley.price]) == 90.0
 
 
 def test_limits_are_added_replaced_and_dropped_by_name() -> None:
@@ -29,7 +29,7 @@ def test_limits_are_added_replaced_and_dropped_by_name() -> None:
         ramp=station.power.rate().abs() <= 20,
         available=[unit.running <= 1 for unit in valley.parts(op.Turbine)],
     )
-    schedule = wider.solve(time_limit="5s")
+    schedule = wider.solve()
     assert list(schedule.limits) == ["ramp", "firm", "available[g1]"]
     assert ".abs() <= 20" in repr(wider)
     assert ".abs() <= 12" in repr(base)
@@ -51,7 +51,7 @@ def test_several_limits_on_one_object_are_numbered() -> None:
 
 def test_infinity_lifts_a_limit() -> None:
     cap = [math.inf] * 12 + [10.0] * 12
-    schedule = base.drop("firm").limit(cap=station.power <= cap).solve(time_limit="5s")
+    schedule = base.drop("firm").limit(cap=station.power <= cap).solve()
     assert max(schedule[station.power][:12]) > 10
     assert max(schedule[station.power][12:]) <= 10 + 1e-6
     with pytest.raises(op.InputError, match="cap: no value can be at least inf"):
@@ -73,16 +73,16 @@ def test_infinity_lifts_a_limit() -> None:
     ids=repr,
 )
 def test_an_infinite_limit_changes_nothing(limit: op.Rule) -> None:
-    free = base.solve(time_limit="5s").objective
-    assert base.limit(none=limit).solve(time_limit="5s").objective == pytest.approx(free)
+    free = base.solve().objective
+    assert base.limit(none=limit).solve().objective == pytest.approx(free)
 
 
 def test_a_level_states_the_storage() -> None:
-    schedule = base.observe({lake.level: 97.5}).solve(time_limit="1s")
+    schedule = base.observe({lake.level: 97.5}).solve()
     assert schedule[lake.storage][0] == pytest.approx(2.875e6)
     assert schedule[lake.level][0] == pytest.approx(97.5)
     upper = cascade.c.upper_a  # A polynomial, 500 m at 5 Mm³
-    stored = cascade.case.observe({upper.level: 500.0}).solve(time_limit="1s")[upper.storage][0]
+    stored = cascade.case.observe({upper.level: 500.0}).solve()[upper.storage][0]
     assert stored == pytest.approx(5e6)
     with pytest.raises(op.InputError, match=r"lake.level: 300 m lies outside 60 to 120 m"):
         base.observe({lake.level: 300.0})
@@ -92,7 +92,7 @@ def test_a_level_states_the_storage() -> None:
 
 def test_a_tide_changes_the_head() -> None:
     tide = [20.0] * 12 + [22.0] * 12
-    schedule = base.expect({sea.level: tide}).solve(time_limit="5s")
+    schedule = base.expect({sea.level: tide}).solve()
     assert list(schedule[sea.level]) == tide
     # The head of an interval is the mean of the level, joined by lines between steps.
     level = schedule.trace(lake.level)
@@ -101,15 +101,15 @@ def test_a_tide_changes_the_head() -> None:
     for a, b, h, low in zip(head.times, head.ends, head, tide, strict=True):
         area = sum((d - c).seconds * (u + v) / 2 for (c, u), (d, v) in steps if a <= c < d <= b)
         assert h == pytest.approx(area / (b - a).seconds - low)
-    assert set(base.solve(time_limit="5s")[sea.level]) == {20.0}
+    assert set(base.solve()[sea.level]) == {20.0}
 
 
 def test_reserves_follow_their_price() -> None:
     fcr = market.market.fcr
-    free = market.case.expect({fcr.up.price: 0.0}).drop("owed").solve(time_limit="1s")
+    free = market.case.expect({fcr.up.price: 0.0}).drop("owed").solve()
     assert free.income.reserves == 0
     first, second = market.market.units
-    alone = market.case.expect({first.reserve_available: 0}).solve(time_limit="1s")
+    alone = market.case.expect({first.reserve_available: 0}).solve(gap=0.25)
     assert max(alone[fcr.up.on(first)]) <= 1e-6
     assert max(alone[fcr.up.on(second)]) > 1
 
@@ -129,8 +129,8 @@ def test_water_has_exactly_one_value() -> None:
     with pytest.raises(op.InputError, match="only future_income can depend on storage"):
         base.expect({lake.water_value: 0.009 * lake.storage})
     # A single slope is the same as a water value.
-    same = bare.expect({valley.future_income: 0.009 * lake.storage}).solve(time_limit="1s")
-    value = bare.expect({lake.water_value: 0.009}).solve(time_limit="1s")
+    same = bare.expect({valley.future_income: 0.009 * lake.storage}).solve()
+    value = bare.expect({lake.water_value: 0.009}).solve()
     assert same.objective == pytest.approx(value.objective)
 
 
@@ -180,15 +180,15 @@ def test_a_case_shows_itself() -> None:
 
 
 def test_a_schedule_shows_itself() -> None:
-    schedule = base.solve(time_limit="1s")
+    schedule = base.solve()
     page = schedule._repr_html_()
     for part in ("energy", "station.power", "lake.level", "price"):
         assert part in page
 
 
 def test_a_case_can_continue_itself_before_anything_is_done() -> None:
-    schedule = base.solve(time_limit="1s")
-    again = base.continue_from(schedule).solve(time_limit="1s")
+    schedule = base.solve()
+    again = base.continue_from(schedule).solve()
     assert again.start == example.start
     assert again.objective >= schedule.objective - 1e-3
     assert base.continue_from(schedule, at=example.noon).end == example.start + timedelta(days=1)

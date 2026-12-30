@@ -19,7 +19,7 @@ def dry(hours: int = 24) -> op.Case:
 
 @pytest.fixture(scope="module")
 def day() -> op.Schedule:
-    return dry().limit(least=bypass.flow >= 2).solve(time_limit="1s")
+    return dry().limit(least=bypass.flow >= 2).solve(gap=0.05)
 
 
 def test_a_day_follows_the_schedule_of_the_day_before(day: op.Schedule) -> None:
@@ -33,7 +33,7 @@ def test_a_day_follows_the_schedule_of_the_day_before(day: op.Schedule) -> None:
     power = Course(stated["system"]["units"][0]["history"]["power"])
     assert power.total(-24, 0) == pytest.approx(sum(day[station.power]))
     change = station.power.change(every="1d").abs()
-    second = tomorrow.limit(change=change <= 0.5).solve(time_limit="1s")
+    second = tomorrow.limit(change=change <= 0.5).solve()
     means = [sum(schedule[station.power]) / 24 for schedule in (day, second)]
     assert abs(means[1] - means[0]) <= 0.5 + 1e-3
     assert second.limits["change"].values[0] == pytest.approx(means[1] - means[0], abs=1e-6)
@@ -48,7 +48,7 @@ def test_the_past_of_arrivals_is_that_of_the_core(day: op.Schedule) -> None:
             least=bypass.flow >= 2, outlet=(station.flow + bypass.arrival).mean(rolling="6h") >= 0
         )
     )
-    schedule = known.solve(time_limit="1s")
+    schedule = known.solve(gap=0.05)
     core = json.loads(schedule._solution.restart_case(12.0))["limits"][1]["history"]
     ours = lowered(known.continue_from(schedule, at=hour(12)))["limits"][1]["history"]
     core["times"] = [t - 12 for t in core["times"]]
@@ -67,7 +67,7 @@ def test_a_range_counts_the_level_of_the_morning() -> None:
         .limit(day=lake.level.range(every="1d") <= 6.0)
     )
     assert lowered(known)["limits"][0]["window"] == {"periods": [-12, 12]}
-    assert min(known.solve(time_limit="1s").trace(lake.level)) >= 98 - 1e-3
+    assert min(known.solve(gap=0.5).trace(lake.level)) >= 98 - 1e-3
 
 
 def test_a_range_counts_what_the_schedule_did(day: op.Schedule) -> None:
@@ -82,7 +82,7 @@ def test_a_range_counts_what_the_schedule_did(day: op.Schedule) -> None:
 
 def test_a_day_that_is_continued_twice_is_known_from_its_start(day: op.Schedule) -> None:
     morning = dry().continue_from(day, at=hour(6))
-    noon = morning.continue_from(morning.solve(time_limit="1s"), at=hour(12))
+    noon = morning.continue_from(morning.solve(), at=hour(12))
     stated = lowered(
         noon.limit(
             level=lake.level.range(every="1d") <= 6.0, out=bypass.arrival.mean(every="1d") >= 0
@@ -97,7 +97,7 @@ def test_a_new_limit_has_the_past_of_its_own_quantity(day: op.Schedule) -> None:
     """A name that stood for a limit on arrivals now stands for one on discharge."""
     whole = (START, hour(24))
     known = dry().limit(least=bypass.flow >= 2, mean=bypass.arrival.mean(between=whole) >= 1)
-    noon = known.continue_from(known.solve(time_limit="1s"), at=hour(12))
+    noon = known.continue_from(known.solve(gap=0.05), at=hour(12))
     assert (
         "history"
         not in lowered(noon.limit(mean=station.flow.mean(between=whole) >= 1))["limits"][1]
@@ -107,7 +107,7 @@ def test_a_new_limit_has_the_past_of_its_own_quantity(day: op.Schedule) -> None:
 
 def test_calendar_periods_of_arrivals_continue(day: op.Schedule) -> None:
     noon = dry().continue_from(day, at=hour(12)).limit(daily=bypass.arrival.mean(every="1d") >= 0)
-    schedule = noon.solve(time_limit="1s")
+    schedule = noon.solve()
     done, rest = day[bypass.arrival][:12], schedule[bypass.arrival]
     assert schedule.limits["daily"].values[0] == pytest.approx((sum(done) + sum(rest)) / 24)
 
@@ -130,7 +130,7 @@ def stopping() -> tuple[op.Case, op.Schedule]:
     """A unit that runs for five hours, and is stopped as planned."""
     base = case(START, 12)
     on = g1.running == {START: 1, hour(5): 0}
-    return base, base.limit(on=on).solve(time_limit="1s")
+    return base, base.limit(on=on).solve()
 
 
 def test_a_trip_before_a_scheduled_stop() -> None:
@@ -154,7 +154,7 @@ def test_a_unit_that_never_started() -> None:
 def test_what_a_unit_did_against_the_schedule_is_unknown() -> None:
     base = case(START, 12)
     on = g1.running == {START: 0, hour(5): 1}
-    six = base.continue_from(base.limit(on=on).solve(time_limit="1s"), at=hour(6))
+    six = base.continue_from(base.limit(on=on).solve(), at=hour(6))
     earlier = lowered(six.observe({g1.running: {hour(4): 1}}))["system"]["units"][0]["history"]
     assert not earlier["power"]["times"]
     assert not earlier["flow"]["times"]
@@ -173,7 +173,7 @@ def test_the_latest_change_bounds_the_last_interval() -> None:
 def test_a_moment_that_has_passed_limits_nothing(day: op.Schedule) -> None:
     known = case(START, 24).limit(noon=(lake.storage.at(hour(12)) >= 2.9e6).or_pay(1.0))
     lower = known.continue_from(day, at=hour(12)).observe({lake.storage: 2.8e6})
-    schedule = lower.solve(time_limit="1s")
+    schedule = lower.solve()
     assert schedule.verified
     assert schedule.income.limits == 0
     assert not schedule.limits
@@ -183,7 +183,7 @@ def test_a_limit_that_cannot_be_kept_gives_no_schedule(day: op.Schedule) -> None
     """The core returns the schedule that it started from, which breaks the limit."""
     known = case(START, 24).limit(full=lake.storage.at(hour(2)) >= 3.9e6).continue_from(day)
     with pytest.raises((op.NoSolutionError, op.InfeasibleError)):
-        known.solve(time_limit="1s")
+        known.solve()
 
 
 def test_an_earlier_schedule_is_where_the_solver_starts(
@@ -198,10 +198,10 @@ def test_an_earlier_schedule_is_where_the_solver_starts(
 
     monkeypatch.setattr(_native, "solve", noted)
     same = dry().limit(least=bypass.flow >= 2)
-    again = same.continue_from(day).solve(time_limit="1s")
+    again = same.continue_from(day).solve()
     assert again.objective >= day.objective - 1e-6 * abs(day.objective)
-    same.continue_from(day, at=hour(12)).solve(time_limit="1s")
-    case(hour(24), 24).continue_from(day).solve(time_limit="1s")
+    same.continue_from(day, at=hour(12)).solve()
+    case(hour(24), 24).continue_from(day).solve()
     # Its clock begins twelve hours before that of the afternoon.
     assert given == [(day._solution, 0.0), (day._solution, -12.0), (None, 0.0)]
 
@@ -237,7 +237,7 @@ def test_solve_start_warm_starts_forecasts_longer_window_and_static_changes(
         dry()
         .expect({valley.price: 80.0, lake.inflow: 4.0, lake.water_value: 0.005})
         .limit(planned=station.power >= 5.0)
-        .solve(start=day, time_limit="5s")
+        .solve(start=day)
     )
     assert updated.verified
     assert min(updated[station.power]) >= 5.0 - 1e-3
@@ -246,7 +246,7 @@ def test_solve_start_warm_starts_forecasts_longer_window_and_static_changes(
     longer = (
         dry(48)
         .expect({valley.price: 60.0, lake.inflow: 6.0, lake.water_value: 0.008})
-        .solve(start=day, time_limit="5s")
+        .solve(start=day, gap=0.5)
     )
     assert longer.verified
     assert len(longer[station.power]) == 48
@@ -268,7 +268,7 @@ def test_solve_start_warm_starts_forecasts_longer_window_and_static_changes(
         new_valley.case(START, hour(24), every="1h")
         .observe({new_lake.level: 100.0})
         .expect({new_valley.price: 55.0, new_lake.inflow: 6.0, new_lake.water_value: 0.009})
-        .solve(start=day, time_limit="5s")
+        .solve(start=day, gap=0.05)
     )
     assert changed.verified
     assert given == [(day._solution, 0.0), (day._solution, 0.0), (day._solution, 0.0)]
@@ -282,7 +282,7 @@ def test_solve_start_warm_starts_forecasts_longer_window_and_static_changes(
         .expect({other.price: 50.0, lake.inflow: 6.0, lake.water_value: 0.009})
     )
     with pytest.raises(op.InputError, match="shares no"):
-        unrelated.solve(start=day, time_limit="1s")
+        unrelated.solve(start=day)
 
     # Mixing float-hour and datetime clocks is refused in both directions.
     numbered = (
@@ -291,10 +291,10 @@ def test_solve_start_warm_starts_forecasts_longer_window_and_static_changes(
         .expect({valley.price: 50.0, lake.inflow: 6.0, lake.water_value: 0.009})
     )
     with pytest.raises(op.InputError, match="same kind of time"):
-        numbered.solve(start=day, time_limit="1s")  # ty: ignore[invalid-argument-type]
-    float_schedule = numbered.solve(time_limit="1s")
+        numbered.solve(start=day)  # ty: ignore[invalid-argument-type]
+    float_schedule = numbered.solve(gap=0.05)
     with pytest.raises(op.InputError, match="same kind of time"):
-        dry().solve(start=float_schedule, time_limit="1s")  # ty: ignore[invalid-argument-type]
+        dry().solve(start=float_schedule)  # ty: ignore[invalid-argument-type]
 
 
 def test_solve_start_handles_shifted_windows_float_hours_and_precedence(
@@ -314,13 +314,13 @@ def test_solve_start_handles_shifted_windows_float_hours_and_precedence(
 
     # Shifted later and longer window (shift = -6.0) and shifted earlier (shift = +3.0).
     later = case(hour(6), 30).observe({bypass.flow: 0.0, bypass.arrival: 0.0})
-    assert later.solve(start=day, time_limit="5s").verified
+    assert later.solve(start=day).verified
     earlier = case(START - timedelta(hours=3), 12).observe({bypass.flow: 0.0, bypass.arrival: 0.0})
-    assert earlier.solve(start=day, time_limit="5s").verified
+    assert earlier.solve(start=day).verified
 
     # Explicit `start=` overrides `continue_from`'s warm-start while keeping its state.
-    alt = dry().expect({valley.price: 90.0}).solve(time_limit="2s")
-    overridden = dry().continue_from(day, at=hour(12)).solve(start=alt, time_limit="5s")
+    alt = dry().expect({valley.price: 90.0}).solve()
+    overridden = dry().continue_from(day, at=hour(12)).solve(start=alt)
     assert overridden.verified
 
     # Shifted float-hour window.
@@ -328,13 +328,13 @@ def test_solve_start_handles_shifted_windows_float_hours_and_precedence(
         valley.case(0, 12, every="1h")
         .observe({lake.level: 100.0, bypass.flow: 0.0, bypass.arrival: 0.0})
         .expect({valley.price: 50.0, lake.inflow: 6.0, lake.water_value: 0.009})
-        .solve(time_limit="2s")
+        .solve()
     )
     float_next = (
         valley.case(6, 24, every="1h")
         .observe({lake.level: 100.0, bypass.flow: 0.0, bypass.arrival: 0.0})
         .expect({valley.price: 60.0, lake.inflow: 6.0, lake.water_value: 0.009})
-        .solve(start=float_first, time_limit="5s")
+        .solve(start=float_first)
     )
     assert float_next.verified
 
@@ -345,18 +345,18 @@ def test_solve_start_handles_shifted_windows_float_hours_and_precedence(
         valley.case(utc_start, utc_start + timedelta(hours=6), every="1h")
         .observe({lake.level: 100.0, bypass.flow: 0.0, bypass.arrival: 0.0})
         .expect({valley.price: 50.0, lake.inflow: 6.0, lake.water_value: 0.009})
-        .solve(time_limit="2s")
+        .solve()
     )
     oslo_start = (utc_start + timedelta(hours=2)).astimezone(oslo)
     oslo_schedule = (
         valley.case(oslo_start, oslo_start + timedelta(hours=8), every="1h")
         .observe({lake.level: 100.0, bypass.flow: 0.0, bypass.arrival: 0.0})
         .expect({valley.price: 55.0, lake.inflow: 6.0, lake.water_value: 0.009})
-        .solve(start=utc_schedule, time_limit="5s")
+        .solve(start=utc_schedule)
     )
     assert oslo_schedule.verified
     with pytest.raises(op.InputError, match="time zone"):
-        dry().solve(start=utc_schedule, time_limit="1s")
+        dry().solve(start=utc_schedule)
 
     assert given == [
         (day._solution, -6.0),

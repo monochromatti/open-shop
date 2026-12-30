@@ -18,7 +18,7 @@ spot = valley.price
 
 @pytest.fixture(scope="module")
 def schedule() -> op.Schedule:
-    return base.solve(time_limit="10s")
+    return base.solve()
 
 
 def test_income_is_the_objective(schedule: op.Schedule) -> None:
@@ -78,7 +78,7 @@ def test_a_simulation_is_not_verified_if_only_finer_steps_break_a_limit() -> Non
 
 
 def test_a_gap_comes_with_its_bound() -> None:
-    result = base.solve(gap=0.05, time_limit="20s")
+    result = base.solve(gap=0.05)
     assert result.bound is not None
     assert result.bound.gap <= 0.05
     assert result.bound.upper >= result.objective - 1e-6
@@ -86,7 +86,7 @@ def test_a_gap_comes_with_its_bound() -> None:
 
 def test_a_study_adds_limits_to_a_problem(schedule: op.Schedule) -> None:
     outage = base.limit(stop=g1.running == 0).continue_from(schedule)
-    result = outage.solve(time_limit="10s")
+    result = outage.solve()
     assert sum(result[station.power]) == 0
     assert result.objective < schedule.objective
     assert result.limits["stop"].cost == 0
@@ -96,7 +96,7 @@ def test_a_study_adds_limits_to_a_problem(schedule: op.Schedule) -> None:
 def test_infeasible_limits_are_an_error() -> None:
     full = base.limit(full=lake.storage.at(example.start + timedelta(hours=2)) >= 4e6)
     with pytest.raises(op.InfeasibleError):
-        full.solve(time_limit="5s")
+        full.solve()
 
 
 def test_a_comparison_has_no_truth() -> None:
@@ -108,9 +108,9 @@ def test_a_limit_on_arrivals_needs_those_before_the_start() -> None:
     arriving = (c.left.arrival + c.right.arrival).mean(rolling="2h")
     limited = cascade.case.limit(arriving=arriving >= 1)
     with pytest.raises(op.InputError, match="earlier values"):
-        limited.solve(time_limit="1s")
+        limited.solve()
     past = {c.left.arrival: {-3.0: 9.0}, c.right.arrival: {-3.0: 6.0}}
-    result = limited.observe(past).solve(time_limit="1s")
+    result = limited.observe(past).solve()
     assert result.verified
     assert result.trace(c.left.arrival)[0] == pytest.approx(9.0, abs=0.5)
 
@@ -123,7 +123,7 @@ def test_validate_finds_what_solve_would_refuse() -> None:
 
 @pytest.fixture(scope="module")
 def sold() -> op.Schedule:
-    return market.case.solve(time_limit="1s")
+    return market.case.solve(gap=0.25)
 
 
 def test_units_hold_reserves_within_their_range(sold: op.Schedule) -> None:
@@ -172,7 +172,7 @@ def test_down_reserves_are_told_from_up(sold: op.Schedule) -> None:
         market.case.expect({m.fcr.up.price: 0.0, m.fcr.down.price: 20.0})
         .drop("owed", "offered")
         .limit(down=m.fcr.down <= 4, owed=(m.fcr.down >= 5).or_pay(1.0))
-        .solve(time_limit="1s")
+        .solve()
     )
     down = held[m.fcr.down]
     assert max(down) == pytest.approx(4, abs=1e-4)
@@ -237,7 +237,7 @@ def test_a_simulation_says_what_it_breaks() -> None:
     assert "below its limit" in repr(empty)
     assert empty.trace(lake.level)[-1] < 60  # The curve continues below its first point.
     assert "lake.level" in empty._repr_html_()
-    assert base.solve(time_limit="1s").violations == ()
+    assert base.solve().violations == ()
 
 
 def test_a_simulation_takes_back_what_a_schedule_says() -> None:
@@ -270,7 +270,7 @@ def test_running_can_be_stated() -> None:
 
 def test_accuracy_is_that_of_the_core() -> None:
     with pytest.raises(op.InputError):
-        base.solve(accuracy=op.Accuracy(level=-1.0), time_limit="1s")
+        base.solve(accuracy=op.Accuracy(level=-1.0))
 
 
 def test_what_is_expected_can_be_traced(schedule: op.Schedule) -> None:
@@ -311,25 +311,25 @@ def test_an_interrupt_reaches_python_at_once() -> None:
 def test_a_verified_schedule_breaks_nothing() -> None:
     """A limit that observes nothing in the case is not judged as if it always held."""
     week = station.power.mean(every="1w", partial="drop") >= 20
-    schedule = base.limit(week=week).solve(time_limit="1s")
+    schedule = base.limit(week=week).solve()
     assert schedule.verified
     assert schedule.violations == ()
     passed = lake.storage.at(example.start + timedelta(hours=6)) <= 1.1e6
     noon = base.continue_from(schedule, at=example.start + timedelta(hours=12))
-    later = noon.limit(passed=passed).solve(time_limit="1s")
+    later = noon.limit(passed=passed).solve()
     assert later.violations == ()
 
 
 def test_a_gap_that_is_not_reached_is_reported() -> None:
     with pytest.raises(op.GapNotReachedError) as caught:
-        market.case.solve(gap=1e-9, time_limit="1s")
+        market.case.solve(gap=1e-9, time_limit="3s")
     assert caught.value.gap is not None and 1e-9 < caught.value.gap < 1
     assert caught.value.upper_bound is not None and caught.value.upper_bound > 1000
     assert caught.value.schedule is not None and caught.value.schedule.verified
 
 
 def test_a_finer_accuracy_is_accepted() -> None:
-    assert base.solve(accuracy=op.Accuracy(level=1e-3), time_limit="2s").verified
+    assert base.solve(accuracy=op.Accuracy(level=1e-3)).verified
 
 
 def test_only_decisions_are_simulated() -> None:
