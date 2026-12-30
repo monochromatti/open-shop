@@ -125,7 +125,7 @@ pub(crate) fn evaluate(
     let tunnel_flow = rows(&routing.columns.tunnels);
     let mut river_withdrawal = rows(&routing.columns.withdrawals);
     for (r, row) in river_withdrawal.iter_mut().enumerate() {
-        if layout.outlet(r).is_none() {
+        if layout.withdrawal(r).is_none() {
             *row = vec![0.; layout.river_base().dt.len()];
         }
     }
@@ -233,12 +233,8 @@ pub(crate) fn evaluate(
     schedule.objective = objective.total();
     schedule.terminal_income = objective.terminal_income;
     schedule.validation = validate(problem, &schedule, &values, tolerance);
-    schedule.validation.operating_limits = schedule
-        .validation
-        .operating_limits
-        .max(excess)
-        .max(reserve_error);
-    schedule.validation.feasible &= excess.max(reserve_error) <= tolerance;
+    let excess = excess.max(reserve_error);
+    schedule.validation.include_excess(excess, tolerance);
     Ok(schedule)
 }
 
@@ -396,16 +392,12 @@ impl PreparedProblem<'_> {
         }
     }
 
-    /// Recover controls from a trajectory on this problem's mesh. Adjustable
+    /// Recover controls from a trajectory for this problem. Adjustable
     /// discharge is held, while fixed-speed pump discharge is a state.
-    pub(crate) fn held_controls(
-        &self,
-        schedule: &Schedule,
-        mesh: &crate::numerics::time_grid::TimeDiscretization,
-    ) -> Result<Controls, Error> {
+    pub(crate) fn held_controls(&self, schedule: &Schedule) -> Result<Controls, Error> {
+        schedule.time.validate_schedule(schedule)?;
         let controls = schedule.controls()?;
-        if schedule.grid != mesh.grid
-            || schedule.operating_grid != self.case().grid
+        if schedule.operating_grid != self.case().grid
             || schedule.unit_flow.len() != self.case().system.units.len()
         {
             return Err(Error::Input(
@@ -475,8 +467,7 @@ impl PreparedProblem<'_> {
             .unwrap_or(&self.operating_points)
             .residual(self, &physical)?
             .max(path_excess);
-        physical.validation.operating_limits = physical.validation.operating_limits.max(excess);
-        physical.validation.feasible &= excess <= PHYSICAL;
+        physical.validation.include_excess(excess, PHYSICAL);
         deadline.check()?;
         Ok(physical)
     }

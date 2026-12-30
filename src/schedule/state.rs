@@ -209,9 +209,7 @@ impl SchedulingProblem<'_> {
         schedule: &Schedule,
         accuracy: &TimeAccuracy,
     ) -> Result<(), Error> {
-        let mesh =
-            crate::numerics::time_grid::TimeDiscretization::new(&self.case().grid, &schedule.grid)?;
-        let controls = self.problem.held_controls(schedule, &mesh)?;
+        let controls = self.problem.held_controls(schedule)?;
         self.plan = Some(self.verified_plan(controls, &schedule.time, accuracy.clone())?);
         Ok(())
     }
@@ -222,9 +220,8 @@ impl SchedulingProblem<'_> {
         time: &ScheduleTime,
         accuracy: TimeAccuracy,
     ) -> Result<Plan, Error> {
-        let deadline = crate::deadline::Deadline::default();
-        let physical = (self.problem.on_time(time, deadline)?).reconstruct(&controls)?;
-        let schedule = VerifiedSchedule::new(self.verify(physical, &accuracy)?)
+        let schedule = self.problem.verify(&controls, time, &accuracy)?;
+        let schedule = VerifiedSchedule::new(schedule)
             .ok_or_else(|| Error::Input("saved schedule failed physical verification".into()))?;
         Ok(Plan::Verified {
             controls,
@@ -312,7 +309,7 @@ impl PreparedProblem<'_> {
         }
         let deadline = crate::deadline::Deadline::default();
         let problem = self.on_time(&schedule.time, deadline)?;
-        let controls = problem.held_controls(schedule, &problem.mesh)?;
+        let controls = problem.held_controls(schedule)?;
         let physical = problem.reconstruct_before(&controls, deadline)?;
         if !physical.validation.feasible {
             return Err(Error::Input(

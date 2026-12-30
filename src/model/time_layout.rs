@@ -397,7 +397,7 @@ pub(crate) struct HydraulicLayout {
     unit_grid: Vec<usize>,
     plant_grid: Vec<usize>,
     tunnel_grid: Vec<usize>,
-    outlet_grid: Vec<Option<usize>>,
+    withdrawal_grid: Vec<Option<usize>>,
     river_grid: Vec<usize>,
     river_emission: Vec<usize>,
     /// Grid for the local inflow at a river junction. The release partition
@@ -551,7 +551,7 @@ impl HydraulicLayout {
                 .position(|r| r.name == name)
                 .map(|r| node_grid[r])
         };
-        let outlet_grid: Vec<_> = (topology.river_sources.iter())
+        let withdrawal_grid: Vec<_> = (topology.river_sources.iter())
             .map(|r| r.map(|r| node_grid[r]))
             .collect();
         // Emitting partitions propagate only through river junctions. A
@@ -563,7 +563,7 @@ impl HydraulicLayout {
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                if outlet_grid[i].is_some() {
+                if withdrawal_grid[i].is_some() {
                     vec![]
                 } else {
                     s.rivers
@@ -583,7 +583,7 @@ impl HydraulicLayout {
                     continue;
                 }
                 let mut sources = vec![base];
-                sources.extend(outlet_grid[i]);
+                sources.extend(withdrawal_grid[i]);
                 sources.extend(
                     topology
                         .unit_outfalls
@@ -624,7 +624,7 @@ impl HydraulicLayout {
             unit_grid,
             plant_grid,
             tunnel_grid,
-            outlet_grid,
+            withdrawal_grid,
             river_grid,
             river_emission,
             river_base: base,
@@ -657,7 +657,7 @@ impl HydraulicLayout {
             plants: self.plant_grid.clone(),
             tunnels: self.tunnel_grid.clone(),
             river_withdrawal: self
-                .outlet_grid
+                .withdrawal_grid
                 .iter()
                 .map(|g| g.unwrap_or(self.river_base))
                 .collect(),
@@ -681,8 +681,8 @@ impl HydraulicLayout {
     pub fn tunnel(&self, tunnel: usize) -> &TimeDiscretization {
         &self.grids[self.tunnel_grid[tunnel]]
     }
-    pub fn outlet(&self, reach: usize) -> Option<&TimeDiscretization> {
-        self.outlet_grid[reach].map(|g| &self.grids[g])
+    pub fn withdrawal(&self, reach: usize) -> Option<&TimeDiscretization> {
+        self.withdrawal_grid[reach].map(|g| &self.grids[g])
     }
     pub fn river_emission(&self, reach: usize) -> &TimeDiscretization {
         &self.grids[self.river_emission[reach]]

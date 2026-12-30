@@ -22,6 +22,7 @@ use crate::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
+use std::ops::{Index, IndexMut};
 
 /// What is limited. Objects are given by name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -412,7 +413,7 @@ pub(crate) enum Part {
 /// The quantity with its names resolved.
 #[derive(Clone, Debug)]
 pub(crate) enum Measured {
-    Rate(MeasuredRate),
+    FlowOrPower(FlowOrPower),
     Stored(Stored),
     /// Head at a junction, or level at a boundary, by node.
     NodeHead(usize),
@@ -427,7 +428,7 @@ pub(crate) enum Measured {
 
 /// A flow or power. It has a mean over a window.
 #[derive(Clone, Debug)]
-pub(crate) enum MeasuredRate {
+pub(crate) enum FlowOrPower {
     Flow {
         through: Vec<Part>,
         arriving: Vec<usize>,
@@ -498,11 +499,48 @@ impl ResolvedLimit {
     }
 }
 
-/// Changes over an interval that rate limits permit, as positive numbers.
+/// Direction of a change of flow or power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Up,
+    Down,
+}
+
+impl Direction {
+    pub const BOTH: [Self; 2] = [Self::Up, Self::Down];
+
+    pub fn sign(self) -> f64 {
+        match self {
+            Self::Up => 1.,
+            Self::Down => -1.,
+        }
+    }
+}
+
+/// One value for each direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ChangeLimit {
-    pub up: Option<f64>,
-    pub down: Option<f64>,
+pub(crate) struct Directed<T> {
+    pub up: T,
+    pub down: T,
+}
+
+impl<T> Index<Direction> for Directed<T> {
+    type Output = T;
+    fn index(&self, direction: Direction) -> &T {
+        match direction {
+            Direction::Up => &self.up,
+            Direction::Down => &self.down,
+        }
+    }
+}
+
+impl<T> IndexMut<Direction> for Directed<T> {
+    fn index_mut(&mut self, direction: Direction) -> &mut T {
+        match direction {
+            Direction::Up => &mut self.up,
+            Direction::Down => &mut self.down,
+        }
+    }
 }
 
 fn least(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -532,7 +570,7 @@ impl<'a> Narrowing<'a> {
     }
     pub fn flow(limits: &'a [ResolvedLimit], machine: Machine, measure: Measure) -> Self {
         Self::new(limits, measure, |m| {
-            matches!(m, Measured::Rate(MeasuredRate::Flow { through, .. })
+            matches!(m, Measured::FlowOrPower(FlowOrPower::Flow { through, .. })
                 if through[..] == [Part::Machine(machine)])
         })
     }
@@ -540,7 +578,7 @@ impl<'a> Narrowing<'a> {
         Self::new(
             limits,
             measure,
-            |m| matches!(m, Measured::Rate(MeasuredRate::Power(of)) if of[..] == [machine]),
+            |m| matches!(m, Measured::FlowOrPower(FlowOrPower::Power(of)) if of[..] == [machine]),
         )
     }
     pub fn is_empty(&self) -> bool {
@@ -581,14 +619,14 @@ impl<'a> Narrowing<'a> {
         }
         Ok(first)
     }
-    /// Change that rate limits permit from `a` to `b`.
-    pub fn change(&self, a: f64, b: f64) -> ChangeLimit {
-        self.0.iter().fold(ChangeLimit::default(), |change, l| {
+    /// Changes that rate limits permit from `a` to `b`, as positive numbers.
+    pub fn change(&self, a: f64, b: f64) -> Directed<Option<f64>> {
+        self.0.iter().fold(Directed::default(), |change, l| {
             let [down, up] = l.input.sides().map(|s| {
                 s.and_then(|s| s.value.integral(a, b))
                     .filter(|v| v.is_finite())
             });
-            ChangeLimit {
+            Directed {
                 up: least(change.up, up),
                 down: least(change.down, down.map(|v| -v)),
             }
@@ -713,7 +751,7 @@ pub(crate) fn measured(case: &ScheduleCase, quantity: &Quantity) -> Result<Measu
             if inflow.values().iter().any(|q| *q < 0.) {
                 return Err("added inflow must not be negative".into());
             }
-            Measured::Rate(MeasuredRate::Flow {
+            Measured::FlowOrPower(FlowOrPower::Flow {
                 through: summed(case, through)?,
                 arriving: distinct(arriving, |name| {
                     position(s.rivers.iter().map(|x| &x.name), name)
@@ -729,7 +767,7 @@ pub(crate) fn measured(case: &ScheduleCase, quantity: &Quantity) -> Result<Measu
             };
             let machines: Option<Vec<_>> = summed(case, names)?.into_iter().map(machine).collect();
             let machines = machines.filter(|m| !m.is_empty());
-            Measured::Rate(MeasuredRate::Power(
+            Measured::FlowOrPower(FlowOrPower::Power(
                 machines.ok_or("power belongs to units and plants")?,
             ))
         }
@@ -903,16 +941,16 @@ fn place(
     let window = limit.observed();
     let priced = limit.priced();
     // Limits on one object that a range or a rate of the object expresses.
-    let added = matches!(measured, Measured::Rate(MeasuredRate::Flow { inflow, .. })
+    let added = matches!(measured, Measured::FlowOrPower(FlowOrPower::Flow { inflow, .. })
         if inflow.values().iter().any(|q| *q > 0.));
     let single = match measured {
-        Measured::Rate(MeasuredRate::Flow {
+        Measured::FlowOrPower(FlowOrPower::Flow {
             through, arriving, ..
         }) if arriving.is_empty() && !added => match through[..] {
             [Part::Machine(machine)] => Some((machine, true)),
             _ => None,
         },
-        Measured::Rate(MeasuredRate::Power(machines)) => match machines[..] {
+        Measured::FlowOrPower(FlowOrPower::Power(machines)) => match machines[..] {
             [machine] => Some((machine, false)),
             _ => None,
         },
@@ -1006,7 +1044,7 @@ fn place(
             unsupported("storage and level are limited at every moment or at one time")
         }
         (
-            Measured::Rate(MeasuredRate::Flow {
+            Measured::FlowOrPower(FlowOrPower::Flow {
                 through, arriving, ..
             }),
             Value,
@@ -1017,13 +1055,13 @@ fn place(
             ([], [r]) if !added => Ok(Place::Moments(Stream::Arriving(*r))),
             _ => unsupported("a sum of flows is limited by its mean over a window"),
         },
-        (Measured::Rate(_), Value | Change, Intervals | Periods(_) | Rolling(_))
-        | (Measured::Rate(_), Rate, Intervals) => Ok(Place::Windows),
+        (Measured::FlowOrPower(_), Value | Change, Intervals | Periods(_) | Rolling(_))
+        | (Measured::FlowOrPower(_), Rate, Intervals) => Ok(Place::Windows),
         _ => unsupported("this measure cannot be taken of the quantity in such a window"),
     }
 }
 
-impl MeasuredRate {
+impl FlowOrPower {
     /// Values that the rate can take within the horizon, from the physical
     /// data alone.
     pub fn possible(&self, system: &HydroSystem, topology: &Topology) -> Bounds {

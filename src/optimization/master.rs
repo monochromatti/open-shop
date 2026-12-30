@@ -1,7 +1,7 @@
 //! The linear master: storage, flows, routing, water balance and unit
 //! commitment on the hydraulic grid.
 //!
-//! Indices: units `g`, plants `p`, reservoirs `r`, tunnels `e`, outlets `k`,
+//! Indices: units `g`, plants `p`, reservoirs `r`, tunnels `e`, rivers `i`,
 //! transfers `f`, hydraulic steps `t` inside operating intervals `j = j(t)`.
 //! Every row is a relaxation of the physical model on the hydraulic grid, so
 //! the optimum bounds the objective of any verified schedule from above.
@@ -12,7 +12,7 @@
 //!   q[g,t] ≥ 0        unit discharge / q̄, held over j except fixed-speed pumps
 //!   P[g,t] ≥ 0        electrical power / P̄_g
 //!   Q[e,t]            tunnel flow / q̄, within the hull of gate-position ranges
-//!   R[k,t]            outlet withdrawal / q̄, held over j for controlled gates
+//!   R[i,t]            river withdrawal  / q̄, held over j for controlled gates
 //!   F[f] ≥ 0          routed transfer / q̄
 //!   z[g,j] ∈ {0,1},   y[g,j] ∈ [0,1] start,   u[p,j] ∈ [0,1] plant on
 //!
@@ -212,6 +212,7 @@ impl<'m> Master<'m> {
         let mut all_start = Vec::new();
         let mut all_stop = Vec::new();
         for (g, unit) in system.units.iter().enumerate() {
+            assert_eq!(columns.len(), problem.routing.columns.units[g].start);
             let power_scale = unit.power.max.max(1.);
             let mut starts = Vec::new();
             let mut stops = Vec::new();
@@ -368,6 +369,7 @@ impl<'m> Master<'m> {
         let nt = mesh.dt.len();
         for (e, intervals) in operating.tunnels.iter().enumerate() {
             let prepared = &topology.tunnels[e];
+            assert_eq!(columns.len(), routing.columns.tunnels[e].start);
             for t in 0..nt {
                 let j = mesh.interval[t];
                 let interval = &intervals[j];
@@ -399,6 +401,7 @@ impl<'m> Master<'m> {
             }
         }
         for (r, row) in withdrawal.iter().enumerate() {
+            assert_eq!(columns.len(), routing.columns.withdrawals[r].start);
             for ((t, &q), &j) in row.iter().enumerate().zip(&mesh.interval) {
                 // Only the controllable portion is withdrawn from storage.
                 // A single command is held across hydraulic steps.

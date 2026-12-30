@@ -457,6 +457,8 @@ impl ScheduleCase {
                     None => LossLaw::Passage(Arc::new(PreparedPassage::new(passage))),
                 },
             };
+            let fall = prepared.passage().is_some_and(|p| p.falls());
+            assert_eq!(prepared.falls(), fall);
             for (node, sign) in [(Some(source), -1.), (prepared.receiver(), 1.)] {
                 if let Some(row) = node.and_then(|n| tunnel_incidence.get_mut(n)) {
                     row.push((i, sign));

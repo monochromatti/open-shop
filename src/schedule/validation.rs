@@ -125,7 +125,7 @@ impl Checks<'_> {
     /// A commanded withdrawal is nonnegative and held over its operating interval.
     fn withdrawals(&mut self) {
         for (e, withdrawal) in self.schedule.river_withdrawal.iter().enumerate() {
-            let Some(mesh) = self.problem.layout.outlet(e) else {
+            let Some(mesh) = self.problem.layout.withdrawal(e) else {
                 continue;
             };
             for (t, &interval) in mesh.interval.iter().enumerate() {

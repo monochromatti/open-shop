@@ -125,13 +125,13 @@ impl DischargeColumns {
         self.withdrawals.iter().any(|r| r.contains(&column))
     }
 
-    /// Column values in m³/s from the rows of every unit, tunnel and river.
-    pub fn values(
+    /// Column values, in m³/s, from the rows of every unit, tunnel and river.
+    pub fn values<T: Clone>(
         &self,
-        flow: &[Vec<f64>],
-        tunnel: &[Vec<f64>],
-        withdrawal: &[Vec<f64>],
-    ) -> Vec<f64> {
+        flow: &[Vec<T>],
+        tunnel: &[Vec<T>],
+        withdrawal: &[Vec<T>],
+    ) -> Vec<T> {
         let mut values = Vec::with_capacity(self.len);
         for (ranges, rows) in [
             (&self.units, flow),
@@ -403,7 +403,7 @@ impl Routing {
         let columns = DischargeColumns::new(
             (0..s.units.len()).map(|g| steps(layout.unit_flow(g))),
             (0..s.tunnels.len()).map(|e| steps(layout.tunnel(e))),
-            (0..s.rivers.len()).map(|r| layout.outlet(r).map_or(0, steps)),
+            (0..s.rivers.len()).map(|r| layout.withdrawal(r).map_or(0, steps)),
         );
         paths::build(
             case,
@@ -481,7 +481,6 @@ impl Routing {
     }
 }
 
-/// Interior stationary point of a quadratic on [0,1], from its three values.
 /// Partition each release into reference-distribution fluxes. Only J−1
 /// nonlinear fluxes are needed: the last equals total release minus the others.
 /// Every arrival and inventory observation reuses this partition, so its size

@@ -995,7 +995,7 @@ fn a_level_limit_at_a_junction_restricts_the_flow_to_it() {
 }
 
 #[test]
-fn a_limit_that_only_finer_steps_break_leaves_a_schedule_unverified() {
+fn a_limit_broken_on_only_one_of_the_time_partitions_leaves_a_schedule_unverified() {
     // The lake drains through a pipe. One step for the hour drains it slightly
     // more than finer steps do, so a limit at its end can lie between the two.
     let mut case = ScheduleCase::new(
@@ -1020,17 +1020,22 @@ fn a_limit_that_only_finer_steps_break_leaves_a_schedule_unverified() {
     };
     let last = |s: &Schedule| *s.storage[0].last().unwrap();
     let accuracy = TimeAccuracy::default();
-    let between = {
-        let problem = SchedulingProblem::new(&case).unwrap();
-        let schedule = problem.reconstruct(&controls).unwrap();
-        let (fine, _) = problem.validate_replay(&schedule, &accuracy).unwrap();
-        (last(&schedule) + last(&fine)) / 2.
-    };
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let unlimited = problem.reconstruct(&controls).unwrap();
+    let (fine, _) = problem.validate_replay(&unlimited, &accuracy).unwrap();
+    let between = (last(&unlimited) + last(&fine)) / 2.;
     let drained = Limit::new("Drained", Quantity::storage("Lake")).at(1.);
+    let mut raised = case.clone();
+    raised.limits.push(drained.clone().min(between));
+    let problem = SchedulingProblem::new(&raised).unwrap();
+    // Only the steps of the schedule miss this limit, which it has not met before.
+    let schedule = problem.verify(&unlimited, &accuracy).unwrap();
+    assert!(schedule.replay.as_ref().unwrap().passed());
+    assert!(!schedule.is_verified());
     case.limits.push(drained.max(between));
     let problem = SchedulingProblem::new(&case).unwrap();
     let schedule = problem.reconstruct(&controls).unwrap();
-    let schedule = problem.verify(schedule, &accuracy).unwrap();
+    let schedule = problem.verify(&schedule, &accuracy).unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     let replay = schedule.replay.as_ref().unwrap();
     assert!(replay.time_error.converged(), "{replay:?}");

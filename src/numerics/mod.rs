@@ -15,8 +15,9 @@ pub(crate) struct Discharge;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ModelVariable;
 
-/// Sparse affine expression `c + Σᵢ aᵢ xᵢ`. `X` tells what `xᵢ` is, so that an
-/// index of one kind cannot be taken for another.
+/// Sparse affine expression `c + Σᵢ aᵢ xᵢ`. `X` tells what `xᵢ` is, so that
+/// expressions of different kinds cannot be mixed. Whoever builds one chooses `X`
+/// to match the indices.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LinearForm<X = Discharge> {
     pub constant: f64,

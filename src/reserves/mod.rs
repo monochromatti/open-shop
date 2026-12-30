@@ -2,12 +2,11 @@
 
 use crate::operation::{
     data::OperatingData,
-    limits::{Machine, Measure, Narrowing},
+    limits::{Directed, Direction, Machine, Measure, Narrowing},
 };
 use crate::{Error, ScheduleCase, Series, UnitMode, model::Topology};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::ops::{Index, IndexMut};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,50 +95,6 @@ pub struct ReserveSchedule {
     pub down_shortfall: Vec<Vec<f64>>,
     pub revenue: f64,
     pub shortfall_cost: f64,
-}
-
-/// Direction in which activation of a reserve changes the power.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Direction {
-    Up,
-    Down,
-}
-
-impl Direction {
-    pub const BOTH: [Self; 2] = [Self::Up, Self::Down];
-
-    pub fn sign(self) -> f64 {
-        match self {
-            Self::Up => 1.,
-            Self::Down => -1.,
-        }
-    }
-}
-
-/// One value for each direction.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Directed<T> {
-    pub up: T,
-    pub down: T,
-}
-
-impl<T> Index<Direction> for Directed<T> {
-    type Output = T;
-    fn index(&self, direction: Direction) -> &T {
-        match direction {
-            Direction::Up => &self.up,
-            Direction::Down => &self.down,
-        }
-    }
-}
-
-impl<T> IndexMut<Direction> for Directed<T> {
-    fn index_mut(&mut self, direction: Direction) -> &mut T {
-        match direction {
-            Direction::Up => &mut self.up,
-            Direction::Down => &mut self.down,
-        }
-    }
 }
 
 impl ReserveCapacity {
@@ -352,10 +307,7 @@ pub(crate) fn response_allowance(
         Output::Power => Narrowing::power(&operating.limits, machine, Measure::Rate),
     };
     let change = rates.change(time, time + hours);
-    match direction {
-        Direction::Up => change.up,
-        Direction::Down => change.down,
-    }
+    change[direction]
 }
 
 mod model;

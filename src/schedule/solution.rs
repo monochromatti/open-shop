@@ -56,7 +56,8 @@ pub struct Schedule {
 
 impl Schedule {
     /// Whether the schedule keeps every limit, on its own steps and on finer
-    /// ones, and the finer steps change it by no more than the accuracy.
+    /// ones, and the finer steps change it by no more than the accuracy. This reads
+    /// `validation` and `replay`; verify a schedule again after changing it.
     pub fn is_verified(&self) -> bool {
         self.validation.feasible && self.replay.as_ref().is_some_and(|r| r.passed())
     }
@@ -126,6 +127,14 @@ pub struct Validation {
     pub pressure_balance: f64,
     /// Maximum bound violation divided by the quantity's scale.
     pub operating_limits: f64,
+}
+
+impl Validation {
+    /// Include the scaled excess over another limit.
+    pub(crate) fn include_excess(&mut self, excess: f64, tolerance: f64) {
+        self.operating_limits = self.operating_limits.max(excess);
+        self.feasible &= excess <= tolerance;
+    }
 }
 impl Validation {
     /// Record how far a quantity lies outside its limits, relative to its scale.

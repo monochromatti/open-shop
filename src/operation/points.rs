@@ -2,7 +2,7 @@
 //! operating interval. Instantaneous pressure equations do not advance storage.
 
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
-use crate::reserves::Directed;
+use crate::operation::limits::Directed;
 use crate::{
     Bounds, Error, PreparedProblem, Schedule,
     numerics::LinearForm,

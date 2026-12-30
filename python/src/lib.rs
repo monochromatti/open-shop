@@ -197,7 +197,7 @@ fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
     interruptible(py, move || {
         let problem = SchedulingProblem::from_owned(case)?;
         let schedule = problem.reconstruct(&controls)?;
-        let schedule = problem.verify(schedule, &TimeAccuracy::default())?;
+        let schedule = problem.verify(&schedule, &TimeAccuracy::default())?;
         Ok(Solution {
             problem,
             schedule,

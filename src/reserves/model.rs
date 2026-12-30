@@ -1,8 +1,9 @@
 //! Reserve allocation rows and the nonlinear station response equations.
 
-use super::{Directed, Direction, Output, ReserveCapacity, response_allowance};
+use super::{Output, ReserveCapacity, response_allowance};
 use crate::PreparedProblem;
 use crate::numerics::accuracy::EQUATION;
+use crate::operation::limits::{Directed, Direction};
 use crate::{Error, operation::limits::Machine};
 use oximo::{expr::VarId, prelude::*};
 

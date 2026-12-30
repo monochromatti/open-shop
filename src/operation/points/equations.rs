@@ -313,7 +313,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         };
         let storage = start.storage.iter().enumerate();
         let withdrawal = |(e, row): (usize, &Vec<f64>)| {
-            (layout.outlet(e)).map_or(0., |mesh| row[point.rate_cell(mesh)])
+            (layout.withdrawal(e)).map_or(0., |mesh| row[point.rate_cell(mesh)])
         };
         HydraulicState {
             storage: storage

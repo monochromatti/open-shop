@@ -245,7 +245,7 @@ enum Transfer {
 }
 
 /// Substitute fixed columns and retain the nonlinear transport chain in
-/// topological order. A transfer with no live inputs is evaluated just once.
+/// topological order. The unknowns are sorted by column. A transfer with no live inputs is evaluated just once.
 fn restrict_flow<'a>(
     form: &crate::numerics::LinearForm,
     routing: &'a crate::river::Routing,
@@ -886,11 +886,12 @@ fn hydraulic_step_in_domain(
         let tunnels = tunnels.map(|&e| discharges.tunnel(e, interval));
         let rivers = domain.rivers.iter();
         let rivers = rivers.map(|&r| discharges.withdrawal(r, interval));
-        let unknowns: Vec<_> = (pumps.zip(at.pumps..))
+        let mut unknowns: Vec<_> = (pumps.zip(at.pumps..))
             .chain(tunnels.zip(at.tunnels..))
             .chain(rivers.zip(at.rivers..))
             .map(|(column, index)| (column, index, scales[index]))
             .collect();
+        unknowns.sort_unstable_by_key(|&(column, ..)| column);
         StepRouting::new(domain, interval, columns, &unknowns, x.len())
     };
     let step = HydraulicStep {
@@ -974,7 +975,7 @@ impl PreparedProblem<'_> {
             })?,
             &map_rows(&fine.river_withdrawal, |r, row| {
                 let grid = fine.time.river_withdrawal(r);
-                (self.layout.outlet(r)).map_or(Ok(vec![]), |mesh| mean(row, grid, mesh))
+                (self.layout.withdrawal(r)).map_or(Ok(vec![]), |mesh| mean(row, grid, mesh))
             })?,
         );
         let mut previous: Vec<_> = s.reservoirs.iter().map(|r| r.initial_storage).collect();

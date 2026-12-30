@@ -101,10 +101,11 @@ impl<'a> SchedulingProblem<'a> {
         self.problem.reconstruct(controls)
     }
 
-    /// Replay a schedule on finer steps, and record the outcome in it for
-    /// [`Schedule::is_verified`].
-    pub fn verify(&self, schedule: Schedule, accuracy: &TimeAccuracy) -> Result<Schedule, Error> {
-        self.problem.verify(schedule, accuracy)
+    /// Reconstruct the controls of a schedule on its own time steps, and replay them
+    /// on finer ones. [`Schedule::is_verified`] of the result covers both.
+    pub fn verify(&self, schedule: &Schedule, accuracy: &TimeAccuracy) -> Result<Schedule, Error> {
+        let controls = self.problem.held_controls(schedule)?;
+        self.problem.verify(&controls, &schedule.time, accuracy)
     }
 
     /// Independently integrate controls on finer hydraulic and transport partitions.

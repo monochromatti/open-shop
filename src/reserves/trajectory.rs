@@ -1,9 +1,8 @@
 //! Independent reconstruction of the station response and market costs.
 
-use super::{
-    Directed, Direction, Output, ReserveCapacity, ReserveData, ReserveSchedule, response_allowance,
-};
+use super::{Output, ReserveCapacity, ReserveData, ReserveSchedule, response_allowance};
 use crate::numerics::accuracy::{EQUATION, ROUNDING};
+use crate::operation::limits::{Directed, Direction};
 use crate::{Error, PreparedProblem, operation::limits::Machine};
 use nalgebra::{DMatrix, DVector};
 use num_dual::{Dual64, DualNum};

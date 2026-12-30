@@ -113,11 +113,11 @@ pub enum BoundScope {
 }
 
 /// An upper bound on the income of every schedule on the time steps of the case,
-/// compared with a verified one.
+/// compared with a feasible one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObjectiveBound {
     pub scope: BoundScope,
-    /// Income of the verified schedule on its own time steps.
+    /// Income of the feasible schedule on its own time steps.
     pub feasible_value: f64,
     /// Income of the same controls on the time steps of the case, which the bound
     /// concerns. It differs from `feasible_value` by the error of these steps.

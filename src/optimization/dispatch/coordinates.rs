@@ -197,7 +197,7 @@ impl DispatchVariables {
         let rivers = case.system.rivers.len();
         let mut river_withdrawal = vec![vec![0.; case.intervals()]; rivers];
         for (river, ids) in self.river_withdrawal.iter().enumerate() {
-            let Some(mesh) = layout.outlet(river) else {
+            let Some(mesh) = layout.withdrawal(river) else {
                 continue;
             };
             for (j, cells) in mesh.cells.iter().enumerate() {
@@ -256,9 +256,10 @@ impl DispatchVariables {
             ids.iter().map(|i| base + scale * x[i.index()]).collect()
         };
         let storage = self.storage.iter().zip(&problem.case().system.reservoirs);
-        let units = self.flow.iter().zip(&self.unit_flow_scale);
-        let tunnels = self.tunnel_flow.iter().zip(&self.tunnel_flow_scale);
-        let rivers = self.river_withdrawal.iter().zip(&self.river_flow_scale);
+        let flows = |rows: &[Vec<VarId>], scale: &[f64]| -> Vec<Vec<f64>> {
+            let rows = rows.iter().zip(scale);
+            rows.map(|(ids, &scale)| values(ids, 0., scale)).collect()
+        };
         let states = HydraulicTrajectory {
             storage: storage
                 .map(|(ids, r)| values(ids, r.storage.min, r.storage.max - r.storage.min))
@@ -266,9 +267,11 @@ impl DispatchVariables {
             junction_head: (self.junction_head.iter())
                 .map(|ids| values(ids, 0., 1.))
                 .collect(),
-            columns: (units.chain(tunnels).chain(rivers))
-                .flat_map(|(ids, &scale)| values(ids, 0., scale))
-                .collect(),
+            columns: problem.routing.columns.values(
+                &flows(&self.flow, &self.unit_flow_scale),
+                &flows(&self.tunnel_flow, &self.tunnel_flow_scale),
+                &flows(&self.river_withdrawal, &self.river_flow_scale),
+            ),
             iterations: 0,
         };
         let tolerance = tolerance.max(PHYSICAL);

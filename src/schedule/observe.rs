@@ -15,7 +15,7 @@ use crate::model::Node;
 use crate::operation::history::previous_sum;
 use crate::operation::limit_equations::object_histories;
 use crate::operation::limits::{
-    Machine, Measured, MeasuredRate, Part, Stored, measured, validate_values,
+    FlowOrPower, Machine, Measured, Part, Stored, measured, validate_values,
 };
 use crate::{Error, Limit, LimitOutcome, Measure, Quantity, Schedule, ScheduleCase, Window};
 
@@ -149,7 +149,7 @@ fn course(
     };
     let one = |course| Ok(vec![(1., course)]);
     let terms: Result<Vec<(f64, Course)>, Error> = match measured {
-        Measured::Rate(MeasuredRate::Flow {
+        Measured::FlowOrPower(FlowOrPower::Flow {
             through,
             arriving,
             inflow,
@@ -168,7 +168,7 @@ fn course(
             terms.push((1., Course::new(grid, &means)));
             Ok(terms)
         }
-        Measured::Rate(MeasuredRate::Power(machines)) => {
+        Measured::FlowOrPower(FlowOrPower::Power(machines)) => {
             Ok(machines.iter().map(|&m| (1., power(m))).collect())
         }
         Measured::Stored(Stored::Volume(r)) => one(Course::new(time.node(*r), &s.storage[*r])),
@@ -232,7 +232,7 @@ pub(crate) fn observe(
     }
     // A held state changes from one window to the next, as a mean does.
     let measured_rate = match &found {
-        Measured::Rate(rate) => Some(rate),
+        Measured::FlowOrPower(rate) => Some(rate),
         _ => None,
     };
     let means = measured_rate.is_some();
@@ -268,7 +268,7 @@ pub(crate) fn observe(
             // Without a value of the added flow before the start, the first change is unknown.
             let mut before = previous.and_then(|p| {
                 let inflow = match measured_rate {
-                    Some(MeasuredRate::Flow { inflow, .. }) if !own => inflow.before(start)?,
+                    Some(FlowOrPower::Flow { inflow, .. }) if !own => inflow.before(start)?,
                     _ => 0.,
                 };
                 Some((p.mean + inflow, start - p.hours / 2.))

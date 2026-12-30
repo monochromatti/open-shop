@@ -22,6 +22,7 @@ use crate::river::{TransferEquation, transport::ReleaseFraction};
 use crate::{
     Bounds, Efficiency, ElectricalEfficiency, Error, PreparedProblem, ReferenceLevel, StorageCurve,
     UnitMode,
+    operation::limits::Direction,
     operation::{
         limit_equations::LimitVariables,
         limits::{Machine, State},
@@ -31,7 +32,7 @@ use crate::{
     optimization::master::{Generation, Master},
     optimization::nlp::linear_expression,
     optimization::rows,
-    reserves::{Direction, Output, ReserveVariables, response_allowance},
+    reserves::{Output, ReserveVariables, response_allowance},
 };
 use oximo::prelude::*;
 

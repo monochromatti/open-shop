@@ -582,9 +582,16 @@ impl PreparedProblem<'_> {
         }
     }
 
-    /// Record in a schedule what a replay on finer time steps shows, so that
-    /// [`Schedule::is_verified`] tells whether it passed.
-    pub fn verify(&self, schedule: Schedule, accuracy: &TimeAccuracy) -> Result<Schedule, Error> {
+    /// Reconstruct controls on the given time steps and replay the result on finer
+    /// ones, so that [`Schedule::is_verified`] tells whether it passed both.
+    pub fn verify(
+        &self,
+        controls: &crate::Controls,
+        time: &crate::ScheduleTime,
+        accuracy: &TimeAccuracy,
+    ) -> Result<Schedule, Error> {
+        let problem = self.on_time(time, Deadline::default())?;
+        let schedule = problem.reconstruct(controls)?;
         let (fine, time_error) = self.validate_replay(&schedule, accuracy)?;
         let validation = fine.validation;
         Ok(Schedule {
@@ -621,9 +628,6 @@ impl PreparedProblem<'_> {
     ) -> Result<(Schedule, TimeIntegrationError, TimeRefinement), Error> {
         accuracy.validate()?;
         deadline.check()?;
-        schedule.time.validate_schedule(schedule)?;
-        let mesh =
-            crate::numerics::time_grid::TimeDiscretization::new(&self.case().grid, &schedule.grid)?;
         let s = &self.case().system;
         if schedule.operating_grid != self.case().grid
             || schedule.storage.len() != s.reservoirs.len()
@@ -650,7 +654,7 @@ impl PreparedProblem<'_> {
         for grid in &mut finer.components {
             *grid = bisect(grid);
         }
-        let controls = self.held_controls(schedule, &mesh)?;
+        let controls = self.held_controls(schedule)?;
         let (mut problem, mut replay) = self.reconstruct_refining(&controls, finer, deadline)?;
         let mut error = TimeIntegrationError::between(
             self.case(),
@@ -697,8 +701,7 @@ impl PreparedProblem<'_> {
                 &mut refinement.events,
                 deadline,
             )?;
-            replay.validation.operating_limits = replay.validation.operating_limits.max(excess);
-            replay.validation.feasible &= excess <= PHYSICAL;
+            replay.validation.include_excess(excess, PHYSICAL);
             coarse.as_ref().unwrap_or(self).storage_path_error(
                 schedule,
                 accuracy,

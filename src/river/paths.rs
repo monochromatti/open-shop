@@ -69,7 +69,7 @@ pub(super) fn build(
             base.windows(2).map(|w| {
                 let t = layout.operating.cell_at(w[0]);
                 let mut q = LinearForm::constant(operating.river_inflow[i][t]);
-                if let Some(mesh) = layout.outlet(i) {
+                if let Some(mesh) = layout.withdrawal(i) {
                     let k = columns.withdrawal(i, mesh.cell_at(w[0]));
                     q.coefficients.insert(k, 1.);
                 }

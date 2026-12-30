@@ -6,8 +6,8 @@ use super::{
     history::{InitialState, UnitHistory},
     history::{Previous, previous_sum},
     limits::{
-        ChangeLimit, FREE, Machine, Measure, Measured, Narrowing, Place, ResolvedLimit, State,
-        Stored, Stream, intersect, level_range, resolve,
+        Directed, Direction, FREE, Machine, Measure, Measured, Narrowing, Place, ResolvedLimit,
+        State, Stored, Stream, intersect, level_range, resolve,
     },
 };
 use crate::{
@@ -15,7 +15,6 @@ use crate::{
     hydraulics::passage::LossLaw,
     model::{Topology, junctions::head_ranges},
     operation::points::OperatingRanges,
-    reserves::{Directed, Direction},
 };
 use std::{borrow::Cow, sync::Arc};
 
@@ -28,8 +27,8 @@ pub(crate) struct OutputInterval {
     pub forced: Option<bool>,
     pub fixed_flow: Option<f64>,
     pub fixed_power: Option<f64>,
-    pub flow_change: ChangeLimit,
-    pub power_change: ChangeLimit,
+    pub flow_change: Directed<Option<f64>>,
+    pub power_change: Directed<Option<f64>>,
     /// Least power in the interval before, from which a stop falls to zero.
     pub stopping_power_min: f64,
     /// Power in MW that activation must reach beyond the reserve of a unit,
@@ -535,7 +534,12 @@ impl<'a> OutputLimits<'a> {
 
     /// Permitted changes of flow and power to the interval `t`. A change is
     /// measured between the middles of the intervals.
-    fn changes(&self, grid: &[f64], t: usize, previous: PreviousOutput) -> [ChangeLimit; 2] {
+    fn changes(
+        &self,
+        grid: &[f64],
+        t: usize,
+        previous: PreviousOutput,
+    ) -> [Directed<Option<f64>>; 2] {
         let end = grid[t] + (grid[t + 1] - grid[t]) / 2.;
         let start = |previous: Option<Previous>| {
             if t > 0 {

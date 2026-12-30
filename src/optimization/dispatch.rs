@@ -286,14 +286,14 @@ impl<'m> Variables<'m> {
         variable!(m,hj_flat[k in 0..nhj.iter().sum::<usize>()]);
         // A withdrawal is commanded, and held over each operating interval.
         let commands: Vec<_> = (0..s.rivers.len())
-            .map(|r| layout.outlet(r).map_or(0, |_| nc))
+            .map(|r| layout.withdrawal(r).map_or(0, |_| nc))
             .collect();
         variable!(m,qr_flat[k in 0..commands.iter().sum::<usize>()]);
         let withdrawal = rows(&commands, |k| qr_flat[[k]])
             .into_iter()
             .enumerate()
             .map(|(r, commands)| {
-                let intervals = layout.outlet(r).map_or(&[][..], |mesh| &mesh.interval);
+                let intervals = layout.withdrawal(r).map_or(&[][..], |mesh| &mesh.interval);
                 intervals.iter().map(|&j| commands[j]).collect()
             })
             .collect();
@@ -409,20 +409,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
     fn primary_columns(&self) -> Result<Vec<Expr<'m>>, Error> {
         let (m, problem, scale) = (self.m, self.problem, &self.scale);
         let operating = &problem.data.operating;
-        let mut columns = Vec::new();
-        for (g, row) in self.x.flow.iter().enumerate() {
-            for &q in row {
-                columns.push(Expr::from(q * scale.unit[g]));
-            }
-        }
-        for (e, row) in self.x.tunnel.iter().enumerate() {
-            for &flow in row {
-                columns.push((flow * scale.tunnel[e]).into());
-            }
-        }
         for (e, row) in self.x.withdrawal.iter().enumerate() {
             self.deadline.check()?;
-            let Some(mesh) = problem.layout.outlet(e) else {
+            let Some(mesh) = problem.layout.withdrawal(e) else {
                 continue;
             };
             for (t, &withdrawal) in row.iter().enumerate() {
@@ -432,10 +421,18 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     .start
                     .map_or(0., |p| p.river_withdrawal[e][t] / scale.river[e]);
                 m.set_initial(withdrawal, guess.clamp(0., greatest))?;
-                columns.push(Expr::from(withdrawal * scale.river[e]));
             }
         }
-        Ok(columns)
+        let flows = |rows: &[Vec<Var<'m>>], scale: &[f64]| -> Vec<Vec<Expr<'m>>> {
+            let rows = rows.iter().zip(scale);
+            rows.map(|(row, &scale)| row.iter().map(|&q| (q * scale).into()).collect())
+                .collect()
+        };
+        Ok(problem.routing.columns.values(
+            &flows(&self.x.flow, &scale.unit),
+            &flows(&self.x.tunnel, &scale.tunnel),
+            &flows(&self.x.withdrawal, &scale.river),
+        ))
     }
 
     /// Routed transfer `F = fraction(release)`. Returns the transfer

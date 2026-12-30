@@ -40,17 +40,18 @@ nix develop -c cargo run --release -p straum --example schedule -- case.json 60
 | `start_from(controls)` | Start the next solve from supplied controls. |
 | `refine(&controls, &options)` | Improve continuous dispatch with discrete choices fixed. Retain a better verified starting schedule. |
 | `reconstruct(&controls)` | Solve the hydraulic equations for prescribed controls, without optimization. |
-| `verify(schedule, &accuracy)` | Replay the controls on finer time partitions and record in the schedule what these show. |
+| `verify(&schedule, &accuracy)` | Reconstruct the controls on the schedule's own time partitions, and replay them on finer ones. |
 | `validate_replay(&schedule, &accuracy)` | The finer schedule itself, with its integration error. |
 
 `solve` returns a `VerifiedSchedule`: it keeps every limit on its own time steps
 and on finer ones, and the finer steps change it by no more than the accuracy. It
 reads like a `Schedule`, and `into_inner()` gives one that can be changed. Only
-solving and `set_schedule` create it. The other methods return a plain `Schedule`,
-whose `is_verified()` makes the same test. `schedule.validation` holds the errors
-on its own steps, and `schedule.replay` those on finer ones, which `refine` and
-`verify` record and `reconstruct` leaves empty. Neither establishes global optimality or a continuous-time
-error bound. `SolveOptions` sets the time allowance, optional target gap,
+solving, `set_schedule` and a restored session create it. The other methods return
+a plain `Schedule`, whose `is_verified()` reads what was recorded; call `verify`
+again after a change. `schedule.validation` holds the errors on its own steps, and
+`schedule.replay` those on finer ones, which `refine` and `verify` record and
+`reconstruct` leaves empty. Neither establishes global optimality or a
+continuous-time error bound. `SolveOptions` sets the time allowance, optional target gap,
 search scope, iteration limit, nonlinear tolerance and time accuracy.
 
 | Error | Meaning |

@@ -359,7 +359,7 @@ fn refined_dispatch_holds_discharge_and_charges_startup_once() {
     let p = PreparedProblem::new(&case).unwrap();
     let fine = p.on_mesh(&[0., 0.3, 1., 1.2, 1.5, 2.], 1).unwrap();
     let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.validation);
     for &q in &result.unit_flow[0][2..] {
         assert!((q - 10.).abs() < 1e-5);
     }
@@ -403,7 +403,7 @@ fn fixed_speed_pump_flows_follow_each_hydraulic_step_without_new_controls() {
     let p = PreparedProblem::new(&case).unwrap();
     let fine = p.on_mesh(&[0., 0.1, 0.4, 1.], 1).unwrap();
     let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.validation);
     let mut storage = 3e6;
     for (t, w) in result.grid.windows(2).enumerate() {
         let h0 = 20. + 20e-6 * storage;
@@ -433,7 +433,7 @@ fn refined_dispatch_restores_feasibility_in_a_small_reservoir_with_delayed_arriv
     let initial = fine.reconstruct(&controls).unwrap();
     assert!(!initial.validation.feasible);
     let result = fine.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.validation);
     assert!(
         result.storage[1]
             .iter()
