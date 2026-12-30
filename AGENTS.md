@@ -29,6 +29,31 @@ guide and design in [docs/python-api.md](docs/python-api.md). Read
   directly when warranted. A structural or terminology refactor must preserve
   equations, scales, tolerances, solver settings and numerical behavior.
 
+## Reading and reasoning
+
+Context is limited, and what fills it early is missing when it matters. Decide
+what you need to know before you read, and read only that.
+
+- Start from the question. Write down what would settle it, then look for that.
+  Stop reading when you can answer, and reason from what you have.
+- Go from outline to detail. Module headers in `src` state the equations and the
+  method, and `CONTRIBUTING.md` lists the modules. Read a header first, and a
+  function body only for a question that the header leaves open.
+- Search before opening. `docs/solver-experiments.md`, `paper/paper.typ` and the
+  larger source files are too long to read whole: list their headings or search
+  for a term, then read that section. Limit the output of commands, logs, issues
+  and branch lists in the same way.
+- Read in small steps. Several large reads at once cannot be stopped when the
+  first already answers the question. Do not print again what you have seen.
+- Use a subagent for a search across many files or papers when only the
+  conclusion matters. Ask for the conclusion with file and line references.
+- In long work, keep short notes outside the repository: findings, their sources
+  and open questions. Continue from the notes instead of reading again.
+- Derive before you experiment. State the mechanism, what it predicts and which
+  result would refute it, and compare with the ideas that already failed. Then
+  run the smallest experiment that decides. Say what is derived, what is
+  measured and what is a guess.
+
 ## Verification
 
 - Test conservation, physical laws, operating limits, returned solutions,
