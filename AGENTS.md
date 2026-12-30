@@ -31,28 +31,14 @@ guide and design in [docs/python-api.md](docs/python-api.md). Read
 
 ## Reading and reasoning
 
-Everything you read stays in your context and competes for attention with the
-problem itself. A session that began by printing the bound and search modules,
-the paper and the experiment log was nearly full before it had reasoned about
-its question, and most of what it had read did not bear on the answer. What is
-summarized away later is often the detail that mattered.
+Everything you read stays in context and competes with the problem for attention.
+Module headers state the equations and method, so they often answer a question
+without the code. The paper and experiment log are reference works, of which a
+question needs a section or two. Small reads pay off because each answer changes
+what is worth reading next.
 
-The repository is written so that little reading goes far. Module headers state
-the variables, equations and method, so they usually explain a module better
-than its code does. The paper and `docs/solver-experiments.md` are reference
-works: each question concerns a section or two of them. Reading in small steps
-pays because each answer changes what is worth reading next, while a large batch
-is chosen before anything is known. A subagent that searches many files costs
-this context only its conclusion, and notes kept outside the repository survive
-when the context does not.
-
-Thinking is cheap here and experiments are not. Runs are noisy and take minutes,
-and many plausible ideas in the experiment log failed for a reason that could
-have been derived first. A price, for example, holds for small changes of flow
-only, so it cannot value a whole on/off switch. A mechanism with a prediction
-makes even a failed run informative, whereas a result without one is hard to
-tell from noise. Readers build on these conclusions, so they need to know which
-parts were derived, measured or guessed.
+Experiments are slow and noisy, and several failed ideas could have been ruled
+out on paper. A prediction makes even a failed run informative.
 
 ## Verification
 
