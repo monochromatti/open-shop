@@ -18,8 +18,8 @@ use std::{
     },
 };
 
-/// Value of a plan's verified schedule in currency.
-pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
+/// Value of a plan's verified schedule in currency, found before the deadline.
+pub(crate) type Dispatch<'a> = dyn Fn(&Candidate, Deadline<'_>) -> Option<f64> + Sync + 'a;
 
 /// Tunnel and unit laws near the trajectory that follows from controls.
 pub(super) type Laws<'a> = dyn Fn(&Controls) -> Option<Linearization> + Sync + 'a;
@@ -119,7 +119,7 @@ impl Dispatcher {
         dispatch: &'env Dispatch<'env>,
         laws: &'env Laws<'env>,
         columns: CommandColumns,
-        deadline: Deadline,
+        deadline: Deadline<'env>,
         known: Option<f64>,
         scale: f64,
     ) -> Self {
@@ -139,7 +139,7 @@ impl Dispatcher {
                 // Dispatch a plan that is new and report its income at once.
                 let value = |c: Candidate| {
                     let new = dispatched.lock().unwrap().insert(c.plan.clone());
-                    if let Some(income) = new.then(|| dispatch(&c)).flatten() {
+                    if let Some(income) = new.then(|| dispatch(&c, deadline)).flatten() {
                         found.store(true, Ordering::Relaxed);
                         // The receiver is gone only when the search has ended.
                         let _ = answer.send(Answer::Income(income / scale));

@@ -39,6 +39,7 @@ use oximo::{
 use std::{
     cell::RefCell,
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -346,8 +347,10 @@ pub(super) fn order_equal_units(model: &Model, columns: &CommandColumns) {
     }
 }
 
-/// Search every plan. The result is an upper bound for the whole case, not
-/// above the known one, `upper`.
+/// Search every plan. The result is a finite upper bound for the whole case, not
+/// above the known one, `upper`. If the limits contradict each other, no plan is
+/// left and none was removed. This sets `impossible` and is `Infeasible`, unless
+/// a dispatch found a schedule all the same.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search(
     model: &Model,
@@ -357,8 +360,18 @@ pub(super) fn search(
     mut dispatcher: Dispatcher,
     upper: f64,
     deadline: Deadline,
+    impossible: &AtomicBool,
     gap: f64,
 ) -> Result<f64, Error> {
+    let finite = |bound: f64| {
+        if bound.is_finite() {
+            Ok(bound)
+        } else if deadline.remaining() < 0.01 {
+            Err(Error::TimeLimit)
+        } else {
+            Err(Error::NoSolution("the search found no upper bound".into()))
+        }
+    };
     let (cost, cost_offset) = {
         let arena = model.arena();
         let objective = model
@@ -384,7 +397,7 @@ pub(super) fn search(
     };
     let scale = state.dispatcher.scale;
     if deadline.remaining() < 0.01 || upper / scale <= state.target() {
-        return Ok(upper);
+        return finite(upper);
     }
     let end = Instant::now() + Duration::from_secs_f64(deadline.remaining());
     let state = Rc::new(RefCell::new(state));
@@ -427,12 +440,21 @@ pub(super) fn search(
         .solve(model, &options)
         .map_err(|e| Error::Solver(e.to_string()))?;
     let state = &mut *state.borrow_mut();
-    state.dispatcher.finish()?;
     let open = match result.best_bound {
         Some(b) if b.is_finite() => b,
         _ if matches!(result.termination, TerminationStatus::Infeasible) => f64::NEG_INFINITY,
         _ => f64::INFINITY,
     };
-    let tree = open.max(state.removed).max(state.target());
-    Ok(tree.min(upper / scale) * scale)
+    let left = open.max(state.removed);
+    if left == f64::NEG_INFINITY && !state.dispatcher.found() {
+        impossible.store(true, Ordering::Relaxed);
+    }
+    state.dispatcher.finish()?;
+    let tree = left.max(state.target());
+    if tree == f64::NEG_INFINITY {
+        return Err(Error::Infeasible(
+            "limits, water balances and operating ranges contradict each other".into(),
+        ));
+    }
+    finite(tree.min(upper / scale) * scale)
 }

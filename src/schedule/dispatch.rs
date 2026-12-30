@@ -329,7 +329,7 @@ struct Improvement<'a, 'c> {
     controls: DiscreteControls,
     options: &'a SolveOptions,
     purpose: Purpose,
-    deadline: Deadline,
+    deadline: Deadline<'a>,
     started: Instant,
     /// The case on the present steps, unless they are its own.
     steps: Option<PreparedProblem<'c>>,

@@ -975,3 +975,22 @@ fn a_pond_too_small_for_an_arrival_that_stops_makes_the_case_infeasible() {
     case.grid = vec![0., 0.5, 1., 1.5, 1.75, 2., 3.];
     assert!(solve(&case, 1000.).is_ok());
 }
+
+#[test]
+fn a_start_does_not_hide_that_a_case_is_infeasible() {
+    let mut case = dispersed_cascade();
+    let start = solve(&case);
+    case.limits
+        .push(Limit::new("Outage", Quantity::running("A")).max(0.));
+    let pond = &mut case.system.reservoirs[2];
+    pond.storage = Bounds::new(0., 200.);
+    pond.initial_storage = 100.;
+    let problem = Problem::new(&case).unwrap();
+    // Dispatch of the start would use all of the time.
+    let options = SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    };
+    let error = (problem.search(&options).start(&start).run()).unwrap_err();
+    assert!(matches!(error, SolveError::Infeasible { .. }), "{error}");
+}

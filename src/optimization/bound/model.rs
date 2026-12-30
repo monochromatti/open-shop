@@ -17,7 +17,10 @@ use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
 use crate::optimization::{commitment, master::Master};
 use crate::{Bounds, Controls, Error, PreparedProblem, deadline::Deadline};
 use oximo::{ScipOptions, prelude::*, solvers::Scip};
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 /// Most linear programs solved before the tree or SCIP takes over.
 const CUT_ROUNDS: usize = 30;
@@ -378,13 +381,15 @@ impl Cuts<'_> {
             self.tighten(deadline, deadline, record)?;
             return Err(Error::TimeLimit);
         }
-        let bound = std::thread::scope(|scope| {
+        // Once no plan is possible, no dispatch can succeed either.
+        let impossible = AtomicBool::new(false);
+        std::thread::scope(|scope| {
             let mut dispatcher = Dispatcher::start(
                 scope,
                 dispatch,
                 laws,
                 columns.clone(),
-                deadline,
+                deadline.until(&impossible),
                 self.feasible,
                 self.income_unit,
             );
@@ -415,17 +420,9 @@ impl Cuts<'_> {
                 dispatcher,
                 smallest(known, upper).unwrap_or(f64::INFINITY),
                 deadline,
+                &impossible,
                 self.gap,
             )
-        })?;
-        if bound.is_finite() {
-            Ok(bound)
-        } else if deadline.check().is_err() {
-            Err(Error::TimeLimit)
-        } else {
-            Err(Error::Infeasible(
-                "limits, water balances and operating ranges contradict each other".into(),
-            ))
-        }
+        })
     }
 }

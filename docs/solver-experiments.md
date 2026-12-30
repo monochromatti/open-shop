@@ -123,10 +123,14 @@ plan by 2.5%.
 
 **Infeasible after a start.** The seven-day synthetic case
 `small-forebay-distributed` loses its first generating unit for the second half
-of the week. From scratch it is proven infeasible in 0.15 s. From the earlier
-schedule the search used all of 6 s in two of two runs without that proof. The
-start empties the forebay soon after the outage begins, after which its simulated
-head and power are meaningless. Why the start hides the proof is unknown.
+of the week. From scratch it was proven infeasible in 0.16 s, but from the earlier
+schedule the search used all of 6 s and reported no proof. SCIP had the proof
+after 0.16 s there too. The search then waited for the dispatch of the start,
+which divides time steps until its time is up, and took the empty clock as a sign
+that nothing was proven. A proof now stops every dispatch, and the case takes
+0.17 s from the start. Dispatch may use finer time steps than the proof covers, so
+the wait could have found a schedule. It did so in none of the 12 infeasible
+searches of the test suite.
 
 ## Time
 

@@ -27,7 +27,7 @@ use std::time::Instant;
 /// What is known of a search while it runs.
 pub(super) struct Trace<'o> {
     pub started: Instant,
-    pub deadline: Deadline,
+    pub deadline: Deadline<'o>,
     pub log: SearchLog,
     /// The unverified schedule that lies least far outside its limits.
     pub nearest: Option<Schedule>,
@@ -145,6 +145,7 @@ impl PreparedProblem<'_> {
         {
             best = Some(plan);
         }
+        let infeasible = matches!(relaxation, Err(Error::Infeasible(_)));
         let relaxation = match relaxation {
             Err(error) if best.is_none() && !error.failed_attempt() => return Err(error),
             attempted => attempted,
@@ -159,7 +160,10 @@ impl PreparedProblem<'_> {
             budget.time_limit = deadline.remaining();
             let result = self.dispatch(controls, None, &budget, deadline);
             self.conclude(SearchStep::Dispatch, result, trace)?
-        } else if let Some(plan) = best.as_deref().or(reference.as_ref()) {
+        } else if let Some(plan) = (best.as_deref()).or(reference.as_ref().filter(|_| !infeasible))
+        {
+            // Without a verified plan, repair the start once more, unless no
+            // schedule exists.
             // The search values plans only as accurately as it needs to compare them.
             let refined = match self.refine_final(plan, options, trace, deadline) {
                 // The log tells of it.
@@ -236,7 +240,7 @@ impl PreparedProblem<'_> {
     ) -> (Result<Relaxation, Error>, Option<VerifiedSchedule>) {
         // The search values plans here, on other threads.
         let shared = std::sync::Mutex::new((trace, None::<VerifiedSchedule>));
-        let dispatch = |candidate: &Candidate| -> Option<f64> {
+        let dispatch = |candidate: &Candidate, deadline: Deadline<'_>| -> Option<f64> {
             let mut budget = options.clone();
             budget.time_limit = deadline.remaining();
             if budget.time_limit <= 0.01 {
@@ -271,8 +275,13 @@ impl PreparedProblem<'_> {
                 Ok(plan) if plan.is_verified() => {}
                 Ok(plan) => consider(&plan),
                 Err(error) => {
+                    let message = if deadline.stopped() {
+                        "stopped, since the case is infeasible".into()
+                    } else {
+                        error.to_string()
+                    };
                     let (trace, _) = &mut *shared.lock().unwrap();
-                    trace.record(SearchStep::Dispatch, Err(error.to_string()));
+                    trace.record(SearchStep::Dispatch, Err(message));
                 }
             }
             value
