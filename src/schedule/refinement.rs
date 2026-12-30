@@ -4,9 +4,10 @@
 //! continuous-time error. Physical feasibility is checked on the finer replay.
 
 use crate::numerics::accuracy::PHYSICAL;
-use crate::{Error, PreparedProblem, Schedule};
+use crate::{Error, PreparedProblem, Schedule, Validation};
 use crate::{
     deadline::Deadline,
+    model::time_layout::TimeSteps,
     numerics::time_grid::bisect,
     operation::points::{OperatingPoints, OperatingRanges},
 };
@@ -44,6 +45,12 @@ impl Default for TimeAccuracy {
     }
 }
 impl TimeAccuracy {
+    /// Largest difference in the storage of a reservoir, m³.
+    pub(crate) fn storage_limit(&self, reservoir: &crate::Reservoir) -> f64 {
+        let range = reservoir.storage.max - reservoir.storage.min;
+        self.absolute_storage
+            .min(1e-3 + self.relative_storage * range)
+    }
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if [
             self.absolute_storage,
@@ -79,6 +86,21 @@ pub struct TimeIntegrationError {
     /// transport projection uses factor two, allowing first-order convergence.
     pub normalized_max: f64,
 }
+
+/// Outcome of a replay of the same controls on finer time steps.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Replay {
+    /// Errors on the finer steps.
+    pub validation: Validation,
+    /// Differences that the finer steps made.
+    pub time_error: TimeIntegrationError,
+}
+impl Replay {
+    pub fn passed(&self) -> bool {
+        self.validation.feasible && self.time_error.converged()
+    }
+}
+
 impl TimeIntegrationError {
     pub(crate) fn between(
         case: &crate::ScheduleCase,
@@ -111,12 +133,9 @@ impl TimeIntegrationError {
                         f64::INFINITY
                     });
             }
-            let storage_limit = accuracy.absolute_storage.min(
-                1e-3 + accuracy.relative_storage * (reservoir.storage.max - reservoir.storage.min),
-            );
             error.normalized_max = error
                 .normalized_max
-                .max(error.storage_difference[r] / storage_limit)
+                .max(error.storage_difference[r] / accuracy.storage_limit(reservoir))
                 .max(error.level_difference[r] / accuracy.level);
         }
         for r in 0..s.rivers.len() {
@@ -184,6 +203,22 @@ impl TimeIntegrationError {
     }
 }
 
+/// A schedule replayed on finer time steps with the same controls.
+pub(crate) struct Replayed {
+    pub finer: Schedule,
+    pub time_error: TimeIntegrationError,
+    pub refinement: TimeRefinement,
+}
+impl Replayed {
+    /// The outcome that a schedule records.
+    pub fn replay(&self) -> Replay {
+        Replay {
+            validation: self.finer.validation.clone(),
+            time_error: self.time_error.clone(),
+        }
+    }
+}
+
 pub(crate) struct TimeRefinement {
     pub hydraulic_defect: f64,
     pub transport_defect: f64,
@@ -212,7 +247,9 @@ impl TimeRefinement {
                     grid,
                     self.events
                         .iter()
-                        .filter_map(|&(r, t)| (layout.component(r) == c).then_some(t))
+                        .filter_map(|&(r, t)| {
+                            (layout.components.component(r) == Some(c)).then_some(t)
+                        })
                         .collect(),
                     minimum_spacing,
                 )
@@ -348,7 +385,7 @@ impl PreparedProblem<'_> {
         deadline: Deadline,
     ) -> Result<Vec<Vec<f64>>, Error> {
         use crate::numerics::time_grid::TimeDiscretization;
-        let grids = coarse.time.component_grids();
+        let grids = coarse.time.steps().components;
         let mut defects = self.local_time_defects(fine, accuracy, deadline)?;
         for g in 0..self.case().system.units.len() {
             // Compare energy on the coarser partition. This is that of `fine`
@@ -357,8 +394,8 @@ impl PreparedProblem<'_> {
             let shared = if old.len() <= new.len() { old } else { new };
             let mesh = TimeDiscretization::new(shared, new)?;
             let before = TimeDiscretization::new(shared, old)?;
-            let (a, b) = self.data.topology.unit_nodes[g];
-            let components = [self.layout.component(a), self.layout.component(b)];
+            let [a, b] = self.data.topology.plant_of(g).ends;
+            let components = [a, b].map(|n| self.layout.components.component(n));
             for (t, cells) in mesh.cells.iter().enumerate() {
                 let energy: f64 = cells
                     .clone()
@@ -371,10 +408,7 @@ impl PreparedProblem<'_> {
                 let j = self.layout.operating.cell_at(mesh.grid[cells.start]);
                 let defect = ((energy - old) * self.data.operating.prices[j]).abs()
                     / (accuracy.relative_objective * coarse.objective.abs().max(1.));
-                for &c in &components {
-                    if c >= grids.len() {
-                        continue;
-                    }
+                for c in components.into_iter().flatten() {
                     let k = grids[c]
                         .partition_point(|&x| x <= mesh.grid[cells.start])
                         .saturating_sub(1)
@@ -404,16 +438,17 @@ impl PreparedProblem<'_> {
             .collect())
     }
 
-    pub(crate) fn next_time_partitions(
+    pub(crate) fn next_steps(
         &self,
         coarse: &Schedule,
-        replay: Option<(&Schedule, &TimeRefinement)>,
+        replayed: Option<&Replayed>,
         accuracy: &TimeAccuracy,
         deadline: Deadline,
-    ) -> Result<(Vec<Vec<f64>>, usize), Error> {
-        let old = coarse.time.component_grids();
-        let mut substeps = coarse.transport_substeps;
-        let mut grids = if let Some((fine, refinement)) = replay {
+    ) -> Result<TimeSteps, Error> {
+        let old = coarse.time.steps();
+        let mut next = old.clone();
+        if let Some(replayed) = replayed {
+            let refinement = &replayed.refinement;
             let minimum_spacing = {
                 // Two rounded endpoint volumes enter ΔV/(3600·Δt).
                 // Allow for both roundoff terms and a replay bisection.
@@ -428,34 +463,32 @@ impl PreparedProblem<'_> {
             };
             // Each defect has its own remedy. Apply all in one round, because
             // a new partition can require another dispatch.
-            let mut next = refinement.event_grids(&self.layout, &old, minimum_spacing);
+            next.components =
+                refinement.event_grids(&self.layout, &old.components, minimum_spacing);
             let resolved = next == old && refinement.transport_defect <= 1.;
             if refinement.transport_defect > 1. {
-                substeps = refine_transport(substeps)?;
+                next.transport_substeps = refine_transport(old.transport_substeps)?;
             }
             if refinement.hydraulic_defect > 1. || resolved {
                 let split = self.refined_components(
                     coarse,
-                    fine,
+                    &replayed.finer,
                     accuracy,
                     refinement.hydraulic_defect,
                     deadline,
                 )?;
-                for (grid, split) in next.iter_mut().zip(split) {
+                for (grid, split) in next.components.iter_mut().zip(split) {
                     grid.extend(split);
                     grid.sort_unstable_by(f64::total_cmp);
                     // An event close to a new vertex is already resolved.
                     grid.dedup_by(|b, a| *b - *a <= minimum_spacing);
                 }
             }
-            next
-        } else {
-            old.iter().map(|g| bisect(g)).collect()
-        };
-        if grids == old && substeps == coarse.transport_substeps {
-            grids = old.iter().map(|g| bisect(g)).collect();
         }
-        Ok((grids, substeps))
+        if next == old {
+            next.components = old.components.iter().map(|g| bisect(g)).collect();
+        }
+        Ok(next)
     }
 
     /// Rejected implicit steps reduce the step size only in their pressure
@@ -464,21 +497,20 @@ impl PreparedProblem<'_> {
     pub(crate) fn reconstruct_refining(
         &self,
         controls: &crate::Controls,
-        mut grids: Vec<Vec<f64>>,
-        substeps: usize,
+        mut steps: TimeSteps,
         deadline: Deadline,
     ) -> Result<(PreparedProblem<'_>, Schedule), Error> {
         // An inconsistent pressure equation cannot be repaired by indefinitely
         // halving time steps. Bound the number of rejections independently of
         // the requested time accuracy (also for unbudgeted public replay).
-        let mut rejected = vec![0; grids.len()];
+        let mut rejected = vec![0; steps.components.len()];
         loop {
             deadline.check()?;
-            let problem = self.on_components_before(&grids, substeps, deadline)?;
+            let problem = self.on_steps(&steps, deadline)?;
             match problem.reconstruct_before(controls, deadline) {
                 Ok(schedule) => return Ok((problem, schedule)),
                 Err(error @ Error::HydraulicStep { component, .. }) => {
-                    let Some(grid) = grids.get_mut(component) else {
+                    let Some(grid) = steps.components.get_mut(component) else {
                         return Err(error);
                     };
                     rejected[component] += 1;
@@ -516,88 +548,75 @@ impl PreparedProblem<'_> {
         deadline: Deadline,
         mode: ReplayMode,
     ) -> Result<Schedule, Error> {
-        let own_steps = schedule.time == self.layout.schedule_time(&self.data.topology)
-            && schedule.transport_substeps == self.routing.transport_substeps;
-        let mut problem = (!own_steps)
-            .then(|| self.on_time_before(&schedule.time, schedule.transport_substeps, deadline))
+        let mut problem = (schedule.time != self.time)
+            .then(|| self.on_time(&schedule.time, deadline))
             .transpose()?;
         loop {
             if deadline.check().is_err() {
-                schedule.validation.feasible = false;
                 return Ok(schedule);
             }
             let current = problem.as_ref().unwrap_or(self);
-            let (fine, error, refinement) =
-                match current.replay_before(&schedule, accuracy, deadline) {
-                    Ok(value) => value,
-                    Err(Error::HydraulicStep { component, .. }) => {
-                        let mut grids = schedule.time.component_grids();
-                        if component >= grids.len() {
-                            schedule.validation.feasible = false;
-                            return Ok(schedule);
-                        }
-                        grids[component] = bisect(&grids[component]);
-                        match self.reconstruct_refining(
-                            controls,
-                            grids,
-                            schedule.transport_substeps,
-                            deadline,
-                        ) {
-                            Ok((p, next)) => {
-                                problem = Some(p);
-                                schedule = next;
-                                continue;
-                            }
-                            Err(error) if error.failed_replay() => {
-                                schedule.validation.feasible = false;
-                                return Ok(schedule);
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Err(error) if error.failed_attempt() => {
-                        schedule.validation.feasible = false;
+            let steps = match current.replay_before(&schedule, accuracy, deadline) {
+                Ok(replayed) => {
+                    let replay = schedule.replay.insert(replayed.replay());
+                    let violated = !replay.validation.feasible;
+                    if replay.time_error.converged()
+                        || violated && matches!(mode, ReplayMode::UntilViolation)
+                    {
                         return Ok(schedule);
                     }
-                    Err(error) => return Err(error),
-                };
-            let converged = error.converged();
-            schedule.time_error = Some(error);
-            if converged
-                || (matches!(mode, ReplayMode::UntilViolation) && !fine.validation.feasible)
-            {
-                schedule.validation.feasible &= fine.validation.feasible;
-                return Ok(schedule);
-            }
-            let (grids, substeps) = match current.next_time_partitions(
-                &schedule,
-                Some((&fine, &refinement)),
-                accuracy,
-                deadline,
-            ) {
-                Ok(partitions) => partitions,
-                Err(error) if error.failed_attempt() && deadline.check().is_err() => {
-                    schedule.validation.feasible = false;
-                    return Ok(schedule);
+                    match current.next_steps(&schedule, Some(&replayed), accuracy, deadline) {
+                        Ok(steps) => steps,
+                        Err(error) if error.failed_attempt() && deadline.check().is_err() => {
+                            return Ok(schedule);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
+                Err(Error::HydraulicStep { component, .. }) => {
+                    let mut steps = schedule.time.steps();
+                    let Some(grid) = steps.components.get_mut(component) else {
+                        return Ok(schedule);
+                    };
+                    *grid = bisect(grid);
+                    steps
+                }
+                Err(error) if error.failed_attempt() => return Ok(schedule),
                 Err(error) => return Err(error),
             };
-            if grids == schedule.time.component_grids() && substeps == schedule.transport_substeps {
-                schedule.validation.feasible = false;
+            if steps == schedule.time.steps() {
                 return Ok(schedule);
             }
-            match self.reconstruct_refining(controls, grids, substeps, deadline) {
+            match self.reconstruct_refining(controls, steps, deadline) {
                 Ok((p, next)) => {
                     problem = Some(p);
                     schedule = next;
                 }
-                Err(error) if error.failed_replay() => {
-                    schedule.validation.feasible = false;
-                    return Ok(schedule);
-                }
+                Err(error) if error.failed_replay() => return Ok(schedule),
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Reconstruct controls on the given time steps and replay the result on finer
+    /// ones, so that [`Schedule::is_verified`] tells whether it passed both.
+    pub fn verify(
+        &self,
+        controls: &crate::Controls,
+        time: &crate::ScheduleTime,
+        accuracy: &TimeAccuracy,
+    ) -> Result<Schedule, Error> {
+        let problem = self.on_time(time, Deadline::default())?;
+        let schedule = problem.reconstruct(controls)?;
+        let (fine, time_error) = self.validate_replay(&schedule, accuracy)?;
+        let validation = fine.validation;
+        Ok(Schedule {
+            replay: Some(Replay {
+                validation,
+                time_error,
+            }),
+            ..schedule
+        })
     }
 
     /// Reconstruct a schedule with bisected hydraulic cells, holding the
@@ -611,8 +630,8 @@ impl PreparedProblem<'_> {
         schedule: &Schedule,
         accuracy: &TimeAccuracy,
     ) -> Result<(Schedule, TimeIntegrationError), Error> {
-        let (fine, error, _) = self.replay_before(schedule, accuracy, Deadline::default())?;
-        Ok((fine, error))
+        let replayed = self.replay_before(schedule, accuracy, Deadline::default())?;
+        Ok((replayed.finer, replayed.time_error))
     }
 
     // Preserve the separately measured transport defect and unresolved storage
@@ -622,19 +641,15 @@ impl PreparedProblem<'_> {
         schedule: &Schedule,
         accuracy: &TimeAccuracy,
         deadline: Deadline,
-    ) -> Result<(Schedule, TimeIntegrationError, TimeRefinement), Error> {
+    ) -> Result<Replayed, Error> {
         accuracy.validate()?;
         deadline.check()?;
-        schedule.time.validate_schedule(schedule)?;
-        let mesh =
-            crate::numerics::time_grid::TimeDiscretization::new(&self.case().grid, &schedule.grid)?;
         let s = &self.case().system;
         if schedule.operating_grid != self.case().grid
             || schedule.storage.len() != s.reservoirs.len()
             || schedule.river_storage.len() != s.rivers.len()
             || schedule.tunnel_flow.len() != s.tunnels.len()
             || schedule.unit_flow.len() != s.units.len()
-            || schedule.transport_substeps == 0
             || !schedule.objective.is_finite()
             || schedule
                 .storage
@@ -651,15 +666,13 @@ impl PreparedProblem<'_> {
                 "replay requires finite storages, flows and objective matching the case".into(),
             ));
         }
-        let grids = schedule.time.component_grids();
-        let fine_grids: Vec<_> = grids.iter().map(|g| bisect(g)).collect();
-        let controls = self.held_controls(schedule, &mesh)?;
-        let (mut problem, mut replay) = self.reconstruct_refining(
-            &controls,
-            fine_grids,
-            schedule.transport_substeps,
-            deadline,
-        )?;
+        // This also checks the time steps, which are used below.
+        let controls = self.held_controls(schedule)?;
+        let mut finer = schedule.time.steps();
+        for grid in &mut finer.components {
+            *grid = bisect(grid);
+        }
+        let (mut problem, mut replay) = self.reconstruct_refining(&controls, finer, deadline)?;
         let mut error = TimeIntegrationError::between(
             self.case(),
             schedule,
@@ -677,12 +690,9 @@ impl PreparedProblem<'_> {
             // First compare hydraulic partitions at the original projection.
             // Then compare projections on the finer hydraulic partition. The
             // returned trajectory, not just the error estimate, uses both.
-            let (transport, transported) = self.reconstruct_refining(
-                &controls,
-                replay.time.component_grids(),
-                refine_transport(schedule.transport_substeps)?,
-                deadline,
-            )?;
+            let mut finer = replay.time.steps();
+            finer.transport_substeps = refine_transport(finer.transport_substeps)?;
+            let (transport, transported) = self.reconstruct_refining(&controls, finer, deadline)?;
             let defect =
                 TimeIntegrationError::between(self.case(), &replay, &transported, accuracy, true)?;
             refinement.transport_defect = defect.normalized_max;
@@ -698,13 +708,9 @@ impl PreparedProblem<'_> {
             replay = transported;
         }
         if self.routing.has_dispersion {
-            let coarse = if self.layout.schedule_time(&self.data.topology) == schedule.time
-                && self.routing.transport_substeps == schedule.transport_substeps
-            {
-                None
-            } else {
-                Some(self.on_time_before(&schedule.time, schedule.transport_substeps, deadline)?)
-            };
+            let coarse = (schedule.time != self.time)
+                .then(|| self.on_time(&schedule.time, deadline))
+                .transpose()?;
             let excess = problem.storage_path_error(
                 &replay,
                 accuracy,
@@ -712,8 +718,7 @@ impl PreparedProblem<'_> {
                 &mut refinement.events,
                 deadline,
             )?;
-            replay.validation.operating_limits = replay.validation.operating_limits.max(excess);
-            replay.validation.feasible &= excess <= PHYSICAL;
+            replay.validation.include_excess(excess, PHYSICAL);
             coarse.as_ref().unwrap_or(self).storage_path_error(
                 schedule,
                 accuracy,
@@ -727,7 +732,11 @@ impl PreparedProblem<'_> {
             refinement.ranges = Some(ranges);
         }
         deadline.check()?;
-        Ok((replay, error, refinement))
+        Ok(Replayed {
+            finer: replay,
+            time_error: error,
+            refinement,
+        })
     }
 }
 
@@ -855,7 +864,11 @@ mod tests {
             ..Default::default()
         };
         let schedule = problem.reconstruct(&controls).unwrap();
-        let (fine, error, refinement) = problem
+        let Replayed {
+            finer: fine,
+            time_error: error,
+            refinement,
+        } = problem
             .replay_before(&schedule, &TimeAccuracy::default(), Deadline::default())
             .unwrap();
         // The rising storage is integrated exactly on both time grids;

@@ -20,14 +20,15 @@
 //! Each law is one method, which records its largest error in [`Validation`].
 
 use super::trajectory::{OperatingValues, any_running};
+use crate::model::PreparedTunnel;
 use crate::{
     Bounds, PreparedProblem, Schedule, ScheduleCase, Validation,
-    hydraulics::{machine::machine_excess, passage::TunnelLaw},
+    hydraulics::machine::machine_excess,
     model::Topology,
     numerics::accuracy::HEAD,
     operation::{
         data::{OperatingData, Output, output_range},
-        limits::{Part, State},
+        limits::State,
     },
 };
 
@@ -101,12 +102,8 @@ impl Checks<'_> {
         let (case, schedule) = (self.case, self.schedule);
         for (r, series) in self.problem.routing.releases.iter().enumerate() {
             for (rate, time) in series.rates.iter().zip(&series.grid) {
-                let period = case
-                    .grid
-                    .partition_point(|t| t <= time)
-                    .saturating_sub(1)
-                    .min(case.intervals() - 1);
-                let capacity = Bounds::new(0., self.operating.river_capacity[r][period]);
+                let j = self.problem.layout.operating.cell_at(*time);
+                let capacity = Bounds::new(0., self.operating.river_capacity[r][j]);
                 let scale = case.system.rivers[r].capacity.max(1.);
                 self.errors
                     .limit(capacity.excess(rate.value(&self.columns), scale));
@@ -124,9 +121,10 @@ impl Checks<'_> {
 
     /// A commanded withdrawal is nonnegative and held over its operating interval.
     fn withdrawals(&mut self) {
-        for &e in &self.problem.routing.outlets {
-            let mesh = self.problem.layout.outlet(e).unwrap();
-            let withdrawal = &self.schedule.river_withdrawal[e];
+        for (r, withdrawal) in self.schedule.river_withdrawal.iter().enumerate() {
+            let Some(mesh) = self.problem.layout.withdrawal(r) else {
+                continue;
+            };
             for (t, &interval) in mesh.interval.iter().enumerate() {
                 let command = withdrawal[mesh.cells[interval].start].max(0.);
                 self.errors.balance(withdrawal[t] - command);
@@ -139,7 +137,7 @@ impl Checks<'_> {
     fn incident_flows(&self, node: usize, t: usize) -> [f64; 2] {
         let layout = &self.problem.layout;
         let time = layout.node(node).grid[t];
-        let units = self.topology.incidence[node]
+        let units = self.topology.unit_incidence[node]
             .iter()
             .map(|&(u, sign)| sign * self.schedule.unit_flow[u][layout.unit_flow(u).cell_at(time)]);
         let tunnels = self.topology.tunnel_incidence[node].iter();
@@ -159,10 +157,7 @@ impl Checks<'_> {
             self.errors
                 .limit((storage[0] - reservoir.initial_storage).abs() / scale);
             for (t, &volume) in storage.iter().enumerate() {
-                let bounds = match mesh.vertices.binary_search(&t) {
-                    Ok(j) => data.storage[j],
-                    Err(_) => data.interval_storage[mesh.interval[t]],
-                };
+                let bounds = data.storage_at(mesh, t);
                 self.errors.limit(bounds.excess(volume, scale));
             }
             for (t, &j) in mesh.interval.iter().enumerate() {
@@ -184,9 +179,8 @@ impl Checks<'_> {
 
     /// `Σ q + Σ Q = 0` and the limits on the head.
     fn junctions(&mut self) {
-        let nr = self.case.system.reservoirs.len();
-        for (i, ranges) in self.operating.junctions.iter().enumerate() {
-            let node = nr + i;
+        let nodes = self.topology.nodes.junctions();
+        for (node, ranges) in nodes.zip(&self.operating.junctions) {
             for (t, &j) in self.problem.layout.node(node).interval.iter().enumerate() {
                 let [units, tunnels] = self.incident_flows(node, t);
                 self.errors.balance(units + tunnels);
@@ -202,7 +196,7 @@ impl Checks<'_> {
         let layout = &self.problem.layout;
         for (e, tunnel) in self.case.system.tunnels.iter().enumerate() {
             let mesh = layout.tunnel(e);
-            let nodes = self.topology.tunnel_nodes[e];
+            let prepared = &self.topology.tunnels[e];
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let interval = &self.operating.tunnels[e][j];
                 let opening = self.schedule.tunnel_opening[e][t];
@@ -211,14 +205,11 @@ impl Checks<'_> {
                 let Some(position) = position else { continue };
                 let q = self.schedule.tunnel_flow[e][t];
                 let head = |n: usize| self.schedule.head[n][layout.node(n).cell_at(mesh.grid[t])];
-                let law = TunnelLaw::new(self.problem, e, opening);
-                let error = law
-                    .as_ref()
-                    .map_or(0., |law| law.residual(head(nodes.0), head(nodes.1), q));
-                if let Some(TunnelLaw::Fall(..)) = law {
-                    self.errors.balance(error);
-                } else {
-                    self.errors.pressure(error);
+                let law = prepared.law(opening);
+                let error = law.as_ref().map_or(0., |law| law.residual(head, q));
+                match prepared {
+                    PreparedTunnel::Fall(_) => self.errors.balance(error),
+                    PreparedTunnel::Link(_) => self.errors.pressure(error),
                 }
                 // No water passes a closed gate.
                 let range = match law {
@@ -324,7 +315,7 @@ impl Checks<'_> {
     /// starts.
     fn head_differences(&mut self) {
         let on = &self.values.controls.commitment;
-        for limit in &self.operating.heads {
+        for limit in &self.operating.head_differences {
             for (j, bounds) in limit.bounds.iter().enumerate() {
                 let mean = |node: usize| self.values.head[node][j];
                 let initial = |node: usize| match self.case.system.reservoirs.get(node) {
@@ -336,12 +327,11 @@ impl Checks<'_> {
                         let (start, _) = self.operating.unit_states[g].transitions(&on[g], j);
                         (start, &initial)
                     }
-                    Some(State::Running(Part::Unit(g))) => (on[g][j], &mean),
-                    Some(State::Running(Part::Plant(p))) => (
-                        self.topology.plant_units[p].iter().any(|&g| on[g][j]),
-                        &mean,
-                    ),
-                    _ => (true, &mean),
+                    Some(State::Running(machine)) => {
+                        let units = machine.units(&self.topology.plants);
+                        (units.iter().any(|&g| on[g][j]), &mean)
+                    }
+                    None => (true, &mean),
                 };
                 if !applies {
                     continue;

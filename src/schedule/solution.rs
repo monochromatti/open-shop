@@ -10,8 +10,6 @@ pub struct Schedule {
     /// rows use the native partitions recorded in `time`.
     pub grid: Vec<f64>,
     pub time: crate::ScheduleTime,
-    /// Transport subdivisions per junction cell or reservoir operating interval.
-    pub transport_substeps: usize,
     /// Original decision times, hours; controls remain held on these intervals.
     pub operating_grid: Vec<f64>,
     /// Reservoir by native node-grid vertex, m³.
@@ -28,7 +26,8 @@ pub struct Schedule {
     pub tunnel_flow: Vec<Vec<f64>>,
     pub tunnel_opening: Vec<Vec<f64>>,
     pub gate_adjustment_cost: f64,
-    /// River by hydraulic cell. Withdrawal excludes local river inflow/outfalls.
+    /// Water that each river draws from its source reservoir, m³/s, by river and
+    /// hydraulic cell. Water from tunnels, plants and natural inflow comes on top.
     pub river_withdrawal: Vec<Vec<f64>>,
     pub river_release: Vec<Vec<f64>>,
     /// Downstream arrival volume, m³, by reach and receiving time cell.
@@ -50,13 +49,19 @@ pub struct Schedule {
     /// How the nonlinear dispatch stopped; `None` for pure reconstruction.
     pub solver_status: Option<crate::SolverStatus>,
     pub iterations: usize,
+    /// Physical and operating errors on the time steps of this schedule.
     pub validation: Validation,
-    /// Independent finer-grid differences for an optimized schedule. None means
-    /// that time convergence has not been checked for these controls and states.
-    pub time_error: Option<crate::TimeIntegrationError>,
+    /// What finer steps showed. `None` if these controls were not replayed.
+    pub replay: Option<crate::Replay>,
 }
 
 impl Schedule {
+    /// Whether the schedule keeps every limit, on its own steps and on finer
+    /// ones, and the finer steps change it by no more than the accuracy. This reads
+    /// `validation` and `replay`; verify a schedule again after changing it.
+    pub fn is_verified(&self) -> bool {
+        self.validation.feasible && self.replay.as_ref().is_some_and(|r| r.passed())
+    }
     /// Production minus pumping consumption, MW, in control-interval order.
     pub fn net_power(&self, case: &ScheduleCase) -> Result<Vec<f64>, crate::Error> {
         self.time.validate_schedule(self)?;
@@ -90,8 +95,32 @@ impl Schedule {
     }
 }
 
+/// A schedule for which [`Schedule::is_verified`] holds. It can be read like
+/// any schedule, but not changed.
+#[derive(Clone, Debug, Serialize)]
+pub struct VerifiedSchedule(Schedule);
+
+impl VerifiedSchedule {
+    pub(crate) fn new(schedule: Schedule) -> Option<Self> {
+        schedule.is_verified().then_some(Self(schedule))
+    }
+
+    pub fn into_inner(self) -> Schedule {
+        self.0
+    }
+}
+
+impl std::ops::Deref for VerifiedSchedule {
+    type Target = Schedule;
+    fn deref(&self) -> &Schedule {
+        &self.0
+    }
+}
+
+/// Errors of a schedule on one choice of time steps.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Validation {
+    /// Whether the controls reproduce the schedule within every limit.
     pub feasible: bool,
     /// Maximum unadjusted water-balance error, m³/s.
     pub water_balance: f64,
@@ -99,6 +128,14 @@ pub struct Validation {
     pub pressure_balance: f64,
     /// Maximum bound violation divided by the quantity's scale.
     pub operating_limits: f64,
+}
+
+impl Validation {
+    /// Include the scaled excess over another limit.
+    pub(crate) fn include_excess(&mut self, excess: f64, tolerance: f64) {
+        self.operating_limits = self.operating_limits.max(excess);
+        self.feasible &= excess <= tolerance;
+    }
 }
 impl Validation {
     /// Record how far a quantity lies outside its limits, relative to its scale.
@@ -140,12 +177,9 @@ pub struct HeadGuess {
 impl HeadGuess {
     pub(crate) fn validate(&self, p: &PreparedProblem<'_>) -> Result<(), Error> {
         crate::numerics::time_grid::check_grid(&self.grid)?;
-        let system = &p.case().system;
-        let nodes =
-            system.reservoirs.len() + p.data.topology.junctions.len() + system.boundaries.len();
         if self.grid.first() != p.case().grid.first()
             || self.grid.last() != p.case().grid.last()
-            || self.head.len() != nodes
+            || self.head.len() != p.data.topology.nodes.len()
             || self
                 .head
                 .iter()
@@ -187,10 +221,9 @@ pub struct Controls {
     pub reserve_capacity: Option<crate::ReserveCapacity>,
     pub commitment: Vec<Vec<bool>>,
     pub unit_flow: Vec<Vec<f64>>,
-    /// Withdrawal from the source reservoir, m³/s. It is a command for a river
-    /// without a passage. Otherwise the entry has no effect: the level and the
-    /// opening determine what flows through a passage, and a river that starts
-    /// at a river junction withdraws nothing.
+    /// Water that each river draws from its source reservoir, m³/s, by river and
+    /// operating interval. Water from tunnels, plants and natural inflow comes on
+    /// top. The entry has no effect for a river that starts at a river junction.
     pub river_withdrawal: Vec<Vec<f64>>,
     /// Opening of the gate of each tunnel, 1 without a gate.
     pub tunnel_opening: Vec<Vec<f64>>,
@@ -240,9 +273,9 @@ impl Schedule {
             unit_flow: map_rows(&self.unit_flow, |g, row| {
                 mesh(self.time.unit_flow(g))?.mean_row(row, 0.)
             })?,
-            river_withdrawal: map_rows(&self.river_withdrawal, |e, row| {
-                // Only a passage lets the withdrawal vary within an interval.
-                let mesh = mesh(self.time.river_withdrawal(e))?;
+            river_withdrawal: map_rows(&self.river_withdrawal, |r, row| {
+                // The hydraulic solution can add rounding errors to the command.
+                let mesh = mesh(self.time.river_withdrawal(r))?;
                 held(&mesh, row).or_else(|_| mesh.mean_row(row, 0.))
             })?,
             tunnel_opening: map_rows(&self.tunnel_opening, |e, row| {
@@ -429,10 +462,10 @@ impl Controls {
             .river_withdrawal
             .iter()
             .enumerate()
-            .map(|(e, row)| {
+            .map(|(r, row)| {
                 row.iter()
                     .enumerate()
-                    .map(|(t, &q)| q.clamp(0., operating.greatest_withdrawal(e, t)))
+                    .map(|(t, &q)| q.clamp(0., operating.greatest_withdrawal(r, t)))
                     .collect()
             })
             .collect();

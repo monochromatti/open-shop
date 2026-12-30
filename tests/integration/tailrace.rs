@@ -196,7 +196,6 @@ fn plans_with_other_outlets_meet_their_equations_and_bounds() {
             .unwrap()
             .reached(GAP);
         let plan = &s.schedule;
-        assert!(plan.validation.feasible, "{outlet:?}");
         let q = [plan.unit_flow[0][0], plan.unit_flow[1][0]];
         assert!(q[0] + q[1] > 5., "{outlet:?}: {q:?}");
         let level = expected(q[0] + q[1], plan.head[1][0]);
@@ -229,7 +228,6 @@ fn optimized_dispatch_uses_the_receiving_level_slice() {
             .unwrap()
             .schedule
             .unwrap();
-        assert!(s.validation.feasible, "{:?}", s.validation);
         let flows = [s.unit_flow[0][0], s.unit_flow[1][0]];
         let initial = receiving;
         let receiving = s.head[1][0];

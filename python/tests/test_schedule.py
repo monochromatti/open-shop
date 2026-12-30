@@ -62,6 +62,21 @@ def test_a_simulation_may_break_limits() -> None:
         base.simulate({})
 
 
+def test_a_simulation_is_not_verified_if_only_finer_steps_break_a_limit() -> None:
+    """One step drains the lake slightly faster than the finer ones that check it."""
+    pond = op.Reservoir(storage=(0, 1e6), level={0: 10.0, 1e6: 20.0}, name="pond")
+    pipe = op.Tunnel(pond, op.Boundary(level=0.0, name="outside"), capacity=80, name="pipe")
+    outlet = op.Watercourse([pipe.passage(op.Loss(0.004))])
+    case = (
+        outlet.case(0, 1, every="1h")
+        .observe({pond.storage: 5e5})
+        .expect({outlet.price: 0.0, pond.inflow: 0.0, pond.water_value: 0.0})
+    )
+    left = case.simulate({})[pond.storage.at(1.0)][0]
+    assert case.limit(drained=pond.storage.at(1.0) <= left + 200).simulate({}).verified
+    assert not case.limit(drained=pond.storage.at(1.0) <= left + 50).simulate({}).verified
+
+
 def test_a_gap_comes_with_its_bound() -> None:
     result = base.solve(gap=0.05, time_limit="20s")
     assert result.bound is not None

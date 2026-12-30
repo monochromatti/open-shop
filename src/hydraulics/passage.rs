@@ -62,10 +62,11 @@
 //! side. The level needed is `H + ℓ`, which solves `x = H + ℓ(Q, x)` where the
 //! table refers to the supplying side.
 //!
-//! **Free outfall.** Where water falls freely from the last element, the
+//! **Free fall.** Where water falls freely from the last element, the
 //! discharge depends on the source level and the opening only. It solves
 //! `N(floor, Q, b) = H_source`; one element alone passes `Q = √Φ(H_source)`.
 
+use crate::model::PreparedTunnel;
 use crate::numerics::accuracy::{PHYSICAL, ROUNDING};
 use crate::numerics::curve::CurveFamily;
 use crate::operation::data::TunnelPosition;
@@ -73,6 +74,7 @@ use crate::{Bounds, Error, PreparedProblem, TableCurve};
 use num_dual::{Dual64, DualNum, first_derivative};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 const GRAVITY: f64 = 9.81;
 /// Contraction of critical flow over a crest: the depth there is 2/3 of the
@@ -81,7 +83,7 @@ const CRITICAL_CONTRACTION: f64 = 2. / 3.;
 /// Below this depth, m, a wet element keeps the conductance it has here. The
 /// inverse of `Φ` would otherwise be infinitely steep at the floor.
 const FILM: f64 = 0.01;
-/// Opening below which a free outfall passes in proportion to the opening, so
+/// Opening below which a free fall passes in proportion to the opening, so
 /// that a shut gate has a slope to open with.
 const LEAST_OPENING: f64 = 1e-4;
 /// Flow below which a loss is taken as linear where the law itself is flat, as
@@ -752,14 +754,14 @@ impl Passage {
         if self.rated_levels().is_some_and(|rated| source < rated.min) {
             return Ok(0.);
         }
-        Ok(PreparedPassage::outfall(self).free_discharge(source, opening))
+        Ok(PreparedPassage::falling(self).free_discharge(source, opening))
     }
     /// Check the passage of a tunnel. `falls` tells whether water falls freely
     /// from its last element.
     pub(crate) fn validate(&self, falls: bool) -> Result<(), &'static str> {
         self.validate_elements()?;
         if falls {
-            self.validate_outfall()?;
+            self.validate_free_fall()?;
         }
         self.validate_ratings(falls)?;
         if self.elements.iter().all(Element::sometimes_free) {
@@ -825,7 +827,7 @@ impl Passage {
         self.elements.iter().any(Element::movable)
     }
     /// Check that water can fall freely from the last element.
-    fn validate_outfall(&self) -> Result<(), &'static str> {
+    fn validate_free_fall(&self) -> Result<(), &'static str> {
         let falls = |e: &Element| match e {
             Element::Sill { .. } => true,
             e => e.potential(1., 0.).is_some_and(|e| e.floor.is_some()),
@@ -1205,7 +1207,7 @@ impl PreparedPassage {
     }
     /// For water that falls freely from the last element. Its discharge has
     /// finite slopes without a film.
-    pub fn outfall(passage: &Passage) -> Self {
+    pub fn falling(passage: &Passage) -> Self {
         Self {
             falls: true,
             ..Self::with_film(passage, 0.)
@@ -1307,9 +1309,6 @@ impl PreparedPassage {
             rating,
             falls: false,
         }
-    }
-    pub fn falls(&self) -> bool {
-        self.falls
     }
     /// Whether water passes at an opening. Over a shut gate it does only where
     /// it falls freely and a law of the gate says so.
@@ -1504,16 +1503,16 @@ impl PreparedPassage {
         let loss = sign * (sign * loss).max(self.least_slope());
         [level, loss, opening.min(-(loss * q).abs() / b)]
     }
-    /// `step_slopes` for the discharge of a free outfall, at the level and the
+    /// `step_slopes` for the discharge of a free fall, at the level and the
     /// opening `b`. A rating of an opening is linear, so its slope is exact.
-    pub fn outfall_step_slopes(&self, gradient: [f64; 3], [level, b, _]: [f64; 3]) -> [f64; 3] {
+    pub fn falling_step_slopes(&self, gradient: [f64; 3], [level, b, _]: [f64; 3]) -> [f64; 3] {
         if self.rating.is_some() || self.gate.is_none() || b <= 0. {
             return gradient;
         }
         let share = self.free_discharge(level, b) / b;
         [gradient[0], gradient[1].max(share), 0.]
     }
-    /// The highest level at which the last element of a free outfall lets no
+    /// The highest level at which the last element of a free fall lets no
     /// water in, just below its floor. A rating can jump at the floor.
     pub fn outlet_floor(&self) -> f64 {
         let floor = |e: Potential| e.floor;
@@ -1527,17 +1526,19 @@ impl PreparedPassage {
                 .and_then(|g| g.potential(1., 0.).and_then(floor)),
             _ => None,
         }
-        .expect("a validated outfall has a floor")
+        .expect("a validated free fall has a floor")
         .next_down()
+    }
+    /// Range of the flow that falls freely from a range of the source level, over
+    /// the openings in `range`.
+    pub fn fall_range(&self, range: Bounds, source: Bounds) -> Bounds {
+        let flow = |h, b| self.free_discharge(h, b);
+        Bounds::new(flow(source.min, range.min), flow(source.max, range.max))
     }
     /// Range of the flow between ranges of the end levels, over the openings in
     /// `range`. The flow rises with the source level and falls with the target
     /// level, and a wider opening increases it in either direction.
     pub fn flow_range(&self, range: Bounds, source: Bounds, target: Bounds) -> Bounds {
-        if self.falls {
-            let flow = |h, b| self.free_discharge(h, b);
-            return Bounds::new(flow(source.min, range.min), flow(source.max, range.max));
-        }
         let (wide, narrow) = (self.law(range.max), self.law(range.min));
         let most = wide.discharge(source.max, target.min);
         let least = wide.discharge(source.min, target.max);
@@ -1554,6 +1555,21 @@ impl PreparedPassage {
             },
         )
     }
+    /// The opening in `range` at which `flow` falls freely from the source level,
+    /// or else the nearer end.
+    pub fn fall_opening(&self, range: Bounds, source: f64, flow: f64) -> f64 {
+        // The discharge increases with the opening.
+        let (mut low, mut high) = (range.min, range.max);
+        while high - low > 1e-12 {
+            let middle = (low + high) / 2.;
+            if self.free_discharge(source, middle) < flow {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        (low + high) / 2.
+    }
     /// The opening in `range` that passes the flows `[H_source, H_target, Q]`
     /// of several steps `t`: a gate holds one position for all of them, so
     ///
@@ -1564,23 +1580,6 @@ impl PreparedPassage {
     /// which increases with `b`. The nearer end if there is none, or `present`
     /// where the gate has no influence.
     pub fn opening_for(&self, range: Bounds, present: f64, steps: &[[f64; 3]]) -> f64 {
-        if self.falls {
-            // The discharge itself increases with the opening.
-            let excess = |b: f64| -> f64 {
-                let part = |&[a, _, q]: &[f64; 3]| self.free_discharge(a, b) - q;
-                steps.iter().map(part).sum()
-            };
-            let (mut low, mut high) = (range.min, range.max);
-            while high - low > 1e-12 {
-                let middle = (low + high) / 2.;
-                if excess(middle) < 0. {
-                    low = middle;
-                } else {
-                    high = middle;
-                }
-            }
-            return (low + high) / 2.;
-        }
         let excess = |b: f64| -> f64 {
             let law = self.law(b);
             let part = |&[a, b, q]: &[f64; 3]| q.signum() * law.residual(a, b, q);
@@ -1673,7 +1672,7 @@ impl<K: Number> PassageLaw<'_, K> {
     }
     /// The level needed at the source for water to fall freely from the last
     /// element.
-    fn needed_outfall<D: Number + From<K>>(&self, flow: D) -> D {
+    fn needed_free_fall<D: Number + From<K>>(&self, flow: D) -> D {
         let elements = &self.passage.elements;
         let floor = match (elements.last(), &self.gate) {
             (Some(Stage::Sill(level)), _) => Some(*level),
@@ -1682,7 +1681,11 @@ impl<K: Number> PassageLaw<'_, K> {
             _ => None,
         };
         // Just below the floor, where also a rating with a jump has `Φ = 0`.
-        let floor = D::from(floor.expect("a validated outfall has a floor").next_down());
+        let floor = D::from(
+            floor
+                .expect("a validated free fall has a floor")
+                .next_down(),
+        );
         let order = (0..elements.len()).rev();
         order.fold(floor, |level, i| self.raised(level, flow, i))
     }
@@ -1692,7 +1695,7 @@ impl<K: Number> PassageLaw<'_, K> {
         if q == 0. {
             return D::from(0.);
         }
-        let step = |q: D| q - (self.needed_outfall(q) - source) / slope;
+        let step = |q: D| q - (self.needed_free_fall(q) - source) / slope;
         step(step(D::from(q)))
     }
     fn residual<D: Number + From<K>>(&self, source: D, target: D, flow: D) -> D {
@@ -1737,13 +1740,13 @@ impl PassageLaw<'_> {
         });
         stages.sum()
     }
-    /// Discharge `Q` into a free outfall and `dN/dQ` there.
+    /// Discharge `Q` of a free fall and `dN/dQ` there.
     fn free_flow(&self, source: f64) -> (f64, f64) {
         if source <= self.sill {
             return (0., 0.);
         }
         // `N` increases with `Q`, from the sill.
-        let excess = |q: Dual64| self.needed_outfall(q) - source;
+        let excess = |q: Dual64| self.needed_free_fall(q) - source;
         let (mut low, mut high) = (0., self.passage.full.sqrt());
         while excess(high.into()).re < 0. {
             low = high;
@@ -1818,54 +1821,86 @@ impl PassageLaw<'_> {
     }
 }
 
-/// The pressure law of an open tunnel at one gate position.
-pub(crate) enum TunnelLaw<'a> {
-    /// `H_a − H_b = R Q|Q|`: always submerged.
-    Resistance(f64),
-    Passage(PassageLaw<'a>),
-    /// `Q = D(H_a, b)`: water falls freely, whatever the level below.
-    Fall(&'a PreparedPassage, f64),
+/// How a tunnel links two levels, at every opening of its gate.
+#[derive(Clone)]
+pub(crate) enum LossLaw {
+    /// Always full: `H_a − H_b = R / b · Q|Q|` at opening `b`.
+    Pressurized(f64),
+    /// Full, partly full or dry, as the levels and the flow decide.
+    MixedRegime(Arc<PreparedPassage>),
 }
-impl<'a> TunnelLaw<'a> {
-    /// The law of tunnel `e` at an opening, or none if no water then passes.
-    pub fn new(p: &'a PreparedProblem<'_>, e: usize, opening: f64) -> Option<Self> {
-        let topology = &p.data.topology;
-        match &topology.passages[e] {
-            Some(passage) if !passage.conducts(opening) => None,
-            Some(passage) if passage.falls => Some(Self::Fall(passage, opening)),
-            Some(passage) => Some(Self::Passage(passage.law(opening))),
-            None => (opening > 0.).then(|| Self::Resistance(topology.loss_factors[e] / opening)),
+impl LossLaw {
+    pub fn new(passage: &Passage) -> Self {
+        match passage.loss_factor() {
+            Some(factor) => Self::Pressurized(factor),
+            None => Self::MixedRegime(Arc::new(PreparedPassage::new(passage))),
         }
     }
+    pub fn passage(&self) -> Option<&Arc<PreparedPassage>> {
+        match self {
+            Self::Pressurized(_) => None,
+            Self::MixedRegime(passage) => Some(passage),
+        }
+    }
+    /// The opening in `range` that passes `flow` between two heads, or else the
+    /// one that comes nearest.
+    pub fn opening(&self, range: Bounds, [source, target]: [f64; 2], flow: f64) -> f64 {
+        let drop = source - target;
+        match self {
+            Self::MixedRegime(passage) => {
+                passage.opening_for(range, range.max, &[[source, target, flow]])
+            }
+            Self::Pressurized(factor) if flow * drop > 0. => {
+                (factor * flow * flow.abs() / drop).clamp(range.min, range.max)
+            }
+            // Only the least flow comes near a flow against the drop.
+            Self::Pressurized(_) => range.min,
+        }
+    }
+}
+
+/// The law of an open tunnel at one gate position, with the nodes whose heads
+/// it reads.
+pub(crate) enum TunnelLaw<'a> {
+    /// `H_a − H_b = R Q|Q|`
+    Pressurized([usize; 2], f64),
+    MixedRegime([usize; 2], PassageLaw<'a>),
+    /// `Q = D(H_a, b)`: water falls freely, whatever the level below.
+    Fall(usize, &'a PreparedPassage, f64),
+}
+impl TunnelLaw<'_> {
     /// Zero where the flow satisfies the law. In metres; for a passage, metres
     /// of loss when it flows full; for a free fall, m³/s.
-    pub fn residual<D: DualNum<Primitive = f64> + Copy>(&self, source: D, target: D, flow: D) -> D {
+    pub fn residual<D>(&self, head: impl Fn(usize) -> D, flow: D) -> D
+    where
+        D: DualNum<Primitive = f64> + Copy,
+    {
         match self {
-            Self::Resistance(r) => source - target - flow * flow.abs() * *r,
-            Self::Passage(law) => law.residual(source, target, flow),
-            Self::Fall(passage, opening) => {
-                passage.free_discharge(source, D::from(*opening)) - flow
+            Self::Pressurized([a, b], r) => head(*a) - head(*b) - flow * flow.abs() * *r,
+            Self::MixedRegime([a, b], law) => law.residual(head(*a), head(*b), flow),
+            Self::Fall(source, passage, opening) => {
+                passage.free_discharge(head(*source), D::from(*opening)) - flow
             }
         }
     }
     /// The flow between known heads, m³/s. Capacity and direction are not
     /// imposed. An ideal link returns zero: conservation determines its flow.
-    pub fn discharge(&self, source: f64, target: f64) -> f64 {
+    pub fn discharge(&self, head: impl Fn(usize) -> f64) -> f64 {
         match self {
-            Self::Resistance(0.) => 0.,
-            Self::Resistance(r) => {
-                let drive = source - target;
+            Self::Pressurized(_, 0.) => 0.,
+            Self::Pressurized([a, b], r) => {
+                let drive = head(*a) - head(*b);
                 drive.signum() * (drive.abs().sqrt() / r.sqrt())
             }
-            Self::Passage(law) => law.discharge(source, target),
-            Self::Fall(passage, opening) => passage.free_discharge(source, *opening),
+            Self::MixedRegime([a, b], law) => law.discharge(head(*a), head(*b)),
+            Self::Fall(source, passage, opening) => passage.free_discharge(head(*source), *opening),
         }
     }
     /// Whether a common shift of both heads changes the flow.
     pub fn depends_on_elevation(&self) -> bool {
         match self {
-            Self::Resistance(..) => false,
-            Self::Passage(law) => law.passage.depends_on_elevation(),
+            Self::Pressurized(..) => false,
+            Self::MixedRegime(_, law) => law.passage.depends_on_elevation(),
             Self::Fall(..) => true,
         }
     }
@@ -1877,14 +1912,13 @@ impl PreparedProblem<'_> {
         &self,
         e: usize,
         j: usize,
-        source: Bounds,
-        target: Bounds,
+        head: impl Fn(usize) -> Bounds,
         capacity: Bounds,
     ) -> Bounds {
         let positions = &self.data.operating.tunnels[e][j].positions;
         positions
             .iter()
-            .map(|gate| self.tunnel_flow_range(e, gate, source, target, capacity))
+            .map(|gate| self.tunnel_flow_range(e, gate, &head, capacity))
             .reduce(|a, b| Bounds::new(a.min.min(b.min), a.max.max(b.max)))
             .unwrap_or(capacity)
     }
@@ -1894,17 +1928,24 @@ impl PreparedProblem<'_> {
         &self,
         e: usize,
         gate: &TunnelPosition,
-        source: Bounds,
-        target: Bounds,
+        head: impl Fn(usize) -> Bounds,
         capacity: Bounds,
     ) -> Bounds {
-        if !gate.open {
+        if !gate.conducts {
             return Bounds::new(0., 0.);
         }
-        let Some(passage) = &self.data.topology.passages[e] else {
-            return gate.discharge_bounds(source, target, capacity);
+        let flow = match &self.data.topology.tunnels[e] {
+            PreparedTunnel::Fall(fall) => (fall.passage).fall_range(gate.range, head(fall.source)),
+            PreparedTunnel::Link(link) => {
+                let [source, target] = link.ends.map(head);
+                match &link.loss {
+                    LossLaw::Pressurized(_) => {
+                        return gate.discharge_bounds(source, target, capacity);
+                    }
+                    LossLaw::MixedRegime(passage) => passage.flow_range(gate.range, source, target),
+                }
+            }
         };
-        let flow = passage.flow_range(gate.range, source, target);
         let within = |q: f64| q.clamp(capacity.min, capacity.max);
         Bounds::new(within(flow.min), within(flow.max))
     }
@@ -1917,7 +1958,7 @@ mod tests {
     #[test]
     fn line_above_outlet_encloses_a_level_dependent_outlet() {
         let section = Section::rectangle(3., 2.).unwrap();
-        let passage = PreparedPassage::outfall(&Passage::new(vec![
+        let passage = PreparedPassage::falling(&Passage::new(vec![
             Element::reach(100., section.clone(), 40., 45.),
             Element::gate(100.2, section),
         ]));
@@ -1932,6 +1973,30 @@ mod tests {
                 upper + 1e-9 >= actual,
                 "line {upper} below outlet level {actual} at h={h}"
             );
+        }
+    }
+
+    #[test]
+    fn the_opening_inverts_the_loss_and_stops_at_the_range() {
+        let range = Bounds::new(0.1, 1.);
+        let gate = LossLaw::Pressurized(0.02);
+        for opening in [0.1, 0.17, 0.3, 0.62, 1.] {
+            for flow in [-8., 8f64] {
+                let drop = 0.02 / opening * flow * flow.abs();
+                let found = gate.opening(range, [50. + drop, 50.], flow);
+                assert!((found - opening).abs() < 1e-12, "{found} {opening}");
+            }
+        }
+        assert_eq!(gate.opening(range, [50.01, 50.], 8.), range.max);
+        assert_eq!(gate.opening(range, [90., 50.], 0.1), range.min);
+        assert_eq!(gate.opening(range, [40., 50.], 8.), range.min);
+
+        let section = Section::rectangle(2., 1.).unwrap();
+        let outlet = PreparedPassage::falling(&Element::gate(40., section).into());
+        for opening in [0.17, 0.62] {
+            let flow = outlet.free_discharge(50., opening);
+            let found = outlet.fall_opening(range, 50., flow);
+            assert!((found - opening).abs() < 1e-9, "{found} {opening}");
         }
     }
 }

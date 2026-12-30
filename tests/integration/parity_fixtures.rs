@@ -110,15 +110,6 @@ fn fixtures_solve_to_verified_schedules_with_independent_water_and_value() {
             .unwrap()
             .schedule
             .unwrap();
-        let error = s
-            .time_error
-            .as_ref()
-            .map_or(f64::INFINITY, |e| e.normalized_max);
-        assert!(
-            s.validation.feasible && error <= 1.,
-            "{name}: {:?} {error}",
-            s.validation
-        );
         check_water(&case, &s).unwrap_or_else(|e| panic!("{name}: {e}"));
         let objective = recompute_objective(&case, &s);
         assert!(

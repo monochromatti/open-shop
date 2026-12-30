@@ -54,12 +54,13 @@ fn cold_solve_co_optimizes_energy_and_spinning_capacity() {
         .unwrap()
         .schedule
         .unwrap();
-    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     let reserve = schedule.reserves.as_ref().unwrap();
     assert!((reserve.capacity.up[0][0][0] - 3.5).abs() < 1e-5);
     assert!((reserve.capacity.down[0][0][0] - 2.).abs() < 1e-5);
     assert!((reserve.revenue - 450.).abs() < 1e-4);
     assert!((reserve.up_flow[0][0] - 20.).abs() < 1e-5);
+    let less = 2. / (0.00981 * 100. * 0.9);
+    assert!((schedule.unit_flow[0][0] - reserve.down_flow[0][0] - less).abs() < 1e-5);
     let parts = problem.objective_components(&schedule).unwrap();
     assert!((parts.total() - schedule.objective).abs() < 1e-6);
     assert!(
@@ -87,8 +88,7 @@ fn unavailable_unit_includes_shortfall_cost_without_spinning_capacity() {
         .unwrap()
         .schedule
         .unwrap();
-    assert!(schedule.validation.feasible);
-    let reserve = schedule.reserves.unwrap();
+    let reserve = schedule.reserves.as_ref().unwrap();
     assert!(reserve.revenue.abs() < 1e-7);
     assert!((reserve.shortfall_cost - 28.).abs() < 1e-7);
 }

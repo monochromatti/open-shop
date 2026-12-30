@@ -12,7 +12,8 @@ use num_dual::DualNum;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
-pub(crate) enum HeadLimit {
+/// A limit of a machine that a span of heads can exceed between its ends.
+pub(crate) enum HeadSpanLimit {
     UpperPower,
     LowerPower,
     Efficiency,
@@ -24,11 +25,20 @@ pub(crate) struct HeadEnvelope {
     pub flow: Bounds,
 }
 
+/// Which limits need equations for the heads between two instants, because those
+/// at the instants do not imply them.
+#[derive(Clone, Copy)]
+pub(crate) struct HeadSpanLimits {
+    pub power: bool,
+    pub efficiency: bool,
+    pub flow: bool,
+}
+
 /// Restrictions not implied by the declared flow and head box. Computed once
 /// from the calibration, independent of the hydraulic mesh.
 #[derive(Clone, Copy)]
 pub(crate) struct MachineDomain {
-    pub head_span_required: [bool; 4],
+    pub head_span: HeadSpanLimits,
     pub flow_envelope_required: [bool; 2],
     pub efficiency_bounds: Bounds,
 }
@@ -55,121 +65,124 @@ pub(crate) fn required_constraints(u: &Unit) -> MachineDomain {
     let monotone = |values: Vec<f64>| {
         values.windows(2).all(|v| v[0] <= v[1]) || values.windows(2).all(|v| v[0] >= v[1])
     };
-    let flow_monotone;
-    if let Some(c) = &u.pump_characteristic {
-        increasing = false;
-        for h in [u.head.min, u.head.max]
-            .into_iter()
-            .chain(c.heads().iter().copied().filter(|h| u.head.contains(*h)))
-        {
-            let e = c.trial_efficiency(h);
-            emin = emin.min(e);
-            emax = emax.max(e);
-        }
-        flow_monotone = c.monotone_flow();
-    } else if let Efficiency::Table(table) = &u.efficiency {
-        let mut qs: Vec<_> = table
-            .curves()
-            .iter()
-            .flat_map(|c| c.coordinates().iter().copied())
-            .filter(|q| u.flow.min < *q && *q < u.flow.max)
-            .chain([u.flow.min, u.flow.max])
-            .collect();
-        let mut hs: Vec<_> = table
-            .heads()
-            .iter()
-            .copied()
-            .filter(|h| u.head.min < *h && *h < u.head.max)
-            .chain([u.head.min, u.head.max])
-            .collect();
-        for values in [&mut qs, &mut hs] {
-            values.sort_by(f64::total_cmp);
-            values.dedup();
-            if values.len() == 1 {
-                values.push(values[0]);
+    let flow_monotone = match (&u.pump_characteristic, &u.efficiency) {
+        (Some(c), _) => {
+            increasing = false;
+            for h in [u.head.min, u.head.max]
+                .into_iter()
+                .chain(c.heads().iter().copied().filter(|h| u.head.contains(*h)))
+            {
+                let e = c.trial_efficiency(h);
+                emin = emin.min(e);
+                emax = emax.max(e);
             }
+            c.monotone_flow()
         }
-        for h in hs.windows(2) {
-            let (j, k, _) = table.head_weights(h[0]);
-            for q in qs.windows(2) {
-                let polynomial = |col| {
-                    let (origin, width, c) = table.column_polynomial(col, q[0] / 2. + q[1] / 2.);
-                    let a = (q[0] - origin) / width;
-                    let r = (q[1] - q[0]) / width;
-                    [
-                        ((c[3] * a + c[2]) * a + c[1]) * a + c[0],
-                        r * ((3. * c[3] * a + 2. * c[2]) * a + c[1]),
-                        r * r * (c[2] + 3. * c[3] * a),
-                        r * r * r * c[3],
-                    ]
-                };
-                let left = polynomial(j);
-                let right = polynomial(k);
-                let slope: [f64; 4] = std::array::from_fn(|i| {
-                    if j == k {
-                        0.
-                    } else {
-                        (right[i] - left[i]) / (table.heads()[k] - table.heads()[j])
-                    }
-                });
-                for &head in h {
-                    let eta =
-                        std::array::from_fn(|i| left[i] + (head - table.heads()[j]) * slope[i]);
-                    let (a, b, _, _) = cubic_range(eta, 0., 1.);
-                    emin = emin.min(a);
-                    emax = emax.max(b);
-                    let factor = match u.mode {
-                        UnitMode::Generate => 2. * head - table.heads()[j],
-                        UnitMode::Pump => -table.heads()[j],
-                    };
-                    let derivative = std::array::from_fn(|i| left[i] + factor * slope[i]);
-                    let (lower, _, _, _) = cubic_range(derivative, 0., 1.);
-                    increasing &= lower
-                        > 128.
-                            * f64::EPSILON
-                            * derivative.iter().map(|v| v.abs()).sum::<f64>().max(1.);
+        (None, Efficiency::Table(table)) => {
+            let mut qs: Vec<_> = table
+                .curves()
+                .iter()
+                .flat_map(|c| c.coordinates().iter().copied())
+                .filter(|q| u.flow.min < *q && *q < u.flow.max)
+                .chain([u.flow.min, u.flow.max])
+                .collect();
+            let mut hs: Vec<_> = table
+                .heads()
+                .iter()
+                .copied()
+                .filter(|h| u.head.min < *h && *h < u.head.max)
+                .chain([u.head.min, u.head.max])
+                .collect();
+            for values in [&mut qs, &mut hs] {
+                values.sort_by(f64::total_cmp);
+                values.dedup();
+                if values.len() == 1 {
+                    values.push(values[0]);
                 }
             }
-        }
-        flow_monotone = monotone(table.flow_envelopes().iter().map(|b| b.min).collect())
-            && monotone(table.flow_envelopes().iter().map(|b| b.max).collect());
-    } else {
-        let Efficiency::Quadratic {
-            peak,
-            best_flow,
-            flow_curvature,
-            best_head,
-            head_curvature,
-        } = u.efficiency
-        else {
-            unreachable!()
-        };
-        for q in [u.flow.min, u.flow.max] {
-            for h in [u.head.min, u.head.max] {
-                let e = u.efficiency.trial_value(q, h);
-                emin = emin.min(e);
+            for h in hs.windows(2) {
+                let (j, k, _) = table.head_weights(h[0]);
+                for q in qs.windows(2) {
+                    let polynomial = |col| {
+                        let (origin, width, c) =
+                            table.column_polynomial(col, q[0] / 2. + q[1] / 2.);
+                        let a = (q[0] - origin) / width;
+                        let r = (q[1] - q[0]) / width;
+                        [
+                            ((c[3] * a + c[2]) * a + c[1]) * a + c[0],
+                            r * ((3. * c[3] * a + 2. * c[2]) * a + c[1]),
+                            r * r * (c[2] + 3. * c[3] * a),
+                            r * r * r * c[3],
+                        ]
+                    };
+                    let left = polynomial(j);
+                    let right = polynomial(k);
+                    let slope: [f64; 4] = std::array::from_fn(|i| {
+                        if j == k {
+                            0.
+                        } else {
+                            (right[i] - left[i]) / (table.heads()[k] - table.heads()[j])
+                        }
+                    });
+                    for &head in h {
+                        let eta =
+                            std::array::from_fn(|i| left[i] + (head - table.heads()[j]) * slope[i]);
+                        let (a, b, _, _) = cubic_range(eta, 0., 1.);
+                        emin = emin.min(a);
+                        emax = emax.max(b);
+                        let factor = match u.mode {
+                            UnitMode::Generate => 2. * head - table.heads()[j],
+                            UnitMode::Pump => -table.heads()[j],
+                        };
+                        let derivative = std::array::from_fn(|i| left[i] + factor * slope[i]);
+                        let (lower, _, _, _) = cubic_range(derivative, 0., 1.);
+                        increasing &= lower
+                            > 128.
+                                * f64::EPSILON
+                                * derivative.iter().map(|v| v.abs()).sum::<f64>().max(1.);
+                    }
+                }
             }
+            monotone(table.flow_envelopes().iter().map(|b| b.min).collect())
+                && monotone(table.flow_envelopes().iter().map(|b| b.max).collect())
         }
-        emax = u.efficiency.trial_value(
-            best_flow.clamp(u.flow.min, u.flow.max),
-            best_head.clamp(u.head.min, u.head.max),
-        );
-        for q in [u.flow.min, u.flow.max] {
-            let e0 = peak
-                - flow_curvature * (q - best_flow).powi(2)
-                - head_curvature * best_head * best_head;
-            let e1 = 2. * head_curvature * best_head;
-            let e2 = -head_curvature;
-            let derivative = match u.mode {
-                UnitMode::Generate => [e0, 2. * e1, 3. * e2, 0.],
-                UnitMode::Pump => [e0, 0., -e2, 0.],
-            };
-            let (lower, _, _, _) = cubic_range(derivative, u.head.min, u.head.max);
-            increasing &= lower
-                > 128. * f64::EPSILON * derivative.iter().map(|v| v.abs()).sum::<f64>().max(1.);
+        (
+            None,
+            &Efficiency::Quadratic {
+                peak,
+                best_flow,
+                flow_curvature,
+                best_head,
+                head_curvature,
+            },
+        ) => {
+            for q in [u.flow.min, u.flow.max] {
+                for h in [u.head.min, u.head.max] {
+                    let e = u.efficiency.trial_value(q, h);
+                    emin = emin.min(e);
+                }
+            }
+            emax = u.efficiency.trial_value(
+                best_flow.clamp(u.flow.min, u.flow.max),
+                best_head.clamp(u.head.min, u.head.max),
+            );
+            for q in [u.flow.min, u.flow.max] {
+                let e0 = peak
+                    - flow_curvature * (q - best_flow).powi(2)
+                    - head_curvature * best_head * best_head;
+                let e1 = 2. * head_curvature * best_head;
+                let e2 = -head_curvature;
+                let derivative = match u.mode {
+                    UnitMode::Generate => [e0, 2. * e1, 3. * e2, 0.],
+                    UnitMode::Pump => [e0, 0., -e2, 0.],
+                };
+                let (lower, _, _, _) = cubic_range(derivative, u.head.min, u.head.max);
+                increasing &= lower
+                    > 128. * f64::EPSILON * derivative.iter().map(|v| v.abs()).sum::<f64>().max(1.);
+            }
+            true
         }
-        flow_monotone = true;
-    }
+    };
     let guard = 128. * f64::EPSILON * emin.abs().max(emax.abs()).max(1.);
     let efficiency_bounded = emin > u.minimum_efficiency + guard && emax < 1. - guard;
     // The table's discharge envelope is piecewise affine in head. Its
@@ -193,12 +206,11 @@ pub(crate) fn required_constraints(u: &Unit) -> MachineDomain {
         _ => [false; 2],
     };
     MachineDomain {
-        head_span_required: [
-            !increasing,
-            !increasing,
-            !efficiency_bounded,
-            !flow_monotone && (u.pump_characteristic.is_some() || flow.iter().any(|&v| v)),
-        ],
+        head_span: HeadSpanLimits {
+            power: !increasing,
+            efficiency: !efficiency_bounded,
+            flow: !flow_monotone && (u.pump_characteristic.is_some() || flow.iter().any(|&v| v)),
+        },
         flow_envelope_required: flow,
         efficiency_bounds: Bounds::new(
             (emin - guard).max(u.minimum_efficiency),
@@ -215,12 +227,12 @@ pub(crate) struct HeadRange<D> {
     pub at_lower: D,
 }
 impl<D: Copy> HeadRange<D> {
-    pub fn component(&self, component: HeadLimit) -> D {
+    pub fn component(&self, component: HeadSpanLimit) -> D {
         match component {
-            HeadLimit::UpperPower => self.upper,
-            HeadLimit::LowerPower => self.lower,
-            HeadLimit::Efficiency => self.efficiency,
-            HeadLimit::Flow => self.flow,
+            HeadSpanLimit::UpperPower => self.upper,
+            HeadSpanLimit::LowerPower => self.lower,
+            HeadSpanLimit::Efficiency => self.efficiency,
+            HeadSpanLimit::Flow => self.flow,
         }
     }
 }
@@ -292,44 +304,48 @@ impl HeadEnvelope {
             .map(D::from)
             .chain(std::iter::once(hi))
         {
-            let (q0, q1, e) = if let Some(c) = &u.pump_characteristic {
-                let (h, y, s) = c.coefficients(left.re(), false);
-                let (he, ye, se) = c.coefficients(left.re(), true);
-                (
-                    D::from(y - s * h),
-                    D::from(s),
-                    [D::from(ye - se * he), D::from(se), D::from(0.)],
-                )
-            } else if let Efficiency::Table(c) = &u.efficiency {
-                for h in [left, right] {
-                    let minimum = c.envelope_data(h.re(), false);
-                    let maximum = c.envelope_data(h.re(), true);
-                    let low = (h - h.re()) * minimum.gradient[1] + minimum.value;
-                    let high = (h - h.re()) * maximum.gradient[1] + maximum.value;
-                    result.flow = max(result.flow, max(low - q, q - high));
+            let (q0, q1, e) = match (&u.pump_characteristic, &u.efficiency) {
+                (Some(c), _) => {
+                    let (h, y, s) = c.coefficients(left.re(), false);
+                    let (he, ye, se) = c.coefficients(left.re(), true);
+                    (
+                        D::from(y - s * h),
+                        D::from(s),
+                        [D::from(ye - se * he), D::from(se), D::from(0.)],
+                    )
                 }
-                (q, D::from(0.), c.head_polynomial(q, left.re()))
-            } else {
-                let Efficiency::Quadratic {
-                    peak,
-                    best_flow,
-                    flow_curvature,
-                    best_head,
-                    head_curvature,
-                } = u.efficiency
-                else {
-                    unreachable!()
-                };
-                let dq = q - best_flow;
+                (None, Efficiency::Table(c)) => {
+                    for h in [left, right] {
+                        let minimum = c.envelope_data(h.re(), false);
+                        let maximum = c.envelope_data(h.re(), true);
+                        let low = (h - h.re()) * minimum.gradient[1] + minimum.value;
+                        let high = (h - h.re()) * maximum.gradient[1] + maximum.value;
+                        result.flow = max(result.flow, max(low - q, q - high));
+                    }
+                    (q, D::from(0.), c.head_polynomial(q, left.re()))
+                }
                 (
-                    q,
-                    D::from(0.),
-                    [
-                        dq * dq * (-flow_curvature) + peak - head_curvature * best_head * best_head,
-                        D::from(2. * head_curvature * best_head),
-                        D::from(-head_curvature),
-                    ],
-                )
+                    None,
+                    &Efficiency::Quadratic {
+                        peak,
+                        best_flow,
+                        flow_curvature,
+                        best_head,
+                        head_curvature,
+                    },
+                ) => {
+                    let dq = q - best_flow;
+                    (
+                        q,
+                        D::from(0.),
+                        [
+                            dq * dq * (-flow_curvature) + peak
+                                - head_curvature * best_head * best_head,
+                            D::from(2. * head_curvature * best_head),
+                            D::from(-head_curvature),
+                        ],
+                    )
+                }
             };
             let (emin, emax, _, _) = cubic_range([e[0], e[1], e[2], D::from(0.)], left, right);
             result.efficiency = max(

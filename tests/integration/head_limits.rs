@@ -38,6 +38,18 @@ fn running_gross_head_uses_surface_levels_before_machine_losses() {
     assert!(s.unit_head[0][0] < 117.);
 }
 #[test]
+fn a_limit_while_a_plant_runs_applies_when_one_of_its_units_does() {
+    let mut c = case();
+    let mut idle = c.system.units[0].clone();
+    idle.name = "Idle".into();
+    c.system.units.push(idle);
+    c.limits.push(held("Idle", false));
+    c.limits
+        .push(gross_head().min(118.).while_running("Station"));
+    let s = solve(&c);
+    assert!((s.unit_flow[0][0] - 100. / 9.).abs() < 1e-4);
+}
+#[test]
 fn startup_head_uses_the_actual_starting_surface_instead_of_the_interval_mean() {
     for table in [false, true] {
         let mut c = case();

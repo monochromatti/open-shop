@@ -8,7 +8,7 @@ use crate::{Bounds, Error, Schedule};
 pub(crate) struct DiscreteControls {
     pub unit_on: Vec<Vec<bool>>,
     pub gate_position: Vec<Vec<usize>>,
-    /// Only reaches with a positive on-state minimum, in prepared domain order.
+    /// By river. Empty for a river without two states.
     pub river_on: Vec<Vec<bool>>,
 }
 /// A trajectory from which dispatch starts, on explicit time partitions.
@@ -16,7 +16,6 @@ pub(crate) struct DiscreteControls {
 pub(crate) struct StartingPoint {
     pub grid: Vec<f64>,
     pub time: crate::ScheduleTime,
-    pub transport_substeps: usize,
     pub controls: DiscreteControls,
     pub storage: Vec<Vec<f64>>,
     pub flow: Vec<Vec<f64>>,
@@ -52,7 +51,7 @@ impl StartingPoint {
                 .map(row)
                 .collect::<Result<_, Error>>()
         };
-        let outlet = |e| mesh(self.time.river_withdrawal(e));
+        let withdrawal_mesh = |r| mesh(self.time.river_withdrawal(r));
         let operating = &p.data.operating;
         Ok(crate::Controls {
             reserve_capacity: self.reserve_capacity.clone(),
@@ -70,8 +69,8 @@ impl StartingPoint {
                     Bounds::new(0., 0.)
                 }
             })?,
-            river_withdrawal: means(&self.river_withdrawal, &outlet, &|e, t| {
-                Bounds::new(0., operating.greatest_withdrawal(e, t))
+            river_withdrawal: means(&self.river_withdrawal, &withdrawal_mesh, &|r, t| {
+                Bounds::new(0., operating.greatest_withdrawal(r, t))
             })?,
             tunnel_opening: p
                 .data
@@ -121,19 +120,10 @@ impl StartingPoint {
             controls: DiscreteControls {
                 unit_on: physical_controls.commitment,
                 gate_position,
-                river_on: problem
-                    .limits
-                    .rivers
-                    .iter()
-                    .map(|d| {
-                        let states = problem.data.operating.river_states[d.river].as_ref();
-                        states.unwrap().on(&release[d.river])
-                    })
-                    .collect(),
+                river_on: problem.data.operating.rivers_on(&release),
             },
             grid: result.grid.clone(),
             time: result.time.clone(),
-            transport_substeps: result.transport_substeps,
             storage: result.storage.clone(),
             flow: result.unit_flow.clone(),
             tunnel_flow: result.tunnel_flow.clone(),
@@ -159,7 +149,6 @@ impl StartingPoint {
         Ok(Self {
             grid: grid.to_vec(),
             time: time.clone(),
-            transport_substeps: self.transport_substeps,
             controls: self.controls.clone(),
             tunnel_opening: self.tunnel_opening.clone(),
             storage: map_rows(&self.storage, |r, row| {

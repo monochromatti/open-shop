@@ -16,9 +16,13 @@
 //! narrows a range that the models use directly. [`Narrowing`] holds these.
 //! Every other limit becomes linear equations in `limit_equations`.
 use super::series::Series;
-use crate::{Bounds, Error, History, ScheduleCase};
+use crate::{
+    Bounds, Error, History, HydroSystem, ScheduleCase,
+    model::{Node, Nodes, PreparedPlant, Topology},
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
+use std::ops::{Index, IndexMut};
 
 /// What is limited. Objects are given by name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -382,11 +386,26 @@ impl Limit {
     }
 }
 
-/// An object that carries water or power, by index.
+/// A unit, or a plant as a whole, by index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Part {
+pub(crate) enum Machine {
     Unit(usize),
     Plant(usize),
+}
+
+impl Machine {
+    pub fn units<'a>(&'a self, plants: &'a [PreparedPlant]) -> &'a [usize] {
+        match self {
+            Self::Unit(g) => std::slice::from_ref(g),
+            Self::Plant(p) => &plants[*p].units,
+        }
+    }
+}
+
+/// An object that carries water, by index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Part {
+    Machine(Machine),
     Tunnel(usize),
     River(usize),
 }
@@ -394,23 +413,49 @@ pub(crate) enum Part {
 /// The quantity with its names resolved.
 #[derive(Clone, Debug)]
 pub(crate) enum Measured {
-    Flow {
-        through: Vec<Part>,
-        arriving: Vec<usize>,
-    },
-    Power(Vec<Part>),
-    Storage(usize),
-    Level(usize),
+    FlowOrPower(FlowOrPower),
+    Stored(Stored),
+    /// Head at a junction, or level at a boundary, by node.
+    NodeHead(usize),
+    /// Difference between the levels at two nodes.
     Head(usize, usize),
     Opening(usize),
     OpenGates(Vec<usize>),
-    Running(Part),
+    Running(Machine),
+    /// Whether a river receives water.
+    Flowing(usize),
+}
+
+/// A flow or power. It has a mean over a window.
+#[derive(Clone, Debug)]
+pub(crate) enum FlowOrPower {
+    Flow {
+        through: Vec<Part>,
+        arriving: Vec<usize>,
+        inflow: Series,
+    },
+    Power(Vec<Machine>),
+}
+
+/// Contents of a reservoir. It has a value at each moment.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Stored {
+    Volume(usize),
+    Level(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
-    Running(Part),
+    Running(Machine),
     Starting(usize),
+}
+
+/// The flow in one tunnel, into one river or out of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stream {
+    Tunnel(usize),
+    Entering(usize),
+    Arriving(usize),
 }
 
 /// Which equations impose a limit.
@@ -418,10 +463,10 @@ pub(crate) enum State {
 pub(crate) enum Place {
     /// The range or rate of one unit, plant, gate, river or reservoir.
     Narrowing,
-    /// Flow of one tunnel or river at every moment.
-    Moments,
-    /// Range of a level over a period.
-    LevelRange,
+    /// A flow at every moment.
+    Moments(Stream),
+    /// Range of the level of a reservoir over a period.
+    LevelRange(usize),
     /// Difference between two water levels.
     Head,
     /// Number of open gates.
@@ -454,11 +499,48 @@ impl ResolvedLimit {
     }
 }
 
-/// Changes over an interval that rate limits permit, as positive numbers.
+/// Direction of a change of flow or power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Up,
+    Down,
+}
+
+impl Direction {
+    pub const BOTH: [Self; 2] = [Self::Up, Self::Down];
+
+    pub fn sign(self) -> f64 {
+        match self {
+            Self::Up => 1.,
+            Self::Down => -1.,
+        }
+    }
+}
+
+/// One value for each direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ChangeLimit {
-    pub up: Option<f64>,
-    pub down: Option<f64>,
+pub(crate) struct Directed<T> {
+    pub up: T,
+    pub down: T,
+}
+
+impl<T> Index<Direction> for Directed<T> {
+    type Output = T;
+    fn index(&self, direction: Direction) -> &T {
+        match direction {
+            Direction::Up => &self.up,
+            Direction::Down => &self.down,
+        }
+    }
+}
+
+impl<T> IndexMut<Direction> for Directed<T> {
+    fn index_mut(&mut self, direction: Direction) -> &mut T {
+        match direction {
+            Direction::Up => &mut self.up,
+            Direction::Down => &mut self.down,
+        }
+    }
 }
 
 fn least(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -486,18 +568,17 @@ impl<'a> Narrowing<'a> {
                 .collect(),
         )
     }
-    pub fn flow(limits: &'a [ResolvedLimit], part: Part, measure: Measure) -> Self {
-        Self::new(
-            limits,
-            measure,
-            |m| matches!(m, Measured::Flow { through, .. } if through[..] == [part]),
-        )
+    pub fn flow(limits: &'a [ResolvedLimit], machine: Machine, measure: Measure) -> Self {
+        Self::new(limits, measure, |m| {
+            matches!(m, Measured::FlowOrPower(FlowOrPower::Flow { through, .. })
+                if through[..] == [Part::Machine(machine)])
+        })
     }
-    pub fn power(limits: &'a [ResolvedLimit], part: Part, measure: Measure) -> Self {
+    pub fn power(limits: &'a [ResolvedLimit], machine: Machine, measure: Measure) -> Self {
         Self::new(
             limits,
             measure,
-            |m| matches!(m, Measured::Power(parts) if parts[..] == [part]),
+            |m| matches!(m, Measured::FlowOrPower(FlowOrPower::Power(of)) if of[..] == [machine]),
         )
     }
     pub fn is_empty(&self) -> bool {
@@ -538,14 +619,14 @@ impl<'a> Narrowing<'a> {
         }
         Ok(first)
     }
-    /// Change that rate limits permit from `a` to `b`.
-    pub fn change(&self, a: f64, b: f64) -> ChangeLimit {
-        self.0.iter().fold(ChangeLimit::default(), |change, l| {
+    /// Changes that rate limits permit from `a` to `b`, as positive numbers.
+    pub fn change(&self, a: f64, b: f64) -> Directed<Option<f64>> {
+        self.0.iter().fold(Directed::default(), |change, l| {
             let [down, up] = l.input.sides().map(|s| {
                 s.and_then(|s| s.value.integral(a, b))
                     .filter(|v| v.is_finite())
             });
-            ChangeLimit {
+            Directed {
                 up: least(change.up, up),
                 down: least(change.down, down.map(|v| -v)),
             }
@@ -585,8 +666,8 @@ fn position<'a>(mut names: impl Iterator<Item = &'a String>, name: &str) -> Opti
 fn part(case: &ScheduleCase, name: &str) -> Result<Part, String> {
     let s = &case.system;
     let found: Vec<Part> = [
-        position(s.units.iter().map(|x| &x.name), name).map(Part::Unit),
-        position(s.plants.iter().map(|x| &x.name), name).map(Part::Plant),
+        position(s.units.iter().map(|x| &x.name), name).map(|g| Part::Machine(Machine::Unit(g))),
+        position(s.plants.iter().map(|x| &x.name), name).map(|p| Part::Machine(Machine::Plant(p))),
         position(s.tunnels.iter().map(|x| &x.name), name).map(Part::Tunnel),
         position(s.rivers.iter().map(|x| &x.name), name).map(Part::River),
     ]
@@ -595,11 +676,13 @@ fn part(case: &ScheduleCase, name: &str) -> Result<Part, String> {
     .collect();
     match found[..] {
         [part] => Ok(part),
-        [Part::Unit(g), Part::Plant(p)]
-            if (s.units.iter().enumerate())
-                .all(|(i, unit)| (unit.plant == s.plants[p].name) == (i == g)) =>
+        [
+            unit @ Part::Machine(Machine::Unit(g)),
+            Part::Machine(Machine::Plant(p)),
+        ] if (s.units.iter().enumerate())
+            .all(|(i, unit)| (unit.plant == s.plants[p].name) == (i == g)) =>
         {
-            Ok(Part::Unit(g))
+            Ok(unit)
         }
         [] => Err(format!("no unit, plant, tunnel or river is named {name}")),
         _ => Err(format!("{name} names more than one object")),
@@ -611,10 +694,12 @@ fn part(case: &ScheduleCase, name: &str) -> Result<Part, String> {
 fn summed(case: &ScheduleCase, names: &[String]) -> Result<Vec<Part>, String> {
     let parts = distinct(names, |name| part(case, name))?;
     for (name, part) in names.iter().zip(&parts) {
-        if let Part::Unit(g) = part {
+        if let Part::Machine(Machine::Unit(g)) = part {
             let plant = &case.system.units[*g].plant;
-            let includes =
-                |p: &Part| matches!(p, Part::Plant(p) if case.system.plants[*p].name == *plant);
+            let includes = |part: &Part| {
+                matches!(part, Part::Machine(Machine::Plant(p))
+                if case.system.plants[*p].name == *plant)
+            };
             if parts.iter().any(includes) {
                 return Err(format!(
                     "{name} is counted twice, because {plant} includes it"
@@ -653,7 +738,7 @@ pub(crate) fn measured(case: &ScheduleCase, quantity: &Quantity) -> Result<Measu
     let level = |name: &str| {
         reservoir(name).or_else(|_| {
             position(s.boundaries.iter().map(|x| &x.name), name)
-                .map(|i| s.reservoirs.len() + s.junctions().len() + i)
+                .map(|i| s.nodes().boundary(i))
                 .ok_or_else(|| format!("no reservoir or boundary is named {name}"))
         })
     };
@@ -666,33 +751,34 @@ pub(crate) fn measured(case: &ScheduleCase, quantity: &Quantity) -> Result<Measu
             if inflow.values().iter().any(|q| *q < 0.) {
                 return Err("added inflow must not be negative".into());
             }
-            Measured::Flow {
+            Measured::FlowOrPower(FlowOrPower::Flow {
                 through: summed(case, through)?,
                 arriving: distinct(arriving, |name| {
                     position(s.rivers.iter().map(|x| &x.name), name)
                         .ok_or_else(|| format!("no river is named {name}"))
                 })?,
-            }
+                inflow: inflow.clone(),
+            })
         }
         Quantity::Power(names) => {
-            let parts = summed(case, names)?;
-            if parts.is_empty()
-                || !parts
-                    .iter()
-                    .all(|p| matches!(p, Part::Unit(_) | Part::Plant(_)))
-            {
-                return Err("power belongs to units and plants".into());
-            }
-            Measured::Power(parts)
+            let machine = |part| match part {
+                Part::Machine(machine) => Some(machine),
+                Part::Tunnel(_) | Part::River(_) => None,
+            };
+            let machines: Option<Vec<_>> = summed(case, names)?.into_iter().map(machine).collect();
+            let machines = machines.filter(|m| !m.is_empty());
+            Measured::FlowOrPower(FlowOrPower::Power(
+                machines.ok_or("power belongs to units and plants")?,
+            ))
         }
-        Quantity::Storage(name) => Measured::Storage(reservoir(name)?),
+        Quantity::Storage(name) => Measured::Stored(Stored::Volume(reservoir(name)?)),
         Quantity::Level(name) => {
             let junction = || s.junctions().iter().position(|n| n == name);
-            let node = reservoir(name).ok();
-            let node = node.or_else(|| junction().map(|j| s.reservoirs.len() + j));
-            Measured::Level(
-                node.ok_or_else(|| format!("no reservoir or junction is named {name}"))?,
-            )
+            match (reservoir(name), junction()) {
+                (Ok(r), _) => Measured::Stored(Stored::Level(r)),
+                (_, Some(j)) => Measured::NodeHead(s.nodes().junction(j)),
+                _ => return Err(format!("no reservoir or junction is named {name}")),
+            }
         }
         Quantity::Head { from, to } => Measured::Head(level(from)?, level(to)?),
         Quantity::Opening(name) => match part(case, name)? {
@@ -705,7 +791,8 @@ pub(crate) fn measured(case: &ScheduleCase, quantity: &Quantity) -> Result<Measu
         })?),
         Quantity::Running(name) => match part(case, name)? {
             Part::Tunnel(_) => return Err("a tunnel is neither started nor stopped".into()),
-            p => Measured::Running(p),
+            Part::Machine(machine) => Measured::Running(machine),
+            Part::River(r) => Measured::Flowing(r),
         },
     })
 }
@@ -715,7 +802,7 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
     let when = match &limit.when {
         None => None,
         Some(When::Running(name)) => match part(case, name)? {
-            p @ (Part::Unit(_) | Part::Plant(_)) => Some(State::Running(p)),
+            Part::Machine(machine) => Some(State::Running(machine)),
             _ => {
                 return Err(
                     "only the operation of units and plants can be a condition; a river states the flow while it runs in `minimum_flow`"
@@ -724,7 +811,7 @@ fn resolve_one(case: &ScheduleCase, limit: &Limit) -> Result<ResolvedLimit, Stri
             }
         },
         Some(When::Starting(name)) => match part(case, name)? {
-            Part::Unit(g) => Some(State::Starting(g)),
+            Part::Machine(Machine::Unit(g)) => Some(State::Starting(g)),
             _ => return Err("only a unit starts".into()),
         },
     };
@@ -853,31 +940,33 @@ fn place(
     let s = &case.system;
     let window = limit.observed();
     let priced = limit.priced();
-    let constant_speed = |g: usize| s.units[g].pump_characteristic.is_some();
     // Limits on one object that a range or a rate of the object expresses.
-    let own = |part: Part| when.is_none() || when == Some(State::Running(part));
-    let single = match measured {
-        Measured::Flow { through, arriving } if arriving.is_empty() => &through[..],
-        Measured::Power(parts) => &parts[..],
-        _ => &[],
-    };
-    let added = matches!(&limit.quantity, Quantity::Flow { inflow, .. }
+    let added = matches!(measured, Measured::FlowOrPower(FlowOrPower::Flow { inflow, .. })
         if inflow.values().iter().any(|q| *q > 0.));
-    if let [part @ (Part::Unit(_) | Part::Plant(_))] = *single
+    let single = match measured {
+        Measured::FlowOrPower(FlowOrPower::Flow {
+            through, arriving, ..
+        }) if arriving.is_empty() && !added => match through[..] {
+            [Part::Machine(machine)] => Some((machine, true)),
+            _ => None,
+        },
+        Measured::FlowOrPower(FlowOrPower::Power(machines)) => match machines[..] {
+            [machine] => Some((machine, false)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((machine, flow)) = single
         && !priced
-        && !added
-        && own(part)
+        && (when.is_none() || when == Some(State::Running(machine)))
     {
-        // A held discharge is the same at every moment of its interval.
-        let held = match part {
-            Part::Unit(g) => !constant_speed(g),
-            _ => s
-                .units
-                .iter()
-                .enumerate()
-                .filter(|(_, u)| matches!(part, Part::Plant(p) if u.plant == s.plants[p].name))
-                .all(|(g, _)| !constant_speed(g)),
-        } && matches!(measured, Measured::Flow { .. });
+        // A held discharge is the same at every moment of its interval. The
+        // flow of a pump with constant speed is not held.
+        let mut members = s.units.iter().enumerate().filter(|(i, u)| match machine {
+            Machine::Unit(g) => *i == g,
+            Machine::Plant(p) => u.plant == s.plants[p].name,
+        });
+        let held = flow && members.all(|(_, u)| u.pump_characteristic.is_none());
         let direct = match (limit.measure, window) {
             // The rate of an object starts from its own history.
             (Rate, Intervals) => when.is_none() && limit.history.is_empty(),
@@ -899,10 +988,7 @@ fn place(
             }
             return Ok(Place::Head);
         }
-        Measured::Level(n)
-            if *n >= s.reservoirs.len()
-                && (priced || limit.measure != Value || *window != Always) =>
-        {
+        Measured::NodeHead(_) if priced || limit.measure != Value || *window != Always => {
             return unsupported(
                 "the head at a junction is limited at every moment, without a price",
             );
@@ -910,7 +996,10 @@ fn place(
         _ if matches!(when, Some(State::Starting(_))) => {
             return unsupported("only a head difference can be limited at a start");
         }
-        Measured::Opening(_) | Measured::Running(_) | Measured::OpenGates(_) => {
+        Measured::Opening(_)
+        | Measured::Running(_)
+        | Measured::Flowing(_)
+        | Measured::OpenGates(_) => {
             if priced
                 || when.is_some()
                 || limit.measure != Value
@@ -936,118 +1025,103 @@ fn place(
         );
     }
     match (measured, limit.measure, window) {
-        (Measured::Storage(_) | Measured::Level(_), Value, Always) => {
+        (Measured::Stored(_) | Measured::NodeHead(_), Value, Always) => {
             if when.is_some() {
                 return unsupported("a limit at every moment cannot depend on operation");
             }
             Ok(Place::Narrowing)
         }
-        (Measured::Storage(_) | Measured::Level(_), Value, At(_))
-        | (Measured::Storage(_) | Measured::Level(_), Change, Intervals | Periods(_))
-        | (Measured::Storage(_) | Measured::Level(_), Rate, Intervals) => Ok(Place::Windows),
-        (Measured::Level(_), Range, Periods(_)) => {
+        (Measured::Stored(_), Value, At(_))
+        | (Measured::Stored(_), Change, Intervals | Periods(_))
+        | (Measured::Stored(_), Rate, Intervals) => Ok(Place::Windows),
+        (Measured::Stored(Stored::Level(r)), Range, Periods(_)) => {
             if limit.min.is_some() {
                 return unsupported("a range has only a maximum");
             }
-            Ok(Place::LevelRange)
+            Ok(Place::LevelRange(*r))
         }
-        (Measured::Storage(_) | Measured::Level(_), Value, _) => {
+        (Measured::Stored(_), Value, _) => {
             unsupported("storage and level are limited at every moment or at one time")
         }
-        (Measured::Flow { through, arriving }, Value, Always) => {
-            match (&through[..], &arriving[..]) {
-                ([Part::Tunnel(_) | Part::River(_)], []) | ([], [_]) if !added => {
-                    Ok(Place::Moments)
-                }
-                _ => unsupported("a sum of flows is limited by its mean over a window"),
-            }
-        }
         (
-            Measured::Flow { .. } | Measured::Power(_),
-            Value | Change,
-            Intervals | Periods(_) | Rolling(_),
-        )
-        | (Measured::Flow { .. } | Measured::Power(_), Rate, Intervals) => Ok(Place::Windows),
+            Measured::FlowOrPower(FlowOrPower::Flow {
+                through, arriving, ..
+            }),
+            Value,
+            Always,
+        ) => match (&through[..], &arriving[..]) {
+            ([Part::Tunnel(e)], []) if !added => Ok(Place::Moments(Stream::Tunnel(*e))),
+            ([Part::River(r)], []) if !added => Ok(Place::Moments(Stream::Entering(*r))),
+            ([], [r]) if !added => Ok(Place::Moments(Stream::Arriving(*r))),
+            _ => unsupported("a sum of flows is limited by its mean over a window"),
+        },
+        (Measured::FlowOrPower(_), Value | Change, Intervals | Periods(_) | Rolling(_))
+        | (Measured::FlowOrPower(_), Rate, Intervals) => Ok(Place::Windows),
         _ => unsupported("this measure cannot be taken of the quantity in such a window"),
     }
 }
 
-/// Values that the quantity can take within the horizon, from the physical
-/// data alone.
-pub(crate) fn possible(case: &ScheduleCase, limit: &ResolvedLimit) -> Bounds {
-    let s = &case.system;
-    let units = |part: Part, value: &dyn Fn(&crate::Unit) -> f64| -> f64 {
-        match part {
-            Part::Unit(g) => value(&s.units[g]),
-            Part::Plant(p) => s
-                .units
-                .iter()
-                .filter(|u| u.plant == s.plants[p].name)
-                .map(value)
-                .sum(),
-            _ => 0.,
+impl FlowOrPower {
+    /// Values that the rate can take within the horizon, from the physical
+    /// data alone.
+    pub fn possible(&self, system: &HydroSystem, topology: &Topology) -> Bounds {
+        let most = |machine: &Machine, value: fn(&crate::Unit) -> f64| {
+            let units = machine.units(&topology.plants).iter();
+            Bounds::new(0., units.map(|&g| value(&system.units[g])).sum())
+        };
+        let total = |ranges: &mut dyn Iterator<Item = Bounds>| {
+            ranges.fold(Bounds::new(0., 0.), |sum, range| {
+                Bounds::new(sum.min + range.min, sum.max + range.max)
+            })
+        };
+        match self {
+            Self::Flow {
+                through,
+                arriving,
+                inflow,
+            } => {
+                let flow = total(&mut through.iter().map(|part| match part {
+                    Part::Machine(machine) => most(machine, |u| u.flow.max),
+                    Part::Tunnel(e) => {
+                        let capacity = system.tunnels[*e].capacity;
+                        let one_way = topology.tunnels[*e].river().is_some();
+                        Bounds::new(if one_way { 0. } else { -capacity }, capacity)
+                    }
+                    Part::River(r) => Bounds::new(0., system.rivers[*r].capacity),
+                }));
+                let inflow = inflow.values().iter().copied();
+                let least = inflow.clone().fold(f64::INFINITY, f64::min);
+                let greatest = match &arriving[..] {
+                    [] => inflow.fold(0., f64::max),
+                    _ => f64::INFINITY,
+                };
+                Bounds::new(flow.min + least, flow.max + greatest)
+            }
+            Self::Power(machines) => total(&mut machines.iter().map(|m| most(m, |u| u.power.max))),
         }
-    };
-    let add = |a: Bounds, b: Bounds| Bounds::new(a.min + b.min, a.max + b.max);
-    let zero = Bounds::new(0., 0.);
-    match &limit.measured {
-        Measured::Flow { through, arriving } => {
-            let inflow = match &limit.input.quantity {
-                Quantity::Flow { inflow, .. } => inflow.values(),
-                _ => &[],
-            };
-            let inflow = Bounds::new(
-                inflow.iter().copied().fold(f64::INFINITY, f64::min),
-                inflow.iter().copied().fold(0., f64::max),
-            );
-            let flow = through.iter().fold(zero, |sum, &part| {
-                add(
-                    sum,
-                    match part {
-                        Part::Tunnel(e) => {
-                            let tunnel = &s.tunnels[e];
-                            let back = if tunnel.discharge_river.is_some() {
-                                0.
-                            } else {
-                                -tunnel.capacity
-                            };
-                            Bounds::new(back, tunnel.capacity)
-                        }
-                        Part::River(r) => Bounds::new(0., s.rivers[r].capacity),
-                        _ => Bounds::new(0., units(part, &|u| u.flow.max)),
-                    },
+    }
+}
+
+impl Stored {
+    pub fn possible(self, system: &HydroSystem) -> Bounds {
+        match self {
+            Self::Volume(r) => system.reservoirs[r].storage,
+            Self::Level(r) => {
+                let r = &system.reservoirs[r];
+                Bounds::new(
+                    r.level.trial_level(r.storage.min),
+                    r.level.trial_level(r.storage.max),
                 )
-            });
-            let arrivals = if arriving.is_empty() {
-                zero
-            } else {
-                Bounds::new(0., f64::INFINITY)
-            };
-            add(add(flow, arrivals), inflow)
+            }
         }
-        Measured::Power(parts) => {
-            Bounds::new(0., parts.iter().map(|&p| units(p, &|u| u.power.max)).sum())
-        }
-        Measured::Storage(r) => s.reservoirs[*r].storage,
-        Measured::Level(r) => level_range(case, *r),
-        Measured::Head(a, b) => {
-            let (a, b) = (level_range(case, *a), level_range(case, *b));
-            Bounds::new(a.min - b.max, a.max - b.min)
-        }
-        Measured::OpenGates(gates) => Bounds::new(0., gates.len() as f64),
-        Measured::Opening(_) | Measured::Running(_) => Bounds::new(0., 1.),
     }
 }
 
 /// Levels that a reservoir or boundary can have.
-pub(crate) fn level_range(case: &ScheduleCase, node: usize) -> Bounds {
-    let s = &case.system;
-    if let Some(r) = s.reservoirs.get(node) {
-        return Bounds::new(
-            r.level.trial_level(r.storage.min),
-            r.level.trial_level(r.storage.max),
-        );
+pub(crate) fn level_range(case: &ScheduleCase, nodes: Nodes, node: usize) -> Bounds {
+    match nodes.node(node) {
+        Node::Reservoir(r) => Stored::Level(r).possible(&case.system),
+        Node::Boundary(b) => case.over_horizon(&case.system.boundaries[b].head),
+        Node::Junction(_) => unreachable!("the network bounds the head at a junction"),
     }
-    let h = &s.boundaries[node - s.reservoirs.len() - s.junctions().len()].head;
-    case.over_horizon(h)
 }

@@ -114,7 +114,7 @@ fn a_priced_tunnel_floor_charges_the_shortfall_without_moving_water() {
         .unwrap();
     assert!((parts.limit_cost - 43.2).abs() < 1e-6);
     // The components recompute the observed flow instead of trusting the report.
-    let mut reported = s.clone();
+    let mut reported = s.into_inner();
     reported.limits[0].values = vec![6.];
     let parts = SchedulingProblem::new(&c)
         .unwrap()

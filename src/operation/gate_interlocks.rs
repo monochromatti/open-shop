@@ -3,7 +3,7 @@ use super::limits::{Measured, ResolvedLimit, intersect};
 use crate::{Bounds, Error, ScheduleCase, UnitHistory};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ops::Range,
 };
 
@@ -25,12 +25,9 @@ struct ClosurePeriods {
     initial: Range<usize>,
     after_closure: Vec<Range<usize>>,
 }
-#[derive(Default)]
 pub(crate) struct GateInterlocks {
     counts: Vec<OpenCount>,
     waits: Vec<ClosurePeriods>,
-    closing_tunnels: Vec<usize>,
-    closing_index: Vec<Option<usize>>,
     /// Open before the start. An unknown opening counts as shut, so that no
     /// closure is assumed at the start.
     initial_open: Vec<bool>,
@@ -44,9 +41,8 @@ impl GateInterlocks {
         let s = &case.system;
         let nt = case.intervals();
         let start = case.grid[0];
-        let mut data = Self::default();
-        let mut closing = BTreeSet::new();
-        data.initial_open = s
+        let (mut counts, mut waits) = (Vec::new(), Vec::new());
+        let initial_open = s
             .tunnels
             .iter()
             .map(|e| {
@@ -72,7 +68,7 @@ impl GateInterlocks {
                         Ok((least as usize, most as usize))
                     })
                     .collect::<Result<_, _>>()?;
-                data.counts.push(OpenCount {
+                counts.push(OpenCount {
                     tunnels: tunnels.clone(),
                     bounds,
                 });
@@ -119,7 +115,7 @@ impl GateInterlocks {
                         .iter()
                         .position(|p| &p.name == name)
                         .ok_or_else(|| invalid("unknown protected plant"))?;
-                    units.extend_from_slice(&topology.plant_units[p]);
+                    units.extend_from_slice(&topology.plants[p].units);
                 }
                 if wait.hours > 0. && (members.is_empty() || units.is_empty()) {
                     return Err(invalid(
@@ -153,8 +149,7 @@ impl GateInterlocks {
                         t..case.grid[..nt].partition_point(|time| *time - case.grid[t] < wait.hours)
                     })
                     .collect();
-                closing.extend(members.iter().copied());
-                data.waits.push(ClosurePeriods {
+                waits.push(ClosurePeriods {
                     tunnels: members,
                     units,
                     initial,
@@ -162,11 +157,11 @@ impl GateInterlocks {
                 });
             }
         }
-        data.closing_tunnels = closing.into_iter().collect();
         // A gate that can move from open to shut within one range has no
         // separate shut state to count.
-        let counted = data.counts.iter().flat_map(|rule| &rule.tunnels);
-        for &e in counted.chain(&data.closing_tunnels) {
+        let counted = counts.iter().flat_map(|rule: &OpenCount| &rule.tunnels);
+        let closing = waits.iter().flat_map(|wait: &ClosurePeriods| &wait.tunnels);
+        for &e in counted.chain(closing) {
             let gate = s.tunnels[e].gate.as_ref();
             let openings = gate.into_iter().flat_map(|gate| &gate.openings);
             if openings
@@ -179,11 +174,11 @@ impl GateInterlocks {
                 )));
             }
         }
-        data.closing_index = vec![None; s.tunnels.len()];
-        for (k, &e) in data.closing_tunnels.iter().enumerate() {
-            data.closing_index[e] = Some(k);
-        }
-        Ok(data)
+        Ok(Self {
+            counts,
+            waits,
+            initial_open,
+        })
     }
     pub fn constrain<'a>(
         &self,
@@ -201,8 +196,12 @@ impl GateInterlocks {
                 constraint!(model, count <= hi as f64);
             }
         }
-        variable!(model,0.<=closed[k in 0..self.closing_tunnels.len(),t in 0..intervals]<=1.);
-        for (k, &e) in self.closing_tunnels.iter().enumerate() {
+        let closing: BTreeSet<usize> = (self.waits.iter())
+            .flat_map(|wait| wait.tunnels.iter().copied())
+            .collect();
+        let row: BTreeMap<usize, usize> = closing.into_iter().zip(0..).collect();
+        variable!(model,0.<=closed[k in 0..row.len(),t in 0..intervals]<=1.);
+        for (&e, &k) in &row {
             for t in 0..intervals {
                 let prior = if t == 0 {
                     zero + if self.initial_open[e] { 1. } else { 0. }
@@ -220,7 +219,7 @@ impl GateInterlocks {
                     constraint!(model, on[g][t] == 0.);
                 }
                 for &e in &wait.tunnels {
-                    let k = self.closing_index[e].unwrap();
+                    let k = row[&e];
                     for (t, periods) in wait.after_closure.iter().enumerate() {
                         for p in periods.clone() {
                             constraint!(model, on[g][p] + closed[[k, t]] <= 1.);

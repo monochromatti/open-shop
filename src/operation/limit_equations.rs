@@ -19,13 +19,18 @@ use super::{
     States,
     data::{OperatingData, OutputInterval},
     history::{Previous, previous_sum},
-    limits::{Measure, Measured, Part, Place, ResolvedLimit, State, Window, possible},
+    limits::{
+        FlowOrPower, Limit, Machine, Measure, Measured, Part, Place, ResolvedLimit, State, Stored,
+        Stream, Window,
+    },
 };
 use crate::numerics::accuracy::{FLOW, HEAD, PHYSICAL};
 use crate::{
-    Bounds, Error, History, RiverWave, ScheduleCase, TimeSide, model::Topology,
-    model::time_layout::HydraulicLayout, numerics::LinearForm,
-    optimization::nlp::linear_expression, river::Routing,
+    Bounds, Error, History, RiverWave, ScheduleCase, TimeSide,
+    model::{PreparedPlant, Topology, time_layout::HydraulicLayout},
+    numerics::{LinearForm, time_grid::TimeDiscretization},
+    optimization::nlp::linear_expression,
+    river::Routing,
 };
 use oximo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -121,7 +126,8 @@ struct Observation {
     sum: Sum,
     /// Minimum and maximum.
     sides: [Option<Side>; 2],
-    when: Option<(Part, usize)>,
+    /// The machine that must run, and the interval.
+    when: Option<(Machine, usize)>,
     scale: f64,
     /// Values that the measure can take, given the past.
     possible: Bounds,
@@ -142,11 +148,10 @@ impl Observation {
             .then(|| [-1., 1.][k] * side.cost)
     }
     /// Whether the condition of the limit holds.
-    fn applies(&self, commitment: &[Vec<bool>], plant_units: &[Vec<usize>]) -> bool {
-        self.when.is_none_or(|(part, t)| match part {
-            Part::Unit(g) => commitment[g][t],
-            Part::Plant(p) => plant_units[p].iter().any(|&g| commitment[g][t]),
-            _ => unreachable!("only units and plants run"),
+    fn applies(&self, commitment: &[Vec<bool>], plants: &[PreparedPlant]) -> bool {
+        self.when.is_none_or(|(machine, t)| {
+            let mut units = machine.units(plants).iter();
+            units.any(|&g| commitment[g][t])
         })
     }
     /// Distance below the minimum and above the maximum.
@@ -241,20 +246,13 @@ impl<'a> Integrals<'a> {
     fn end(&self) -> f64 {
         *self.case.grid.last().unwrap()
     }
-    fn members(&self, part: Part) -> Vec<usize> {
-        match part {
-            Part::Unit(g) => vec![g],
-            Part::Plant(p) => self.topology.plant_units[p].clone(),
-            _ => vec![],
-        }
+    fn units<'b>(&'b self, machine: &'b Machine) -> &'b [usize] {
+        machine.units(&self.topology.plants)
     }
 
     /// Past courses whose sum is the past of the quantity, if they are known.
-    fn past(&self, limit: &'a ResolvedLimit) -> Option<Vec<&'a History>> {
-        if !limit.input.history.is_empty() {
-            return Some(vec![&limit.input.history]);
-        }
-        object_histories(self.case, &self.topology.plant_units, &limit.measured)
+    fn past(&self, limit: &'a Limit, quantity: &FlowOrPower) -> Option<Vec<&'a History>> {
+        past(self.case, &self.topology.plants, limit, quantity)
     }
 
     /// Mean flow or power from `a` to `b`. The past is known, and the rest of
@@ -263,11 +261,17 @@ impl<'a> Integrals<'a> {
     /// ```text
     ///   mean ∈ ( ∫ₐ^start x_past dt + (b − start) [x_min, x_max] ) / (b − a)
     /// ```
-    fn mean(&self, limit: &'a ResolvedLimit, a: f64, b: f64) -> Result<Term, Error> {
+    fn mean(
+        &self,
+        limit: &'a Limit,
+        quantity: &FlowOrPower,
+        a: f64,
+        b: f64,
+    ) -> Result<Term, Error> {
         let (case, layout, start) = (self.case, self.layout, self.start());
         let (from, to) = (a.max(start), b.min(self.end()));
         let mut sum = Sum::default();
-        let held = |mesh: &crate::numerics::time_grid::TimeDiscretization, first: usize| {
+        let held = |mesh: &TimeDiscretization, columns: &std::ops::Range<usize>| {
             let mut volume = LinearForm::default();
             let k = mesh.grid.partition_point(|&t| t <= from).saturating_sub(1);
             for (k, w) in mesh.grid.windows(2).enumerate().skip(k) {
@@ -275,27 +279,28 @@ impl<'a> Integrals<'a> {
                     break;
                 }
                 let hours = w[1].min(to) - w[0].max(from);
-                volume.add_scaled(&LinearForm::variable(first + k, 1.), hours);
+                volume.add_scaled(&LinearForm::variable(columns.start + k, 1.), hours);
             }
             volume
         };
-        let own_history = !limit.input.history.is_empty();
         if to > from {
-            match &limit.measured {
-                Measured::Flow { through, arriving } => {
-                    for &part in through {
+            match quantity {
+                FlowOrPower::Flow {
+                    through, arriving, ..
+                } => {
+                    for part in through {
                         match part {
                             Part::Tunnel(e) => sum.flow.add_scaled(
-                                &held(layout.tunnel(e), self.routing.columns.tunnels[e].start),
+                                &held(layout.tunnel(*e), &self.routing.discharges.tunnels[*e]),
                                 1.,
                             ),
                             Part::River(r) => sum
                                 .flow
-                                .add_scaled(&self.routing.releases[r].integral(from, to), 1.),
-                            _ => {
-                                for g in self.members(part) {
-                                    let first = self.routing.columns.units[g].start;
-                                    sum.flow.add_scaled(&held(layout.unit_flow(g), first), 1.);
+                                .add_scaled(&self.routing.releases[*r].integral(from, to), 1.),
+                            Part::Machine(machine) => {
+                                for &g in self.units(machine) {
+                                    let columns = &self.routing.discharges.units[g];
+                                    sum.flow.add_scaled(&held(layout.unit_flow(g), columns), 1.);
                                 }
                             }
                         }
@@ -305,8 +310,8 @@ impl<'a> Integrals<'a> {
                             .add_scaled(&self.routing.paths.arrival(r).integral(from, to), 1.);
                     }
                 }
-                Measured::Power(parts) => {
-                    for g in parts.iter().flat_map(|&p| self.members(p)) {
+                FlowOrPower::Power(machines) => {
+                    for &g in machines.iter().flat_map(|m| self.units(m)) {
                         for (t, w) in case.grid.windows(2).enumerate() {
                             let hours = w[1].min(to) - w[0].max(from);
                             if hours > 0. {
@@ -315,26 +320,25 @@ impl<'a> Integrals<'a> {
                         }
                     }
                 }
-                _ => unreachable!("only flow and power have means"),
             }
         }
         // Amount that passed before the start.
         let mut past = 0.;
         if a < start {
             let courses = self
-                .past(limit)
+                .past(limit, quantity)
                 .filter(|past| past.iter().all(|h| h.reaches(a)))
                 .ok_or_else(|| {
                     Error::Input(format!(
                         "{}: a window that begins before the start needs the earlier values",
-                        limit.input.name
+                        limit.name
                     ))
                 })?;
             for history in courses {
                 past += history.integral(a, b.min(start))?;
             }
         }
-        if let crate::Quantity::Flow { inflow, .. } = &limit.input.quantity {
+        if let FlowOrPower::Flow { inflow, .. } = quantity {
             let added = |a: f64, b: f64| {
                 if b <= a {
                     return Ok(0.);
@@ -342,11 +346,11 @@ impl<'a> Integrals<'a> {
                 inflow.integral(a, b).ok_or_else(|| {
                     Error::Input(format!(
                         "{}: the added inflow needs a value throughout each window",
-                        limit.input.name
+                        limit.name
                     ))
                 })
             };
-            if !own_history {
+            if limit.history.is_empty() {
                 past += added(a, b.min(start))?;
             }
             sum.flow.constant += added(a.max(start), b)?;
@@ -354,7 +358,7 @@ impl<'a> Integrals<'a> {
         sum.flow.constant += past;
         let mut mean = Sum::default();
         mean.add(&sum, 1. / (b - a));
-        let mut range = possible(case, limit);
+        let mut range = quantity.possible(&case.system, self.topology);
         if a < start {
             let past = past / (b - a);
             let share = (to - from).max(0.) / (b - a);
@@ -371,7 +375,7 @@ impl<'a> Integrals<'a> {
     }
 
     /// Operating boundaries, and the other times when the flow changes.
-    fn knots(&self, limit: &ResolvedLimit) -> Vec<f64> {
+    fn knots(&self, quantity: &FlowOrPower) -> Vec<f64> {
         let mut knots = self.case.grid.clone();
         let mut add = |times: &[f64]| {
             let inside = times
@@ -379,13 +383,16 @@ impl<'a> Integrals<'a> {
                 .filter(|t| self.start() < **t && **t < self.end());
             knots.extend(inside);
         };
-        if let Measured::Flow { through, arriving } = &limit.measured {
+        if let FlowOrPower::Flow {
+            through, arriving, ..
+        } = quantity
+        {
             for part in through {
-                match *part {
-                    Part::Tunnel(e) => add(&self.layout.tunnel(e).grid),
-                    Part::River(r) => add(self.routing.paths.entering(r).knots()),
-                    _ => {
-                        for g in self.members(*part) {
+                match part {
+                    Part::Tunnel(e) => add(&self.layout.tunnel(*e).grid),
+                    Part::River(r) => add(self.routing.paths.entering(*r).knots()),
+                    Part::Machine(machine) => {
+                        for &g in self.units(machine) {
                             add(&self.layout.unit_flow(g).grid);
                         }
                     }
@@ -399,25 +406,8 @@ impl<'a> Integrals<'a> {
         knots
     }
 
-    /// Mean over the operating interval before the start, where known.
-    fn previous(&self, limit: &'a ResolvedLimit) -> Result<Option<Previous>, Error> {
-        let Some(past) = self.past(limit) else {
-            return Ok(None);
-        };
-        let previous = previous_sum(past.into_iter(), self.case.previous_hours())?;
-        // Without a value of the added flow before the start, the first change is unknown.
-        Ok(previous.and_then(|mut p| {
-            if limit.input.history.is_empty()
-                && let crate::Quantity::Flow { inflow, .. } = &limit.input.quantity
-            {
-                p.mean += inflow.before(self.start())?;
-            }
-            Some(p)
-        }))
-    }
-
     /// Storage or level at an operating boundary.
-    fn state(&self, limit: &ResolvedLimit, time: f64) -> Result<Term, Error> {
+    fn state(&self, limit: &Limit, stored: Stored, time: f64) -> Result<Term, Error> {
         let k = self
             .case
             .grid
@@ -426,129 +416,194 @@ impl<'a> Integrals<'a> {
             .ok_or_else(|| {
                 Error::Input(format!(
                     "{}: the control grid must include the time {time} at which the state is observed",
-                    limit.input.name
+                    limit.name
                 ))
             })?;
         let mut sum = Sum::default();
-        match limit.measured {
-            Measured::Storage(r) => sum.storage.push((r, k, 1.)),
-            Measured::Level(r) => sum.level.push((r, k, 1.)),
-            _ => unreachable!("only storage and level have a state"),
+        match stored {
+            Stored::Volume(r) => sum.storage.push((r, k, 1.)),
+            Stored::Level(r) => sum.level.push((r, k, 1.)),
         }
         Ok(Term {
             sum,
-            possible: possible(self.case, limit),
+            possible: stored.possible(&self.case.system),
         })
     }
+}
 
-    fn is_state(limit: &ResolvedLimit) -> bool {
-        matches!(limit.measured, Measured::Storage(_) | Measured::Level(_))
+/// Past courses whose sum is the past of a limited quantity: the history of the
+/// limit, or else those of the objects, if they are known.
+fn past<'a>(
+    case: &'a ScheduleCase,
+    plants: &[PreparedPlant],
+    limit: &'a Limit,
+    quantity: &FlowOrPower,
+) -> Option<Vec<&'a History>> {
+    if !limit.history.is_empty() {
+        return Some(vec![&limit.history]);
     }
+    object_histories(case, plants, quantity)
+}
+
+/// Mean of a limited quantity over the operating interval before the start,
+/// where known.
+pub(crate) fn previous_mean(
+    case: &ScheduleCase,
+    plants: &[PreparedPlant],
+    limit: &Limit,
+    quantity: &FlowOrPower,
+) -> Result<Option<Previous>, Error> {
+    let Some(past) = past(case, plants, limit, quantity) else {
+        return Ok(None);
+    };
+    let previous = previous_sum(past.into_iter(), case.previous_hours())?;
+    // Without a value of the added flow before the start, the first change is unknown.
+    Ok(previous.and_then(|mut p| {
+        if limit.history.is_empty()
+            && let FlowOrPower::Flow { inflow, .. } = quantity
+        {
+            p.mean += inflow.before(case.grid[0])?;
+        }
+        Some(p)
+    }))
 }
 
 /// Histories of the objects whose flow or power is the quantity, if all of
 /// them are known. Tunnels and arrivals have none.
-pub(crate) fn object_histories<'a>(
+fn object_histories<'a>(
     case: &'a ScheduleCase,
-    plant_units: &[Vec<usize>],
-    measured: &Measured,
+    plants: &[PreparedPlant],
+    quantity: &FlowOrPower,
 ) -> Option<Vec<&'a History>> {
     let s = &case.system;
-    let (parts, flow) = match measured {
-        Measured::Flow { through, arriving } if arriving.is_empty() => (through, true),
-        Measured::Power(parts) => (parts, false),
-        _ => return None,
-    };
-    let mut known = Vec::new();
-    for &part in parts {
-        let units: &[usize] = match part {
-            Part::Tunnel(_) => return None,
-            Part::River(r) => {
-                known.push(&s.rivers[r].history);
-                &[]
+    let mut known: Vec<&History> = Vec::new();
+    match quantity {
+        FlowOrPower::Flow {
+            through, arriving, ..
+        } if arriving.is_empty() => {
+            for part in through {
+                match part {
+                    Part::Machine(machine) => {
+                        let units = machine.units(plants).iter();
+                        known.extend(units.map(|&g| &s.units[g].history.flow));
+                    }
+                    Part::River(r) => known.push(&s.rivers[*r].history),
+                    Part::Tunnel(_) => return None,
+                }
             }
-            Part::Unit(ref g) => std::slice::from_ref(g),
-            Part::Plant(p) => &plant_units[p],
-        };
-        let history = |g: &usize| &s.units[*g].history;
-        known.extend(
-            units
-                .iter()
-                .map(history)
-                .map(|h| if flow { &h.flow } else { &h.power }),
-        );
+        }
+        FlowOrPower::Flow { .. } => return None,
+        FlowOrPower::Power(machines) => {
+            let units = machines.iter().flat_map(|m| m.units(plants));
+            known.extend(units.map(|&g| &s.units[g].history.power));
+        }
     }
     known.iter().all(|h| !h.is_empty()).then_some(known)
 }
 
-/// A window with its measure, and the times over which rates accumulate.
+/// A window with its measure.
 struct Assessed {
     window: [f64; 2],
     term: Term,
-    rate: Option<[f64; 2]>,
+    /// Times between which a change accumulates, to divide it by for a rate.
+    span: Option<[f64; 2]>,
 }
 
-/// Every window of a limit that ends after the start.
-fn assessments<'a>(
-    integrals: &Integrals<'a>,
-    limit: &'a ResolvedLimit,
+/// Every window of a limit on a storage or level, within the horizon.
+fn stored_windows(
+    integrals: &Integrals<'_>,
+    limit: &Limit,
+    stored: Stored,
 ) -> Result<Vec<Assessed>, Error> {
     let grid = &integrals.case.grid;
     let (start, end) = (integrals.start(), integrals.end());
-    let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
-    let measure = limit.input.measure;
-    let state = Integrals::is_state(limit);
+    let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.name));
+    let state = |time: f64| integrals.state(limit, stored, time);
     let mut found = Vec::new();
-    let mut push = |window, term, rate| found.push(Assessed { window, term, rate });
-    match limit.input.observed() {
-        Window::Intervals if state => {
-            for w in grid.windows(2) {
-                let change = integrals
-                    .state(limit, w[1])?
-                    .minus(&integrals.state(limit, w[0])?);
-                push([w[0], w[1]], change, Some([w[0], w[1]]));
+    match limit.observed() {
+        Window::At(time) => {
+            if start <= *time && *time <= end {
+                found.push(Assessed {
+                    window: [*time; 2],
+                    term: state(*time)?,
+                    span: None,
+                });
             }
         }
         Window::Intervals => {
-            let previous = if measure == Measure::Value {
-                None
-            } else {
-                integrals.previous(limit)?
-            };
-            let mut before = previous.map(|p| {
+            for w in grid.windows(2) {
+                found.push(Assessed {
+                    window: [w[0], w[1]],
+                    term: state(w[1])?.minus(&state(w[0])?),
+                    span: Some([w[0], w[1]]),
+                });
+            }
+        }
+        Window::Periods(times) => {
+            for w in times.windows(2).filter(|w| w[1] > start) {
+                if w[1] > end {
+                    return Err(invalid("a period must finish within the horizon"));
+                }
+                if w[0] < start {
+                    return Err(invalid("a change of state must begin within the horizon"));
+                }
+                found.push(Assessed {
+                    window: [w[0], w[1]],
+                    term: state(w[1])?.minus(&state(w[0])?),
+                    span: None,
+                });
+            }
+        }
+        // The storage range states a limit at every moment.
+        Window::Always | Window::Rolling(_) => {}
+    }
+    Ok(found)
+}
+
+/// Every window of a limit on a flow or power that ends after the start.
+fn mean_windows<'a>(
+    integrals: &Integrals<'a>,
+    limit: &'a Limit,
+    quantity: &FlowOrPower,
+) -> Result<Vec<Assessed>, Error> {
+    let grid = &integrals.case.grid;
+    let (start, end) = (integrals.start(), integrals.end());
+    let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.name));
+    let measure = limit.measure;
+    let mean = |a: f64, b: f64| integrals.mean(limit, quantity, a, b);
+    let mut found = Vec::new();
+    let mut push = |window, term, span| found.push(Assessed { window, term, span });
+    match limit.observed() {
+        Window::Intervals if measure == Measure::Value => {
+            for w in grid.windows(2) {
+                push([w[0], w[1]], mean(w[0], w[1])?, None);
+            }
+        }
+        Window::Intervals => {
+            let (case, plants) = (integrals.case, &integrals.topology.plants);
+            let mut before = previous_mean(case, plants, limit, quantity)?.map(|p| {
                 let mut sum = Sum::default();
                 sum.flow.constant = p.mean;
                 let possible = Bounds::new(p.mean, p.mean);
                 (Term { sum, possible }, start - p.hours / 2.)
             });
             for w in grid.windows(2) {
-                let mean = || integrals.mean(limit, w[0], w[1]);
                 let middle = w[0] + (w[1] - w[0]) / 2.;
-                if measure == Measure::Value {
-                    push([w[0], w[1]], mean()?, None);
-                    continue;
-                }
                 if let Some((before, from)) = &before {
-                    push([w[0], w[1]], mean()?.minus(before), Some([*from, middle]));
+                    let change = mean(w[0], w[1])?.minus(before);
+                    push([w[0], w[1]], change, Some([*from, middle]));
                 }
-                before = Some((mean()?, middle));
-            }
-        }
-        Window::At(time) => {
-            if start <= *time && *time <= end {
-                push([*time; 2], integrals.state(limit, *time)?, None);
+                before = Some((mean(w[0], w[1])?, middle));
             }
         }
         Window::Periods(times) => {
             for (k, w) in times.windows(2).enumerate() {
                 let (a, b) = (w[0], w[1]);
-                let first = if measure == Measure::Change && !state {
-                    if k == 0 {
-                        continue;
-                    }
-                    times[k - 1]
-                } else {
-                    a
+                // A change is one from the period before.
+                let first = match measure {
+                    Measure::Change if k == 0 => continue,
+                    Measure::Change => times[k - 1],
+                    _ => a,
                 };
                 if b <= start {
                     continue;
@@ -556,7 +611,7 @@ fn assessments<'a>(
                 if b > end {
                     return Err(invalid("a period must finish within the horizon"));
                 }
-                if matches!(limit.measured, Measured::Power(_))
+                if matches!(quantity, FlowOrPower::Power(_))
                     && [first, a, b]
                         .iter()
                         .any(|t| *t > start && *t < end && !grid.contains(t))
@@ -565,29 +620,19 @@ fn assessments<'a>(
                         "the control grid must include the periods of power",
                     ));
                 }
-                let sum = if state {
-                    if a < start {
-                        return Err(invalid("a change of state must begin within the horizon"));
-                    }
-                    integrals
-                        .state(limit, b)?
-                        .minus(&integrals.state(limit, a)?)
-                } else if measure == Measure::Value {
-                    integrals.mean(limit, a, b)?
-                } else {
-                    integrals
-                        .mean(limit, a, b)?
-                        .minus(&integrals.mean(limit, first, a)?)
+                let term = match measure {
+                    Measure::Value => mean(a, b)?,
+                    _ => mean(a, b)?.minus(&mean(first, a)?),
                 };
-                push([a, b], sum, None);
+                push([a, b], term, None);
             }
         }
         // The mean over the last hours is piecewise linear in time while the
         // quantity is held. It bends where either edge of the window passes a
         // change. A dispersed wave is observed at the ends of its pieces.
         Window::Rolling(hours) => {
-            let past = integrals.past(limit).unwrap_or_default();
-            let changes = integrals.knots(limit);
+            let past = integrals.past(limit, quantity).unwrap_or_default();
+            let changes = integrals.knots(quantity);
             let mut knots = changes.clone();
             knots.extend(
                 past.iter()
@@ -600,15 +645,11 @@ fn assessments<'a>(
             for time in knots {
                 if measure == Measure::Value {
                     if time > start {
-                        push(
-                            [time - hours, time],
-                            integrals.mean(limit, time - hours, time)?,
-                            None,
-                        );
+                        push([time - hours, time], mean(time - hours, time)?, None);
                     }
                     continue;
                 }
-                let average = integrals.mean(limit, time - hours, time)?;
+                let average = mean(time - hours, time)?;
                 // Compare with the interval on each side of the moment.
                 let next = grid.partition_point(|t| *t <= time);
                 let mut intervals = vec![next.clamp(1, grid.len() - 1)];
@@ -616,12 +657,13 @@ fn assessments<'a>(
                     intervals.push(next - 1);
                 }
                 for k in intervals {
-                    let mean = integrals.mean(limit, grid[k - 1], grid[k])?;
-                    push([time - hours, time], mean.minus(&average), None);
+                    let change = mean(grid[k - 1], grid[k])?.minus(&average);
+                    push([time - hours, time], change, None);
                 }
             }
         }
-        Window::Always => {}
+        // The range of the object states a limit at every moment.
+        Window::Always | Window::At(_) => {}
     }
     Ok(found)
 }
@@ -647,17 +689,29 @@ impl LimitEquations {
             ..Default::default()
         };
         for (i, limit) in limits.iter().enumerate() {
-            data.recorded.push(record(&integrals, limit)?);
-            match limit.place {
-                Place::Moments => data.observe_moments(&integrals, limit),
-                Place::Windows => data.observe(&integrals, i, limit, true)?,
-                Place::Narrowing
-                    if matches!(limit.measured, Measured::Flow { .. } | Measured::Power(_)) =>
-                {
-                    data.observe(&integrals, i, limit, false)?;
+            let input = &limit.input;
+            let mut recorded = None;
+            match (&limit.measured, limit.place) {
+                (Measured::FlowOrPower(quantity), place) => {
+                    recorded = record(&integrals, input, quantity)?;
+                    if let Place::Moments(stream) = place {
+                        data.observe_moments(&integrals, limit, stream);
+                    } else {
+                        let windows = mean_windows(&integrals, input, quantity)?;
+                        data.observe(case, i, limit, windows)?;
+                    }
                 }
-                Place::Narrowing | Place::LevelRange | Place::Head | Place::OpenGates => {}
+                (Measured::Stored(stored), Place::Windows) => {
+                    let windows = stored_windows(&integrals, input, *stored)?;
+                    data.observe(case, i, limit, windows)?;
+                }
+                (_, Place::Windows | Place::Moments(_)) => {
+                    unreachable!("only a flow, power, storage or level has windows")
+                }
+                // Ranges and equations of the objects impose the others.
+                (_, Place::Narrowing | Place::LevelRange(_) | Place::Head | Place::OpenGates) => {}
             }
+            data.recorded.push(recorded);
         }
         for (r, river) in operating.river_states.iter().enumerate() {
             let Some(river) = river else { continue };
@@ -692,31 +746,34 @@ impl LimitEquations {
         Ok(data)
     }
 
-    fn observe<'a>(
+    fn observe(
         &mut self,
-        integrals: &Integrals<'a>,
+        case: &ScheduleCase,
         index: usize,
-        limit: &'a ResolvedLimit,
-        imposed: bool,
+        limit: &ResolvedLimit,
+        windows: Vec<Assessed>,
     ) -> Result<(), Error> {
-        let case = integrals.case;
+        let imposed = limit.place == Place::Windows;
         let invalid = |message: &str| Error::Input(format!("{}: {message}", limit.input.name));
-        let rate = limit.input.measure == Measure::Rate;
+        let is_rate = limit.input.measure == Measure::Rate;
         let scale = match limit.measured {
-            Measured::Storage(r) => {
+            Measured::Stored(Stored::Volume(r)) => {
                 let range = case.system.reservoirs[r].storage;
                 (range.max - range.min).max(1.)
             }
-            Measured::Level(_) => HEAD,
+            Measured::Stored(Stored::Level(_)) => HEAD,
             _ => FLOW,
         };
-        for assessed in assessments(integrals, limit)? {
+        for assessed in windows {
             let [a, b] = assessed.window;
+            let span = assessed.span.filter(|_| is_rate);
             let Term { sum, possible } = assessed.term;
             // A price applies to m³, MWh or a change.
             let amount = match (&limit.measured, limit.input.measure) {
-                (Measured::Flow { .. }, Measure::Value) => 3600. * (b - a),
-                (Measured::Power(_), Measure::Value) => b - a,
+                (Measured::FlowOrPower(FlowOrPower::Flow { .. }), Measure::Value) => {
+                    3600. * (b - a)
+                }
+                (Measured::FlowOrPower(FlowOrPower::Power(_)), Measure::Value) => b - a,
                 _ => 1.,
             };
             let mean = |series: &crate::Series| {
@@ -729,11 +786,12 @@ impl LimitEquations {
             let mut sides = [None, None];
             for (k, side) in limit.input.sides().into_iter().enumerate() {
                 // The rate of power has an allowance for starts and stops.
-                let reported = imposed || !(rate && matches!(limit.measured, Measured::Power(_)));
+                let power = matches!(limit.measured, Measured::FlowOrPower(FlowOrPower::Power(_)));
+                let reported = imposed || !(is_rate && power);
                 let Some(side) = side.filter(|_| reported) else {
                     continue;
                 };
-                let bound = match assessed.rate.filter(|_| rate) {
+                let bound = match span {
                     Some([from, to]) => side.value.integral(from, to),
                     None => mean(&side.value),
                 };
@@ -770,16 +828,13 @@ impl LimitEquations {
                 });
             }
             let when = match limit.when {
-                Some(State::Running(part)) => Some((
-                    part,
+                Some(State::Running(machine)) => Some((
+                    machine,
                     case.grid.iter().position(|&t| t == a).expect("an interval"),
                 )),
                 _ => None,
             };
-            let hours = match assessed.rate.filter(|_| rate) {
-                Some([from, to]) => to - from,
-                None => 1.,
-            };
+            let hours = span.map_or(1., |[from, to]| to - from);
             self.observations.push(Observation {
                 limit: index,
                 window: assessed.window,
@@ -798,52 +853,51 @@ impl LimitEquations {
     /// A tunnel has one flow in each hydraulic step. River flow is observed at
     /// its knots, from both sides of a jump. [`Self::residual_between`] also
     /// finds extrema between the knots.
-    fn observe_moments(&mut self, integrals: &Integrals<'_>, limit: &ResolvedLimit) {
+    fn observe_moments(
+        &mut self,
+        integrals: &Integrals<'_>,
+        limit: &ResolvedLimit,
+        stream: Stream,
+    ) {
         let case = integrals.case;
         let nt = case.intervals();
         let bounds: Vec<_> = case.grid[..nt].iter().map(|&t| limit.bounds(t)).collect();
-        let Measured::Flow { through, arriving } = &limit.measured else {
-            unreachable!("a flow")
-        };
-        let river = match (&through[..], &arriving[..]) {
-            ([Part::Tunnel(e)], _) => {
-                let mesh = integrals.layout.tunnel(*e);
-                let first = integrals.routing.columns.tunnels[*e].start;
-                let intervals = &integrals.operating.tunnels[*e];
+        let (river, arriving) = match stream {
+            Stream::Tunnel(e) => {
+                let mesh = integrals.layout.tunnel(e);
+                let columns = &integrals.routing.discharges;
+                let intervals = &integrals.operating.tunnels[e];
                 self.rows.extend((0..mesh.dt.len()).filter_map(|k| {
                     let bounds = bounds[mesh.interval[k]];
                     let capacity = intervals[mesh.interval[k]].capacity;
                     // The capacity may already state the limit.
                     (bounds.min > -capacity || bounds.max < capacity).then(|| Row {
-                        expression: LinearForm::variable(first + k, 1.),
+                        expression: LinearForm::variable(columns.tunnel(e, k), 1.),
                         bounds,
                     })
                 }));
-                None
+                return;
             }
-            ([Part::River(r)], _) => Some((*r, false)),
-            (_, [r]) => Some((*r, true)),
-            _ => unreachable!("one flow"),
+            Stream::Entering(r) => (r, false),
+            Stream::Arriving(r) => (r, true),
         };
-        if let Some((river, arriving)) = river {
-            let paths = &integrals.routing.paths;
-            let wave = if arriving {
-                paths.arrival(river)
-            } else {
-                paths.entering(river)
-            };
-            // The capacity already bounds the release from above.
-            let limited = |b: Bounds| b.min > 0. || (arriving && b.max.is_finite());
-            if bounds.iter().any(|&b| limited(b)) {
-                self.rows
-                    .extend(wave_rows(case, wave, &bounds).filter(|r| limited(r.bounds)));
-            }
-            self.moments.push(Moments {
-                river,
-                arriving,
-                bounds,
-            });
+        let paths = &integrals.routing.paths;
+        let wave = if arriving {
+            paths.arrival(river)
+        } else {
+            paths.entering(river)
+        };
+        // The capacity already bounds the release from above.
+        let limited = |b: Bounds| b.min > 0. || (arriving && b.max.is_finite());
+        if bounds.iter().any(|&b| limited(b)) {
+            self.rows
+                .extend(wave_rows(case, wave, &bounds).filter(|r| limited(r.bounds)));
         }
+        self.moments.push(Moments {
+            river,
+            arriving,
+            bounds,
+        });
     }
 
     pub fn needs_level(&self, reservoir: usize) -> bool {
@@ -941,10 +995,9 @@ impl LimitEquations {
                 constraint!(model, value == a.bound / o.scale);
                 continue;
             }
-            let state = o.when.map(|(part, t)| match part {
-                Part::Unit(g) => on[g][t],
-                Part::Plant(p) => plant_on[p][t],
-                _ => unreachable!("only units and plants run"),
+            let state = o.when.map(|(machine, t)| match machine {
+                Machine::Unit(g) => on[g][t],
+                Machine::Plant(p) => plant_on[p][t],
             });
             for (k, side) in o.sides.iter().enumerate() {
                 let Some(side) = side else { continue };
@@ -978,7 +1031,7 @@ impl LimitEquations {
         &self,
         case: &ScheduleCase,
         values: &LimitValues<'_>,
-        plant_units: &[Vec<usize>],
+        plants: &[PreparedPlant],
     ) -> (Vec<LimitOutcome>, f64) {
         let levels: Vec<Vec<f64>> = case
             .system
@@ -995,7 +1048,7 @@ impl LimitEquations {
                 o.sum.value(flow, values.power, values.storage, &levels)
             })
             .collect();
-        let (outcomes, excess) = self.outcomes(&measured, values.commitment, plant_units);
+        let (outcomes, excess) = self.outcomes(&measured, values.commitment, plants);
         let rows = self
             .rows
             .iter()
@@ -1021,7 +1074,7 @@ impl LimitEquations {
         &self,
         measured: &[f64],
         commitment: &[Vec<bool>],
-        plant_units: &[Vec<usize>],
+        plants: &[PreparedPlant],
     ) -> (Vec<LimitOutcome>, f64) {
         let mut outcomes: Vec<LimitOutcome> = self
             .names
@@ -1033,7 +1086,7 @@ impl LimitEquations {
             .collect();
         let mut excess = 0_f64;
         for (o, &value) in self.observations.iter().zip(measured) {
-            let distances = o.distances(value, o.applies(commitment, plant_units));
+            let distances = o.distances(value, o.applies(commitment, plants));
             let outcome = &mut outcomes[o.limit];
             for (side, distance) in o.sides.iter().zip(distances) {
                 let Some(side) = side else { continue };
@@ -1060,7 +1113,7 @@ impl LimitEquations {
         &self,
         reported: &[LimitOutcome],
         commitment: &[Vec<bool>],
-        plant_units: &[Vec<usize>],
+        plants: &[PreparedPlant],
     ) -> Result<f64, Error> {
         let mut next = vec![0; self.names.len()];
         let mut cost = 0.;
@@ -1082,7 +1135,7 @@ impl LimitEquations {
                         self.names[o.limit]
                     ))
                 })?;
-            let on = o.applies(commitment, plant_units);
+            let on = o.applies(commitment, plants);
             let distances = o.distances(value, on);
             cost += (o.sides.iter().zip(distances))
                 .map(|(side, distance)| side.map_or(0., |s| s.cost * distance))
@@ -1122,7 +1175,8 @@ impl LimitEquations {
     ) -> Expr<'a> {
         use oximo::prelude::*;
         let mut cost = zero;
-        for (k, river) in self.rivers.iter().enumerate() {
+        for river in &self.rivers {
+            let k = river.river;
             let data = operating.river_states[river.river].as_ref().unwrap();
             let states = &data.states;
             hold_states(model, states, &on[k], zero);
@@ -1193,15 +1247,22 @@ fn wave_rows<'a>(
 /// Mean flow in consecutive pieces of the horizon, if a continued case needs
 /// it. The pieces end where the flow bends and where windows begin or end, so
 /// that their means give the same integrals over every window as the flow.
-fn record(integrals: &Integrals<'_>, limit: &ResolvedLimit) -> Result<Option<Vec<Piece>>, Error> {
-    let Measured::Flow { through, arriving } = &limit.measured else {
+fn record<'a>(
+    integrals: &Integrals<'a>,
+    limit: &'a Limit,
+    quantity: &FlowOrPower,
+) -> Result<Option<Vec<Piece>>, Error> {
+    let FlowOrPower::Flow {
+        through, arriving, ..
+    } = quantity
+    else {
         return Ok(None);
     };
     let derived = arriving.is_empty() && !through.iter().any(|p| matches!(p, Part::Tunnel(_)));
-    let mut times = match limit.input.observed() {
+    let mut times = match limit.observed() {
         Window::Periods(times) => times.clone(),
         Window::Rolling(hours) => {
-            let knots = integrals.knots(limit);
+            let knots = integrals.knots(quantity);
             knots
                 .iter()
                 .map(|t| t - hours)
@@ -1209,12 +1270,12 @@ fn record(integrals: &Integrals<'_>, limit: &ResolvedLimit) -> Result<Option<Vec
                 .collect()
         }
         // The given past must reach the new start, whether it is used or not.
-        _ if limit.input.measure != Measure::Value || !limit.input.history.is_empty() => {
+        _ if limit.measure != Measure::Value || !limit.history.is_empty() => {
             vec![]
         }
         _ => return Ok(None),
     };
-    if derived && limit.input.history.is_empty() {
+    if derived && limit.history.is_empty() {
         return Ok(None);
     }
     let (start, end) = (integrals.start(), integrals.end());
@@ -1226,7 +1287,7 @@ fn record(integrals: &Integrals<'_>, limit: &ResolvedLimit) -> Result<Option<Vec
         .map(|w| {
             Ok(Piece {
                 window: [w[0], w[1]],
-                mean: integrals.mean(limit, w[0], w[1])?.sum.flow,
+                mean: integrals.mean(limit, quantity, w[0], w[1])?.sum.flow,
             })
         })
         .collect::<Result<_, _>>()
@@ -1282,9 +1343,9 @@ pub(crate) fn constrain(
         let total =
             |rows: &[Vec<_>], t: usize| members.iter().fold(zero, |sum, &g| sum + rows[g][t]);
         let [scale_q, scale_p] = output.scales(&case.system.units);
-        let running = match output.part {
-            Part::Plant(p) => &plant_on[p],
-            _ => &on[members[0]],
+        let running = match output.machine {
+            Machine::Unit(g) => &on[g],
+            Machine::Plant(p) => &plant_on[p],
         };
         hold_states(m, output.states, running, zero);
         for (t, limits) in output.intervals.iter().enumerate() {
@@ -1299,7 +1360,7 @@ pub(crate) fn constrain(
                 constraint!(m, q / scale_q == fixed / scale_q);
             }
             // The machine equations keep a unit in its range at every step.
-            if let Part::Plant(_) = output.part {
+            if let Machine::Plant(_) = output.machine {
                 constraint!(m, q / scale_q >= running[t] * (limits.flow.min / scale_q));
                 constraint!(m, p / scale_p >= running[t] * (limits.power.min / scale_p));
                 constraint!(m, q / scale_q <= limits.flow.max / scale_q);

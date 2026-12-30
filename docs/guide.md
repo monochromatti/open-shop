@@ -40,13 +40,18 @@ nix develop -c cargo run --release -p straum --example schedule -- case.json 60
 | `start_from(controls)` | Start the next solve from supplied controls. |
 | `refine(&controls, &options)` | Improve continuous dispatch with discrete choices fixed. Retain a better verified starting schedule. |
 | `reconstruct(&controls)` | Solve the hydraulic equations for prescribed controls, without optimization. |
-| `validate_replay(&schedule, &accuracy)` | Independently reconstruct on finer time partitions and compare integration error. |
+| `verify(&schedule, &accuracy)` | Reconstruct the controls on the schedule's own time partitions, and replay them on finer ones. |
+| `validate_replay(&schedule, &accuracy)` | The finer schedule itself, with its integration error. |
 
-A schedule returned by `solve` has already passed reconstruction and finer
-replay. A plain `reconstruct` checks feasibility on its own grid; when checking
-replay yourself, require both `fine.validation.feasible` and
-`error.converged()`. Neither establishes global optimality or a continuous-time
-error bound. `SolveOptions` sets the time allowance, optional target gap,
+`solve` returns a `VerifiedSchedule`: it keeps every limit on its own time steps
+and on finer ones, and the finer steps change it by no more than the accuracy. It
+reads like a `Schedule`, and `into_inner()` gives one that can be changed. Only
+solving, `set_schedule` and a restored session create it. The other methods return
+a plain `Schedule`, whose `is_verified()` reads what was recorded; call `verify`
+again after a change. `schedule.validation` holds the errors on its own steps, and
+`schedule.replay` those on finer ones, which `refine` and `verify` record and
+`reconstruct` leaves empty. Neither establishes global optimality or a
+continuous-time error bound. `SolveOptions` sets the time allowance, optional target gap,
 search scope, iteration limit, nonlinear tolerance and time accuracy.
 
 | Error | Meaning |
@@ -189,7 +194,8 @@ decision times.
 ## Time axes
 
 `Schedule.operating_grid` records the decision times. Each physical row has a
-native time partition in `Schedule.time`. Use the following accessors:
+native time partition in `Schedule.time`, which also records the
+`transport_substeps()` of the rivers. Use the following accessors:
 
 | Quantity | Time edges |
 | --- | --- |

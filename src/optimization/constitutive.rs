@@ -22,10 +22,11 @@
 //! equals the exact Hessian wherever all blocks are convex. Passages, whose
 //! curvature is unbounded, are left out of the model.
 
-use crate::hydraulics::passage::PreparedPassage;
+use crate::hydraulics::passage::{LossLaw, PreparedPassage};
 use crate::hydraulics::physics::WATER_WEIGHT;
+use crate::model::PreparedTunnel;
 use crate::{
-    Bounds, Error, TableCurve, TurbineTable, Unit, numerics::LinearForm,
+    Bounds, Error, TableCurve, TurbineTable, Unit, numerics::VariableForm,
     numerics::curve::Derivatives2,
 };
 use nalgebra::{DMatrix, SVector};
@@ -45,7 +46,7 @@ pub(crate) struct StorageHeadEquation {
     pub rule: crate::river::HeadRule,
     pub curve: Arc<crate::StorageCurve>,
     /// Fractional time and affine physical volume (m³), including both endpoints.
-    pub vertices: Vec<(f64, LinearForm)>,
+    pub vertices: Vec<(f64, VariableForm)>,
     pub head: usize,
 }
 
@@ -76,14 +77,14 @@ pub(crate) enum PhysicalFunction {
     /// One limit of the admissible head span.
     HeadSpan(
         Arc<crate::hydraulics::head_limits::HeadEnvelope>,
-        crate::hydraulics::head_limits::HeadLimit,
+        crate::hydraulics::head_limits::HeadSpanLimit,
     ),
     /// Flow routed to one delay response, as a function of the release.
     Transfer(Arc<crate::river::transport::ReleaseFraction>),
     /// Piecewise-linear table of one input.
     Table(Arc<TableCurve>),
-    /// Discharge of a free outfall, of the source level and the gate opening.
-    Outfall(Arc<PreparedPassage>),
+    /// Discharge of a free fall, of the source level and the gate opening.
+    FreeFall(Arc<PreparedPassage>),
     /// Fixed-speed pump discharge as a function of head.
     Characteristic(Arc<crate::PumpCharacteristic>),
     /// Smallest tabulated turbine discharge at a head.
@@ -114,11 +115,19 @@ impl PhysicalFunction {
             Self::Production(u) => crate::hydraulics::machine::power_balance(u, x[0], x[1], x[2]),
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
-            Self::Outfall(p) => p.free_discharge(x[0], x[1]),
+            Self::FreeFall(p) => p.free_discharge(x[0], x[1]),
             Self::OutletLevel(p) => p.outlet_level(x[0], x[1]),
             Self::PassageSupply(p) => p.law(x[2]).supplied(x[0], x[1]),
             Self::PassageDemand(p) => p.law(x[2]).received(x[0], x[1]),
-            _ => unreachable!("this physical function uses analytic derivatives"),
+            Self::TunnelLoss
+            | Self::GateDrive(_)
+            | Self::MachineLoss
+            | Self::StorageMean(_)
+            | Self::Transfer(_)
+            | Self::Table(_)
+            | Self::Characteristic(_)
+            | Self::MinimumFlow(_)
+            | Self::MaximumFlow(_) => unreachable!("`data` holds analytic derivatives"),
         }
     }
     pub(crate) fn gradient(&self, x: [f64; 3]) -> [f64; 3] {
@@ -127,7 +136,7 @@ impl PhysicalFunction {
             | Self::Production(_)
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
-            | Self::Outfall(_)
+            | Self::FreeFall(_)
             | Self::OutletLevel(_)
             | Self::PassageSupply(_)
             | Self::PassageDemand(_) => {
@@ -142,7 +151,7 @@ impl PhysicalFunction {
     fn step_slopes(&self, x: [f64; 3]) -> [f64; 3] {
         let gradient = self.gradient(x);
         match self {
-            Self::Outfall(p) => p.outfall_step_slopes(gradient, x),
+            Self::FreeFall(p) => p.falling_step_slopes(gradient, x),
             Self::PassageDemand(p) if x[1] >= 0. => p.step_slopes(gradient, x),
             Self::PassageSupply(p) if x[1] < 0. => p.step_slopes(gradient, x),
             _ => gradient,
@@ -152,7 +161,7 @@ impl PhysicalFunction {
     /// input: concave discharge knots of a turbine table, where `jump_coeff` is
     /// the drop of the slope there, or level knots of an outlet rating.
     fn nearby_kinks(&self, [q, h, p]: [f64; 3], radius: f64) -> Vec<(f64, f64)> {
-        if let Self::Outfall(passage) = self {
+        if let Self::FreeFall(passage) = self {
             let (level, opening) = (q, h);
             let rating = passage.rating();
             return rating.map_or(vec![], |r| r.nearby_kinks(level, opening, radius));
@@ -206,7 +215,7 @@ impl PhysicalFunction {
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::StorageMean(c) => c.mean_data(x[0], x[1]).value,
             Self::Table(c) => c.extended_value(x[0]),
-            Self::Outfall(p) => p.free_discharge(x[0], x[1]),
+            Self::FreeFall(p) => p.free_discharge(x[0], x[1]),
             Self::Characteristic(c) => c.trial_discharge(x[1]),
             Self::MinimumFlow(c) => c.envelope_data(x[1], false).value,
             Self::MaximumFlow(c) => c.envelope_data(x[1], true).value,
@@ -218,7 +227,7 @@ impl PhysicalFunction {
             | Self::Production(_)
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
-            | Self::Outfall(_)
+            | Self::FreeFall(_)
             | Self::OutletLevel(_)
             | Self::PassageSupply(_)
             | Self::PassageDemand(_) => {
@@ -269,21 +278,21 @@ impl PhysicalFunction {
 }
 pub(crate) struct Term {
     pub function: PhysicalFunction,
-    pub inputs: [LinearForm; 3],
+    pub inputs: [VariableForm; 3],
     pub weight: f64,
 }
 impl Term {
-    pub(crate) fn unary(function: PhysicalFunction, input: LinearForm, weight: f64) -> Self {
+    pub(crate) fn unary(function: PhysicalFunction, input: VariableForm, weight: f64) -> Self {
         Self {
             function,
-            inputs: [input, LinearForm::default(), LinearForm::default()],
+            inputs: [input, VariableForm::default(), VariableForm::default()],
             weight,
         }
     }
 }
 /// `bounds.min ≤ linear(x) + Σ weight · f(inputs(x)) ≤ bounds.max`.
 pub(crate) struct Equation {
-    pub linear: LinearForm,
+    pub linear: VariableForm,
     pub terms: Vec<Term>,
     pub bounds: Bounds,
 }
@@ -294,17 +303,17 @@ impl Equation {
     /// With `R(b) = L / b` the left side is linear in `b`. The linearization of `R(b) Q|Q|` would instead give a
     /// negative resistance, and flow towards the higher head, once `b` doubles.
     pub fn gate_pressure(
-        difference: LinearForm,
-        flow: LinearForm,
-        opening: LinearForm,
+        difference: VariableForm,
+        flow: VariableForm,
+        opening: VariableForm,
         loss_factor: f64,
     ) -> Self {
         Self {
-            linear: LinearForm::default(),
+            linear: VariableForm::default(),
             terms: vec![
                 Term {
                     function: PhysicalFunction::GateDrive(loss_factor),
-                    inputs: [difference, opening, LinearForm::default()],
+                    inputs: [difference, opening, VariableForm::default()],
                     weight: 1.,
                 },
                 Term::unary(PhysicalFunction::TunnelLoss, flow, -1.),
@@ -319,55 +328,61 @@ impl Equation {
         problem: &crate::PreparedProblem<'_>,
         e: usize,
         position: &crate::operation::data::TunnelPosition,
-        [source, target]: [LinearForm; 2],
-        flow: LinearForm,
-        opening: Option<LinearForm>,
-    ) -> Option<Self> {
-        if !position.open {
-            return None;
+        head: impl Fn(usize) -> Result<VariableForm, Error>,
+        flow: VariableForm,
+        opening: Option<VariableForm>,
+    ) -> Result<Option<Self>, Error> {
+        if !position.conducts {
+            return Ok(None);
         }
-        let topology = &problem.data.topology;
-        if let Some(passage) = &topology.passages[e] {
-            let opening = opening.unwrap_or_else(|| LinearForm {
-                constant: position.opening,
-                ..Default::default()
-            });
-            if !passage.falls() {
-                let passage = Arc::clone(passage);
-                return Some(Self::passage_pressure(
-                    source, target, flow, opening, passage,
-                ));
-            }
+        let fixed = || VariableForm::constant(position.opening);
+        Ok(Some(match &problem.data.topology.tunnels[e] {
             // Q = D(H_a, b)
-            return Some(Self {
+            PreparedTunnel::Fall(fall) => Self {
                 linear: flow.scaled(-1.),
                 terms: vec![Term {
-                    function: PhysicalFunction::Outfall(Arc::clone(passage)),
-                    inputs: [source, opening, Default::default()],
+                    function: PhysicalFunction::FreeFall(Arc::clone(&fall.passage)),
+                    inputs: [
+                        head(fall.source)?,
+                        opening.unwrap_or_else(fixed),
+                        Default::default(),
+                    ],
                     weight: 1.,
                 }],
                 bounds: Bounds::new(0., 0.),
-            });
-        }
-        let mut difference = source;
-        difference.add_scaled(&target, -1.);
-        Some(match opening {
-            Some(b) => Self::gate_pressure(difference, flow, b, topology.loss_factors[e]),
-            None => Self::tunnel_pressure(difference, flow, position.resistance),
-        })
+            },
+            PreparedTunnel::Link(link) => {
+                let [source, target] = link.ends.map(head);
+                let (source, target) = (source?, target?);
+                match &link.loss {
+                    LossLaw::Pressurized(factor) => {
+                        let mut difference = source;
+                        difference.add_scaled(&target, -1.);
+                        match opening {
+                            Some(b) => Self::gate_pressure(difference, flow, b, *factor),
+                            None => Self::tunnel_pressure(difference, flow, position.resistance),
+                        }
+                    }
+                    LossLaw::MixedRegime(passage) => {
+                        let opening = opening.unwrap_or_else(fixed);
+                        Self::passage_pressure(source, target, flow, opening, Arc::clone(passage))
+                    }
+                }
+            }
+        }))
     }
 
     /// `S(H_a, Q, b) = D(H_b, Q, b)` for a passage, see `hydraulics::passage`.
     /// The opening `b` is constant at a fixed or listed position.
     pub fn passage_pressure(
-        source: LinearForm,
-        target: LinearForm,
-        flow: LinearForm,
-        opening: LinearForm,
+        source: VariableForm,
+        target: VariableForm,
+        flow: VariableForm,
+        opening: VariableForm,
         passage: Arc<PreparedPassage>,
     ) -> Self {
         Self {
-            linear: LinearForm::default(),
+            linear: VariableForm::default(),
             terms: vec![
                 Term {
                     function: PhysicalFunction::PassageSupply(passage.clone()),
@@ -384,7 +399,7 @@ impl Equation {
         }
     }
 
-    pub fn tunnel_pressure(difference: LinearForm, flow: LinearForm, resistance: f64) -> Self {
+    pub fn tunnel_pressure(difference: VariableForm, flow: VariableForm, resistance: f64) -> Self {
         Self {
             linear: difference,
             terms: vec![Term::unary(PhysicalFunction::TunnelLoss, flow, -resistance)],
@@ -397,10 +412,10 @@ impl Equation {
     pub fn machine_head(
         unit: &Unit,
         outlet: Option<&Arc<PreparedPassage>>,
-        head: LinearForm,
-        [upstream, downstream]: [LinearForm; 2],
-        plant_flow: LinearForm,
-        flow: &LinearForm,
+        head: VariableForm,
+        [upstream, downstream]: [VariableForm; 2],
+        plant_flow: VariableForm,
+        flow: &VariableForm,
     ) -> Self {
         let sign = unit.mode.power_sign();
         let mut linear = head;
@@ -432,15 +447,15 @@ impl Equation {
     /// Electrical work balance and the machine's additional flow restrictions.
     pub fn production(
         unit: Arc<Unit>,
-        flow: LinearForm,
-        head: LinearForm,
-        power: LinearForm,
+        flow: VariableForm,
+        head: VariableForm,
+        power: VariableForm,
         flow_scale: f64,
         power_scale: f64,
         domain: crate::hydraulics::head_limits::MachineDomain,
     ) -> Vec<Self> {
         let mut equations = vec![Self {
-            linear: LinearForm::default(),
+            linear: VariableForm::default(),
             terms: vec![Term {
                 function: PhysicalFunction::Production(unit.clone()),
                 inputs: [flow.clone(), head.clone(), power],
@@ -458,8 +473,8 @@ impl Equation {
     /// For a pump, positive efficiency allows bounds on the work residual.
     pub fn power_limits(
         unit: Arc<Unit>,
-        flow: LinearForm,
-        head: LinearForm,
+        flow: VariableForm,
+        head: VariableForm,
         limits: &crate::operation::data::OutputInterval,
         domain: crate::hydraulics::head_limits::MachineDomain,
     ) -> Vec<Self> {
@@ -482,7 +497,7 @@ impl Equation {
                     Bounds::new(f64::NEG_INFINITY, bounds.max),
                 ] {
                     equations.push(Self {
-                        linear: LinearForm::default(),
+                        linear: VariableForm::default(),
                         terms: vec![Term {
                             function: PhysicalFunction::ShaftPower(unit.clone()),
                             inputs: [flow.clone(), head.clone(), Default::default()],
@@ -493,7 +508,7 @@ impl Equation {
                 }
             } else {
                 equations.push(Self {
-                    linear: LinearForm::default(),
+                    linear: VariableForm::default(),
                     terms: vec![Term {
                         function: PhysicalFunction::ShaftPower(unit),
                         inputs: [flow, head, Default::default()],
@@ -508,17 +523,10 @@ impl Equation {
                 (bounds.max, Bounds::new(f64::NEG_INFINITY, 0.)),
             ] {
                 equations.push(Self {
-                    linear: LinearForm::default(),
+                    linear: VariableForm::default(),
                     terms: vec![Term {
                         function: PhysicalFunction::Production(unit.clone()),
-                        inputs: [
-                            flow.clone(),
-                            head.clone(),
-                            LinearForm {
-                                constant: power,
-                                ..Default::default()
-                            },
-                        ],
+                        inputs: [flow.clone(), head.clone(), VariableForm::constant(power)],
                         weight: 1. / power_scale,
                     }],
                     bounds: range,
@@ -530,15 +538,15 @@ impl Equation {
 
     fn machine_domain(
         unit: Arc<Unit>,
-        flow: LinearForm,
-        head: LinearForm,
+        flow: VariableForm,
+        head: VariableForm,
         flow_scale: f64,
         domain: crate::hydraulics::head_limits::MachineDomain,
     ) -> Vec<Self> {
         let mut equations = Vec::new();
-        if domain.head_span_required[2] {
+        if domain.head_span.efficiency {
             equations.push(Self {
-                linear: LinearForm::default(),
+                linear: VariableForm::default(),
                 terms: vec![Term {
                     function: PhysicalFunction::Efficiency(unit.clone()),
                     inputs: [flow.clone(), head.clone(), Default::default()],
@@ -552,7 +560,7 @@ impl Equation {
                 linear: flow.clone().scaled(-1. / flow_scale),
                 terms: vec![Term {
                     function,
-                    inputs: [flow.clone(), head.clone(), LinearForm::default()],
+                    inputs: [flow.clone(), head.clone(), VariableForm::default()],
                     weight: 1. / flow_scale,
                 }],
                 bounds,
@@ -585,10 +593,7 @@ impl Equation {
 impl From<StorageHeadEquation> for Equation {
     fn from(law: StorageHeadEquation) -> Self {
         Self {
-            linear: LinearForm {
-                constant: 0.,
-                coefficients: BTreeMap::from([(law.head, -1.)]),
-            },
+            linear: VariableForm::new(0., [(law.head, -1.)].into()),
             terms: law
                 .rule
                 .terms(&law.vertices)
@@ -597,7 +602,7 @@ impl From<StorageHeadEquation> for Equation {
                     inputs: [
                         law.vertices[a].1.clone(),
                         law.vertices[b].1.clone(),
-                        LinearForm::default(),
+                        VariableForm::default(),
                     ],
                     weight,
                 })
@@ -606,14 +611,14 @@ impl From<StorageHeadEquation> for Equation {
         }
     }
 }
-// Contiguous sparse coefficients for repeated local evaluations. LinearForm's
+// Contiguous sparse coefficients for repeated local evaluations. VariableForm's
 // ordered maps are used only while assembling/coalescing the equations.
 struct LinearFunction {
     constant: f64,
     coefficients: Vec<(usize, f64)>,
 }
-impl From<LinearForm> for LinearFunction {
-    fn from(form: LinearForm) -> Self {
+impl From<VariableForm> for LinearFunction {
+    fn from(form: VariableForm) -> Self {
         Self {
             constant: form.constant,
             coefficients: form.coefficients.into_iter().collect(),
@@ -862,7 +867,7 @@ impl Nlp {
                             delta,
                             target: knot - input.constant,
                             coeff,
-                            release: matches!(term.function, PhysicalFunction::Outfall(_)),
+                            release: matches!(term.function, PhysicalFunction::FreeFall(_)),
                         };
                         kink.normalize();
                         out.push(kink);
@@ -1448,7 +1453,7 @@ mod tests {
             i(gate.var_id()),
         ];
         let input = |terms: &[(usize, f64)]| {
-            let mut form = LinearForm::default();
+            let mut form = VariableForm::default();
             for &(k, v) in terms {
                 form.coefficients.insert(index[k], v);
             }
@@ -1459,7 +1464,7 @@ mod tests {
             inputs,
             weight,
         };
-        let zero = LinearForm::default;
+        let zero = VariableForm::default;
         let equations = vec![Equation {
             linear: zero(),
             bounds: Bounds::new(0., 0.),
@@ -1593,7 +1598,7 @@ mod tests {
             // Two head differences, two flows and the position.
             variable!(m, -9.0 <= v[i in 0..5] <= 9.0);
             objective!(m, Max, v[4] + 0.0);
-            let form = |i: usize| LinearForm::variable(v[i].var_id().unwrap().index(), 1.);
+            let form = |i: usize| VariableForm::variable(v[i].var_id().unwrap().index(), 1.);
             let laws = (0..2)
                 .map(|t| Equation::gate_pressure(form(t), form(2 + t), form(4), loss))
                 .collect();
@@ -1655,7 +1660,7 @@ mod tests {
         let controls = crate::optimization::start::DiscreteControls {
             unit_on: vec![vec![true; case.intervals()]; case.system.units.len()],
             gate_position: vec![vec![0; case.intervals()]; case.system.tunnels.len()],
-            river_on: vec![],
+            river_on: vec![vec![]; case.system.rivers.len()],
         };
         let mut problem = crate::optimization::dispatch::build_dispatch(
             &prepared,
@@ -1790,27 +1795,9 @@ mod tests {
                 TableCurve::new(vec![0., 1., 3., 4.], vec![10., 12., 20., 21.]).unwrap(),
             )),
             vertices: vec![
-                (
-                    0.,
-                    LinearForm {
-                        constant: 0.,
-                        coefficients: BTreeMap::from([(ai, 1.)]),
-                    },
-                ),
-                (
-                    0.4,
-                    LinearForm {
-                        constant: 0.2,
-                        coefficients: BTreeMap::from([(ai, 0.3), (bi, 0.7)]),
-                    },
-                ),
-                (
-                    1.,
-                    LinearForm {
-                        constant: 0.,
-                        coefficients: BTreeMap::from([(bi, 1.)]),
-                    },
-                ),
+                (0., VariableForm::new(0., [(ai, 1.)].into())),
+                (0.4, VariableForm::new(0.2, [(ai, 0.3), (bi, 0.7)].into())),
+                (1., VariableForm::new(0., [(bi, 1.)].into())),
             ],
             head: head.var_id().unwrap().index(),
         };
@@ -1863,20 +1850,22 @@ mod tests {
             )
             .unwrap(),
         );
-        let flow = LinearForm {
-            constant: 2.,
-            coefficients: BTreeMap::from([
+        let flow = VariableForm::new(
+            2.,
+            [
                 (a.var_id().unwrap().index(), 3.),
                 (b.var_id().unwrap().index(), 1.),
-            ]),
-        };
-        let head = LinearForm {
-            constant: 80.,
-            coefficients: BTreeMap::from([
+            ]
+            .into(),
+        );
+        let head = VariableForm::new(
+            80.,
+            [
                 (a.var_id().unwrap().index(), 10.),
                 (b.var_id().unwrap().index(), 3.),
-            ]),
-        };
+            ]
+            .into(),
+        );
         let mut unit = crate::Unit::new(
             "Turbine",
             "Station",
@@ -1893,11 +1882,15 @@ mod tests {
             Arc::new(unit),
             flow,
             head,
-            LinearForm::variable(power.var_id().unwrap().index(), 10.),
+            VariableForm::variable(power.var_id().unwrap().index(), 10.),
             20.,
             10.,
             crate::hydraulics::head_limits::MachineDomain {
-                head_span_required: [true; 4],
+                head_span: crate::hydraulics::head_limits::HeadSpanLimits {
+                    power: true,
+                    efficiency: true,
+                    flow: true,
+                },
                 flow_envelope_required: [true; 2],
                 efficiency_bounds: Bounds::new(0., 1.),
             },
@@ -1929,7 +1922,7 @@ mod tests {
                 references: vec![0., 10., 40.],
                 coefficients: vec![0.8, 0.6, 0.2],
             })),
-            PhysicalFunction::Outfall(Arc::new(PreparedPassage::outfall(&Passage::new(vec![
+            PhysicalFunction::FreeFall(Arc::new(PreparedPassage::falling(&Passage::new(vec![
                 Element::gate_with_rating(
                     vec![0., 1.],
                     [1., 4.]
@@ -1951,7 +1944,7 @@ mod tests {
         let equations = functions
             .into_iter()
             .map(|function| Equation {
-                linear: LinearForm::variable(z.var_id().unwrap().index(), -2.),
+                linear: VariableForm::variable(z.var_id().unwrap().index(), -2.),
                 terms: vec![Term {
                     function,
                     inputs: [flow.clone(), reference.clone(), Default::default()],

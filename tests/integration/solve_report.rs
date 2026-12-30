@@ -20,7 +20,6 @@ fn verified_objectives(report: &SolveReport) -> Vec<f64> {
 
 fn check_report(report: &SolveReport, problem: &SchedulingProblem<'_>) {
     let schedule = report.schedule.as_ref().expect("a verified schedule");
-    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     replay_finer(problem, schedule);
 
     let first = report

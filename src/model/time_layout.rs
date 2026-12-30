@@ -21,7 +21,7 @@ pub(crate) struct PressureComponents {
 impl PressureComponents {
     pub fn new(case: &crate::ScheduleCase, topology: &crate::model::Topology) -> Self {
         let system = &case.system;
-        let n = system.reservoirs.len() + topology.junctions.len();
+        let n = topology.nodes.balanced().len();
         let mut parent: Vec<_> = (0..n).collect();
         fn root(parent: &mut [usize], mut a: usize) -> usize {
             while parent[a] != a {
@@ -37,12 +37,15 @@ impl PressureComponents {
                 parent[b] = a;
             }
         };
-        for &(a, b) in &topology.tunnel_nodes {
-            join(a, b);
+        for tunnel in &topology.tunnels {
+            if let Some(link) = tunnel.link() {
+                let [a, b] = link.ends;
+                join(a, b);
+            }
         }
         for (g, unit) in system.units.iter().enumerate() {
             if unit.pump_characteristic.is_some() {
-                let (a, b) = topology.unit_nodes[g];
+                let [a, b] = topology.plant_of(g).ends;
                 join(a, b);
             }
         }
@@ -51,54 +54,32 @@ impl PressureComponents {
         // components, rather than impose a one-way approximation on a cycle.
         let roots: Vec<_> = (0..n).map(|i| root(&mut parent, i)).collect();
         let mut edges = vec![Vec::new(); n];
-        let reservoirs: std::collections::HashMap<_, _> = system
-            .reservoirs
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.name.as_str(), roots[i]))
-            .collect();
-        for (i, river) in system.rivers.iter().enumerate() {
-            let mut sources: Vec<_> = reservoirs
-                .get(river.source.as_str())
-                .copied()
-                .into_iter()
-                .collect();
-            for (e, &outfall) in topology.tunnel_outfalls.iter().enumerate() {
-                if outfall == Some(i) {
-                    let (a, b) = topology.tunnel_nodes[e];
-                    if let Some(&c) = roots.get(a).or_else(|| roots.get(b)) {
-                        sources.push(c);
-                    }
-                }
+        for (i, river) in topology.rivers.iter().enumerate() {
+            let mut sources = Vec::new();
+            sources.extend(river.source.map(|r| roots[r]));
+            for &e in &river.tunnels {
+                sources.extend(topology.tunnels[e].nodes().find_map(|n| roots.get(n)));
             }
-            for (g, &outfall) in topology.unit_outfalls.iter().enumerate() {
-                if outfall == Some(i) && system.units[g].pump_characteristic.is_some() {
-                    let (a, b) = topology.unit_nodes[g];
-                    if let Some(&c) = roots.get(a).or_else(|| roots.get(b)) {
-                        sources.push(c);
-                    }
+            for &g in &river.units {
+                if system.units[g].pump_characteristic.is_some() {
+                    let [a, b] = topology.plant_of(g).ends;
+                    sources.extend(roots.get(a).or_else(|| roots.get(b)));
                 }
             }
             let mut stack = vec![i];
-            let mut visited = vec![false; system.rivers.len()];
+            let mut visited = vec![false; topology.rivers.len()];
             while let Some(j) = stack.pop() {
                 if std::mem::replace(&mut visited[j], true) {
                     continue;
                 }
-                let target = &system.rivers[j].target;
-                if let Some(&c) = reservoirs.get(target.as_str()) {
+                if let Some(r) = topology.rivers[j].target {
                     for &source in &sources {
-                        edges[source].push(c);
+                        edges[source].push(roots[r]);
                     }
-                } else {
-                    stack.extend(
-                        system
-                            .rivers
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(k, r)| (r.source == *target).then_some(k)),
-                    );
                 }
+                let downstream = topology.rivers.iter().enumerate();
+                let downstream = downstream.filter(|(_, river)| river.upstream.contains(&j));
+                stack.extend(downstream.map(|(k, _)| k));
             }
         }
         // Strongly connected components of the pressure/river graph. Two
@@ -180,12 +161,37 @@ impl PressureComponents {
         debug_assert_eq!(order.len(), count + 1);
         Self { node, count, order }
     }
+
+    /// The component of a node. A boundary has none.
+    pub fn component(&self, node: usize) -> Option<usize> {
+        self.node.get(node).copied()
+    }
+    /// The component of an object that meets these nodes. All that lies between
+    /// boundaries, whose levels are prescribed, forms one more group.
+    pub fn group(&self, nodes: impl IntoIterator<Item = usize>) -> usize {
+        let component = nodes.into_iter().find_map(|n| self.component(n));
+        component.unwrap_or(self.count)
+    }
+    pub fn groups(&self) -> usize {
+        self.count + 1
+    }
+}
+
+/// Numerical resolution of a schedule, chosen apart from its decisions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TimeSteps {
+    /// Edges of the hydraulic steps of each pressure component, hours.
+    pub components: Vec<Vec<f64>>,
+    /// Transport subdivisions per junction cell or reservoir operating interval.
+    pub transport_substeps: usize,
 }
 
 /// Native time edges (hours) for the rows of a physical schedule. Multiple
-/// objects can share one partition without duplicating its vertices.
+/// objects can share one partition without duplicating its vertices. Two
+/// schedules of a case use the same numerical model if these are equal.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScheduleTime {
+    transport_substeps: usize,
     partitions: Vec<Vec<f64>>,
     base: usize,
     components: Vec<usize>,
@@ -199,7 +205,8 @@ pub struct ScheduleTime {
 }
 impl ScheduleTime {
     pub(crate) fn validate(&self, operating: &[f64]) -> Result<(), Error> {
-        if self.partitions.is_empty()
+        if self.transport_substeps == 0
+            || self.partitions.is_empty()
             || self.base >= self.partitions.len()
             || [
                 &self.components,
@@ -238,6 +245,11 @@ impl ScheduleTime {
     }
     pub(crate) fn validate_schedule(&self, s: &crate::Schedule) -> Result<(), Error> {
         self.validate(&s.operating_grid)?;
+        if s.grid != self.observation_grid() {
+            return Err(Error::Input(
+                "the schedule grid must be the union of its time partitions".into(),
+            ));
+        }
         let rows = [
             (&s.storage, &self.nodes, true),
             (&s.head, &self.nodes, false),
@@ -280,11 +292,8 @@ impl ScheduleTime {
         }
         Ok(())
     }
-    pub(crate) fn observation_grid(&self) -> Vec<f64> {
-        let mut grid: Vec<_> = self.partitions.iter().flatten().copied().collect();
-        grid.sort_unstable_by(f64::total_cmp);
-        grid.dedup();
-        grid
+    fn observation_grid(&self) -> Vec<f64> {
+        union(self.partitions.iter().map(Vec::as_slice))
     }
     pub(crate) fn advance(&mut self, time: f64) {
         let mut distinct: Vec<Vec<f64>> = Vec::new();
@@ -317,11 +326,16 @@ impl ScheduleTime {
             }
         }
     }
-    pub(crate) fn component_grids(&self) -> Vec<Vec<f64>> {
-        self.components
-            .iter()
-            .map(|&k| self.partitions[k].clone())
-            .collect()
+    pub(crate) fn steps(&self) -> TimeSteps {
+        let grid = |&k: &usize| self.partitions[k].clone();
+        TimeSteps {
+            components: self.components.iter().map(grid).collect(),
+            transport_substeps: self.transport_substeps,
+        }
+    }
+    /// Transport subdivisions per junction cell or reservoir operating interval.
+    pub fn transport_substeps(&self) -> usize {
+        self.transport_substeps
     }
     pub fn node(&self, n: usize) -> &[f64] {
         &self.partitions[self.nodes[n]]
@@ -346,6 +360,14 @@ impl ScheduleTime {
     }
 }
 
+/// Every time in the given grids.
+fn union<'g>(grids: impl Iterator<Item = &'g [f64]>) -> Vec<f64> {
+    let mut times: Vec<_> = grids.flatten().copied().collect();
+    times.sort_unstable_by(f64::total_cmp);
+    times.dedup();
+    times
+}
+
 /// Time partitions used by the physical quantities in a watercourse.
 /// Each partition includes the operating boundaries; its interior vertices
 /// are numerical states, not additional operating decisions.
@@ -359,7 +381,7 @@ pub(crate) struct HydraulicLayout {
     unit_grid: Vec<usize>,
     plant_grid: Vec<usize>,
     tunnel_grid: Vec<usize>,
-    outlet_grid: Vec<Option<usize>>,
+    withdrawal_grid: Vec<Option<usize>>,
     river_grid: Vec<usize>,
     river_emission: Vec<usize>,
     /// Grid for the local inflow at a river junction. The release partition
@@ -412,7 +434,7 @@ impl HydraulicLayout {
             time.components.clone(),
             time.base,
         )?;
-        if &layout.schedule_time(topology) != time {
+        if &layout.schedule_time(topology, time.transport_substeps) != time {
             return Err(Error::Input(
                 "time partitions do not match the watercourse".into(),
             ));
@@ -456,55 +478,42 @@ impl HydraulicLayout {
         base: usize,
     ) -> Result<Self, Error> {
         let s = &case.system;
-        let node_grid: Vec<_> = components
-            .node
-            .iter()
-            .map(|&c| component_grid[c])
-            .chain(std::iter::repeat_n(base, s.boundaries.len()))
+        // A boundary has a prescribed head and belongs to no component.
+        let node_grid: Vec<_> = (0..topology.nodes.len())
+            .map(|n| components.node.get(n).map_or(base, |&c| component_grid[c]))
             .collect();
-        let pressure_grid = |a: usize, b: usize| {
-            // At least one unknown-head endpoint determines the partition.
-            // If both are unknown, the pressure graph places them together.
-            if a < components.node.len() {
-                node_grid[a]
-            } else {
-                node_grid[b]
-            }
-        };
+        // At least one unknown-head endpoint determines the partition.
+        // If both are unknown, the pressure graph places them together.
+        let group_grid = |group: usize| component_grid.get(group).copied().unwrap_or(base);
         let unit_grid: Vec<_> = s
             .units
             .iter()
             .enumerate()
             .map(|(g, u)| {
-                let (a, b) = topology.unit_nodes[g];
+                let [a, b] = topology.plant_of(g).ends;
                 if u.pump_characteristic.is_some() {
-                    pressure_grid(a, b)
+                    group_grid(components.group([a, b]))
                 } else {
                     base
                 }
             })
             .collect();
         let tunnel_grid: Vec<_> = topology
-            .tunnel_nodes
+            .tunnels
             .iter()
-            .map(|&(a, b)| pressure_grid(a, b))
+            .map(|tunnel| group_grid(components.group(tunnel.nodes())))
             .collect();
         // The intersection cells of two partitions are obtained by joining
         // their vertices. Intern the result so repeated partitions share data.
-        let union = |grids: &mut Vec<TimeDiscretization>,
-                     mut indices: Vec<usize>|
+        let intern = |grids: &mut Vec<TimeDiscretization>,
+                      mut indices: Vec<usize>|
          -> Result<usize, Error> {
             indices.sort_unstable();
             indices.dedup();
             if indices.len() == 1 {
                 return Ok(indices[0]);
             }
-            let mut grid: Vec<_> = indices
-                .iter()
-                .flat_map(|&k| grids[k].grid.iter().copied())
-                .collect();
-            grid.sort_unstable_by(f64::total_cmp);
-            grid.dedup();
+            let grid = union(indices.iter().map(|&k| &grids[k].grid[..]));
             if let Some(k) = grids.iter().position(|m| m.grid == grid) {
                 Ok(k)
             } else {
@@ -514,79 +523,29 @@ impl HydraulicLayout {
             }
         };
         let mut plant_grid = Vec::with_capacity(s.plants.len());
-        for members in &topology.plant_units {
-            let (a, b) = topology.unit_nodes[members[0]];
-            plant_grid.push(union(&mut grids, vec![node_grid[a], node_grid[b]])?);
+        for plant in &topology.plants {
+            let [a, b] = plant.ends;
+            plant_grid.push(intern(&mut grids, vec![node_grid[a], node_grid[b]])?);
         }
-        let reservoir_grid = |name: &str| {
-            s.reservoirs
-                .iter()
-                .position(|r| r.name == name)
-                .map(|r| node_grid[r])
-        };
-        let outlet_grid: Vec<_> = (topology.river_sources.iter())
-            .map(|r| r.map(|r| node_grid[r]))
+        let withdrawal_grid: Vec<_> = (topology.rivers.iter())
+            .map(|river| river.source.map(|r| node_grid[r]))
             .collect();
         // Emitting partitions propagate only through river junctions. A
         // reservoir terminates that propagation and starts a new release.
+        let mut river_emission = vec![base; topology.rivers.len()];
+        for &i in &topology.river_order {
+            let river = &topology.rivers[i];
+            let mut sources = vec![base];
+            sources.extend(withdrawal_grid[i]);
+            sources.extend(river.units.iter().map(|&g| unit_grid[g]));
+            sources.extend(river.tunnels.iter().map(|&e| tunnel_grid[e]));
+            sources.extend(river.upstream.iter().map(|&j| river_emission[j]));
+            river_emission[i] = intern(&mut grids, sources)?;
+        }
         // Terminal river observations follow their own emission resolution,
         // rather than losing the fine arrival waveform at unrelated times.
-        let upstream: Vec<Vec<usize>> = s
-            .rivers
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                if outlet_grid[i].is_some() {
-                    vec![]
-                } else {
-                    s.rivers
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, u)| (u.target == r.source).then_some(j))
-                        .collect()
-                }
-            })
-            .collect();
-        let mut emission = vec![None; s.rivers.len()];
-        let mut remaining = s.rivers.len();
-        while remaining > 0 {
-            let before = remaining;
-            for i in 0..s.rivers.len() {
-                if emission[i].is_some() || upstream[i].iter().any(|&j| emission[j].is_none()) {
-                    continue;
-                }
-                let mut sources = vec![base];
-                sources.extend(outlet_grid[i]);
-                sources.extend(
-                    topology
-                        .unit_outfalls
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(g, &e)| (e == Some(i)).then_some(unit_grid[g])),
-                );
-                sources.extend(
-                    topology
-                        .tunnel_outfalls
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(e, &r)| (r == Some(i)).then_some(tunnel_grid[e])),
-                );
-                sources.extend(upstream[i].iter().map(|&j| emission[j].unwrap()));
-                emission[i] = Some(union(&mut grids, sources)?);
-                remaining -= 1;
-            }
-            if remaining == before {
-                return Err(Error::Input(
-                    "river cycles require an intervening reservoir".into(),
-                ));
-            }
-        }
-        let river_emission: Vec<_> = emission.into_iter().map(Option::unwrap).collect();
-        let river_grid = s
-            .rivers
-            .iter()
-            .enumerate()
-            .map(|(i, r)| reservoir_grid(&r.target).unwrap_or(river_emission[i]))
+        let river_grid = (topology.rivers.iter().zip(&river_emission))
+            .map(|(river, &emission)| river.target.map_or(emission, |r| node_grid[r]))
             .collect();
         Ok(Self {
             operating: TimeDiscretization::new(&case.grid, &case.grid)?,
@@ -597,15 +556,26 @@ impl HydraulicLayout {
             unit_grid,
             plant_grid,
             tunnel_grid,
-            outlet_grid,
+            withdrawal_grid,
             river_grid,
             river_emission,
             river_base: base,
         })
     }
 
-    pub fn schedule_time(&self, topology: &crate::model::Topology) -> ScheduleTime {
+    /// The steps at which all quantities change, for observations in common.
+    pub fn common_mesh(&self) -> Result<TimeDiscretization, Error> {
+        let grid = union(self.grids.iter().map(|m| &m.grid[..]));
+        TimeDiscretization::new(&self.operating.grid, &grid)
+    }
+
+    pub fn schedule_time(
+        &self,
+        topology: &crate::model::Topology,
+        transport_substeps: usize,
+    ) -> ScheduleTime {
         ScheduleTime {
+            transport_substeps,
             partitions: self.grids.iter().map(|m| m.grid.clone()).collect(),
             base: self.river_base,
             components: self.component_grid.clone(),
@@ -619,26 +589,16 @@ impl HydraulicLayout {
             plants: self.plant_grid.clone(),
             tunnels: self.tunnel_grid.clone(),
             river_withdrawal: self
-                .outlet_grid
+                .withdrawal_grid
                 .iter()
                 .map(|g| g.unwrap_or(self.river_base))
                 .collect(),
             river_arrival: self.river_grid.clone(),
         }
     }
-    pub fn component_mesh(&self, c: usize) -> &TimeDiscretization {
-        &self.grids[self
-            .component_grid
-            .get(c)
-            .copied()
-            .unwrap_or(self.river_base)]
-    }
-    pub fn component(&self, node: usize) -> usize {
-        self.components
-            .node
-            .get(node)
-            .copied()
-            .unwrap_or(self.components.count)
+    pub fn group_mesh(&self, group: usize) -> &TimeDiscretization {
+        let grid = self.component_grid.get(group);
+        &self.grids[*grid.unwrap_or(&self.river_base)]
     }
 
     pub fn node(&self, node: usize) -> &TimeDiscretization {
@@ -653,14 +613,14 @@ impl HydraulicLayout {
     pub fn tunnel(&self, tunnel: usize) -> &TimeDiscretization {
         &self.grids[self.tunnel_grid[tunnel]]
     }
-    pub fn outlet(&self, reach: usize) -> Option<&TimeDiscretization> {
-        self.outlet_grid[reach].map(|g| &self.grids[g])
+    pub fn withdrawal(&self, river: usize) -> Option<&TimeDiscretization> {
+        self.withdrawal_grid[river].map(|g| &self.grids[g])
     }
-    pub fn river_emission(&self, reach: usize) -> &TimeDiscretization {
-        &self.grids[self.river_emission[reach]]
+    pub fn river_emission(&self, river: usize) -> &TimeDiscretization {
+        &self.grids[self.river_emission[river]]
     }
-    pub fn river_arrival(&self, reach: usize) -> &TimeDiscretization {
-        &self.grids[self.river_grid[reach]]
+    pub fn river_arrival(&self, river: usize) -> &TimeDiscretization {
+        &self.grids[self.river_grid[river]]
     }
     pub fn river_base(&self) -> &TimeDiscretization {
         &self.grids[self.river_base]

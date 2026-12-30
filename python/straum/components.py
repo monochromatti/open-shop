@@ -225,7 +225,11 @@ class _Switched(Named):
 
 
 class River(_Switched):
-    """A river reach, in which water takes time to travel."""
+    """A river reach, in which water takes time to travel downstream.
+
+    The level at its lower end does not affect the flow. A channel that can flow
+    both ways is a `Tunnel` instead.
+    """
 
     _delay: Delay = "0h"
     _share: float = 1.0
@@ -304,7 +308,11 @@ class River(_Switched):
 
 
 class Tunnel(Named):
-    """A tunnel, channel, gate, weir or spillway between two water levels."""
+    """A tunnel, channel, gate, weir or spillway between two water levels.
+
+    The levels drive the flow, in either direction. Only a tunnel that leads into
+    a river flows one way.
+    """
 
     _passage: Passage = ()
     _gate: Gate | None = None

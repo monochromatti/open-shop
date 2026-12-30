@@ -2,12 +2,16 @@
 
 use super::{Output, ReserveCapacity, ReserveData, ReserveSchedule, response_allowance};
 use crate::numerics::accuracy::{EQUATION, ROUNDING};
-use crate::{Error, PreparedProblem, operation::limits::Part};
+use crate::{
+    Error, PreparedProblem,
+    model::PreparedPlant,
+    operation::limits::{Directed, Direction, Machine},
+};
 use nalgebra::{DMatrix, DVector};
 use num_dual::{Dual64, DualNum};
 
 struct MarketAssessment {
-    shortfall: [Vec<Vec<f64>>; 2],
+    shortfall: Directed<Vec<Vec<f64>>>,
     revenue: f64,
     cost: f64,
     violation: f64,
@@ -55,20 +59,25 @@ impl ReserveData {
         case: &crate::ScheduleCase,
         capacity: &ReserveCapacity,
     ) -> Result<MarketAssessment, Error> {
+        let none = vec![vec![0.; case.intervals()]; self.groups.len()];
         let mut reported = MarketAssessment {
-            shortfall: std::array::from_fn(|_| vec![vec![0.; case.intervals()]; self.groups.len()]),
+            shortfall: Directed {
+                up: none.clone(),
+                down: none,
+            },
             revenue: 0.,
             cost: 0.,
             violation: 0.,
         };
-        for (d, capacity) in [&capacity.up, &capacity.down].into_iter().enumerate() {
+        for direction in Direction::BOTH {
+            let capacity = capacity.directed()[direction];
             for (k, group) in self.groups.iter().enumerate() {
                 for (j, limits) in group.market.iter().enumerate() {
-                    let market = limits[d];
+                    let market = limits[direction];
                     let total: f64 = capacity[k].iter().map(|row| row[j]).sum();
                     let dt = case.grid[j + 1] - case.grid[j];
                     let shortfall = (market.requirement - total).max(0.);
-                    reported.shortfall[d][k][j] = shortfall;
+                    reported.shortfall[direction][k][j] = shortfall;
                     reported.violation = reported
                         .violation
                         .max((total - market.maximum) / market.maximum.max(1.));
@@ -113,7 +122,7 @@ impl ReserveData {
     ) -> Result<ReserveCheck, Error> {
         let case = problem.case();
         let nt = case.intervals();
-        let mut shortfall = vec![vec![[0.; 2]; nt]; case.system.units.len()];
+        let mut shortfall = vec![vec![Directed::default(); nt]; case.system.units.len()];
         let none = ReserveCheck {
             schedule: None,
             violation: 0.,
@@ -141,10 +150,14 @@ impl ReserveData {
                     .collect()
             })
             .collect();
-        let mut activated = [flow.clone(), flow.clone()];
+        let mut activated = Directed {
+            up: flow.clone(),
+            down: flow.clone(),
+        };
         let controls = schedule.controls()?;
         let s = &case.system;
-        for (d, allocation) in [&capacity.up, &capacity.down].into_iter().enumerate() {
+        for direction in Direction::BOTH {
+            let allocation = capacity.directed()[direction];
             let mut power = vec![vec![0.; nt]; s.units.len()];
             let mut qualified_energy = vec![vec![0.; nt]; s.units.len()];
             for (k, group) in self.groups.iter().enumerate() {
@@ -166,20 +179,20 @@ impl ReserveData {
                 }
             }
             for (g, unit) in s.units.iter().enumerate() {
-                if let Some(qualification) = [unit.reserve.up_energy, unit.reserve.down_energy][d] {
+                if let Some(qualification) = unit.reserve.energy()[direction] {
                     for &used in &qualified_energy[g] {
                         error = error.max((used - qualification) / qualification.max(1.));
                     }
                 }
             }
-            for (p, members) in problem.data.topology.plant_units.iter().enumerate() {
+            for (p, plant) in problem.data.topology.plants.iter().enumerate() {
+                let members = &plant.units;
                 let Some(hours) = self.response_hours[p] else {
                     continue;
                 };
                 let mesh = layout.plant(p);
-                let (source, target) = problem.data.topology.unit_nodes[members[0]];
-                let outlet = problem.data.topology.outlets[p].as_deref();
-                let sign = if d == 0 { 1. } else { -1. };
+                let [source, target] = plant.ends;
+                let sign = direction.sign();
                 for (t, &j) in mesh.interval.iter().enumerate() {
                     let mut units = Vec::new();
                     let mut requested_power = Vec::new();
@@ -196,20 +209,20 @@ impl ReserveData {
                         let limits = &problem.data.operating.units[g][j];
                         let q = flow[g][t];
                         let r = power[g][j];
-                        let p = schedule.unit_power[g][t] + sign * (r + limits.reserve_margin[d]);
+                        let p = schedule.unit_power[g][t]
+                            + sign * (r + limits.reserve_margin[direction]);
                         let response = response_allowance(
                             &problem.data.operating,
-                            Part::Unit(g),
+                            Machine::Unit(g),
                             Output::Flow,
                             time,
                             hours,
-                            d,
+                            direction,
                         )
                         .unwrap_or(f64::INFINITY);
-                        let (lo, hi) = if d == 0 {
-                            (q, q + response)
-                        } else {
-                            (q - response, q)
+                        let (lo, hi) = match direction {
+                            Direction::Up => (q, q + response),
+                            Direction::Down => (q - response, q),
                         };
                         let lo = lo.max(limits.flow.min);
                         let hi = hi.min(limits.flow.max);
@@ -217,17 +230,17 @@ impl ReserveData {
                         bounds.push(crate::Bounds::new(lo.min(hi), hi));
                         if let Some(max) = response_allowance(
                             &problem.data.operating,
-                            Part::Unit(g),
+                            Machine::Unit(g),
                             Output::Power,
                             time,
                             hours,
-                            d,
+                            direction,
                         ) {
                             error = error.max((r - max) / unit.power.max.max(1.));
                         }
                         let excess = (limits.power.min - p).max(p - limits.power.max);
                         error = error.max(excess / unit.power.max.max(1.));
-                        shortfall[g][j][d] = excess.max(shortfall[g][j][d]);
+                        shortfall[g][j][direction] = excess.max(shortfall[g][j][direction]);
                         units.push(g);
                         nominal.push(q);
                         requested_power.push(p);
@@ -254,11 +267,11 @@ impl ReserveData {
                     );
                     if let Some(max) = response_allowance(
                         &problem.data.operating,
-                        Part::Plant(p),
+                        Machine::Plant(p),
                         Output::Power,
                         time,
                         hours,
-                        d,
+                        direction,
                     ) {
                         error = error.max((delta_power - max) / power_scale);
                     }
@@ -268,7 +281,7 @@ impl ReserveData {
                     let point = StationResponse {
                         units: units.iter().map(|&g| &s.units[g]).collect(),
                         upstream,
-                        outlet,
+                        plant,
                         receiving,
                         requested_power,
                     };
@@ -277,7 +290,7 @@ impl ReserveData {
                         // Smaller misses are errors of the equation solver.
                         if miss.is_finite() && miss.abs() > EQUATION {
                             let miss = miss.abs() * s.units[g].power.max.max(1.);
-                            shortfall[g][j][d] = miss.max(shortfall[g][j][d]);
+                            shortfall[g][j][direction] = miss.max(shortfall[g][j][direction]);
                         }
                     }
                     error = error.max(point.violation(&flows));
@@ -287,29 +300,27 @@ impl ReserveData {
                         .max((limits.flow.min - total).max(total - limits.flow.max) / flow_scale);
                     if let Some(max) = response_allowance(
                         &problem.data.operating,
-                        Part::Plant(p),
+                        Machine::Plant(p),
                         Output::Flow,
                         time,
                         hours,
-                        d,
+                        direction,
                     ) {
                         error = error.max((delta - max) / flow_scale);
                     }
                     for (&g, flow) in units.iter().zip(flows) {
-                        activated[d][g][t] = flow;
+                        activated[direction][g][t] = flow;
                     }
                 }
             }
         }
-        let [up_flow, down_flow] = activated;
-        let [up_shortfall, down_shortfall] = market.shortfall;
         Ok(ReserveCheck {
             schedule: Some(ReserveSchedule {
                 capacity: capacity.into_owned(),
-                up_flow,
-                down_flow,
-                up_shortfall,
-                down_shortfall,
+                up_flow: activated.up,
+                down_flow: activated.down,
+                up_shortfall: market.shortfall.up,
+                down_shortfall: market.shortfall.down,
                 revenue: market.revenue,
                 shortfall_cost: market.cost,
             }),
@@ -323,16 +334,16 @@ pub(crate) struct ReserveCheck {
     pub schedule: Option<ReserveSchedule>,
     /// Largest relative excess of any limit.
     pub violation: f64,
-    /// Power that activation lacks, MW, by unit, operating interval and
-    /// direction, up and down.
-    pub shortfall: Vec<Vec<[f64; 2]>>,
+    /// Power that activation lacks, MW, by unit and operating
+    /// interval.
+    pub shortfall: Vec<Vec<Directed<f64>>>,
 }
 
 struct StationResponse<'a> {
     units: Vec<&'a crate::Unit>,
     /// Scheduled source level, m; activation does not move it.
     upstream: f64,
-    outlet: Option<&'a crate::hydraulics::passage::PreparedPassage>,
+    plant: &'a PreparedPlant,
     /// Scheduled receiving level, m; activation does not move it.
     receiving: f64,
     requested_power: Vec<f64>,
@@ -344,15 +355,11 @@ impl StationResponse<'_> {
         q: &'a [D],
     ) -> impl Iterator<Item = D> + 'a {
         let total = q.iter().copied().fold(D::from(0.), |sum, q| sum + q);
-        let receiving = D::from(self.receiving);
-        let outlet = self
-            .outlet
-            .map_or(receiving, |passage| passage.outlet_level(total, receiving));
-        let upstream = D::from(self.upstream);
+        let heads = [self.upstream, self.receiving].map(D::from);
         self.units
             .iter()
             .zip(q.iter().copied())
-            .map(move |(unit, q)| upstream - outlet - q * q * unit.loss_factor)
+            .map(move |(unit, q)| self.plant.net_head(unit, q, total, heads))
     }
 
     fn residual<D: DualNum<Primitive = f64> + Copy>(&self, q: &[D]) -> Vec<D> {

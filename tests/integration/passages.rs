@@ -525,8 +525,7 @@ fn refine(c: &ScheduleCase, opening: f64, flow: f64) -> Schedule {
         .unwrap()
         .refine(&controls, &SolveOptions::default())
         .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
-    assert!(s.time_error.as_ref().unwrap().converged());
+    assert!(s.is_verified(), "{:?} {:?}", s.validation, s.replay);
     // The flows obey the law, computed apart from the schedule.
     let passage = &c.system.tunnels[0].passage;
     if c.system.junctions().is_empty() {
@@ -676,12 +675,10 @@ fn dispatch_supplies_a_station_at_a_junction() {
 }
 
 /// Solve the case and bound the result on its own steps.
-fn solve(c: &ScheduleCase) -> (Schedule, ObjectiveBound) {
+fn solve(c: &ScheduleCase) -> (VerifiedSchedule, ObjectiveBound) {
     let options = SolveOptions::default();
     let mut problem = SchedulingProblem::new(c).unwrap();
     let s = problem.solve(&options).unwrap().schedule.unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
-    assert!(s.time_error.as_ref().unwrap().converged());
     let bound = problem.objective_bound(&s, BoundScope::Case, 5.).unwrap();
     assert!(bound.upper_bound >= s.objective, "{bound:?}");
     (s, bound)
