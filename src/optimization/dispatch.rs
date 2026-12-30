@@ -44,8 +44,7 @@ use super::{
     start::{DiscreteControls, StartingPoint},
 };
 use crate::model::{Node, PreparedTunnel};
-use crate::operation::limit_equations::LimitVariables;
-use crate::operation::limit_equations::OperatingExpressions;
+use crate::operation::limit_equations::{LimitVariables, OperatingExpressions};
 use crate::operation::limits::State;
 use crate::operation::points::{HeldDispatch, OperatingPoints};
 use crate::{
@@ -149,7 +148,7 @@ pub(crate) fn build_dispatch(
     };
     let zero = f.zero;
 
-    let mut columns = f.primary_columns()?;
+    let mut columns = f.columns()?;
     let (transfer, reference_columns) = f.transfers(&mut columns)?;
     let river_transition_cost = f.river_states(&columns);
     f.release_capacity(&columns)?;
@@ -407,20 +406,20 @@ impl<'a, 'm> Formulation<'a, 'm> {
 
     /// Routing columns `x` in m³/s: unit flows, tunnel flows and commanded
     /// withdrawals.
-    fn primary_columns(&self) -> Result<Vec<Expr<'m>>, Error> {
+    fn columns(&self) -> Result<Vec<Expr<'m>>, Error> {
         let (m, problem, scale) = (self.m, self.problem, &self.scale);
         let operating = &problem.data.operating;
-        for (e, row) in self.x.withdrawal.iter().enumerate() {
+        for (r, row) in self.x.withdrawal.iter().enumerate() {
             self.deadline.check()?;
-            let Some(mesh) = problem.layout.withdrawal(e) else {
+            let Some(mesh) = problem.layout.withdrawal(r) else {
                 continue;
             };
             for (t, &withdrawal) in row.iter().enumerate() {
-                let greatest = operating.greatest_withdrawal(e, mesh.interval[t]) / scale.river[e];
+                let greatest = operating.greatest_withdrawal(r, mesh.interval[t]) / scale.river[r];
                 m.set_bounds(withdrawal, 0., greatest)?;
                 let guess = self
                     .start
-                    .map_or(0., |p| p.river_withdrawal[e][t] / scale.river[e]);
+                    .map_or(0., |p| p.river_withdrawal[r][t] / scale.river[r]);
                 m.set_initial(withdrawal, guess.clamp(0., greatest))?;
             }
         }
@@ -429,7 +428,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             rows.map(|(row, &scale)| row.iter().map(|&q| (q * scale).into()).collect())
                 .collect()
         };
-        Ok(problem.routing.columns.values(
+        Ok(problem.routing.discharges.values(
             &flows(&self.x.flow, &scale.unit),
             &flows(&self.x.tunnel, &scale.tunnel),
             &flows(&self.x.withdrawal, &scale.river),
@@ -445,8 +444,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let (m, zero, flow_scale) = (self.m, self.zero, self.scale.flow);
         let routing = &self.problem.routing;
         variable!(m,rf[k in 0..routing.transfers.len()]);
-        let mut reference = self.start.map_or(vec![0.; routing.columns.len], |p| {
-            (routing.columns).values(&p.flow, &p.tunnel_flow, &p.river_withdrawal)
+        let mut reference = self.start.map_or(vec![0.; routing.discharges.len], |p| {
+            (routing.discharges).values(&p.flow, &p.tunnel_flow, &p.river_withdrawal)
         });
         for (k, equation) in routing.transfers.iter().enumerate() {
             self.deadline.check()?;
@@ -513,19 +512,15 @@ impl<'a, 'm> Formulation<'a, 'm> {
     /// Every routed release within the river capacity of its interval.
     fn release_capacity(&self, columns: &[Expr<'m>]) -> Result<(), Error> {
         let (m, flow_scale) = (self.m, self.scale.flow);
-        let (case, operating) = (self.problem.case(), &self.problem.data.operating);
+        let operating = &self.problem.data.operating;
         for (i, series) in self.problem.routing.releases.iter().enumerate() {
             self.deadline.check()?;
             for (k, rate) in series.rates.iter().enumerate() {
-                let period = case
-                    .grid
-                    .partition_point(|time| *time <= series.grid[k])
-                    .saturating_sub(1)
-                    .min(self.nc - 1);
+                let j = self.problem.layout.operating.cell_at(series.grid[k]);
                 let release = nlp::linear_expression(rate, columns, self.zero);
                 constraint!(
                     m,
-                    release / flow_scale <= operating.river_capacity[i][period] / flow_scale
+                    release / flow_scale <= operating.river_capacity[i][j] / flow_scale
                 );
             }
         }
@@ -558,10 +553,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 )));
             }
             for (t, &volume) in v[r].iter().enumerate() {
-                let bounds = match mesh.vertices.binary_search(&t) {
-                    Ok(j) => limits.storage[j],
-                    Err(_) => limits.interval_storage[mesh.interval[t]],
-                };
+                let bounds = limits.storage_at(mesh, t);
                 m.set_bounds(
                     volume,
                     (bounds.min - base) / range,
@@ -1183,6 +1175,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     weight: sign,
                 });
             } else {
+                // The level of a boundary, which has one value.
                 equation.linear.constant += sign * self.problem.node_head_bounds(node, j).min;
             }
         }
@@ -1194,7 +1187,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let (m, problem) = (self.m, self.problem);
         let operating = &problem.data.operating;
         let on = &self.controls.unit_on;
-        for limit in &operating.heads {
+        for limit in &operating.head_differences {
             for (j, &bounds) in limit.bounds.iter().enumerate() {
                 let applies = match limit.when {
                     None => true,

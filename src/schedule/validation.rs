@@ -102,12 +102,8 @@ impl Checks<'_> {
         let (case, schedule) = (self.case, self.schedule);
         for (r, series) in self.problem.routing.releases.iter().enumerate() {
             for (rate, time) in series.rates.iter().zip(&series.grid) {
-                let period = case
-                    .grid
-                    .partition_point(|t| t <= time)
-                    .saturating_sub(1)
-                    .min(case.intervals() - 1);
-                let capacity = Bounds::new(0., self.operating.river_capacity[r][period]);
+                let j = self.problem.layout.operating.cell_at(*time);
+                let capacity = Bounds::new(0., self.operating.river_capacity[r][j]);
                 let scale = case.system.rivers[r].capacity.max(1.);
                 self.errors
                     .limit(capacity.excess(rate.value(&self.columns), scale));
@@ -125,8 +121,8 @@ impl Checks<'_> {
 
     /// A commanded withdrawal is nonnegative and held over its operating interval.
     fn withdrawals(&mut self) {
-        for (e, withdrawal) in self.schedule.river_withdrawal.iter().enumerate() {
-            let Some(mesh) = self.problem.layout.withdrawal(e) else {
+        for (r, withdrawal) in self.schedule.river_withdrawal.iter().enumerate() {
+            let Some(mesh) = self.problem.layout.withdrawal(r) else {
                 continue;
             };
             for (t, &interval) in mesh.interval.iter().enumerate() {
@@ -161,10 +157,7 @@ impl Checks<'_> {
             self.errors
                 .limit((storage[0] - reservoir.initial_storage).abs() / scale);
             for (t, &volume) in storage.iter().enumerate() {
-                let bounds = match mesh.vertices.binary_search(&t) {
-                    Ok(j) => data.storage[j],
-                    Err(_) => data.interval_storage[mesh.interval[t]],
-                };
+                let bounds = data.storage_at(mesh, t);
                 self.errors.limit(bounds.excess(volume, scale));
             }
             for (t, &j) in mesh.interval.iter().enumerate() {
@@ -322,7 +315,7 @@ impl Checks<'_> {
     /// starts.
     fn head_differences(&mut self) {
         let on = &self.values.controls.commitment;
-        for limit in &self.operating.heads {
+        for limit in &self.operating.head_differences {
             for (j, bounds) in limit.bounds.iter().enumerate() {
                 let mean = |node: usize| self.values.head[node][j];
                 let initial = |node: usize| match self.case.system.reservoirs.get(node) {

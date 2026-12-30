@@ -120,9 +120,9 @@ pub(crate) fn evaluate(
     let rows = |ranges: &[std::ops::Range<usize>]| -> Vec<Vec<f64>> {
         ranges.iter().map(|r| columns[r.clone()].to_vec()).collect()
     };
-    let unit_flow = rows(&routing.columns.units);
-    let tunnel_flow = rows(&routing.columns.tunnels);
-    let mut river_withdrawal = rows(&routing.columns.withdrawals);
+    let unit_flow = rows(&routing.discharges.units);
+    let tunnel_flow = rows(&routing.discharges.tunnels);
+    let mut river_withdrawal = rows(&routing.discharges.withdrawals);
     for (r, row) in river_withdrawal.iter_mut().enumerate() {
         if layout.withdrawal(r).is_none() {
             *row = vec![0.; layout.river_base().dt.len()];

@@ -62,7 +62,7 @@
 //! side. The level needed is `H + ℓ`, which solves `x = H + ℓ(Q, x)` where the
 //! table refers to the supplying side.
 //!
-//! **Free outfall.** Where water falls freely from the last element, the
+//! **Free fall.** Where water falls freely from the last element, the
 //! discharge depends on the source level and the opening only. It solves
 //! `N(floor, Q, b) = H_source`; one element alone passes `Q = √Φ(H_source)`.
 
@@ -83,7 +83,7 @@ const CRITICAL_CONTRACTION: f64 = 2. / 3.;
 /// Below this depth, m, a wet element keeps the conductance it has here. The
 /// inverse of `Φ` would otherwise be infinitely steep at the floor.
 const FILM: f64 = 0.01;
-/// Opening below which a free outfall passes in proportion to the opening, so
+/// Opening below which a free fall passes in proportion to the opening, so
 /// that a shut gate has a slope to open with.
 const LEAST_OPENING: f64 = 1e-4;
 /// Flow below which a loss is taken as linear where the law itself is flat, as
@@ -754,14 +754,14 @@ impl Passage {
         if self.rated_levels().is_some_and(|rated| source < rated.min) {
             return Ok(0.);
         }
-        Ok(PreparedPassage::outfall(self).free_discharge(source, opening))
+        Ok(PreparedPassage::falling(self).free_discharge(source, opening))
     }
     /// Check the passage of a tunnel. `falls` tells whether water falls freely
     /// from its last element.
     pub(crate) fn validate(&self, falls: bool) -> Result<(), &'static str> {
         self.validate_elements()?;
         if falls {
-            self.validate_outfall()?;
+            self.validate_free_fall()?;
         }
         self.validate_ratings(falls)?;
         if self.elements.iter().all(Element::sometimes_free) {
@@ -827,7 +827,7 @@ impl Passage {
         self.elements.iter().any(Element::movable)
     }
     /// Check that water can fall freely from the last element.
-    fn validate_outfall(&self) -> Result<(), &'static str> {
+    fn validate_free_fall(&self) -> Result<(), &'static str> {
         let falls = |e: &Element| match e {
             Element::Sill { .. } => true,
             e => e.potential(1., 0.).is_some_and(|e| e.floor.is_some()),
@@ -1207,7 +1207,7 @@ impl PreparedPassage {
     }
     /// For water that falls freely from the last element. Its discharge has
     /// finite slopes without a film.
-    pub fn outfall(passage: &Passage) -> Self {
+    pub fn falling(passage: &Passage) -> Self {
         Self {
             falls: true,
             ..Self::with_film(passage, 0.)
@@ -1309,9 +1309,6 @@ impl PreparedPassage {
             rating,
             falls: false,
         }
-    }
-    pub fn falls(&self) -> bool {
-        self.falls
     }
     /// Whether water passes at an opening. Over a shut gate it does only where
     /// it falls freely and a law of the gate says so.
@@ -1506,16 +1503,16 @@ impl PreparedPassage {
         let loss = sign * (sign * loss).max(self.least_slope());
         [level, loss, opening.min(-(loss * q).abs() / b)]
     }
-    /// `step_slopes` for the discharge of a free outfall, at the level and the
+    /// `step_slopes` for the discharge of a free fall, at the level and the
     /// opening `b`. A rating of an opening is linear, so its slope is exact.
-    pub fn outfall_step_slopes(&self, gradient: [f64; 3], [level, b, _]: [f64; 3]) -> [f64; 3] {
+    pub fn falling_step_slopes(&self, gradient: [f64; 3], [level, b, _]: [f64; 3]) -> [f64; 3] {
         if self.rating.is_some() || self.gate.is_none() || b <= 0. {
             return gradient;
         }
         let share = self.free_discharge(level, b) / b;
         [gradient[0], gradient[1].max(share), 0.]
     }
-    /// The highest level at which the last element of a free outfall lets no
+    /// The highest level at which the last element of a free fall lets no
     /// water in, just below its floor. A rating can jump at the floor.
     pub fn outlet_floor(&self) -> f64 {
         let floor = |e: Potential| e.floor;
@@ -1529,7 +1526,7 @@ impl PreparedPassage {
                 .and_then(|g| g.potential(1., 0.).and_then(floor)),
             _ => None,
         }
-        .expect("a validated outfall has a floor")
+        .expect("a validated free fall has a floor")
         .next_down()
     }
     /// Range of the flow that falls freely from a range of the source level, over
@@ -1675,7 +1672,7 @@ impl<K: Number> PassageLaw<'_, K> {
     }
     /// The level needed at the source for water to fall freely from the last
     /// element.
-    fn needed_outfall<D: Number + From<K>>(&self, flow: D) -> D {
+    fn needed_free_fall<D: Number + From<K>>(&self, flow: D) -> D {
         let elements = &self.passage.elements;
         let floor = match (elements.last(), &self.gate) {
             (Some(Stage::Sill(level)), _) => Some(*level),
@@ -1684,7 +1681,11 @@ impl<K: Number> PassageLaw<'_, K> {
             _ => None,
         };
         // Just below the floor, where also a rating with a jump has `Φ = 0`.
-        let floor = D::from(floor.expect("a validated outfall has a floor").next_down());
+        let floor = D::from(
+            floor
+                .expect("a validated free fall has a floor")
+                .next_down(),
+        );
         let order = (0..elements.len()).rev();
         order.fold(floor, |level, i| self.raised(level, flow, i))
     }
@@ -1694,7 +1695,7 @@ impl<K: Number> PassageLaw<'_, K> {
         if q == 0. {
             return D::from(0.);
         }
-        let step = |q: D| q - (self.needed_outfall(q) - source) / slope;
+        let step = |q: D| q - (self.needed_free_fall(q) - source) / slope;
         step(step(D::from(q)))
     }
     fn residual<D: Number + From<K>>(&self, source: D, target: D, flow: D) -> D {
@@ -1739,13 +1740,13 @@ impl PassageLaw<'_> {
         });
         stages.sum()
     }
-    /// Discharge `Q` into a free outfall and `dN/dQ` there.
+    /// Discharge `Q` of a free fall and `dN/dQ` there.
     fn free_flow(&self, source: f64) -> (f64, f64) {
         if source <= self.sill {
             return (0., 0.);
         }
         // `N` increases with `Q`, from the sill.
-        let excess = |q: Dual64| self.needed_outfall(q) - source;
+        let excess = |q: Dual64| self.needed_free_fall(q) - source;
         let (mut low, mut high) = (0., self.passage.full.sqrt());
         while excess(high.into()).re < 0. {
             low = high;
@@ -1930,7 +1931,7 @@ impl PreparedProblem<'_> {
         head: impl Fn(usize) -> Bounds,
         capacity: Bounds,
     ) -> Bounds {
-        if !gate.open {
+        if !gate.conducts {
             return Bounds::new(0., 0.);
         }
         let flow = match &self.data.topology.tunnels[e] {
@@ -1957,7 +1958,7 @@ mod tests {
     #[test]
     fn line_above_outlet_encloses_a_level_dependent_outlet() {
         let section = Section::rectangle(3., 2.).unwrap();
-        let passage = PreparedPassage::outfall(&Passage::new(vec![
+        let passage = PreparedPassage::falling(&Passage::new(vec![
             Element::reach(100., section.clone(), 40., 45.),
             Element::gate(100.2, section),
         ]));

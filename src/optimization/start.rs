@@ -51,7 +51,7 @@ impl StartingPoint {
                 .map(row)
                 .collect::<Result<_, Error>>()
         };
-        let outlet = |e| mesh(self.time.river_withdrawal(e));
+        let withdrawal_mesh = |r| mesh(self.time.river_withdrawal(r));
         let operating = &p.data.operating;
         Ok(crate::Controls {
             reserve_capacity: self.reserve_capacity.clone(),
@@ -69,8 +69,8 @@ impl StartingPoint {
                     Bounds::new(0., 0.)
                 }
             })?,
-            river_withdrawal: means(&self.river_withdrawal, &outlet, &|e, t| {
-                Bounds::new(0., operating.greatest_withdrawal(e, t))
+            river_withdrawal: means(&self.river_withdrawal, &withdrawal_mesh, &|r, t| {
+                Bounds::new(0., operating.greatest_withdrawal(r, t))
             })?,
             tunnel_opening: p
                 .data

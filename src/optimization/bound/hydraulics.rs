@@ -17,7 +17,7 @@
 
 use crate::hydraulics::passage::{LossLaw, OutletStage, PreparedPassage};
 use crate::hydraulics::physics::WATER_WEIGHT;
-use crate::model::{Fall, PreparedTunnel};
+use crate::model::{Fall, Node, PreparedTunnel};
 use crate::numerics::{LinearForm, accuracy::LINEAR};
 use crate::river::{TransferEquation, transport::ReleaseFraction};
 use crate::{
@@ -735,7 +735,7 @@ impl<'m> Network<'_, 'm> {
             let open = gates
                 .iter()
                 .zip(&positions[j])
-                .filter(|(gate, _)| gate.open);
+                .filter(|(gate, _)| gate.conducts);
             if let Some(rating) = passage.rating() {
                 let discharge = open.fold(self.zero, |sum, (gate, &(w, b))| {
                     let table = |c: usize| curves::table(h, domain, &rating.curves()[c], self.zero);
@@ -747,7 +747,7 @@ impl<'m> Network<'_, 'm> {
             let mut limit = |opening: f64, i: usize| {
                 let tables = tables
                     .entry(opening.to_bits())
-                    .or_insert_with(|| curves::outfall_tables(passage, opening, widest));
+                    .or_insert_with(|| curves::free_fall_tables(passage, opening, widest));
                 curves::table(h, domain, &tables[i], self.zero) / scale
             };
             let (mut below, mut above) = (self.zero, self.zero);
@@ -822,16 +822,14 @@ impl<'m> Network<'_, 'm> {
             }
         }
         let operating_head = mesh.means(head, self.zero)?;
-        let level_at = |node: usize, j: usize| {
-            if node < s.reservoirs.len() {
-                levels[node][j]
-            } else {
-                self.zero + problem.node_head_bounds(node, j).min
-            }
+        let level_at = |node: usize, j: usize| match problem.data.topology.nodes.node(node) {
+            Node::Reservoir(r) => levels[r][j],
+            Node::Boundary(b) => self.zero + problem.data.operating.boundaries[b][j],
+            Node::Junction(_) => unreachable!("a head difference is between water surfaces"),
         };
         // While its condition does not hold, a limit relaxes to the least or
         // greatest difference that the storage ranges permit.
-        for limit in &problem.data.operating.heads {
+        for limit in &problem.data.operating.head_differences {
             for (j, bounds) in limit.bounds.iter().enumerate() {
                 let state = limit.when.map(|state| match state {
                     State::Running(Machine::Unit(g)) => self.unit_on[g][j],
@@ -912,7 +910,7 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
     ) -> Result<(), Error> {
-        let column = problem.routing.columns.len;
+        let column = problem.routing.discharges.len;
         let transfers = &problem.routing.transfers;
         let flow_scale = problem
             .case()

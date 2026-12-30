@@ -45,6 +45,12 @@ impl Default for TimeAccuracy {
     }
 }
 impl TimeAccuracy {
+    /// Largest difference in the storage of a reservoir, m³.
+    pub(crate) fn storage_limit(&self, reservoir: &crate::Reservoir) -> f64 {
+        let range = reservoir.storage.max - reservoir.storage.min;
+        self.absolute_storage
+            .min(1e-3 + self.relative_storage * range)
+    }
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if [
             self.absolute_storage,
@@ -127,12 +133,9 @@ impl TimeIntegrationError {
                         f64::INFINITY
                     });
             }
-            let storage_limit = accuracy.absolute_storage.min(
-                1e-3 + accuracy.relative_storage * (reservoir.storage.max - reservoir.storage.min),
-            );
             error.normalized_max = error
                 .normalized_max
-                .max(error.storage_difference[r] / storage_limit)
+                .max(error.storage_difference[r] / accuracy.storage_limit(reservoir))
                 .max(error.level_difference[r] / accuracy.level);
         }
         for r in 0..s.rivers.len() {
@@ -197,6 +200,22 @@ impl TimeIntegrationError {
 
     pub fn converged(&self) -> bool {
         self.normalized_max.is_finite() && self.normalized_max <= 1.
+    }
+}
+
+/// A schedule replayed on finer time steps with the same controls.
+pub(crate) struct Replayed {
+    pub finer: Schedule,
+    pub time_error: TimeIntegrationError,
+    pub refinement: TimeRefinement,
+}
+impl Replayed {
+    /// The outcome that a schedule records.
+    pub fn replay(&self) -> Replay {
+        Replay {
+            validation: self.finer.validation.clone(),
+            time_error: self.time_error.clone(),
+        }
     }
 }
 
@@ -422,13 +441,14 @@ impl PreparedProblem<'_> {
     pub(crate) fn next_steps(
         &self,
         coarse: &Schedule,
-        replay: Option<(&Schedule, &TimeRefinement)>,
+        replayed: Option<&Replayed>,
         accuracy: &TimeAccuracy,
         deadline: Deadline,
     ) -> Result<TimeSteps, Error> {
         let old = coarse.time.steps();
         let mut next = old.clone();
-        if let Some((fine, refinement)) = replay {
+        if let Some(replayed) = replayed {
+            let refinement = &replayed.refinement;
             let minimum_spacing = {
                 // Two rounded endpoint volumes enter ΔV/(3600·Δt).
                 // Allow for both roundoff terms and a replay bisection.
@@ -452,7 +472,7 @@ impl PreparedProblem<'_> {
             if refinement.hydraulic_defect > 1. || resolved {
                 let split = self.refined_components(
                     coarse,
-                    fine,
+                    &replayed.finer,
                     accuracy,
                     refinement.hydraulic_defect,
                     deadline,
@@ -537,19 +557,15 @@ impl PreparedProblem<'_> {
             }
             let current = problem.as_ref().unwrap_or(self);
             let steps = match current.replay_before(&schedule, accuracy, deadline) {
-                Ok((fine, time_error, refinement)) => {
-                    let replay = schedule.replay.insert(Replay {
-                        validation: fine.validation.clone(),
-                        time_error,
-                    });
+                Ok(replayed) => {
+                    let replay = schedule.replay.insert(replayed.replay());
                     let violated = !replay.validation.feasible;
                     if replay.time_error.converged()
                         || violated && matches!(mode, ReplayMode::UntilViolation)
                     {
                         return Ok(schedule);
                     }
-                    let finer = Some((&fine, &refinement));
-                    match current.next_steps(&schedule, finer, accuracy, deadline) {
+                    match current.next_steps(&schedule, Some(&replayed), accuracy, deadline) {
                         Ok(steps) => steps,
                         Err(error) if error.failed_attempt() && deadline.check().is_err() => {
                             return Ok(schedule);
@@ -614,8 +630,8 @@ impl PreparedProblem<'_> {
         schedule: &Schedule,
         accuracy: &TimeAccuracy,
     ) -> Result<(Schedule, TimeIntegrationError), Error> {
-        let (fine, error, _) = self.replay_before(schedule, accuracy, Deadline::default())?;
-        Ok((fine, error))
+        let replayed = self.replay_before(schedule, accuracy, Deadline::default())?;
+        Ok((replayed.finer, replayed.time_error))
     }
 
     // Preserve the separately measured transport defect and unresolved storage
@@ -625,7 +641,7 @@ impl PreparedProblem<'_> {
         schedule: &Schedule,
         accuracy: &TimeAccuracy,
         deadline: Deadline,
-    ) -> Result<(Schedule, TimeIntegrationError, TimeRefinement), Error> {
+    ) -> Result<Replayed, Error> {
         accuracy.validate()?;
         deadline.check()?;
         let s = &self.case().system;
@@ -716,7 +732,11 @@ impl PreparedProblem<'_> {
             refinement.ranges = Some(ranges);
         }
         deadline.check()?;
-        Ok((replay, error, refinement))
+        Ok(Replayed {
+            finer: replay,
+            time_error: error,
+            refinement,
+        })
     }
 }
 
@@ -844,7 +864,11 @@ mod tests {
             ..Default::default()
         };
         let schedule = problem.reconstruct(&controls).unwrap();
-        let (fine, error, refinement) = problem
+        let Replayed {
+            finer: fine,
+            time_error: error,
+            refinement,
+        } = problem
             .replay_before(&schedule, &TimeAccuracy::default(), Deadline::default())
             .unwrap();
         // The rising storage is integrated exactly on both time grids;

@@ -61,6 +61,9 @@ impl Nodes {
     pub fn len(self) -> usize {
         self.boundaries().end
     }
+    pub fn reservoirs(self) -> Range<usize> {
+        0..self.reservoirs
+    }
     pub fn junction(self, j: usize) -> usize {
         self.reservoirs + j
     }
@@ -79,7 +82,7 @@ impl Nodes {
     }
     /// Reservoirs and boundaries, which have a free water surface.
     pub fn surfaces(self) -> impl Iterator<Item = usize> + Clone {
-        (0..self.reservoirs).chain(self.boundaries())
+        self.reservoirs().chain(self.boundaries())
     }
     /// Every node in order, from which lists by node are built.
     pub fn iter(self) -> impl ExactSizeIterator<Item = Node> {
@@ -544,7 +547,7 @@ fn prepare_tunnel(
         return Ok(PreparedTunnel::Fall(Fall {
             source,
             river,
-            passage: Arc::new(PreparedPassage::outfall(passage)),
+            passage: Arc::new(PreparedPassage::falling(passage)),
         }));
     }
     let target = target.ok_or_else(|| invalid("unknown target"))?;

@@ -38,7 +38,7 @@ use crate::{
     Bounds, Error, PreparedProblem, Reservoir, StorageCurve, Unit,
     hydraulics::{
         HydraulicState, PressureSystems,
-        head_limits::{HeadEnvelope, HeadLimit},
+        head_limits::{HeadEnvelope, HeadSpanLimit},
         machine_head,
     },
     model::Node,
@@ -579,7 +579,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         head: &[Expr<'m>],
     ) -> Result<(), Error> {
         let (p, m) = (self.problem, self.m);
-        if !position.open {
+        if !position.conducts {
             return Ok(());
         }
         if let Some(link) = p.data.topology.tunnels[e].link()
@@ -665,15 +665,14 @@ impl<'a, 'm> PointEquations<'a, 'm> {
                 constraint!(m, unit_flow[g] * net_head / flow_scale >= 0.);
             }
 
-            let plant = topology.unit_plants[g];
-            let members = &topology.plants[plant].units;
-            let plant_flow = members.iter().fold(self.zero, |sum, &g| sum + unit_flow[g]);
-            let [a, b] = topology.plant_of(g).ends;
+            let plant = topology.plant_of(g);
+            let plant_flow = (plant.units.iter()).fold(self.zero, |sum, &g| sum + unit_flow[g]);
+            let [a, b] = plant.ends;
             let q = nlp::linear_form(m, unit_flow[g])?;
             let h = scaled(net_head, 1.);
             self.laws.push(Equation::machine_head(
                 u,
-                topology.plants[plant].outlet.as_ref(),
+                plant.outlet.as_ref(),
                 h.clone(),
                 [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?],
                 nlp::linear_form(m, plant_flow)?,
@@ -746,7 +745,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         let p = self.problem;
         for (g, u) in p.case().system.units.iter().enumerate() {
             let mesh = p.layout.plant(p.data.topology.unit_plants[g]);
-            let required = p.data.operating.machine_domains[g].head_span_required;
+            let required = p.data.operating.machine_domains[g].head_span;
             let (flow_scale, power_scale) = (u.flow.max.max(1.), u.power.max.max(1.));
             let observed: Vec<_> = (0..self.points.len())
                 .filter(|&k| self.points[k].has_unit(p, g))
@@ -766,12 +765,12 @@ impl<'a, 'm> PointEquations<'a, 'm> {
                 let flow = self.held.flow[g][self.points[k].rate_cell(mesh)];
                 let head = |k: usize| scaled(self.x.unit_head[[k, g]], 1.);
                 let components = [
-                    (HeadLimit::UpperPower, power_scale),
-                    (HeadLimit::LowerPower, power_scale),
-                    (HeadLimit::Efficiency, 1.),
-                    (HeadLimit::Flow, flow_scale),
+                    (required.power, HeadSpanLimit::UpperPower, power_scale),
+                    (required.power, HeadSpanLimit::LowerPower, power_scale),
+                    (required.efficiency, HeadSpanLimit::Efficiency, 1.),
+                    (required.flow, HeadSpanLimit::Flow, flow_scale),
                 ];
-                for (component, scale) in (0..4).filter(|&i| required[i]).map(|i| components[i]) {
+                for (_, component, scale) in components.into_iter().filter(|c| c.0) {
                     self.laws.push(Equation {
                         linear: Default::default(),
                         terms: vec![Term {

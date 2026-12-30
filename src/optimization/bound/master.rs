@@ -7,13 +7,12 @@ use super::{
     cuts::Cut,
     gates::{Gates, Position},
 };
-use crate::hydraulics::passage::PreparedPassage;
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::model::PreparedTunnel;
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Bounds, Controls, Error, Plant, PreparedProblem, Schedule, Tunnel, Unit,
-    hydraulics::passage::LossLaw,
+    hydraulics::passage::{LossLaw, PreparedPassage},
     operation::limits::Place,
     optimization::{
         master::Master,
@@ -102,12 +101,12 @@ impl<'m> Master<'m> {
             let tunnel = &problem.data.topology.tunnels[e];
             for (j, cell) in problem.mesh.cells.iter().enumerate() {
                 for branch in &steps[cell.start] {
-                    let ends = match tunnel {
+                    let law = match tunnel {
                         PreparedTunnel::Fall(fall) => {
                             let lake = problem.case().system.reservoirs.get(fall.source);
                             lake.map(|lake| {
                                 let storage = self.storage[[fall.source, cell.start]];
-                                Ends::Fall {
+                                GateLaw::Fall {
                                     storage: storage.var_id().unwrap(),
                                     range: lake.storage,
                                     level: lake.level.clone(),
@@ -117,7 +116,7 @@ impl<'m> Master<'m> {
                         }
                         PreparedTunnel::Link(link) => {
                             let energy = branch.loss.zip(branch.entering);
-                            energy.map(|(loss, (total, entering, datum))| Ends::Link {
+                            energy.map(|(loss, (total, entering, datum))| GateLaw::Link {
                                 loss,
                                 total,
                                 entering,
@@ -127,7 +126,7 @@ impl<'m> Master<'m> {
                         }
                     };
                     let p = gates.positions[e][j][branch.position].range;
-                    if let (Some(flow), Some(ends)) = (branch.flow.var_id(), ends)
+                    if let (Some(flow), Some(law)) = (branch.flow.var_id(), law)
                         && p.min < p.max
                     {
                         result.push(Throttle {
@@ -135,7 +134,7 @@ impl<'m> Master<'m> {
                             interval: j,
                             position: branch.position,
                             flow,
-                            ends,
+                            law,
                             range: p,
                             flow_scale: self.flow_scale,
                             energy_scale,
@@ -354,7 +353,7 @@ fn spread(branches: &[Vec<usize>]) -> Vec<usize> {
 
 /// The law of an adjustable gate, and where the heads at its ends are found.
 #[derive(Clone)]
-enum Ends {
+enum GateLaw {
     Link {
         /// Lost energy flux.
         loss: VarId,
@@ -381,7 +380,7 @@ struct Throttle {
     interval: usize,
     position: usize,
     flow: VarId,
-    ends: Ends,
+    law: GateLaw,
     range: Bounds,
     flow_scale: f64,
     energy_scale: f64,
@@ -390,8 +389,8 @@ struct Throttle {
 impl Throttle {
     fn opening(&self, x: impl Fn(VarId) -> f64) -> f64 {
         let flow = x(self.flow) * self.flow_scale;
-        match &self.ends {
-            Ends::Link {
+        match &self.law {
+            GateLaw::Link {
                 loss,
                 total,
                 entering,
@@ -408,7 +407,7 @@ impl Throttle {
                 let target = source - x(*loss) * self.energy_scale / flow;
                 law.opening(self.range, [source, target], flow)
             }
-            Ends::Fall {
+            GateLaw::Fall {
                 storage,
                 range,
                 level,

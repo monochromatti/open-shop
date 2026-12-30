@@ -131,7 +131,7 @@ impl<'m> Gates<'m> {
                     result.cost = result.cost + movement * price;
                 }
                 previous = Some(opening);
-                choices.retain(|(_, gate, _)| gate.open);
+                choices.retain(|(_, gate, _)| gate.conducts);
                 for t in mesh.cells[j].clone() {
                     let discharge = master.tunnel[[e, t]];
                     let mut sum = zero;

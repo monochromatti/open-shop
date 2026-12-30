@@ -54,7 +54,7 @@ impl DispatchInitial {
 
     /// Routing columns of the starting flows, m³/s.
     pub(crate) fn columns(&self, p: &crate::PreparedProblem<'_>) -> Vec<f64> {
-        let discharges = &p.routing.columns;
+        let discharges = &p.routing.discharges;
         (p.routing).with_transfers(discharges.values(
             &self.flow,
             &self.tunnel_flow,
@@ -267,7 +267,7 @@ impl DispatchVariables {
             junction_head: (self.junction_head.iter())
                 .map(|ids| values(ids, 0., 1.))
                 .collect(),
-            columns: problem.routing.columns.values(
+            columns: problem.routing.discharges.values(
                 &flows(&self.flow, &self.unit_flow_scale),
                 &flows(&self.tunnel_flow, &self.tunnel_flow_scale),
                 &flows(&self.river_withdrawal, &self.river_flow_scale),

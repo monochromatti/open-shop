@@ -598,7 +598,7 @@ derivatives directly, and fixes the flow to zero where even the highest
 permitted level is dry. The global model uses planes above and below $D$
 (@sec:passage-bounds).
 
-A free outfall does not account for backwater. A measured rating is valid only
+A free fall does not account for backwater. A measured rating is valid only
 where the omitted conditions are fixed or accounted for in its calibration;
 where the level below varies independently, the tunnel must end at that level. Directed
 river connections must be physically applicable over the operating range.
@@ -2590,7 +2590,7 @@ $ abs(Q) <= C o, quad o(H_v-H_w)=K(b)Q abs(Q) $
 
 combine @eq:tunnel and @eq:closed. A shut gate gives $Q=0$ and leaves the
 head difference free. For a directed outfall the discharge is nonnegative.
-An outfall that consists of one rating enters exactly. For other free outfalls we
+A free fall that consists of one rating enters exactly. For other free falls we
 tabulate $D(H,b_min)$ from below and $D(H,b_max)$ from above, at every gate position. As $D$ increases, it
 lies in $[D(x),D(x')]$ between neighbouring points $x<x'$ of a fine sample. The
 largest distance $e$ of such an interval from the table's chord bounds the error,
@@ -2785,7 +2785,7 @@ $ a_t q <= P^max u. $
 
 === Spill forced by the level
 
-A free outfall releases at least $R=F(macron(Z))$ at the mean level $macron(Z)$ of a
+A free fall releases at least $R=F(macron(Z))$ at the mean level $macron(Z)$ of a
 step, with $F(Z)=D(Z,a_min)$ its discharge at the narrowest permitted opening. Water
 stored above the crest of a spillway, which has no gate, must thus spill.
 Without this rule the plan would store water there at no cost. Let $L$ be a
@@ -2877,8 +2877,8 @@ With listed positions, let $m$ be the least value of the plane over the
 reachable levels. Then $q_k <= alpha H_s + beta H_r + gamma - (1 - w_k) m$ holds
 for the chosen position and for one without flow. The planes use linear bounds of the
 levels in the volumes and, at a pressure junction, the ends of its head range. A
-free outfall has the constant target level $z_n$. Its planes follow when a solution
-violates them if the outfall is dry in the middle of the reachable levels.
+free fall has the constant target level $z_n$. Its planes follow when a solution
+violates them if the passage is dry in the middle of the reachable levels.
 
 For the outlet of a plant, $N_p (H, q)$ in @eq:nethead rises with $H$ and $q$. The
 least level behind the machines is thus the receiving level or, below a sill, the

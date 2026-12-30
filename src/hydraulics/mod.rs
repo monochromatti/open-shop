@@ -1,7 +1,7 @@
 //! Implicit hydraulic time steps and stationary pressure systems.
 //!
 //! Adjustable machine flows and gate openings are controls. Storage, pressure
-//! junction heads, tunnel flows, reservoir outlets and fixed-speed pump flows
+//! junction heads, tunnel flows, river withdrawals and fixed-speed pump flows
 //! follow from conservation and the constitutive laws. No operating bound is
 //! imposed by clipping a physical state.
 
@@ -297,7 +297,7 @@ fn restrict_flow<'a>(
         ..Default::default()
     };
     for (&i, &a) in &form.coefficients {
-        if i < routing.columns.len {
+        if i < routing.discharges.len {
             if let Ok(k) = unknowns.binary_search_by_key(&i, |q| q.column) {
                 let q = &unknowns[k];
                 local.coefficients.push((q.position, a * q.scale));
@@ -308,7 +308,7 @@ fn restrict_flow<'a>(
             let transfer = if let Some(&known) = resolved.get(&i) {
                 known
             } else {
-                let (flow, fraction) = match &routing.transfers[i - routing.columns.len] {
+                let (flow, fraction) = match &routing.transfers[i - routing.discharges.len] {
                     TransferEquation::Linear { flow } => (flow, None),
                     TransferEquation::Fraction { flow, fraction, .. } => (flow, Some(&**fraction)),
                 };
@@ -877,7 +877,7 @@ fn hydraulic_step_in_domain(
         nonnegative,
     } = unknowns;
     let balance = elapsed.map(|elapsed| {
-        let columns = &elapsed.routing.columns;
+        let columns = &elapsed.routing.discharges;
         let mut unknowns = Vec::new();
         let mut solve_for = |column, position| {
             unknowns.push(UnknownDischarge {
@@ -969,7 +969,7 @@ impl PreparedProblem<'_> {
         let mean = |row: &[f64], grid: &[f64], target: &TimeDiscretization| {
             TimeDiscretization::new(&self.case().grid, grid)?.project_rates(row, target)
         };
-        let discharges = &self.routing.columns;
+        let discharges = &self.routing.discharges;
         let columns = discharges.values(
             &map_rows(&fine.unit_flow, |g, row| {
                 mean(row, fine.time.unit_flow(g), self.layout.unit_flow(g))
@@ -1024,10 +1024,7 @@ impl PreparedProblem<'_> {
                 let mut d: f64 = 0.;
                 for &r in &domain.reservoirs {
                     let reservoir = &s.reservoirs[r];
-                    let limit = accuracy.absolute_storage.min(
-                        1e-3 + accuracy.relative_storage
-                            * (reservoir.storage.max - reservoir.storage.min),
-                    );
+                    let limit = accuracy.storage_limit(reservoir);
                     let v = fine.storage[r][b];
                     d = d.max((state.storage[r] - v).abs() / limit).max(
                         (reservoir.level.trial_level(v)
@@ -1088,12 +1085,12 @@ impl PreparedProblem<'_> {
             junction_head: (nodes.junctions())
                 .map(|n| vec![0.; layout.node(n).dt.len()])
                 .collect(),
-            columns: vec![0.; routing.columns.len],
+            columns: vec![0.; routing.discharges.len],
             iterations: 0,
         };
         for (g, row) in controls.unit_flow.iter().enumerate() {
             let rates = layout.unit_flow(g).hold_row(row)?;
-            states.columns[routing.columns.units[g].clone()].copy_from_slice(&rates);
+            states.columns[routing.discharges.units[g].clone()].copy_from_slice(&rates);
         }
         let mut previous: Vec<_> = s.reservoirs.iter().map(|r| r.initial_storage).collect();
         for &group in &layout.components.order {
@@ -1141,13 +1138,13 @@ impl PreparedProblem<'_> {
                     states.junction_head[j][t] = state.head[nodes.junction(j)];
                 }
                 for &g in &domain.pumps {
-                    states.columns[routing.columns.unit(g, t)] = state.unit_flow[g];
+                    states.columns[routing.discharges.unit(g, t)] = state.unit_flow[g];
                 }
                 for &e in &domain.tunnels {
-                    states.columns[routing.columns.tunnel(e, t)] = state.tunnel_flow[e];
+                    states.columns[routing.discharges.tunnel(e, t)] = state.tunnel_flow[e];
                 }
                 for &r in &domain.rivers {
-                    states.columns[routing.columns.withdrawal(r, t)] = state.river_withdrawal[r];
+                    states.columns[routing.discharges.withdrawal(r, t)] = state.river_withdrawal[r];
                 }
                 states.iterations += state.iterations;
                 reference = Some(state);

@@ -10,10 +10,11 @@ use super::{
         State, Stored, Stream, intersect, level_range, resolve,
     },
 };
+use crate::numerics::time_grid::TimeDiscretization;
 use crate::{
     Bounds, Error, ScheduleCase,
     hydraulics::passage::LossLaw,
-    model::{Topology, junctions::head_ranges},
+    model::{Link, PreparedTunnel, Topology, junctions::head_ranges},
     operation::points::OperatingRanges,
 };
 use std::{borrow::Cow, sync::Arc};
@@ -73,7 +74,7 @@ pub(crate) struct ReservoirData {
 }
 /// Limit on the difference between two water levels, m.
 #[derive(Clone)]
-pub(crate) struct HeadLimit {
+pub(crate) struct HeadDifferenceLimit {
     pub from: usize,
     pub to: usize,
     pub when: Option<State>,
@@ -89,13 +90,48 @@ pub(crate) struct HeadLimit {
 pub(crate) struct TunnelPosition {
     pub opening: f64,
     /// Whether water can pass.
-    pub open: bool,
+    pub conducts: bool,
     pub resistance: f64,
     pub range: Bounds,
     /// Largest resistance over `range`. Infinite for a passage.
     pub resistance_max: f64,
 }
 impl TunnelPosition {
+    /// `highest` is the highest level at the ends of the tunnel, m.
+    fn new(tunnel: &PreparedTunnel, range: Bounds, highest: f64) -> Self {
+        let opening = range.max;
+        let (conducts, [resistance, resistance_max]) = match tunnel {
+            PreparedTunnel::Link(Link {
+                loss: LossLaw::Pressurized(factor),
+                ..
+            }) => {
+                // No flow meets the resistance of a shut gate. It is that of an
+                // open one here.
+                let at = |b: f64| if b > 0. { factor / b } else { *factor };
+                (opening > 0., [at(range.max), at(range.min)])
+            }
+            // Near the sill the resistance has no greatest value.
+            PreparedTunnel::Link(Link {
+                loss: LossLaw::MixedRegime(passage),
+                ..
+            }) if passage.conducts(opening) => {
+                let least = passage.law(opening).least_loss(highest);
+                (true, [least, f64::INFINITY])
+            }
+            // No loss links the levels at the two ends of a free fall.
+            PreparedTunnel::Fall(fall) if fall.passage.conducts(opening) => {
+                (true, [0., f64::INFINITY])
+            }
+            _ => (false, [0.; 2]),
+        };
+        Self {
+            opening,
+            conducts,
+            resistance,
+            range,
+            resistance_max,
+        }
+    }
     pub fn continuous(&self) -> bool {
         self.range.min < self.range.max
     }
@@ -115,7 +151,7 @@ impl TunnelPosition {
 impl TunnelInterval {
     /// Range of the flow at one position.
     pub fn flow(&self, position: &TunnelPosition) -> Bounds {
-        let capacity = if position.open { self.capacity } else { 0. };
+        let capacity = if position.conducts { self.capacity } else { 0. };
         Bounds::new(if self.one_way { 0. } else { -capacity }, capacity)
     }
     /// Range of the flow at every position.
@@ -181,7 +217,7 @@ pub(crate) struct OperatingData {
     pub boundaries: Vec<Vec<f64>>,
     /// Head that each junction may have at every moment of each interval, m.
     pub junctions: Vec<Vec<Bounds>>,
-    pub heads: Vec<HeadLimit>,
+    pub head_differences: Vec<HeadDifferenceLimit>,
     pub units: Vec<Vec<OutputInterval>>,
     pub machine_domains: Vec<crate::hydraulics::head_limits::MachineDomain>,
     pub plants: Vec<Vec<OutputInterval>>,
@@ -196,6 +232,17 @@ pub(crate) struct OperatingData {
     pub river_inflow: Vec<Vec<f64>>,
     /// States of the rivers that have a smallest flow.
     pub river_states: Vec<Option<RiverStates>>,
+}
+
+impl ReservoirData {
+    /// Range of the storage at the edge `t` of a time step. Within an operating
+    /// interval that of the interval applies.
+    pub fn storage_at(&self, mesh: &TimeDiscretization, t: usize) -> Bounds {
+        match mesh.vertices.binary_search(&t) {
+            Ok(j) => self.storage[j],
+            Err(_) => self.interval_storage[mesh.interval[t]],
+        }
+    }
 }
 
 impl OperatingData {
@@ -724,12 +771,12 @@ impl OperatingData {
         let junctions = (0..topology.junctions.len())
             .map(|j| head.iter().map(|h| h[topology.nodes.junction(j)]).collect())
             .collect();
-        let heads = limits
+        let head_differences = limits
             .iter()
             .filter_map(|l| match l.measured {
                 Measured::Head(from, to) => {
                     let [a, b] = [from, to].map(|n| level_range(case, topology.nodes, n));
-                    Some(HeadLimit {
+                    Some(HeadDifferenceLimit {
                         from,
                         to,
                         when: l.when,
@@ -768,61 +815,29 @@ impl OperatingData {
                 if let Some(opening) = gate.prescribed(time)? {
                     admitted = intersect(admitted, Bounds::new(opening, opening));
                 }
+                let source = head[prepared.source()];
+                if let PreparedTunnel::Fall(_) = prepared
+                    && let Some(rated) = tunnel.passage.rated_levels()
+                    && !(rated.contains(source.min) && rated.contains(source.max))
+                {
+                    return Err(invalid("every rating must cover the levels of the source"));
+                }
+                let highest = prepared.nodes().map(|n| head[n].max);
+                let highest = highest.fold(f64::NEG_INFINITY, f64::max);
                 let mut positions = Vec::new();
-                for &range in &openings {
-                    let range = intersect(range, admitted);
+                for range in openings.iter().map(|&range| intersect(range, admitted)) {
                     if range.min > range.max {
                         continue;
                     }
-                    // A passage has no resistance of its own.
-                    let factor = match prepared.link().map(|link| &link.loss) {
-                        Some(LossLaw::Pressurized(factor)) => *factor,
-                        Some(LossLaw::MixedRegime(_)) | None => 0.,
-                    };
-                    let resistance = |opening: f64| match opening {
-                        0. => factor,
-                        opening => factor / opening,
-                    };
-                    let resistance_max = resistance(range.min);
-                    if !resistance_max.is_finite() {
+                    (tunnel.passage.validate_openings(range)).map_err(invalid)?;
+                    let position = TunnelPosition::new(prepared, range, highest);
+                    if prepared.passage().is_none() && !position.resistance_max.is_finite() {
                         return Err(invalid("nonfinite tunnel resistance"));
                     }
-                    positions.push(TunnelPosition {
-                        opening: range.max,
-                        open: range.max > 0.,
-                        resistance: resistance(range.max),
-                        range,
-                        resistance_max,
-                    });
+                    positions.push(position);
                 }
                 if positions.is_empty() {
                     return Err(invalid("limits leave no permitted opening"));
-                }
-                for position in &positions {
-                    (tunnel.passage.validate_openings(position.range)).map_err(invalid)?;
-                }
-                if let Some(law) = prepared.passage() {
-                    // State the least resistance over all levels. Near the sill
-                    // it has no greatest.
-                    let source = head[prepared.source()];
-                    let highest = prepared.nodes().map(|n| head[n].max);
-                    let highest = highest.fold(f64::NEG_INFINITY, f64::max);
-                    if let Some(rated) = tunnel.passage.rated_levels()
-                        && prepared.link().is_none()
-                        && !(rated.contains(source.min) && rated.contains(source.max))
-                    {
-                        return Err(invalid("every rating must cover the levels of the source"));
-                    }
-                    for position in &mut positions {
-                        position.open = law.conducts(position.opening);
-                        if position.open {
-                            position.resistance_max = f64::INFINITY;
-                        }
-                        // The levels at the two ends of a free fall are not linked.
-                        if position.open && prepared.link().is_some() {
-                            position.resistance = law.law(position.opening).least_loss(highest);
-                        }
-                    }
                 }
                 intervals.push(TunnelInterval {
                     capacity: tunnel.capacity.min(flow.min.abs().max(flow.max.abs())),
@@ -880,7 +895,7 @@ impl OperatingData {
             prices,
             boundaries,
             junctions,
-            heads,
+            head_differences,
             units,
             plants,
             unit_previous,

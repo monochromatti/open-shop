@@ -161,7 +161,7 @@ impl Master<'_> {
     ) -> Vec<Vec<Bounds>> {
         let (mesh, topology) = (&problem.mesh, &problem.data.topology);
         let system = &problem.case().system;
-        let discharges = &problem.routing.columns;
+        let discharges = &problem.routing.discharges;
         let nt = mesh.dt.len();
         let arena = model.arena();
         let flows: Vec<_> = self
@@ -217,10 +217,7 @@ impl Master<'_> {
                 let mut row = group_bounds(&[r]);
                 let limits = &problem.data.operating.reservoirs[r];
                 for (t, range) in row.iter_mut().enumerate().skip(1) {
-                    let allowed = match mesh.vertices.binary_search(&t) {
-                        Ok(j) => limits.storage[j],
-                        Err(_) => limits.interval_storage[mesh.interval[t]],
-                    };
+                    let allowed = limits.storage_at(mesh, t);
                     range.min = range.min.max(allowed.min);
                     range.max = range.max.min(allowed.max);
                 }

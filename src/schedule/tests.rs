@@ -163,7 +163,7 @@ fn nonlinear_dispatch_couples_distinct_pressure_time_partitions() {
     }
     for (t, variable) in variables.tunnel_flow[0].iter().enumerate() {
         let q = result.x[variable.index()] * variables.tunnel_flow_scale[0];
-        assert!((q - physical.columns[problem.routing.columns.tunnel(0, t)]).abs() < 1e-5);
+        assert!((q - physical.columns[problem.routing.discharges.tunnel(0, t)]).abs() < 1e-5);
     }
     // Reserve activation uses the plant's head-overlap cells, while the
     // scheduled adjustable discharge stays on the operating interval.
@@ -676,7 +676,7 @@ fn evaluated(problem: &PreparedProblem<'_>, schedule: &crate::Schedule) -> crate
     let states = crate::hydraulics::HydraulicTrajectory {
         storage: schedule.storage.clone(),
         junction_head: schedule.head[problem.data.topology.nodes.junctions()].to_vec(),
-        columns: problem.routing.columns.values(
+        columns: problem.routing.discharges.values(
             &schedule.unit_flow,
             &schedule.tunnel_flow,
             &schedule.river_withdrawal,

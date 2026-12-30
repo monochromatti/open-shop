@@ -465,8 +465,8 @@ pub(crate) enum Place {
     Narrowing,
     /// A flow at every moment.
     Moments(Stream),
-    /// Range of a level over a period.
-    LevelRange,
+    /// Range of the level of a reservoir over a period.
+    LevelRange(usize),
     /// Difference between two water levels.
     Head,
     /// Number of open gates.
@@ -1034,11 +1034,11 @@ fn place(
         (Measured::Stored(_), Value, At(_))
         | (Measured::Stored(_), Change, Intervals | Periods(_))
         | (Measured::Stored(_), Rate, Intervals) => Ok(Place::Windows),
-        (Measured::Stored(Stored::Level(_)), Range, Periods(_)) => {
+        (Measured::Stored(Stored::Level(r)), Range, Periods(_)) => {
             if limit.min.is_some() {
                 return unsupported("a range has only a maximum");
             }
-            Ok(Place::LevelRange)
+            Ok(Place::LevelRange(*r))
         }
         (Measured::Stored(_), Value, _) => {
             unsupported("storage and level are limited at every moment or at one time")

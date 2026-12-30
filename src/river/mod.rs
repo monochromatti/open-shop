@@ -156,7 +156,7 @@ pub(crate) struct Routing {
     pub has_dispersion: bool,
     pub has_projection: bool,
     /// The discharges on which every river flow depends.
-    pub columns: DischargeColumns,
+    pub discharges: DischargeColumns,
     /// Derived river-flow and released-transfer equations, in upstream-to-downstream
     /// order. Each adds one column after the discharges.
     pub transfers: Vec<TransferEquation>,
@@ -327,7 +327,7 @@ impl Routing {
     }
 
     pub fn physical_columns(&self, schedule: &crate::Schedule) -> Vec<f64> {
-        self.with_transfers(self.columns.values(
+        self.with_transfers(self.discharges.values(
             &schedule.unit_flow,
             &schedule.tunnel_flow,
             &schedule.river_withdrawal,
@@ -338,7 +338,7 @@ impl Routing {
     /// also used to validate a solver result independently of its lifted
     /// transfer variables.
     pub fn with_transfers(&self, mut columns: Vec<f64>) -> Vec<f64> {
-        assert_eq!(columns.len(), self.columns.len);
+        assert_eq!(columns.len(), self.discharges.len);
         for e in &self.transfers {
             let value = match e {
                 TransferEquation::Linear { flow } => flow.value(&columns),
@@ -359,7 +359,7 @@ impl Routing {
 fn reference_fluxes(
     transport: &crate::RiverTransport,
     series: &mut ReleaseSeries,
-    primary_columns: usize,
+    discharges: usize,
     transfers: &mut Vec<TransferEquation>,
 ) -> Vec<Vec<LinearForm>> {
     let references = match transport {
@@ -377,7 +377,7 @@ fn reference_fluxes(
             // nonlinear reference partitioning so each transfer term stays scalar
             // and the remainder flux does not re-expand upstream terms.
             if references.len() > 1 && q.coefficients.len() > 2 {
-                let index = primary_columns + transfers.len();
+                let index = discharges + transfers.len();
                 transfers.push(TransferEquation::Linear { flow: q.clone() });
                 *q = LinearForm::variable(index, 1.);
             }
@@ -393,7 +393,7 @@ fn reference_fluxes(
                 let column = if q.coefficients.is_empty() {
                     LinearForm::constant(fraction.data(q.constant).value)
                 } else {
-                    let index = primary_columns + transfers.len();
+                    let index = discharges + transfers.len();
                     transfers.push(TransferEquation::Fraction {
                         flow: q.clone(),
                         fraction: std::sync::Arc::new(fraction),
@@ -666,7 +666,7 @@ mod tests {
                 let mut volume = 0.;
                 for (i, river) in c.system.rivers.iter().enumerate() {
                     let source = layout.node(0);
-                    let columns = &routing.columns;
+                    let columns = &routing.discharges;
                     let range = [&columns.tunnels[0], &columns.withdrawals[1]][i].clone();
                     let series = river
                         .history

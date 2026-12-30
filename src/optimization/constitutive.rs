@@ -77,14 +77,14 @@ pub(crate) enum PhysicalFunction {
     /// One limit of the admissible head span.
     HeadSpan(
         Arc<crate::hydraulics::head_limits::HeadEnvelope>,
-        crate::hydraulics::head_limits::HeadLimit,
+        crate::hydraulics::head_limits::HeadSpanLimit,
     ),
     /// Flow routed to one delay response, as a function of the release.
     Transfer(Arc<crate::river::transport::ReleaseFraction>),
     /// Piecewise-linear table of one input.
     Table(Arc<TableCurve>),
-    /// Discharge of a free outfall, of the source level and the gate opening.
-    Outfall(Arc<PreparedPassage>),
+    /// Discharge of a free fall, of the source level and the gate opening.
+    FreeFall(Arc<PreparedPassage>),
     /// Fixed-speed pump discharge as a function of head.
     Characteristic(Arc<crate::PumpCharacteristic>),
     /// Smallest tabulated turbine discharge at a head.
@@ -115,7 +115,7 @@ impl PhysicalFunction {
             Self::Production(u) => crate::hydraulics::machine::power_balance(u, x[0], x[1], x[2]),
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::HeadSpan(e, c) => e.range(x[0], x[1], x[2]).component(*c),
-            Self::Outfall(p) => p.free_discharge(x[0], x[1]),
+            Self::FreeFall(p) => p.free_discharge(x[0], x[1]),
             Self::OutletLevel(p) => p.outlet_level(x[0], x[1]),
             Self::PassageSupply(p) => p.law(x[2]).supplied(x[0], x[1]),
             Self::PassageDemand(p) => p.law(x[2]).received(x[0], x[1]),
@@ -136,7 +136,7 @@ impl PhysicalFunction {
             | Self::Production(_)
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
-            | Self::Outfall(_)
+            | Self::FreeFall(_)
             | Self::OutletLevel(_)
             | Self::PassageSupply(_)
             | Self::PassageDemand(_) => {
@@ -151,7 +151,7 @@ impl PhysicalFunction {
     fn step_slopes(&self, x: [f64; 3]) -> [f64; 3] {
         let gradient = self.gradient(x);
         match self {
-            Self::Outfall(p) => p.outfall_step_slopes(gradient, x),
+            Self::FreeFall(p) => p.falling_step_slopes(gradient, x),
             Self::PassageDemand(p) if x[1] >= 0. => p.step_slopes(gradient, x),
             Self::PassageSupply(p) if x[1] < 0. => p.step_slopes(gradient, x),
             _ => gradient,
@@ -161,7 +161,7 @@ impl PhysicalFunction {
     /// input: concave discharge knots of a turbine table, where `jump_coeff` is
     /// the drop of the slope there, or level knots of an outlet rating.
     fn nearby_kinks(&self, [q, h, p]: [f64; 3], radius: f64) -> Vec<(f64, f64)> {
-        if let Self::Outfall(passage) = self {
+        if let Self::FreeFall(passage) = self {
             let (level, opening) = (q, h);
             let rating = passage.rating();
             return rating.map_or(vec![], |r| r.nearby_kinks(level, opening, radius));
@@ -215,7 +215,7 @@ impl PhysicalFunction {
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::StorageMean(c) => c.mean_data(x[0], x[1]).value,
             Self::Table(c) => c.extended_value(x[0]),
-            Self::Outfall(p) => p.free_discharge(x[0], x[1]),
+            Self::FreeFall(p) => p.free_discharge(x[0], x[1]),
             Self::Characteristic(c) => c.trial_discharge(x[1]),
             Self::MinimumFlow(c) => c.envelope_data(x[1], false).value,
             Self::MaximumFlow(c) => c.envelope_data(x[1], true).value,
@@ -227,7 +227,7 @@ impl PhysicalFunction {
             | Self::Production(_)
             | Self::ShaftPower(_)
             | Self::HeadSpan(_, _)
-            | Self::Outfall(_)
+            | Self::FreeFall(_)
             | Self::OutletLevel(_)
             | Self::PassageSupply(_)
             | Self::PassageDemand(_) => {
@@ -332,7 +332,7 @@ impl Equation {
         flow: VariableForm,
         opening: Option<VariableForm>,
     ) -> Result<Option<Self>, Error> {
-        if !position.open {
+        if !position.conducts {
             return Ok(None);
         }
         let fixed = || VariableForm::constant(position.opening);
@@ -341,7 +341,7 @@ impl Equation {
             PreparedTunnel::Fall(fall) => Self {
                 linear: flow.scaled(-1.),
                 terms: vec![Term {
-                    function: PhysicalFunction::Outfall(Arc::clone(&fall.passage)),
+                    function: PhysicalFunction::FreeFall(Arc::clone(&fall.passage)),
                     inputs: [
                         head(fall.source)?,
                         opening.unwrap_or_else(fixed),
@@ -544,7 +544,7 @@ impl Equation {
         domain: crate::hydraulics::head_limits::MachineDomain,
     ) -> Vec<Self> {
         let mut equations = Vec::new();
-        if domain.head_span_required[2] {
+        if domain.head_span.efficiency {
             equations.push(Self {
                 linear: VariableForm::default(),
                 terms: vec![Term {
@@ -867,7 +867,7 @@ impl Nlp {
                             delta,
                             target: knot - input.constant,
                             coeff,
-                            release: matches!(term.function, PhysicalFunction::Outfall(_)),
+                            release: matches!(term.function, PhysicalFunction::FreeFall(_)),
                         };
                         kink.normalize();
                         out.push(kink);
@@ -1886,7 +1886,11 @@ mod tests {
             20.,
             10.,
             crate::hydraulics::head_limits::MachineDomain {
-                head_span_required: [true; 4],
+                head_span: crate::hydraulics::head_limits::HeadSpanLimits {
+                    power: true,
+                    efficiency: true,
+                    flow: true,
+                },
                 flow_envelope_required: [true; 2],
                 efficiency_bounds: Bounds::new(0., 1.),
             },
@@ -1918,7 +1922,7 @@ mod tests {
                 references: vec![0., 10., 40.],
                 coefficients: vec![0.8, 0.6, 0.2],
             })),
-            PhysicalFunction::Outfall(Arc::new(PreparedPassage::outfall(&Passage::new(vec![
+            PhysicalFunction::FreeFall(Arc::new(PreparedPassage::falling(&Passage::new(vec![
                 Element::gate_with_rating(
                     vec![0., 1.],
                     [1., 4.]

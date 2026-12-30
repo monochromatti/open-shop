@@ -226,7 +226,7 @@ pub(super) fn build(
         },
         has_projection,
         has_dispersion,
-        columns,
+        discharges: columns,
         transfers,
         releases,
         arrivals,

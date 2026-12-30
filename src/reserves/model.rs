@@ -1,10 +1,11 @@
 //! Reserve allocation rows and the nonlinear station response equations.
 
 use super::{Output, ReserveCapacity, response_allowance};
-use crate::PreparedProblem;
-use crate::numerics::accuracy::EQUATION;
-use crate::operation::limits::{Directed, Direction};
-use crate::{Error, operation::limits::Machine};
+use crate::{
+    Error, PreparedProblem,
+    numerics::accuracy::EQUATION,
+    operation::limits::{Directed, Direction, Machine},
+};
 use oximo::{expr::VarId, prelude::*};
 
 pub(crate) type CapacityIds = Directed<Vec<Vec<Vec<VarId>>>>;
@@ -80,8 +81,7 @@ pub(crate) fn allocate<'a>(
     let members: usize = data.groups.iter().map(|g| g.units.len()).sum();
     variable!(model, capacity[d in 0..2,i in 0..members,j in 0..nc] >= 0.);
     variable!(model, shortfall[d in 0..2,k in 0..data.groups.len(),j in 0..nc] >= 0.);
-    for direction in Direction::BOTH {
-        let d = direction as usize;
+    for (d, direction) in Direction::BOTH.into_iter().enumerate() {
         let initial = initial.map(|capacity| capacity.directed()[direction]);
         let mut qualified = vec![vec![zero; nc]; nu];
         let mut offset = 0;
@@ -306,8 +306,8 @@ pub(crate) fn constrain_hydraulics<'a>(
                 linear_form(model, level(source))?,
                 linear_form(model, level(target))?,
             ];
-            for direction in Direction::BOTH {
-                let (d, sign) = (direction as usize, direction.sign());
+            for (d, direction) in Direction::BOTH.into_iter().enumerate() {
+                let sign = direction.sign();
                 let mut total = zero;
                 let mut change = zero;
                 // Activation changes the discharge of the plant, not the

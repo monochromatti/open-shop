@@ -202,8 +202,8 @@ fn steepest(curve: &StorageCurve, range: Bounds) -> f64 {
     }
 }
 
-/// Group nodes joined by tunnels. An outfall breaks the head relation, so it
-/// joins nothing.
+/// Group nodes joined by tunnels. A tunnel that discharges into a river joins
+/// nothing, because its water leaves the network there.
 fn pressure_networks(problem: &PreparedProblem<'_>) -> Vec<usize> {
     let topology = &problem.data.topology;
     let mut group: Vec<usize> = (0..topology.nodes.len()).collect();
@@ -502,10 +502,11 @@ impl<'a, 'm> Account<'a, 'm> {
         constraint!(model, x / s <= q * (from.range.max / s));
         constraint!(model, x / s >= q * (low / s));
         let (resistance, root) = supply_resistance(problem, source, j);
-        if source < problem.case().system.reservoirs.len() {
+        let reservoirs = topology.nodes.reservoirs();
+        if reservoirs.contains(&source) {
             product_ceiling(model, x + y, q, flow, from, s);
             product_floor(model, x + y, q, flow, from, s);
-        } else if let Some(r) = (root < problem.case().system.reservoirs.len())
+        } else if let Some(r) = (reservoirs.contains(&root))
             .then_some(root)
             .or_else(|| self.sole_supply(source))
         {
@@ -576,7 +577,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 .iter()
                 .map(|b| b.range.max)
                 .fold(f64::NEG_INFINITY, f64::max);
-            if positions.iter().any(|p| !p.open) {
+            if positions.iter().any(|p| !p.conducts) {
                 lo = lo.min(0.);
                 hi = hi.max(0.);
             }
@@ -604,7 +605,7 @@ impl<'a, 'm> Account<'a, 'm> {
         step.leaving[b] = step.leaving[b] - x + loss;
 
         // R|q|³ is convex: no loss exceeds its chord at the largest R.
-        let open = positions.iter().filter(|p| p.open);
+        let open = positions.iter().filter(|p| p.conducts);
         let largest = open.map(|p| p.resistance_max).fold(0., f64::max);
         // Near its sill a passage has no largest R, but the ends limit the loss.
         let cube = |q: f64| largest * q.abs().powi(3);
@@ -674,15 +675,15 @@ impl<'a, 'm> Account<'a, 'm> {
             return Ok(vec![]);
         };
         let source = self.end(step, tunnel.source())?;
-        let target = match tunnel {
-            PreparedTunnel::Link(link) => self.end(step, link.ends[1])?,
-            PreparedTunnel::Fall(_) => End::at(passage.outlet_floor()),
+        let (target, falls) = match tunnel {
+            PreparedTunnel::Link(link) => (self.end(step, link.ends[1])?, false),
+            PreparedTunnel::Fall(_) => (End::at(passage.outlet_floor()), true),
         };
         let highest = source.range.max.max(target.range.max);
-        let wet = |branch: &&mut Branch<'m>| !passage.falls() || branch.range.max > 0.;
+        let wet = |branch: &&mut Branch<'m>| !falls || branch.range.max > 0.;
         let result = branches.iter_mut().filter(wet).map(|branch| {
             let openings = positions[branch.position].range;
-            if !passage.falls() {
+            if !falls {
                 // No level in the passage exceeds those at its ends.
                 branch.resistance = passage.law(openings.max).least_loss(highest);
             }
@@ -694,6 +695,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 openings,
                 source: source.clone(),
                 target: target.clone(),
+                falls,
                 passage: std::sync::Arc::clone(passage),
             }
         });
@@ -855,7 +857,7 @@ impl<'a, 'm> Account<'a, 'm> {
         let (mut arrivals, mut withdrawals) = (LinearForm::default(), LinearForm::default());
         arrivals.constant = inflow + routing.reservoir_net[r][t].constant;
         for (&k, &a) in &routing.reservoir_net[r][t].coefficients {
-            let form = if routing.columns.is_withdrawal(k) {
+            let form = if routing.discharges.is_withdrawal(k) {
                 &mut withdrawals
             } else {
                 &mut arrivals
@@ -865,14 +867,17 @@ impl<'a, 'm> Account<'a, 'm> {
         for &(e, sign) in &topology.tunnel_incidence[r] {
             if topology.tunnels[e].link().is_none() {
                 withdrawals.add_scaled(
-                    &LinearForm::variable(routing.columns.tunnel(e, t), sign),
+                    &LinearForm::variable(routing.discharges.tunnel(e, t), sign),
                     1.,
                 );
             }
         }
         for &(g, sign) in &topology.unit_incidence[r] {
             if sign > 0. {
-                arrivals.add_scaled(&LinearForm::variable(routing.columns.unit(g, t), sign), 1.);
+                arrivals.add_scaled(
+                    &LinearForm::variable(routing.discharges.unit(g, t), sign),
+                    1.,
+                );
             }
         }
         let path = &routing.storage_shape[r][t];

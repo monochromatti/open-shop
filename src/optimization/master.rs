@@ -134,7 +134,7 @@ impl<'m> Master<'m> {
         let routing = &problem.routing;
         assert_eq!(
             master.columns.len(),
-            routing.columns.len + routing.transfers.len()
+            routing.discharges.len + routing.transfers.len()
         );
         Ok((master, generation))
     }
@@ -150,8 +150,13 @@ impl<'m> Master<'m> {
         variable!(model, flow[g in 0..nu,t in 0..nt] >= 0.);
         variable!(model, power[g in 0..nu,t in 0..nt] >= 0.);
         variable!(model, tunnel[e in 0..system.tunnels.len(),t in 0..nt]);
-        let outlets: Vec<_> = routing.columns.withdrawals.iter().map(Range::len).collect();
-        variable!(model, withdrawal[k in 0..outlets.iter().sum::<usize>()]);
+        let withdrawal_steps: Vec<_> = routing
+            .discharges
+            .withdrawals
+            .iter()
+            .map(Range::len)
+            .collect();
+        variable!(model, withdrawal[k in 0..withdrawal_steps.iter().sum::<usize>()]);
         variable!(model, transfer[k in 0..routing.transfers.len()] >= 0.);
         variable!(model, on[g in 0..nu,j in 0..nc], Bin);
         variable!(model, 0. <= start[g in 0..nu,j in 0..nc] <= 1.);
@@ -164,7 +169,7 @@ impl<'m> Master<'m> {
             flow,
             power,
             tunnel,
-            withdrawal: rows(&outlets, |k| withdrawal[[k]]),
+            withdrawal: rows(&withdrawal_steps, |k| withdrawal[[k]]),
             transfer,
             on,
             start,
@@ -212,7 +217,7 @@ impl<'m> Master<'m> {
         let mut all_start = Vec::new();
         let mut all_stop = Vec::new();
         for (g, unit) in system.units.iter().enumerate() {
-            assert_eq!(columns.len(), problem.routing.columns.units[g].start);
+            assert_eq!(columns.len(), problem.routing.discharges.units[g].start);
             let power_scale = unit.power.max.max(1.);
             let mut starts = Vec::new();
             let mut stops = Vec::new();
@@ -368,7 +373,7 @@ impl<'m> Master<'m> {
         );
         let nt = mesh.dt.len();
         for (e, intervals) in operating.tunnels.iter().enumerate() {
-            assert_eq!(columns.len(), routing.columns.tunnels[e].start);
+            assert_eq!(columns.len(), routing.discharges.tunnels[e].start);
             for t in 0..nt {
                 let j = mesh.interval[t];
                 let interval = &intervals[j];
@@ -385,13 +390,13 @@ impl<'m> Master<'m> {
             &topology.unit_incidence,
             &topology.tunnel_incidence,
             topology.nodes.junctions(),
-            &routing.columns,
+            &routing.discharges,
             nt,
             column_bounds,
         );
         for e in 0..system.tunnels.len() {
             for t in 0..nt {
-                let bounds = column_bounds[routing.columns.tunnel(e, t)];
+                let bounds = column_bounds[routing.discharges.tunnel(e, t)];
                 model.set_bounds(
                     tunnel[[e, t]],
                     bounds.min / flow_scale,
@@ -400,7 +405,7 @@ impl<'m> Master<'m> {
             }
         }
         for (r, row) in withdrawal.iter().enumerate() {
-            assert_eq!(columns.len(), routing.columns.withdrawals[r].start);
+            assert_eq!(columns.len(), routing.discharges.withdrawals[r].start);
             for ((t, &q), &j) in row.iter().enumerate().zip(&mesh.interval) {
                 // Only the controllable portion is withdrawn from storage.
                 // A single command is held across hydraulic steps.
@@ -491,7 +496,7 @@ impl<'m> Master<'m> {
         e: usize,
         t: usize,
     ) -> Bounds {
-        self.column_bounds[problem.routing.columns.tunnel(e, t)]
+        self.column_bounds[problem.routing.discharges.tunnel(e, t)]
     }
 
     /// Project the change in arrival rate onto unit commitments. The original
@@ -503,7 +508,7 @@ impl<'m> Master<'m> {
         path: &[(f64, crate::numerics::LinearForm)],
         capacity: f64,
     ) {
-        let discharges = &problem.routing.columns;
+        let discharges = &problem.routing.discharges;
         let units = &problem.data.operating.units;
         for [(a, left), (b, middle), (c, right)] in path.array_windows() {
             // Subtract the chord through the outer volumes. This cancels
@@ -620,14 +625,10 @@ impl<'m> Master<'m> {
         }
         for (r, release) in routing.releases.iter().enumerate() {
             for (t, rate) in release.rates.iter().enumerate() {
-                let interval = case
-                    .grid
-                    .partition_point(|&t0| t0 <= release.grid[t])
-                    .saturating_sub(1)
-                    .min(case.intervals() - 1);
+                let j = problem.layout.operating.cell_at(release.grid[t]);
                 // Many transport cells carry convex combinations of bounded
                 // upstream releases. Omit only rows implied by their domains.
-                let capacity = operating.river_capacity[r][interval];
+                let capacity = operating.river_capacity[r][j];
                 let domain = rate.bounds(column_bounds);
                 if domain.max <= capacity {
                     continue;

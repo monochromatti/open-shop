@@ -26,7 +26,8 @@ pub struct Schedule {
     pub tunnel_flow: Vec<Vec<f64>>,
     pub tunnel_opening: Vec<Vec<f64>>,
     pub gate_adjustment_cost: f64,
-    /// River by hydraulic cell. Withdrawal excludes local river inflow/outfalls.
+    /// Water that each river draws from its source reservoir, m³/s, by river and
+    /// hydraulic cell. Water from tunnels, plants and natural inflow comes on top.
     pub river_withdrawal: Vec<Vec<f64>>,
     pub river_release: Vec<Vec<f64>>,
     /// Downstream arrival volume, m³, by reach and receiving time cell.
@@ -220,10 +221,9 @@ pub struct Controls {
     pub reserve_capacity: Option<crate::ReserveCapacity>,
     pub commitment: Vec<Vec<bool>>,
     pub unit_flow: Vec<Vec<f64>>,
-    /// Withdrawal from the source reservoir, m³/s. It is a command for a river
-    /// without a passage. Otherwise the entry has no effect: the level and the
-    /// opening determine what flows through a passage, and a river that starts
-    /// at a river junction withdraws nothing.
+    /// Water that each river draws from its source reservoir, m³/s, by river and
+    /// operating interval. Water from tunnels, plants and natural inflow comes on
+    /// top. The entry has no effect for a river that starts at a river junction.
     pub river_withdrawal: Vec<Vec<f64>>,
     /// Opening of the gate of each tunnel, 1 without a gate.
     pub tunnel_opening: Vec<Vec<f64>>,
@@ -273,9 +273,9 @@ impl Schedule {
             unit_flow: map_rows(&self.unit_flow, |g, row| {
                 mesh(self.time.unit_flow(g))?.mean_row(row, 0.)
             })?,
-            river_withdrawal: map_rows(&self.river_withdrawal, |e, row| {
-                // Only a passage lets the withdrawal vary within an interval.
-                let mesh = mesh(self.time.river_withdrawal(e))?;
+            river_withdrawal: map_rows(&self.river_withdrawal, |r, row| {
+                // The hydraulic solution can add rounding errors to the command.
+                let mesh = mesh(self.time.river_withdrawal(r))?;
                 held(&mesh, row).or_else(|_| mesh.mean_row(row, 0.))
             })?,
             tunnel_opening: map_rows(&self.tunnel_opening, |e, row| {
@@ -462,10 +462,10 @@ impl Controls {
             .river_withdrawal
             .iter()
             .enumerate()
-            .map(|(e, row)| {
+            .map(|(r, row)| {
                 row.iter()
                     .enumerate()
-                    .map(|(t, &q)| q.clamp(0., operating.greatest_withdrawal(e, t)))
+                    .map(|(t, &q)| q.clamp(0., operating.greatest_withdrawal(r, t)))
                     .collect()
             })
             .collect();

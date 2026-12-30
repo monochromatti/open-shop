@@ -12,8 +12,7 @@
 //! ```
 
 use crate::model::{Node, PreparedPlant};
-use crate::operation::history::previous_sum;
-use crate::operation::limit_equations::object_histories;
+use crate::operation::limit_equations::previous_mean;
 use crate::operation::limits::{
     FlowOrPower, Machine, Measured, Part, Stored, measured, validate_values,
 };
@@ -212,7 +211,8 @@ pub(crate) fn observe(
     let found = found.map_err(invalid)?;
     validate_values(case, limit).map_err(invalid)?;
     let x = course(case, plants, schedule, limit, &found)?;
-    let (grid, window, rate) = (&case.grid, limit.observed(), limit.measure == Measure::Rate);
+    let (grid, window) = (&case.grid, limit.observed());
+    let is_rate = limit.measure == Measure::Rate;
     let (start, end) = (grid[0], grid[grid.len() - 1]);
     let pairs =
         |times: &[f64]| -> Vec<[f64; 2]> { times.windows(2).map(|w| [w[0], w[1]]).collect() };
@@ -231,11 +231,11 @@ pub(crate) fn observe(
         return Err(invalid("a course is read by its value".into()));
     }
     // A held state changes from one window to the next, as a mean does.
-    let measured_rate = match &found {
-        Measured::FlowOrPower(rate) => Some(rate),
+    let flow_or_power = match &found {
+        Measured::FlowOrPower(quantity) => Some(quantity),
         _ => None,
     };
-    let means = measured_rate.is_some();
+    let means = flow_or_power.is_some();
     let held = means || (!x.pointwise() && limit.measure != Measure::Value);
     let values = match limit.measure {
         Measure::Value if *window == Window::Always => {
@@ -247,38 +247,29 @@ pub(crate) fn observe(
         Measure::Value => windows.iter().map(|w| x.at(w[0], false)).collect(),
         Measure::Range => windows.iter().map(|&[a, b]| x.range(a, b)).collect(),
         _ if !held => {
-            let change =
-                |[a, b]: [f64; 2]| (x.at(b, true) - x.at(a, false)) / if rate { b - a } else { 1. };
+            let change = |[a, b]: [f64; 2]| {
+                (x.at(b, true) - x.at(a, false)) / if is_rate { b - a } else { 1. }
+            };
             windows.iter().copied().map(change).collect()
         }
         _ => {
-            if rate && *window != Window::Intervals {
+            if is_rate && *window != Window::Intervals {
                 return Err(invalid("the rate of a mean is read in intervals".into()));
             }
             // The mean and middle of the interval before the start, if known.
-            let own = !limit.history.is_empty();
-            let past = own.then(|| vec![&limit.history]);
-            let past = past.or_else(|| object_histories(case, plants, measured_rate?));
-            let previous = match (past, window) {
-                (Some(past), Window::Intervals) => {
-                    previous_sum(past.into_iter(), case.previous_hours())?
+            let previous = match (flow_or_power, window) {
+                (Some(quantity), Window::Intervals) => {
+                    previous_mean(case, plants, limit, quantity)?
                 }
                 _ => None,
             };
-            // Without a value of the added flow before the start, the first change is unknown.
-            let mut before = previous.and_then(|p| {
-                let inflow = match measured_rate {
-                    Some(FlowOrPower::Flow { inflow, .. }) if !own => inflow.before(start)?,
-                    _ => 0.,
-                };
-                Some((p.mean + inflow, start - p.hours / 2.))
-            });
+            let mut before = previous.map(|p| (p.mean, start - p.hours / 2.));
             let mut values = Vec::new();
             windows.retain(|&[a, b]| {
                 let (mean, middle) = (x.mean(a, b), (a + b) / 2.);
                 let first = before.replace((mean, middle));
                 let change = first.map(|(previous, from)| {
-                    (mean - previous) / if rate { middle - from } else { 1. }
+                    (mean - previous) / if is_rate { middle - from } else { 1. }
                 });
                 values.extend(change);
                 change.is_some()

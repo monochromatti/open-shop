@@ -12,7 +12,8 @@ use num_dual::DualNum;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
-pub(crate) enum HeadLimit {
+/// A limit of a machine that a span of heads can exceed between its ends.
+pub(crate) enum HeadSpanLimit {
     UpperPower,
     LowerPower,
     Efficiency,
@@ -24,11 +25,20 @@ pub(crate) struct HeadEnvelope {
     pub flow: Bounds,
 }
 
+/// Which limits need equations for the heads between two instants, because those
+/// at the instants do not imply them.
+#[derive(Clone, Copy)]
+pub(crate) struct HeadSpanLimits {
+    pub power: bool,
+    pub efficiency: bool,
+    pub flow: bool,
+}
+
 /// Restrictions not implied by the declared flow and head box. Computed once
 /// from the calibration, independent of the hydraulic mesh.
 #[derive(Clone, Copy)]
 pub(crate) struct MachineDomain {
-    pub head_span_required: [bool; 4],
+    pub head_span: HeadSpanLimits,
     pub flow_envelope_required: [bool; 2],
     pub efficiency_bounds: Bounds,
 }
@@ -196,12 +206,11 @@ pub(crate) fn required_constraints(u: &Unit) -> MachineDomain {
         _ => [false; 2],
     };
     MachineDomain {
-        head_span_required: [
-            !increasing,
-            !increasing,
-            !efficiency_bounded,
-            !flow_monotone && (u.pump_characteristic.is_some() || flow.iter().any(|&v| v)),
-        ],
+        head_span: HeadSpanLimits {
+            power: !increasing,
+            efficiency: !efficiency_bounded,
+            flow: !flow_monotone && (u.pump_characteristic.is_some() || flow.iter().any(|&v| v)),
+        },
         flow_envelope_required: flow,
         efficiency_bounds: Bounds::new(
             (emin - guard).max(u.minimum_efficiency),
@@ -218,12 +227,12 @@ pub(crate) struct HeadRange<D> {
     pub at_lower: D,
 }
 impl<D: Copy> HeadRange<D> {
-    pub fn component(&self, component: HeadLimit) -> D {
+    pub fn component(&self, component: HeadSpanLimit) -> D {
         match component {
-            HeadLimit::UpperPower => self.upper,
-            HeadLimit::LowerPower => self.lower,
-            HeadLimit::Efficiency => self.efficiency,
-            HeadLimit::Flow => self.flow,
+            HeadSpanLimit::UpperPower => self.upper,
+            HeadSpanLimit::LowerPower => self.lower,
+            HeadSpanLimit::Efficiency => self.efficiency,
+            HeadSpanLimit::Flow => self.flow,
         }
     }
 }

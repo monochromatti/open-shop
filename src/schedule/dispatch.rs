@@ -13,7 +13,7 @@ use crate::{
 };
 use std::time::Instant;
 
-use super::refinement::{Replay, TimeRefinement};
+use super::refinement::Replayed;
 
 /// What a dispatch of fixed on/off decisions is for.
 #[derive(Clone, Copy, PartialEq)]
@@ -363,8 +363,7 @@ enum Check {
     Accepted,
     /// Another choice of steps will not help.
     Final,
-    /// With the finer schedule and its step errors.
-    Refine(Box<(Schedule, TimeRefinement)>),
+    Refine(Box<Replayed>),
     /// The hydraulic equations have no solution on the steps of one component,
     /// if known.
     Failed(Option<usize>),
@@ -527,11 +526,8 @@ impl Improvement<'_, '_> {
             .physics()
             .replay_before(result, accuracy, self.deadline)
         {
-            Ok((fine, time_error, refinement)) => {
-                let replay = result.replay.insert(Replay {
-                    validation: fine.validation.clone(),
-                    time_error,
-                });
+            Ok(replayed) => {
+                let replay = result.replay.insert(replayed.replay());
                 let same_violation = replay.time_error.converged()
                     && !replay.validation.feasible
                     && !result.validation.feasible;
@@ -540,7 +536,7 @@ impl Improvement<'_, '_> {
                 } else if same_violation {
                     Check::Final
                 } else {
-                    Check::Refine(Box::new((fine, refinement)))
+                    Check::Refine(Box::new(replayed))
                 })
             }
             Err(Error::HydraulicStep { component, .. }) => Ok(Check::Failed(Some(component))),
@@ -601,16 +597,15 @@ impl Improvement<'_, '_> {
         result: &Schedule,
         check: Check,
     ) -> Result<Option<(StartingPoint, Goal)>, Error> {
-        let (fine, component) = match check {
-            Check::Refine(fine) => (Some(*fine), None),
+        let (replayed, component) = match check {
+            Check::Refine(replayed) => (Some(replayed), None),
             Check::Failed(component) => (None, component),
             Check::Accepted | Check::Final => return Ok(None),
         };
         let mut steps = result.time.steps();
-        let excess = fine
-            .as_ref()
-            .map_or(f64::INFINITY, |(fine, _)| fine.validation.operating_limits);
-        let resolved = fine.as_ref().is_some_and(|(_, r)| r.resolved());
+        let replayed = replayed.as_deref();
+        let excess = replayed.map_or(f64::INFINITY, |r| r.finer.validation.operating_limits);
+        let resolved = replayed.is_some_and(|r| r.refinement.resolved());
         // Where the steps resolve the flows and only the limits remain
         // exceeded, moving them inward suffices while that works.
         let limits_only = resolved && excess <= self.excess / 2.;
@@ -622,7 +617,7 @@ impl Improvement<'_, '_> {
         } else if !limits_only {
             steps = self.problem().next_steps(
                 result,
-                fine.as_ref().map(|(fine, refinement)| (fine, refinement)),
+                replayed,
                 &self.options.time_accuracy,
                 self.deadline,
             )?;
@@ -631,14 +626,14 @@ impl Improvement<'_, '_> {
         if same_steps && !resolved {
             return Ok(None);
         }
-        let initial = fine.as_ref().map_or(result, |(fine, _)| fine);
+        let initial = replayed.map_or(result, |r| &r.finer);
         let point = StartingPoint::from_schedule(self.problem(), initial)?;
         let steps = self.case.on_steps(&steps, self.deadline)?;
-        if let Some(fine) = fine.as_ref().and_then(|(_, r)| r.ranges.as_ref()) {
+        if let Some(finer) = replayed.and_then(|r| r.refinement.ranges.as_ref()) {
             let coarse = OperatingPoints::operating_ranges(self.physics(), result, self.deadline)?;
             let physical = &self.case.data.operating;
             let previous = self.limits.as_ref().unwrap_or(physical);
-            let restricted = previous.restricted(physical, &coarse, fine);
+            let restricted = previous.restricted(physical, &coarse, finer);
             // Neither the steps nor any limit explains the excess.
             if resolved && restricted.is_none() {
                 return Ok(None);

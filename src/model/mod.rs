@@ -250,8 +250,9 @@ pub struct Boundary {
     pub head: crate::Series,
 }
 
-/// Signed flow through a passive pressure connection. A closed opening
-/// disconnects pressure and fixes flow to zero; it does not equate the heads.
+/// Joins two points, whose water levels drive the flow in either direction. It
+/// also describes a channel, weir or gate. Only a tunnel that discharges into a
+/// river flows one way. A shut gate separates the levels and stops the flow.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tunnel {
@@ -570,7 +571,9 @@ pub struct HydroSystem {
     pub rivers: Vec<River>,
 }
 
-/// A river reach with a fixed travel time. Reservoir sources have optimized
+/// Carries released water downstream with a fixed travel time. The level at its
+/// lower end does not affect the flow. A channel that can flow both ways is a
+/// [`Tunnel`] instead. Reservoir sources have optimized
 /// releases. Other source/target names denote internal river junctions; all
 /// arriving water is divided according to the outgoing allocation fractions.
 /// Discharge is m³/s, delay and history times are hours, inventory is m³.
