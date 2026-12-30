@@ -67,27 +67,14 @@
   #text(size: 26pt, fill: accent, body)
 ]
 
-#let guide-entry(target, title) = block(above: 10pt)[
-  #link(target, text(size: 9pt, weight: "bold", title)) \
-  #context text(size: 8.5pt, fill: muted)[Page #counter(page).at(target).first()]
+#let abstract-block(body) = block(
+  width: 100%,
+  inset: (top: 9pt, bottom: 10pt),
+  stroke: (top: 0.6pt + rule, bottom: 0.6pt + rule),
+)[
+  #set text(size: 10pt)
+  #set par(leading: 0.55em, first-line-indent: 0pt)
+  #text(size: 9pt, weight: "bold", fill: accent, smallcaps[Abstract])
+  #parbreak()
+  #body
 ]
-
-#let abstract-block(body) = grid(
-  columns: (29mm, 1fr),
-  gutter: 7mm,
-  {
-    set par(justify: false, leading: 0.5em, first-line-indent: 0pt)
-    text(size: 8.5pt, fill: muted, smallcaps[In this article])
-    guide-entry(<sec:water>, [Physical model])
-    guide-entry(<sec:solution>, [Solution and checks])
-    guide-entry(<sec:graphs>, [Curve equations and bounds])
-  },
-  block(inset: (top: 9pt, bottom: 10pt),
-    stroke: (top: 0.6pt + rule, bottom: 0.6pt + rule))[
-    #set text(size: 10pt)
-    #set par(leading: 0.55em, first-line-indent: 0pt)
-    #text(size: 9pt, weight: "bold", fill: accent, smallcaps[Abstract])
-    #parbreak()
-    #body
-  ],
-)

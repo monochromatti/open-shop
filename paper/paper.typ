@@ -19,6 +19,9 @@
   schedule can violate storage limits between operating decisions.
 ]
 
+#outline(depth: 2)
+#pagebreak(weak: true)
+
 = Introduction
 
 A hydropower operator can generate electricity when prices are high
