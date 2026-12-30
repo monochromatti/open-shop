@@ -113,7 +113,7 @@ impl DispatchVariables {
         for (ids, row) in self
             .junction_head
             .iter()
-            .zip(&schedule.head[case.system.reservoirs.len()..])
+            .zip(&schedule.head[problem.data.topology.nodes.junctions()])
         {
             set(ids, row, 0., 1.);
         }

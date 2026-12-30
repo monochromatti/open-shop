@@ -497,11 +497,9 @@ impl HydraulicLayout {
         base: usize,
     ) -> Result<Self, Error> {
         let s = &case.system;
-        let node_grid: Vec<_> = components
-            .node
-            .iter()
-            .map(|&c| component_grid[c])
-            .chain(std::iter::repeat_n(base, s.boundaries.len()))
+        // A boundary has a prescribed head and belongs to no component.
+        let node_grid: Vec<_> = (0..topology.nodes.len())
+            .map(|n| components.node.get(n).map_or(base, |&c| component_grid[c]))
             .collect();
         // At least one unknown-head endpoint determines the partition.
         // If both are unknown, the pressure graph places them together.

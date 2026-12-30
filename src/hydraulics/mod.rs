@@ -16,7 +16,7 @@ use crate::numerics::accuracy::{EQUATION, HEAD, LINEAR};
 use crate::{
     Controls, Error, PreparedProblem, Schedule,
     deadline::Deadline,
-    model::time_layout::HydraulicLayout,
+    model::{Node, time_layout::HydraulicLayout},
     numerics::time_grid::{TimeDiscretization, map_rows},
     river::{Routing, TransferEquation},
 };
@@ -32,13 +32,12 @@ pub(crate) fn hydraulic_heads(
     layout: &HydraulicLayout,
     storage: &[Vec<f64>],
     columns: &[f64],
-    junction_head: Vec<Vec<f64>>,
+    junction_head: &[Vec<f64>],
 ) -> Vec<Vec<f64>> {
-    case.system
-        .reservoirs
-        .iter()
-        .enumerate()
-        .map(|(r, reservoir)| {
+    let nodes = case.system.nodes();
+    let heads = |node| match node {
+        Node::Reservoir(r) => {
+            let level = &case.system.reservoirs[r].level;
             storage[r]
                 .windows(2)
                 .enumerate()
@@ -50,19 +49,18 @@ pub(crate) fn hydraulic_heads(
                     };
                     routing.head_rules[r][t]
                         .terms(path)
-                        .map(|(a, b, weight)| {
-                            weight * reservoir.level.trial_mean_level(volume(a), volume(b))
-                        })
+                        .map(|(a, b, weight)| weight * level.trial_mean_level(volume(a), volume(b)))
                         .sum()
                 })
                 .collect()
-        })
-        .chain(junction_head)
-        .chain(operating.boundaries.iter().enumerate().map(|(i, heads)| {
-            let cells = layout.node(case.system.nodes().boundary(i)).interval.iter();
-            cells.map(|&j| heads[j]).collect()
-        }))
-        .collect()
+        }
+        Node::Junction(j) => junction_head[j].clone(),
+        Node::Boundary(b) => {
+            let cells = layout.node(nodes.boundary(b)).interval.iter();
+            cells.map(|&j| operating.boundaries[b][j]).collect()
+        }
+    };
+    nodes.iter().map(heads).collect()
 }
 
 pub(crate) struct HydraulicState {
@@ -82,10 +80,7 @@ struct Workspace<D> {
 impl<D: DualNum<Primitive = f64> + Copy> Workspace<D> {
     fn new(p: &PreparedProblem<'_>) -> Self {
         Self {
-            head: vec![
-                D::from(0.);
-                p.data.topology.incidence.len() + p.case().system.boundaries.len()
-            ],
+            head: vec![D::from(0.); p.data.topology.nodes.len()],
             flow: vec![D::from(0.); p.case().system.units.len()],
             transfers: Vec::new(),
         }
@@ -385,8 +380,8 @@ impl HydraulicStep<'_, '_> {
         for (i, &j) in domain.junctions.iter().enumerate() {
             w.head[nodes.junction(j)] = x[at.heads + i] * self.scales[at.heads + i];
         }
-        for (b, head) in p.data.operating.boundary_heads(j).enumerate() {
-            w.head[nodes.boundary(b)] = D::from(head);
+        for (b, heads) in p.data.operating.boundaries.iter().enumerate() {
+            w.head[nodes.boundary(b)] = D::from(heads[j]);
         }
         // Water entering a node through units and tunnels, besides `inflow`.
         let net_flow = |node: usize, inflow: f64| {
@@ -689,13 +684,14 @@ impl<'a> PressureSystems<'a> {
         let j = p.mesh.interval[interval];
         let mut state = HydraulicState {
             storage: storage.to_vec(),
-            head: s
-                .reservoirs
-                .iter()
-                .zip(storage)
-                .map(|(r, v)| r.level.trial_level(*v))
-                .chain(std::iter::repeat_n(0., topology.junctions.len()))
-                .chain(p.data.operating.boundary_heads(j))
+            // A junction's head follows below, or stays zero in a system
+            // that is not evaluated.
+            head: (topology.nodes.iter())
+                .map(|node| match node {
+                    Node::Reservoir(r) => s.reservoirs[r].level.trial_level(storage[r]),
+                    Node::Junction(_) => 0.,
+                    Node::Boundary(b) => p.data.operating.boundaries[b][j],
+                })
                 .collect(),
             tunnel_flow: vec![0.; s.tunnels.len()],
             river_withdrawal: vec![0.; s.rivers.len()],
@@ -763,21 +759,22 @@ fn hydraulic_step_in_domain(
         .copied()
         .filter(|&g| controls.commitment[g][j])
         .collect();
-    let known_head: Vec<_> = s
-        .reservoirs
-        .iter()
-        .enumerate()
-        .map(|(r, v)| v.level.trial_level(previous[r]))
-        .chain(p.data.operating.boundary_heads(j))
-        .collect();
+    let nodes = topology.nodes;
     let junctions = &p.data.operating.junctions;
-    let mean = known_head.iter().sum::<f64>() / known_head.len().max(1) as f64;
-    let head: Vec<_> = known_head[..s.reservoirs.len()]
-        .iter()
-        .copied()
-        .chain(junctions.iter().enumerate().map(|(i, ranges)| {
-            // Bounds initialize the numerical guess; Newton still solves
-            // the original equations and can reveal a bound violation.
+    let level = |r: usize| s.reservoirs[r].level.trial_level(previous[r]);
+    let outside = |b: usize| p.data.operating.boundaries[b][j];
+    let surfaces = (nodes.iter()).filter_map(|node| match node {
+        Node::Reservoir(r) => Some(level(r)),
+        Node::Junction(_) => None,
+        Node::Boundary(b) => Some(outside(b)),
+    });
+    let mean = surfaces.sum::<f64>() / nodes.surfaces().count() as f64;
+    let head = nodes.iter().map(|node| match node {
+        Node::Reservoir(r) => level(r),
+        // Bounds initialize the numerical guess; Newton still solves the
+        // original equations and can reveal a bound violation.
+        Node::Junction(i) => {
+            let ranges = &junctions[i];
             controls
                 .head_guess
                 .as_ref()
@@ -791,9 +788,10 @@ fn hydraulic_step_in_domain(
                 .or_else(|| reference.map(|v| v.head[topology.nodes.junction(i)]))
                 .unwrap_or(mean)
                 .clamp(ranges[j].min, ranges[j].max)
-        }))
-        .chain(p.data.operating.boundary_heads(j))
-        .collect();
+        }
+        Node::Boundary(b) => outside(b),
+    });
+    let head: Vec<_> = head.collect();
     let laws: Vec<_> = domain
         .tunnels
         .iter()

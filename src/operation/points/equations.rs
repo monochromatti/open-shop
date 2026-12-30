@@ -41,6 +41,7 @@ use crate::{
         head_limits::{HeadEnvelope, HeadLimit},
         machine_head,
     },
+    model::Node,
     numerics::{VariableForm, time_grid::TimeDiscretization},
     operation::data::{TunnelPosition, output_range, output_scales},
     optimization::{
@@ -393,20 +394,13 @@ impl<'a, 'm> PointEquations<'a, 'm> {
     /// pressure systems are zero and unused.
     fn heads(&mut self, at: &Instant<'_>) -> Result<Vec<Expr<'m>>, Error> {
         let (p, zero) = (self.problem, self.zero);
-        let nr = p.case().system.reservoirs.len();
-        let mut head = Vec::new();
-        for n in p.data.topology.nodes.balanced() {
-            head.push(if !at.point.has_node(p, n) {
-                zero
-            } else if n < nr {
-                self.reservoir_head(at, n)?
-            } else {
-                self.junction_head(at, n)?
-            });
-        }
-        let boundaries = p.data.operating.boundary_heads(at.j);
-        head.extend(boundaries.map(|h| zero + h));
-        Ok(head)
+        let head = |(n, node)| match node {
+            Node::Boundary(b) => Ok(zero + p.data.operating.boundaries[b][at.j]),
+            _ if !at.point.has_node(p, n) => Ok(zero),
+            Node::Reservoir(r) => self.reservoir_head(at, r),
+            Node::Junction(j) => self.junction_head(at, j),
+        };
+        p.data.topology.nodes.iter().enumerate().map(head).collect()
     }
 
     /// `H = level(V)` at the storage vertices that instants observe.
@@ -491,9 +485,9 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         Ok(head.into())
     }
 
-    fn junction_head(&self, at: &Instant<'_>, node: usize) -> Result<Expr<'m>, Error> {
+    fn junction_head(&self, at: &Instant<'_>, junction: usize) -> Result<Expr<'m>, Error> {
         let p = self.problem;
-        let junction = node - p.case().system.reservoirs.len();
+        let node = p.data.topology.nodes.junction(junction);
         let range = p.data.operating.junctions[junction][at.j];
         let cell = at.point.rate_cell(p.layout.node(node));
         let guess = self.guess(

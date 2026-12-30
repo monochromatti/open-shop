@@ -166,7 +166,7 @@ pub(crate) fn evaluate(
         layout,
         &states.storage,
         &columns,
-        states.junction_head,
+        &states.junction_head,
     );
     let machines = MachineTrajectories::new(case, topology, layout, &head, &unit_flow);
     // Limits, income and errors are assessed below from the physical rows.

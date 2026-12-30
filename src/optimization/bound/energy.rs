@@ -390,9 +390,8 @@ impl<'a, 'm> Account<'a, 'm> {
     }
 
     fn is_junction(&self, node: usize) -> bool {
-        let system = &self.problem.case().system;
-        let first = system.reservoirs.len();
-        (first..first + self.problem.data.topology.junctions.len()).contains(&node)
+        let nodes = self.problem.data.topology.nodes;
+        nodes.junctions().contains(&node)
     }
 
     fn step(&self, t: usize, j: usize) -> Result<Step<'m>, Error> {

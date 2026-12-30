@@ -5,7 +5,7 @@ use crate::{
     deadline::Deadline,
     economics::water_value_change,
     model::{
-        Topology,
+        Node, Topology,
         time_layout::{HydraulicLayout, TimeSteps},
     },
     numerics::{LinearForm, time_grid::TimeDiscretization},
@@ -50,12 +50,18 @@ impl<'a> PreparedProblem<'a> {
     /// mid-range junction head and fixed boundary head.
     pub fn initial_heads(&self) -> Vec<f64> {
         let s = &self.case().system;
-        s.reservoirs
-            .iter()
-            .map(|r| r.level.trial_level(r.initial_storage))
-            .chain((self.data.operating.junctions.iter()).map(|j| (j[0].min + j[0].max) / 2.))
-            .chain(self.data.operating.boundary_heads(0))
-            .collect()
+        let operating = &self.data.operating;
+        let head = |node| match node {
+            Node::Reservoir(r) => {
+                let reservoir = &s.reservoirs[r];
+                reservoir.level.trial_level(reservoir.initial_storage)
+            }
+            Node::Junction(j) => {
+                (operating.junctions[j][0].min + operating.junctions[j][0].max) / 2.
+            }
+            Node::Boundary(b) => operating.boundaries[b][0],
+        };
+        self.data.topology.nodes.iter().map(head).collect()
     }
 
     pub fn new(case: &'a ScheduleCase) -> Result<Self, Error> {

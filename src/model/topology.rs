@@ -69,6 +69,10 @@ impl Nodes {
     pub fn surfaces(self) -> impl Iterator<Item = usize> + Clone {
         (0..self.reservoirs).chain(self.boundaries())
     }
+    /// Every node in order, from which lists by node are built.
+    pub fn iter(self) -> impl ExactSizeIterator<Item = Node> {
+        (0..self.len()).map(move |n| self.node(n))
+    }
     pub fn node(self, n: usize) -> Node {
         match n {
             n if n < self.junction(0) => Node::Reservoir(n),
@@ -226,13 +230,12 @@ impl ScheduleCase {
         }
         let junctions = s.junctions();
         let mut nodes = HashMap::new();
-        for name in s
-            .reservoirs
-            .iter()
-            .map(|r| r.name.as_str())
-            .chain(junctions.iter().copied())
-            .chain(s.boundaries.iter().map(|b| b.name.as_str()))
-        {
+        for node in s.nodes().iter() {
+            let name = match node {
+                Node::Reservoir(r) => s.reservoirs[r].name.as_str(),
+                Node::Junction(j) => junctions[j],
+                Node::Boundary(b) => s.boundaries[b].name.as_str(),
+            };
             let i = nodes.len();
             if name.is_empty() || nodes.insert(name, i).is_some() {
                 return Err(Error::Input(
@@ -504,9 +507,9 @@ impl ScheduleCase {
         // whose trees contain at most one fixed-head node (reservoir or boundary).
         // A loop or a path between fixed heads would leave the flow split
         // undetermined, so it is rejected rather than given artificial friction.
-        let fixed = |n| n < s.reservoirs.len() || n >= tunnel_incidence.len();
         let mut root: Vec<usize> = (0..nodes.len()).collect();
-        let mut fixed: Vec<bool> = (0..nodes.len()).map(fixed).collect();
+        let fixed = s.nodes().iter().map(|n| !matches!(n, Node::Junction(_)));
+        let mut fixed: Vec<bool> = fixed.collect();
         fn find(root: &mut [usize], mut n: usize) -> usize {
             while root[n] != n {
                 root[n] = root[root[n]];

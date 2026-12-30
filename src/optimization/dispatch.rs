@@ -43,7 +43,7 @@ use super::{
     commitment, nlp,
     start::{DiscreteControls, StartingPoint},
 };
-use crate::model::PreparedTunnel;
+use crate::model::{Node, PreparedTunnel};
 use crate::operation::limit_equations::LimitVariables;
 use crate::operation::limit_equations::OperatingExpressions;
 use crate::operation::limits::State;
@@ -727,7 +727,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let (m, zero, problem) = (self.m, self.zero, self.problem);
         let s = &problem.case().system;
         let layout = &problem.layout;
-        let mut head = Vec::new();
+        let mut levels = Vec::new();
         for (r, reservoir) in s.reservoirs.iter().enumerate() {
             self.deadline.check()?;
             let c = &reservoir.level;
@@ -780,22 +780,22 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 };
                 values.push(level);
             }
-            head.push(values);
+            levels.push(values);
         }
-        head.extend(
-            self.x
-                .junction_head
-                .iter()
-                .map(|row| row.iter().map(|&h| Expr::from(h)).collect()),
-        );
         let nodes = problem.data.topology.nodes;
-        head.extend(
-            (self.problem.data.operating.boundaries.iter().enumerate()).map(|(i, heads)| {
-                let cells = &layout.node(nodes.boundary(i)).interval;
-                cells.iter().map(|&j| zero + heads[j]).collect()
-            }),
-        );
-        Ok(head)
+        let head = |node| match node {
+            Node::Reservoir(r) => std::mem::take(&mut levels[r]),
+            Node::Junction(j) => (self.x.junction_head[j].iter())
+                .map(|&h| h.into())
+                .collect(),
+            Node::Boundary(b) => {
+                let cells = layout.node(nodes.boundary(b)).interval.iter();
+                cells
+                    .map(|&j| zero + problem.data.operating.boundaries[b][j])
+                    .collect()
+            }
+        };
+        Ok(nodes.iter().map(head).collect())
     }
 
     /// Level-band windows: every sampled mean level lies within

@@ -556,11 +556,6 @@ impl<'a> OutputLimits<'a> {
 }
 
 impl OperatingData {
-    /// Water level of every boundary in one interval.
-    pub fn boundary_heads(&self, interval: usize) -> impl Iterator<Item = f64> + '_ {
-        self.boundaries.iter().map(move |heads| heads[interval])
-    }
-
     /// The output of every unit, then of every plant.
     pub fn outputs<'a>(&'a self, topology: &'a Topology) -> impl Iterator<Item = Output<'a>> {
         let units = (0..self.units.len()).map(|g| Output {

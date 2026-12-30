@@ -4,6 +4,7 @@ use crate::hydraulics::passage::LossLaw;
 use crate::numerics::accuracy::EQUATION;
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve,
+    model::Node,
     optimization::bound::hydraulics::{Network, PressureVariables},
     optimization::nlp::linear_expression,
 };
@@ -211,19 +212,21 @@ impl<'m> Network<'_, 'm> {
         let mesh = &problem.mesh;
         let nt = mesh.dt.len();
         let nr = s.reservoirs.len();
-        variable!(model, head_scaled[n in 0..nr+problem.data.topology.junctions.len(),t in 0..nt]);
-        let head: Vec<Vec<Expr<'_>>> = (problem.data.topology.nodes.balanced())
-            .map(|n| {
-                (0..nt)
+        variable!(model, head_scaled[n in problem.data.topology.nodes.balanced(),t in 0..nt]);
+        let nodes = problem.data.topology.nodes;
+        let head: Vec<Vec<Expr<'_>>> = (nodes.iter().enumerate())
+            .map(|(n, node)| match node {
+                Node::Boundary(b) => {
+                    let heads = &problem.data.operating.boundaries[b];
+                    let cells = mesh.interval.iter();
+                    cells.map(|&j| self.zero + heads[j]).collect()
+                }
+                _ => (0..nt)
                     .map(|t| (head_scaled[[n, t]] * self.head_unit).into())
-                    .collect()
+                    .collect(),
             })
-            .chain(problem.data.operating.boundaries.iter().map(|heads| {
-                let cells = mesh.interval.iter();
-                cells.map(|&j| self.zero + heads[j]).collect()
-            }))
             .collect();
-        for n in problem.data.topology.nodes.balanced() {
+        for n in nodes.balanced() {
             for (t, row) in domains.iter().enumerate() {
                 let b = row[n];
                 model.set_bounds(

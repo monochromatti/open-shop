@@ -565,8 +565,6 @@ impl<'m> Master<'m> {
             &problem.mesh,
             &problem.routing,
         );
-        let nr = system.reservoirs.len();
-        let nc = case.intervals();
         let nt = mesh.dt.len();
         let storage_domains = StorageDomains::new(problem, column_bounds, volumes)?;
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
@@ -582,6 +580,7 @@ impl<'m> Master<'m> {
             model.fix(storage[[r, 0]], (reservoir.initial_storage - base) / range)?;
         }
         for node in topology.nodes.balanced() {
+            let reservoir = system.reservoirs.get(node);
             for t in 0..nt {
                 let mut net = zero;
                 for &(g, sign) in &topology.incidence[node] {
@@ -590,15 +589,14 @@ impl<'m> Master<'m> {
                 for &(e, sign) in &topology.tunnel_incidence[node] {
                     net = net + tunnel[[e, t]] * sign;
                 }
-                if node < nr {
-                    let range =
-                        system.reservoirs[node].storage.max - system.reservoirs[node].storage.min;
+                if let Some(reservoir) = reservoir {
+                    let volume = &reservoir.storage;
+                    let range = volume.max - volume.min;
                     let inflow = operating.reservoirs[node].inflow[mesh.interval[t]];
                     let river = linear_expression(&routing.reservoir_net[node][t], columns, zero);
                     let change = (storage[[node, t + 1]] - storage[[node, t]])
                         * (range / (3600. * mesh.dt[t]) / flow_scale);
                     constraint!(model, change == net + (river + inflow) / flow_scale);
-                    let volume = &system.reservoirs[node].storage;
                     let bounds = operating.reservoirs[node].interval_storage[mesh.interval[t]];
                     self.constrain_storage_swings(
                         problem,
@@ -626,7 +624,7 @@ impl<'m> Master<'m> {
                     .grid
                     .partition_point(|&t0| t0 <= release.grid[t])
                     .saturating_sub(1)
-                    .min(nc - 1);
+                    .min(case.intervals() - 1);
                 // Many transport cells carry convex combinations of bounded
                 // upstream releases. Omit only rows implied by their domains.
                 let capacity = operating.river_capacity[r][interval];
