@@ -75,6 +75,8 @@ pub(crate) struct ReservoirData {
 /// Limit on the difference between two water levels, m.
 #[derive(Clone)]
 pub(crate) struct HeadDifferenceLimit {
+    /// Index of the limit in the case.
+    pub limit: usize,
     pub from: usize,
     pub to: usize,
     pub when: Option<State>,
@@ -773,10 +775,12 @@ impl OperatingData {
             .collect();
         let head_differences = limits
             .iter()
-            .filter_map(|l| match l.measured {
+            .enumerate()
+            .filter_map(|(limit, l)| match l.measured {
                 Measured::Head(from, to) => {
                     let [a, b] = [from, to].map(|n| level_range(case, topology.nodes, n));
                     Some(HeadDifferenceLimit {
+                        limit,
                         from,
                         to,
                         when: l.when,

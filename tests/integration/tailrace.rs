@@ -86,7 +86,7 @@ fn loss_interpolates_between_receiving_levels_on_independent_discharge_knots() {
 
 #[test]
 fn the_outlet_of_a_plant_is_a_passage_that_can_carry_all_units() {
-    let accepts = |outlet| SchedulingProblem::new(&case(105., plant_with(outlet))).is_ok();
+    let accepts = |outlet| Problem::new(&case(105., plant_with(outlet))).is_ok();
     let curve = |flow, loss| TableCurve::new(vec![0., flow], vec![0., loss]).unwrap();
     assert!(accepts(vec![Element::measured_loss(curve(60., 1.))]));
     assert!(accepts(vec![Element::Sill { level: 90. }]));
@@ -190,7 +190,7 @@ fn plans_with_other_outlets_meet_their_equations_and_bounds() {
     const GAP: f64 = 3e-3;
     for (outlet, expected) in outlets() {
         let c = case_with_rising_lake(&outlet);
-        let s = SchedulingProblem::new(&c)
+        let s = Problem::new(&c)
             .unwrap()
             .solve(&with_gap(GAP))
             .unwrap()
@@ -222,12 +222,8 @@ fn optimized_dispatch_uses_the_receiving_level_slice() {
             slope: 1e-5,
             curvature: 0.,
         };
-        let mut problem = SchedulingProblem::new(&c).unwrap();
-        let s = problem
-            .solve(&SolveOptions::default())
-            .unwrap()
-            .schedule
-            .unwrap();
+        let problem = Problem::new(&c).unwrap();
+        let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
         let flows = [s.unit_flow[0][0], s.unit_flow[1][0]];
         let initial = receiving;
         let receiving = s.head[1][0];
@@ -243,7 +239,7 @@ fn optimized_dispatch_uses_the_receiving_level_slice() {
             assert!((s.unit_head[g][0] - head).abs() < 1e-6);
         }
         replay_finer(&problem, &s);
-        let bounded = SchedulingProblem::new(&c)
+        let bounded = Problem::new(&c)
             .unwrap()
             .solve(&with_gap(1e-4))
             .unwrap()

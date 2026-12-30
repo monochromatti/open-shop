@@ -104,12 +104,8 @@ fn fixtures_solve_to_verified_schedules_with_independent_water_and_value() {
             // The full day only lengthens the unit commitment search.
             case.grid.truncate(13);
         }
-        let mut problem = SchedulingProblem::new(&case).unwrap();
-        let s = problem
-            .solve(&SolveOptions::default())
-            .unwrap()
-            .schedule
-            .unwrap();
+        let problem = Problem::new(&case).unwrap();
+        let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
         check_water(&case, &s).unwrap_or_else(|e| panic!("{name}: {e}"));
         let objective = recompute_objective(&case, &s);
         assert!(
@@ -125,7 +121,7 @@ fn fixtures_solve_to_verified_schedules_with_independent_water_and_value() {
 fn a_transfer_changes_stored_value_by_the_difference_of_water_values() {
     // Run only the upper station at 15 m³/s for 24 h, then keep it off.
     let case = fixture("submerged_cascade");
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let run = |q: f64| {
         let s = problem
             .reconstruct(&Controls {
@@ -149,7 +145,7 @@ fn a_delayed_release_splits_into_arrivals_and_transit_inventory() {
     // travel time leaves 8 · 3600 · 1 m³ in transit at t = 0; a constant
     // 10 m³/s leaves 10 · 3600 · 1 m³ in transit at the end.
     let case = fixture("dispersed_reach");
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let s = problem
         .reconstruct(&Controls {
             commitment: vec![vec![false; 24]],

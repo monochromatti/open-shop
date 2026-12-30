@@ -6,8 +6,8 @@ import bisect
 import html
 import json
 import math
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import cached_property
 from itertools import pairwise
@@ -16,7 +16,7 @@ from typing import TypedDict, cast
 from . import _native
 from ._clock import Clock, Time, hours
 from ._core_case import CoreCase
-from ._errors import InputError, choices
+from ._errors import InputError, SearchEvent, choices
 from ._json import Json
 from ._limits import Limit
 from ._past import History, Observed, Record
@@ -91,10 +91,23 @@ class Violation[T: Time = datetime]:
     """Something that lies outside its range or limit."""
 
     name: str
-    """The quantity, or the name of the limit."""
+    """The name of the limit, or the quantity."""
     time: T
+    since: T
+    """When it is first broken. What breaks first can be the cause of the others."""
     amount: float
-    """How far above, or below if negative, in the unit of the quantity."""
+    """How far above, or below if negative."""
+    unit: str
+    """Of the amount. Empty for a state, a count or a share."""
+    relative: float
+    """The amount relative to the scale of the quantity. Infinite for a broken rule."""
+
+    def __str__(self) -> str:
+        if not math.isfinite(self.relative):
+            return f"{self.name} is not kept at {self.time}"
+        size = f"{abs(self.amount):,.6g} {self.unit}".strip()
+        side = "above" if self.amount > 0 else "below"
+        return f"{self.name} is {size} {side} its limit at {self.time}"
 
 
 class _Outcome(TypedDict):
@@ -140,6 +153,7 @@ class _Summary(TypedDict):
     verified: bool
     income: _Components
     bound: _Bound | None
+    bound_failure: str | None
     limits: list[_Outcome]
     reserves: dict[str, _Reserve]
 
@@ -221,61 +235,36 @@ class Schedule[T: Time = datetime]:
         bound = self._summary["bound"]
         return Bound(bound["upper_bound"], bound["relative_gap"]) if bound else None
 
+    @property
+    def _bound_failure(self) -> str | None:
+        return self._summary["bound_failure"]
+
     @cached_property
     def violations(self) -> tuple[Violation[T], ...]:
-        """Where a simulation lies outside the range of a reservoir or unit, or a limit.
+        """What the schedule breaks, the worst first.
 
-        Each has its greatest distance. Those of heads, openings, states and the ramp of
-        power are not listed, so a schedule can be unverified without any of these.
+        Each has the name of a limit, or of a quantity such as `lake.storage` that leaves the
+        range of its component, and appears once, where it is farthest outside. None does not
+        mean `verified`: finer time steps can change the schedule by more than the accuracy.
         """
-        found = [*self._out_of_range(), *self._broken_limits()]
-        return tuple(sorted(found, key=lambda v: (self._clock.hours(v.time), v.name)))
+        if self.verified:
+            return ()
+        totals = {limit.name: limit.subject for limit in self._limits if limit.subject.amount}
+        found: list[Violation[T]] = []
+        for name, hour, since, amount, unit, relative in self._solution.violations():
+            if name in totals and name in self.limits:
+                windows = next(o["windows"] for o in self._summary["limits"] if o["name"] == name)
+                length = next(end - start for start, end in windows if end == hour)
+                amount *= _unit(totals[name], length)
+                unit = "m³" if totals[name].kind == "flow" else "MWh"
+            times = self._time(hour), self._time(since)
+            found.append(Violation(name, *times, amount, unit, relative))
+        return tuple(found)
 
-    def _out_of_range(self) -> Iterator[Violation[T]]:
-        w = self._network
-        for lake in w.reservoirs:
-            yield from self._worst(f"{lake.name}.storage", self.trace(lake.storage), *lake._storage)
-        for unit in w.units:
-            for what, seen, (low, high) in (
-                ("flow", unit.flow, unit._flow),
-                ("power", unit.power, unit._power),
-            ):
-                course = self.trace(seen)
-                running = [v or low for v in course]
-                values = replace(course, values=tuple(running))
-                yield from self._worst(f"{unit.name}.{what}", values, low, high)
-
-    def _broken_limits(self) -> Iterator[Violation[T]]:
-        for limit in self._limits:
-            name, seen = limit.name, limit.subject
-            if name in self.limits and (outside := self.limits[name].deviations).times:
-                if limit.price is None:
-                    yield from self._worst(name, outside, 0.0, 0.0)
-            elif seen.itself and seen.kind in ("storage", "level", "flow", "power"):
-                if limit.condition is None:
-                    yield from self._worst(name, self._outside(limit), 0.0, 0.0)
-
-    def _outside(self, limit: Limit) -> Series[T]:
-        """How far a quantity that is limited at every moment lies outside."""
-        windows, values = self._reading(limit.subject, "always")
-        low, high = self._case.bounds(limit)
-        distances = []
-        for (t, _), value in zip(windows, values, strict=True):
-            least = low.at(t) if low else None
-            most = high.at(t) if high else None
-            under = min(0.0, value - least) if least is not None else 0.0
-            over = max(0.0, value - most) if most is not None else 0.0
-            distances.append(under + over)
-        return self._series(windows, distances)
-
-    def _worst(
-        self, name: str, course: Series[T], low: float, high: float
-    ) -> Iterator[Violation[T]]:
-        """The greatest distance outside a range, if it is more than rounding."""
-        amounts = [min(0.0, v - low) + max(0.0, v - high) for v in course]
-        k = max(range(len(amounts)), key=lambda k: abs(amounts[k]), default=0)
-        if amounts and abs(amounts[k]) > 1e-5 * max(1.0, abs(low), abs(high)):
-            yield Violation(name, course.times[k], amounts[k])
+    @cached_property
+    def log(self) -> tuple[SearchEvent, ...]:
+        """The steps of the search that found the schedule. A simulation has none."""
+        return tuple(SearchEvent(*event) for event in self._solution.log())
 
     @cached_property
     def limits(self) -> Mapping[str, Outcome[T]]:
@@ -518,9 +507,7 @@ class Schedule[T: Time = datetime]:
     def __repr__(self) -> str:
         state = "verified" if self.verified else "not verified"
         if not self.verified and self.violations:
-            worst = self.violations[0]
-            side = "above" if worst.amount > 0 else "below"
-            state += f": {worst.name} is {abs(worst.amount):,.6g} {side} its limit at {worst.time}"
+            state += f": {self.violations[0]}"
         return f"Schedule({self.start} to {self.end}, objective {self.objective:,.2f}, {state})"
 
     def _repr_html_(self) -> str:

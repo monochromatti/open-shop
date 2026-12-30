@@ -78,10 +78,10 @@ fn a_directed_outfall_cannot_create_reverse_river_release() {
     let mut c = case(RiverTransport::Fixed { delay: 0.5 });
     c.system.tunnels[0].source = "Tail".into();
     c.system.tunnels[0].target = "Upper".into();
-    let mut problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     assert!(matches!(
         problem.solve(&with_gap(0.05)),
-        Err(Error::Infeasible(_))
+        Err(SolveError::Infeasible { .. })
     ));
     assert!(try_solve(&c).is_err());
     c.system.tunnels[0].gate = Some(Gate::fixed(0.));
@@ -141,10 +141,10 @@ fn restarting_preserves_delayed_arrivals_and_counted_observation_water() {
                 .between(0.5, 3.)
                 .max(60_000. / 9000.),
         ];
-        let problem = SchedulingProblem::new(&original).unwrap();
+        let problem = Problem::new(&original).unwrap();
         let full = solve(&original);
         let next = problem.restart_case(&full, 1.).unwrap();
-        let restarted = SchedulingProblem::new(&next).unwrap();
+        let restarted = Problem::new(&next).unwrap();
         let suffix = restarted
             .reconstruct(&Controls {
                 river_withdrawal: vec![vec![0.]],

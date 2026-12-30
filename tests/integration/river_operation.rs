@@ -95,11 +95,11 @@ fn arrival_limits_continue_after_a_restart() {
         c.system.rivers[0].history.values[0] = vec![4.];
         c.limits = least_arrival(window, flow - 1e-9);
         let u = controls(vec![4., 4.]);
-        let problem = SchedulingProblem::new(&c).unwrap();
+        let problem = Problem::new(&c).unwrap();
         let full = problem.reconstruct(&u).unwrap();
         assert!(full.validation.feasible);
         let next = problem.restart_case(&full, 1.).unwrap();
-        let continued = SchedulingProblem::new(&next).unwrap();
+        let continued = Problem::new(&next).unwrap();
         let suffix = continued.reconstruct(&controls(vec![4.])).unwrap();
         assert!(suffix.validation.feasible, "{:?}", suffix.validation);
         assert!((suffix.river_arrival_volume[0][0] - full.river_arrival_volume[0][1]).abs() < 1e-8);
@@ -158,8 +158,8 @@ fn optimized_pointwise_minima_include_history_and_flow_dependent_delay_blends() 
         let mut c = case(transport);
         c.system.rivers[0].history.values = vec![vec![3.]];
         c.limits = least_arrival(Window::Always, 3.);
-        let mut p = SchedulingProblem::new(&c).unwrap();
-        let result = p.solve(&SolveOptions::default()).unwrap().schedule.unwrap();
+        let p = Problem::new(&c).unwrap();
+        let result = p.solve(&SolveOptions::default()).unwrap().schedule;
         let r = &c.system.rivers[0];
         for j in 0..=200 {
             let time = 2. * j as f64 / 200.;
@@ -226,7 +226,7 @@ fn changing_river_ramp_rates_are_integrated_between_observation_midpoints() {
     c.system.rivers[0].history = History::steps(vec![-0.5, 0.], vec![10.]);
     let rate = Series::steps(vec![-1., 1.], vec![-2., -8.]);
     c.limits = vec![release().measure(Measure::Rate).min(rate)];
-    let p = SchedulingProblem::new(&c).unwrap();
+    let p = Problem::new(&c).unwrap();
     let result = p.reconstruct(&controls(vec![8.5, 0.])).unwrap();
     assert!(result.validation.feasible, "{:?}", result.validation);
     let invalid = p.reconstruct(&controls(vec![8.4, 0.])).unwrap();
@@ -298,7 +298,7 @@ fn invalid_release_history_and_ramp_data_return_input_errors() {
 #[test]
 fn river_release_is_zero_or_inside_its_on_state_domain() {
     let c = dry_or_four();
-    let p = SchedulingProblem::new(&c).unwrap();
+    let p = Problem::new(&c).unwrap();
     for rates in [vec![0., 4.], vec![20., 0.]] {
         let s = p.reconstruct(&controls(rates.to_vec())).unwrap();
         assert!(s.validation.feasible, "{:?}", s.validation);
@@ -335,9 +335,9 @@ fn river_commitment_is_searched_and_refinement_holds_the_selected_states() {
         ..Default::default()
     };
     c.limits = vec![release().min(Series::steps(vec![0., 1.], vec![3., 0.]))];
-    let mut p = SchedulingProblem::new(&c).unwrap();
+    let p = Problem::new(&c).unwrap();
     let options = SolveOptions::default();
-    let solved = p.solve(&options).unwrap().schedule.unwrap();
+    let solved = p.solve(&options).unwrap().schedule;
     let refined = p.refine(&controls(vec![8., 0.]), &options).unwrap();
     for s in [&solved, &refined] {
         assert!(s.is_verified(), "{:?}", s.replay);
@@ -372,7 +372,7 @@ fn startup_cost_can_make_remaining_open_optimal() {
 
 #[test]
 fn river_states_need_a_smallest_flow_that_agrees_with_the_past() {
-    let error = |c: &ScheduleCase| matches!(SchedulingProblem::new(c), Err(Error::Input(_)));
+    let error = |c: &ScheduleCase| matches!(Problem::new(c), Err(Error::Input(_)));
     for flow in [-1., 21.] {
         let mut c = dry_or_four();
         c.system.rivers[0].minimum_flow = flow;
@@ -391,7 +391,7 @@ fn river_states_need_a_smallest_flow_that_agrees_with_the_past() {
     // Without a history no water was released, so the river was dry.
     c.system.rivers[0].history = History::default();
     c.system.rivers[0].switching.startup_cost = 5.0.into();
-    let plan = SchedulingProblem::new(&c).unwrap();
+    let plan = Problem::new(&c).unwrap();
     let plan = plan.reconstruct(&controls(vec![4., 4.])).unwrap();
     assert!((plan.objective - (-2. * 4. * 3600. - 5.)).abs() < 1e-8);
 }
@@ -411,7 +411,7 @@ fn a_river_keeps_each_state_for_its_least_time() {
     c.system.rivers[0].history = History::steps(vec![-3., -1., 0.], vec![0., 5.]);
     let feasible = |c: &ScheduleCase, on: [u8; 4]| {
         let plan = on.map(|on| 4. * f64::from(on)).to_vec();
-        let problem = SchedulingProblem::new(c).unwrap();
+        let problem = Problem::new(c).unwrap();
         problem
             .reconstruct(&controls(plan))
             .unwrap()
@@ -435,7 +435,7 @@ fn a_river_keeps_each_state_for_its_least_time() {
     c.limits =
         vec![Limit::new("Wet", Quantity::running("Reach")).min(Series::steps(vec![3.], vec![1.]))];
     let options = SolveOptions::default();
-    let mut problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let result = problem
         .solve(&SolveOptions {
             max_relative_gap: Some(1e-3),
@@ -464,7 +464,7 @@ fn a_limit_holds_or_costs_from_its_first_time() {
         Limit::new("Later release", Quantity::flow("Reach"))
             .min(LimitValue::priced(Series::steps(vec![1.], vec![5.]), 0.1)),
     ];
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let schedule = problem.reconstruct(&controls(vec![5., 4.])).unwrap();
     assert!(schedule.validation.feasible);
     let parts = problem.objective_components(&schedule).unwrap();
@@ -480,7 +480,7 @@ fn a_limit_holds_or_costs_from_its_first_time() {
 fn release_history_reconstructs_arrival_jumps_inside_a_control_interval() {
     let mut c = case(RiverTransport::Fixed { delay: 0.25 });
     c.system.rivers[0].history.values[0] = vec![4.];
-    let p = SchedulingProblem::new(&c).unwrap();
+    let p = Problem::new(&c).unwrap();
     let schedule = p.reconstruct(&controls(vec![5., 10.])).unwrap();
     let releases = p.river_release_history(&schedule, "Reach").unwrap();
     assert_eq!(releases.release(), [4., 5., 10.]);
@@ -498,7 +498,7 @@ fn restart_keeps_a_forebay_at_its_closed_storage_limit() {
     reservoir.storage.max = 1000.;
     reservoir.initial_storage = 100.;
     set_inflow(&mut c, "Lake", vec![(900. + 5e-12) / 3600., 0.]);
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let schedule = problem.reconstruct(&controls(vec![0., 0.])).unwrap();
     assert!(schedule.validation.feasible);
     let next = problem.restart_case(&schedule, 1.).unwrap();
@@ -548,7 +548,7 @@ fn a_rolling_mean_of_arrivals_sees_waves_between_control_times() {
         ]
     };
     let feasible = |c: &ScheduleCase, release: Vec<f64>| {
-        let problem = SchedulingProblem::new(c).unwrap();
+        let problem = Problem::new(c).unwrap();
         problem
             .reconstruct(&controls(release))
             .unwrap()
@@ -567,7 +567,7 @@ fn a_rolling_mean_of_arrivals_sees_waves_between_control_times() {
     assert!(feasible(&c, vec![0., 8., 0.]));
     assert!(!feasible(&c, vec![0., 8.2, 0.]));
     // After a restart at 1 h, that pulse still lies in the window.
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let full = problem.reconstruct(&controls(vec![0., 8., 0.])).unwrap();
     let next = problem.restart_case(&full, 1.).unwrap();
     assert!(feasible(&next, vec![0.]));
@@ -584,7 +584,7 @@ fn costs_of_a_finer_replay_ignore_limits_whose_windows_follow_its_grid() {
         release().max(LimitValue::priced(0., 0.01)),
     ];
     c.limits[0].history = History::steps(vec![-1., 0.], vec![0.]);
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let schedule = problem.reconstruct(&controls(vec![5., 2.])).unwrap();
     let (fine, _) = problem
         .validate_replay(&schedule, &TimeAccuracy::default())

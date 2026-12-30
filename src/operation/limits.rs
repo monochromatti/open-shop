@@ -15,7 +15,7 @@
 //! A limit without a price on one unit, plant, gate or reservoir at all times
 //! narrows a range that the models use directly. [`Narrowing`] holds these.
 //! Every other limit becomes linear equations in `limit_equations`.
-use super::series::Series;
+use super::{breaches::Subject, series::Series};
 use crate::{
     Bounds, Error, History, HydroSystem, ScheduleCase,
     model::{Node, Nodes, PreparedPlant, Topology},
@@ -485,9 +485,29 @@ pub(crate) struct ResolvedLimit {
 }
 
 impl ResolvedLimit {
+    /// Unit of the bounds, empty for a state, a count or an opening.
+    pub fn unit(&self) -> &'static str {
+        let units = match &self.measured {
+            Measured::FlowOrPower(FlowOrPower::Flow { .. }) => ["m³/s", "m³/s per hour"],
+            Measured::FlowOrPower(FlowOrPower::Power(_)) => ["MW", "MW per hour"],
+            Measured::Stored(Stored::Volume(_)) => ["m³", "m³ per hour"],
+            Measured::Stored(Stored::Level(_)) | Measured::NodeHead(_) | Measured::Head(..) => {
+                ["m", "m per hour"]
+            }
+            Measured::Opening(_)
+            | Measured::OpenGates(_)
+            | Measured::Running(_)
+            | Measured::Flowing(_) => [""; 2],
+        };
+        units[usize::from(self.input.measure == Measure::Rate)]
+    }
     /// The limit fixes the value, whether or not a machine runs.
     fn prescribes(&self) -> bool {
         self.input.prescribes() && self.when.is_none()
+    }
+    /// The limit fixes the mean of an interval, and leaves its moments free.
+    pub fn prescribes_mean(&self) -> bool {
+        self.prescribes() && *self.input.observed() == Window::Intervals
     }
     /// Value of each side from `time` on, where the limit applies.
     pub fn bounds(&self, time: f64) -> Bounds {
@@ -496,6 +516,39 @@ impl ResolvedLimit {
             min.unwrap_or(f64::NEG_INFINITY),
             max.unwrap_or(f64::INFINITY),
         )
+    }
+    /// Change from `a` to `b` that a limit on a rate permits.
+    pub fn change(&self, a: f64, b: f64) -> Bounds {
+        let [min, max] = self.input.sides().map(|s| {
+            s.and_then(|s| s.value.integral(a, b))
+                .filter(|v| v.is_finite())
+        });
+        Bounds::new(
+            min.unwrap_or(f64::NEG_INFINITY),
+            max.unwrap_or(f64::INFINITY),
+        )
+    }
+    /// The quantity of one object whose range or rate this limits.
+    pub fn narrows(&self) -> Option<Subject> {
+        if !matches!(self.place, Place::Narrowing | Place::Moments(_)) {
+            return None;
+        }
+        match &self.measured {
+            Measured::Stored(Stored::Volume(r) | Stored::Level(r)) => Some(Subject::Volume(*r)),
+            Measured::NodeHead(n) => Some(Subject::Level(*n)),
+            Measured::Opening(e) => Some(Subject::Opening(*e)),
+            Measured::Running(m) => Some(Subject::Running(*m)),
+            Measured::Flowing(r) => Some(Subject::Flowing(*r)),
+            Measured::FlowOrPower(FlowOrPower::Flow { through, .. }) => match through[..] {
+                [part] => Some(Subject::Flow(part)),
+                _ => None,
+            },
+            Measured::FlowOrPower(FlowOrPower::Power(machines)) => match machines[..] {
+                [machine] => Some(Subject::Power(machine)),
+                _ => None,
+            },
+            Measured::Head(..) | Measured::OpenGates(_) => None,
+        }
     }
 }
 
@@ -543,13 +596,6 @@ impl<T> IndexMut<Direction> for Directed<T> {
     }
 }
 
-fn least(a: Option<f64>, b: Option<f64>) -> Option<f64> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        _ => a.or(b),
-    }
-}
-
 /// The limits of one kind on one object.
 pub(crate) struct Narrowing<'a>(Vec<&'a ResolvedLimit>);
 
@@ -589,7 +635,7 @@ impl<'a> Narrowing<'a> {
     pub fn range(&self, time: f64) -> Bounds {
         self.0
             .iter()
-            .filter(|l| !l.prescribes() || *l.input.observed() != Window::Intervals)
+            .filter(|l| !l.prescribes_mean())
             .fold(FREE, |range, l| intersect(range, l.bounds(time)))
     }
     pub fn range_before(&self, time: f64) -> Bounds {
@@ -621,16 +667,11 @@ impl<'a> Narrowing<'a> {
     }
     /// Changes that rate limits permit from `a` to `b`, as positive numbers.
     pub fn change(&self, a: f64, b: f64) -> Directed<Option<f64>> {
-        self.0.iter().fold(Directed::default(), |change, l| {
-            let [down, up] = l.input.sides().map(|s| {
-                s.and_then(|s| s.value.integral(a, b))
-                    .filter(|v| v.is_finite())
-            });
-            Directed {
-                up: least(change.up, up),
-                down: least(change.down, down.map(|v| -v)),
-            }
-        })
+        let change = (self.0.iter()).fold(FREE, |range, l| intersect(range, l.change(a, b)));
+        Directed {
+            up: Some(change.max).filter(|v| v.is_finite()),
+            down: Some(-change.min).filter(|v| v.is_finite()),
+        }
     }
 }
 

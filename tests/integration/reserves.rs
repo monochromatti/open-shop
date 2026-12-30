@@ -48,12 +48,8 @@ fn case() -> ScheduleCase {
 #[test]
 fn cold_solve_co_optimizes_energy_and_spinning_capacity() {
     let case = case();
-    let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let problem = Problem::new(&case).unwrap();
+    let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
     let reserve = schedule.reserves.as_ref().unwrap();
     assert!((reserve.capacity.up[0][0][0] - 3.5).abs() < 1e-5);
     assert!((reserve.capacity.down[0][0][0] - 2.).abs() < 1e-5);
@@ -82,12 +78,8 @@ fn unavailable_unit_includes_shortfall_cost_without_spinning_capacity() {
     let mut case = case();
     case.reserve_groups[0].shortfall_cost = Some(7.);
     case.system.units[0].reserve.available = 0.0.into();
-    let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let problem = Problem::new(&case).unwrap();
+    let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
     let reserve = schedule.reserves.as_ref().unwrap();
     assert!(reserve.revenue.abs() < 1e-7);
     assert!((reserve.shortfall_cost - 28.).abs() < 1e-7);
@@ -113,7 +105,7 @@ fn reserve_reconstruction_uses_station_tailwater_even_for_a_nonprovider() {
         unit_flow: vec![vec![5.], vec![5.]],
         ..Default::default()
     };
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let schedule = problem.reconstruct(&controls).unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     let reserve = schedule.reserves.unwrap();
@@ -136,7 +128,7 @@ fn overlapping_reserves_share_response_energy_and_restart_preserves_qualificatio
     other.response_hours = 0.24;
     case.reserve_groups[0].up_requirement = 1.5.into();
     case.reserve_groups.push(other);
-    let p = SchedulingProblem::new(&case).unwrap();
+    let p = Problem::new(&case).unwrap();
     let controls = Controls {
         reserve_capacity: Some(ReserveCapacity {
             up: vec![vec![vec![1.5; 2]], vec![vec![2.; 2]]],
@@ -187,7 +179,7 @@ fn spatial_bound_limits_reserve_by_activated_discharge() {
     reserve.up_requirement = 0.0.into();
     reserve.down_requirement = 0.0.into();
     reserve.down_price = 0.0.into();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let schedule = problem
         .reconstruct(&Controls {
             commitment: vec![vec![true]],

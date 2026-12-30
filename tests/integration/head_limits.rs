@@ -177,7 +177,7 @@ fn efficiency_bounds_exclude_nonphysical_extrapolated_points_without_rejecting_t
     c.limits.push(plan(5.));
     // The prescribed operating point is outside the physical efficiency
     // range. Test the restriction without a time-limited infeasible NLP.
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let invalid = problem
         .reconstruct(&Controls {
             commitment: vec![vec![true]],

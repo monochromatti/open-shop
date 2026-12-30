@@ -4,7 +4,7 @@
 use serde::de::DeserializeOwned;
 use std::{env, error::Error, fs, path::Path};
 use straum::{
-    ScheduleCase, SchedulingProblem, SolveOptions,
+    Problem, ScheduleCase, SolveOptions,
     record::{self, Record},
 };
 
@@ -21,13 +21,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     match arguments[..] {
         // Controls near the optimum, to dispatch in every revision.
         ["controls", case, seconds] => {
-            let report = SchedulingProblem::from_owned(read(case)?)?.solve(&SolveOptions {
+            let solution = Problem::from_owned(read(case)?)?.solve(&SolveOptions {
                 time_limit: seconds.parse()?,
                 max_relative_gap: Some(0.05),
                 ..Default::default()
             })?;
-            let schedule = report.schedule.ok_or("no verified schedule")?;
-            println!("{}", serde_json::to_string(&schedule.controls()?)?);
+            let controls = solution.schedule.controls()?;
+            println!("{}", serde_json::to_string(&controls)?);
         }
         ["problems", case, seconds, folder, ref controls @ ..] if controls.len() < 2 => {
             let case: ScheduleCase = read(case)?;

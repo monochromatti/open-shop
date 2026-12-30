@@ -219,8 +219,26 @@ knows the interval before the start. Cases, schedules and tables show themselves
 notebook.
 
 `solve` returns a verified schedule or raises an error. A simulation may break limits, and
-`schedule.violations` lists where it leaves the range of a reservoir or unit, or a limit:
-name, time and distance.
+`schedule.violations` lists what it breaks, the worst first: the name of a limit, or a
+quantity such as `lake.storage` that leaves the range of its component, with the time,
+distance and unit, and `since`, when it is first broken. What breaks first is often the cause
+of the rest.
+
+A search that fails says why, and the error has the evidence: the `nearest` attempt with its
+`violations`, any `upper_bound`, whether the search was `out_of_time`, and the `log` of its
+steps. What the nearest attempt breaks is a clue, not a proof. If a `gap` was asked for and
+not reached, `GapNotReachedError` has the verified `schedule` with its `bound`.
+
+```python
+try:
+    schedule = case.solve(progress=print)
+except op.NoSolutionError as error:
+    for broken in error.nearest.violations if error.nearest else ():
+        print(broken)  # pond.storage is 12.4 m³ above its limit at 2026-01-05 07:00:00
+```
+
+`progress` is called with each step of the search as it finishes, and `schedule.log` keeps
+them.
 
 The power of a pump counts as positive, as its consumption, also in a sum with turbines. A
 sum over all plants is thus what they generate and consume together, and there is no net
@@ -299,11 +317,11 @@ are in m³, not million m³. `examples/market.py` uses both reserves and prices.
 - A schedule can be continued only from between two of its intervals, or from its end.
 - A limit that looks back on river arrivals before the first schedule needs them to be
   observed, although they follow from the past releases.
-- `violations` does not list heads, openings, states or the ramp of power.
 - `validate` names all that is missing at once, but only the first of other errors.
-- An `InfeasibleError` does not say which limit cannot be kept.
+- An `InfeasibleError` does not say which limits cannot be kept together. Its `nearest`
+  attempt gives a clue, if there was one.
 - Not yet in Python: which cut decided the value of the remaining water, water values
-  in currency per MWh, saving a case or a schedule, and progress during a solve.
+  in currency per MWh, and saving a case or a schedule.
 - There are no wheels. The package builds inside `nix develop`, which supplies
   SCIP. It needs Python 3.13.
 
@@ -351,10 +369,9 @@ In order of value to Python:
 1. **Separate the watercourse from what is observed and expected in `ScheduleCase`.**
    Python already does so. The core would then prepare the topology once for a
    rolling horizon.
-2. **Cancellation.** Let `SolveOptions` carry a stop flag that `Deadline` checks. A solve could then end at once after Ctrl-C, and it allows progress
-   reports.
+2. **Cancellation.** Let `SolveOptions` carry a stop flag that `Deadline` checks. A solve could then end at once after Ctrl-C.
 3. **Past arrivals from past releases**, computed by the river equations.
 4. **Limits on reserves in the one form of `Limit`.** Requirements, maxima and
    shortfall prices would then be ordinary limits, with a price for each direction.
-5. **Errors that name the limit or object as data**, not only in the message, also
-   when no schedule is feasible.
+5. **Input errors that name the limit or object as data**, not only in the message, and
+   the limits that conflict when no schedule is feasible.

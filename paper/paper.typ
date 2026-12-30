@@ -1298,9 +1298,9 @@ error. Only a schedule that passes both checks counts as verified.
 == Initialization and commitment search
 
 A schedule revised during the day usually changes little from the one before.
-Saved controls therefore provide a starting trajectory after reconstruction
-with the current inputs. Without saved controls, the first plans come from the
-search itself.
+Its controls therefore provide a starting trajectory after reconstruction
+with the current inputs. Without an earlier schedule, the first plans come from
+the search itself.
 
 The tree has a node for every set of fixed decisions it explores, and each node
 needs a bound. A linear program suits this: after a branch changes a few
@@ -2603,8 +2603,9 @@ times the release, as in @eq:arrival.
 For a requested relative gap $epsilon >= 0$, the optional bounded
 solve requires a verified objective $L$ and a numerical upper bound $U$
 over all case-permitted commitments on the time steps of the case.
-We require $0 <= U-L <= epsilon max(1, abs(L))$. Failure to establish
-this inequality leaves the saved plan unchanged. This comparison applies
+We require $0 <= U-L <= epsilon max(1, abs(L))$. If this is not
+reached, the search still returns its best verified schedule, with the gap if
+a bound is known. This comparison applies
 to the finite model and is subject to the solver's numerical tolerances.
 
 The linear envelopes below are only as close as the ranges of the variables

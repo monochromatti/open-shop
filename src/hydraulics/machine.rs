@@ -2,8 +2,13 @@
 
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::{
-    Bounds, Efficiency, Error, Extrapolation, TableCurve, Unit, UnitMode, model::Node,
+    Bounds, Efficiency, Error, Extrapolation, TableCurve, Unit, UnitMode,
+    model::Node,
     numerics::curve::Derivatives2,
+    operation::{
+        breaches::{Breaches, Subject},
+        limits::{Machine, Part},
+    },
 };
 use num_dual::DualNum;
 use serde::{Deserialize, Serialize};
@@ -289,37 +294,50 @@ pub(crate) fn table_value<D: DualNum<Primitive = f64> + Copy>(c: &TableCurve, x:
 
 /// How far a unit that does or does not run lies outside its limits on
 /// discharge `q`, power `p` and efficiency at the net head `h`, relative to
-/// the scale of each. Its head range is left to the caller.
+/// the scale of each. Its head range is left to the caller. `seen` learns what
+/// unit `g` breaks at `time`.
 pub(crate) fn machine_excess(
     u: &Unit,
     limits: &crate::operation::data::OutputInterval,
     on: bool,
-    q: f64,
-    p: f64,
-    h: f64,
+    [q, p, h]: [f64; 3],
+    (g, time): (usize, f64),
+    seen: &mut Breaches,
 ) -> f64 {
     let (flow_scale, power_scale) = (u.flow.max.max(1.), u.power.max.max(1.));
+    let flow = Subject::Flow(Part::Machine(Machine::Unit(g)));
+    let power = Subject::Power(Machine::Unit(g));
     let still = Bounds::new(0., 0.);
     if !on {
-        return still
-            .excess(q, flow_scale)
-            .max(still.excess(p, power_scale));
+        return seen
+            .outside(flow, time, q, still, flow_scale)
+            .max(seen.outside(power, time, p, still, power_scale));
     }
     let admitted = match (&u.pump_characteristic, &u.efficiency) {
-        (Some(pump), _) => (q - pump.trial_discharge(h)).abs() / flow_scale,
+        (Some(pump), _) => {
+            let error = q - pump.trial_discharge(h);
+            seen.found(flow, time, Some(q), error, error.abs() / flow_scale)
+        }
         (None, Efficiency::Table(table)) => {
             let [least, most] = [false, true].map(|upper| table.envelope_data(h, upper).value);
-            Bounds::new(least, most).excess(q, flow_scale)
+            seen.outside(flow, time, q, Bounds::new(least, most), flow_scale)
         }
         _ => 0.,
     };
     let efficiency = Bounds::new(u.minimum_efficiency, 1.);
-    (limits.flow.excess(q, flow_scale))
-        .max(limits.power.excess(p, power_scale))
+    // Water does no work against a negative head.
+    let lifted = (-q * h).max(0.) / (flow_scale * crate::numerics::accuracy::HEAD);
+    (seen.outside(flow, time, q, limits.flow, flow_scale))
+        .max(seen.outside(power, time, p, limits.power, power_scale))
         .max(admitted)
-        // Water does no work against a negative head.
-        .max((-q * h).max(0.) / (flow_scale * crate::numerics::accuracy::HEAD))
-        .max(efficiency.excess(hydraulic_efficiency(u, q, h), 1.))
+        .max(seen.found(Subject::NetHead(g), time, Some(h), h, lifted))
+        .max(seen.outside(
+            Subject::Efficiency(g),
+            time,
+            hydraulic_efficiency(u, q, h),
+            efficiency,
+            1.,
+        ))
 }
 
 pub(crate) fn hydraulic_efficiency<D: DualNum<Primitive = f64> + Copy>(u: &Unit, q: D, h: D) -> D {

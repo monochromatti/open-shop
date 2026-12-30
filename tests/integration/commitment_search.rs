@@ -1,4 +1,4 @@
-//! The search over unit states, and what it saves when its bound is too loose.
+//! The search over unit states, and what it returns when its bound is too loose.
 use crate::support::*;
 use straum::*;
 
@@ -9,8 +9,8 @@ fn weekly_cold_start_preserves_a_short_price_peak_on_replay() {
     case.grid = (0..=168).map(f64::from).collect();
     case.prices = Series::steps(vec![0., 81., 82.], vec![-100., 150., -100.]);
     let options = SolveOptions::default();
-    let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem.solve(&options).unwrap().schedule.unwrap();
+    let problem = Problem::new(&case).unwrap();
+    let schedule = problem.solve(&options).unwrap().schedule;
     let fine = replay_finer(&problem, &schedule);
     assert!(fine.objective > 0.);
     assert!(schedule.unit_flow[0][81] >= 5.);
@@ -29,7 +29,7 @@ fn full_grid_recovers_one_profitable_hour_with_limited_water() {
     lake.initial_storage = lake.storage.min + 19_000.;
     lake.water_value = 0.;
     lake.level = flat(120.);
-    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let options = SolveOptions::default();
     let result = problem
         .solve(&SolveOptions {
@@ -50,14 +50,10 @@ fn full_grid_recovers_one_profitable_hour_with_limited_water() {
         1
     );
     replay_finer(&problem, &result.schedule);
-    assert_eq!(
-        problem.schedule().unwrap().objective,
-        result.schedule.objective
-    );
 }
 
 #[test]
-fn unmet_case_gap_does_not_install_an_uncertified_plan() {
+fn a_schedule_outside_the_requested_gap_is_returned_with_its_bound() {
     // Drawdown lowers the income of later hours. The energy bound approaches
     // this nonlinear loss but does not reach it.
     let mut case = reservoir_case();
@@ -65,7 +61,7 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
     case.prices = Series::on_grid(&case.grid, vec![90., 120., 100.]);
     free_units(&mut case);
     case.system.reservoirs[0].initial_storage = 1.1e6;
-    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let options = SolveOptions::default();
     for gap in [f64::NAN, -1., f64::INFINITY] {
         assert!(matches!(
@@ -73,55 +69,18 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
                 max_relative_gap: Some(gap),
                 ..options.clone()
             }),
-            Err(Error::Input(_))
+            Err(SolveError::Input(_))
         ));
     }
-    // A candidate outside the target is reported but not saved.
-    let report = problem
-        .solve(&SolveOptions {
-            max_relative_gap: Some(0.),
-            ..options.clone()
-        })
-        .unwrap();
-    assert!(report.schedule.is_some());
-    assert!(report.bound.expect("a finite bound").relative_gap > 0.);
-    assert!(problem.schedule().is_none());
-
-    let accepted = problem
-        .solve(&SolveOptions {
-            max_relative_gap: Some(1e-5),
-            ..options.clone()
-        })
-        .unwrap()
-        .reached(1e-5);
-    let before = serde_json::to_value(&accepted.schedule).unwrap();
-    let outside = problem
-        .solve(&SolveOptions {
-            max_relative_gap: Some(0.),
-            ..options.clone()
-        })
-        .unwrap();
-    assert!(outside.schedule.is_some());
-    assert!(outside.bound.expect("a finite bound").relative_gap > 0.);
-    assert_eq!(
-        serde_json::to_value(problem.schedule().unwrap()).unwrap(),
-        before
-    );
-    let invalid = SolveOptions {
+    let solution = problem.solve(&with_gap(0.)).unwrap();
+    assert!(solution.bound.expect("a finite bound").relative_gap > 0.);
+    replay_finer(&problem, &solution.schedule);
+    problem.solve(&with_gap(1e-5)).unwrap().reached(1e-5);
+    let no_time = SolveOptions {
         time_limit: 0.,
-        ..options
+        ..with_gap(0.05)
     };
-    assert!(matches!(
-        problem.solve(&SolveOptions {
-            max_relative_gap: Some(0.05),
-            ..invalid.clone()
-        }),
-        Err(Error::Input(_))
-    ));
-    assert_eq!(
-        serde_json::to_value(problem.schedule().unwrap()).unwrap(),
-        before
-    );
+    assert!(matches!(problem.solve(&no_time), Err(SolveError::Input(_))));
 }
 
 #[test]
@@ -143,9 +102,9 @@ fn flat_prices_do_not_hide_a_one_hour_inflow_that_would_otherwise_spill() {
         history: History::steps(vec![-1., 0.], vec![0.]),
         ..river("Spill", "Lake", "Sea", 10.)
     });
-    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let options = SolveOptions::default();
-    let schedule = problem.solve(&options).unwrap().schedule.unwrap();
+    let schedule = problem.solve(&options).unwrap().schedule;
     let fine = replay_finer(&problem, &schedule);
     assert!((fine.objective - 529.74).abs() < 1e-4);
     assert!(schedule.commitment[0][1]);
@@ -183,42 +142,31 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
             } else {
                 5.5 * prices.into_iter().fold(0., f64::max)
             };
-        let mut problem = SchedulingProblem::new(&case).unwrap();
+        let problem = Problem::new(&case).unwrap();
         let report = problem.solve(&with_gap(1e-5)).unwrap();
-        assert!(report.schedule.is_some());
         let bound = report.bound.as_ref().expect("a finite bound");
         assert!(
             bound.feasible_value <= optimum + 1e-6 && optimum <= bound.upper_bound + 1e-6,
             "{optimum} {bound:?}"
         );
         assert!(bound.relative_gap <= 1e-5);
-        assert!(report.first_verified.unwrap() <= report.elapsed);
-        assert!(problem.schedule().is_some());
+        assert!(report.log.first_verified().unwrap() <= report.log.elapsed);
     }
 }
 
 #[test]
-fn a_bounded_search_without_time_keeps_the_saved_plan() {
+fn a_search_without_time_is_inconclusive() {
     let case = reservoir_case();
-    let mut session = SchedulingProblem::new(&case).unwrap();
-    let mut options = SolveOptions::default();
-    let result = session
-        .solve(&SolveOptions {
-            max_relative_gap: Some(1e-5),
-            ..options.clone()
-        })
-        .unwrap()
-        .reached(1e-5);
-    options.time_limit = 1e-9;
-    assert!(matches!(
-        session.solve(&SolveOptions {
-            max_relative_gap: Some(1e-5),
-            ..options.clone()
-        }),
-        Err(Error::TimeLimit)
-    ));
-    assert_eq!(
-        session.schedule().unwrap().objective,
-        result.schedule.objective
-    );
+    let problem = Problem::new(&case).unwrap();
+    let options = SolveOptions {
+        time_limit: 1e-9,
+        ..with_gap(1e-5)
+    };
+    let error = problem.solve(&options).unwrap_err();
+    let SolveError::NoSolution(search) = &error else {
+        panic!("{error}")
+    };
+    assert!(search.out_of_time);
+    assert!(search.nearest.is_none() && search.upper_bound.is_none());
+    assert!(error.to_string().contains("all of the time allowed"));
 }

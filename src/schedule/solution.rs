@@ -101,8 +101,14 @@ impl Schedule {
 pub struct VerifiedSchedule(Schedule);
 
 impl VerifiedSchedule {
-    pub(crate) fn new(schedule: Schedule) -> Option<Self> {
-        schedule.is_verified().then_some(Self(schedule))
+    /// Gives a schedule that is not verified back.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn new(schedule: Schedule) -> Result<Self, Schedule> {
+        if schedule.is_verified() {
+            Ok(Self(schedule))
+        } else {
+            Err(schedule)
+        }
     }
 
     pub fn into_inner(self) -> Schedule {
@@ -158,7 +164,7 @@ impl Validation {
 
 /// Size of an equation error. An undefined one is infinite, since `f64::max`
 /// would ignore it.
-fn magnitude(error: f64) -> f64 {
+pub(super) fn magnitude(error: f64) -> f64 {
     if error.is_finite() {
         error.abs()
     } else {
@@ -408,6 +414,9 @@ impl Controls {
         if let Some(guess) = &self.head_guess {
             guess.validate(p)?;
         }
+        p.data
+            .reserves
+            .capacity(p.case(), self.reserve_capacity.as_ref())?;
         for (g, row) in self.unit_flow.iter().enumerate() {
             for (t, &q) in row.iter().enumerate() {
                 if q < 0. || (!self.commitment[g][t] && q != 0.) {
