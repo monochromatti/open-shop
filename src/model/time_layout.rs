@@ -613,14 +613,14 @@ impl HydraulicLayout {
     pub fn tunnel(&self, tunnel: usize) -> &TimeDiscretization {
         &self.grids[self.tunnel_grid[tunnel]]
     }
-    pub fn withdrawal(&self, reach: usize) -> Option<&TimeDiscretization> {
-        self.withdrawal_grid[reach].map(|g| &self.grids[g])
+    pub fn withdrawal(&self, river: usize) -> Option<&TimeDiscretization> {
+        self.withdrawal_grid[river].map(|g| &self.grids[g])
     }
-    pub fn river_emission(&self, reach: usize) -> &TimeDiscretization {
-        &self.grids[self.river_emission[reach]]
+    pub fn river_emission(&self, river: usize) -> &TimeDiscretization {
+        &self.grids[self.river_emission[river]]
     }
-    pub fn river_arrival(&self, reach: usize) -> &TimeDiscretization {
-        &self.grids[self.river_grid[reach]]
+    pub fn river_arrival(&self, river: usize) -> &TimeDiscretization {
+        &self.grids[self.river_grid[river]]
     }
     pub fn river_base(&self) -> &TimeDiscretization {
         &self.grids[self.river_base]
