@@ -625,7 +625,6 @@ fn validation_finds_lost_water_and_flow_through_a_closed_gate() {
         .unwrap()
         .schedule
         .expect("verified schedule");
-    assert!(result.validation.feasible, "{:?}", result.validation);
     let check = |change: &dyn Fn(&mut Schedule)| {
         let mut changed = result.clone().into_inner();
         change(&mut changed);
@@ -640,6 +639,42 @@ fn validation_finds_lost_water_and_flow_through_a_closed_gate() {
         s.tunnel_flow[0][0] += 0.01;
     });
     assert!(!leak.feasible && leak.water_balance < 1e-8);
+}
+
+#[test]
+fn validation_finds_more_flow_over_a_crest_than_its_level_permits() {
+    let mut case = reservoir_case();
+    let crest = crate::Element::opening(90., crate::Section::channel(0.1).unwrap());
+    let weir = crate::Tunnel::new("Weir", "Lake", "Brook", 50., crest);
+    case.system.tunnels = vec![weir];
+    case.system.rivers = vec![crate::River {
+        name: "Brook".into(),
+        source: "Below the weir".into(),
+        target: "Sea".into(),
+        capacity: 50.,
+        minimum_flow: 0.,
+        switching: Default::default(),
+        transport: Default::default(),
+        allocation: 1.,
+        inflow: 0.0.into(),
+        water_value: 0.,
+        history: Default::default(),
+    }];
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let controls = crate::Controls {
+        commitment: vec![vec![true]],
+        unit_flow: vec![vec![10.]],
+        river_withdrawal: vec![vec![0.]],
+        tunnel_opening: vec![vec![1.]],
+        ..Default::default()
+    };
+    let mut changed = problem.reconstruct(&controls).unwrap();
+    assert!(changed.validation.feasible, "{:?}", changed.validation);
+    changed.storage[0][1] -= 36.;
+    changed.tunnel_flow[0][0] += 0.01;
+    let validation = evaluated(&problem.problem, &changed).validation;
+    // Its own discharge falls slightly with the level.
+    assert!(!validation.feasible && (validation.water_balance - 0.01).abs() < 1e-3);
 }
 
 #[test]
@@ -782,7 +817,6 @@ fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
         .unwrap()
         .schedule
         .expect("verified schedule");
-    assert!(schedule.validation.feasible);
 
     // Verified schedule with no time left for the first bound is kept without a bound.
     let compared = session

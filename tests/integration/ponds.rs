@@ -425,3 +425,76 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
         );
     }
 }
+
+/// The head drives a pump of fixed speed, and the pump fills the basin, so the
+/// levels of the pond must be known before those of the basin.
+#[test]
+fn a_fixed_speed_pump_through_a_canal_conserves_water() {
+    let pond = |name: &str, level, volume| Reservoir {
+        storage: Bounds::new(0., 2e4),
+        initial_storage: volume,
+        ..lake(name, level)
+    };
+    let mut plant = Plant::new("Pumping", "Pond", "Hall");
+    plant.discharge_river = Some("Canal".into());
+    let mut pump = Unit::new(
+        "Pump",
+        "Pumping",
+        Bounds::new(0.8, 1.4),
+        Bounds::new(0., 5.),
+        Bounds::new(45., 65.),
+        Efficiency::constant(0.85),
+    );
+    pump.mode = UnitMode::Pump;
+    pump.pump_characteristic = Some(
+        PumpCharacteristic::new(
+            vec![45., 55., 65.],
+            vec![1.3, 1.1, 0.9],
+            vec![0.84, 0.86, 0.84],
+            Extrapolation::Error,
+        )
+        .unwrap(),
+    );
+    let case = ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![
+                pond("Pond", sloping(0., 1e-3), 1.5e4),
+                pond("Basin", sloping(50., 1e-4), 1000.),
+            ],
+            boundaries: vec![Boundary {
+                name: "Hall".into(),
+                head: 65.0.into(),
+            }],
+            plants: vec![plant],
+            units: vec![pump],
+            rivers: vec![river("Canal", "Headworks", "Basin", 10.)],
+            ..Default::default()
+        },
+        vec![0., 1., 2.],
+        vec![50.; 2],
+    );
+    let controls = Controls {
+        commitment: vec![vec![true; 2]],
+        unit_flow: vec![vec![1.; 2]],
+        river_withdrawal: vec![vec![0.; 2]],
+        ..Default::default()
+    };
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let s = problem.reconstruct(&controls).unwrap();
+    assert!(s.validation.feasible, "{:?}", s.validation);
+    let last = s.storage[1].last().unwrap();
+    assert!(*last > 5000., "{last}");
+    let total = |j: usize| {
+        let at = |r: usize| {
+            let grid = s.time.node(r);
+            let k = grid.iter().position(|&t| t == case.grid[j]).unwrap();
+            s.storage[r][k]
+        };
+        at(0) + at(1)
+    };
+    for j in 0..3 {
+        assert!((total(j) - 1.6e4).abs() < 1e-3, "{}", total(j));
+    }
+    let s = problem.verify(&s, &TimeAccuracy::default()).unwrap();
+    assert!(s.is_verified(), "{:?}", s.replay);
+}

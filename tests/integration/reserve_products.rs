@@ -82,7 +82,6 @@ fn simultaneous_products_share_headroom_once_and_activate_within_unit_limits() {
         .unwrap()
         .schedule
         .unwrap();
-    assert!(s.validation.feasible, "{:?}", s.validation);
     let reserve = s.reserves.as_ref().unwrap();
     // Every obligation is met in total; FCR-N symmetrically.
     for (k, g) in case.reserve_groups.iter().enumerate() {

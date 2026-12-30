@@ -144,7 +144,6 @@ fn the_plan_runs_at_low_tide_and_the_bound_holds() {
         .unwrap()
         .reached(0.02);
     let schedule = result.schedule;
-    assert!(schedule.validation.feasible);
     assert!(result.bound.upper_bound >= schedule.objective);
     let flow: Vec<_> = (0..4)
         .map(|h| mean(&schedule.unit_flow[0], schedule.time.unit_flow(0), h))

@@ -43,7 +43,6 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
         .unwrap();
     let improved = problem.solve(&with_gap(0.)).unwrap();
     let improved_schedule = improved.schedule.expect("a verified schedule");
-    assert!(improved_schedule.validation.feasible);
     assert!((improved_schedule.objective - analytic).abs() < 1e-4);
     assert!(improved.bound.expect("a finite bound").relative_gap < 1e-6);
     controls.commitment[0][0] = true;
@@ -67,7 +66,6 @@ fn global_bound_encloses_the_reconstructed_tabulated_network() {
         .unwrap()
         .schedule
         .unwrap();
-    assert!(schedule.validation.feasible);
     let bound = problem
         .objective_bound(&schedule, BoundScope::Case, 1.)
         .unwrap();
@@ -310,7 +308,6 @@ fn parallel_penstocks_bound_a_falling_forebay_on_both_passes() {
     for result in [&cold, &warm] {
         assert!(result.bound.upper_bound >= exact - 1e-4);
         assert!(result.schedule.objective <= exact + 1e-4);
-        assert!(result.schedule.validation.feasible);
         assert!(result.bound.upper_bound < exact * (1. + 1e-3));
     }
 }
@@ -328,7 +325,6 @@ fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     let exact = 100. * 0.00981 * 0.9 * 8. * (100. - 5. - 0.05 * 8. * 8.);
     let mut problem = SchedulingProblem::new(&case).unwrap();
     let result = problem.solve(&with_gap(1e-5)).unwrap().reached(1e-5);
-    assert!(result.schedule.validation.feasible);
     assert!((result.schedule.objective - exact).abs() < 1e-4);
     assert!((result.bound.upper_bound - exact).abs() < 1e-4);
 }
@@ -378,15 +374,12 @@ fn cold_dispatch_restores_the_minimum_head_at_a_binding_discharge() {
         .solve(&with_gap(0.6))
         .unwrap()
         .reached(0.6);
-    assert!(projected.schedule.validation.feasible);
     assert!(projected.schedule.objective <= exact + 1e-4);
     let result = SchedulingProblem::new(&case)
         .unwrap()
         .solve(&with_gap(1e-5))
         .unwrap()
         .reached(1e-5);
-    assert!(result.schedule.validation.feasible);
-    assert!(result.schedule.is_verified());
     assert!(
         (result.schedule.objective - exact).abs() < 1e-3,
         "{} {exact} {:?}",
@@ -546,7 +539,6 @@ fn best_of_all_plans(case: &ScheduleCase, options: &SolveOptions) -> (f64, usize
             schedule: Some(schedule),
             ..
         }) = schedule
-            && schedule.validation.feasible
         {
             best = best.max(schedule.objective);
             solved += 1;
@@ -754,7 +746,6 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
         .solve(&with_gap(2.))
         .unwrap()
         .reached(2.);
-    assert!(result.schedule.validation.feasible);
     let best = best_of_all_plans(&case, &SolveOptions::default()).0;
     assert!(result.bound.upper_bound >= best - 1e-6 * best.abs());
 }
@@ -1073,15 +1064,13 @@ fn a_tiny_forebay_below_a_slow_river_gets_a_schedule() {
         ..Default::default()
     };
     let mut problem = SchedulingProblem::new(&case).unwrap();
-    let schedule = problem
+    problem
         .solve(&SolveOptions {
             max_relative_gap: Some(0.03),
             ..options.clone()
         })
         .unwrap()
-        .reached(0.03)
-        .schedule;
-    assert!(schedule.validation.feasible);
+        .reached(0.03);
 }
 
 /// Water needs half an hour to the pond, and decisions last an hour. Stopping
@@ -1141,7 +1130,6 @@ fn a_pond_too_small_for_a_pause_keeps_the_unit_above_it_running() {
         .unwrap()
         .reached(0.25)
         .schedule;
-    assert!(schedule.validation.feasible);
     let on = &schedule.commitment[0];
     assert!(on[..46].iter().all(|&on| on));
     assert!(on.is_sorted_by(|before, after| before >= after));

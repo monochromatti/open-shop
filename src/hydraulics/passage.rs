@@ -1990,5 +1990,13 @@ mod tests {
         assert_eq!(gate.opening(range, [50.01, 50.], 8.), range.max);
         assert_eq!(gate.opening(range, [90., 50.], 0.1), range.min);
         assert_eq!(gate.opening(range, [40., 50.], 8.), range.min);
+
+        let section = Section::rectangle(2., 1.).unwrap();
+        let outlet = PreparedPassage::falling(&Element::gate(40., section).into());
+        for opening in [0.17, 0.62] {
+            let flow = outlet.free_discharge(50., opening);
+            let found = outlet.fall_opening(range, 50., flow);
+            assert!((found - opening).abs() < 1e-9, "{found} {opening}");
+        }
     }
 }
