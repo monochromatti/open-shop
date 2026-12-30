@@ -70,7 +70,7 @@ fn assert_the_gate_stays_closed(
     }))
     .unwrap();
     let options = SolveOptions::default();
-    let result = SchedulingProblem::new(&case)
+    let result = Problem::new(&case)
         .unwrap()
         .solve(&SolveOptions {
             max_relative_gap: Some(1.5),
@@ -211,6 +211,6 @@ fn an_open_tunnel_that_must_exceed_its_capacity_leaves_no_schedule() {
         },
     }))
     .unwrap();
-    let report = SchedulingProblem::new(&case).unwrap().solve(&with_gap(0.));
-    assert!(matches!(report, Err(Error::Infeasible(_))), "{report:?}");
+    let report = Problem::new(&case).unwrap().solve(&with_gap(0.));
+    assert!(matches!(report, Err(SolveError::Infeasible { .. })));
 }

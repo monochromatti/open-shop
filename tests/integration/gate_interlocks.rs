@@ -159,7 +159,7 @@ fn impossible_counts_and_unknown_tunnels_are_rejected() {
     ] {
         let mut c = case();
         c.limits.push(limit.clone());
-        assert!(SchedulingProblem::new(&c).is_err(), "{limit:?}");
+        assert!(Problem::new(&c).is_err(), "{limit:?}");
     }
     let mut c = case();
     wait(&mut c, 1.);
@@ -173,13 +173,7 @@ fn prescribed_units_cannot_bypass_a_gate_closure_wait() {
     prescribe(&mut c, "Unit", vec![true; 4]);
     positions(&mut c, 0, vec![0.5], vec![0.]);
     wait(&mut c, 1.);
-    let result = SchedulingProblem::new(&c)
-        .unwrap()
-        .solve(&SolveOptions::default());
-    assert!(matches!(
-        result,
-        Err(Error::Infeasible(_)) | Ok(SolveReport { schedule: None, .. })
-    ));
+    assert!(unsolved(&c));
 }
 
 #[test]
@@ -189,7 +183,7 @@ fn restart_carries_a_pending_closure_wait_and_gate_adjustment_cost() {
     wait(&mut c, 1.);
     c.system.tunnels[0].gate.as_mut().unwrap().adjustment_cost = 12.;
     let full = solve(&c);
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let next = problem.restart_case(&full, 1.).unwrap();
     let suffix = solve(&next);
     assert_eq!(suffix.commitment[0], vec![false, true]);
@@ -207,9 +201,9 @@ fn successive_restarts_accumulate_running_time_and_past_closures() {
     wait(&mut c, 0.5);
     prescribe(&mut c, "Unit", vec![false, false, true, true]);
     let schedule = solve(&c);
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let next = problem.restart_case(&schedule, 0.5).unwrap();
-    let problem = SchedulingProblem::new(&next).unwrap();
+    let problem = Problem::new(&next).unwrap();
     let next = problem.restart_case(&solve(&next), 1.5).unwrap();
     let unit = &next.system.units[0].history;
     assert_eq!(unit.on, History::steps(vec![0., 1., 1.5], vec![0., 1.]));
@@ -222,5 +216,5 @@ fn successive_restarts_accumulate_running_time_and_past_closures() {
     let mut stopped = next.clone();
     prescribe(&mut stopped, "Unit", vec![false]);
     assert!(rejected(&stopped));
-    assert!(SchedulingProblem::new(&next).is_ok());
+    assert!(Problem::new(&next).is_ok());
 }

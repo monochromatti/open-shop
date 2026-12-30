@@ -67,7 +67,7 @@ fn replay(c: &mut ScheduleCase, openings: &[f64]) -> Schedule {
         .concat(),
         ..Default::default()
     };
-    let problem = SchedulingProblem::new(c).unwrap();
+    let problem = Problem::new(c).unwrap();
     let s = problem.reconstruct(&controls).unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
     s
@@ -381,7 +381,7 @@ fn replay_converges_in_time_through_the_transition() {
     let mut c = case(gated(), lake("A", 106., 2e-6), lake("B", 98., 2e-6), 24);
     let s = replay(&mut c, &[1.; 24]);
     assert!(s.head[0][0] > FLOOR + HEIGHT && s.head[0][23] < FLOOR + HEIGHT);
-    replay_finer(&SchedulingProblem::new(&c).unwrap(), &s);
+    replay_finer(&Problem::new(&c).unwrap(), &s);
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn input_is_checked_and_survives_a_json_round_trip() {
     let accepted = |edit: &dyn Fn(&mut Tunnel)| {
         let mut c = c.clone();
         edit(&mut c.system.tunnels[0]);
-        SchedulingProblem::new(&c).is_ok()
+        Problem::new(&c).is_ok()
     };
     let through = |e: Vec<Element>| accepted(&|t| t.passage = Passage::new(e.clone()));
     let gate = || Element::gate(FLOOR, section());
@@ -521,7 +521,7 @@ fn station(passage: Passage, a: Reservoir, b: Reservoir, hours: usize) -> Schedu
 }
 fn refine(c: &ScheduleCase, opening: f64, flow: f64) -> Schedule {
     let controls = plan(c, &vec![opening; c.grid.len() - 1], flow);
-    let s = SchedulingProblem::new(c)
+    let s = Problem::new(c)
         .unwrap()
         .refine(&controls, &SolveOptions::default())
         .unwrap();
@@ -571,7 +571,7 @@ fn dispatch_finds_the_best_of_all_gate_positions() {
     c.system.units[0].flow = Bounds::new(20., 20.);
     c.system.reservoirs[0].storage.min = 5e6 - 8e4;
     c.system.reservoirs[1].water_value = 1e-4;
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let mut best = f64::NEG_INFINITY;
     let position = |i: usize| 0.05 + 0.95 * (i as f64 / 60.).powi(2);
     for i in 0..=60 {
@@ -677,8 +677,8 @@ fn dispatch_supplies_a_station_at_a_junction() {
 /// Solve the case and bound the result on its own steps.
 fn solve(c: &ScheduleCase) -> (VerifiedSchedule, ObjectiveBound) {
     let options = SolveOptions::default();
-    let mut problem = SchedulingProblem::new(c).unwrap();
-    let s = problem.solve(&options).unwrap().schedule.unwrap();
+    let problem = Problem::new(c).unwrap();
+    let s = problem.solve(&options).unwrap().schedule;
     let bound = problem.objective_bound(&s, BoundScope::Case, 5.).unwrap();
     assert!(bound.upper_bound >= s.objective, "{bound:?}");
     (s, bound)
@@ -755,7 +755,7 @@ fn the_search_finds_the_best_of_all_gate_plans() {
         free_units(&mut c);
         prescribe(&mut c, "Unit", vec![true; 4]);
         let (s, bound) = solve(&c);
-        let problem = SchedulingProblem::new(&c).unwrap();
+        let problem = Problem::new(&c).unwrap();
         let mut best = f64::NEG_INFINITY;
         for k in 0..81 {
             let openings = [1, 3, 9, 27].map(|d| [0., 0.4, 1.][k / d % 3]);
@@ -835,7 +835,7 @@ fn flow_over_a_crest_is_bounded_by_its_passage() {
         let passage = Passage::new(elements.into_iter().flatten().collect());
         let mut c = case(passage, lake("A", 100., 0.), lake("B", 20., 0.01), 60);
         c.system.tunnels[0].capacity = 20.;
-        let mut problem = SchedulingProblem::new(&c).unwrap();
+        let problem = Problem::new(&c).unwrap();
         problem
             .solve(&SolveOptions {
                 max_relative_gap: Some(0.01),
@@ -858,7 +858,7 @@ fn the_bound_of_a_gated_passage_closes_to_a_hundredth_of_a_percent() {
     let (a, b) = (lake("A", 100., 1e-5, 0.001), lake("B", 20., 0., 0.01));
     let mut c = case(passage, a, b, 2);
     c.system.tunnels[0].gate = Some(Gate::positions(vec![0., 1.]));
-    let mut problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let solution = problem.solve(&with_gap(1e-4));
     let solution = solution.unwrap().reached(1e-4);
     assert_eq!(solution.schedule.tunnel_opening[0], [1., 1.]);
@@ -866,12 +866,11 @@ fn the_bound_of_a_gated_passage_closes_to_a_hundredth_of_a_percent() {
 
 /// A bound below the income of a feasible plan is an error here.
 fn bound_without_a_plan(c: &ScheduleCase) -> f64 {
-    let mut problem = SchedulingProblem::new(c).unwrap();
-    problem
-        .solve(&with_gap(1e-2))
-        .unwrap()
-        .upper_bound
-        .expect("a finite bound")
+    let bound = match Problem::new(c).unwrap().solve(&with_gap(1e-2)) {
+        Ok(solution) => solution.bound.ok().map(|b| b.upper_bound),
+        Err(error) => error.search().and_then(|s| s.upper_bound),
+    };
+    bound.expect("a finite bound")
 }
 
 #[test]

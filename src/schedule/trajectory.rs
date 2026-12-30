@@ -8,7 +8,7 @@ use crate::{
     economics::gate_adjustment_cost,
     hydraulics::{HydraulicTrajectory, hydraulic_heads},
     numerics::time_grid::{TimeDiscretization, map_rows},
-    operation::limit_equations::LimitValues,
+    operation::{breaches::Breaches, limit_equations::LimitValues},
 };
 
 /// Original-window quantities used by operating equations. Nonlinear physical
@@ -22,7 +22,7 @@ pub(super) struct OperatingValues {
     pub(super) controls: crate::Controls,
 }
 impl OperatingValues {
-    fn new<'a>(s: &'a Schedule) -> Result<Self, Error> {
+    pub(super) fn new<'a>(s: &'a Schedule) -> Result<Self, Error> {
         use crate::numerics::time_grid::TimeDiscretization;
         let means = |rows: &[Vec<f64>],
                      grid: &dyn Fn(usize) -> &'a [f64]|
@@ -200,11 +200,12 @@ pub(crate) fn evaluate(
         validation: Validation::default(),
         replay: None,
     };
-    let reserves =
-        problem
-            .data
-            .reserves
-            .assess(problem, &schedule, controls.reserve_capacity.as_ref())?;
+    let reserves = problem.data.reserves.assess(
+        problem,
+        &schedule,
+        controls.reserve_capacity.as_ref(),
+        &mut Breaches::ignored(),
+    )?;
     let reserve_error = reserves.violation;
     schedule.reserves = reserves.schedule;
     let values = OperatingValues::new(&schedule)?;
@@ -217,6 +218,7 @@ pub(crate) fn evaluate(
             commitment: &values.controls.commitment,
         },
         &topology.plants,
+        &mut Breaches::ignored(),
     );
     schedule.limits = outcomes;
     let objective = objective_components(
@@ -231,7 +233,8 @@ pub(crate) fn evaluate(
     schedule.gate_adjustment_cost = objective.gate_adjustment_cost;
     schedule.objective = objective.total();
     schedule.terminal_income = objective.terminal_income;
-    schedule.validation = validate(problem, &schedule, &values, tolerance);
+    let mut seen = Breaches::ignored();
+    schedule.validation = validate(problem, &schedule, &values, tolerance, &mut seen);
     let excess = excess.max(reserve_error);
     schedule.validation.include_excess(excess, tolerance);
     Ok(schedule)
@@ -243,32 +246,17 @@ impl PreparedProblem<'_> {
     /// cost fields are ignored. Use reconstruction and replay to check physics.
     pub fn objective_components(&self, schedule: &Schedule) -> Result<ObjectiveComponents, Error> {
         let case = self.case();
-        let system = &case.system;
-        if schedule.operating_grid != case.grid {
-            return Err(Error::Input(
-                "schedule operating grid does not match the case".into(),
-            ));
-        }
-        schedule.time.validate_schedule(schedule)?;
-        if schedule.storage.len() != system.reservoirs.len()
-            || schedule.unit_flow.len() != system.units.len()
-            || schedule.plant_power.len() != system.plants.len()
-            || schedule.tunnel_flow.len() != system.tunnels.len()
-            || schedule.river_release.len() != system.rivers.len()
-            || schedule
-                .storage
-                .iter()
-                .chain(&schedule.unit_power)
-                .chain(&schedule.unit_flow)
-                .chain(&schedule.river_release)
-                .chain(&schedule.river_storage)
-                .chain(&schedule.tunnel_opening)
-                .flatten()
-                .any(|v| !v.is_finite())
-        {
-            return Err(Error::Input(
-                "schedule objects do not match the case".into(),
-            ));
+        self.check_objects(schedule)?;
+        let used = [
+            &schedule.storage,
+            &schedule.unit_power,
+            &schedule.unit_flow,
+            &schedule.river_release,
+            &schedule.river_storage,
+            &schedule.tunnel_opening,
+        ];
+        if used.into_iter().flatten().flatten().any(|v| !v.is_finite()) {
+            return Err(Error::Input("the schedule has undefined values".into()));
         }
         let values = OperatingValues::new(schedule)?;
         // Recompute the limits from the physical arrays on this problem's steps.
@@ -283,7 +271,12 @@ impl PreparedProblem<'_> {
                 storage: &values.storage,
                 commitment,
             };
-            limit_cost(&self.limits.assess(case, &values, plants).0)
+            limit_cost(
+                &self
+                    .limits
+                    .assess(case, &values, plants, &mut Breaches::ignored())
+                    .0,
+            )
         } else {
             self.limits
                 .reported_cost(&schedule.limits, commitment, plants)?
@@ -302,6 +295,31 @@ impl PreparedProblem<'_> {
             .reserves
             .objective_values(case, values.controls.reserve_capacity.as_ref())?;
         Ok(result)
+    }
+}
+
+impl PreparedProblem<'_> {
+    /// Refuse a schedule of other objects or times than the case.
+    pub(super) fn check_objects(&self, schedule: &Schedule) -> Result<(), Error> {
+        let case = self.case();
+        let system = &case.system;
+        if schedule.operating_grid != case.grid {
+            return Err(Error::Input(
+                "schedule operating grid does not match the case".into(),
+            ));
+        }
+        schedule.time.validate_schedule(schedule)?;
+        if schedule.storage.len() != system.reservoirs.len()
+            || schedule.unit_flow.len() != system.units.len()
+            || schedule.plant_power.len() != system.plants.len()
+            || schedule.tunnel_flow.len() != system.tunnels.len()
+            || schedule.river_release.len() != system.rivers.len()
+        {
+            return Err(Error::Input(
+                "schedule objects do not match the case".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -446,29 +464,36 @@ impl PreparedProblem<'_> {
         deadline.check()?;
         let mut physical = evaluate(self, controls, states, PHYSICAL)?;
         deadline.check()?;
-        let columns = self.routing.physical_columns(&physical);
+        let excess = self.moment_excess(&physical, deadline, &mut Breaches::ignored())?;
+        physical.validation.include_excess(excess, PHYSICAL);
+        deadline.check()?;
+        Ok(physical)
+    }
+
+    /// Greatest excess of a limit at any moment, also between the time steps.
+    pub(super) fn moment_excess(
+        &self,
+        schedule: &Schedule,
+        deadline: Deadline,
+        seen: &mut Breaches,
+    ) -> Result<f64, Error> {
+        let columns = self.routing.physical_columns(schedule);
         let paths = if self.routing.has_dispersion {
             self.routing
-                .storage_paths(&self.layout, &physical, deadline)?
+                .storage_paths(&self.layout, schedule, deadline)?
         } else {
             vec![]
         };
         let path_excess = if paths.is_empty() {
             0.
         } else {
-            self.storage_path_residual(&paths, &mut Vec::new())
+            self.storage_path_residual(&paths, &mut Vec::new(), seen)
         };
         let points = self
             .operating_points
-            .with_trajectory(self, &physical, &columns, &paths);
-        let excess = points
-            .as_ref()
-            .unwrap_or(&self.operating_points)
-            .residual(self, &physical)?
-            .max(path_excess);
-        physical.validation.include_excess(excess, PHYSICAL);
-        deadline.check()?;
-        Ok(physical)
+            .with_trajectory(self, schedule, &columns, &paths);
+        let points = points.as_ref().unwrap_or(&self.operating_points);
+        Ok(points.residual(self, schedule, seen)?.max(path_excess))
     }
 }
 

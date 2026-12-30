@@ -36,8 +36,9 @@ from ._errors import (
     InputError,
     NoSolutionError,
     NumericalError,
+    SearchError,
+    SearchEvent,
     StraumError,
-    TimeLimitError,
 )
 from ._limits import (
     ConditionalLimit,
@@ -137,6 +138,8 @@ __all__ = [
     "RiverJunction",
     "Rule",
     "Schedule",
+    "SearchError",
+    "SearchEvent",
     "Section",
     "Series",
     "Sill",
@@ -146,7 +149,6 @@ __all__ = [
     "Table",
     "TerminalValue",
     "Time",
-    "TimeLimitError",
     "Tunnel",
     "Turbine",
     "Values",

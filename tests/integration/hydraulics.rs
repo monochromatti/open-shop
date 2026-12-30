@@ -106,9 +106,7 @@ fn inconsistent_injection_at_a_disconnected_junction_cannot_be_hidden_by_a_press
         tunnel_opening: vec![vec![0.; 2]; 2],
         ..Default::default()
     };
-    let result = SchedulingProblem::new(&case)
-        .unwrap()
-        .reconstruct(&controls);
+    let result = Problem::new(&case).unwrap().reconstruct(&controls);
     assert!(
         matches!(result, Err(Error::HydraulicStep { .. })),
         "{result:?}"
@@ -119,12 +117,8 @@ fn inconsistent_injection_at_a_disconnected_junction_cannot_be_hidden_by_a_press
 fn optimized_storage_and_transport_agree_with_independent_reconstruction() {
     let case: ScheduleCase =
         serde_json::from_str(include_str!("../../examples/data/tabulated_cascade.json")).unwrap();
-    let mut problem = SchedulingProblem::new(&case).unwrap();
-    let solution = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let problem = Problem::new(&case).unwrap();
+    let solution = problem.solve(&SolveOptions::default()).unwrap().schedule;
     // Count every parcel once: in a reservoir or in transit through a reach.
     for (t, w) in case.grid.windows(2).enumerate() {
         let rows = solution.storage.iter().chain(&solution.river_storage);
@@ -162,7 +156,7 @@ fn optimized_storage_and_transport_agree_with_independent_reconstruction() {
 #[test]
 fn invalid_axes_and_off_unit_flows_are_rejected_before_reconstruction() {
     let case = pressure_loop();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let mut controls = Controls {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![30.; 2]],
@@ -203,12 +197,8 @@ fn optimization_respects_instantaneous_power_as_well_as_interval_average_power()
     let mut case = pressure_loop();
     case.system.units[0].power.max = 13.1;
     prescribe(&mut case, "Unit", vec![true; 2]);
-    let mut problem = SchedulingProblem::new(&case).unwrap();
-    let solution = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let problem = Problem::new(&case).unwrap();
+    let solution = problem.solve(&SolveOptions::default()).unwrap().schedule;
     let q = solution.unit_flow[0][0];
     let first_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
     let initial_power = 0.00981 * q * first_head * 0.9;
@@ -232,12 +222,8 @@ fn electrical_efficiency_does_not_hide_an_instantaneous_power_limit() {
         .unwrap()
         .into();
     prescribe(&mut case, "Unit", vec![true; 2]);
-    let mut problem = SchedulingProblem::new(&case).unwrap();
-    let result = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let problem = Problem::new(&case).unwrap();
+    let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
     let q = result.controls().unwrap().unit_flow[0][0];
     let initial_head = 150. - 0.01 * (q * 2. / 3.).powi(2);
     let peak = case.system.units[0].power(q, initial_head).unwrap();
@@ -274,7 +260,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
         .unwrap(),
     );
     prescribe(&mut case, "Unit", vec![true]);
-    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let controls = Controls {
         commitment: vec![vec![true]],
         unit_flow: vec![vec![10.]],
@@ -288,11 +274,7 @@ fn turbine_table_power_peaks_between_observed_heads_without_extra_time_steps() {
     assert!(physical.unit_power[0][0] < 11.);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.003);
-    let solution = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let solution = problem.solve(&SolveOptions::default()).unwrap().schedule;
     let peak = case.system.units[0]
         .power(solution.unit_flow[0][0], 150.)
         .unwrap();
@@ -354,7 +336,7 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
     case.prices = Series::on_grid(&case.grid, vec![100.]);
     prescribe(&mut case, "Unit", vec![true]);
     prescribe(&mut case, "Downstream unit", vec![true]);
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let controls = Controls {
         commitment: vec![vec![true]; 2],
         unit_flow: vec![vec![10.], vec![20.]],
@@ -454,7 +436,7 @@ fn outlet_floor_case() -> (ScheduleCase, Controls) {
 #[test]
 fn crossing_an_outlet_sill_cannot_hide_an_interior_power_peak() {
     let (case, controls) = outlet_floor_case();
-    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let physical = problem.reconstruct(&controls).unwrap();
     for head in [50., 75., 80.] {
         assert!(case.system.units[0].power(10., head).unwrap() < 7.2);
@@ -462,11 +444,7 @@ fn crossing_an_outlet_sill_cannot_hide_an_interior_power_peak() {
     assert!(physical.unit_power[0][0] < 7.2);
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.1);
-    let solution = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let solution = problem.solve(&SolveOptions::default()).unwrap().schedule;
     let q = solution.unit_flow[0][0];
     let fraction = 2. / (20. - q);
     let peak = 0.00981 * q * (100. - 5. * q * fraction) * 0.9;
@@ -507,7 +485,7 @@ fn a_committed_idle_unit_can_have_negative_head_without_transferring_water_uphil
     u.power = Bounds::new(0., 20.);
     u.head = Bounds::new(-20., 20.);
     prescribe(&mut case, "Unit", vec![true; 2]);
-    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let solution = problem
         .solve(&SolveOptions {
             // The income is zero, so no relative gap ends the search earlier.
@@ -516,8 +494,7 @@ fn a_committed_idle_unit_can_have_negative_head_without_transferring_water_uphil
             ..Default::default()
         })
         .unwrap()
-        .schedule
-        .unwrap();
+        .schedule;
     assert!(solution.commitment[0].iter().all(|on| *on));
     assert!(solution.unit_flow[0].iter().all(|q| q.abs() < 1e-8));
     assert!(solution.unit_head[0].iter().all(|h| (h + 10.).abs() < 1e-8));
@@ -547,7 +524,7 @@ fn zero_efficiency_cannot_hide_uphill_transfer_through_a_generating_unit() {
         unit_flow: vec![vec![20.; 2]],
         ..Default::default()
     };
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let physical = problem.reconstruct(&controls).unwrap();
     assert!(!physical.validation.feasible);
     assert!(physical.unit_power[0].iter().all(|p| p.abs() < 1e-10));
@@ -558,7 +535,7 @@ fn zero_efficiency_cannot_hide_uphill_transfer_through_a_generating_unit() {
 #[test]
 fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
     let case = pressure_loop();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let controls = Controls {
         commitment: vec![vec![true; 2]],
         unit_flow: vec![vec![2.; 2]],
@@ -595,7 +572,7 @@ fn continuous_refinement_cannot_remove_a_commitment_time_restriction() {
         tunnel_opening: vec![vec![1.; 2]; 2],
         ..Default::default()
     };
-    let result = SchedulingProblem::new(&case)
+    let result = Problem::new(&case)
         .unwrap()
         .refine(&controls, &SolveOptions::default())
         .unwrap();
@@ -613,7 +590,7 @@ fn continuous_refinement_restores_infeasible_flows_before_improving_revenue() {
         tunnel_opening: vec![vec![1.; 2]; 2],
         ..Default::default()
     };
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     assert!(!problem.reconstruct(&controls).unwrap().validation.feasible);
     let result = problem.refine(&controls, &SolveOptions::default()).unwrap();
     assert!(result.is_verified(), "{:?}", result.replay);
@@ -661,8 +638,8 @@ fn serial_turbines() -> ScheduleCase {
 #[test]
 fn optimized_serial_turbines_retain_their_pressure_allocation_during_reconstruction() {
     let c = serial_turbines();
-    let mut p = SchedulingProblem::new(&c).unwrap();
-    let s = p.solve(&SolveOptions::default()).unwrap().schedule.unwrap();
+    let p = Problem::new(&c).unwrap();
+    let s = p.solve(&SolveOptions::default()).unwrap().schedule;
     // A metre of head produces more power in the upper, more efficient machine.
     let expected = 100. * 0.00981 * 20. * (79. * 0.9 + 0.8);
     assert!(
@@ -747,7 +724,7 @@ fn an_incorrect_pressure_guess_cannot_replace_an_anchored_tunnel_pressure_equati
     let mut invalid = input;
     invalid.head_guess.as_mut().unwrap().head[0][0] = f64::NAN;
     assert!(matches!(
-        SchedulingProblem::new(&c).unwrap().reconstruct(&invalid),
+        Problem::new(&c).unwrap().reconstruct(&invalid),
         Err(Error::Input(_))
     ));
 }
@@ -788,7 +765,7 @@ fn finer_state_arrays_recover_held_controls_and_original_energy_windows() {
         .map(|(p, w)| p * c.prices.at(w[0]).unwrap() * (w[1] - w[0]))
         .sum();
     assert!((energy_revenue - fine.objective).abs() < 1e-7);
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let mut variable_release = fine.clone();
     variable_release.unit_flow[0][0] += 3.;
     variable_release.unit_flow[0][1] -= 1.;
@@ -821,7 +798,7 @@ fn head_starting_profiles_use_time_window_means_on_different_partitions() {
         unit_flow: vec![vec![20.; 2]; 2],
         ..Default::default()
     };
-    let p = SchedulingProblem::new(&c).unwrap();
+    let p = Problem::new(&c).unwrap();
     let s = p.reconstruct(&input).unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
     assert!((s.head[1][0] - 47.).abs() < 1e-9 && (s.head[1][1] - 73.).abs() < 1e-9);
@@ -845,12 +822,8 @@ fn ideal_intake() -> ScheduleCase {
 #[test]
 fn an_ideal_link_keeps_distinct_nodes_equal_heads_and_its_flow_cap() {
     let c = ideal_intake();
-    let mut problem = SchedulingProblem::new(&c).unwrap();
-    let s = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let problem = Problem::new(&c).unwrap();
+    let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
     for t in 0..2 {
         // Equal heads at the open ideal link; its capacity binds the unit.
         assert!((s.head[1][t] - 100.).abs() < 1e-7, "{:?}", s.head);
@@ -860,7 +833,7 @@ fn an_ideal_link_keeps_distinct_nodes_equal_heads_and_its_flow_cap() {
         assert!((s.unit_power[0][t] - 0.00981 * 15. * 100. * 0.9).abs() < 1e-6);
     }
     replay_finer(&problem, &s);
-    let bounded = SchedulingProblem::new(&c)
+    let bounded = Problem::new(&c)
         .unwrap()
         .solve(&with_gap(1e-4))
         .unwrap()
@@ -898,7 +871,7 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
     let mut c = ideal_intake();
     c.system.tunnels[0].discharge_river = Some("Spill".into());
     c.system.rivers.push(river("Spill", "Outfall", "Sea", 20.));
-    let error = SchedulingProblem::new(&c).err().unwrap().to_string();
+    let error = Problem::new(&c).err().unwrap().to_string();
     assert!(error.contains("zero-resistance"), "{error}");
     // Parallel ideal links between the same nodes form a loop.
     let mut c = ideal_intake();
@@ -925,7 +898,7 @@ fn ideal_links_with_an_undetermined_flow_split_are_rejected() {
     let gate = Element::gate_with_loss(vec![0.1, 1.], vec![0.1, 0.01]).unwrap();
     let twin = Tunnel::new("Twin", "Lake", "Intake", 15., Passage::new(vec![gate]));
     c.system.tunnels.push(twin);
-    assert!(SchedulingProblem::new(&c).is_ok());
+    assert!(Problem::new(&c).is_ok());
 }
 
 #[test]
@@ -934,7 +907,7 @@ fn a_name_where_only_one_tunnel_ends_is_no_junction() {
     assert_eq!(c.system.junctions(), ["Intake"]);
     c.system.tunnels[1].source = "Intke".into();
     assert!(matches!(
-        SchedulingProblem::new(&c),
+        Problem::new(&c),
         Err(Error::Input(message)) if message.starts_with("Intke")
     ));
 }
@@ -945,7 +918,7 @@ fn turbines_in_series_keep_the_head_between_the_levels_around_them() {
         let mut c = serial_turbines();
         c.limits
             .push(Limit::new("Pressure", Quantity::level("Intermediate")).equal(pressure));
-        assert_eq!(SchedulingProblem::new(&c).is_ok(), possible, "{pressure}");
+        assert_eq!(Problem::new(&c).is_ok(), possible, "{pressure}");
     }
 }
 
@@ -1012,27 +985,31 @@ fn a_limit_broken_on_only_one_of_the_time_partitions_leaves_a_schedule_unverifie
     };
     let last = |s: &Schedule| *s.storage[0].last().unwrap();
     let accuracy = TimeAccuracy::default();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let unlimited = problem.reconstruct(&controls).unwrap();
     let (fine, _) = problem.validate_replay(&unlimited, &accuracy).unwrap();
     let between = (last(&unlimited) + last(&fine)) / 2.;
     let drained = Limit::new("Drained", Quantity::storage("Lake")).at(1.);
     let mut raised = case.clone();
     raised.limits.push(drained.clone().min(between));
-    let problem = SchedulingProblem::new(&raised).unwrap();
+    let problem = Problem::new(&raised).unwrap();
     // Only the steps of the schedule miss this limit, which it has not met before.
-    let schedule = problem.verify(&unlimited, &accuracy).unwrap();
-    assert!(schedule.replay.as_ref().unwrap().passed());
-    assert!(!schedule.is_verified());
+    let schedule = problem.verify(&unlimited, &accuracy).unwrap().unwrap_err();
+    assert!(schedule.schedule.replay.unwrap().passed());
+    assert_eq!(schedule.violations[0].name, "Drained");
     case.limits.push(drained.max(between));
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let schedule = problem.reconstruct(&controls).unwrap();
-    let schedule = problem.verify(&schedule, &accuracy).unwrap();
+    let broken = problem.verify(&schedule, &accuracy).unwrap().unwrap_err();
+    let UnverifiedSchedule {
+        schedule,
+        violations,
+    } = broken;
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     let replay = schedule.replay.as_ref().unwrap();
     assert!(replay.time_error.converged(), "{replay:?}");
     assert!(!replay.validation.feasible);
-    assert!(!schedule.is_verified());
+    assert_eq!(violations[0].name, "Drained");
 }
 
 #[test]
@@ -1049,7 +1026,7 @@ fn a_loaded_schedule_with_damaged_time_steps_is_refused() {
     missing["time"]["components"][0] = 9.into();
     let mut empty = stored;
     empty["time"]["partitions"][0] = serde_json::json!([]);
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let accuracy = TimeAccuracy::default();
     for damaged in [missing, empty] {
         let schedule: Schedule = serde_json::from_value(damaged).unwrap();

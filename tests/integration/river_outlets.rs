@@ -161,7 +161,7 @@ fn a_sluice_gate_opens_as_far_as_the_required_release_needs() {
     c.limits
         .push(Limit::new("Least release", Quantity::flow("Reach")).min(8.));
     let options = SolveOptions::default();
-    let result = SchedulingProblem::new(&c)
+    let result = Problem::new(&c)
         .unwrap()
         .solve(&SolveOptions {
             max_relative_gap: Some(1e-3),
@@ -188,13 +188,13 @@ fn an_outlet_into_a_river_cannot_return_water() {
     );
     let back = Limit::new("Return", Quantity::flow("Outlet")).max(-1.);
     c.limits.push(back.window(Window::Intervals));
-    let error = SchedulingProblem::new(&c).err().unwrap().to_string();
+    let error = Problem::new(&c).err().unwrap().to_string();
     assert!(error.contains("no possible value"), "{error}");
 }
 #[test]
 fn outlets_that_cannot_describe_the_release_are_rejected() {
     let lakes = || vec![reservoir("Lake", 105., 1e6, 0.)];
-    let rejected = |r: (Tunnel, River)| SchedulingProblem::new(&outlet_case(lakes(), r)).is_err();
+    let rejected = |r: (Tunnel, River)| Problem::new(&outlet_case(lakes(), r)).is_err();
     let rating = |low: f64| TableCurve::new(vec![low, 120.], vec![0., 9.]).unwrap();
     assert!(!rejected(outlet(
         "Lake",
@@ -276,7 +276,7 @@ fn the_bound_charges_for_spill_forced_by_the_level() {
     c.limits = vec![charge("Reach", 1000. / 3600.)];
     c.grid = vec![0., 1., 2.];
     let options = SolveOptions::default();
-    let result = SchedulingProblem::new(&c)
+    let result = Problem::new(&c)
         .unwrap()
         .solve(&SolveOptions {
             max_relative_gap: Some(0.1),
@@ -346,12 +346,12 @@ fn channel_measurements_that_are_not_a_loss_are_rejected() {
     let element = Element::channel_with_flow(reference, vec![100.], &[offset]).unwrap();
     let mut tunnel = channel(reference, &[8.]);
     tunnel.passage = Passage::new(vec![element]);
-    assert!(SchedulingProblem::new(&lakes(101., tunnel)).is_err());
+    assert!(Problem::new(&lakes(101., tunnel)).is_err());
     // The capacity exceeds the measured flows.
     let mut tunnel = channel(reference, &[8.]);
-    assert!(SchedulingProblem::new(&lakes(101., tunnel.clone())).is_ok());
+    assert!(Problem::new(&lakes(101., tunnel.clone())).is_ok());
     tunnel.capacity = 9.;
-    assert!(SchedulingProblem::new(&lakes(101., tunnel)).is_err());
+    assert!(Problem::new(&lakes(101., tunnel)).is_err());
 }
 
 #[test]
@@ -369,7 +369,7 @@ fn minimum_release_includes_natural_water_before_reservoir_withdrawal() {
     assert!((s.river_withdrawal[0][0] - 1.).abs() < 1e-5);
     assert!((s.river_withdrawal[0][1] - 4.).abs() < 1e-5);
 
-    let result = SchedulingProblem::new(&c)
+    let result = Problem::new(&c)
         .unwrap()
         .solve(&with_gap(1e-5))
         .unwrap()
@@ -396,7 +396,7 @@ fn priced_release_deficits_trade_missing_volume_against_stored_water() {
     assert!((schedule.limits[0].cost - 0.36).abs() < 1e-4);
     let expected = -0.36 - 0.001 * 2. * (c.grid[2] - c.grid[1]) * 3600.;
     assert!((schedule.objective - expected).abs() < 1e-4);
-    let fine = replay_finer(&SchedulingProblem::new(&c).unwrap(), &schedule);
+    let fine = replay_finer(&Problem::new(&c).unwrap(), &schedule);
     assert!((fine.limits[0].cost - schedule.limits[0].cost).abs() < 1e-8);
     c.limits[0] = least(-0.01);
     assert!(rejected(&c));
@@ -476,7 +476,7 @@ fn malformed_gate_ratings_are_rejected() {
     let accepted = |openings: Vec<f64>, ratings: Vec<TableCurve>| {
         let gate = Element::gate_with_rating(openings, ratings);
         let lake = reservoir("Lake", 104., 1e6, 0.);
-        SchedulingProblem::new(&outlet_case(vec![lake], outlet("Lake", "Sea", gate))).is_ok()
+        Problem::new(&outlet_case(vec![lake], outlet("Lake", "Sea", gate))).is_ok()
     };
     assert!(accepted(vec![0., 1.], vec![curve(0., 5.), curve(0., 10.)]));
     // The gate can open to 1, which has no rating.
@@ -522,7 +522,7 @@ fn a_closed_gate_keeps_its_overflow_rating_and_water_moves_once_between_reservoi
         .map(|t| s.tunnel_flow[0][t] * 3600. * (c.grid[t + 1] - c.grid[t]))
         .sum();
     assert!((released - withdrawn).abs() < 1e-3);
-    replay_finer(&SchedulingProblem::new(&c).unwrap(), &s);
+    replay_finer(&Problem::new(&c).unwrap(), &s);
 }
 
 #[test]
@@ -539,12 +539,12 @@ fn the_optimized_opening_follows_the_intermediate_rating() {
         c.limits
             .push(Limit::new("Least release", Quantity::flow("Reach")).min(15.));
         let s = solve(&c);
-        replay_finer(&SchedulingProblem::new(&c).unwrap(), &s);
+        replay_finer(&Problem::new(&c).unwrap(), &s);
         for t in 0..2 {
             assert!((s.river_release[0][t] - 15.).abs() < 1e-5);
         }
         // The objective bound reads the same rating family.
-        let bounded = SchedulingProblem::new(&c)
+        let bounded = Problem::new(&c)
             .unwrap()
             .solve(&with_gap(1e-4))
             .unwrap()
@@ -584,7 +584,7 @@ fn a_spillway_gate_can_have_listed_positions_and_a_cost() {
     c.limits
         .push(Limit::new("Least release", Quantity::flow("Reach")).min(least));
     let options = SolveOptions::default();
-    let solved = SchedulingProblem::new(&c)
+    let solved = Problem::new(&c)
         .unwrap()
         .solve(&SolveOptions {
             max_relative_gap: Some(1e-4),
@@ -603,7 +603,7 @@ fn a_spillway_gate_can_have_listed_positions_and_a_cost() {
 
     // Counting open gates needs a shut state that is listed by itself.
     c.limits = vec![Limit::new("One open", Quantity::OpenGates(vec!["Outlet".into()])).max(1.)];
-    assert!(SchedulingProblem::new(&c).is_ok());
+    assert!(Problem::new(&c).is_ok());
     c.system.tunnels[0].gate = Some(Gate::between(0., 1.));
     assert!(rejected(&c));
 }
@@ -621,7 +621,7 @@ fn water_can_fall_into_a_river_from_a_pressure_junction() {
         100.,
         Element::loss(0.05),
     ));
-    let solved = SchedulingProblem::new(&c)
+    let solved = Problem::new(&c)
         .unwrap()
         .solve(&with_gap(1e-3))
         .unwrap()

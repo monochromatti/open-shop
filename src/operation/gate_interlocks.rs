@@ -1,5 +1,8 @@
 //! Numbers of open gates, and stops of plants after a gate closes.
-use super::limits::{Measured, ResolvedLimit, intersect};
+use super::{
+    breaches::{Breaches, Subject},
+    limits::{Measured, ResolvedLimit, intersect},
+};
 use crate::{Bounds, Error, ScheduleCase, UnitHistory};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +19,8 @@ pub struct ClosureWait {
     pub hours: f64,
 }
 struct OpenCount {
+    /// Index of the limit in the case.
+    limit: usize,
     tunnels: Vec<usize>,
     bounds: Vec<(usize, usize)>,
 }
@@ -51,7 +56,7 @@ impl GateInterlocks {
                     .is_none_or(|gate| gate.history.last().is_some_and(|b| b > 0.))
             })
             .collect();
-        for limit in limits {
+        for (index, limit) in limits.iter().enumerate() {
             if let Measured::OpenGates(tunnels) = &limit.measured {
                 let count = Bounds::new(0., tunnels.len() as f64);
                 let bounds = case.grid[..nt]
@@ -69,6 +74,7 @@ impl GateInterlocks {
                     })
                     .collect::<Result<_, _>>()?;
                 counts.push(OpenCount {
+                    limit: index,
                     tunnels: tunnels.clone(),
                     bounds,
                 });
@@ -229,27 +235,41 @@ impl GateInterlocks {
             }
         }
     }
-    pub fn residual(&self, on: &[Vec<bool>], opening: &[Vec<f64>]) -> f64 {
+    pub fn residual(
+        &self,
+        grid: &[f64],
+        on: &[Vec<bool>],
+        opening: &[Vec<f64>],
+        seen: &mut Breaches,
+    ) -> f64 {
         let mut residual: f64 = 0.;
         for rule in &self.counts {
             for (t, &(lo, hi)) in rule.bounds.iter().enumerate() {
                 let count = rule.tunnels.iter().filter(|&&e| opening[e][t] > 0.).count();
-                residual = residual.max((lo as f64 - count as f64).max(count as f64 - hi as f64));
+                let (count, range) = (count as f64, Bounds::new(lo as f64, hi as f64));
+                let subject = Subject::Limit(rule.limit);
+                residual = residual.max(seen.outside(subject, grid[t], count, range, 1.));
             }
         }
-        for wait in &self.waits {
+        for (k, wait) in self.waits.iter().enumerate() {
+            let subject = Subject::ClosureWait(k);
             for &g in &wait.units {
                 for t in wait.initial.clone() {
                     if on[g][t] {
                         residual = residual.max(1.);
+                        seen.broken(subject, grid[t], 1., 0.);
                     }
                 }
                 for &e in &wait.tunnels {
                     let mut prior = self.initial_open[e];
                     for (t, periods) in wait.after_closure.iter().enumerate() {
                         let current = opening[e][t] > 0.;
-                        if prior && !current && periods.clone().any(|p| on[g][p]) {
+                        if prior
+                            && !current
+                            && let Some(p) = periods.clone().find(|&p| on[g][p])
+                        {
                             residual = residual.max(1.);
+                            seen.broken(subject, grid[p], 1., 0.);
                         }
                         prior = current;
                     }

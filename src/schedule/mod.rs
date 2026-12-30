@@ -1,90 +1,77 @@
-//! Stateful Rust interface to scheduling an immutable prepared watercourse.
+//! Rust interface to scheduling a prepared watercourse.
 
 mod bounded;
+mod continuation;
 mod dispatch;
 mod observe;
+mod outcome;
 pub(crate) mod refinement;
-mod state;
+mod search;
 pub(crate) mod trajectory;
 mod validation;
+mod violations;
 
 use crate::{
     BoundScope, Controls, Error, Limit, LimitOutcome, ObjectiveBound, ObjectiveComponents,
     PreparedProblem, RiverReleaseHistory, Schedule, ScheduleCase, SolveOptions, TimeAccuracy,
-    TimeIntegrationError,
+    TimeIntegrationError, VerifiedSchedule,
 };
 use std::borrow::Cow;
 
 pub(crate) mod solution;
 mod solve;
-pub use solve::{SearchEvent, SearchStep, SolveReport, Trial};
+pub use outcome::{
+    FailedSearch, SearchEvent, SearchLog, SearchStep, Solution, SolveError, Trial,
+    UnverifiedSchedule,
+};
+pub use search::{SearchBuilder, Start};
+pub use violations::Violation;
 
 #[cfg(test)]
 mod tests;
 
-/// Hydropower planning session. A successful solve retains verified controls
-/// for subsequent forecast updates and rolling-horizon solves.
-pub struct SchedulingProblem<'a> {
+/// A scheduling case, checked and prepared. It does not change: a search
+/// returns its schedule, and [`start_for`](Self::start_for) carries one to
+/// another case.
+pub struct Problem<'a> {
     pub(crate) problem: PreparedProblem<'a>,
-    /// What the next solve starts from.
-    plan: Option<state::Plan>,
 }
 
-impl<'a> SchedulingProblem<'a> {
+impl<'a> Problem<'a> {
     /// Validate inputs and prepare the network and time partitions.
     pub fn new(case: &'a ScheduleCase) -> Result<Self, Error> {
-        Ok(Self {
-            problem: PreparedProblem::new(case)?,
-            plan: None,
-        })
+        let problem = PreparedProblem::new(case)?;
+        Ok(Self { problem })
     }
 
     /// Like `new`, but the problem owns its case.
     pub fn from_owned(case: ScheduleCase) -> Result<Self, Error> {
-        Ok(Self {
-            problem: PreparedProblem::prepare(Cow::Owned(case))?,
-            plan: None,
-        })
+        let problem = PreparedProblem::prepare(Cow::Owned(case))?;
+        Ok(Self { problem })
     }
 
-    /// Current input data, including any executed history.
     pub fn case(&self) -> &ScheduleCase {
         self.problem.case()
     }
 
-    /// Optimize the current inputs, starting from any compatible saved
-    /// controls. The report holds the best verified schedule, any upper bound
-    /// on the time steps of the case, and the timed search steps.
-    ///
-    /// When `options.max_relative_gap` is `Some(gap)`, remaining time tightens
-    /// the bound and only a verified schedule whose finite bound meets `gap` is
-    /// saved on the session. When `None`, the best verified schedule is saved.
-    ///
-    /// The bound holds for the time steps of the case, and the gap compares it
-    /// with the schedule's controls on the same steps. The schedule itself can
-    /// need finer ones. See [`ObjectiveBound::value_on_case_steps`]. All steps
-    /// share the cooperative time limit in `options`.
-    pub fn solve(&mut self, options: &SolveOptions) -> Result<SolveReport, Error> {
-        let report = self.problem.solve_case(self.start(), options)?;
-        if let Some(schedule) = &report.schedule {
-            let save = match options.max_relative_gap {
-                Some(gap) => report.bound.as_ref().is_some_and(|b| b.relative_gap <= gap),
-                None => true,
-            };
-            if save {
-                self.plan = Some(state::Plan::Verified {
-                    controls: schedule.controls()?,
-                    schedule: Box::new(schedule.clone()),
-                    accuracy: options.time_accuracy.clone(),
-                });
-            }
-        }
-        Ok(report)
+    /// Find the best schedule: [`search`](Self::search) without further choices.
+    pub fn solve(&self, options: &SolveOptions) -> Result<Solution, SolveError> {
+        self.search(options).run()
     }
 
-    fn start(&self) -> Option<solve::Start<'_>> {
-        let plan = self.plan.as_ref()?;
-        Some((plan.controls(), plan.time()))
+    /// A search that can start from an earlier schedule and report each step as
+    /// it finishes.
+    pub fn search<'p>(&'p self, options: &'p SolveOptions) -> SearchBuilder<'p> {
+        SearchBuilder::new(&self.problem, options)
+    }
+
+    /// What a schedule of this case breaks, by the name of the limit or of the
+    /// object and its quantity, the worst first. Each name appears once, where
+    /// it is farthest outside. A schedule that keeps every limit on its own time
+    /// steps but is not verified is replayed on finer ones. If these only change
+    /// it by more than the accuracy it breaks nothing, but is not verified either.
+    pub fn violations(&self, schedule: &Schedule) -> Result<Vec<Violation>, Error> {
+        self.problem.violations(schedule)
     }
 
     /// Improve continuous dispatch while holding discrete decisions fixed.
@@ -101,11 +88,17 @@ impl<'a> SchedulingProblem<'a> {
         self.problem.reconstruct(controls)
     }
 
-    /// Reconstruct the controls of a schedule on its own time steps, and replay them
-    /// on finer ones. [`Schedule::is_verified`] of the result covers both.
-    pub fn verify(&self, schedule: &Schedule, accuracy: &TimeAccuracy) -> Result<Schedule, Error> {
+    /// Reconstruct the controls of a schedule on its own time steps, and replay
+    /// them on finer ones. The inner error tells what the schedule breaks, the
+    /// outer one why it could not be checked.
+    pub fn verify(
+        &self,
+        schedule: &Schedule,
+        accuracy: &TimeAccuracy,
+    ) -> Result<Result<VerifiedSchedule, UnverifiedSchedule>, Error> {
         let controls = self.problem.held_controls(schedule)?;
-        self.problem.verify(&controls, &schedule.time, accuracy)
+        let checked = self.problem.verify(&controls, &schedule.time, accuracy)?;
+        Ok(VerifiedSchedule::new(checked).map_err(|s| self.problem.unverified(s)))
     }
 
     /// Independently integrate controls on finer hydraulic and transport partitions.
@@ -161,6 +154,22 @@ impl<'a> SchedulingProblem<'a> {
         river: &str,
     ) -> Result<RiverReleaseHistory, Error> {
         self.problem.river_release_history(schedule, river)
+    }
+
+    /// The decisions of a schedule of this case as the start of a search in
+    /// `other`, with times mapped by `t_other = t_this + shift` hours.
+    ///
+    /// Without a shift, and if `other` has the same objects and the last
+    /// operating intervals of this case, or all of them, the start keeps the
+    /// time steps, reserve offers and heads. Otherwise the decisions are mapped
+    /// as by [`Controls::for_case`].
+    pub fn start_for(
+        &self,
+        schedule: &Schedule,
+        other: &ScheduleCase,
+        shift: f64,
+    ) -> Result<Start, Error> {
+        Start::for_case(schedule, &self.problem, other, shift)
     }
 
     /// Continue at an operating boundary after the start, preserving executed

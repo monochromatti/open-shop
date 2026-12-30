@@ -9,7 +9,10 @@ use crate::{
     deadline::Deadline,
     model::time_layout::TimeSteps,
     numerics::time_grid::bisect,
-    operation::points::{OperatingPoints, OperatingRanges},
+    operation::{
+        breaches::{Breaches, Subject},
+        points::{OperatingPoints, OperatingRanges},
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -293,16 +296,24 @@ impl PreparedProblem<'_> {
         &self,
         paths: &[crate::river::StoragePath],
         events: &mut Vec<(usize, f64)>,
+        seen: &mut Breaches,
     ) -> f64 {
-        let mut excess = self.level_windows.path_residual(self.case(), paths, events);
+        let windows = &self.level_windows;
+        let mut excess = windows.path_residual(self.case(), paths, events, seen);
         for (r, path) in paths.iter().enumerate() {
             let reservoir = &self.case().system.reservoirs[r];
             let scale = (reservoir.storage.max - reservoir.storage.min).max(1.);
             for (t, cell) in path.cells.iter().enumerate() {
                 let bounds = self.data.operating.reservoirs[r].interval_storage
                     [self.layout.node(r).interval[t]];
-                let lower = (bounds.min - cell.minimum.1).max(0.) / scale;
-                let upper = (cell.maximum.1 - bounds.max).max(0.) / scale;
+                let mut outside = |(time, volume), range| {
+                    seen.outside(Subject::Volume(r), time, volume, range, scale)
+                };
+                let lower = outside(cell.minimum, crate::Bounds::new(bounds.min, f64::INFINITY));
+                let upper = outside(
+                    cell.maximum,
+                    crate::Bounds::new(f64::NEG_INFINITY, bounds.max),
+                );
                 excess = excess.max(lower).max(upper);
                 // A violated interior extremum is a natural new integration vertex.
                 if lower > PHYSICAL {
@@ -330,7 +341,7 @@ impl PreparedProblem<'_> {
         let paths = self
             .routing
             .storage_paths(&self.layout, schedule, deadline)?;
-        let excess = self.storage_path_residual(&paths, events);
+        let excess = self.storage_path_residual(&paths, events, &mut Breaches::ignored());
         for (r, path) in paths.iter().enumerate() {
             let reservoir = &self.case().system.reservoirs[r];
             let slope = match &reservoir.level {
@@ -548,9 +559,13 @@ impl PreparedProblem<'_> {
         deadline: Deadline,
         mode: ReplayMode,
     ) -> Result<Schedule, Error> {
-        let mut problem = (schedule.time != self.time)
-            .then(|| self.on_time(&schedule.time, deadline))
-            .transpose()?;
+        let mut problem = None;
+        if schedule.time != self.time {
+            problem = match self.on_time(&schedule.time, deadline) {
+                Err(Error::TimeLimit) => return Ok(schedule),
+                prepared => Some(prepared?),
+            };
+        }
         loop {
             if deadline.check().is_err() {
                 return Ok(schedule);

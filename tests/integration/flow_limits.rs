@@ -153,7 +153,7 @@ fn missing_history_duplicate_flows_and_unfinished_windows_are_rejected() {
     ] {
         let mut c = case();
         c.limits.push(limit.clone());
-        assert!(SchedulingProblem::new(&c).is_err(), "{limit:?}");
+        assert!(Problem::new(&c).is_err(), "{limit:?}");
     }
 }
 
@@ -242,7 +242,7 @@ fn limits_of_every_form_hold_in_the_plan_and_its_bound() {
     let c = limited_case();
     let text = serde_json::to_string(&c.limits).unwrap();
     assert_eq!(serde_json::from_str::<Vec<Limit>>(&text).unwrap(), c.limits);
-    let mut problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let options = SolveOptions::default();
     let result = problem
         .solve(&SolveOptions {
@@ -276,20 +276,20 @@ fn limits_of_every_form_hold_in_the_plan_and_its_bound() {
 #[test]
 fn a_priced_period_continues_after_a_restart_with_the_same_total_cost() {
     let c = limited_case();
-    let mut problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let options = SolveOptions::default();
-    let full = problem.solve(&options).unwrap().schedule.unwrap();
+    let full = problem.solve(&options).unwrap().schedule;
     // The change of storage since the start is unknown to the later case.
     assert!(
         problem
             .restart_case(&full, 1.)
-            .and_then(|c| SchedulingProblem::new(&c).map(|_| ()))
+            .and_then(|c| Problem::new(&c).map(|_| ()))
             .is_err()
     );
     let mut c = c;
     c.limits.retain(|l| l.name != "Change");
-    let mut problem = SchedulingProblem::new(&c).unwrap();
-    let full = problem.solve(&options).unwrap().schedule.unwrap();
+    let problem = Problem::new(&c).unwrap();
+    let full = problem.solve(&options).unwrap().schedule;
     let next = problem.restart_case(&full, 1.).unwrap();
     let all = full.controls().unwrap();
     let last = |rows: &[Vec<f64>]| rows.iter().map(|row| vec![row[1]]).collect::<Vec<_>>();
@@ -373,7 +373,7 @@ fn infinity_has_one_direction_and_prices_have_no_pause() {
     set_limits(&mut c, vec![gauge().min(f64::INFINITY)]);
     assert!(rejected(&c));
     c.limits.clear();
-    assert!(SchedulingProblem::new(&c).is_ok());
+    assert!(Problem::new(&c).is_ok());
     c.prices = serde_json::from_str(r#"{ "times": [0, 1], "values": [50, null] }"#).unwrap();
     assert!(rejected(&c));
 }
@@ -406,7 +406,7 @@ fn a_pause_lifts_a_level_range_from_its_whole_period() {
 #[test]
 fn a_horizon_can_follow_the_end_of_another() {
     let c = case();
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let day = solve(&c);
     let end = *c.grid.last().unwrap();
     let mut next = problem.restart_case(&day, end).unwrap();
@@ -430,7 +430,7 @@ fn json_leaves_out_a_side_that_never_limits() {
 
 /// A bound that a feasible plan exceeds is an error of `solve`.
 fn best(c: &ScheduleCase) -> f64 {
-    let mut problem = SchedulingProblem::new(c).unwrap();
+    let problem = Problem::new(c).unwrap();
     let report = problem.solve(&with_gap(1e-3)).unwrap();
     report.bound.expect("a finite bound").upper_bound
 }
@@ -487,10 +487,10 @@ fn a_limit_keeps_its_history_through_a_restart_when_no_window_needs_it() {
         }
         limit.history = history.clone();
         c.limits.push(limit);
-        let mut problem = SchedulingProblem::new(&c).unwrap();
-        problem.solve(&SolveOptions::default()).unwrap();
-        problem.advance(1.).unwrap();
-        let past = &problem.case().limits.last().unwrap().history;
+        let problem = Problem::new(&c).unwrap();
+        let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
+        let next = problem.restart_case(&schedule, 1.).unwrap();
+        let past = &next.limits.last().unwrap().history;
         assert_eq!(past.times.last(), Some(&1.));
     }
 }
@@ -501,7 +501,7 @@ fn limits_that_state_nothing_are_rejected() {
         let mut c = case();
         c.system.units[0].history.flow = History::steps(vec![-4., 0.], vec![7.]);
         c.limits.push(limit);
-        SchedulingProblem::new(&c).err().unwrap().to_string()
+        Problem::new(&c).err().unwrap().to_string()
     };
     let storage = Limit::new("Storage", Quantity::storage("Lake"));
     assert!(error(storage.at(240.).min(5e5)).contains("after the horizon"));
@@ -545,7 +545,7 @@ fn an_added_flow_unknown_before_the_start_has_no_first_change() {
         let ramp = &schedule.limits[0];
         assert_eq!(ramp.windows[0][0], first);
         assert!(ramp.values.iter().all(|v| *v <= 6. + 1e-6), "{ramp:?}");
-        let problem = SchedulingProblem::new(&c).unwrap();
+        let problem = Problem::new(&c).unwrap();
         let seen = problem.observe(&schedule, &c.limits[..1]).unwrap();
         assert_eq!(seen[0].windows, ramp.windows);
     }

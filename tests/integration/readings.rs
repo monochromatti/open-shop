@@ -24,7 +24,7 @@ fn cascade() -> ScheduleCase {
 #[test]
 fn a_schedule_with_a_changed_grid_is_not_read() {
     let case = cascade();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let mut schedule = solve(&case).into_inner();
     let end = schedule.grid.len() - 1;
     schedule.grid[end - 1] = (schedule.grid[end - 1] + schedule.grid[end]) / 2.;
@@ -50,7 +50,7 @@ fn readings_equal_what_limits_report() {
         read(flow(&["A"])).measure(Measure::Rate),
     ];
     let schedule = solve(&case);
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let seen = problem.observe(&schedule, &case.limits).unwrap();
     for (seen, limit) in seen.iter().zip(&schedule.limits) {
         assert!(
@@ -71,7 +71,7 @@ fn readings_equal_what_limits_report() {
 #[test]
 fn a_course_is_read_on_the_steps_of_the_schedule() {
     let case = cascade();
-    let (problem, schedule) = (SchedulingProblem::new(&case).unwrap(), solve(&case));
+    let (problem, schedule) = (Problem::new(&case).unwrap(), solve(&case));
     let level = read(Level("Forebay".into())).always();
     let range = read(Level("Forebay".into()))
         .measure(Measure::Range)
@@ -127,7 +127,7 @@ fn head_is_the_mean_level_difference_in_each_interval() {
     let mut case = reservoir_case();
     (case.grid, case.prices) = (vec![0., 1., 2.], Series::Constant(100.));
     case.system.boundaries[0].head = Series::steps(vec![0., 1.], vec![20., 22.]);
-    let (problem, schedule) = (SchedulingProblem::new(&case).unwrap(), solve(&case));
+    let (problem, schedule) = (Problem::new(&case).unwrap(), solve(&case));
     let head = read(Quantity::Head {
         from: "Lake".into(),
         to: "Sea".into(),

@@ -91,7 +91,7 @@ fn mean(row: &[f64], grid: &[f64], hour: usize) -> f64 {
 #[test]
 fn power_follows_the_tide() {
     let case = station();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let schedule = problem
         .reconstruct(&controls(vec![vec![10.; 4]], 0))
         .unwrap();
@@ -135,7 +135,7 @@ fn the_plan_runs_at_low_tide_and_the_bound_holds() {
     // Enough water for two hours at full discharge.
     case.system.reservoirs[0].storage.min = 3e6 - 2. * 20. * 3600.;
     let options = SolveOptions::default();
-    let result = SchedulingProblem::new(&case)
+    let result = Problem::new(&case)
         .unwrap()
         .solve(&SolveOptions {
             max_relative_gap: Some(0.02),
@@ -167,7 +167,7 @@ fn a_limit_on_the_head_sees_the_tide() {
 #[test]
 fn a_restart_and_a_finer_grid_keep_the_tide() {
     let case = station();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let plan = controls(vec![vec![10.; 4]], 0);
     let whole = problem.reconstruct(&plan).unwrap();
     let rest = problem.restart_case(&whole, 2.).unwrap();
@@ -178,7 +178,7 @@ fn a_restart_and_a_finer_grid_keep_the_tide() {
     }
     let fine: Vec<_> = (0..=8).map(|k| f64::from(k) / 2.).collect();
     let refined = case.with_grid(fine.clone()).unwrap();
-    let schedule = SchedulingProblem::new(&refined)
+    let schedule = Problem::new(&refined)
         .unwrap()
         .reconstruct(&plan.on_grid(&case.grid, &fine).unwrap())
         .unwrap();

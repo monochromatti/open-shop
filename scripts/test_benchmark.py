@@ -30,7 +30,7 @@ class Outcomes(unittest.TestCase):
         log = '0.040s Proposal { termination: "Optimal" }\nsolve first_verified=1.250 elapsed=3.000 objective=10\n'
         self.assertEqual(first_verified(log), 1.25)
         self.assertIsNone(first_verified("solve first_verified=none elapsed=3.000 objective=0\n"))
-        self.assertIsNone(first_verified("Error: TimeLimit\n"))
+        self.assertIsNone(first_verified("Error: no verified schedule after 0 attempts\n"))
 
     def test_bounded_runs(self):
         line = (

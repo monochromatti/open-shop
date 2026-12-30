@@ -37,7 +37,7 @@ fn joined_lakes(start: f64, tunnel_capacity: f64, intake_min: f64) -> ScheduleCa
 /// Verified schedule, replayed independently on finer steps.
 fn solve(case: &ScheduleCase) -> VerifiedSchedule {
     let schedule = crate::support::solve(case);
-    replay_finer(&SchedulingProblem::new(case).unwrap(), &schedule);
+    replay_finer(&Problem::new(case).unwrap(), &schedule);
     schedule
 }
 
