@@ -517,7 +517,7 @@ pub(super) fn tunnel_residual_bounds(flow: Bounds, resistance: f64, slope: f64) 
 fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bounds]) -> Bounds {
     let topology = &problem.data.topology;
     let mut drawn = Bounds::new(0., 0.);
-    for &(g, sign) in &topology.incidence[n] {
+    for &(g, sign) in &topology.unit_incidence[n] {
         let flow = Bounds::new(0., problem.data.operating.units[g][j].flow.max.max(0.));
         drawn = drawn.add_scaled(-sign, flow);
     }
@@ -765,9 +765,11 @@ impl StorageDomains {
                 let net = routing.reservoir_net[r][t]
                     .bounds(flow)
                     .add_scaled(1., Bounds::new(inflow, inflow));
-                topology.incidence[r].iter().fold(net, |net, &(g, sign)| {
-                    net.add_scaled(sign, flow[routing.columns.unit(g, t)])
-                })
+                topology.unit_incidence[r]
+                    .iter()
+                    .fold(net, |net, &(g, sign)| {
+                        net.add_scaled(sign, flow[routing.columns.unit(g, t)])
+                    })
             };
             rest.push((0..nt).map(net).collect());
         }

@@ -734,7 +734,7 @@ impl<'a, 'm> Account<'a, 'm> {
     fn deliver(&self, step: &mut Step<'m>, g: usize) {
         let topology = &self.problem.data.topology;
         let target = topology.plant_of(g).ends[1];
-        if self.is_junction(target) && topology.incidence[target].contains(&(g, 1.)) {
+        if self.is_junction(target) && topology.unit_incidence[target].contains(&(g, 1.)) {
             let highest = step.head[target].range.max.max(0.);
             step.leaving[target] = step.leaving[target] - self.network.flow[g][step.t] * highest;
         }
@@ -870,7 +870,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 );
             }
         }
-        for &(g, sign) in &topology.incidence[r] {
+        for &(g, sign) in &topology.unit_incidence[r] {
             if sign > 0. {
                 arrivals.add_scaled(&LinearForm::variable(routing.columns.unit(g, t), sign), 1.);
             }
@@ -898,17 +898,16 @@ impl<'a, 'm> Account<'a, 'm> {
             // quadrature of the level rather than its exact mean. The two
             // differ by at most the level change during the step.
             let j = mesh.interval[t];
-            let system = &problem.case().system;
             let units = &problem.data.operating.units;
             let mut rate = Bounds::new(inflow, inflow);
-            for (i, river) in system.rivers.iter().enumerate() {
-                if river.target == lake.name {
+            for (i, river) in topology.rivers.iter().enumerate() {
+                if river.target == Some(r) {
                     let c = problem.data.operating.river_capacity[i][j];
                     rate = rate.add_scaled(1., Bounds::new(0., c));
                 }
             }
             let mut pressurized = 0.;
-            for &(g, sign) in &topology.incidence[r] {
+            for &(g, sign) in &topology.unit_incidence[r] {
                 let q = units[g][j].flow.max.max(0.);
                 if sign > 0. {
                     rate.max += q;
@@ -976,7 +975,9 @@ impl<'a, 'm> Account<'a, 'm> {
         let mut supply = None;
         for n in (0..group.len()).filter(|&n| group[n] == group[node]) {
             if junctions.contains(&n) {
-                if topology.incidence[n].iter().any(|&(_, sign)| sign > 0.)
+                if topology.unit_incidence[n]
+                    .iter()
+                    .any(|&(_, sign)| sign > 0.)
                     || topology.tunnel_incidence[n]
                         .iter()
                         .any(|&(e, _)| topology.tunnels[e].receiving_link().is_none())
@@ -1004,7 +1005,7 @@ fn supply_resistance(problem: &PreparedProblem<'_>, node: usize, j: usize) -> (f
         let mut seen = vec![n];
         let mut pending = vec![far];
         while let Some(v) = pending.pop() {
-            if !junction(v) || topology.incidence[v].iter().any(|&(_, s)| s > 0.) {
+            if !junction(v) || topology.unit_incidence[v].iter().any(|&(_, s)| s > 0.) {
                 return true;
             }
             seen.push(v);
@@ -1026,7 +1027,7 @@ fn supply_resistance(problem: &PreparedProblem<'_>, node: usize, j: usize) -> (f
     let mut at = node;
     let mut visited = vec![node];
     while junction(at) {
-        if topology.incidence[at].iter().any(|&(_, s)| s > 0.) {
+        if topology.unit_incidence[at].iter().any(|&(_, s)| s > 0.) {
             break;
         }
         let connected = topology.tunnel_incidence[at].iter();

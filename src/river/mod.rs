@@ -17,12 +17,9 @@ use crate::{
     Error, ScheduleCase, deadline::Deadline, model::Topology, model::time_layout::HydraulicLayout,
     numerics::time_grid::TimeDiscretization,
 };
-use std::{
-    collections::{BTreeMap, HashMap},
-    ops::Range,
-};
+use std::ops::Range;
 
-use crate::numerics::{LinearForm, accuracy::PHYSICAL};
+use crate::numerics::LinearForm;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReleaseSeries {
@@ -275,130 +272,6 @@ impl Routing {
     ) -> Result<Self, Error> {
         deadline.check()?;
         let s = &case.system;
-        let (start, end) = (case.grid[0], *case.grid.last().unwrap());
-        let reservoirs: HashMap<_, _> = s
-            .reservoirs
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.name.as_str(), i))
-            .collect();
-        let mut names = HashMap::new();
-        let mut upstream = vec![Vec::new(); s.rivers.len()];
-        let mut outgoing: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        let junctions = s.junctions();
-        for (i, r) in s.rivers.iter().enumerate() {
-            if r.name.is_empty()
-                || names.insert(r.name.as_str(), i).is_some()
-                || r.source.is_empty()
-                || r.target.is_empty()
-                || r.source == r.target
-                || s.reservoirs.iter().any(|n| n.name == r.name)
-                || s.boundaries.iter().any(|n| n.name == r.name)
-                || [&r.source, &r.target]
-                    .iter()
-                    .any(|n| junctions.contains(&n.as_str()))
-                || s.boundaries.iter().any(|n| n.name == r.source)
-                || !r.capacity.is_finite()
-                || r.capacity <= 0.
-                || !r.allocation.is_finite()
-                || !(0. ..=1.).contains(&r.allocation)
-                || !r.water_value.is_finite()
-            {
-                return Err(Error::Input(format!(
-                    "{}: invalid river endpoints, capacity, delay or allocation",
-                    r.name
-                )));
-            }
-            r.transport.validate(r.capacity, end)?;
-            // Releases may be negative by the rounding error of their polynomials.
-            r.history.validate(&r.name, start)?;
-            let tolerance = PHYSICAL * r.capacity.max(1.);
-            if r.history
-                .values
-                .iter()
-                .any(|row| extrema(row).any(|(_, rate)| rate < -tolerance))
-            {
-                return Err(Error::Input(format!(
-                    "{}: past releases must be nonnegative",
-                    r.name
-                )));
-            }
-            if let crate::RiverTransport::Distributed { curves } = &r.transport
-                && curves.len() > 1
-                && r.history
-                    .values
-                    .iter()
-                    .any(|row| row.len() > 1 || row[0] > curves.last().unwrap().reference_flow())
-            {
-                return Err(Error::Input(format!(
-                    "{}: a delay that depends on flow needs past releases held within its flow range",
-                    r.name
-                )));
-            }
-            if reservoirs.contains_key(r.source.as_str()) {
-                if r.allocation != 1. {
-                    return Err(Error::Input(format!(
-                        "{}: allocation applies only at river junctions",
-                        r.name
-                    )));
-                }
-            } else {
-                outgoing.entry(&r.source).or_default().push(i);
-                upstream[i] = s
-                    .rivers
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(j, u)| (u.target == r.source).then_some(j))
-                    .collect();
-            }
-        }
-        for (name, edges) in &outgoing {
-            if (edges.iter().map(|&i| s.rivers[i].allocation).sum::<f64>() - 1.).abs() > 1e-12 {
-                return Err(Error::Input(format!(
-                    "{name}: outgoing river allocations must sum to one"
-                )));
-            }
-        }
-        for r in &s.rivers {
-            if !reservoirs.contains_key(r.target.as_str())
-                && !s.boundaries.iter().any(|b| b.name == r.target)
-                && !outgoing.contains_key(r.target.as_str())
-            {
-                return Err(Error::Input(format!(
-                    "{}: river target {} has no outgoing reach",
-                    r.name, r.target
-                )));
-            }
-        }
-        for (i, r) in s.rivers.iter().enumerate() {
-            if topology.river_sources[i].is_none()
-                && upstream[i].is_empty()
-                && operating.river_inflow[i].iter().all(|q| *q == 0.)
-                && !topology.plants.iter().any(|p| p.river == Some(i))
-                && !topology.tunnels.iter().any(|t| t.river() == Some(i))
-            {
-                return Err(Error::Input(format!(
-                    "{}: river source {} has no incoming reach, outfall or inflow",
-                    r.name, r.source
-                )));
-            }
-        }
-        let mut order = Vec::new();
-        let mut visited = vec![false; s.rivers.len()];
-        while order.len() < s.rivers.len() {
-            let before = order.len();
-            for i in 0..s.rivers.len() {
-                if !visited[i] && upstream[i].iter().all(|&j| visited[j]) {
-                    order.push(i);
-                    visited[i] = true;
-                }
-            }
-            if order.len() == before {
-                return Err(Error::Input(
-                    "river cycles require an intervening reservoir".into(),
-                ));
-            }
-        }
         let steps = |mesh: &TimeDiscretization| mesh.dt.len();
         let columns = DischargeColumns::new(
             (0..s.units.len()).map(|g| steps(layout.unit_flow(g))),
@@ -411,8 +284,6 @@ impl Routing {
             operating,
             layout,
             columns,
-            &upstream,
-            &order,
             transport_substeps,
             deadline,
         )

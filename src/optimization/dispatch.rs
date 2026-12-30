@@ -579,7 +579,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             storage_paths[r].reserve(mesh.dt.len());
             for t in 0..mesh.dt.len() {
                 let mut local_net = zero + limits.inflow[mesh.interval[t]];
-                for &(g, sign) in &topology.incidence[r] {
+                for &(g, sign) in &topology.unit_incidence[r] {
                     local_net =
                         local_net + self.unit_flow_at(g, mesh.grid[t]) * (sign * scale.unit[g]);
                 }
@@ -704,7 +704,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let guess = self.start.map_or(middle, |p| p.head[node][t]);
                 m.set_initial(head, guess.clamp(range.min, range.max))?;
                 let mut net = zero;
-                for &(g, sign) in &topology.incidence[node] {
+                for &(g, sign) in &topology.unit_incidence[node] {
                     net = net + self.unit_flow_at(g, mesh.grid[t]) * (sign * scale.unit[g]);
                 }
                 for &(e, sign) in &topology.tunnel_incidence[node] {

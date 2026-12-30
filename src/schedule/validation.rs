@@ -141,7 +141,7 @@ impl Checks<'_> {
     fn incident_flows(&self, node: usize, t: usize) -> [f64; 2] {
         let layout = &self.problem.layout;
         let time = layout.node(node).grid[t];
-        let units = self.topology.incidence[node]
+        let units = self.topology.unit_incidence[node]
             .iter()
             .map(|&(u, sign)| sign * self.schedule.unit_flow[u][layout.unit_flow(u).cell_at(time)]);
         let tunnels = self.topology.tunnel_incidence[node].iter();

@@ -2,6 +2,7 @@
 
 pub(crate) mod junctions;
 pub(crate) mod prepared;
+mod rivers;
 pub(crate) mod time_layout;
 
 use crate::hydraulics::physics::WATER_WEIGHT;

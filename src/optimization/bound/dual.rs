@@ -182,7 +182,7 @@ impl Master<'_> {
                     let inflow = problem.data.operating.reservoirs[r].inflow[mesh.interval[t]];
                     let mut net = problem.routing.reservoir_net[r][t].clone();
                     net.constant += inflow;
-                    for &(g, sign) in &topology.incidence[r] {
+                    for &(g, sign) in &topology.unit_incidence[r] {
                         net.add_scaled(&LinearForm::variable(discharges.unit(g, t), sign), 1.);
                     }
                     for &(e, sign) in &topology.tunnel_incidence[r] {

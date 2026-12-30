@@ -844,6 +844,18 @@ impl OperatingData {
             });
             river_states.push(RiverStates::new(river, prior, &limits, r, grid)?);
             let inflow = river.inflow.intervals(&river.name, grid, nonnegative)?;
+            let prepared = &topology.rivers[r];
+            if prepared.source.is_none()
+                && prepared.upstream.is_empty()
+                && prepared.units.is_empty()
+                && prepared.tunnels.is_empty()
+                && inflow.iter().all(|q| *q == 0.)
+            {
+                let source = &river.source;
+                return Err(invalid(&format!(
+                    "river source {source} has no incoming reach, plant, tunnel or inflow"
+                )));
+            }
             let mut capacity = Vec::new();
             for (t, &time) in grid[..nt].iter().enumerate() {
                 let limited = flow_at_all_times(Stream::Entering(r), time);

@@ -625,7 +625,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             }
             let mut net = self.zero;
             let mut scale: f64 = 1.;
-            for &(g, sign) in &topology.incidence[node] {
+            for &(g, sign) in &topology.unit_incidence[node] {
                 net = net + unit_flow[g] * sign;
                 scale = scale.max(s.units[g].flow.max);
             }

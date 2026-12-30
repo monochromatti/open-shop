@@ -28,8 +28,6 @@ pub(super) fn build(
     operating: &OperatingData,
     layout: &HydraulicLayout,
     columns: DischargeColumns,
-    upstream: &[Vec<usize>],
-    order: &[usize],
     transport_substeps: usize,
     deadline: Deadline,
 ) -> Result<Routing, Error> {
@@ -52,9 +50,10 @@ pub(super) fn build(
     let mut transfers = vec![];
     let mut has_projection = false;
     let mut delay = vec![0_f64; n];
-    for &i in order {
+    for &i in &topology.river_order {
         deadline.check()?;
         let reach = &system.rivers[i];
+        let river = &topology.rivers[i];
         let duration = match &reach.transport {
             RiverTransport::Fixed { delay } => *delay,
             RiverTransport::Distributed { curves } => curves
@@ -62,7 +61,7 @@ pub(super) fn build(
                 .map(|curve| *curve.edges().last().unwrap())
                 .fold(0., f64::max),
         };
-        delay[i] = duration + upstream[i].iter().map(|&j| delay[j]).fold(0., f64::max);
+        delay[i] = duration + river.upstream.iter().map(|&j| delay[j]).fold(0., f64::max);
         let base = &layout.river_emission(i).grid;
         let local = RiverWave::from_affine_releases(
             base,
@@ -73,29 +72,26 @@ pub(super) fn build(
                     let k = columns.withdrawal(i, mesh.cell_at(w[0]));
                     q.coefficients.insert(k, 1.);
                 }
-                for g in 0..system.units.len() {
-                    if topology.plant_of(g).river == Some(i) {
-                        let mesh = layout.unit_flow(g);
-                        let cell = if system.units[g].pump_characteristic.is_some() {
-                            mesh.cell_at(w[0])
-                        } else {
-                            mesh.cells[t].start
-                        };
-                        q.coefficients.insert(columns.unit(g, cell), 1.);
-                    }
+                for &g in &river.units {
+                    let mesh = layout.unit_flow(g);
+                    let cell = if system.units[g].pump_characteristic.is_some() {
+                        mesh.cell_at(w[0])
+                    } else {
+                        mesh.cells[t].start
+                    };
+                    q.coefficients.insert(columns.unit(g, cell), 1.);
                 }
-                for (e, tunnel) in topology.tunnels.iter().enumerate() {
-                    if tunnel.river() == Some(i) {
-                        let k = columns.tunnel(e, layout.tunnel(e).cell_at(w[0]));
-                        q.coefficients.insert(k, 1.);
-                    }
+                for &e in &river.tunnels {
+                    let k = columns.tunnel(e, layout.tunnel(e).cell_at(w[0]));
+                    q.coefficients.insert(k, 1.);
                 }
                 q
             }),
         )?;
         let inputs: Vec<_> = std::iter::once((1., &local))
             .chain(
-                upstream[i]
+                river
+                    .upstream
                     .iter()
                     .map(|&j| (reach.allocation, routed[j].as_ref().unwrap())),
             )
@@ -161,11 +157,11 @@ pub(super) fn build(
     let mut head_rules = Vec::new();
     for (r, lake) in system.reservoirs.iter().enumerate() {
         deadline.check()?;
-        let inputs: Vec<_> = system
+        let inputs: Vec<_> = topology
             .rivers
             .iter()
             .enumerate()
-            .filter(|(_, reach)| reach.target == lake.name)
+            .filter(|(_, river)| river.target == Some(r))
             .map(|(i, _)| routed[i].as_ref().map(|wave| (1., wave)).unwrap())
             .collect();
         let wave = (!inputs.is_empty())
@@ -198,8 +194,8 @@ pub(super) fn build(
             path.push(observations);
             rules.push(rule);
             let mut rate = mean;
-            for (i, &source) in topology.river_sources.iter().enumerate() {
-                if source == Some(r) {
+            for (i, river) in topology.rivers.iter().enumerate() {
+                if river.source == Some(r) {
                     let withdrawal = LinearForm::variable(columns.withdrawal(i, t), 1.);
                     rate.add_scaled(&withdrawal, -1.);
                 }

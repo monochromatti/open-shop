@@ -54,51 +54,32 @@ impl PressureComponents {
         // components, rather than impose a one-way approximation on a cycle.
         let roots: Vec<_> = (0..n).map(|i| root(&mut parent, i)).collect();
         let mut edges = vec![Vec::new(); n];
-        let reservoirs: std::collections::HashMap<_, _> = system
-            .reservoirs
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.name.as_str(), roots[i]))
-            .collect();
-        for (i, river) in system.rivers.iter().enumerate() {
-            let mut sources: Vec<_> = reservoirs
-                .get(river.source.as_str())
-                .copied()
-                .into_iter()
-                .collect();
-            for tunnel in topology.tunnels.iter().filter(|t| t.river() == Some(i)) {
-                sources.extend(tunnel.nodes().find_map(|n| roots.get(n)));
+        for (i, river) in topology.rivers.iter().enumerate() {
+            let mut sources = Vec::new();
+            sources.extend(river.source.map(|r| roots[r]));
+            for &e in &river.tunnels {
+                sources.extend(topology.tunnels[e].nodes().find_map(|n| roots.get(n)));
             }
-            for g in 0..system.units.len() {
-                if topology.plant_of(g).river == Some(i)
-                    && system.units[g].pump_characteristic.is_some()
-                {
+            for &g in &river.units {
+                if system.units[g].pump_characteristic.is_some() {
                     let [a, b] = topology.plant_of(g).ends;
-                    if let Some(&c) = roots.get(a).or_else(|| roots.get(b)) {
-                        sources.push(c);
-                    }
+                    sources.extend(roots.get(a).or_else(|| roots.get(b)));
                 }
             }
             let mut stack = vec![i];
-            let mut visited = vec![false; system.rivers.len()];
+            let mut visited = vec![false; topology.rivers.len()];
             while let Some(j) = stack.pop() {
                 if std::mem::replace(&mut visited[j], true) {
                     continue;
                 }
-                let target = &system.rivers[j].target;
-                if let Some(&c) = reservoirs.get(target.as_str()) {
+                if let Some(r) = topology.rivers[j].target {
                     for &source in &sources {
-                        edges[source].push(c);
+                        edges[source].push(roots[r]);
                     }
-                } else {
-                    stack.extend(
-                        system
-                            .rivers
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(k, r)| (r.source == *target).then_some(k)),
-                    );
                 }
+                let downstream = topology.rivers.iter().enumerate();
+                let downstream = downstream.filter(|(_, river)| river.upstream.contains(&j));
+                stack.extend(downstream.map(|(k, _)| k));
             }
         }
         // Strongly connected components of the pressure/river graph. Two
@@ -546,71 +527,25 @@ impl HydraulicLayout {
             let [a, b] = plant.ends;
             plant_grid.push(intern(&mut grids, vec![node_grid[a], node_grid[b]])?);
         }
-        let reservoir_grid = |name: &str| {
-            s.reservoirs
-                .iter()
-                .position(|r| r.name == name)
-                .map(|r| node_grid[r])
-        };
-        let withdrawal_grid: Vec<_> = (topology.river_sources.iter())
-            .map(|r| r.map(|r| node_grid[r]))
+        let withdrawal_grid: Vec<_> = (topology.rivers.iter())
+            .map(|river| river.source.map(|r| node_grid[r]))
             .collect();
         // Emitting partitions propagate only through river junctions. A
         // reservoir terminates that propagation and starts a new release.
+        let mut river_emission = vec![base; topology.rivers.len()];
+        for &i in &topology.river_order {
+            let river = &topology.rivers[i];
+            let mut sources = vec![base];
+            sources.extend(withdrawal_grid[i]);
+            sources.extend(river.units.iter().map(|&g| unit_grid[g]));
+            sources.extend(river.tunnels.iter().map(|&e| tunnel_grid[e]));
+            sources.extend(river.upstream.iter().map(|&j| river_emission[j]));
+            river_emission[i] = intern(&mut grids, sources)?;
+        }
         // Terminal river observations follow their own emission resolution,
         // rather than losing the fine arrival waveform at unrelated times.
-        let upstream: Vec<Vec<usize>> = s
-            .rivers
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                if withdrawal_grid[i].is_some() {
-                    vec![]
-                } else {
-                    s.rivers
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, u)| (u.target == r.source).then_some(j))
-                        .collect()
-                }
-            })
-            .collect();
-        let mut emission = vec![None; s.rivers.len()];
-        let mut remaining = s.rivers.len();
-        while remaining > 0 {
-            let before = remaining;
-            for i in 0..s.rivers.len() {
-                if emission[i].is_some() || upstream[i].iter().any(|&j| emission[j].is_none()) {
-                    continue;
-                }
-                let mut sources = vec![base];
-                sources.extend(withdrawal_grid[i]);
-                sources.extend(unit_grid.iter().enumerate().filter_map(|(g, &grid)| {
-                    (topology.plant_of(g).river == Some(i)).then_some(grid)
-                }));
-                sources.extend(
-                    topology
-                        .tunnels
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(e, t)| (t.river() == Some(i)).then_some(tunnel_grid[e])),
-                );
-                sources.extend(upstream[i].iter().map(|&j| emission[j].unwrap()));
-                emission[i] = Some(intern(&mut grids, sources)?);
-                remaining -= 1;
-            }
-            if remaining == before {
-                return Err(Error::Input(
-                    "river cycles require an intervening reservoir".into(),
-                ));
-            }
-        }
-        let river_emission: Vec<_> = emission.into_iter().map(Option::unwrap).collect();
-        let river_grid = s
-            .rivers
-            .iter()
-            .enumerate()
-            .map(|(i, r)| reservoir_grid(&r.target).unwrap_or(river_emission[i]))
+        let river_grid = (topology.rivers.iter().zip(&river_emission))
+            .map(|(river, &emission)| river.target.map_or(emission, |r| node_grid[r]))
             .collect();
         Ok(Self {
             operating: TimeDiscretization::new(&case.grid, &case.grid)?,

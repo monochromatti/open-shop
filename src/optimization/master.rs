@@ -382,7 +382,7 @@ impl<'m> Master<'m> {
         // write the converged bounds onto the model columns once.
         let system = &problem.case().system;
         tighten_junction_flows(
-            &topology.incidence,
+            &topology.unit_incidence,
             &topology.tunnel_incidence,
             topology.nodes.junctions(),
             &routing.columns,
@@ -583,7 +583,7 @@ impl<'m> Master<'m> {
             let reservoir = system.reservoirs.get(node);
             for t in 0..nt {
                 let mut net = zero;
-                for &(g, sign) in &topology.incidence[node] {
+                for &(g, sign) in &topology.unit_incidence[node] {
                     net = net + flow[[g, t]] * sign;
                 }
                 for &(e, sign) in &topology.tunnel_incidence[node] {

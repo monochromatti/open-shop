@@ -684,7 +684,7 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
             source: first.source.clone(),
             ..second.clone()
         };
-        let (left, right) = (&topology.incidence[na], &topology.incidence[nb]);
+        let (left, right) = (&topology.unit_incidence[na], &topology.unit_incidence[nb]);
         renamed == *first
             && problem.data.operating.plants[p] == problem.data.operating.plants[q]
             && root(a) == root(b)

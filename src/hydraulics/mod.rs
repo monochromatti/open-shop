@@ -114,7 +114,7 @@ impl<'a> StepDomain<'a> {
             .filter(|&e| layout.components.group(topology.tunnels[e].nodes()) == group)
             .collect();
         let rivers = (0..s.rivers.len())
-            .filter(|&r| topology.river_sources[r].is_some_and(inside))
+            .filter(|&r| topology.rivers[r].source.is_some_and(inside))
             .collect();
         let pumps = (0..s.units.len())
             .filter(|&g| s.units[g].pump_characteristic.is_some())
@@ -386,7 +386,7 @@ impl HydraulicStep<'_, '_> {
         // Water entering a node through units and tunnels, besides `inflow`.
         let net_flow = |node: usize, inflow: f64| {
             let mut net = D::from(inflow);
-            for &(g, sign) in &topology.incidence[node] {
+            for &(g, sign) in &topology.unit_incidence[node] {
                 net += w.flow[g] * sign;
             }
             for &(e, sign) in &topology.tunnel_incidence[node] {
@@ -814,7 +814,7 @@ fn hydraulic_step_in_domain(
     }
     let junction_nodes = (domain.junctions.iter()).map(|&j| topology.nodes.junction(j));
     for node in volumes.iter().copied().chain(junction_nodes) {
-        let scale = topology.incidence[node]
+        let scale = topology.unit_incidence[node]
             .iter()
             .map(|&(g, _)| s.units[g].flow.max)
             .chain(

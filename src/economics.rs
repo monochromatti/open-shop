@@ -92,7 +92,7 @@ pub(crate) fn water_value_change(
         for t in 0..mesh.dt.len() {
             let mut net = routing.reservoir_net[r][t].clone();
             net.constant += operating.reservoirs[r].inflow[mesh.interval[t]];
-            for &(g, sign) in &topology.incidence[r] {
+            for &(g, sign) in &topology.unit_incidence[r] {
                 *net.coefficients
                     .entry((routing.columns).unit(g, layout.unit_flow(g).cell_at(mesh.grid[t])))
                     .or_default() += sign;
