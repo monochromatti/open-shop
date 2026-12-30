@@ -19,7 +19,8 @@
   schedule can violate storage limits between operating decisions.
 ]
 
-#outline(depth: 2)
+#pagebreak()
+#outline()
 #pagebreak(weak: true)
 
 = Introduction
