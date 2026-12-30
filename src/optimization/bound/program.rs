@@ -372,7 +372,7 @@ mod tests {
         objective!(model, Max, 2. * x - z + 5.);
         let program = Program::new(&model, &[], PHYSICAL).unwrap();
         let optimum = program.optimum(Deadline::default()).unwrap();
-        let bound = optimum.bound(&model, &program.ranges()).unwrap();
+        let (bound, _) = optimum.priced(&model, &program.ranges()).unwrap();
         assert!((7.5..7.50001).contains(&bound), "{bound}");
     }
 
@@ -404,7 +404,7 @@ mod tests {
         objective!(model, Max, y);
         let program = Program::new(&model, &[], PHYSICAL).unwrap();
         let optimum = program.optimum(Deadline::default()).unwrap();
-        let bound = optimum.bound(&model, &program.ranges()).unwrap();
+        let (bound, _) = optimum.priced(&model, &program.ranges()).unwrap();
         assert!((0.6..0.60001).contains(&bound), "{bound}");
     }
 

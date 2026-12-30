@@ -542,6 +542,43 @@ their level. At Førsvatn the energy of the arriving water is also credited
 at up to the highest level the lake can reach, 863 m, while it stands at 851 to 856 m.
 Gaps are relative to income, 1.66 million, but the errors follow the revenue of 5.2 million.
 
+**Narrowing the volumes again.** The volumes that a better schedule can reach came from
+the prices of a rough linear program only. `objective_bound` now repeats this with the
+final prices while the bound still falls. SCIP used to spend that time without
+improving the bounds of Tokke–Vinje. Bounds of the same schedules with 60 s, before and after:
+
+| Tokke–Vinje, 7 days | Scope | Upper bound before → after | Gap before → after |
+| --- | --- | ---: | ---: |
+| 15 March 2024 | Plan | 1,704,574 → 1,697,640 | 2.758% → 2.340% |
+| 15 March 2024 | Case | 1,730,824 → 1,729,203 | 4.341% → 4.243% |
+| 15 April 2020 | Plan | 94,438 → 94,393 | 0.475% → 0.427% |
+| 15 April 2020 | Case | 96,131 → 96,131 | 2.276% → 2.276% |
+| 1 September 2024 | Plan | 5,788,958 → 5,788,017 | 0.247% → 0.231% |
+| 1 September 2024 | Case | 5,794,081 → 5,794,081 | 0.336% → 0.336% |
+
+The first repetition brings nearly all of it: with the plan kept, March went from 2.758% to
+2.334% and then to 2.313%. We had tried this against the poor March schedule before, and
+gave it up. Of the 18 synthetic cases of 24 and 168 hours, none lost
+more than 0.001 percentage points. `mixed-valley` gained most, 0.030% → 0.018% over 24 hours.
+
+**Exact ranges for the two lakes.** The prices of one solution describe the reachable
+levels poorly. For the 60th hour of March they leave Våmarvatn between 677.0 and 687.5 m.
+Two linear programs that seek the highest and the lowest volume with at least the known
+income give 680.3 to 681.5 m. Yet this helped less than the narrowing above, which
+concerns all lakes:
+
+| March 2024, plan kept | Linear programs per round | Gap |
+| --- | ---: | ---: |
+| Neither | 0 | 2.758% |
+| Exact ranges every 24 h, two rounds | 28 | 2.595% |
+| Exact ranges every 8 h, two rounds | 84 | 2.565% |
+| All lakes narrowed again, two rounds | 0 | 2.313% |
+
+Each of these programs takes two to three seconds, and the greatest net inflow limits the
+hours between them. Late in the week the relaxation itself allows Våmarvatn 677.0 to
+681.5 m and Førsvatn 830 to 860 m, so better estimates of its ranges cannot help there.
+Adding the limit by net inflow to the narrowing of all lakes changed nothing.
+
 **A false contradiction.** With Førsvatn confined the bound first rose to 32 million. A
 column whose range is below the solver's accuracy is fixed. If the other terms of a row
 are small as well, scaling the row magnified that error until the solver reported
@@ -610,7 +647,6 @@ Vinjevatn, Byrtevatn and Venemo.
 | Remember the dispatched plans when the search starts again on finer steps | The best plan of a small watercourse in 11 instead of 10 of 14 runs, which is within the variation between runs |
 | Bound over time how far a tunnel can lift a lake above its supplier | The bound of the March 2024 week fell by 0.4%, those of four other cases by 0.07% at most. Most linear programs took up to twice as long |
 | Forbid any flow from Våmarvatn back to Totak (not a valid bound, only a test of what could be gained) | The bound of the March 2024 week moved from 2.94% to 2.99% with the plan kept, and from 9.03% to 9.01% without. The flows in the bound already run forward, but against the level difference |
-| Narrow the volumes again with the prices of the final linear program, as if the best income were known from the start | The bound of the March 2024 week fell by 0.4%, and by 0.03% more the next time |
 | Price stored energy, minimum flow or lake level more finely (toy models of one lake and unit, not Straum) | At most 0.02% of a gap that was already near zero. For a lake of 6 h at full flow all of its 0.45% came from fractional on/off decisions, and four chords instead of one closed nothing |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 

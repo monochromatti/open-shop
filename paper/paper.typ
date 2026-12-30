@@ -3036,6 +3036,10 @@ solution of the first linear program suffices. We then build the relaxation
 again with the narrower ranges. Its bound covers every schedule that earns
 more than $L$, and the larger of the two values bounds all schedules.
 
+The final solution on these ranges has better prices and a smaller $U$. When only
+the bound is wanted, we narrow the ranges with them again and repeat while $U$
+falls by more than a tenth of its distance to $L$.
+
 === Commands from the search relaxation
 <sec:recovery>
 

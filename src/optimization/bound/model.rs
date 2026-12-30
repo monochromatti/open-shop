@@ -90,8 +90,9 @@ impl PreparedProblem<'_> {
         self.relax(search, deadline, max_relative_gap, dispatch, None)
     }
 
-    /// With a verified schedule, the relaxation is solved twice: roughly, for
-    /// the volumes that a better schedule can reach, and then on these.
+    /// With a verified schedule, the relaxation is solved roughly first, for
+    /// the volumes that a better schedule can reach, and then on these. A bound
+    /// alone repeats this with the closer prices while it still falls.
     fn relax(
         &self,
         search: Search<'_>,
@@ -149,7 +150,7 @@ impl PreparedProblem<'_> {
             });
             return self.relax(search, deadline, max_relative_gap, dispatch, known);
         }
-        let known = known.map(|k| k.upper_bound);
+        let known_bound = known.as_ref().map(|k| k.upper_bound);
         let prior = match search {
             Search::Tighten(_, bound) => Some(bound),
             Search::Bound(..) => None,
@@ -176,7 +177,7 @@ impl PreparedProblem<'_> {
                     _ => None,
                 };
                 let upper_bound =
-                    cuts.search_plans(columns, dispatch, &laws, deadline, known, first)?;
+                    cuts.search_plans(columns, dispatch, &laws, deadline, known_bound, first)?;
                 return Ok(Relaxation {
                     upper_bound,
                     coupled_upper_bound: None,
@@ -188,9 +189,31 @@ impl PreparedProblem<'_> {
         // branch on heads and flows of the coupled equations.
         let remaining = || Duration::from_secs_f64(deadline.remaining());
         let linear = cuts.tighten(deadline, deadline, |_| ())?;
-        let mut upper_bound = smallest(smallest(prior, known), linear);
+        let linear_bound = linear.as_ref().map(|l| l.0);
+        let mut upper_bound = smallest(smallest(prior, known_bound), linear_bound);
         let mut coupled_upper_bound = None;
         let closed = |bound: Option<f64>| matches!((bound, feasible), (Some(b), Some(v)) if relative_gap(b, v) <= max_relative_gap);
+        if let (Some(known), Some((bound, columns)), Some(value)) = (&known, &linear, feasible)
+            && !closed(upper_bound)
+            && known.upper_bound - bound > GAP_SHARE * (bound - value)
+            && deadline.remaining() > 0.
+        {
+            let spare = spare_income(*bound, value) / income_unit;
+            let mut volumes = master.affordable_volumes(self, &model, columns, spare);
+            for (range, before) in volumes
+                .iter_mut()
+                .flatten()
+                .zip(known.volumes.iter().flatten())
+            {
+                range.min = range.min.max(before.min);
+                range.max = range.max.min(before.max);
+            }
+            let known = Known {
+                volumes,
+                upper_bound: known.upper_bound.min(*bound),
+            };
+            return self.relax(search, deadline, max_relative_gap, dispatch, Some(known));
+        }
         let mut solver = Scip::new();
         let mut solve = || -> Result<Option<f64>, Error> {
             let options = solver_options(remaining(), feasible, max_relative_gap, income_unit);
@@ -200,7 +223,7 @@ impl PreparedProblem<'_> {
             Ok(objective_upper_bound(result.best_bound, income_unit))
         };
         let narrowed_floor = |bound: Option<f64>| {
-            if known.is_some() {
+            if known_bound.is_some() {
                 bound.map(|b| feasible.map_or(b, |v| b.max(v)))
             } else {
                 bound
@@ -237,6 +260,11 @@ struct Known {
 
 fn smallest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     a.into_iter().chain(b).reduce(f64::min)
+}
+
+/// Income that a schedule better than `value` can lose against a bound.
+fn spare_income(upper: f64, value: f64) -> f64 {
+    (upper - value + bound_margin(value)).max(0.)
 }
 
 /// The linear relaxation, to which each solution adds the energy laws it
@@ -304,20 +332,21 @@ impl Cuts<'_> {
             accuracy *= GAP_SHARE;
         }
         let (upper, columns) = best?;
-        let budget = (upper - value + bound_margin(value)).max(0.) / self.income_unit;
+        let budget = spare_income(upper, value) / self.income_unit;
         Some((upper.max(value), columns, budget))
     }
 
     /// Solve and cut until no law is violated by more than the gap allows or
     /// the bound settles. `visit` receives each linear program with its
-    /// solution. Returns the smallest bound.
+    /// solution. Returns the smallest bound, with the income that each column
+    /// loses away from its best end.
     fn tighten(
         &self,
         limit: Deadline,
         hard_limit: Deadline,
         mut visit: impl FnMut(Start),
-    ) -> Result<Option<f64>, Error> {
-        let mut smallest = None;
+    ) -> Result<Option<(f64, Vec<Priced>)>, Error> {
+        let mut smallest: Option<(f64, Vec<Priced>)> = None;
         let mut last = f64::INFINITY;
         // A linear program between cuts only shows where to cut and which
         // plan to try, so each is solved ten times as accurately as the one
@@ -340,13 +369,18 @@ impl Cuts<'_> {
             }) else {
                 break;
             };
-            let bound = solution.bound(self.model, &program.ranges());
+            let priced = solution.priced(self.model, &program.ranges());
             visit(Box::new((program, solution.point.clone())));
-            let Some(bound) = objective_upper_bound(bound, self.income_unit) else {
+            let Some((bound, columns)) = priced else {
                 break;
             };
-            if self.feasible.is_none_or(|value| bound >= value) {
-                smallest = Some(smallest.map_or(bound, |b: f64| b.min(bound)));
+            let Some(bound) = objective_upper_bound(Some(bound), self.income_unit) else {
+                break;
+            };
+            if self.feasible.is_none_or(|value| bound >= value)
+                && smallest.as_ref().is_none_or(|(least, _)| bound < *least)
+            {
+                smallest = Some((bound, columns));
             }
             let allowed = budget(self.gap, self.feasible.unwrap_or(bound));
             let point = |v: VarId| solution.point[v.index()];
@@ -407,6 +441,7 @@ impl Cuts<'_> {
                     waiting = Some(start);
                 }
             })?;
+            let upper = upper.map(|(bound, _)| bound);
             if let Some(start) = waiting {
                 dispatcher.complete(start);
             }
