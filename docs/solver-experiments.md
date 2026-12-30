@@ -308,10 +308,22 @@ To value water, solve again with more inflow and compare the incomes. A price fo
 one cubic metre is hard to get that way where slopes differ: on exact coincidences,
 0.001 m³/s of extra inflow matched 359 of 520 reference values and 0.1 m³/s 47 of 200.
 
+If local pricing is revisited, including all limits at their actual distances and
+all turbine-efficiency and spillway-crest kinks within unit reach in one linear
+program bounds the remaining reachable income directly and solves the nearly-closed
+gate problem: on seven-day Tokke–Vinje (15 March 2024, income 1,606,178), reachable
+income dropped to 32.38 and prices were published in 1.0 s; on 15 April 2020
+(income 83,644), an unrefined schedule had 39.54 of reachable income (withheld, as
+refining earned 27.80) and a refined schedule dropped to 0.04, matching independent
+`±1`, `±10` and `±100` m³ perturbed solves to six decimal places on Bandak,
+Vinjevatn, Byrtevatn and Venemo.
+
 ## What did not help
 
 | Idea | Result |
 | --- | --- |
+| Reserve half of `objective_bound` time for SCIP MILP (`linear_scip`) | Regressed 15 s Tokke–Vinje gaps (16.96% → 25.78% in April 2020, 9.16% → 13.25% in March 2024) because SCIP did not finish its root linear program within 4 s |
+| Start priced cut rounds (`Cuts::priced`) at `1e-3` instead of `1e-2` | Barely moved 45 s March 2024 (8.57% → 8.49%) and slightly regressed 15 s (9.16% → 9.27%) |
 | Run three rough cut rounds before volume narrowing (up to a third of remaining time) | Lowered the 45 s March 2024 bound by another 0.1–0.2%, but starved the main cut loop on a 15 s allowance (gap jumped from 9.68% to 15.70%); capping at two rounds within a fifth of the allowance kept gains at both 15 s and 45 s |
 | Reach the limits first, then raise income | First schedule after 4 instead of 24 seconds over fourteen days, with 12 to 17% less income. Two of three plans did not recover |
 | Accept 1% instead of 0.1% error in the first solve | At most 3 seconds earlier, up to 0.05% less income |
