@@ -38,7 +38,6 @@
 //! is about squared and one or two steps suffice.
 
 mod definitions;
-pub(crate) mod tangent;
 
 use crate::numerics::accuracy::{INCOME, LINEAR, ROUNDING, linear};
 use crate::{
@@ -227,10 +226,11 @@ impl NlpStructure {
         gradient
     }
 
-    /// Sums of the stationarity and complementarity residuals, as in
-    /// `InflowValues::prices`. `kinks` is the range of the gradient below a
-    /// change of slope. `None` if a value is not finite or a multiplier
-    /// belongs to an absent limit.
+    /// Sums of the stationarity residuals and of the complementarity residuals.
+    /// The first are the components of the gradient of the Lagrangian that no
+    /// bound balances, the second products of a multiplier and the slack of its
+    /// limit. `kinks` is the range of the gradient below a change of slope. `None`
+    /// if a value is not finite or a multiplier belongs to an absent limit.
     fn optimality_residuals(
         &self,
         it: &Iterate,
@@ -830,8 +830,6 @@ impl<'a, 'f> Sqp<'a, 'f> {
     ) -> Result<Self, Error> {
         let started = Instant::now();
         let (structure, mut x) = NlpStructure::from_evaluator(evaluator)?;
-        // Only the optimizer needs a projected starting point. Sensitivity
-        // analysis checks the supplied trajectory in its original coordinates.
         for ((value, &lo), &hi) in x.iter_mut().zip(&structure.x_l).zip(&structure.x_u) {
             if lo <= hi {
                 *value = value.clamp(lo, hi);

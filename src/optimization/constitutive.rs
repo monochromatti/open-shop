@@ -80,8 +80,6 @@ pub(crate) enum PhysicalFunction {
     ),
     /// Flow routed to one delay response, as a function of the release.
     Transfer(Arc<crate::river::transport::ReleaseFraction>),
-    /// `min(x, 0)` at `x = 0`, where the two sides have different slopes.
-    NegativePart,
     /// Piecewise-linear table of one input.
     Table(Arc<TableCurve>),
     /// Discharge of a free outfall, of the source level and the gate opening.
@@ -139,52 +137,20 @@ impl PhysicalFunction {
             _ => self.data(x).gradient,
         }
     }
-    /// The gradient at `x` for the given use. It differs from the exact one for
-    /// the level that a passage needs.
-    fn slopes(&self, x: [f64; 3], slopes: Slopes) -> [f64; 3] {
+    /// The gradient at `x` with which the solver takes its steps. It differs from
+    /// the exact one for passages, see `PreparedPassage::step_slopes`.
+    fn step_slopes(&self, x: [f64; 3]) -> [f64; 3] {
         let gradient = self.gradient(x);
-        let passage = match self {
-            Self::Outfall(p) if matches!(slopes, Slopes::Steps) => {
-                return p.outfall_step_slopes(gradient, x);
-            }
-            Self::PassageDemand(p) if x[1] >= 0. => p,
-            Self::PassageSupply(p) if x[1] < 0. => p,
-            _ => return gradient,
-        };
-        match slopes {
-            Slopes::Steps => passage.step_slopes(gradient, x),
-            Slopes::Sensitivity => passage.determined_slopes(gradient, x[1]),
-        }
-    }
-    /// Coefficient of `min(dx, 0)` missing from the right Jacobian, for the
-    /// first input `x`.
-    fn one_sided_slope(&self, [q, h, p]: [f64; 3]) -> f64 {
-        if let Self::NegativePart = self {
-            return 1.;
-        }
-        let (Self::Production(u) | Self::ShaftPower(u) | Self::Efficiency(u)) = self else {
-            return 0.;
-        };
-        let crate::Efficiency::Table(table) = &u.efficiency else {
-            return 0.;
-        };
-        if u.pump_characteristic.is_some() {
-            return 0.;
-        }
-        let jump = table.slope_drop(q, h);
         match self {
-            Self::Efficiency(_) => jump,
-            Self::Production(_) if u.mode == crate::UnitMode::Pump => {
-                -p * u.electrical_efficiency.at(p) * jump
-            }
-            Self::Production(_) => q * h * WATER_WEIGHT * u.electrical_efficiency.at(p) * jump,
-            _ => q * h * WATER_WEIGHT * jump,
+            Self::Outfall(p) => p.outfall_step_slopes(gradient, x),
+            Self::PassageDemand(p) if x[1] >= 0. => p.step_slopes(gradient, x),
+            Self::PassageSupply(p) if x[1] < 0. => p.step_slopes(gradient, x),
+            _ => gradient,
         }
     }
-
     /// Nearby interior knots `(knot, jump_coeff)` within `radius` of the first
-    /// input: concave discharge knots of a turbine table, where `jump_coeff` at
-    /// `q == knot` equals `one_sided_slope`, or level knots of an outlet rating.
+    /// input: concave discharge knots of a turbine table, where `jump_coeff` is
+    /// the drop of the slope there, or level knots of an outlet rating.
     fn nearby_kinks(&self, [q, h, p]: [f64; 3], radius: f64) -> Vec<(f64, f64)> {
         if let Self::Outfall(passage) = self {
             let (level, opening) = (q, h);
@@ -239,7 +205,6 @@ impl PhysicalFunction {
             Self::Production(u) => crate::hydraulics::machine::power_balance(u, x[0], x[1], x[2]),
             Self::ShaftPower(u) => crate::hydraulics::machine::shaft_power(u, x[0], x[1]),
             Self::StorageMean(c) => c.mean_data(x[0], x[1]).value,
-            Self::NegativePart => x[0].min(0.),
             Self::Table(c) => c.extended_value(x[0]),
             Self::Outfall(p) => p.free_discharge(x[0], x[1]),
             Self::Characteristic(c) => c.trial_discharge(x[1]),
@@ -282,10 +247,6 @@ impl PhysicalFunction {
                 hessian: [[0., 1. / loss, 0.], [1. / loss, 0., 0.], [0.; 3]],
             },
             Self::Transfer(c) => c.data(x[0]).into(),
-            Self::NegativePart => Derivatives {
-                gradient: [0.; 3],
-                hessian: [[0.; 3]; 3],
-            },
             Self::StorageMean(c) => c.mean_data(x[0], x[1]).into(),
             Self::Characteristic(c) => c.discharge_data(x[1]).into(),
             Self::MinimumFlow(c) => c.envelope_data(x[1], false).into(),
@@ -695,17 +656,7 @@ impl PreparedEquation {
         self.linear.value(x) + self.terms.iter().map(term).sum::<f64>()
     }
 }
-/// Use of the slopes of the equations, see `PreparedPassage::step_slopes` and
-/// `determined_slopes`.
-#[derive(Clone, Copy)]
-pub(crate) enum Slopes {
-    /// Steps of the solver.
-    Steps,
-    /// Effect of small changes at a given schedule.
-    Sensitivity,
-}
 pub(crate) struct Nlp {
-    pub slopes: Slopes,
     base: NlTnlp,
     base_info: NlpInfo,
     nonlinear_variables: Vec<i32>,
@@ -825,7 +776,6 @@ impl Nlp {
                 .map(|e| e.jacobian_columns.len())
                 .sum::<usize>();
         Ok(Self {
-            slopes: Slopes::Steps,
             base,
             base_info: info,
             nonlinear_variables: nonlinear
@@ -884,39 +834,6 @@ impl Nlp {
                 x[j] = (loss_factor * square / drop).clamp(lower[j], upper[j]);
             }
         }
-    }
-
-    /// Nonzero one-sided corrections by constraint and variable.
-    pub(crate) fn one_sided_slopes(
-        &self,
-        x: &[f64],
-    ) -> Result<BTreeMap<usize, BTreeMap<usize, f64>>, Error> {
-        let mut rows = BTreeMap::<usize, BTreeMap<usize, f64>>::new();
-        for (i, eq) in self.equations.iter().enumerate() {
-            for term in &eq.terms {
-                let jump = term
-                    .function
-                    .one_sided_slope(term.inputs.each_ref().map(|v| v.value(x)));
-                if jump != 0. {
-                    // These inputs are positive multiples of single variables.
-                    // A held flow can occur in several cells.
-                    let [(column, scale)] = term.inputs[0].coefficients.as_slice() else {
-                        return Err(Error::Model(
-                            "expected a single variable at a change of slope".into(),
-                        ));
-                    };
-                    if *scale <= 0. || !jump.is_finite() {
-                        return Err(Error::Model("invalid change of slope".into()));
-                    }
-                    *rows
-                        .entry(self.base_info.m as usize + i)
-                        .or_default()
-                        .entry(*column)
-                        .or_default() += term.weight * scale * jump;
-                }
-            }
-        }
-        Ok(rows)
     }
 
     pub(crate) fn nearby_kinks(
@@ -1319,7 +1236,7 @@ impl TNLP for Nlp {
                     }
                     for t in &e.terms {
                         let z = t.inputs.each_ref().map(|v| v.value(x));
-                        let g = t.function.slopes(z, self.slopes);
+                        let g = t.function.step_slopes(z);
                         for (input, &derivative) in t.jacobian.iter().zip(&g) {
                             for &(i, a) in input {
                                 out[i] += a * derivative;

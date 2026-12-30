@@ -12,28 +12,13 @@ use crate::{
 use std::sync::Arc;
 
 mod equations;
-mod sensitivity;
 pub(crate) use equations::HeldDispatch;
-use sensitivity::{CrossingDerivative, OneSidedLevel};
-
-struct LevelCrossing<'a> {
-    interval: usize,
-    fraction: f64,
-    reservoir: usize,
-    volume: f64,
-    segment: &'a [(f64, LinearForm)],
-    alpha: f64,
-    speed: f64, // signed storage change on this segment in m³/h
-}
 
 #[derive(Clone)]
 pub(crate) struct OperatingPoint {
     pub interval: usize,
     pub fraction: f64,
     time: f64,
-    /// Motion with a level crossing and levels with two slopes, for pricing.
-    crossing: Option<Arc<CrossingDerivative>>,
-    one_sided: Vec<OneSidedLevel>,
     owners: Vec<bool>,
     groups: Vec<bool>,
     plants: Vec<bool>,
@@ -191,8 +176,6 @@ impl OperatingPoint {
             interval,
             fraction,
             time,
-            crossing: None,
-            one_sided: Vec::new(),
             storage,
             owners,
             groups,
@@ -211,8 +194,6 @@ impl OperatingPoint {
             interval: self.interval,
             fraction: self.fraction,
             time: self.time,
-            crossing: self.crossing.clone(),
-            one_sided: self.one_sided.clone(),
             owners,
             groups,
             plants,
@@ -278,17 +259,6 @@ impl OperatingPoint {
             1. => Some(*cell + 1),
             _ => None,
         }
-    }
-    /// Vertex whose head the point shares with others. A point that moves with a
-    /// level crossing leaves the vertex, so it needs its own head.
-    fn shared_vertex(&self, node: usize) -> Option<usize> {
-        match self.crossing {
-            Some(_) => None,
-            None => self.storage_vertex(node),
-        }
-    }
-    fn one_sided_level(&self, node: usize) -> Option<&OneSidedLevel> {
-        self.one_sided.iter().find(|level| level.reservoir == node)
     }
     /// Whether the point lies within a step over which dispersed arrivals bend
     /// the storage path. Its extremes then move with the flows, while those of
@@ -401,19 +371,6 @@ impl OperatingPoints {
         columns: &[f64],
     ) -> Option<Self> {
         let mut events = vec![Vec::new(); p.mesh.dt.len()];
-        self.level_crossings(p, storage, columns, |event| {
-            events[event.interval].push((event.fraction, p.layout.component(event.reservoir)));
-        });
-        self.with_events(p, events)
-    }
-
-    fn level_crossings(
-        &self,
-        p: &PreparedProblem<'_>,
-        storage: &[Vec<f64>],
-        columns: &[f64],
-        mut visit: impl FnMut(LevelCrossing<'_>),
-    ) {
         for (r, cuts) in self.cuts.iter().enumerate() {
             if cuts.is_empty() {
                 continue;
@@ -431,24 +388,17 @@ impl OperatingPoints {
                     for &knot in cuts {
                         if lo < knot && knot < hi {
                             let width = segment[1].0 - segment[0].0;
-                            let alpha = (knot - a) / (b - a);
-                            let f = segment[0].0 + width * alpha;
+                            let f = segment[0].0 + width * ((knot - a) / (b - a));
                             let time = grid.grid[t] + f * grid.dt[t];
                             let k = p.mesh.cell_at(time);
-                            visit(LevelCrossing {
-                                interval: k,
-                                fraction: ((time - p.mesh.grid[k]) / p.mesh.dt[k]).clamp(0., 1.),
-                                reservoir: r,
-                                volume: knot,
-                                segment,
-                                alpha,
-                                speed: (b - a) / (width * grid.dt[t]),
-                            });
+                            let fraction = (time - p.mesh.grid[k]) / p.mesh.dt[k];
+                            events[k].push((fraction.clamp(0., 1.), p.layout.component(r)));
                         }
                     }
                 }
             }
         }
+        self.with_events(p, events)
     }
 
     /// Pressure observations at the extrema of the reconstructed water path.

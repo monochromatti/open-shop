@@ -140,13 +140,6 @@ impl StorageCurve {
         low
     }
 
-    /// Change of level with storage just below and just above a volume, m/m³.
-    pub(crate) fn slopes_at(&self, volume: f64) -> [f64; 2] {
-        match self {
-            Self::Table(curve) => curve.slopes_at(volume),
-            Self::Polynomial { .. } => [self.mean_data(volume, volume).gradient.iter().sum(); 2],
-        }
-    }
     pub(crate) fn mean_data(
         &self,
         before: f64,

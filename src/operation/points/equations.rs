@@ -14,7 +14,6 @@
 //!   q[k,g]   discharge of a fixed-speed pump
 //!   h[k,g]   net head of a running unit
 //!   P[k,g]   its power, where the plant is limited more tightly than its units
-//!   s[c]     change in volume that selects the slopes of levels, for pricing
 //!
 //! At every instant
 //!   storage path      V_min ≤ V(k) ≤ V_max on a curved path
@@ -31,12 +30,9 @@
 //!   plant totals      limits on Σ q and Σ P
 //! Between consecutive instants of an interval
 //!   head span         machine limits at every head in between       (law)
-//! For pricing, where a loss and a gain have different slopes
-//!   reservoir head    H = H₀ + slope (V − V₀) + kink min(s, 0)      (law)
-//!   machine head      the same correction to N(downstream, Σ q)
 //! ```
 
-use super::{OperatingPoint, OperatingPoints, sensitivity::OneSidedLevel};
+use super::{OperatingPoint, OperatingPoints};
 use crate::{
     Bounds, Error, PreparedProblem, Reservoir, StorageCurve, Unit,
     hydraulics::{
@@ -81,8 +77,6 @@ struct Variables<'m> {
     vertex_head: Observed<'m>,
     /// Heads of junctions, and of reservoirs at instants that share no vertex.
     head: Observed<'m>,
-    /// Change in volume that selects the slopes of levels, m³.
-    level_change: IndexedVar<'m, usize>,
     tunnel_flow: Observed<'m>,
     pump_flow: Observed<'m>,
     unit_head: Observed<'m>,
@@ -215,22 +209,17 @@ impl<'m> Variables<'m> {
             .max()
             .unwrap_or(0);
         let needed = |point: &OperatingPoint, n: usize| {
-            let variable = has_head_variable(p, n) || point.one_sided_level(n).is_some();
-            point.has_node(p, n) && variable && point.storage_vertex(n) != Some(0)
+            point.has_node(p, n) && has_head_variable(p, n) && point.storage_vertex(n) != Some(0)
         };
         let vertices: HashSet<_> = (0..nr)
             .flat_map(|r| points.iter().map(move |point| (r, point)))
             .filter(|(r, point)| needed(point, *r))
-            .filter_map(|(r, point)| Some((r, point.shared_vertex(r)?)))
+            .filter_map(|(r, point)| Some((r, point.storage_vertex(r)?)))
             .collect();
         variable!(m, vertex_head[r in 0..nr, v in 0..nv if vertices.contains(&(r, v))]);
         let nk = points.len();
         variable!(m, head[k in 0..nk, n in 0..nodes
-            if needed(&points[k], n) && points[k].shared_vertex(n).is_none()]);
-        let one_sided = points.iter().flat_map(|point| &point.one_sided);
-        let changes: HashSet<_> = one_sided.map(|level| level.change).collect();
-        let nc = changes.iter().max().map_or(0, |c| c + 1);
-        variable!(m, level_change[c in 0..nc if changes.contains(&c)]);
+            if needed(&points[k], n) && points[k].storage_vertex(n).is_none()]);
         variable!(m, tunnel_flow[k in 0..nk, e in 0..nt
             if points[k].has_tunnel(p, e) && has_flow_variable(p, e)]);
         variable!(m, pump_flow[k in 0..nk, g in 0..nu
@@ -241,7 +230,6 @@ impl<'m> Variables<'m> {
         Self {
             vertex_head,
             head,
-            level_change,
             tunnel_flow,
             pump_flow,
             unit_head,
@@ -466,54 +454,6 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         Ok(())
     }
 
-    /// `s = δV` of reservoir `r`, m³, if it selects the slope of a level.
-    fn level_change(&self, change: usize, r: usize, moves: Expr<'m>) -> Result<(), Error> {
-        if let Some(s) = self.x.level_change.get_at([change]) {
-            let storage = self.problem.case().system.reservoirs[r].storage;
-            let range = storage.max - storage.min;
-            self.bound(s, Bounds::new(-range, range), 0., 1.)?;
-            constraint!(self.m, (s - moves) / range == 0.);
-        }
-        Ok(())
-    }
-
-    /// `H = H₀ + slope (V − V₀) + kink min(s, 0)`
-    fn one_sided_head(
-        &mut self,
-        k: usize,
-        level: &OneSidedLevel,
-        volume: Expr<'m>,
-    ) -> Result<Var<'m>, Error> {
-        let r = level.reservoir;
-        let head = self.x.head[[k, r]];
-        let start = self.problem.case().system.reservoirs[r]
-            .level
-            .trial_level(level.volume);
-        self.m.set_initial(head, start)?;
-        let change = volume - level.volume;
-        if level.knot.is_some() && self.points[k].crossing.is_some() {
-            self.level_change(level.change, r, change)?;
-        }
-        let mut linear = nlp::linear_form(self.m, change * level.slope)?;
-        linear.constant += start;
-        linear.add_scaled(&scaled(head, 1.), -1.);
-        self.laws.push(Equation {
-            linear,
-            terms: vec![self.lesser(level.change, level.kink)],
-            bounds: Bounds::new(0., 0.),
-        });
-        Ok(head)
-    }
-
-    /// `slope min(δV, 0)` for a change `δV` that selects the slope.
-    fn lesser(&self, change: usize, slope: f64) -> Term {
-        Term::unary(
-            PhysicalFunction::NegativePart,
-            scaled(self.x.level_change[[change]], 1.),
-            slope,
-        )
-    }
-
     /// `H = level(V(k))`
     fn reservoir_head(&mut self, at: &Instant<'_>, r: usize) -> Result<Expr<'m>, Error> {
         let (p, point, zero) = (self.problem, at.point, self.zero);
@@ -522,22 +462,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         if point.storage_vertex(r) == Some(0) {
             return Ok(zero + level.trial_level(reservoir.initial_storage));
         }
-        // At a transverse level crossing V_c(t) = K, implicit
-        // differentiation gives dt = -dV_c / V'_c. Every reservoir
-        // observed at that instant acquires the term V'_r dt.
-        let mut volume = self.volume(point, r);
-        if let Some(c) = &point.crossing {
-            let chord = self.volume(point, c.reservoir)
-                + nlp::linear_expression(&c.chord_offset, self.held.columns, zero);
-            let change = chord - c.volume;
-            volume = volume - change * c.rate_ratios[r];
-            if r == c.reservoir {
-                self.level_change(c.change, r, change)?;
-            }
-        }
-        if let Some(two_slopes) = point.one_sided_level(r) {
-            return Ok(self.one_sided_head(at.k, two_slopes, volume)?.into());
-        }
+        let volume = self.volume(point, r);
         if let StorageCurve::Polynomial {
             reference_volume,
             elevation,
@@ -550,7 +475,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         if !has_head_variable(p, r) {
             return Ok(zero + level.trial_level(reservoir.storage.min));
         }
-        if let Some(v) = point.shared_vertex(r) {
+        if let Some(v) = point.storage_vertex(r) {
             return Ok(self.x.vertex_head[[r, v]].into());
         }
         let head = self.x.head[[at.k, r]];
@@ -756,16 +681,14 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             let (a, b) = topology.unit_nodes[g];
             let q = nlp::linear_form(m, unit_flow[g])?;
             let h = scaled(net_head, 1.);
-            let mut law = Equation::machine_head(
+            self.laws.push(Equation::machine_head(
                 u,
                 topology.outlets[plant].as_ref(),
                 h.clone(),
                 [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?],
                 nlp::linear_form(m, plant_flow)?,
                 &q,
-            );
-            self.one_sided_outlet(at, b, members, &mut law);
-            self.laws.push(law);
+            ));
 
             let machine = self.machines[g].clone();
             let Some(output) = self.x.power.get_at([at.k, g]) else {
@@ -794,40 +717,6 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             power[g] = (output * scale).into();
         }
         Ok(power)
-    }
-
-    /// Slopes of the level behind the machines on both sides of a level `H` at
-    /// which the outlet changes, such as the height of a sill:
-    /// `N(Q, H) ≈ N(Q, H⁺) + (N′(H⁻) − N′(H⁺)) min(dH, 0)`.
-    fn one_sided_outlet(
-        &self,
-        at: &Instant<'_>,
-        node: usize,
-        members: &[usize],
-        law: &mut Equation,
-    ) {
-        /// Distance from the level at which the slopes are taken, m.
-        const STEP: f64 = 1e-6;
-        let (Some(level), Some(state)) = (at.point.one_sided_level(node), &at.state) else {
-            return;
-        };
-        let Some(knot) = level.knot else { return };
-        let reservoir = &self.problem.case().system.reservoirs[node];
-        let knot = reservoir.level.trial_level(knot);
-        let flow: f64 = members.iter().map(|&g| state.unit_flow[g]).sum();
-        let is_outlet = |t: &&mut Term| matches!(t.function, PhysicalFunction::OutletLevel(_));
-        let Some(outlet) = law.terms.iter_mut().find(is_outlet) else {
-            return;
-        };
-        let slope = |h: f64| outlet.function.gradient([flow, h, 0.])[1];
-        let kink = slope(knot - STEP) - slope(knot + STEP);
-        let value = |h: f64| outlet.function.value([flow, h, 0.]);
-        // Take the slopes of the law just above the knot, with its value here.
-        let shift = knot + STEP - state.head[node];
-        law.linear.constant -= outlet.weight * (value(knot + STEP) - value(state.head[node]));
-        outlet.inputs[1].constant += shift;
-        let weight = outlet.weight * kink * (level.slope + level.kink);
-        law.terms.push(self.lesser(level.change, weight));
     }
 
     /// Limits on `Σ q` where pressure moves it, and on `Σ P` where the limits of

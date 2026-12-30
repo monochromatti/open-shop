@@ -9,8 +9,8 @@ use pyo3::prelude::*;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::mpsc, thread, time::Duration};
 use straum::{
-    Controls, Error, InflowValues, Limit, ObjectiveBound, Schedule, ScheduleCase,
-    SchedulingProblem, SolveOptions, TimeAccuracy,
+    Controls, Error, Limit, ObjectiveBound, Schedule, ScheduleCase, SchedulingProblem,
+    SolveOptions, TimeAccuracy,
 };
 
 pyo3::import_exception!(straum._errors, InputError);
@@ -63,9 +63,6 @@ fn interruptible<T: Send + 'static>(
 
 /// Windows in hours and the measure in each.
 type Measured = (Vec<(f64, f64)>, Vec<f64>);
-
-/// Values by reservoir and interval.
-type Prices = BTreeMap<String, Vec<f64>>;
 
 /// A schedule with the problem that it solves.
 #[pyclass(frozen, module = "straum._native")]
@@ -129,30 +126,6 @@ impl Solution {
             solution.problem.restart_case(&solution.schedule, time)
         })?;
         serde_json::to_string(&case).map_err(malformed)
-    }
-
-    /// Value of one more m³ of inflow by reservoir and interval, if the
-    /// schedule is stationary, and the stationarity residual.
-    fn inflow_values(
-        slf: Py<Self>,
-        py: Python<'_>,
-        seconds: f64,
-    ) -> PyResult<(Option<Prices>, f64)> {
-        let options = SolveOptions {
-            time_limit: seconds,
-            ..Default::default()
-        };
-        let solution = slf.clone_ref(py);
-        let values: InflowValues = interruptible(py, move || {
-            let solution = solution.get();
-            solution.problem.inflow_values(&solution.schedule, &options)
-        })?;
-        let reservoirs = slf.get().problem.case().system.reservoirs.iter();
-        let named = |rows: &[Vec<f64>]| {
-            let names = reservoirs.map(|r| r.name.clone());
-            names.zip(rows.iter().cloned()).collect()
-        };
-        Ok((values.prices().map(named), values.stationarity_residual()))
     }
 }
 

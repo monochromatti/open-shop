@@ -24,7 +24,6 @@ use crate::{Error, numerics::accuracy::LINEAR};
 use pounce_nlp::tnlp::{
     BoundsInfo, IpoptCq, IpoptData, NlpInfo, Solution, SparsityRequest, StartingPoint, TNLP,
 };
-use std::collections::BTreeMap;
 
 pub(super) struct Dimensionless<'a, P: SqpProblem> {
     problem: &'a mut P,
@@ -128,11 +127,6 @@ impl<'a, P: SqpProblem> Dimensionless<'a, P> {
 
     pub fn point(&self, y: &[f64]) -> Vec<f64> {
         y.iter().zip(&self.units).map(|(y, w)| y * w).collect()
-    }
-
-    /// `1 / s₀`, in currency.
-    pub fn income_unit(&self) -> f64 {
-        1. / self.objective
     }
 
     fn physical(&mut self, y: &[f64]) {
@@ -256,22 +250,6 @@ impl<P: SqpProblem> SqpProblem for Dimensionless<'_, P> {
             k.normalize();
             k.delta.abs() <= radius
         });
-        Ok(kinks)
-    }
-}
-
-impl Dimensionless<'_, crate::optimization::constitutive::Nlp> {
-    /// Changes of slope at `y` by row and variable.
-    pub fn one_sided_slopes(
-        &self,
-        y: &[f64],
-    ) -> Result<BTreeMap<usize, BTreeMap<usize, f64>>, Error> {
-        let mut kinks = self.problem.one_sided_slopes(&self.point(y))?;
-        for (&row, changes) in &mut kinks {
-            for (&column, change) in changes {
-                *change *= self.rows[row] * self.units[column];
-            }
-        }
         Ok(kinks)
     }
 }

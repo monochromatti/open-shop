@@ -377,22 +377,6 @@ impl RiverPaths {
             })
     }
 
-    /// Time derivative of the storage correction in m³/h.
-    pub(crate) fn storage_correction_rate(
-        &self,
-        r: usize,
-        a: f64,
-        b: f64,
-        time: f64,
-        columns: &[f64],
-    ) -> f64 {
-        self.reservoir[r].as_ref().map_or(0., |wave| {
-            let arrival = wave.form_at(time, crate::TimeSide::Right).value(columns);
-            let mean = wave.integral(a, b).value(columns) / (b - a);
-            3600. * (arrival - mean)
-        })
-    }
-
     /// Storage within each step, as changes from the straight line between the
     /// volumes at its ends. `add` receives the reservoir, the step, the place
     /// in it from 0 to 1 and the change of every inner Bernstein coefficient.

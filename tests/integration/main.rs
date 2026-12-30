@@ -9,7 +9,6 @@ mod flow_limits;
 mod gate_interlocks;
 mod head_limits;
 mod hydraulics;
-mod inflow_values;
 mod level_windows;
 mod machines;
 mod objective_bound;

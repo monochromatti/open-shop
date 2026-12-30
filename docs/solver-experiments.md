@@ -284,62 +284,29 @@ orders of the variables tried. With the laws written after them it succeeds in a
 four. The laws therefore come last, but a start on a knot remains a weak spot of the
 solver.
 
-### Inflow values where two events meet
+### Prices of inflow, removed
 
-Random cases with a power limit that binds where a reservoir crosses a level knot
-or a sill, at or near a change in the filling rate or a knot of another reservoir.
-Loss, gain and price are compared with replays after steps of 10⁻⁷ to 10⁻² m³/s.
+A former version priced an extra cubic metre of inflow by reservoir and hour, from
+the multipliers of the final dispatch. Nothing in scheduling used the prices, and
+they were rarely available:
 
-| Events | Values | One slope | Both, one confirming solve | Best over both sides |
-|---|---:|---:|---:|---:|
-| At the same time, 10 kinds | 1,174 | 655 wrong | 442 refused | all right |
-| 10⁻⁶ to 10⁻³ h apart | 360 | not measured | 35 wrong | 12 refused |
+- They need a dispatch that is first-order optimal. After 2 s, 5 of 18 synthetic
+  watercourses of 24 and 72 h had them. Tokke–Vinje had none, because the
+  dispatch stalls far from first-order optimal where gates are nearly closed.
+- A loss and a gain have different slopes where a limit binds at a knot of a level
+  table, at a sill or as another reservoir changes its rate. One slope was wrong
+  for 655 of 1,174 values in random cases. Both slopes took an extra search over sides.
+- Each change to the equations of dispatch had to be repeated for the prices.
 
-Of the 348 values returned for events apart, 338 lie within what those steps give.
-The other ten follow the larger step to within a few per cent.
-Two things mattered. Confirming the relaxed direction by one more solve is not
-enough: the relaxation often lets a side fall for free, and the actual best
-direction has other sides. And a fixed time for calling events simultaneous fails,
-since it must match the slack within which a limit counts as binding.
+Two changes made more schedules priceable. Refining every new best plan during the
+search changed income by at most 0.02% in either direction, but cost 0.4% on one
+case with two processors. Solving for income again after replay adds steps or
+instants raised 24 h of `small-forebay-distributed` by 0.03% and a Tokke–Vinje week
+by up to 0.009%. Neither was kept.
 
-Most solves return no prices at all, with or without this, because their dispatch
-is not first-order optimal. The next section says why.
-
-Dispatching again with a little more or less water is no simple replacement. On
-the exact coincidences it matched 359 of 520 reference values with 0.001 m³/s of
-extra inflow and 47 of 200 with 0.1 m³/s.
-
-### Why most schedules have no prices
-
-Eighteen synthetic watercourses of 24 and 72 h, solved for 2 s. Seven closed the
-income gap early and went on to `refine_final`. Their residuals were at most 7·10⁻⁸
-and five had prices. Ten ran out of time without that step, and none had prices.
-One found no schedule. A longer limit does not help, since the search uses all of it.
-
-Three things stand in the way. The prototypes below are not in the code.
-
-1. **No time for the last refinement.** It only gets what the search leaves.
-   Reserving a fifth of the limit lowered residuals from about 10⁻² to between
-   10⁻¹² and 10⁻⁷ in four cases, with equal or slightly higher income.
-2. **It stops after a change of steps or checked instants.** The income solve
-   gains, the finer replay finds an exceeded limit, and the repair costs more than
-   the gain. The starting schedule is then returned, and income is never optimized
-   with the new limit included. Doing so raised 24 h of
-   `small-forebay-distributed` by 0.03%. In four 60 s runs of a Tokke–Vinje week
-   it raised income by 0.006 to 0.009% three times and changed nothing once.
-3. **The test is stricter than the prices need.** Prices at residuals up to 2·10⁻⁷
-   differed from those after more refinement by 10⁻⁸ of the largest price. At
-   10⁻² one was 40% off.
-
-With the first two, seven instead of five of the eighteen cases had prices after
-5 s, and twelve instead of seven would with a tolerance of 10⁻⁶. What remains:
-
-- `distributed`, `fixed` over 72 h, `small-forebay-distributed` and Tokke–Vinje
-  still end far from first-order optimal. On Tokke–Vinje the steps of dispatch
-  shrink to 10⁻⁴ of the ranges, for a reason not yet found.
-- A fixed share takes time from the search. `fixed` over 72 h lost 0.2% at a limit
-  of 2.5 s, though not at 8 s, and `small-forebay-distributed` over 72 h lost 0.4%
-  in one run of 5 s. Its income also varies by 0.2% between runs without this.
+To value water, solve again with more inflow and compare the incomes. A price for
+one cubic metre is hard to get that way where slopes differ: on exact coincidences,
+0.001 m³/s of extra inflow matched 359 of 520 reference values and 0.1 m³/s 47 of 200.
 
 ## What did not help
 

@@ -14,7 +14,7 @@
 use super::quadratic;
 use crate::Error;
 use crate::numerics::accuracy::{LINEAR, ROUNDING};
-use piqp::{CscMatrix, Problem, Solution};
+use piqp::{CscMatrix, Solution};
 use std::collections::HashMap;
 
 /// Maximum row length eligible for scalar equality elimination.
@@ -1289,14 +1289,6 @@ fn reduced_objective(
 }
 
 impl ReducedQp {
-    /// The program as the solver takes it.
-    pub(crate) fn program(&self) -> Problem {
-        Problem::new(self.p_upper.clone(), self.g_red.clone())
-            .equalities(self.a_mat.clone(), self.b_red.clone())
-            .inequalities(self.g_mat.clone(), self.h_l.clone(), self.h_u.clone())
-            .bounds(self.s_l.clone(), self.s_u.clone())
-    }
-
     /// Allow reduced steps up to `radius` only.
     pub(crate) fn limit_step(&mut self, qp: &QpProblem<'_>, radius: f64) {
         (self.s_l, self.s_u) = step_box(qp, &self.retained_vars, radius);
@@ -1519,13 +1511,18 @@ fn substitute_linear(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use piqp::Status;
+    use piqp::{Problem, Status};
 
     /// Solve the reduced problem, expand its solution and check that it
     /// satisfies the equations and the stationarity condition of the original:
     /// gradient + H d + Jᵀλ + box multipliers = 0.
     fn solve_and_check(qp: &QpProblem, reduced: &ReducedQp, tolerance: f64) -> ExpandedSolution {
-        let solution = quadratic::solve(&reduced.program(), quadratic::settings()).unwrap();
+        let (g, l, u) = (&reduced.g_mat, &reduced.h_l, &reduced.h_u);
+        let program = Problem::new(reduced.p_upper.clone(), reduced.g_red.clone())
+            .equalities(reduced.a_mat.clone(), reduced.b_red.clone())
+            .inequalities(g.clone(), l.clone(), u.clone())
+            .bounds(reduced.s_l.clone(), reduced.s_u.clone());
+        let solution = quadratic::solve(&program, quadratic::settings()).unwrap();
         assert_eq!(solution.status, Status::Solved);
         let expanded = reduced.expand_and_recover_duals(
             qp,

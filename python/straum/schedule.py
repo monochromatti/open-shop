@@ -14,13 +14,12 @@ from itertools import pairwise
 from typing import TypedDict, cast
 
 from . import _native
-from ._clock import Clock, Duration, Time, hours, seconds
+from ._clock import Clock, Time, hours
 from ._core_case import CoreCase
-from ._errors import InputError, NoSolutionError, choices
+from ._errors import InputError, choices
 from ._json import Json
 from ._limits import Limit
 from ._past import History, Observed, Record
-from .components import Reservoir
 from .expected import PRICE, Expected
 from .quantities import (
     Allocation,
@@ -168,7 +167,6 @@ class Schedule[T: Time = datetime]:
         self._limits = case.limits
         self._summary = cast(_Summary, json.loads(solution.summary()))
         self._read: dict[tuple[object, str], tuple[Windows, Sequence[float]]] = {}
-        self._inflow_values: tuple[dict[str, list[float]] | None, float] | None = None
 
     @property
     def _clock(self) -> Clock:
@@ -516,19 +514,6 @@ class Schedule[T: Time = datetime]:
             note(river.flow, row.get("history"))
             goes_on(river.arrival, simulated(river.arrival))
         return Observed(values, case["previous_interval_hours"])
-
-    def inflow_value(self, reservoir: Reservoir, *, time_limit: Duration = "60s") -> Series[T]:
-        """What one more m³ of inflow in each interval would earn.
-
-        Raises:
-            NoSolutionError: The schedule can still be improved, so it has no such price.
-        """
-        if self._inflow_values is None:
-            self._inflow_values = self._solution.inflow_values(seconds(time_limit))
-        prices, residual = self._inflow_values
-        if prices is None:
-            raise NoSolutionError(f"the schedule is not stationary (residual {residual:.2g})")
-        return self._series(list(pairwise(self._grid)), prices[reservoir.name])
 
     def __repr__(self) -> str:
         state = "verified" if self.verified else "not verified"
