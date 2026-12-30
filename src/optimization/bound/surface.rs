@@ -43,6 +43,7 @@ fn bernstein(n: usize, i: usize, monomial: impl Fn(usize) -> f64) -> f64 {
         .sum()
 }
 
+#[derive(Clone)]
 struct Cell {
     flow: Bounds,
     head: Bounds,
@@ -51,6 +52,7 @@ struct Cell {
 }
 
 /// Generated power of one unit over its discharge and net-head range.
+#[derive(Clone)]
 pub(super) struct PowerSurface {
     unit: Unit,
     cells: Vec<Cell>,

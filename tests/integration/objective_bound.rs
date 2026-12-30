@@ -1082,3 +1082,40 @@ fn a_pond_too_small_for_a_pause_keeps_the_unit_above_it_running() {
     assert!(on[..46].iter().all(|&on| on));
     assert!(on.is_sorted_by(|before, after| before >= after));
 }
+
+/// Over several days the bound comes from searches of single days, which a
+/// price of the stored water joins. The second day pays more, and its hours
+/// suffice to use the whole lake, so all water should wait for it.
+#[test]
+fn single_days_bound_the_income_of_two() {
+    let mut case = penstock_case();
+    case.grid = vec![0., 12., 24., 36., 48.];
+    case.prices = Series::on_grid(&case.grid, vec![80., 80., 100., 100.]);
+    case.system.tunnels.clear();
+    case.system.plants[0].source = "Lake".into();
+    let lake = &mut case.system.reservoirs[0];
+    lake.storage = Bounds::new(0., 432_000.);
+    lake.initial_storage = lake.storage.max;
+    lake.level = sloping(64., 36. / 432_000.);
+    let problem = Problem::new(&case).unwrap();
+    let income = |flow: Vec<f64>| {
+        let controls = Controls {
+            commitment: vec![vec![true; 4]],
+            unit_flow: vec![flow],
+            ..Default::default()
+        };
+        problem.reconstruct(&controls).unwrap()
+    };
+    // The mean head over the whole lake is 82 m.
+    let exact = 100. * 0.00981 * 0.9 * (432_000. / 3600.) * 82.;
+    let best = income(vec![0., 0., 5., 5.]);
+    assert!((best.objective - exact).abs() < 1e-5 * exact);
+    // Compared with a worse schedule, a bound that is too low would show.
+    let worse = income(vec![2.5; 4]);
+    assert!(worse.objective < 0.95 * exact);
+    let bound = problem
+        .objective_bound(&worse, BoundScope::Case, 5.)
+        .unwrap();
+    assert!(bound.upper_bound >= exact * (1. - 1e-6), "{bound:?}");
+    assert!(bound.upper_bound <= exact * (1. + 1e-3), "{bound:?}");
+}

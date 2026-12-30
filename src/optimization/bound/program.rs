@@ -93,6 +93,11 @@ impl Program {
         self.rows.push(Row::below(terms.collect(), other.upper));
     }
 
+    /// Coefficients of `min Σ c x`.
+    pub fn cost(&self) -> &[f64] {
+        &self.cost
+    }
+
     pub fn ranges(&self) -> (Vec<f64>, Vec<f64>) {
         (self.lb.clone(), self.ub.clone())
     }

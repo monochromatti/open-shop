@@ -19,9 +19,11 @@
 //!                 completion.rs finds first plans near the relaxation,
 //!                 with the tunnel laws near a simulation        (linearized.rs)
 //!                 and what contradictions teach                 (decisions.rs)
-//! 4. bound only   without dispatch, add pressure envelopes and the coupled
-//!                 hydraulics (hydraulics.rs) and let SCIP branch spatially
-//!                 on the resulting MINLP
+//! 4. bound only   without dispatch, search each day of a longer horizon on
+//!                 its own, joined to the others by row prices    (windows.rs);
+//!                 then add pressure envelopes and the coupled hydraulics
+//!                 (hydraulics.rs) and let SCIP branch spatially on the
+//!                 resulting MINLP
 //! ```
 //!
 //! `U` is the smallest bound found. Every row is valid for all feasible
@@ -47,6 +49,7 @@ mod relaxation;
 mod search;
 mod spill;
 mod surface;
+mod windows;
 
 pub(crate) use master::Candidate;
 

@@ -160,9 +160,56 @@ then never fall below that schedule's income on the steps of the case. It held i
 one day of Tokke–Vinje. Compare with the income on the steps of the case: income
 on finer steps can exceed the bound without any error.
 
-The next step would be to solve windows of about a day in this way and to join
-them by prices on the volumes between them, because one tree over a week is too
-large.
+### Days searched on their own
+
+One tree over a week is too large, so `objective_bound` now searches each day by
+itself. The row prices of the week's linear program share the income between the
+days, and the results add up to a bound for the week (`windows.rs`). Gaps of one
+saved schedule per case, 60 seconds each, in one to three runs per version:
+
+| Case, 7 days | Whole week | Single days |
+| --- | ---: | ---: |
+| `small-forebay` | 2.92% | 2.39–2.42% |
+| `adjustable-gates` | 2.35% | 1.97% |
+| `mixed-valley` | 0.110% | 0.078–0.081% |
+| Tokke–Vinje, October 2022 | 0.3575% | 0.3571% |
+
+The whole-week search does not improve on its linear program within this time;
+100 seconds gave `small-forebay` the same 2.92%.
+
+- Tokke–Vinje gains nothing, not even with 85 seconds per day. One day still has
+  about 27,000 rows, the search reaches some 30 nodes in 25 seconds, and
+  narrowing the ranges at the root shrinks none of the sampled ones.
+- More time helps slowly. An early version closed `small-forebay` to 2.70% with
+  6 seconds per day, 2.45% with 25 and 2.31% with 50.
+- With the volumes at the start of each day held within 2% of the schedule's,
+  which is no bound, `small-forebay` still kept 1.6% where the free volumes left
+  2.6%. Most of the gap is thus error within the days, under the prices used.
+
+What did not help, on `small-forebay` over seven days:
+
+| Idea | Result |
+| --- | --- |
+| Prices from a linear program with all ranges cut to 2% or 10% around the schedule | 2.8–3.8% instead of 2.3–2.7% with the prices of the ordinary program; also worse on `mixed-valley` and `adjustable-gates` |
+| Price part of the water between days by its energy, `Ψ(V)`, instead of its volume | 2.6–2.8%, no consistent gain |
+| Add the windows' results as rows, solve for new prices and search again | The same prices come back, since the new rows only repeat the old ones |
+| Windows of 48 hours | 2.78% with 40 seconds per window |
+| Let windows include 6 hours of rows and laws of their neighbours | 2.94% instead of 2.70% in equal time |
+| A target for each day from the schedule's own income there | As good as an equal share of the excess, but took 9 of 60 seconds on Tokke–Vinje |
+| Fix the columns that a window does not use | Within the variation between runs, and wrong if a law still needs one |
+
+To look for a bound that is too low, 55 random cases of two to eight hours were
+split into windows of one and two hours, with targets below the income of a known
+schedule. The sum of the windows never fell below that income in the 92 runs with
+more than one window. It often came close: from 2.6% to 0.02% above it in one case.
+
+`solve` with a requested gap reaches this stage only if its search for plans ends
+before the time limit. Call `objective_bound` afterwards instead. Sharing the time
+limit between the two was not tried, as it leaves less time to raise income.
+
+Better prices would need a method that compares the volumes the days choose at
+their common ends and corrects the prices, which costs a full round of searches
+per step.
 
 ## Robustness
 

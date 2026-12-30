@@ -36,6 +36,7 @@ impl Cut {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct UnitStep {
     pub power: VarId,
     pub flow: VarId,
@@ -50,6 +51,7 @@ pub(super) struct UnitStep {
     pub below: f64,
 }
 
+#[derive(Clone)]
 pub(super) struct UnitRows {
     pub surface: PowerSurface,
     pub power_scale: f64,
@@ -60,6 +62,7 @@ pub(super) struct UnitRows {
 
 /// Friction `loss · w² ≥ R|q|³` of the discharge through one gate position,
 /// with `w = 1` where the gate has no choice.
+#[derive(Clone)]
 pub(super) struct TunnelStep {
     /// Hydraulic step.
     pub t: usize,
@@ -73,6 +76,7 @@ pub(super) struct TunnelStep {
 /// The law `E = Ψ(V)` of stored energy at one hydraulic vertex. The linear
 /// rows hold `E` below the chord of the convex `Ψ` over a range of volumes,
 /// which is exact only at the ends of that range.
+#[derive(Clone)]
 pub(super) struct Store {
     pub volume: VarId,
     pub energy: VarId,
@@ -108,6 +112,7 @@ impl Store {
 }
 
 /// Columns needed to separate the nonlinear laws.
+#[derive(Clone)]
 pub(super) struct EnergyRows {
     pub units: Vec<Option<UnitRows>>,
     /// Units of one plant, which share its head.
@@ -126,7 +131,57 @@ pub(super) struct EnergyRows {
     pub prices: Vec<f64>,
 }
 
+/// Numbers that products and stores had before others were left out.
+pub(super) struct Numbers {
+    products: Vec<usize>,
+    stores: Vec<usize>,
+}
+
+impl Numbers {
+    /// The name of a plane of a law with the law's new number. `None` if the
+    /// row belongs to no law that is left.
+    pub fn rename(&self, name: &str) -> Option<String> {
+        let (kind, list) = match name.as_bytes().first()? {
+            b'p' => ('p', &self.products),
+            b's' => ('s', &self.stores),
+            _ => return None,
+        };
+        let old: usize = name[1..].split('_').next()?.parse().ok()?;
+        let new = list.binary_search(&old).ok()?;
+        Some(format!("{kind}{new}"))
+    }
+}
+
+/// Keep some elements of a list, and return the places they had.
+fn select<T>(list: &mut Vec<T>, keep: impl Fn(&T) -> bool) -> Vec<usize> {
+    let places = (0..list.len()).filter(|&i| keep(&list[i])).collect();
+    list.retain(keep);
+    places
+}
+
 impl EnergyRows {
+    /// The laws of some steps and of the volumes that are `present`.
+    pub(super) fn part(
+        &self,
+        steps: &std::ops::Range<usize>,
+        present: impl Fn(VarId) -> bool,
+    ) -> (Self, Numbers) {
+        let mut part = self.clone();
+        for unit in part.units.iter_mut().flatten() {
+            for (t, step) in unit.steps.iter_mut().enumerate() {
+                step.take_if(|_| !steps.contains(&t));
+            }
+        }
+        part.tunnels.retain(|s| steps.contains(&s.t));
+        part.passages.retain(|s| steps.contains(&s.t));
+        part.drops.retain(|d| steps.contains(&d.t));
+        let numbers = Numbers {
+            products: select(&mut part.products, |p| steps.contains(&p.t)),
+            stores: select(&mut part.stores, |s| present(s.volume)),
+        };
+        (part, numbers)
+    }
+
     /// Price that ranks the laws of step `t`. Water without a price there still
     /// has one elsewhere.
     pub(super) fn price_at(&self, t: usize) -> f64 {

@@ -2797,6 +2797,35 @@ junction head in the linear program with the added row "income at least that of
 the target". A schedule outside these ranges cannot improve the best one by more
 than the requested gap.
 
+=== Days searched on their own
+
+A search over a week divides too few ranges to come close to the physics, while a
+search over one day can. We therefore split the bound of a known schedule into
+days. Write the linear program as $max c^top x$ with rows
+$underline(b) <= A x <= overline(b)$, and let $y$ be any row prices. Every row $i$
+belongs to the day $k$ in which it ends, and so does every column $j$. With the
+reduced income $d_j = c_j - sum_i y_i a_(i j)$, day $k$ receives the income
+
+$ c_(j k) = sum_(i in k) y_i a_(i j) + cases(d_j & "if" j in k, 0 & "otherwise"), quad
+  sum_k c_(j k) = c_j. $
+
+A column that rows of two days contain, such as the volume between them, has a
+copy in each, and the price of the water balance sells the stored water from one
+day to the next. Each day obeys its own rows and hydraulic laws, so that
+
+$ c^top x = sum_k c_k^top x <= sum_k max_(x in X_k) c_k^top x. $
+
+This is the Lagrangian decomposition of the horizon, valid for all prices. The
+rows and ranges alone bound day $k$ by
+
+$ B_k = sum_(i in k) sup_(b_i) y_i b_i + sum_(j in k) sup_(x_j) d_j x_j, $
+
+and $sum_k B_k$ is the bound of the linear program at the same prices. Every day
+that a search improves by its time limit therefore improves the bound of the
+horizon. We use the prices of the last linear program. Dividing ranges reduces the error
+of the laws within the days, but not that of the prices, for which the copies of
+a volume may differ.
+
 === Power limits at the ends of a step
 
 The variable for power is a mean over the step, but its limit holds at every

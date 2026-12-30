@@ -201,6 +201,19 @@ impl Dispatcher {
         }
     }
 
+    /// No plan is valued, and the search ends when its bound reaches `best`.
+    pub fn without_dispatch(best: f64) -> Self {
+        let (_, reply) = channel();
+        Self {
+            work: Arc::new(Work::default()),
+            reply,
+            threads: 0,
+            pending: 0,
+            scale: 1.,
+            best,
+        }
+    }
+
     /// Queue a plan to be valued.
     pub fn submit(&mut self, candidate: Candidate) {
         self.send(Request::Plan(Box::new(candidate)));
@@ -218,6 +231,9 @@ impl Dispatcher {
     }
 
     fn send(&mut self, request: Request) {
+        if self.threads == 0 {
+            return;
+        }
         self.work.add(request);
         self.pending += 1;
     }

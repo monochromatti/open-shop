@@ -4,7 +4,7 @@ use super::{
     Candidate, Relaxation, Search,
     cuts::{Cut, EnergyRows},
     dispatcher::{Dispatch, Dispatcher, Laws, Start},
-    dual::Priced,
+    dual::{Priced, Solution},
     gates::Gates,
     hydraulics,
     linearized::LocalLaws,
@@ -12,6 +12,7 @@ use super::{
     program::Program,
     relative_gap,
     search::{order_equal_units, search},
+    windows::{Horizon, window_ends},
 };
 use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
 use crate::optimization::{commitment, master::Master};
@@ -21,6 +22,10 @@ use std::time::{Duration, Instant};
 
 /// Most linear programs solved before the tree or SCIP takes over.
 const CUT_ROUNDS: usize = 30;
+
+/// Share of the remaining time for windows of the horizon, before SCIP solves
+/// the relaxation of the whole.
+const WINDOW_SHARE: f64 = 0.8;
 
 /// Income of a schedule that exceeds its limits by as much as replay accepts.
 fn bound_margin(value: f64) -> f64 {
@@ -184,7 +189,10 @@ impl PreparedProblem<'_> {
         // Without plans to dispatch, SCIP may solve the relaxation alone and
         // branch on heads and flows of the coupled equations.
         let remaining = || Duration::from_secs_f64(deadline.remaining());
-        let linear = cuts.tighten(deadline, deadline, |_| ())?;
+        let mut last = None;
+        let linear = cuts.tighten(deadline, deadline, |program, solution| {
+            last = Some((program, solution));
+        })?;
         let mut upper_bound = smallest(smallest(prior, known), linear);
         let mut coupled_upper_bound = None;
         let closed = |bound: Option<f64>| matches!((bound, feasible), (Some(b), Some(v)) if relative_gap(b, v) <= max_relative_gap);
@@ -203,6 +211,39 @@ impl PreparedProblem<'_> {
                 bound
             }
         };
+        // Days alone are closer to the physics than the whole horizon, which
+        // the search for plans has tried already.
+        let ends = window_ends(&self.mesh.vertices, &self.mesh.dt);
+        if !closed(upper_bound)
+            && ends.len() > 1
+            && let Some((program, solution)) = last
+            && let Some(value) = feasible
+            && let Some(shared) = solution.bound(&model, &program.ranges())
+        {
+            let columns = master.command_columns(
+                self,
+                &gates,
+                cuts.energy.energy_scale,
+                &river_on,
+                generation.reserve.as_ref().map(|r| r.columns().clone()),
+                false,
+            );
+            let horizon = Horizon {
+                model: &model,
+                program: &program,
+                prices: &solution.prices,
+                energy: &cuts.energy,
+                columns: &columns,
+                times: master.times(&self.mesh.vertices, model.num_variables()),
+                ends: &ends,
+            };
+            let target = value + budget(max_relative_gap, value);
+            let excess = shared - target / income_unit;
+            let limit = deadline.within(Instant::now(), deadline.remaining() * WINDOW_SHARE);
+            let bound = shared + horizon.gain(excess, limit);
+            let windows = objective_upper_bound(Some(bound), income_unit);
+            upper_bound = smallest(upper_bound, narrowed_floor(windows));
+        }
         if !closed(upper_bound) && !remaining().is_zero() {
             // Narrowed volumes only preserve schedules earning at least
             // `feasible`, so a lower bound there proves no schedule beats it.
@@ -312,7 +353,7 @@ impl Cuts<'_> {
         &self,
         limit: Deadline,
         hard_limit: Deadline,
-        mut visit: impl FnMut(Start),
+        mut visit: impl FnMut(Program, Solution),
     ) -> Result<Option<f64>, Error> {
         let mut smallest = None;
         let mut last = f64::INFINITY;
@@ -338,7 +379,8 @@ impl Cuts<'_> {
                 break;
             };
             let bound = solution.bound(self.model, &program.ranges());
-            visit(Box::new((program, solution.point.clone())));
+            let point = solution.point.clone();
+            visit(program, solution);
             let Some(bound) = objective_upper_bound(bound, self.income_unit) else {
                 break;
             };
@@ -346,7 +388,7 @@ impl Cuts<'_> {
                 smallest = Some(smallest.map_or(bound, |b: f64| b.min(bound)));
             }
             let allowed = budget(self.gap, self.feasible.unwrap_or(bound));
-            let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
+            let rows = self.energy.violated(|v| point[v.index()], allowed);
             let settled = rows.is_empty() || (last - bound).abs() <= allowed;
             if accuracy <= finest && settled {
                 break;
@@ -374,7 +416,7 @@ impl Cuts<'_> {
         #[cfg(feature = "record")]
         if crate::record::recording() {
             crate::record::linear_problem(self.model, self.implied_upper);
-            let record = |start: Start| crate::record::linear_solution(&start.1);
+            let record = |_, solution: Solution| crate::record::linear_solution(&solution.point);
             self.tighten(deadline, deadline, record)?;
             return Err(Error::TimeLimit);
         }
@@ -394,7 +436,8 @@ impl Cuts<'_> {
             // The tree continues these cuts, so leave it half of the time.
             let half = deadline.within(Instant::now(), deadline.remaining() / 2.);
             let mut waiting = None;
-            let upper = self.tighten(half, deadline, |start| {
+            let upper = self.tighten(half, deadline, |program, solution| {
+                let start: Start = Box::new((program, solution.point));
                 if dispatcher.idle() {
                     dispatcher.complete(start);
                     waiting = None;
