@@ -293,7 +293,7 @@ pub(crate) enum Observation {
     Transit(f64),
     Point(f64, TimeSide),
 }
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ReleaseFraction {
     pub references: Vec<f64>,
     pub coefficients: Vec<f64>,

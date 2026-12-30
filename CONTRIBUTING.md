@@ -76,6 +76,22 @@ rebuilds only the mesh-dependent equations. Take accuracies from
 physical limit and from the requested gap in income. Solver coordinates are converted
 at the optimization boundary; JSON and file access stay in the examples.
 
+Before merging a change to code that builds or solves the optimization models,
+decide what it should do to them:
+
+- **Same problems.** A refactor, a renaming or faster model preparation must
+  give identical output. Run `scripts/compare_problems.py` against `main`, see
+  [comparing solver problems](docs/testing.md#comparing-solver-problems). Even
+  a changed order of rows or of additions counts as a difference, since it
+  changes the path of the solver. Undo it, or explain it in the pull request.
+- **Other problems or another solver path.** A new restriction, tolerance,
+  setting or solver version changes the output by intention. The comparison then
+  only shows that nothing else changed. Judge the change by
+  [benchmarks](docs/testing.md#comparing-solvers).
+
+A change to the plan search itself needs benchmarks in either case, because the
+comparison does not run the search.
+
 Test equations and public behavior, not private layout. For stress testing,
 see [optimization campaigns](docs/testing.md). Keep long runs outside CI.
 The [proof project](formal/README.md) checks mathematical identities in

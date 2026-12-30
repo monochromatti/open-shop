@@ -198,6 +198,8 @@ pub(crate) fn prepare_before(
     .map_err(Error::Model)?;
     problem.con_linear = con_linear;
     problem.obj_linear = linear.coeffs.iter().map(|(v, c)| (v.index(), *c)).collect();
+    #[cfg(feature = "record")]
+    crate::record::dispatch_problem(&problem, &laws);
     deadline.check()?;
     let base = NlTnlp::try_new(problem).map_err(Error::Model)?;
     deadline.check()?;
@@ -369,6 +371,8 @@ pub(crate) fn solve(
     )?;
     solution.x = physical(&solution.x);
     solution.verified = solution.verified.map(|y| physical(&y));
+    #[cfg(feature = "record")]
+    crate::record::dispatch_solution(&solution);
     Ok(solution)
 }
 

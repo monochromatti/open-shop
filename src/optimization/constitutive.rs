@@ -50,6 +50,7 @@ pub(crate) struct StorageHeadEquation {
 }
 
 /// Local functions `f(z₀, z₁, z₂)` of up to three affine inputs.
+#[derive(Debug)]
 pub(crate) enum PhysicalFunction {
     /// Signed tunnel loss `q |q|` of flow `q`.
     TunnelLoss,

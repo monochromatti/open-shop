@@ -36,6 +36,52 @@ infeasible. The campaign saves that case with the executed reservoir and river
 history for investigation. This campaign runs separately from pull
 request CI.
 
+## Comparing solver problems
+
+A refactor should pass exactly the same problems to the solvers as before. Two
+searches of the same code differ, because plans are dispatched on several
+threads. `scripts/compare_problems.py` therefore compares, for each case,
+
+- the first linear program of the plan search: columns, ranges, objective and
+  rows, in order,
+- every nonlinear dispatch of given controls, first without a starting
+  trajectory and then from the controls: algebraic rows, starting values, and
+  the physical equations with their values and gradients at nine points,
+- every dispatch result: each variable, the status and the number of iterations.
+
+Build the `record` example from each revision and keep the two executables
+apart. The output directory must be new.
+
+```sh
+git worktree add /tmp/baseline main
+(cd /tmp/baseline && nix develop -c cargo build --release -p straum --features record --example record)
+nix develop -c cargo build --release -p straum --features record --example record
+python3 scripts/compare_problems.py \
+  /tmp/baseline/target/release/examples/record target/release/examples/record \
+  --output /tmp/problems
+```
+
+This takes a few seconds for the bundled cases and the 24 hour cases of
+`scripts/watercourses.py`. They have no reserves, terminal value cuts or gate
+interlocks. The tests do. Let them save their cases, and compare those as well:
+
+```sh
+mkdir /tmp/cases
+STRAUM_SAVE_CASES=/tmp/cases nix develop -c cargo nextest run -p straum --features record
+python3 scripts/compare_problems.py BASELINE CANDIDATE --output /tmp/test-problems --input /tmp/cases/*.json
+```
+
+The report names the first record that differs and its first line. Records of
+cases that differ stay in the output directory. Text after `#` in them, such as
+the name of a row, is not compared.
+
+The comparison leaves out the cuts added during the search, the programs that
+start from a known schedule, the coupled hydraulic equations of the bound, the
+settings of SCIP, and the search itself. Both revisions must read the same case
+and controls. Physical equations are compared by value, so that their data can
+be stored differently. A change that acts only away from the nine points shows
+only if it changes a result.
+
 ## Comparing solvers
 
 The [benchmark notes](solver-experiments.md) report the first verified

@@ -64,6 +64,8 @@ impl<'a> PreparedProblem<'a> {
         let layout = HydraulicLayout::common(&case, &topology, &mesh)?;
         let substeps = case.transport_substeps;
         let interlocks = GateInterlocks::new(&case, &topology, &operating.limits)?;
+        #[cfg(feature = "record")]
+        crate::record::save_case(&case);
         Self::discretize(
             Arc::new(PreparedCase {
                 case: Arc::new(case),

@@ -41,7 +41,7 @@ impl PreparedProblem<'_> {
 
     /// Dispatch a discrete plan directly without reconstructing supplied
     /// controls, used when reconstruction has already failed.
-    pub(super) fn dispatch_plan(
+    pub(crate) fn dispatch_plan(
         &self,
         plan: DiscreteControls,
         options: &SolveOptions,
@@ -56,7 +56,7 @@ impl PreparedProblem<'_> {
     /// stay fixed even if the controls need repair to reach them, and income is
     /// optimized only as far as the comparison with other plans needs.
     /// `found` receives each verified schedule.
-    pub(super) fn refine_until(
+    pub(crate) fn refine_until(
         &self,
         controls: &crate::Controls,
         plan: Option<&DiscreteControls>,

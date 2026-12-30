@@ -372,6 +372,11 @@ impl Cuts<'_> {
         first: Option<Candidate>,
     ) -> Result<f64, Error> {
         order_equal_units(self.model, &columns);
+        // A recording needs only this program, so it ends the search here.
+        #[cfg(feature = "record")]
+        if crate::record::linear_problem(self.model, self.implied_upper) {
+            return Err(Error::TimeLimit);
+        }
         let bound = std::thread::scope(|scope| {
             let mut dispatcher = Dispatcher::start(
                 scope,

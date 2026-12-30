@@ -11,13 +11,14 @@ use crate::{Bounds, Efficiency, Unit, UnitMode};
 use num_dual::DualNum;
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum HeadLimit {
     UpperPower,
     LowerPower,
     Efficiency,
     Flow,
 }
+#[derive(Debug)]
 pub(crate) struct HeadEnvelope {
     pub unit: Arc<Unit>,
     pub power: Bounds,
