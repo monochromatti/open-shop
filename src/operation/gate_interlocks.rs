@@ -115,7 +115,7 @@ impl GateInterlocks {
                         .iter()
                         .position(|p| &p.name == name)
                         .ok_or_else(|| invalid("unknown protected plant"))?;
-                    units.extend_from_slice(&topology.plant_units[p]);
+                    units.extend_from_slice(&topology.plants[p].units);
                 }
                 if wait.hours > 0. && (members.is_empty() || units.is_empty()) {
                     return Err(invalid(

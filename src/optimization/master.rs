@@ -277,15 +277,15 @@ impl<'m> Master<'m> {
             all_stop.push(stops);
         }
         let plant_states: Vec<Vec<Expr<'m>>> = topology
-            .plant_units
+            .plants
             .iter()
             .enumerate()
-            .map(|(p, units)| {
+            .map(|(p, plant)| {
                 (0..nc)
                     .map(|j| {
                         let state = plant_on[[p, j]];
                         let mut total = zero;
-                        for &g in units {
+                        for &g in &plant.units {
                             constraint!(model, on[[g, j]] <= state);
                             total = total + on[[g, j]];
                         }

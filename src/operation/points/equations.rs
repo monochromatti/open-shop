@@ -174,7 +174,7 @@ fn plant_power_limited(
     j: usize,
 ) -> bool {
     let running = || {
-        let members = p.data.topology.plant_units[i].iter();
+        let members = p.data.topology.plants[i].units.iter();
         members.filter(|&&g| controls.unit_on[g][j])
     };
     let power = |g: usize| p.data.operating.units[g][j].power;
@@ -672,14 +672,14 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             }
 
             let plant = topology.unit_plants[g];
-            let members = &topology.plant_units[plant];
+            let members = &topology.plants[plant].units;
             let plant_flow = members.iter().fold(self.zero, |sum, &g| sum + unit_flow[g]);
-            let (a, b) = topology.unit_nodes[g];
+            let [a, b] = topology.plant_of(g).ends;
             let q = nlp::linear_form(m, unit_flow[g])?;
             let h = scaled(net_head, 1.);
             self.laws.push(Equation::machine_head(
                 u,
-                topology.outlets[plant].as_ref(),
+                topology.plants[plant].outlet.as_ref(),
                 h.clone(),
                 [nlp::linear_form(m, head[a])?, nlp::linear_form(m, head[b])?],
                 nlp::linear_form(m, plant_flow)?,
@@ -720,7 +720,8 @@ impl<'a, 'm> PointEquations<'a, 'm> {
     fn plant_totals(&self, at: &Instant<'_>, unit_flow: &[Expr<'m>], power: &[Expr<'m>]) {
         let (p, m, controls) = (self.problem, self.m, self.held.controls);
         let units = &p.case().system.units;
-        for (i, members) in p.data.topology.plant_units.iter().enumerate() {
+        for (i, plant) in p.data.topology.plants.iter().enumerate() {
+            let members = &plant.units;
             if !at.point.plants[i] {
                 continue;
             }

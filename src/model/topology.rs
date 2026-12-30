@@ -2,23 +2,20 @@
 
 use super::{Bounds, HydroSystem, ScheduleCase};
 use crate::Error;
-use crate::hydraulics::passage::{LossLaw, PreparedPassage, TunnelLaw};
+use crate::hydraulics::passage::{LossLaw, Number, PreparedPassage, TunnelLaw};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
 pub(crate) struct Topology {
     /// Names of the points between tunnels and plants.
     pub junctions: Vec<String>,
     pub nodes: Nodes,
-    pub unit_nodes: Vec<(usize, usize)>,
+    pub plants: Vec<PreparedPlant>,
+    /// The plant of each unit.
     pub unit_plants: Vec<usize>,
-    pub plant_units: Vec<Vec<usize>>,
     pub exclusions: Vec<Vec<Vec<usize>>>,
     pub incidence: Vec<Vec<(usize, f64)>>,
     pub tunnels: Vec<PreparedTunnel>,
     pub tunnel_incidence: Vec<Vec<(usize, f64)>>,
-    pub unit_outfalls: Vec<Option<usize>>,
-    /// What the water passes from the machines of each plant to its target.
-    pub outlets: Vec<Option<Arc<PreparedPassage>>>,
     /// The reservoir from which a river starts. None after a river junction.
     pub river_sources: Vec<Option<usize>>,
 }
@@ -77,6 +74,35 @@ impl Nodes {
             n if n < self.junction(0) => Node::Reservoir(n),
             n if n < self.boundary(0) => Node::Junction(n - self.junction(0)),
             n => Node::Boundary(n - self.boundary(0)),
+        }
+    }
+}
+
+/// A plant: its units work between the same two levels.
+pub(crate) struct PreparedPlant {
+    pub units: Vec<usize>,
+    /// Source and target.
+    pub ends: [usize; 2],
+    /// The river that takes the water, if the target does not.
+    pub river: Option<usize>,
+    /// What the water passes from the machines to the target.
+    pub outlet: Option<Arc<PreparedPassage>>,
+}
+
+impl PreparedPlant {
+    /// Water level behind the machines, for the discharge of all units and the
+    /// level of the target.
+    pub fn outlet_level<D: Number>(&self, flow: D, receiving: D) -> D {
+        match &self.outlet {
+            Some(passage) => passage.outlet_level(flow, receiving),
+            None => receiving,
+        }
+    }
+    /// Range of `outlet_level`.
+    pub fn outlet_levels(&self, flow: Bounds, receiving: Bounds) -> Bounds {
+        match &self.outlet {
+            Some(passage) => passage.outlet_levels(flow, receiving),
+            None => receiving,
         }
     }
 }
@@ -252,14 +278,11 @@ impl ScheduleCase {
             if source == target {
                 return Err(Error::Input(format!("{}: intake equals outlet", p.name)));
             }
-            plant_nodes.push((source, target));
+            plant_nodes.push([source, target]);
         }
         let mut unit_plants = Vec::new();
         let mut plant_units = vec![Vec::new(); s.plants.len()];
-        let mut incidence = vec![Vec::new(); s.nodes().balanced().len()];
-        let mut unit_nodes = Vec::new();
         let mut unit_names = HashMap::new();
-        let mut unit_outfalls = Vec::new();
         for (i, u) in s.units.iter().enumerate() {
             if u.name.is_empty() || unit_names.insert(u.name.as_str(), i).is_some() {
                 return Err(Error::Input(
@@ -298,42 +321,13 @@ impl ScheduleCase {
                 .ok_or_else(|| Error::Input(format!("{}: unknown plant {}", u.name, u.plant)))?;
             unit_plants.push(plant);
             plant_units[plant].push(i);
-            let (source, target) = plant_nodes[plant];
-            if source == target {
-                return Err(Error::Input(format!(
-                    "{}: identical source and target",
-                    u.name
-                )));
-            }
-            let outfall = s.plants[plant]
-                .discharge_river
-                .as_ref()
-                .map(|name| {
-                    s.rivers
-                        .iter()
-                        .position(|r| &r.name == name)
-                        .ok_or_else(|| {
-                            Error::Input(format!("{}: unknown discharge river {name}", u.name))
-                        })
-                })
-                .transpose()?;
-            for (node, sign) in [(source, -1.), (target, 1.)] {
-                if sign > 0. && outfall.is_some() {
-                    continue;
-                }
-                if node < incidence.len() {
-                    incidence[node].push((i, sign));
-                }
-            }
-            unit_nodes.push((source, target));
-            unit_outfalls.push(outfall);
         }
-        let mut outlets = Vec::new();
-        for (i, p) in s.plants.iter().enumerate() {
-            if plant_units[i].is_empty() {
+        let mut plants = Vec::new();
+        for ((i, p), units) in s.plants.iter().enumerate().zip(plant_units) {
+            if units.is_empty() {
                 return Err(Error::Input(format!("{}: plant has no units", p.name)));
             }
-            let members: Vec<_> = plant_units[i].iter().map(|&g| &s.units[g]).collect();
+            let members: Vec<_> = units.iter().map(|&g| &s.units[g]).collect();
             if members.iter().any(|g| g.mode != members[0].mode) {
                 return Err(Error::Input(format!(
                     "{}: generating and pumping units need separate, oppositely connected plants",
@@ -353,7 +347,29 @@ impl ScheduleCase {
                 }
             }
             let prepare = |passage| Arc::new(PreparedPassage::new(passage));
-            outlets.push(p.outlet.as_ref().map(prepare));
+            let river = |name: &String| {
+                let found = s.rivers.iter().position(|r| &r.name == name);
+                found.ok_or_else(|| {
+                    Error::Input(format!("{}: unknown discharge river {name}", p.name))
+                })
+            };
+            let river = p.discharge_river.as_ref().map(river).transpose()?;
+            plants.push(PreparedPlant {
+                units,
+                ends: plant_nodes[i],
+                river,
+                outlet: p.outlet.as_ref().map(prepare),
+            });
+        }
+        let mut incidence = vec![Vec::new(); s.nodes().balanced().len()];
+        for (g, &p) in unit_plants.iter().enumerate() {
+            let PreparedPlant { ends, river, .. } = &plants[p];
+            let receiver = river.is_none().then_some(ends[1]);
+            for (node, sign) in [(Some(ends[0]), -1.), (receiver, 1.)] {
+                if let Some(row) = node.and_then(|n| incidence.get_mut(n)) {
+                    row.push((g, sign));
+                }
+            }
         }
         let mut exclusions = Vec::new();
         let mut exclusion_names = std::collections::HashSet::new();
@@ -524,9 +540,8 @@ impl ScheduleCase {
         Ok(Topology {
             junctions: junctions.into_iter().map(String::from).collect(),
             nodes: s.nodes(),
-            unit_nodes,
             unit_plants,
-            plant_units,
+            plants,
             exclusions,
             incidence,
             tunnels,
@@ -536,31 +551,13 @@ impl ScheduleCase {
                 .map(|river| s.reservoirs.iter().position(|r| r.name == river.source))
                 .collect(),
             tunnel_incidence,
-            unit_outfalls,
-            outlets,
         })
     }
 }
 
 impl Topology {
-    /// Water level behind the machines of a plant, for its total discharge and
-    /// the level of its target.
-    pub fn outlet_level<D: crate::hydraulics::passage::Number>(
-        &self,
-        plant: usize,
-        flow: D,
-        receiving: D,
-    ) -> D {
-        match &self.outlets[plant] {
-            Some(passage) => passage.outlet_level(flow, receiving),
-            None => receiving,
-        }
-    }
-    /// Range of `outlet_level`.
-    pub fn outlet_levels(&self, plant: usize, flow: Bounds, receiving: Bounds) -> Bounds {
-        match &self.outlets[plant] {
-            Some(passage) => passage.outlet_levels(flow, receiving),
-            None => receiving,
-        }
+    /// The plant of a unit.
+    pub fn plant_of(&self, unit: usize) -> &PreparedPlant {
+        &self.plants[self.unit_plants[unit]]
     }
 }

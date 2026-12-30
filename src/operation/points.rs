@@ -62,9 +62,9 @@ fn membership_from_owners(
     // A machine needs its two endpoint pressure systems at an observation;
     // no unrelated pressure system or plant is introduced by that time.
     let mut groups = owners.to_vec();
-    let mut plants = vec![false; topology.plant_units.len()];
-    for (i, members) in topology.plant_units.iter().enumerate() {
-        let (a, b) = topology.unit_nodes[members[0]];
+    let mut plants = vec![false; topology.plants.len()];
+    for (i, plant) in topology.plants.iter().enumerate() {
+        let [a, b] = plant.ends;
         let (a, b) = (layout.components.group([a]), layout.components.group([b]));
         if owners[a] || owners[b] {
             plants[i] = true;
@@ -72,12 +72,13 @@ fn membership_from_owners(
             groups[b] = true;
         }
     }
-    for (i, members) in topology.plant_units.iter().enumerate() {
+    for (i, plant) in topology.plants.iter().enumerate() {
+        let members = &plant.units;
         if members
             .iter()
             .any(|&g| case.system.units[g].pump_characteristic.is_some())
         {
-            let (a, b) = topology.unit_nodes[members[0]];
+            let [a, b] = plant.ends;
             if groups[layout.components.group([a, b])] {
                 plants[i] = true;
             }
@@ -482,7 +483,7 @@ impl OperatingPoints {
             junction_head: vec![vec![empty; intervals]; topology.junctions.len()],
             unit_power: vec![vec![empty; intervals]; units.len()],
             unit_flow: vec![vec![unbounded; intervals]; units.len()],
-            plant_power: vec![vec![empty; intervals]; topology.plant_units.len()],
+            plant_power: vec![vec![empty; intervals]; topology.plants.len()],
             reserve_shortfall: p
                 .data
                 .reserves
@@ -530,7 +531,8 @@ impl OperatingPoints {
         };
         // Limits hold for the means over the hydraulic steps, and at every
         // instant.
-        for (i, members) in topology.plant_units.iter().enumerate() {
+        for (i, plant) in topology.plants.iter().enumerate() {
+            let members = &plant.units;
             for (s, &t) in p.layout.plant(i).interval.iter().enumerate() {
                 let running = |g: &&usize| controls.commitment[**g][t];
                 for &g in members.iter().filter(running) {
@@ -556,7 +558,8 @@ impl OperatingPoints {
                     include(&mut row[t], state.head[node]);
                 }
             }
-            for (i, members) in topology.plant_units.iter().enumerate() {
+            for (i, plant) in topology.plants.iter().enumerate() {
+                let members = &plant.units;
                 let running = |g: &&usize| controls.commitment[**g][t];
                 if !point.plants[i] || !members.iter().any(|g| running(&g)) {
                     continue;
@@ -786,7 +789,8 @@ impl OperatingPoints {
                     excess = excess.max(u.head.excess(h, HEAD));
                 }
             }
-            for (j, members) in p.data.topology.plant_units.iter().enumerate() {
+            for (j, plant) in p.data.topology.plants.iter().enumerate() {
+                let members = &plant.units;
                 if !point.plants[j] {
                     continue;
                 }

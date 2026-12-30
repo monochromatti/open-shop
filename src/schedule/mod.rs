@@ -148,9 +148,9 @@ impl<'a> SchedulingProblem<'a> {
             ));
         }
         schedule.time.validate_schedule(schedule)?;
-        let units = &self.problem.data.topology.plant_units;
+        let plants = &self.problem.data.topology.plants;
         (limits.iter())
-            .map(|l| observe::observe(case, units, schedule, l))
+            .map(|l| observe::observe(case, plants, schedule, l))
             .collect()
     }
 

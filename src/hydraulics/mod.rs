@@ -123,12 +123,7 @@ impl<'a> StepDomain<'a> {
             .collect();
         let pumps = (0..s.units.len())
             .filter(|&g| s.units[g].pump_characteristic.is_some())
-            .filter(|&g| {
-                layout
-                    .components
-                    .group(<[usize; 2]>::from(topology.unit_nodes[g]))
-                    == group
-            })
+            .filter(|&g| layout.components.group(topology.plant_of(g).ends) == group)
             .collect();
         Self {
             mesh: layout.group_mesh(group),
@@ -467,11 +462,12 @@ pub(crate) fn machine_head<D: DualNum<Primitive = f64> + Copy>(
     let s = &p.case().system;
     let unit = &s.units[g];
     let plant = topology.unit_plants[g];
-    let (a, b) = topology.unit_nodes[g];
-    let total = topology.plant_units[plant]
+    let [a, b] = topology.plant_of(g).ends;
+    let total = topology.plants[plant]
+        .units
         .iter()
         .fold(D::from(0.), |v, &g| v + flow[g]);
-    let outlet = topology.outlet_level(plant, total, head[b]);
+    let outlet = topology.plants[plant].outlet_level(total, head[b]);
     (head[a] - outlet - flow[g] * flow[g] * unit.loss_factor) * unit.mode.power_sign()
 }
 
@@ -589,13 +585,18 @@ fn pressure_references(
     for node in nodes.surfaces() {
         anchored[component[node]] = true;
     }
-    for (g, &(a, b)) in topology.unit_nodes.iter().enumerate() {
-        if !controls.commitment[g][j] {
+    for (g, on) in controls.commitment.iter().enumerate() {
+        if !on[j] {
             continue;
         }
-        let outlet = &topology.outlets[topology.unit_plants[g]];
-        let (a, b) = (component[a], component[b]);
-        if a != b || outlet.as_ref().is_some_and(|o| o.depends_on_elevation()) {
+        let plant = topology.plant_of(g);
+        let [a, b] = plant.ends.map(|n| component[n]);
+        if a != b
+            || plant
+                .outlet
+                .as_ref()
+                .is_some_and(|o| o.depends_on_elevation())
+        {
             anchored[a] = true;
             anchored[b] = true;
         }

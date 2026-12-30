@@ -335,7 +335,7 @@ impl Checks<'_> {
                         (start, &initial)
                     }
                     Some(State::Running(machine)) => {
-                        let units = machine.units(&self.topology.plant_units);
+                        let units = machine.units(&self.topology.plants);
                         (units.iter().any(|&g| on[g][j]), &mean)
                     }
                     None => (true, &mean),

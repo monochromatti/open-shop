@@ -182,13 +182,14 @@ impl ReserveData {
                     }
                 }
             }
-            for (p, members) in problem.data.topology.plant_units.iter().enumerate() {
+            for (p, plant) in problem.data.topology.plants.iter().enumerate() {
+                let members = &plant.units;
                 let Some(hours) = self.response_hours[p] else {
                     continue;
                 };
                 let mesh = layout.plant(p);
-                let (source, target) = problem.data.topology.unit_nodes[members[0]];
-                let outlet = problem.data.topology.outlets[p].as_deref();
+                let [source, target] = plant.ends;
+                let outlet = plant.outlet.as_deref();
                 let sign = direction.sign();
                 for (t, &j) in mesh.interval.iter().enumerate() {
                     let mut units = Vec::new();

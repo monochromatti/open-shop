@@ -428,7 +428,7 @@ impl<'p> LocalLaws<'p> {
             (q, power(q, gross).min(most))
         });
         let step = GAP_SHARE * GAP_SHARE * gross.abs().max(1.);
-        let (a, b) = self.problem.data.topology.unit_nodes[g];
+        let [a, b] = self.problem.data.topology.plant_of(g).ends;
         lines(&upper_envelope(curve)).into_iter().map(move |line| {
             let rise = power(line.middle, gross + step) - power(line.middle, gross - step);
             let by_head = (rise / (2. * step)).max(0.);

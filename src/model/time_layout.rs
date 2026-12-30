@@ -45,7 +45,7 @@ impl PressureComponents {
         }
         for (g, unit) in system.units.iter().enumerate() {
             if unit.pump_characteristic.is_some() {
-                let (a, b) = topology.unit_nodes[g];
+                let [a, b] = topology.plant_of(g).ends;
                 join(a, b);
             }
         }
@@ -69,9 +69,11 @@ impl PressureComponents {
             for tunnel in topology.tunnels.iter().filter(|t| t.river() == Some(i)) {
                 sources.extend(tunnel.nodes().find_map(|n| roots.get(n)));
             }
-            for (g, &outfall) in topology.unit_outfalls.iter().enumerate() {
-                if outfall == Some(i) && system.units[g].pump_characteristic.is_some() {
-                    let (a, b) = topology.unit_nodes[g];
+            for g in 0..system.units.len() {
+                if topology.plant_of(g).river == Some(i)
+                    && system.units[g].pump_characteristic.is_some()
+                {
+                    let [a, b] = topology.plant_of(g).ends;
                     if let Some(&c) = roots.get(a).or_else(|| roots.get(b)) {
                         sources.push(c);
                     }
@@ -509,7 +511,7 @@ impl HydraulicLayout {
             .iter()
             .enumerate()
             .map(|(g, u)| {
-                let (a, b) = topology.unit_nodes[g];
+                let [a, b] = topology.plant_of(g).ends;
                 if u.pump_characteristic.is_some() {
                     group_grid(components.group([a, b]))
                 } else {
@@ -542,8 +544,8 @@ impl HydraulicLayout {
             }
         };
         let mut plant_grid = Vec::with_capacity(s.plants.len());
-        for members in &topology.plant_units {
-            let (a, b) = topology.unit_nodes[members[0]];
+        for plant in &topology.plants {
+            let [a, b] = plant.ends;
             plant_grid.push(intern(&mut grids, vec![node_grid[a], node_grid[b]])?);
         }
         let reservoir_grid = |name: &str| {
@@ -585,13 +587,9 @@ impl HydraulicLayout {
                 }
                 let mut sources = vec![base];
                 sources.extend(withdrawal_grid[i]);
-                sources.extend(
-                    topology
-                        .unit_outfalls
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(g, &e)| (e == Some(i)).then_some(unit_grid[g])),
-                );
+                sources.extend(unit_grid.iter().enumerate().filter_map(|(g, &grid)| {
+                    (topology.plant_of(g).river == Some(i)).then_some(grid)
+                }));
                 sources.extend(
                     topology
                         .tunnels

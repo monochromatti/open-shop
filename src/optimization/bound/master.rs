@@ -52,7 +52,7 @@ impl<'m> Master<'m> {
             &problem.mesh,
         );
         for (g, unit) in system.units.iter().enumerate() {
-            let (a, b) = topology.unit_nodes[g];
+            let [a, b] = topology.plant_of(g).ends;
             let power_scale = unit.power.max.max(1.);
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let limits = &operating.units[g][j];
@@ -633,7 +633,7 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
         }
     };
     let root = |g: usize| {
-        let n = topology.unit_nodes[g].0;
+        let n = topology.plant_of(g).ends[0];
         pipe(n)
             .and_then(|e| Some(topology.tunnels[e].link()?.across(n)))
             .unwrap_or(n)
@@ -673,7 +673,7 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
     // A plant at the end of its own pipe can trade places with another one
     // when both have the same units.
     let same_branch = |a: usize, b: usize| {
-        let (na, nb) = (topology.unit_nodes[a].0, topology.unit_nodes[b].0);
+        let (na, nb) = (topology.plant_of(a).ends[0], topology.plant_of(b).ends[0]);
         let (p, q) = (topology.unit_plants[a], topology.unit_plants[b]);
         if p == q {
             return true;
@@ -697,7 +697,7 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
                 .least_times
                 .is_empty()
             && left.len() == right.len()
-            && left.len() == topology.plant_units[p].len()
+            && left.len() == topology.plants[p].units.len()
             && left
                 .iter()
                 .chain(right)

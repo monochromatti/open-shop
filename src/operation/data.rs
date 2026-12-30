@@ -345,7 +345,7 @@ fn check_prescribed_states(
         }
     }
     for (p, plant) in system.plants.iter().enumerate() {
-        let members = &topology.plant_units[p];
+        let members = &topology.plants[p].units;
         if broken(row(members), &plant_states[p]) {
             return conflict(&plant.name, "minimum operating times");
         }
@@ -572,7 +572,7 @@ impl OperatingData {
         });
         units.chain((0..self.plants.len()).map(|p| Output {
             machine: Machine::Plant(p),
-            members: Cow::Borrowed(&topology.plant_units[p]),
+            members: Cow::Borrowed(&topology.plants[p].units),
             intervals: &self.plants[p],
             previous: &self.plant_previous[p],
             states: &self.plant_states[p],
@@ -625,7 +625,7 @@ impl OperatingData {
             .iter()
             .enumerate()
             .map(|(p, plant)| {
-                let members = &topology.plant_units[p];
+                let members = &topology.plants[p].units;
                 let total = |value: fn(&crate::Unit) -> f64| {
                     Bounds::new(0., members.iter().map(|&g| value(&system.units[g])).sum())
                 };

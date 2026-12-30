@@ -310,7 +310,7 @@ impl<'m> Network<'_, 'm> {
                 );
             }
         }
-        let mut stations: Vec<Vec<usize>> = topology.plant_units.clone();
+        let mut stations: Vec<_> = topology.plants.iter().map(|p| p.units.clone()).collect();
         for members in &mut stations {
             members.retain(|&g| units[g].is_some());
         }
@@ -426,7 +426,7 @@ impl<'a, 'm> Account<'a, 'm> {
         if unit.mode != UnitMode::Generate {
             return None;
         }
-        let (a, b) = problem.data.topology.unit_nodes[g];
+        let [a, b] = problem.data.topology.plant_of(g).ends;
         let mut head = Bounds::new(f64::INFINITY, 0.);
         let mut flow = Bounds::new(f64::INFINITY, 0.);
         for (reach, &j) in self.domains.iter().zip(&problem.mesh.interval) {
@@ -458,7 +458,7 @@ impl<'a, 'm> Account<'a, 'm> {
         let (problem, model, s) = (self.problem, self.model, self.s);
         let (t, j) = (step.t, step.j);
         let topology = &problem.data.topology;
-        let (source, target) = topology.unit_nodes[g];
+        let [source, target] = topology.plant_of(g).ends;
         let limits = &problem.data.operating.units[g][j];
         let flow = Bounds::new(0., limits.flow.max.max(0.));
         let q = self.network.flow[g][t];
@@ -477,12 +477,13 @@ impl<'a, 'm> Account<'a, 'm> {
         // there adds to the head that they may lack.
         let units = &problem.data.operating.units;
         let p = topology.unit_plants[g];
-        let plant_flow: f64 = topology.plant_units[p]
+        let plant_flow: f64 = topology.plants[p]
+            .units
             .iter()
             .map(|&g| units[g][j].flow.max)
             .sum();
         let receiving = self.domains[t][target];
-        let behind = topology.outlet_levels(p, Bounds::new(0., plant_flow), receiving);
+        let behind = topology.plants[p].outlet_levels(Bounds::new(0., plant_flow), receiving);
         let lowest = behind.min;
         let rise = (receiving.max - lowest).max(0.);
         model.set_bounds(outlet, 0., flow.max * rise / s)?;
@@ -733,7 +734,7 @@ impl<'a, 'm> Account<'a, 'm> {
     /// Water that unit `g` delivers to a junction arrives with its head.
     fn deliver(&self, step: &mut Step<'m>, g: usize) {
         let topology = &self.problem.data.topology;
-        let target = topology.unit_nodes[g].1;
+        let target = topology.plant_of(g).ends[1];
         if self.is_junction(target) && topology.incidence[target].contains(&(g, 1.)) {
             let highest = step.head[target].range.max.max(0.);
             step.leaving[target] = step.leaving[target] - self.network.flow[g][step.t] * highest;

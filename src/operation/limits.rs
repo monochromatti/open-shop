@@ -18,7 +18,7 @@
 use super::series::Series;
 use crate::{
     Bounds, Error, History, HydroSystem, ScheduleCase,
-    model::{Node, Nodes, Topology},
+    model::{Node, Nodes, PreparedPlant, Topology},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
@@ -394,10 +394,10 @@ pub(crate) enum Machine {
 }
 
 impl Machine {
-    pub fn units<'a>(&'a self, plant_units: &'a [Vec<usize>]) -> &'a [usize] {
+    pub fn units<'a>(&'a self, plants: &'a [PreparedPlant]) -> &'a [usize] {
         match self {
             Self::Unit(g) => std::slice::from_ref(g),
-            Self::Plant(p) => &plant_units[*p],
+            Self::Plant(p) => &plants[*p].units,
         }
     }
 }
@@ -1066,7 +1066,7 @@ impl FlowOrPower {
     /// data alone.
     pub fn possible(&self, system: &HydroSystem, topology: &Topology) -> Bounds {
         let most = |machine: &Machine, value: fn(&crate::Unit) -> f64| {
-            let units = machine.units(&topology.plant_units).iter();
+            let units = machine.units(&topology.plants).iter();
             Bounds::new(0., units.map(|&g| value(&system.units[g])).sum())
         };
         let total = |ranges: &mut dyn Iterator<Item = Bounds>| {

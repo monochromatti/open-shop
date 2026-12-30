@@ -314,7 +314,7 @@ impl<'m> Network<'_, 'm> {
         let nt = mesh.dt.len();
         variable!(model, on_head[g in 0..s.units.len(),t in 0..nt]);
         for (g, unit) in s.units.iter().enumerate() {
-            let (source, target) = problem.data.topology.unit_nodes[g];
+            let [source, target] = problem.data.topology.plant_of(g).ends;
             let plant_id = problem.data.topology.unit_plants[g];
             let pscale = unit.power.max.max(1.);
             for (t, &j) in mesh.interval.iter().enumerate() {
@@ -341,20 +341,22 @@ impl<'m> Network<'_, 'm> {
                 // flow, and a line `E_high` for the greatest flow. Generation
                 // gains the most head from the lower one, pumping the least.
                 let topology = &problem.data.topology;
-                let limit: f64 = topology.plant_units[plant_id]
+                let limit: f64 = topology.plants[plant_id]
+                    .units
                     .iter()
                     .map(|&g| problem.data.operating.units[g][j].flow.max)
                     .sum();
-                let least = topology.outlet_levels(plant_id, Bounds::new(0., 0.), b);
+                let least = topology.plants[plant_id].outlet_levels(Bounds::new(0., 0.), b);
                 let low_outlet = if least.min >= least.max {
                     self.zero + least.min
                 } else {
                     head[target][t]
                 };
-                let [base, slope] = topology.outlets[plant_id]
+                let [base, slope] = topology.plants[plant_id]
+                    .outlet
                     .as_ref()
                     .map_or([b.min, 1.], |outlet| outlet.line_above_outlet(limit, b));
-                let high_outlet = if topology.outlets[plant_id].is_none() {
+                let high_outlet = if topology.plants[plant_id].outlet.is_none() {
                     head[target][t]
                 } else {
                     self.zero + base + (head[target][t] - b.min) * slope

@@ -368,7 +368,7 @@ impl crate::PreparedProblem<'_> {
     }
 
     pub(crate) fn unit_head_bounds(&self, g: usize, interval: usize) -> Bounds {
-        let (a, b) = self.data.topology.unit_nodes[g];
+        let [a, b] = self.data.topology.plant_of(g).ends;
         self.unit_head_from_nodes(
             g,
             interval,
@@ -400,7 +400,8 @@ impl crate::PreparedProblem<'_> {
         let s = &self.case().system;
         let unit = &s.units[g];
         let p = self.data.topology.unit_plants[g];
-        let mut max_flow: f64 = self.data.topology.plant_units[p]
+        let mut max_flow: f64 = self.data.topology.plants[p]
+            .units
             .iter()
             .map(|&j| self.data.operating.units[j][interval].flow.max)
             .sum();
@@ -410,7 +411,7 @@ impl crate::PreparedProblem<'_> {
             max_flow = max_flow.min(self.data.operating.plants[p][interval].flow.max);
         }
         let topology = &self.data.topology;
-        let outlet = topology.outlet_levels(p, Bounds::new(0., max_flow), outlet);
+        let outlet = topology.plants[p].outlet_levels(Bounds::new(0., max_flow), outlet);
         net_head_bounds(
             unit,
             source,

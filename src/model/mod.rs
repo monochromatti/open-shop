@@ -9,7 +9,7 @@ use crate::{Error, History};
 use serde::{Deserialize, Serialize};
 
 mod topology;
-pub(crate) use topology::{Fall, Link, Node, Nodes, PreparedTunnel, Topology};
+pub(crate) use topology::{Fall, Link, Node, Nodes, PreparedPlant, PreparedTunnel, Topology};
 
 /// Finite lower and upper bounds, in the quantity's documented units.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

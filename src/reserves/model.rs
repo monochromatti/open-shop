@@ -153,7 +153,8 @@ pub(crate) fn constrain_power<'a>(
     zero: Expr<'a>,
 ) {
     let case = problem.case();
-    for (p, members) in problem.data.topology.plant_units.iter().enumerate() {
+    for (p, plant) in problem.data.topology.plants.iter().enumerate() {
+        let members = &plant.units;
         let Some(hours) = problem.data.reserves.response_hours[p] else {
             continue;
         };
@@ -257,7 +258,7 @@ pub(crate) fn constrain_hydraulics<'a>(
         .collect();
     let units: Vec<_> = plants
         .iter()
-        .flat_map(|&(p, _)| problem.data.topology.plant_units[p].iter().copied())
+        .flat_map(|&(p, _)| problem.data.topology.plants[p].units.iter().copied())
         .collect();
     let mut flow_count = 0;
     let flow_index: Vec<_> = units
@@ -269,7 +270,7 @@ pub(crate) fn constrain_hydraulics<'a>(
         })
         .collect();
     let loses_head = |p: usize| {
-        let outlet = problem.data.topology.outlets[p].as_ref();
+        let outlet = problem.data.topology.plants[p].outlet.as_ref();
         outlet.is_some_and(|o| o.loses_head())
     };
     let mut head_count = 0;
@@ -293,8 +294,9 @@ pub(crate) fn constrain_hydraulics<'a>(
     let mut offset = 0;
     for &(p, hours) in &plants {
         let mesh = layout.plant(p);
-        let members = &problem.data.topology.plant_units[p];
-        let (source, target) = problem.data.topology.unit_nodes[members[0]];
+        let plant = &problem.data.topology.plants[p];
+        let members = &plant.units;
+        let [source, target] = plant.ends;
         for (t, &j) in mesh.interval.iter().enumerate() {
             let limits = &problem.data.operating.plants[p][j];
             let running = members.iter().any(|&g| controls[g][j]);
@@ -351,7 +353,7 @@ pub(crate) fn constrain_hydraulics<'a>(
                             .set_initial(h, unit.head.min + (unit.head.max - unit.head.min) / 2.)?;
                         laws.push(Equation::machine_head(
                             unit,
-                            problem.data.topology.outlets[p].as_ref(),
+                            plant.outlet.as_ref(),
                             linear_form(model, h.into())?,
                             levels.clone(),
                             plant_flow.clone(),

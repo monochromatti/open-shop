@@ -80,7 +80,8 @@ pub(crate) fn head_ranges(
             }
         }
     }
-    for (u, &(a, b)) in s.units.iter().zip(&topology.unit_nodes) {
+    for (g, u) in s.units.iter().enumerate() {
+        let [a, b] = topology.plant_of(g).ends;
         let drop = match u.mode {
             UnitMode::Generate => u.head.min.min(0.),
             UnitMode::Pump => -u.head.max,

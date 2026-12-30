@@ -11,7 +11,7 @@
 //!   range   max x − min x on [a, b], at the step edges
 //! ```
 
-use crate::model::Node;
+use crate::model::{Node, PreparedPlant};
 use crate::operation::history::previous_sum;
 use crate::operation::limit_equations::object_histories;
 use crate::operation::limits::{
@@ -106,7 +106,7 @@ impl Sum {
 /// The course of a quantity on the schedule.
 fn course(
     case: &ScheduleCase,
-    plant_units: &[Vec<usize>],
+    plants: &[PreparedPlant],
     s: &Schedule,
     limit: &Limit,
     measured: &Measured,
@@ -183,7 +183,7 @@ fn course(
                 &(0..intervals).map(open).collect::<Vec<_>>(),
             ))
         }
-        Measured::Running(machine) => one(running(machine.units(plant_units))?),
+        Measured::Running(machine) => one(running(machine.units(plants))?),
         Measured::Flowing(r) => {
             let flow = flow(Part::River(*r));
             let on: Vec<f64> = flow.values.iter().map(|&q| f64::from(q > 0.)).collect();
@@ -197,7 +197,7 @@ fn course(
 /// window within the horizon. A boundary has a level too.
 pub(crate) fn observe(
     case: &ScheduleCase,
-    plant_units: &[Vec<usize>],
+    plants: &[PreparedPlant],
     schedule: &Schedule,
     limit: &Limit,
 ) -> Result<LimitOutcome, Error> {
@@ -211,7 +211,7 @@ pub(crate) fn observe(
     });
     let found = found.map_err(invalid)?;
     validate_values(case, limit).map_err(invalid)?;
-    let x = course(case, plant_units, schedule, limit, &found)?;
+    let x = course(case, plants, schedule, limit, &found)?;
     let (grid, window, rate) = (&case.grid, limit.observed(), limit.measure == Measure::Rate);
     let (start, end) = (grid[0], grid[grid.len() - 1]);
     let pairs =
@@ -258,7 +258,7 @@ pub(crate) fn observe(
             // The mean and middle of the interval before the start, if known.
             let own = !limit.history.is_empty();
             let past = own.then(|| vec![&limit.history]);
-            let past = past.or_else(|| object_histories(case, plant_units, measured_rate?));
+            let past = past.or_else(|| object_histories(case, plants, measured_rate?));
             let previous = match (past, window) {
                 (Some(past), Window::Intervals) => {
                     previous_sum(past.into_iter(), case.previous_hours())?

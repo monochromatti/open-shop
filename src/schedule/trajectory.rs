@@ -72,9 +72,10 @@ impl MachineTrajectories {
             plant_flow: vec![vec![]; s.plants.len()],
             plant_power: vec![vec![]; s.plants.len()],
         };
-        for (p, members) in topology.plant_units.iter().enumerate() {
+        for (p, plant) in topology.plants.iter().enumerate() {
+            let members = &plant.units;
             let mesh = layout.plant(p);
-            let (source, target) = topology.unit_nodes[members[0]];
+            let [source, target] = plant.ends;
             let mut q = vec![0.; members.len()];
             for &time in &mesh.grid[..mesh.dt.len()] {
                 for (i, &g) in members.iter().enumerate() {
@@ -83,7 +84,7 @@ impl MachineTrajectories {
                 let total: f64 = q.iter().sum();
                 let receiving = head[target][layout.node(target).cell_at(time)];
                 let upstream = head[source][layout.node(source).cell_at(time)];
-                let downstream = topology.outlet_level(p, total, receiving);
+                let downstream = plant.outlet_level(total, receiving);
                 let mut plant_power = 0.;
                 for (i, &g) in members.iter().enumerate() {
                     let u = &s.units[g];
@@ -217,7 +218,7 @@ pub(crate) fn evaluate(
             storage: &values.storage,
             commitment: &values.controls.commitment,
         },
-        &topology.plant_units,
+        &topology.plants,
     );
     schedule.limits = outcomes;
     let objective = objective_components(
@@ -275,7 +276,7 @@ impl PreparedProblem<'_> {
         // Recompute the limits from the physical arrays on this problem's steps.
         // A schedule on other steps, for example a finer replay, supplies the
         // values that it reports.
-        let plant_units = &self.data.topology.plant_units;
+        let plants = &self.data.topology.plants;
         let commitment = &values.controls.commitment;
         let cost = if schedule.time == self.time {
             let values = LimitValues {
@@ -284,10 +285,10 @@ impl PreparedProblem<'_> {
                 storage: &values.storage,
                 commitment,
             };
-            limit_cost(&self.limits.assess(case, &values, plant_units).0)
+            limit_cost(&self.limits.assess(case, &values, plants).0)
         } else {
             self.limits
-                .reported_cost(&schedule.limits, commitment, plant_units)?
+                .reported_cost(&schedule.limits, commitment, plants)?
         };
         let mut result = objective_components(
             case,

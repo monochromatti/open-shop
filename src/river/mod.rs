@@ -374,7 +374,7 @@ impl Routing {
             if topology.river_sources[i].is_none()
                 && upstream[i].is_empty()
                 && operating.river_inflow[i].iter().all(|q| *q == 0.)
-                && !topology.unit_outfalls.contains(&Some(i))
+                && !topology.plants.iter().any(|p| p.river == Some(i))
                 && !topology.tunnels.iter().any(|t| t.river() == Some(i))
             {
                 return Err(Error::Input(format!(

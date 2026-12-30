@@ -957,7 +957,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             let plant = topology.unit_plants[g];
             let mesh = layout.plant(plant);
             let machine = Arc::new(u.clone());
-            let (source, target) = topology.unit_nodes[g];
+            let [source, target] = topology.plant_of(g).ends;
             let unit_scale = self.scale.unit[g];
             let mut energy = Vec::new();
             let mut initial_power = 0.;
@@ -1000,7 +1000,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     };
                     let upstream = node_guess(source, initial_head[source]);
                     let receiving = node_guess(target, initial_head[target]);
-                    let total_flow = topology.plant_units[plant]
+                    let total_flow = topology.plants[plant]
+                        .units
                         .iter()
                         .map(|&i| {
                             self.start
@@ -1009,7 +1010,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                                 })
                         })
                         .sum();
-                    let downstream = topology.outlet_level(plant, total_flow, receiving);
+                    let downstream = topology.plants[plant].outlet_level(total_flow, receiving);
                     let q0 = self
                         .start
                         .map_or((u.flow.min + u.flow.max) / 2., q_guess)
@@ -1031,13 +1032,13 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     let q_form = VariableForm::variable(var_index(q), unit_scale);
                     let h_form = VariableForm::variable(var_index(head_var), 1.);
                     let mut plant_flow = VariableForm::default();
-                    for &i in &topology.plant_units[plant] {
+                    for &i in &topology.plants[plant].units {
                         let q = var_index(self.unit_flow_at(i, mesh.grid[t]));
                         plant_flow.coefficients.insert(q, self.scale.unit[i]);
                     }
                     self.laws.push(Equation::machine_head(
                         u,
-                        topology.outlets[plant].as_ref(),
+                        topology.plants[plant].outlet.as_ref(),
                         h_form.clone(),
                         [
                             nlp::linear_form(m, head_at(source, mesh.grid[t]))?,
@@ -1199,7 +1200,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let applies = match limit.when {
                     None => true,
                     Some(State::Running(machine)) => {
-                        let units = machine.units(&problem.data.topology.plant_units);
+                        let units = machine.units(&problem.data.topology.plants);
                         units.iter().any(|&g| on[g][j])
                     }
                     Some(State::Starting(g)) => operating.unit_states[g].transitions(&on[g], j).0,
@@ -1230,12 +1231,12 @@ impl<'a, 'm> Formulation<'a, 'm> {
         self.problem
             .data
             .topology
-            .plant_units
+            .plants
             .iter()
-            .map(|members| {
+            .map(|plant| {
                 (0..self.nc)
                     .map(|j| {
-                        let on = members.iter().any(|&g| commitment[g][j]);
+                        let on = plant.units.iter().any(|&g| commitment[g][j]);
                         self.zero + if on { 1. } else { 0. }
                     })
                     .collect()

@@ -375,7 +375,7 @@ impl PreparedProblem<'_> {
             let shared = if old.len() <= new.len() { old } else { new };
             let mesh = TimeDiscretization::new(shared, new)?;
             let before = TimeDiscretization::new(shared, old)?;
-            let (a, b) = self.data.topology.unit_nodes[g];
+            let [a, b] = self.data.topology.plant_of(g).ends;
             let components = [a, b].map(|n| self.layout.components.component(n));
             for (t, cells) in mesh.cells.iter().enumerate() {
                 let energy: f64 = cells

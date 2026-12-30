@@ -27,8 +27,7 @@ use super::{
 use crate::numerics::accuracy::{FLOW, HEAD, PHYSICAL};
 use crate::{
     Bounds, Error, History, RiverWave, ScheduleCase, TimeSide,
-    model::Topology,
-    model::time_layout::HydraulicLayout,
+    model::{PreparedPlant, Topology, time_layout::HydraulicLayout},
     numerics::{LinearForm, time_grid::TimeDiscretization},
     optimization::nlp::linear_expression,
     river::Routing,
@@ -149,9 +148,9 @@ impl Observation {
             .then(|| [-1., 1.][k] * side.cost)
     }
     /// Whether the condition of the limit holds.
-    fn applies(&self, commitment: &[Vec<bool>], plant_units: &[Vec<usize>]) -> bool {
+    fn applies(&self, commitment: &[Vec<bool>], plants: &[PreparedPlant]) -> bool {
         self.when.is_none_or(|(machine, t)| {
-            let mut units = machine.units(plant_units).iter();
+            let mut units = machine.units(plants).iter();
             units.any(|&g| commitment[g][t])
         })
     }
@@ -248,7 +247,7 @@ impl<'a> Integrals<'a> {
         *self.case.grid.last().unwrap()
     }
     fn units<'b>(&'b self, machine: &'b Machine) -> &'b [usize] {
-        machine.units(&self.topology.plant_units)
+        machine.units(&self.topology.plants)
     }
 
     /// Past courses whose sum is the past of the rate, if they are known.
@@ -256,7 +255,7 @@ impl<'a> Integrals<'a> {
         if !limit.history.is_empty() {
             return Some(vec![&limit.history]);
         }
-        object_histories(self.case, &self.topology.plant_units, rate)
+        object_histories(self.case, &self.topology.plants, rate)
     }
 
     /// Mean flow or power from `a` to `b`. The past is known, and the rest of
@@ -450,7 +449,7 @@ impl<'a> Integrals<'a> {
 /// them are known. Tunnels and arrivals have none.
 pub(crate) fn object_histories<'a>(
     case: &'a ScheduleCase,
-    plant_units: &[Vec<usize>],
+    plants: &[PreparedPlant],
     rate: &FlowOrPower,
 ) -> Option<Vec<&'a History>> {
     let s = &case.system;
@@ -462,7 +461,7 @@ pub(crate) fn object_histories<'a>(
             for part in through {
                 match part {
                     Part::Machine(machine) => {
-                        let units = machine.units(plant_units).iter();
+                        let units = machine.units(plants).iter();
                         known.extend(units.map(|&g| &s.units[g].history.flow));
                     }
                     Part::River(r) => known.push(&s.rivers[*r].history),
@@ -472,7 +471,7 @@ pub(crate) fn object_histories<'a>(
         }
         FlowOrPower::Flow { .. } => return None,
         FlowOrPower::Power(machines) => {
-            let units = machines.iter().flat_map(|m| m.units(plant_units));
+            let units = machines.iter().flat_map(|m| m.units(plants));
             known.extend(units.map(|&g| &s.units[g].history.power));
         }
     }
@@ -1010,7 +1009,7 @@ impl LimitEquations {
         &self,
         case: &ScheduleCase,
         values: &LimitValues<'_>,
-        plant_units: &[Vec<usize>],
+        plants: &[PreparedPlant],
     ) -> (Vec<LimitOutcome>, f64) {
         let levels: Vec<Vec<f64>> = case
             .system
@@ -1027,7 +1026,7 @@ impl LimitEquations {
                 o.sum.value(flow, values.power, values.storage, &levels)
             })
             .collect();
-        let (outcomes, excess) = self.outcomes(&measured, values.commitment, plant_units);
+        let (outcomes, excess) = self.outcomes(&measured, values.commitment, plants);
         let rows = self
             .rows
             .iter()
@@ -1053,7 +1052,7 @@ impl LimitEquations {
         &self,
         measured: &[f64],
         commitment: &[Vec<bool>],
-        plant_units: &[Vec<usize>],
+        plants: &[PreparedPlant],
     ) -> (Vec<LimitOutcome>, f64) {
         let mut outcomes: Vec<LimitOutcome> = self
             .names
@@ -1065,7 +1064,7 @@ impl LimitEquations {
             .collect();
         let mut excess = 0_f64;
         for (o, &value) in self.observations.iter().zip(measured) {
-            let distances = o.distances(value, o.applies(commitment, plant_units));
+            let distances = o.distances(value, o.applies(commitment, plants));
             let outcome = &mut outcomes[o.limit];
             for (side, distance) in o.sides.iter().zip(distances) {
                 let Some(side) = side else { continue };
@@ -1092,7 +1091,7 @@ impl LimitEquations {
         &self,
         reported: &[LimitOutcome],
         commitment: &[Vec<bool>],
-        plant_units: &[Vec<usize>],
+        plants: &[PreparedPlant],
     ) -> Result<f64, Error> {
         let mut next = vec![0; self.names.len()];
         let mut cost = 0.;
@@ -1114,7 +1113,7 @@ impl LimitEquations {
                         self.names[o.limit]
                     ))
                 })?;
-            let on = o.applies(commitment, plant_units);
+            let on = o.applies(commitment, plants);
             let distances = o.distances(value, on);
             cost += (o.sides.iter().zip(distances))
                 .map(|(side, distance)| side.map_or(0., |s| s.cost * distance))

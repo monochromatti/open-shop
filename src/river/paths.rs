@@ -73,8 +73,8 @@ pub(super) fn build(
                     let k = columns.withdrawal(i, mesh.cell_at(w[0]));
                     q.coefficients.insert(k, 1.);
                 }
-                for (g, &outfall) in topology.unit_outfalls.iter().enumerate() {
-                    if outfall == Some(i) {
+                for g in 0..system.units.len() {
+                    if topology.plant_of(g).river == Some(i) {
                         let mesh = layout.unit_flow(g);
                         let cell = if system.units[g].pump_characteristic.is_some() {
                             mesh.cell_at(w[0])

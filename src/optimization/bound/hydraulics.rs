@@ -389,25 +389,27 @@ impl<'m> Network<'_, 'm> {
             .iter()
             .enumerate()
             .filter(|(_, hours)| hours.is_some())
-            .map(|(p, _)| problem.data.topology.plant_units[p].len())
+            .map(|(p, _)| problem.data.topology.plants[p].units.len())
             .sum::<usize>();
         let points = s.units.len() + 2 * reserve_units;
         variable!(model, activated_head[i in 0..2 * reserve_units,t in 0..nt]);
         variable!(model, 0. <= efficiency[i in 0..points,t in 0..nt] <= 1.);
         variable!(model, activation[i in 0..2 * reserve_units,t in 0..nt] >= 0.);
         // Levels within the outlet passages, for the plan and both reserves.
-        let outlets = problem.data.topology.outlets.iter().flatten();
+        let outlets = problem
+            .data
+            .topology
+            .plants
+            .iter()
+            .filter_map(|p| p.outlet.as_ref());
         let inner: usize = outlets.map(|p| p.outlet_stages().count()).sum();
         variable!(model, outlet_level[i in 0..3 * inner,t in 0..nt]);
         let mut next_level = 0;
         let mut point = 0;
         let mut active_point = s.units.len();
-        for plant_id in 0..s.plants.len() {
-            let members = &problem.data.topology.plant_units[plant_id];
-            if members.is_empty() {
-                continue;
-            }
-            let (source, target) = problem.data.topology.unit_nodes[members[0]];
+        for (plant_id, plant) in problem.data.topology.plants.iter().enumerate() {
+            let members = &plant.units;
+            let [source, target] = plant.ends;
             let nominal = members.iter().map(|&g| &self.flow[g]).collect::<Vec<_>>();
             for direction in [None, Some(Direction::Up), Some(Direction::Down)] {
                 let market = direction.and_then(|direction| {
@@ -449,7 +451,7 @@ impl<'m> Network<'_, 'm> {
                         .iter()
                         .map(|&g| problem.data.operating.units[g][j].flow.max)
                         .sum();
-                    let outlet = match &problem.data.topology.outlets[plant_id] {
+                    let outlet = match &plant.outlet {
                         None => head[target][t],
                         Some(passage) => {
                             let receiving = (head[target][t], pressure.range[t][target]);
