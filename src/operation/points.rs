@@ -2,6 +2,7 @@
 //! operating interval. Instantaneous pressure equations do not advance storage.
 
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
+use crate::reserves::Directed;
 use crate::{
     Bounds, Error, PreparedProblem, Schedule,
     numerics::LinearForm,
@@ -49,7 +50,7 @@ pub(crate) struct OperatingRanges {
     /// Power of each plant, MW.
     pub plant_power: Vec<Vec<Bounds>>,
     /// Power that activated reserve lacks, by unit, MW upward and downward.
-    pub reserve_shortfall: Vec<Vec<[f64; 2]>>,
+    pub reserve_shortfall: Vec<Vec<Directed<f64>>>,
 }
 
 fn membership_from_owners(

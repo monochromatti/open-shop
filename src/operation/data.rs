@@ -6,8 +6,8 @@ use super::{
     history::{InitialState, UnitHistory},
     history::{Previous, previous_sum},
     limits::{
-        ChangeLimit, FREE, Measure, Measured, Narrowing, Part, Place, ResolvedLimit, State,
-        intersect, possible, resolve,
+        ChangeLimit, FREE, Machine, Measure, Measured, Narrowing, Place, ResolvedLimit, State,
+        Stored, Stream, intersect, level_range, resolve,
     },
 };
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
     hydraulics::passage::LossLaw,
     model::{Topology, junctions::head_ranges},
     operation::points::OperatingRanges,
+    reserves::{Directed, Direction},
 };
 use std::{borrow::Cow, sync::Arc};
 
@@ -34,12 +35,12 @@ pub(crate) struct OutputInterval {
     /// Power in MW that activation must reach beyond the reserve of a unit,
     /// upward and downward. Zero, but for a solve on coarser steps than its
     /// check.
-    pub reserve_margin: [f64; 2],
+    pub reserve_margin: Directed<f64>,
 }
 /// The machines that a unit or plant consists of, and what the limits and the
 /// history say of their total output.
 pub(crate) struct Output<'a> {
-    pub part: Part,
+    pub machine: Machine,
     pub members: Cow<'a, [usize]>,
     pub intervals: &'a [OutputInterval],
     pub previous: &'a PreviousOutput,
@@ -249,7 +250,7 @@ impl RiverStates {
         grid: &[f64],
     ) -> Result<Option<Self>, Error> {
         let invalid = |message: &str| Error::Input(format!("{}: {message}", river.name));
-        let state = |m: &Measured| matches!(m, Measured::Running(p) if *p == Part::River(index));
+        let state = |m: &Measured| matches!(m, Measured::Flowing(r) if *r == index);
         let running = Narrowing::new(limits, Measure::Value, state);
         let minimum = river.minimum_flow;
         if minimum == 0. {
@@ -432,12 +433,8 @@ impl OperatingData {
                 let (flow, admitted) = (&mut limits.flow, fine.unit_flow[g][t]);
                 flow.min = flow.min.max(admitted.min).min(flow.max);
                 flow.max = flow.max.min(admitted.max).max(flow.min);
-                for (margin, missing) in limits
-                    .reserve_margin
-                    .iter_mut()
-                    .zip(fine.reserve_shortfall[g][t])
-                {
-                    *margin += missing;
+                for direction in Direction::BOTH {
+                    limits.reserve_margin[direction] += fine.reserve_shortfall[g][t][direction];
                 }
                 moved |= before != (limits.power, limits.flow, limits.reserve_margin);
             }
@@ -465,14 +462,14 @@ struct OutputLimits<'a> {
 }
 
 impl<'a> OutputLimits<'a> {
-    fn new(limits: &'a [ResolvedLimit], part: Part, name: &'a str) -> Self {
-        let running = |m: &Measured| matches!(m, Measured::Running(p) if *p == part);
+    fn new(limits: &'a [ResolvedLimit], machine: Machine, name: &'a str) -> Self {
+        let running = |m: &Measured| matches!(m, Measured::Running(of) if *of == machine);
         Self {
             name,
-            flow: Narrowing::flow(limits, part, Measure::Value),
-            power: Narrowing::power(limits, part, Measure::Value),
-            flow_rate: Narrowing::flow(limits, part, Measure::Rate),
-            power_rate: Narrowing::power(limits, part, Measure::Rate),
+            flow: Narrowing::flow(limits, machine, Measure::Value),
+            power: Narrowing::power(limits, machine, Measure::Value),
+            flow_rate: Narrowing::flow(limits, machine, Measure::Rate),
+            power_rate: Narrowing::power(limits, machine, Measure::Rate),
             running: Narrowing::new(limits, Measure::Value, running),
         }
     }
@@ -532,7 +529,7 @@ impl<'a> OutputLimits<'a> {
             flow_change,
             power_change,
             stopping_power_min: self.power.range_before(grid[0]).min.max(least_power),
-            reserve_margin: [0.; 2],
+            reserve_margin: Directed::default(),
         })
     }
 
@@ -563,14 +560,14 @@ impl OperatingData {
     /// The output of every unit, then of every plant.
     pub fn outputs<'a>(&'a self, topology: &'a Topology) -> impl Iterator<Item = Output<'a>> {
         let units = (0..self.units.len()).map(|g| Output {
-            part: Part::Unit(g),
+            machine: Machine::Unit(g),
             members: Cow::Owned(vec![g]),
             intervals: &self.units[g],
             previous: &self.unit_previous[g],
             states: &self.unit_states[g],
         });
         units.chain((0..self.plants.len()).map(|p| Output {
-            part: Part::Plant(p),
+            machine: Machine::Plant(p),
             members: Cow::Borrowed(&topology.plant_units[p]),
             intervals: &self.plants[p],
             previous: &self.plant_previous[p],
@@ -591,8 +588,8 @@ impl OperatingData {
             .collect::<Result<_, _>>()?;
 
         // A unit is a group of one machine.
-        let output = |part, name, switching, members: &[usize], ranges| {
-            let own = OutputLimits::new(&limits, part, name);
+        let output = |machine, name, switching, members: &[usize], ranges| {
+            let own = OutputLimits::new(&limits, machine, name);
             let histories = members.iter().map(|&g| &system.units[g].history);
             let initial = UnitHistory::state(&histories.clone().collect::<Vec<_>>());
             let previous = PreviousOutput::new(histories, hours)?;
@@ -612,7 +609,7 @@ impl OperatingData {
             .enumerate()
             .map(|(g, u)| {
                 output(
-                    Part::Unit(g),
+                    Machine::Unit(g),
                     &u.name,
                     &u.switching,
                     &[g],
@@ -630,7 +627,7 @@ impl OperatingData {
                 };
                 let ranges = [total(|u| u.flow.max), total(|u| u.power.max)];
                 output(
-                    Part::Plant(p),
+                    Machine::Plant(p),
                     &plant.name,
                     &plant.switching,
                     members,
@@ -652,12 +649,12 @@ impl OperatingData {
             let volumes = Narrowing::new(
                 &limits,
                 Measure::Value,
-                |m| matches!(m, Measured::Storage(i) if *i == r),
+                |m| matches!(m, Measured::Stored(Stored::Volume(i)) if *i == r),
             );
             let levels = Narrowing::new(
                 &limits,
                 Measure::Value,
-                |m| matches!(m, Measured::Level(i) if *i == r),
+                |m| matches!(m, Measured::Stored(Stored::Level(i)) if *i == r),
             );
             let physical = reservoir.storage;
             // The level rises with the volume, so its range is one of volumes.
@@ -720,7 +717,7 @@ impl OperatingData {
         let head = (grid[..nt].iter())
             .map(|&time| {
                 head_ranges(case, topology, |node| {
-                    let level = |m: &Measured| matches!(m, Measured::Level(n) if *n == node);
+                    let level = |m: &Measured| matches!(m, Measured::NodeHead(n) if *n == node);
                     Narrowing::new(&limits, Measure::Value, level).range(time)
                 })
             })
@@ -731,24 +728,24 @@ impl OperatingData {
         let heads = limits
             .iter()
             .filter_map(|l| match l.measured {
-                Measured::Head(from, to) => Some(HeadLimit {
-                    from,
-                    to,
-                    when: l.when,
-                    bounds: grid[..nt].iter().map(|&t| l.bounds(t)).collect(),
-                    possible: possible(case, topology, l),
-                }),
+                Measured::Head(from, to) => {
+                    let [a, b] = [from, to].map(|n| level_range(case, topology.nodes, n));
+                    Some(HeadLimit {
+                        from,
+                        to,
+                        when: l.when,
+                        bounds: grid[..nt].iter().map(|&t| l.bounds(t)).collect(),
+                        possible: Bounds::new(a.min - b.max, a.max - b.min),
+                    })
+                }
                 _ => None,
             })
             .collect();
         // Range at every moment of the flow in one tunnel or into one river.
-        let flow_at_all_times = |part: Part, time: f64| {
+        let flow_at_all_times = |stream: Stream, time: f64| {
             limits
                 .iter()
-                .filter(|l| {
-                    l.place == Place::Moments
-                        && matches!(&l.measured, Measured::Flow { through, .. } if through[..] == [part])
-                })
+                .filter(|l| l.place == Place::Moments(stream))
                 .fold(FREE, |range, l| intersect(range, l.bounds(time)))
         };
 
@@ -767,7 +764,7 @@ impl OperatingData {
             };
             let mut intervals = Vec::new();
             for (&time, head) in grid.iter().zip(&head) {
-                let flow = flow_at_all_times(Part::Tunnel(e), time);
+                let flow = flow_at_all_times(Stream::Tunnel(e), time);
                 let mut admitted = gate.range(time);
                 if let Some(opening) = gate.prescribed(time)? {
                     admitted = intersect(admitted, Bounds::new(opening, opening));
@@ -849,7 +846,7 @@ impl OperatingData {
             let inflow = river.inflow.intervals(&river.name, grid, nonnegative)?;
             let mut capacity = Vec::new();
             for (t, &time) in grid[..nt].iter().enumerate() {
-                let limited = flow_at_all_times(Part::River(r), time);
+                let limited = flow_at_all_times(Stream::Entering(r), time);
                 let greatest = river.capacity.min(limited.max);
                 if inflow[t] > greatest || limited.min > greatest {
                     return Err(invalid(

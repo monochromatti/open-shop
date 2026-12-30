@@ -199,7 +199,7 @@ impl PreparedProblem<'_> {
             best: None,
         };
         match run.run(start, found) {
-            Err(error) if error.failed_replay() && run.best.is_some() => Ok(run.best.unwrap()),
+            Err(error) if error.failed_replay() => run.best.ok_or(error),
             outcome => outcome,
         }
     }
@@ -423,7 +423,7 @@ impl Improvement<'_, '_> {
                     let settled = self.accept(&result, goal);
                     found(&result);
                     if settled || self.out_of_time() {
-                        return Ok(self.best.take().unwrap());
+                        return Ok(self.best.take().unwrap_or(result));
                     }
                     result = self.improve(&result)?;
                     goal = Goal::Income;

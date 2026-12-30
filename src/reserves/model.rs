@@ -1,22 +1,22 @@
 //! Reserve allocation rows and the nonlinear station response equations.
 
-use super::{Output, ReserveCapacity, response_allowance};
+use super::{Directed, Direction, Output, ReserveCapacity, response_allowance};
 use crate::PreparedProblem;
 use crate::numerics::accuracy::EQUATION;
-use crate::{Error, operation::limits::Part};
+use crate::{Error, operation::limits::Machine};
 use oximo::{expr::VarId, prelude::*};
 
-pub(crate) type CapacityIds = [Vec<Vec<Vec<VarId>>>; 2];
+pub(crate) type CapacityIds = Directed<Vec<Vec<Vec<VarId>>>>;
 
 pub(crate) struct ReserveVariables<'a> {
     ids: CapacityIds,
-    /// Total reserve by direction, unit, operating interval.
-    total: [Vec<Vec<Expr<'a>>>; 2],
+    /// Total reserve by unit and operating interval.
+    total: Directed<Vec<Vec<Expr<'a>>>>,
     pub value: Expr<'a>,
 }
 
 impl<'a> ReserveVariables<'a> {
-    pub fn total(&self, direction: usize, unit: usize, interval: usize) -> Expr<'a> {
+    pub fn total(&self, direction: Direction, unit: usize, interval: usize) -> Expr<'a> {
         self.total[direction][unit][interval]
     }
 
@@ -30,9 +30,8 @@ impl<'a> ReserveVariables<'a> {
 }
 
 pub(crate) fn read_capacity(ids: &CapacityIds, value: impl Fn(VarId) -> f64) -> ReserveCapacity {
-    let read = |d: usize| {
-        ids[d]
-            .iter()
+    let read = |ids: &[Vec<Vec<VarId>>]| {
+        ids.iter()
             .map(|members| {
                 members
                     .iter()
@@ -53,8 +52,8 @@ pub(crate) fn read_capacity(ids: &CapacityIds, value: impl Fn(VarId) -> f64) -> 
             .collect()
     };
     ReserveCapacity {
-        up: read(0),
-        down: read(1),
+        up: read(&ids.up),
+        down: read(&ids.down),
     }
 }
 
@@ -70,13 +69,19 @@ pub(crate) fn allocate<'a>(
     let data = &problem.data.reserves;
     let nc = case.intervals();
     let nu = case.system.units.len();
-    let mut ids = [Vec::new(), Vec::new()];
-    let mut total = [vec![vec![zero; nc]; nu], vec![vec![zero; nc]; nu]];
+    let mut ids = CapacityIds::default();
+    let none = vec![vec![zero; nc]; nu];
+    let mut total = Directed {
+        up: none.clone(),
+        down: none,
+    };
     let mut value = zero;
     let members: usize = data.groups.iter().map(|g| g.units.len()).sum();
     variable!(model, capacity[d in 0..2,i in 0..members,j in 0..nc] >= 0.);
     variable!(model, shortfall[d in 0..2,k in 0..data.groups.len(),j in 0..nc] >= 0.);
-    for (d, ids) in ids.iter_mut().enumerate() {
+    for direction in Direction::BOTH {
+        let d = direction as usize;
+        let initial = initial.map(|capacity| capacity.directed()[direction]);
         let mut qualified = vec![vec![zero; nc]; nu];
         let mut offset = 0;
         for (k, group) in data.groups.iter().enumerate() {
@@ -88,8 +93,7 @@ pub(crate) fn allocate<'a>(
                 for j in 0..nc {
                     let r = capacity[[d, offset + i, j]];
                     if let Some(initial) = initial {
-                        let capacity = [&initial.up, &initial.down][d][k][i][j];
-                        model.set_initial(r, capacity)?;
+                        model.set_initial(r, initial[k][i][j])?;
                     }
                     let bound = case.system.units[g].power.max * f64::from(data.available[g][j]);
                     // Implied by the row below. Plans are completed only in a
@@ -97,24 +101,21 @@ pub(crate) fn allocate<'a>(
                     model.set_bounds(r, 0., bound)?;
                     constraint!(model, r <= on[g][j] * bound);
                     allocated[j] = allocated[j] + r;
-                    total[d][g][j] = total[d][g][j] + r;
+                    total[direction][g][j] = total[direction][g][j] + r;
                     qualified[g][j] = qualified[g][j] + r * spec.activation_hours;
                     row.push(r.var_id().unwrap());
                 }
                 group_ids.push(row);
             }
             offset += group.units.len();
-            ids.push(group_ids);
+            ids[direction].push(group_ids);
             for (j, &r) in allocated.iter().enumerate() {
-                let market = group.market[j][d];
+                let market = group.market[j][direction];
                 let slack = shortfall[[d, k, j]];
                 let max_shortfall = spec.shortfall_cost.map_or(0., |_| market.requirement);
                 model.set_bounds(slack, 0., max_shortfall)?;
                 if let Some(initial) = initial {
-                    let offered: f64 = [&initial.up, &initial.down][d][k]
-                        .iter()
-                        .map(|r| r[j])
-                        .sum();
+                    let offered: f64 = initial[k].iter().map(|r| r[j]).sum();
                     model.set_initial(
                         slack,
                         (market.requirement - offered).clamp(0., max_shortfall),
@@ -128,7 +129,7 @@ pub(crate) fn allocate<'a>(
             }
         }
         for (g, unit) in case.system.units.iter().enumerate() {
-            if let Some(energy) = [unit.reserve.up_energy, unit.reserve.down_energy][d] {
+            if let Some(energy) = unit.reserve.energy()[direction] {
                 for &used in &qualified[g] {
                     constraint!(model, used <= energy);
                 }
@@ -159,15 +160,15 @@ pub(crate) fn constrain_power<'a>(
         for (t, &j) in mesh.interval.iter().enumerate() {
             let time = mesh.grid[t] + mesh.dt[t] / 2.;
             let limits = &problem.data.operating.plants[p][j];
-            for d in 0..2 {
-                let sign = if d == 0 { 1. } else { -1. };
+            for direction in Direction::BOTH {
+                let sign = direction.sign();
                 let mut total = zero;
                 let mut change = zero;
                 for &g in members {
                     let unit = &case.system.units[g];
                     let limits = &problem.data.operating.units[g][j];
-                    let r = reserve.total[d][g][j];
-                    let margin = on[g][j] * limits.reserve_margin[d];
+                    let r = reserve.total[direction][g][j];
+                    let margin = on[g][j] * limits.reserve_margin[direction];
                     let activated = nominal[g][t] + (r + margin) * sign;
                     let conversion = crate::hydraulics::machine::power_per_discharge_bounds(
                         unit,
@@ -185,11 +186,11 @@ pub(crate) fn constrain_power<'a>(
                     constraint!(model, activated / scale <= on[g][j] * (maximum / scale));
                     if let Some(max) = response_allowance(
                         &problem.data.operating,
-                        Part::Unit(g),
+                        Machine::Unit(g),
                         Output::Power,
                         time,
                         hours,
-                        d,
+                        direction,
                     ) {
                         constraint!(model, r / scale <= max / scale);
                     }
@@ -208,11 +209,11 @@ pub(crate) fn constrain_power<'a>(
                 constraint!(model, total / scale <= limits.power.max / scale);
                 if let Some(max) = response_allowance(
                     &problem.data.operating,
-                    Part::Plant(p),
+                    Machine::Plant(p),
                     Output::Power,
                     time,
                     hours,
-                    d,
+                    direction,
                 ) {
                     constraint!(model, change / scale <= max / scale);
                 }
@@ -302,8 +303,8 @@ pub(crate) fn constrain_hydraulics<'a>(
                 linear_form(model, level(source))?,
                 linear_form(model, level(target))?,
             ];
-            for d in 0..2 {
-                let sign = if d == 0 { 1. } else { -1. };
+            for direction in Direction::BOTH {
+                let (d, sign) = (direction as usize, direction.sign());
                 let mut total = zero;
                 let mut change = zero;
                 // Activation changes the discharge of the plant, not the
@@ -330,7 +331,8 @@ pub(crate) fn constrain_hydraulics<'a>(
                         continue;
                     }
                     let flow: Expr<'_> = (q * scale).into();
-                    let activated = reserve.total[d][g][j] + limits.reserve_margin[d];
+                    let activated =
+                        reserve.total[direction][g][j] + limits.reserve_margin[direction];
                     let power = nominal_power[g][t] + activated * sign;
                     let delta = (flow - nominal_flow[g][t]) * sign;
                     model.set_bounds(q, limits.flow.min / scale, limits.flow.max / scale)?;
@@ -364,11 +366,11 @@ pub(crate) fn constrain_hydraulics<'a>(
                     }
                     if let Some(max) = response_allowance(
                         &problem.data.operating,
-                        Part::Unit(g),
+                        Machine::Unit(g),
                         Output::Flow,
                         time,
                         hours,
-                        d,
+                        direction,
                     ) {
                         constraint!(model, delta / scale <= max / scale);
                     }
@@ -396,11 +398,11 @@ pub(crate) fn constrain_hydraulics<'a>(
                 constraint!(model, total / scale <= limits.flow.max / scale);
                 if let Some(max) = response_allowance(
                     &problem.data.operating,
-                    Part::Plant(p),
+                    Machine::Plant(p),
                     Output::Flow,
                     time,
                     hours,
-                    d,
+                    direction,
                 ) {
                     constraint!(model, change / scale <= max / scale);
                 }

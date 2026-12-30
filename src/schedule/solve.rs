@@ -188,9 +188,10 @@ impl PreparedProblem<'_> {
         {
             best = Some(plan);
         }
-        if relaxation.as_ref().is_err_and(|e| !e.failed_attempt()) {
-            return Err(relaxation.err().unwrap());
-        }
+        let relaxation = match relaxation {
+            Err(error) if !error.failed_attempt() => return Err(error),
+            attempted => attempted,
+        };
         let schedule = if best.is_none()
             && let Some(controls) = self.prescribed_controls()
             && deadline.remaining() > 0.

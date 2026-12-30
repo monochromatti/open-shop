@@ -45,7 +45,7 @@ use super::{
 };
 use crate::operation::limit_equations::LimitVariables;
 use crate::operation::limit_equations::OperatingExpressions;
-use crate::operation::limits::{Part, State};
+use crate::operation::limits::State;
 use crate::operation::points::{HeldDispatch, OperatingPoints};
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve, UnitMode,
@@ -1202,12 +1202,10 @@ impl<'a, 'm> Formulation<'a, 'm> {
             for (j, &bounds) in limit.bounds.iter().enumerate() {
                 let applies = match limit.when {
                     None => true,
-                    Some(State::Running(Part::Unit(g))) => on[g][j],
-                    Some(State::Running(Part::Plant(p))) => {
-                        let members = &problem.data.topology.plant_units[p];
-                        members.iter().any(|&g| on[g][j])
+                    Some(State::Running(machine)) => {
+                        let units = machine.units(&problem.data.topology.plant_units);
+                        units.iter().any(|&g| on[g][j])
                     }
-                    Some(State::Running(_)) => unreachable!("only units and plants run"),
                     Some(State::Starting(g)) => operating.unit_states[g].transitions(&on[g], j).0,
                 };
                 if !applies || !(bounds.min.is_finite() || bounds.max.is_finite()) {

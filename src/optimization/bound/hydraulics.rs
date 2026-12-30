@@ -17,20 +17,21 @@
 
 use crate::hydraulics::passage::{LossLaw, OutletStage, PreparedPassage};
 use crate::hydraulics::physics::WATER_WEIGHT;
-use crate::numerics::accuracy::LINEAR;
+use crate::numerics::{LinearForm, accuracy::LINEAR};
+use crate::river::{TransferEquation, transport::ReleaseFraction};
 use crate::{
     Bounds, Efficiency, ElectricalEfficiency, Error, PreparedProblem, ReferenceLevel, StorageCurve,
     UnitMode,
     operation::{
         limit_equations::LimitVariables,
-        limits::{Part, State},
+        limits::{Machine, State},
     },
     optimization::bound::StorageDomains,
     optimization::bound::curves::{self as curves, positive},
     optimization::master::{Generation, Master},
     optimization::nlp::linear_expression,
     optimization::rows,
-    reserves::{Output, ReserveVariables, response_allowance},
+    reserves::{Direction, Output, ReserveVariables, response_allowance},
 };
 use oximo::prelude::*;
 
@@ -405,10 +406,10 @@ impl<'m> Network<'_, 'm> {
             }
             let (source, target) = problem.data.topology.unit_nodes[members[0]];
             let nominal = members.iter().map(|&g| &self.flow[g]).collect::<Vec<_>>();
-            for direction in [None, Some(0), Some(1)] {
-                let market = direction.and_then(|d| {
+            for direction in [None, Some(Direction::Up), Some(Direction::Down)] {
+                let market = direction.and_then(|direction| {
                     Some((
-                        d,
+                        direction,
                         self.reserve?,
                         problem.data.reserves.response_hours[plant_id]?,
                     ))
@@ -474,8 +475,8 @@ impl<'m> Network<'_, 'm> {
                         let q = flows[i][t];
                         let p = self.power[g][t];
                         let limits = &problem.data.operating.units[g][j];
-                        let p = if let Some((d, reserve, hours)) = market {
-                            let sign = if d == 0 { 1. } else { -1. };
+                        let p = if let Some((direction, reserve, hours)) = market {
+                            let sign = direction.sign();
                             model.set_bounds(q, 0., limits.flow.max)?;
                             constraint!(model, q / qscale >= on * (limits.flow.min / qscale));
                             constraint!(model, q / qscale <= on * (limits.flow.max / qscale));
@@ -483,16 +484,16 @@ impl<'m> Network<'_, 'm> {
                             constraint!(model, delta / qscale >= 0.);
                             if let Some(max) = response_allowance(
                                 &problem.data.operating,
-                                Part::Unit(g),
+                                Machine::Unit(g),
                                 Output::Flow,
                                 time,
                                 hours,
-                                d,
+                                direction,
                             ) {
                                 constraint!(model, delta / qscale <= max / qscale);
                             }
                             change = change + delta;
-                            p + reserve.total(d, g, j) * sign
+                            p + reserve.total(direction, g, j) * sign
                         } else {
                             p
                         };
@@ -603,7 +604,7 @@ impl<'m> Network<'_, 'm> {
                             equation(model, p / pscale - hydraulic * eta_var * electrical);
                         }
                     }
-                    if let Some((d, _, hours)) = market {
+                    if let Some((direction, _, hours)) = market {
                         let limits = &problem.data.operating.plants[plant_id][j];
                         let scale = cap.max(1.);
                         constraint!(
@@ -613,11 +614,11 @@ impl<'m> Network<'_, 'm> {
                         constraint!(model, total / scale <= limits.flow.max / scale);
                         if let Some(max) = response_allowance(
                             &problem.data.operating,
-                            Part::Plant(plant_id),
+                            Machine::Plant(plant_id),
                             Output::Flow,
                             time,
                             hours,
-                            d,
+                            direction,
                         ) {
                             constraint!(model, change / scale <= max / scale);
                         }
@@ -828,10 +829,9 @@ impl<'m> Network<'_, 'm> {
         for limit in &problem.data.operating.heads {
             for (j, bounds) in limit.bounds.iter().enumerate() {
                 let state = limit.when.map(|state| match state {
-                    State::Running(Part::Unit(g)) => self.unit_on[g][j],
-                    State::Running(Part::Plant(p)) => self.plant_on[p][j],
+                    State::Running(Machine::Unit(g)) => self.unit_on[g][j],
+                    State::Running(Machine::Plant(p)) => self.plant_on[p][j],
                     State::Starting(g) => self.starts[g][j],
-                    State::Running(_) => unreachable!("only units and plants run"),
                 });
                 let difference = if matches!(limit.when, Some(State::Starting(_))) {
                     level_at(limit.from, j) - level_at(limit.to, j)
@@ -918,48 +918,34 @@ impl<'m> Network<'_, 'm> {
             .chain(problem.case().system.tunnels.iter().map(|e| e.capacity))
             .chain(problem.case().system.rivers.iter().map(|r| r.capacity))
             .fold(1.0, f64::max);
-        let mut partitions = Vec::new();
-        let mut i = 0;
-        while i < transfers.len() {
-            match &transfers[i] {
-                crate::river::TransferEquation::Linear { flow } => {
+        // Consecutive fractions divide one release until a partition ends.
+        let mut partitions: Vec<(usize, &LinearForm, Vec<&ReleaseFraction>)> = Vec::new();
+        let mut open = false;
+        for (i, transfer) in transfers.iter().enumerate() {
+            match transfer {
+                TransferEquation::Linear { flow } => {
                     let upstream = linear_expression(flow, self.columns, self.zero);
                     constraint!(
                         model,
                         self.columns[column + i] / flow_scale == upstream / flow_scale
                     );
-                    i += 1;
                 }
-                crate::river::TransferEquation::Fraction { .. } => {
-                    let start = i;
-                    while i < transfers.len() {
-                        let done = matches!(
-                            &transfers[i],
-                            crate::river::TransferEquation::Fraction {
-                                partition_end: true,
-                                ..
-                            }
-                        );
-                        i += 1;
-                        if done {
-                            break;
-                        }
+                TransferEquation::Fraction {
+                    flow,
+                    fraction,
+                    partition_end,
+                } => {
+                    match partitions.last_mut() {
+                        Some((.., fractions)) if open => fractions.push(fraction),
+                        _ => partitions.push((i, flow, vec![fraction])),
                     }
-                    partitions.push((start, i));
+                    open = !partition_end;
                 }
             }
         }
         variable!(model, release[k in 0..partitions.len()]);
-        for (k, &(start, end)) in partitions.iter().enumerate() {
-            let crate::river::TransferEquation::Fraction {
-                flow,
-                fraction: first_law,
-                ..
-            } = &transfers[start]
-            else {
-                unreachable!()
-            };
-            let knots = &first_law.references;
+        for (k, (start, flow, fractions)) in partitions.iter().enumerate() {
+            let knots = &fractions[0].references;
             let domain = Bounds::new(knots[0], *knots.last().unwrap());
             let scale = domain.max.max(1.);
             // The parts of a release share one flow coordinate. Its
@@ -968,11 +954,7 @@ impl<'m> Network<'_, 'm> {
             model.set_bounds(q, domain.min / scale, domain.max / scale)?;
             let upstream = linear_expression(flow, self.columns, self.zero);
             constraint!(model, q == upstream / scale);
-            for (offset, transfer) in transfers[start..end].iter().enumerate() {
-                let crate::river::TransferEquation::Fraction { fraction: law, .. } = transfer
-                else {
-                    unreachable!()
-                };
+            for (offset, law) in fractions.iter().enumerate() {
                 let weights: Vec<_> = law.coefficients.iter().map(|&c| self.zero + c).collect();
                 let fraction = curves::linear((q * scale).into(), domain, knots, &weights);
                 equation(

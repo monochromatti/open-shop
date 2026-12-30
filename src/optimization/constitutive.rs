@@ -118,7 +118,15 @@ impl PhysicalFunction {
             Self::OutletLevel(p) => p.outlet_level(x[0], x[1]),
             Self::PassageSupply(p) => p.law(x[2]).supplied(x[0], x[1]),
             Self::PassageDemand(p) => p.law(x[2]).received(x[0], x[1]),
-            _ => unreachable!("this physical function uses analytic derivatives"),
+            Self::TunnelLoss
+            | Self::GateDrive(_)
+            | Self::MachineLoss
+            | Self::StorageMean(_)
+            | Self::Transfer(_)
+            | Self::Table(_)
+            | Self::Characteristic(_)
+            | Self::MinimumFlow(_)
+            | Self::MaximumFlow(_) => unreachable!("`data` holds analytic derivatives"),
         }
     }
     pub(crate) fn gradient(&self, x: [f64; 3]) -> [f64; 3] {

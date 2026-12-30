@@ -27,7 +27,7 @@ use crate::{
     numerics::accuracy::HEAD,
     operation::{
         data::{OperatingData, Output, output_range},
-        limits::{Part, State},
+        limits::State,
     },
 };
 
@@ -335,12 +335,11 @@ impl Checks<'_> {
                         let (start, _) = self.operating.unit_states[g].transitions(&on[g], j);
                         (start, &initial)
                     }
-                    Some(State::Running(Part::Unit(g))) => (on[g][j], &mean),
-                    Some(State::Running(Part::Plant(p))) => (
-                        self.topology.plant_units[p].iter().any(|&g| on[g][j]),
-                        &mean,
-                    ),
-                    _ => (true, &mean),
+                    Some(State::Running(machine)) => {
+                        let units = machine.units(&self.topology.plant_units);
+                        (units.iter().any(|&g| on[g][j]), &mean)
+                    }
+                    None => (true, &mean),
                 };
                 if !applies {
                     continue;

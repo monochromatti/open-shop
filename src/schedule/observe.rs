@@ -11,9 +11,12 @@
 //!   range   max x − min x on [a, b], at the step edges
 //! ```
 
+use crate::model::Node;
 use crate::operation::history::previous_sum;
 use crate::operation::limit_equations::object_histories;
-use crate::operation::limits::{Measured, Part, measured, validate_values};
+use crate::operation::limits::{
+    Machine, Measured, MeasuredRate, Part, Stored, measured, validate_values,
+};
 use crate::{Error, Limit, LimitOutcome, Measure, Quantity, Schedule, ScheduleCase, Window};
 
 /// Values held between edges, hours, or at the edges when there are as many.
@@ -118,16 +121,15 @@ fn course(
             &(0..intervals).map(any).collect::<Vec<_>>(),
         ))
     };
-    let (reservoirs, junctions) = (system.reservoirs.len(), system.junctions().len());
-    let level = |n: usize| match n {
-        _ if n < reservoirs => {
-            let curve = &system.reservoirs[n].level;
-            let levels: Vec<f64> = s.storage[n].iter().map(|&v| curve.trial_level(v)).collect();
+    let level = |n: usize| match system.nodes().node(n) {
+        Node::Reservoir(r) => {
+            let curve = &system.reservoirs[r].level;
+            let levels: Vec<f64> = s.storage[r].iter().map(|&v| curve.trial_level(v)).collect();
             Course::new(time.node(n), &levels)
         }
-        _ if n < reservoirs + junctions => Course::new(time.node(n), &s.head[n]),
-        _ => {
-            let head = &system.boundaries[n - reservoirs - junctions].head;
+        Node::Junction(_) => Course::new(time.node(n), &s.head[n]),
+        Node::Boundary(b) => {
+            let head = &system.boundaries[b].head;
             let held: Vec<f64> = grid
                 .windows(2)
                 .map(|w| head.at(w[0]).unwrap_or(f64::NAN))
@@ -135,37 +137,42 @@ fn course(
             Course::new(grid, &held)
         }
     };
-    let part = |part: Part, power: bool| match part {
-        Part::Unit(g) if power => Course::new(time.unit_power(g), &s.unit_power[g]),
-        Part::Unit(g) => Course::new(time.unit_flow(g), &s.unit_flow[g]),
-        Part::Plant(p) if power => Course::new(time.plant(p), &s.plant_power[p]),
-        Part::Plant(p) => Course::new(time.plant(p), &s.plant_flow[p]),
+    let flow = |part: Part| match part {
+        Part::Machine(Machine::Unit(g)) => Course::new(time.unit_flow(g), &s.unit_flow[g]),
+        Part::Machine(Machine::Plant(p)) => Course::new(time.plant(p), &s.plant_flow[p]),
         Part::Tunnel(e) => Course::new(time.tunnel(e), &s.tunnel_flow[e]),
         Part::River(r) => Course::new(time.river_arrival(r), &s.river_release[r]),
     };
+    let power = |machine: Machine| match machine {
+        Machine::Unit(g) => Course::new(time.unit_power(g), &s.unit_power[g]),
+        Machine::Plant(p) => Course::new(time.plant(p), &s.plant_power[p]),
+    };
     let one = |course| Ok(vec![(1., course)]);
     let terms: Result<Vec<(f64, Course)>, Error> = match measured {
-        Measured::Flow { through, arriving } => {
-            let mut terms: Vec<_> = through.iter().map(|&p| (1., part(p, false))).collect();
+        Measured::Rate(MeasuredRate::Flow {
+            through,
+            arriving,
+            inflow,
+        }) => {
+            let mut terms: Vec<_> = through.iter().map(|&p| (1., flow(p))).collect();
             for &r in arriving {
                 let edges = time.river_arrival(r);
                 let volumes = s.river_arrival_volume[r].iter().zip(edges.windows(2));
                 let rates: Vec<f64> = volumes.map(|(v, t)| v / (3600. * (t[1] - t[0]))).collect();
                 terms.push((1., Course::new(edges, &rates)));
             }
-            if let Quantity::Flow { inflow, .. } = &limit.quantity {
-                let mean = |w: &[f64]| Some(inflow.integral(w[0], w[1])? / (w[1] - w[0]));
-                let means: Option<Vec<f64>> = grid.windows(2).map(mean).collect();
-                let message = "the added inflow needs a value throughout the horizon";
-                let means =
-                    means.ok_or_else(|| Error::Input(format!("{}: {message}", limit.name)))?;
-                terms.push((1., Course::new(grid, &means)));
-            }
+            let mean = |w: &[f64]| Some(inflow.integral(w[0], w[1])? / (w[1] - w[0]));
+            let means: Option<Vec<f64>> = grid.windows(2).map(mean).collect();
+            let message = "the added inflow needs a value throughout the horizon";
+            let means = means.ok_or_else(|| Error::Input(format!("{}: {message}", limit.name)))?;
+            terms.push((1., Course::new(grid, &means)));
             Ok(terms)
         }
-        Measured::Power(parts) => Ok(parts.iter().map(|&p| (1., part(p, true))).collect()),
-        Measured::Storage(r) => one(Course::new(time.node(*r), &s.storage[*r])),
-        Measured::Level(n) => one(level(*n)),
+        Measured::Rate(MeasuredRate::Power(machines)) => {
+            Ok(machines.iter().map(|&m| (1., power(m))).collect())
+        }
+        Measured::Stored(Stored::Volume(r)) => one(Course::new(time.node(*r), &s.storage[*r])),
+        Measured::Stored(Stored::Level(n)) | Measured::NodeHead(n) => one(level(*n)),
         Measured::Head(from, to) => Ok(vec![(1., level(*from)), (-1., level(*to))]),
         Measured::Opening(e) => one(Course::new(grid, &s.controls()?.tunnel_opening[*e])),
         Measured::OpenGates(tunnels) => {
@@ -176,10 +183,9 @@ fn course(
                 &(0..intervals).map(open).collect::<Vec<_>>(),
             ))
         }
-        Measured::Running(Part::Unit(g)) => one(running(&[*g])?),
-        Measured::Running(Part::Plant(p)) => one(running(&plant_units[*p])?),
-        Measured::Running(river) => {
-            let flow = part(*river, false);
+        Measured::Running(machine) => one(running(machine.units(plant_units))?),
+        Measured::Flowing(r) => {
+            let flow = flow(Part::River(*r));
             let on: Vec<f64> = flow.values.iter().map(|&q| f64::from(q > 0.)).collect();
             one(Course::new(&flow.edges, &on))
         }
@@ -199,7 +205,7 @@ pub(crate) fn observe(
     let s = &case.system;
     let found = measured(case, &limit.quantity).or_else(|message| match &limit.quantity {
         Quantity::Level(name) => (s.boundaries.iter().position(|b| b.name == *name))
-            .map(|i| Measured::Level(s.nodes().boundary(i)))
+            .map(|i| Measured::NodeHead(s.nodes().boundary(i)))
             .ok_or(message),
         _ => Err(message),
     });
@@ -225,7 +231,11 @@ pub(crate) fn observe(
         return Err(invalid("a course is read by its value".into()));
     }
     // A held state changes from one window to the next, as a mean does.
-    let means = matches!(found, Measured::Flow { .. } | Measured::Power(_));
+    let measured_rate = match &found {
+        Measured::Rate(rate) => Some(rate),
+        _ => None,
+    };
+    let means = measured_rate.is_some();
     let held = means || (!x.pointwise() && limit.measure != Measure::Value);
     let values = match limit.measure {
         Measure::Value if *window == Window::Always => {
@@ -248,7 +258,7 @@ pub(crate) fn observe(
             // The mean and middle of the interval before the start, if known.
             let own = !limit.history.is_empty();
             let past = own.then(|| vec![&limit.history]);
-            let past = past.or_else(|| object_histories(case, plant_units, &found));
+            let past = past.or_else(|| object_histories(case, plant_units, measured_rate?));
             let previous = match (past, window) {
                 (Some(past), Window::Intervals) => {
                     previous_sum(past.into_iter(), case.previous_hours())?
@@ -257,8 +267,8 @@ pub(crate) fn observe(
             };
             // Without a value of the added flow before the start, the first change is unknown.
             let mut before = previous.and_then(|p| {
-                let inflow = match &limit.quantity {
-                    Quantity::Flow { inflow, .. } if !own => inflow.before(start)?,
+                let inflow = match measured_rate {
+                    Some(MeasuredRate::Flow { inflow, .. }) if !own => inflow.before(start)?,
                     _ => 0.,
                 };
                 Some((p.mean + inflow, start - p.hours / 2.))

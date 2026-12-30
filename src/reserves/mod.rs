@@ -2,11 +2,12 @@
 
 use crate::operation::{
     data::OperatingData,
-    limits::{Measure, Narrowing, Part},
+    limits::{Machine, Measure, Narrowing},
 };
 use crate::{Error, ScheduleCase, Series, UnitMode, model::Topology};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ops::{Index, IndexMut};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +98,68 @@ pub struct ReserveSchedule {
     pub shortfall_cost: f64,
 }
 
+/// Direction in which activation of a reserve changes the power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Up,
+    Down,
+}
+
+impl Direction {
+    pub const BOTH: [Self; 2] = [Self::Up, Self::Down];
+
+    pub fn sign(self) -> f64 {
+        match self {
+            Self::Up => 1.,
+            Self::Down => -1.,
+        }
+    }
+}
+
+/// One value for each direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Directed<T> {
+    pub up: T,
+    pub down: T,
+}
+
+impl<T> Index<Direction> for Directed<T> {
+    type Output = T;
+    fn index(&self, direction: Direction) -> &T {
+        match direction {
+            Direction::Up => &self.up,
+            Direction::Down => &self.down,
+        }
+    }
+}
+
+impl<T> IndexMut<Direction> for Directed<T> {
+    fn index_mut(&mut self, direction: Direction) -> &mut T {
+        match direction {
+            Direction::Up => &mut self.up,
+            Direction::Down => &mut self.down,
+        }
+    }
+}
+
+impl ReserveCapacity {
+    fn directed(&self) -> Directed<&[Vec<Vec<f64>>]> {
+        Directed {
+            up: &self.up,
+            down: &self.down,
+        }
+    }
+}
+
+impl ReserveQualification {
+    fn energy(&self) -> Directed<Option<f64>> {
+        Directed {
+            up: self.up_energy,
+            down: self.down_energy,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Market {
     pub requirement: f64,
@@ -106,7 +169,7 @@ pub(crate) struct Market {
 
 pub(crate) struct PreparedGroup {
     pub units: Vec<usize>,
-    pub market: Vec<[Market; 2]>,
+    pub market: Vec<Directed<Market>>,
 }
 
 pub(crate) struct ReserveData {
@@ -230,9 +293,12 @@ impl ReserveData {
                 &group.down_price,
                 group.down_max.as_ref(),
             )?;
-            let market: Vec<_> = up.zip(down).map(|(up, down)| [up, down]).collect();
+            let market: Vec<_> = up
+                .zip(down)
+                .map(|(up, down)| Directed { up, down })
+                .collect();
             if market.iter().zip(case.grid.windows(2)).any(|(pair, w)| {
-                pair.iter().any(|m| {
+                [pair.up, pair.down].iter().any(|m| {
                     let dt = w[1] - w[0];
                     !m.maximum.is_finite()
                         || !(m.price * m.maximum * dt).is_finite()
@@ -275,18 +341,21 @@ pub(crate) enum Output {
 /// upward or downward.
 pub(crate) fn response_allowance(
     operating: &OperatingData,
-    part: Part,
+    machine: Machine,
     output: Output,
     time: f64,
     hours: f64,
-    direction: usize,
+    direction: Direction,
 ) -> Option<f64> {
     let rates = match output {
-        Output::Flow => Narrowing::flow(&operating.limits, part, Measure::Rate),
-        Output::Power => Narrowing::power(&operating.limits, part, Measure::Rate),
+        Output::Flow => Narrowing::flow(&operating.limits, machine, Measure::Rate),
+        Output::Power => Narrowing::power(&operating.limits, machine, Measure::Rate),
     };
     let change = rates.change(time, time + hours);
-    [change.up, change.down][direction]
+    match direction {
+        Direction::Up => change.up,
+        Direction::Down => change.down,
+    }
 }
 
 mod model;
