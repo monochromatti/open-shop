@@ -41,7 +41,7 @@ impl PreparedProblem<'_> {
 
     /// Dispatch a discrete plan directly without reconstructing supplied
     /// controls, used when reconstruction has already failed.
-    pub(super) fn dispatch_plan(
+    pub(crate) fn dispatch_plan(
         &self,
         plan: DiscreteControls,
         options: &SolveOptions,

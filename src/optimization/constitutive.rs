@@ -51,6 +51,7 @@ pub(crate) struct StorageHeadEquation {
 }
 
 /// Local functions `f(z₀, z₁, z₂)` of up to three affine inputs.
+#[derive(Debug)]
 pub(crate) enum PhysicalFunction {
     /// Signed tunnel loss `q |q|` of flow `q`.
     TunnelLoss,
@@ -148,7 +149,7 @@ impl PhysicalFunction {
     }
     /// The gradient at `x` with which the solver takes its steps. It differs from
     /// the exact one for passages, see `PreparedPassage::step_slopes`.
-    fn step_slopes(&self, x: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn step_slopes(&self, x: [f64; 3]) -> [f64; 3] {
         let gradient = self.gradient(x);
         match self {
             Self::FreeFall(p) => p.falling_step_slopes(gradient, x),

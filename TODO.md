@@ -29,8 +29,6 @@ keeps the smaller points that have no issue.
 - Add watercourses with pumps, travel times that depend on flow and other
   topologies to the randomized campaign in `scripts/fuzz.py`. Its default inputs
   are the two bundled cascades. It already replans after changed forecasts.
-- Compare solver inputs before and after a refactor
-  ([#145](https://github.com/monochromatti/straum/issues/145)).
 
 Keep experimental outputs outside the repository. Use realistic seven- and
 fourteen-day cases, including the Tokke–Vinje example, for performance studies.

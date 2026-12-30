@@ -11,14 +11,15 @@ use crate::{Bounds, Efficiency, Unit, UnitMode};
 use num_dual::DualNum;
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
 /// A limit of a machine that a span of heads can exceed between its ends.
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum HeadSpanLimit {
     UpperPower,
     LowerPower,
     Efficiency,
     Flow,
 }
+#[derive(Debug)]
 pub(crate) struct HeadEnvelope {
     pub unit: Arc<Unit>,
     pub power: Bounds,
