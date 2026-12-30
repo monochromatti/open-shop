@@ -585,7 +585,13 @@ fn assert_no_plan_exceeds_the_bound(case: &ScheduleCase, gaps: &[f64]) {
         );
         assert!(bound >= best - 1e-5 * best, "{bound} below {best}");
         let allowed = gap.max(5e-3) + 1e-6;
-        assert!(bound <= best * (1. + allowed), "{bound} far above {best}");
+        // The search stops at the gap to its own schedule, which can be slightly
+        // better than the plans above: each of them has its own tolerance.
+        let highest = value.max(best);
+        assert!(
+            bound <= highest * (1. + allowed),
+            "{bound} far above {highest}"
+        );
         assert!(value >= best - gap * best, "{value} against {best}");
     }
 }
@@ -607,6 +613,17 @@ fn no_commitment_exceeds_the_bound_of_lakes_joined_by_a_tunnel() {
 fn no_commitment_exceeds_the_bound_of_lakes_joined_over_a_sill() {
     let sill = Passage::new(vec![Element::loss(0.004), Element::Sill { level: 62. }]);
     assert_no_plan_exceeds_the_bound(&joined_lakes_case(sill), &[1e-2]);
+}
+
+/// The lower lake widens at 62.2 m, near the sill, so that its level rises
+/// quickly below and slowly above.
+#[test]
+fn no_commitment_exceeds_the_bound_where_a_lake_widens_near_a_sill() {
+    let sill = Passage::new(vec![Element::loss(0.004), Element::Sill { level: 62. }]);
+    let mut case = joined_lakes_case(sill);
+    let curve = TableCurve::new(vec![0., 2.5e4, 1e5], vec![60., 62.2, 64.5]).unwrap();
+    case.system.reservoirs[0].level = StorageCurve::Table(curve);
+    assert_no_plan_exceeds_the_bound(&case, &[1e-2]);
 }
 
 #[test]

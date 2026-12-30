@@ -346,8 +346,8 @@ impl LossStep {
                     let needed = |law: &PassageLaw<'_>, h, q: f64| {
                         law.needed(h, sign * q.max(f64::MIN_POSITIVE))
                     };
-                    let least = needed(&wide, cell.level.min, cell.flow.min);
-                    let largest = needed(&narrow, cell.level.max, cell.flow.max);
+                    let least = needed(&wide, cell.volume.min, cell.flow.min);
+                    let largest = needed(&narrow, cell.volume.max, cell.flow.max);
                     if least > ranges[from].max || largest < ranges[from].min {
                         return None;
                     }
@@ -355,7 +355,7 @@ impl LossStep {
                         Bounds::new(least.max(ranges[from].min), largest.min(ranges[from].max));
                     let mut most = f64::NEG_INFINITY;
                     for h in [supply.min, supply.max] {
-                        for k in [cell.level.min, cell.level.max] {
+                        for k in [cell.volume.min, cell.volume.max] {
                             for q in [cell.flow.min, cell.flow.max] {
                                 let mut p = [0., 0., sign * q];
                                 (p[from], p[to]) = (h, k);
@@ -375,7 +375,7 @@ impl LossStep {
                     .map(|(supplied, flow)| Cell {
                         ceiling: f64::INFINITY,
                         supplied,
-                        level: ranges[receiving(supplied)],
+                        volume: ranges[receiving(supplied)],
                         flow,
                     });
                 let span = |b: Bounds| b.max - b.min;
@@ -384,7 +384,7 @@ impl LossStep {
                 let accuracy = accuracy.max(PHYSICAL * attained.abs());
                 greatest(cells, floor, accuracy, ceiling, |cell| {
                     let levels = span(ranges[receiving(cell.supplied)]).max(PHYSICAL);
-                    span(cell.level) / levels > span(cell.flow) / most
+                    span(cell.volume) / levels > span(cell.flow) / most
                 })
             }
         }
@@ -424,6 +424,7 @@ fn maximand(slopes: Slopes, [a, b, q]: [f64; 3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::optimization::bound::stage::Stage;
     use crate::{Element, Passage, Section};
     use oximo::expr::LinearTerms;
 
@@ -431,6 +432,8 @@ mod tests {
     fn end(index: u32, range: Bounds) -> End {
         let form = LinearTerms::owned(vec![(VarId(index), 1.)], 0.);
         End {
+            volume: LinearTerms::owned(vec![], 0.),
+            stage: Stage::fixed(range),
             above: form.clone(),
             below: form,
             datum: 0.,

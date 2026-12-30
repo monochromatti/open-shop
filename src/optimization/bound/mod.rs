@@ -46,6 +46,7 @@ mod ranges;
 mod relaxation;
 mod search;
 mod spill;
+mod stage;
 mod surface;
 
 pub(crate) use master::Candidate;

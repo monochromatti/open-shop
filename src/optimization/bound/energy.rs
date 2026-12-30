@@ -36,6 +36,7 @@ use super::{
     losses::{Conduit, LossStep},
     passages::{End, PassageStep},
     relaxation::{storage_residual_bounds, tunnel_residual_bounds},
+    stage::Stage,
     surface::{PowerSurface, Reach},
 };
 use crate::hydraulics::physics::WATER_WEIGHT;
@@ -772,7 +773,20 @@ impl<'a, 'm> Account<'a, 'm> {
                 )));
             }
         }
+        let (volume, stage) = match self.network.storage_domain.get(n) {
+            Some(during) => {
+                let volume = self.network.mean_volume(self.problem, n, step.t);
+                let curve = &self.problem.case().system.reservoirs[n].level;
+                let volumes = self.network.mean_volume_range[n][step.t];
+                let spread = self.network.volume_spread[n][step.t];
+                let stage = Stage::lake(curve, volumes, during[step.t], spread, range);
+                (volume, stage)
+            }
+            None => (self.network.zero, Stage::fixed(range)),
+        };
         Ok(End {
+            volume: linear(volume)?,
+            stage,
             above: linear(step.head[n].above)?,
             below: linear(step.head[n].below)?,
             datum: self.datum[n],

@@ -48,6 +48,9 @@ pub(crate) struct Network<'a, 'm> {
     pub storage_domain: &'a [Vec<Bounds>],
     pub vertex_domain: &'a [Vec<Bounds>],
     pub mean_level: &'a [Vec<Bounds>],
+    pub mean_volume_range: &'a [Vec<Bounds>],
+    /// Greatest distance of a volume from its mean over a step, m³.
+    pub volume_spread: &'a [Vec<f64>],
     pub storage: &'a [Vec<Expr<'m>>],
     pub flow: &'a [Vec<Expr<'m>>],
     pub power: &'a [Vec<Expr<'m>>],
@@ -111,6 +114,8 @@ impl<'a, 'm> Network<'a, 'm> {
             storage_domain: &storage.cell,
             vertex_domain: &storage.vertex,
             mean_level: &storage.mean_level,
+            mean_volume_range: &storage.mean_volume,
+            volume_spread: &storage.spread,
             flow: &generation.flow,
             power: &generation.power,
             unit_on: &generation.operating.on,

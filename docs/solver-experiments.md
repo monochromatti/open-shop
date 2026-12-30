@@ -382,6 +382,60 @@ whose prices narrow the volumes. With the plan fixed, March 2024 then ended at
 1,753,806 to 1,805,668, and the volumes stayed wider. Less steep planes (4 instead of
 30 losses per range) recovered only part of this and gained less otherwise.
 
+### Flow between two lakes by their volumes
+
+**What was missing.** We replayed the flows of the final linear program with the real
+physics (`reconstruct`). In March 2024 with the plan kept, they earn 1,599,623, next
+to 1,599,339 in the schedule and 1,646,315 in the bound. They also empty Våmarvatn below
+its lowest level. The bound thus hardly finds better flows; it overstates what the same
+flows generate, by 46,700. Vinje has 26,400
+of this and Kjela 13,100. At Vinje the level of Våmarvatn is too high. In 99 of 168
+hours it lies above Totak in the bound, by up to 0.55 m, while 2 to 89 m³/s (median 48)
+still run into it. At those
+levels 32 hm³ less would arrive.
+
+**Why the planes allowed it.** They limited the flow by the two levels, and each level
+by straight lines in the volume. Våmarvatn widens sharply near the sill of the tunnel,
+and the curve lies up to 2.6 m above its chord between 0 and 7.3 hm³. A level difference
+of 0.1 m is worth 28 m³/s there.
+The planes now limit the flow by the two volumes directly, using the curve itself
+(`stage.rs`). They add no rows.
+
+Paired `objective_bound` runs with 45 s, before (with the loss planes above) and
+after. Both rounds in March agree within 3:
+
+| Tokke–Vinje, 7 days | Scope | Upper bound before → after | Gap before → after |
+| --- | --- | ---: | ---: |
+| 15 March 2024 | Plan | 1,646,315 → 1,644,297 | 2.937% → 2.811% |
+| 15 March 2024 | Case | 1,743,746 → 1,742,499 | 9.029% → 8.951% |
+| 15 April 2020 | Plan | 82,302 → 82,303 | 2.144% → 2.146% |
+| 15 April 2020 | Case | 97,728 → 97,727 | 21.289% → 21.288% |
+| 1 September 2024 | Plan | 5,788,957 → 5,788,957 | 0.247% → 0.247% |
+| 1 September 2024 | Case | 5,795,011 → 5,795,026 | 0.352% → 0.352% |
+
+The search takes its plans from this linear program, and these improved more than the
+bound. Income of cold solves with 30 s, two alternating rounds:
+
+| Tokke–Vinje, 7 days | Before | After |
+| --- | ---: | ---: |
+| 15 March 2024 | 1,599,569 and 1,599,480 | 1,603,757 and 1,603,617 |
+| 15 April 2020 | 80,574 twice | 83,956 twice |
+| 1 September 2024 | 5,774,763 twice | 5,774,733 twice |
+
+The first verified schedule came after 11 to 16 s in both versions.
+
+**A looser first version.** It limited the mean level only by the change of volume
+within a step. Where the reachable volumes differ by less than that, the chord over
+all of them is closer. Without the chord March 2024 reached 2.883% and April 2020 rose
+to 2.158% with the plan kept. Without a fixed plan March was better, at 8.894%, which
+we cannot explain; the prices of the rough solutions differ between the two.
+
+**What remains in March.** The same replay now finds 42,600 of overstated generation in
+a gap of 45,000: 22,400 at Vinje, three quarters of it from the level of Våmarvatn,
+and 13,000 at Kjela. Kjela's power is about 6% too high at 50 to 85% load, and hardly
+at full load. Its lake level explains only 1,500 of that. The cause is not known; a
+product of flow and head that is loose over a wide range of heads would look like this.
+
 ### Prices of inflow, removed
 
 A former version priced an extra cubic metre of inflow by reservoir and hour, from
@@ -442,6 +496,7 @@ Vinjevatn, Byrtevatn and Venemo.
 | Keep every processor busy with new plans near the latest linear program | Up to 11% less income in the April 2020 week and 5% or more in two days of March 2024. The processors also solve these programs, and more plans leave less time for each |
 | Remember the dispatched plans when the search starts again on finer steps | The best plan of a small watercourse in 11 instead of 10 of 14 runs, which is within the variation between runs |
 | Bound over time how far a tunnel can lift a lake above its supplier | The bound of the March 2024 week fell by 0.4%, those of four other cases by 0.07% at most. Most linear programs took up to twice as long |
+| Forbid any flow from Våmarvatn back to Totak (not a valid bound, only a test of what could be gained) | The bound of the March 2024 week moved from 2.94% to 2.99% with the plan kept, and from 9.03% to 9.01% without. The flows in the bound already run forward, but against the level difference |
 | Narrow the volumes again with the prices of the final linear program, as if the best income were known from the start | The bound of the March 2024 week fell by 0.4%, and by 0.03% more the next time |
 | Price stored energy, minimum flow or lake level more finely (toy models of one lake and unit, not Straum) | At most 0.02% of a gap that was already near zero. For a lake of 6 h at full flow all of its 0.45% came from fractional on/off decisions, and four chords instead of one closed nothing |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |

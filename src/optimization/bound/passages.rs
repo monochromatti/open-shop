@@ -9,40 +9,46 @@
 //!   Q rises with H_s, falls with H_r, and |Q| grows with the opening.
 //! ```
 //!
-//! Over a box of reachable levels we therefore seek planes
+//! A level curve can bend sharply within the reachable volumes, and a short
+//! passage turns a few centimetres into a large flow. Lines around the curve
+//! would lose that. We therefore state the planes in the mean volumes `V` over
+//! the step, and enclose the mean level `H⁻(V) ≤ H ≤ H⁺(V)` by `Stage`. Both
+//! enclosing curves rise with `V`. Over a box of reachable volumes we seek
 //!
 //! ```text
-//!   Q ≤ α H_s + β H_r + γ,    α ≥ 0 ≥ β,
+//!   Q ≤ α V_s + β V_r + γ,    α ≥ 0 ≥ β,
 //! ```
 //!
-//! with the widest opening where `Q > 0` and the narrowest where `Q < 0`. The
+//! for all `Q ≤ Q(H⁺(V_s), H⁻(V_r))`, with the widest opening where `Q > 0` and the narrowest where `Q < 0`. The
 //! same with the ends exchanged bounds `−Q`, and thus `Q` from below.
 //!
-//! **Constant.** For given slopes, `γ = max Q − α H_s − β H_r`. The level that a
-//! flow needs is explicit, `H_s = N(H_r, Q)`, and increases with both. On a cell
-//! `[h₀, h₁] × [q₀, q₁]` of receiving levels and flows,
+//! **Constant.** For given slopes, `γ = max Q − α V_s − β V_r`. The level that a
+//! flow needs is explicit, `H_s = N(H_r, Q)`, and increases with both. Let
+//! `S(H)` be the least volume with `H⁺(S) ≥ H`. On a cell `[v₀, v₁] × [q₀, q₁]`
+//! of receiving volumes and flows,
 //!
 //! ```text
-//!   Q − α H_s − β H_r ≤ q₁ − α N(h₀, q₀) − β h₁.
+//!   Q − α V_s − β V_r ≤ q₁ − α S(N(H⁻(v₀), q₀)) − β v₁.
 //! ```
 //!
 //! Halving the cell with the largest right side approaches the maximum from
 //! above, so `γ` is valid wherever this stops. Where `Q < 0`, the supplying
-//! level and `H_r = N′(H_s, |Q|)` take these roles.
+//! volume and `H_r = N′(H_s, |Q|)` take these roles.
 //!
 //! **Slopes.** The best plane at a point of the master is a linear program in
 //! `(α, β, γ)` over a sample of the law. Its accuracy affects only how close the
-//! plane is. A level that cannot change gets the slope zero: any slope would fit
+//! plane is. A volume that cannot change gets the slope zero: any slope would fit
 //! it, and a steep one would magnify rounding errors.
 //!
 //! **Choice.** A position with weight `w` carries no water at `w = 0`. With the
-//! least value `m = α min H_s + β max H_r + γ` of the plane over the box,
+//! least value `m = α min V_s + β max V_r + γ` of the plane over the box,
 //!
 //! ```text
-//!   Q ≤ α H_s + β H_r + γ − (1 − w) m.
+//!   Q ≤ α V_s + β V_r + γ − (1 − w) m.
 //! ```
 
 use super::cuts::Cut;
+use super::stage::Stage;
 use crate::Bounds;
 use crate::hydraulics::passage::{PassageLaw, PreparedPassage};
 use crate::numerics::accuracy::PHYSICAL;
@@ -58,14 +64,19 @@ const ACCURACY: f64 = 1e-4;
 const DROPS: [f64; 4] = [0.01, 0.04, 0.16, 0.5];
 /// Most cells that are halved for one constant.
 const CELLS: usize = 1500;
-/// Intervals of the sample in a level and in the flow.
+/// Intervals of the sample in a volume and in the flow.
 const SAMPLES: usize = 10;
-/// Greatest slope, in ranges of the flow per range of a level.
+/// Greatest slope, in ranges of the flow per range of a volume.
 const STEEPEST: f64 = 1e3;
 
-/// Head of one end of a passage, with linear estimates on both sides.
+/// Head of one end of a passage over one step.
 #[derive(Clone)]
 pub(super) struct End {
+    /// Mean volume of the lake there, m³, or zero.
+    pub volume: LinearTerms<'static>,
+    /// The mean level by this volume.
+    pub stage: Stage,
+    /// Linear estimates of the level.
     pub above: LinearTerms<'static>,
     pub below: LinearTerms<'static>,
     /// Elevation from which the estimates count.
@@ -82,6 +93,8 @@ impl End {
             constant: 0.,
         };
         Self {
+            volume: form.clone(),
+            stage: Stage::fixed(Bounds::new(level, level)),
             above: form.clone(),
             below: form,
             datum: level,
@@ -141,19 +154,21 @@ impl PassageStep {
             let side = Side::new(self, &wide, narrow.as_ref().unwrap_or(&wide), forward);
             let sign = if forward { 1. } else { -1. };
             let at = |b: Bounds, share: f64| b.min + share * (b.max - b.min);
-            let (supply, receive) = (side.ends.0.range, side.ends.1.range);
+            let (supply, receive) = side.volumes();
             let sample = side.sample();
             let across = [0., 0.5, 1.].map(|share| [at(supply, share), at(receive, 1. - share)]);
             let mut points = across.to_vec();
             if !self.falls {
-                let most = supply.max - receive.min;
+                let (from_stage, to_stage) = (&side.ends.0.stage, &side.ends.1.stage);
+                let most = side.ends.0.range.max - side.ends.1.range.min;
                 for from in [at(supply, 0.5), supply.max] {
-                    let near = DROPS.map(|d| (from - d * most).clamp(receive.min, receive.max));
+                    let near = DROPS.map(|d| from_stage.greatest(from) - d * most);
+                    let near = near.map(|level| to_stage.last(level).unwrap_or(receive.min));
                     points.extend(near.map(|to| [from, to]));
                 }
             }
-            for levels in points {
-                let plane = side.plane(&sample, levels, 1.);
+            for volumes in points {
+                let plane = side.plane(&sample, volumes, 1.);
                 rows.extend(plane.map(|p| self.row(&p, side.ends, sign, scale)));
             }
         }
@@ -174,17 +189,14 @@ impl PassageStep {
                 let sign = if forward { 1. } else { -1. };
                 let flow = sign * x(self.flow) * scale;
                 let (supplying, receiving) = side.ends;
-                let levels = [
-                    value(&supplying.above, &x) + supplying.datum,
-                    value(&receiving.below, &x) + receiving.datum,
-                ];
+                let volumes = [value(&supplying.volume, &x), value(&receiving.volume, &x)];
                 if side.attains(
                     (flow - tolerance) / share,
-                    side.chosen_levels(levels, share),
+                    side.chosen_volumes(volumes, share),
                 ) {
                     return None;
                 }
-                let plane = side.plane(&side.sample(), levels, share)?;
+                let plane = side.plane(&side.sample(), volumes, share)?;
                 let row = self.row(&plane, side.ends, sign, scale);
                 (row.excess(&x) * scale > tolerance).then_some(row)
             })
@@ -200,17 +212,17 @@ impl PassageStep {
     ) -> Cut {
         let mut terms = vec![(self.flow, sign)];
         let mut upper = plane.constant;
-        for (slope, form, datum) in [
-            (plane.supply, &supplying.above, supplying.datum),
-            (plane.receive, &receiving.below, receiving.datum),
+        for (slope, form) in [
+            (plane.supply, &supplying.volume),
+            (plane.receive, &receiving.volume),
         ] {
             let coefficients = form.coeffs.iter();
             terms.extend(coefficients.map(|&(v, a)| (v, -slope * a / scale)));
-            upper += slope * (form.constant + datum);
+            upper += slope * form.constant;
         }
         if let Some(chosen) = self.chosen {
-            let least = plane.supply * supplying.range.min
-                + plane.receive * receiving.range.max
+            let least = plane.supply * supplying.stage.volumes().min
+                + plane.receive * receiving.stage.volumes().max
                 + plane.constant;
             terms.push((chosen, -least / scale));
             upper -= least;
@@ -219,7 +231,7 @@ impl PassageStep {
     }
 }
 
-/// `Q ≤ supply H_s + receive H_r + constant`.
+/// `Q ≤ supply V_s + receive V_r + constant`.
 #[derive(Debug)]
 struct Plane {
     supply: f64,
@@ -245,7 +257,8 @@ pub(super) struct Cell {
     pub ceiling: f64,
     /// Whether the flow leaves the supplying end.
     pub supplied: bool,
-    pub level: Bounds,
+    /// Mean volume, or level, of the end that is not derived.
+    pub volume: Bounds,
     /// Magnitude of the flow.
     pub flow: Bounds,
 }
@@ -275,7 +288,7 @@ pub(super) fn greatest(
     floor: f64,
     accuracy: f64,
     ceiling: impl Fn(&Cell) -> Option<f64>,
-    by_level: impl Fn(&Cell) -> bool,
+    by_volume: impl Fn(&Cell) -> bool,
 ) -> f64 {
     let mut attained = floor;
     let mut open = BinaryHeap::new();
@@ -283,7 +296,7 @@ pub(super) fn greatest(
         if let Some(most) = ceiling(&cell) {
             // The law itself at one corner of the cell.
             let corner = Cell {
-                level: Bounds::new(cell.level.min, cell.level.min),
+                volume: Bounds::new(cell.volume.min, cell.volume.min),
                 flow: Bounds::new(cell.flow.min, cell.flow.min),
                 ..cell
             };
@@ -313,9 +326,9 @@ pub(super) fn greatest(
             let middle = 0.5 * (b.min + b.max);
             [Bounds::new(b.min, middle), Bounds::new(middle, b.max)]
         };
-        if by_level(&cell) {
-            for level in halves(cell.level) {
-                best = add(Cell { level, ..cell }, &mut open);
+        if by_volume(&cell) {
+            for volume in halves(cell.volume) {
+                best = add(Cell { volume, ..cell }, &mut open);
             }
         } else {
             for flow in halves(cell.flow) {
@@ -348,21 +361,30 @@ impl<'a> Side<'a> {
         }
     }
 
-    /// The levels of the chosen part, with a share `w` of a choice, if the rest
+    /// Mean volumes at the supplying and the receiving end.
+    fn volumes(&self) -> (Bounds, Bounds) {
+        (self.ends.0.stage.volumes(), self.ends.1.stage.volumes())
+    }
+
+    /// The volumes of the chosen part, with a share `w` of a choice, if the rest
     /// lies at the corner of the box where the plane is least.
-    fn chosen_levels(&self, levels: [f64; 2], share: f64) -> [f64; 2] {
-        let (supply, receive) = (self.ends.0.range, self.ends.1.range);
-        let part = |level: f64, corner: f64, range: Bounds| {
-            ((level - (1. - share) * corner) / share).clamp(range.min, range.max)
+    fn chosen_volumes(&self, volumes: [f64; 2], share: f64) -> [f64; 2] {
+        let (supply, receive) = self.volumes();
+        let part = |volume: f64, corner: f64, range: Bounds| {
+            ((volume - (1. - share) * corner) / share).clamp(range.min, range.max)
         };
         [
-            part(levels[0], supply.min, supply),
-            part(levels[1], receive.max, receive),
+            part(volumes[0], supply.min, supply),
+            part(volumes[1], receive.max, receive),
         ]
     }
 
-    /// The greatest flow between two levels.
+    /// The greatest flow between two volumes.
     fn most(&self, from: f64, to: f64) -> f64 {
+        let (from, to) = (
+            self.ends.0.stage.greatest(from),
+            self.ends.1.stage.least(to),
+        );
         let flow = |law: &PassageLaw<'_>| {
             if self.forward {
                 law.discharge(from, to)
@@ -375,19 +397,20 @@ impl<'a> Side<'a> {
         most.min(self.flow.max)
     }
 
-    /// Whether means of flows at reachable levels attain `flow` at the mean
-    /// levels. No plane excludes such a flow. We try the ends of either range.
+    /// Whether means of flows at reachable volumes attain `flow` at the mean
+    /// volumes. No plane excludes such a flow. We try the ends of either range.
     fn attains(&self, flow: f64, [from, to]: [f64; 2]) -> bool {
-        let mean = |range: Bounds, level: f64, most: &dyn Fn(f64) -> f64| {
+        let (supply, receive) = self.volumes();
+        let mean = |range: Bounds, volume: f64, most: &dyn Fn(f64) -> f64| {
             let width = range.max - range.min;
             width > 0. && {
-                let share = (level - range.min) / width;
+                let share = (volume - range.min) / width;
                 flow <= (1. - share) * most(range.min) + share * most(range.max)
             }
         };
         flow <= self.most(from, to)
-            || mean(self.ends.0.range, from, &|from| self.most(from, to))
-            || mean(self.ends.1.range, to, &|to| self.most(from, to))
+            || mean(supply, from, &|from| self.most(from, to))
+            || mean(receive, to, &|to| self.most(from, to))
     }
 
     /// The level needed at one end for a flow of this magnitude from there to
@@ -406,27 +429,26 @@ impl<'a> Side<'a> {
         )
     }
 
-    /// Largest `Q − α H_s − β H_r` that a cell can hold, or none if the levels
+    /// Largest `Q − α V_s − β V_r` that a cell can hold, or none if the levels
     /// it needs are out of reach.
     fn ceiling(&self, cell: &Cell, slopes: [f64; 2]) -> Option<f64> {
-        let (supply, receive) = (self.ends.0.range, self.ends.1.range);
+        let (supply, receive) = (&self.ends.0.stage, &self.ends.1.stage);
         if cell.supplied {
-            let level = self.needed(true, cell.level.min, cell.flow.min);
-            (level <= supply.max).then(|| {
-                cell.flow.max - slopes[0] * level.max(supply.min) - slopes[1] * cell.level.max
-            })
+            let to = receive.least(cell.volume.min);
+            let volume = supply.first(self.needed(true, to, cell.flow.min))?;
+            Some(cell.flow.max - slopes[0] * volume - slopes[1] * cell.volume.max)
         } else {
-            let least = self.needed(false, cell.level.min, cell.flow.min);
-            (least <= receive.max).then(|| {
-                let most = self.needed(false, cell.level.max, cell.flow.max);
-                -cell.flow.min - slopes[0] * cell.level.min - slopes[1] * most.min(receive.max)
-            })
+            let from = supply.least(cell.volume.min);
+            receive.first(self.needed(false, from, cell.flow.min))?;
+            let from = supply.greatest(cell.volume.max);
+            let volume = receive.last(self.needed(false, from, cell.flow.max))?;
+            Some(-cell.flow.min - slopes[0] * cell.volume.min - slopes[1] * volume)
         }
     }
 
     /// Parts of the law with either direction of flow.
     fn cells(&self) -> impl Iterator<Item = Cell> {
-        let (supply, receive) = (self.ends.0.range, self.ends.1.range);
+        let (supply, receive) = self.volumes();
         let positive = Bounds::new(self.flow.min.max(0.), self.flow.max.max(0.));
         let negative = Bounds::new((-self.flow.max).max(0.), (-self.flow.min).max(0.));
         [(true, receive, positive), (false, supply, negative)]
@@ -434,10 +456,10 @@ impl<'a> Side<'a> {
             .filter(move |(supplied, _, flow)| {
                 flow.max > 0. || (*supplied && self.flow.min <= 0. && self.flow.max >= 0.)
             })
-            .map(|(supplied, level, flow)| Cell {
+            .map(|(supplied, volume, flow)| Cell {
                 ceiling: f64::INFINITY,
                 supplied,
-                level,
+                volume,
                 flow,
             })
     }
@@ -446,10 +468,10 @@ impl<'a> Side<'a> {
     /// or below the sill. There `Q = 0` whatever the levels.
     fn dry(&self) -> Option<[f64; 2]> {
         let sill = self.wide.sill().max(self.narrow.sill());
-        let (supply, receive) = (self.ends.0.range, self.ends.1.range);
+        let (supply, receive) = (&self.ends.0.stage, &self.ends.1.stage);
         let rests = self.flow.min <= 0. && self.flow.max >= 0.;
-        (rests && supply.min <= sill && receive.min <= sill)
-            .then(|| [supply.min, receive.max.min(sill)])
+        let from = supply.volumes().min;
+        (rests && supply.least(from) <= sill).then(|| receive.last(sill).map(|to| [from, to]))?
     }
 
     /// The valid constant for two slopes.
@@ -468,42 +490,44 @@ impl<'a> Side<'a> {
             // Divide the direction that contributes more to the ceiling.
             |cell| {
                 let slope = slopes[usize::from(cell.supplied)].abs();
-                slope * (cell.level.max - cell.level.min) > cell.flow.max - cell.flow.min
+                slope * (cell.volume.max - cell.volume.min) > cell.flow.max - cell.flow.min
             },
         )
     }
 
-    /// Points `(H_s, H_r, Q)` of the law.
+    /// Points `(V_s, V_r, Q)` of the law.
     fn sample(&self) -> Vec<[f64; 3]> {
-        let (supply, receive) = (self.ends.0.range, self.ends.1.range);
+        let (supply, receive) = (&self.ends.0.stage, &self.ends.1.stage);
         let at = |b: Bounds, i: usize| b.min + (b.max - b.min) * i as f64 / SAMPLES as f64;
         let mut points = Vec::new();
         for cell in self.cells() {
             for i in 0..=SAMPLES {
-                let level = at(cell.level, i);
+                let volume = at(cell.volume, i);
                 for k in 0..=SAMPLES {
                     let flow = at(cell.flow, k);
-                    let other = self.needed(cell.supplied, level, flow);
-                    if cell.supplied && other <= supply.max {
-                        points.push([other.max(supply.min), level, flow]);
-                    } else if !cell.supplied && other <= receive.max {
-                        points.push([level, other.max(receive.min), -flow]);
+                    if cell.supplied {
+                        let needed = self.needed(true, receive.least(volume), flow);
+                        points.extend(supply.first(needed).map(|from| [from, volume, flow]));
+                    } else {
+                        let needed = self.needed(false, supply.greatest(volume), flow);
+                        points.extend(receive.last(needed).map(|to| [volume, to, -flow]));
                     }
                 }
             }
         }
         points.extend(self.dry().map(|[s, r]| [s, r, 0.]));
         // The greatest flows lie on the edge of the highest supply.
+        let (supply, receive) = self.volumes();
         for i in 0..=SAMPLES {
-            let level = at(receive, i);
-            points.push([supply.max, level, self.most(supply.max, level)]);
+            let volume = at(receive, i);
+            points.push([supply.max, volume, self.most(supply.max, volume)]);
         }
         points
     }
 
-    /// The least plane at two levels and a share `w` of the choice.
-    fn plane(&self, points: &[[f64; 3]], levels: [f64; 2], share: f64) -> Option<Plane> {
-        let (supply, receive) = (self.ends.0.range, self.ends.1.range);
+    /// The least plane at two volumes and a share `w` of the choice.
+    fn plane(&self, points: &[[f64; 3]], volumes: [f64; 2], share: f64) -> Option<Plane> {
+        let (supply, receive) = self.volumes();
         let width = |b: Bounds| (b.max - b.min).max(PHYSICAL);
         let flows = points.iter().map(|p| p[2]);
         let least = flows.clone().fold(f64::INFINITY, f64::min);
@@ -515,7 +539,7 @@ impl<'a> Side<'a> {
                 STEEPEST
             }
         };
-        let share_of = |h: f64, b: Bounds| (h - b.min) / width(b);
+        let share_of = |v: f64, b: Bounds| (v - b.min) / width(b);
         let place = |p: &[f64; 3]| [share_of(p[0], supply), share_of(p[1], receive)];
         let column = |f: &dyn Fn(&[f64; 3]) -> f64| -> Vec<(usize, f64)> {
             points.iter().map(f).enumerate().collect()
@@ -525,10 +549,10 @@ impl<'a> Side<'a> {
             column(&|p| place(p)[1]),
             column(&|_| 1.),
         ];
-        // α H_s + β H_r + γ − (1 − w)(α min H_s + β max H_r + γ)
+        // α V_s + β V_r + γ − (1 − w)(α min V_s + β max V_r + γ)
         let cost = [
-            share_of(levels[0], supply),
-            share_of(levels[1], receive) - (1. - share),
+            share_of(volumes[0], supply),
+            share_of(volumes[1], receive) - (1. - share),
             share,
         ];
         let flows: Vec<f64> = points.iter().map(|p| (p[2] - least) / scale).collect();
@@ -559,11 +583,25 @@ impl<'a> Side<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Element, Passage, Section};
+    use crate::{Element, Passage, Section, StorageCurve, TableCurve};
 
-    fn end(range: Bounds) -> End {
+    /// A lake that widens at 101 m, or a known level.
+    fn end(range: Bounds, spread: f64) -> End {
         let zero = LinearTerms::owned(vec![], 0.);
+        let table = TableCurve::new(vec![0., 1e4, 6e4], vec![91., 101., 111.]).unwrap();
+        let curve = StorageCurve::Table(table);
+        let volumes = [range.min, range.max].map(|h| curve.volume_at(h, Bounds::new(0., 6e4)));
+        let stage = if range.min < range.max {
+            {
+                let v = Bounds::new(volumes[0], volumes[1]);
+                Stage::lake(&curve, v, v, spread, range)
+            }
+        } else {
+            Stage::fixed(range)
+        };
         End {
+            volume: zero.clone(),
+            stage,
             above: zero.clone(),
             below: zero,
             datum: 0.,
@@ -581,7 +619,7 @@ mod tests {
         ])));
         let openings = Bounds::new(0.2, 0.9);
         // Partly full, filling to full, dry to wet, and either direction.
-        for (source, target) in [
+        let ranges = [
             (Bounds::new(102., 104.), Bounds::new(98., 101.)),
             (Bounds::new(103., 109.), Bounds::new(101., 103.)),
             (Bounds::new(98., 102.), Bounds::new(97., 101.)),
@@ -589,35 +627,38 @@ mod tests {
             // One or both levels are known.
             (Bounds::new(104., 104.), Bounds::new(98., 101.)),
             (Bounds::new(104., 104.), Bounds::new(101., 101.)),
-        ] {
+        ];
+        for ((source, target), spread) in
+            (ranges.iter()).flat_map(|&ends| [0., 500.].map(|spread| (ends, spread)))
+        {
             let step = PassageStep {
                 t: 0,
                 flow: VarId(0),
                 chosen: None,
                 range: passage.flow_range(openings, source, target),
                 openings,
-                source: end(source),
-                target: end(target),
+                source: end(source, spread),
+                target: end(target, spread),
                 falls: false,
                 passage: Arc::clone(&passage),
             };
             let (wide, narrow) = (passage.law(openings.max), passage.law(openings.min));
             for forward in [true, false] {
                 let side = Side::new(&step, &wide, &narrow, forward);
-                let (supply, receive) = (side.ends.0.range, side.ends.1.range);
+                let (supply, receive) = side.volumes();
                 let at = |b: Bounds, f: f64| b.min + f * (b.max - b.min);
                 for middle in [0.2, 0.5, 0.9] {
-                    let levels = [at(supply, middle), at(receive, 1. - middle)];
-                    let plane = side.plane(&side.sample(), levels, 1.).unwrap();
+                    let volumes = [at(supply, middle), at(receive, 1. - middle)];
+                    let plane = side.plane(&side.sample(), volumes, 1.).unwrap();
                     // Rounding errors in a level must not matter.
                     assert!(plane.supply.abs().max(plane.receive.abs()) < 1e6);
                     let mut least = f64::INFINITY;
                     for i in 0..=40 {
                         for k in 0..=40 {
-                            let h = [at(supply, i as f64 / 40.), at(receive, k as f64 / 40.)];
-                            let above = plane.supply * h[0] + plane.receive * h[1] + plane.constant;
-                            let excess = above - side.most(h[0], h[1]);
-                            assert!(excess >= -1e-9, "{h:?} {excess}");
+                            let v = [at(supply, i as f64 / 40.), at(receive, k as f64 / 40.)];
+                            let above = plane.supply * v[0] + plane.receive * v[1] + plane.constant;
+                            let excess = above - side.most(v[0], v[1]);
+                            assert!(excess >= -1e-9, "{v:?} {excess}");
                             least = least.min(excess);
                         }
                     }

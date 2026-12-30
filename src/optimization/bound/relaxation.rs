@@ -607,6 +607,10 @@ pub(crate) struct StorageDomains {
     pub cell: Vec<Vec<Bounds>>,
     /// Mean level over each step, m: the level that flows depend on.
     pub mean_level: Vec<Vec<Bounds>>,
+    /// Mean volume over each step, m³, by the rule that averages the level.
+    pub mean_volume: Vec<Vec<Bounds>>,
+    /// Greatest distance of the volume from its mean during each step, m³.
+    pub spread: Vec<Vec<f64>>,
 }
 
 /// The tunnels at one lake over one step.
@@ -844,6 +848,7 @@ impl StorageDomains {
         }
         let mut cell = Vec::with_capacity(nr);
         let mut mean_level = Vec::with_capacity(nr);
+        let (mut mean_volume, mut spread) = (Vec::with_capacity(nr), Vec::with_capacity(nr));
         for (r, reservoir) in system.reservoirs.iter().enumerate() {
             let volume = &mut vertex[r];
             for t in (1..nt).rev() {
@@ -871,11 +876,41 @@ impl StorageDomains {
                 )
             };
             mean_level.push((0..nt).map(mean).collect());
+            // The volume is `V₀ + f (V₁ − V₀)` plus corrections for the water
+            // that travels in rivers. Its mean has the mean fraction and a
+            // correction between the extremes.
+            let around = |t: usize| {
+                let path = &routing.storage_shape[r][t];
+                let fraction: f64 = routing.head_rules[r][t]
+                    .terms(path)
+                    .map(|(left, right, weight)| weight * (path[left].0 + path[right].0) / 2.)
+                    .sum();
+                let corrections = path.iter().map(|(_, c)| c.bounds(flow));
+                let correction = corrections.fold(Bounds::new(0., 0.), |range, c| {
+                    Bounds::new(range.min.min(c.min), range.max.max(c.max))
+                });
+                let (before, after) = (volume[t], volume[t + 1]);
+                let mean = correction
+                    .add_scaled(1. - fraction, before)
+                    .add_scaled(fraction, after);
+                let by = change[r][t];
+                let rise = by.max.min(after.max - before.min);
+                let fall = (-by.min).min(before.max - after.min);
+                let farthest = path.iter().map(|(f, _)| (f - fraction).abs());
+                let spread = farthest.fold(0., f64::max) * rise.max(fall).max(0.)
+                    + (correction.max - correction.min);
+                (mean, spread)
+            };
+            let (mean, distance): (Vec<_>, Vec<_>) = (0..nt).map(around).unzip();
+            mean_volume.push(mean);
+            spread.push(distance);
         }
         Ok(Self {
             vertex,
             cell,
             mean_level,
+            mean_volume,
+            spread,
         })
     }
 }

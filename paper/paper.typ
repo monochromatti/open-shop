@@ -2852,33 +2852,48 @@ with the gate at its widest opening. This is the friction law of the energy
 balance with a constant $R$. For a full passage it is exact.
 
 Second, the flow $Q(H_s, H_r)$ from a supplying to a receiving level rises with
-$H_s$ and falls with $H_r$, and $abs(Q)$ grows with the opening. Over the
-reachable levels we therefore seek planes
+$H_s$ and falls with $H_r$, and $abs(Q)$ grows with the opening. The planes are
+stated in the mean volumes $V_s, V_r$ of the lakes over the step, not in their
+levels. A level curve can bend sharply within the reachable volumes, and a short
+passage turns a few centimetres between a line and the curve into a large flow.
 
-$ Q <= alpha H_s + beta H_r + gamma, quad alpha >= 0 >= beta, $
+Let the volume stay within $W$ of its mean $V$ during a step. If the level curve
+$H$ is concave there, the mean level $overline(H)$ of every such path satisfies
 
-for the widest opening where $Q > 0$ and the narrowest where $Q < 0$. Exchanging
+$ 1/2 (H(V - W) + H(V + W)) <= overline(H) <= H(V), $
+
+because $H$ lies below its tangent at $V$ and above its chord from $V-W$ to $V+W$.
+The chord of $H$ between the least and the greatest volume during the step, taken at
+$V$, is another lower limit. It is the closer one where these volumes differ by
+less than $2 W$. For a convex curve the inequalities are reversed, and for any other
+$H(V - W) <= overline(H) <= H(V + W)$. Let $H^-(V)$ and $H^+(V)$ be the closest of these
+limits. They rise with $V$ and, for a table, are linear between its points, those
+shifted by $plus.minus W$ and the crossings with the chord. Over the reachable volumes we seek planes
+
+$ Q <= alpha V_s + beta V_r + gamma, quad alpha >= 0 >= beta, $
+
+above $Q(H^+(V_s), H^-(V_r))$ for the widest opening where $Q > 0$ and the narrowest where $Q < 0$. Exchanging
 the ends bounds $-Q$ and thus gives the planes below $Q$. The slopes come from a
 linear program over a sample of the law that minimizes the plane at the solution
 to be cut. For the constant we use the level $N(H_r, Q)$ that a flow needs, which is
-explicit and increases with both arguments. On a cell
-$[h_0, h_1] times [q_0, q_1]$ of receiving levels and flows
+explicit and increases with both arguments, and the least volume $S(H)$ with
+$H^+(S) >= H$. On a cell $[v_0, v_1] times [q_0, q_1]$ of receiving volumes and flows
 
-$ Q - alpha H_s - beta H_r <= q_1 - alpha N(h_0, q_0) - beta h_1. $
+$ Q - alpha V_s - beta V_r <= q_1 - alpha S(N(H^-(v_0), q_0)) - beta v_1. $
 
 We halve the cell with the largest right side until it is within 0.01% of the
 flow range of a value that the law attains, and take that right side as $gamma$. It is
-valid wherever the division stops, so the slopes need not be exact. A level that
+valid wherever the division stops, so the slopes need not be exact. A volume that
 cannot change gets the slope zero: any slope would fit it, and a steep one would
 magnify rounding errors. Where
-$Q < 0$ the supplying level and the needed receiving level take these roles.
+$Q < 0$ the supplying volume and the needed receiving level take these roles.
 Where both levels can lie at or below the sill, the plane must also exceed
 $Q = 0$ there.
 
 With listed positions, let $m$ be the least value of the plane over the
-reachable levels. Then $q_k <= alpha H_s + beta H_r + gamma - (1 - w_k) m$ holds
-for the chosen position and for one without flow. The planes use linear bounds of the
-levels in the volumes and, at a pressure junction, the ends of its head range. A
+reachable volumes. Then $q_k <= alpha V_s + beta V_r + gamma - (1 - w_k) m$ holds
+for the chosen position and for one without flow. A pressure junction has no
+volume, and there the planes use the ends of its head range. A
 free fall has the constant target level $z_n$. Its planes follow when a solution
 violates them if the passage is dry in the middle of the reachable levels.
 
@@ -2892,7 +2907,7 @@ because $N_p <= N_p (H_(i+1))$ between two samples.
 The nonlinear network model states each element as it is, except that $Phi^"cd"$ of a
 partly full element lies between two tables.
 
-The planes are only as close as the range of levels, because the flow through a
+The planes are only as close as the range of volumes, because the flow through a
 partly full passage is convex in the supplying level. The law holds for the mean
 levels over a step. A mean level rises with the volumes before and after, so
 it lies between its values at both least and at both greatest volumes. This range is
