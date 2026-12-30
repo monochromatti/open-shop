@@ -13,7 +13,7 @@ use crate::{
 };
 use std::time::Instant;
 
-use super::refinement::TimeRefinement;
+use super::refinement::{Replay, TimeRefinement};
 
 /// What a dispatch of fixed on/off decisions is for.
 #[derive(Clone, Copy, PartialEq)]
@@ -55,7 +55,8 @@ impl PreparedProblem<'_> {
     /// Improve dispatch from physical controls. With a `plan`, its decisions
     /// stay fixed even if the controls need repair to reach them, and income is
     /// optimized only as far as the comparison with other plans needs.
-    /// `found` receives each verified schedule.
+    /// `found` receives each verified schedule. The result is the best of them,
+    /// or without one the last attempt.
     pub(super) fn refine_until(
         &self,
         controls: &crate::Controls,
@@ -103,7 +104,7 @@ impl PreparedProblem<'_> {
         };
         // If replay exposes a limit violation, let dispatch change the flows.
         // Repeatedly subdividing its time steps cannot repair an excursion.
-        let mut physical = if physical.validation.feasible {
+        let physical = if physical.validation.feasible {
             refined.as_ref().unwrap_or(self).integrate_controls(
                 physical,
                 controls,
@@ -118,8 +119,6 @@ impl PreparedProblem<'_> {
         let mut budget = options.clone();
         budget.time_limit -= started.elapsed().as_secs_f64();
         if budget.time_limit <= 0.01 {
-            physical.validation.feasible &=
-                physical.time_error.as_ref().is_some_and(|e| e.converged());
             return Ok(physical);
         }
         let refined = self.dispatch_until(
@@ -130,17 +129,14 @@ impl PreparedProblem<'_> {
             deadline,
             found,
         );
-        let accepted = physical.validation.feasible
-            && physical.time_error.as_ref().is_some_and(|e| e.converged());
         match refined {
             Ok(schedule)
-                if accepted
-                    && (!schedule.validation.feasible
-                        || schedule.objective < physical.objective) =>
+                if physical.is_verified()
+                    && (!schedule.is_verified() || schedule.objective < physical.objective) =>
             {
                 Ok(physical)
             }
-            Err(error) if error.failed_replay() && accepted => Ok(physical),
+            Err(error) if error.failed_replay() && physical.is_verified() => Ok(physical),
             result => result,
         }
     }
@@ -439,10 +435,6 @@ impl Improvement<'_, '_> {
                     self.deadline.check()?;
                     continue;
                 }
-                // A finite-grid solution is not an accepted time trajectory
-                // until the independently finer physics and numerical
-                // comparison pass.
-                result.validation.feasible = false;
                 let next = if self.deadline.check().is_err() || self.out_of_time() {
                     None
                 } else {
@@ -540,14 +532,20 @@ impl Improvement<'_, '_> {
             .physics()
             .replay_before(result, accuracy, self.deadline)
         {
-            Ok((fine, error, refinement)) => {
-                let converged = error.converged();
-                result.time_error = Some(error);
-                let feasible = [result.validation.feasible, fine.validation.feasible];
-                Ok(match (converged, feasible) {
-                    (true, [true, true]) => Check::Accepted,
-                    (true, [false, false]) => Check::Final,
-                    _ => Check::Refine(Box::new((fine, refinement))),
+            Ok((fine, time_error, refinement)) => {
+                let replay = result.replay.insert(Replay {
+                    validation: fine.validation.clone(),
+                    time_error,
+                });
+                let same_violation = replay.time_error.converged()
+                    && !replay.validation.feasible
+                    && !result.validation.feasible;
+                Ok(if result.is_verified() {
+                    Check::Accepted
+                } else if same_violation {
+                    Check::Final
+                } else {
+                    Check::Refine(Box::new((fine, refinement)))
                 })
             }
             Err(Error::HydraulicStep { component, .. }) => Ok(Check::Failed(Some(component))),
@@ -568,9 +566,9 @@ impl Improvement<'_, '_> {
         // error that finer steps showed. Plans cannot be told apart below that
         // error.
         let income = result.objective.abs().max(1.);
-        let accuracy = match (self.purpose, &result.time_error) {
+        let accuracy = match (self.purpose, &result.replay) {
             (Purpose::Optimum, _) => 0.,
-            (Purpose::Value, Some(error)) => error.objective_difference / income,
+            (Purpose::Value, Some(replay)) => replay.time_error.objective_difference / income,
             (Purpose::Value, _) => self.options.time_accuracy.relative_objective,
         };
         let gain = self

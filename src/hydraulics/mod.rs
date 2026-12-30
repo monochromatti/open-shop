@@ -965,11 +965,12 @@ fn hydraulic_step_in_domain(
     })
 }
 
-/// Physical states on their native time partitions. The flat discharges
-/// share the column axes of the conservative routing equations.
+/// Physical states on their native time partitions, from which the rest of a
+/// schedule follows. The flat discharges share the column axes of the
+/// conservative routing equations.
 pub(crate) struct HydraulicTrajectory {
     pub storage: Vec<Vec<f64>>,
-    pub head: Vec<Vec<f64>>,
+    pub junction_head: Vec<Vec<f64>>,
     pub columns: Vec<f64>,
     pub iterations: usize,
 }
@@ -1110,7 +1111,7 @@ impl PreparedProblem<'_> {
                 .enumerate()
                 .map(|(r, v)| vec![v.initial_storage; layout.node(r).grid.len()])
                 .collect(),
-            head: (0..nr + nj + s.boundaries.len())
+            junction_head: (nr..nr + nj)
                 .map(|n| vec![0.; layout.node(n).dt.len()])
                 .collect(),
             columns: vec![0.; routing.primary_columns],
@@ -1119,9 +1120,6 @@ impl PreparedProblem<'_> {
         for (g, row) in controls.unit_flow.iter().enumerate() {
             let rates = layout.unit_flow(g).hold_row(row)?;
             states.columns[routing.columns.units[g].clone()].copy_from_slice(&rates);
-        }
-        for (b, heads) in self.data.operating.boundaries.iter().enumerate() {
-            states.head[nr + nj + b] = layout.node(nr + nj + b).hold_row(heads)?;
         }
         let mut previous: Vec<_> = s.reservoirs.iter().map(|r| r.initial_storage).collect();
         for &group in &layout.components.order {
@@ -1161,10 +1159,9 @@ impl PreparedProblem<'_> {
                 for &r in &domain.reservoirs {
                     previous[r] = state.storage[r];
                     states.storage[r][t + 1] = state.storage[r];
-                    states.head[r][t] = state.head[r];
                 }
                 for &j in &domain.junctions {
-                    states.head[nr + j][t] = state.head[nr + j];
+                    states.junction_head[j][t] = state.head[nr + j];
                 }
                 for &g in &domain.pumps {
                     states.columns[routing.columns.units[g].start + t] = state.unit_flow[g];

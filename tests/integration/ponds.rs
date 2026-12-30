@@ -98,7 +98,7 @@ fn moving_storage_knot_constraints_limit_actual_peak_generation() {
     assert!(!physical.validation.feasible);
     controls.unit_flow[0][0] = 3.;
     let result = p.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.replay);
     let q = result.controls().unwrap().unit_flow[0][0];
     // At the moving crossing, t=400/Q seconds and Q*H=28Q+72.
     let optimum = (1.6 / (0.00981 * 0.9) - 72.) / 28.;
@@ -172,7 +172,7 @@ fn dispatch_reaches_the_same_income_from_flows_that_a_pond_cannot_hold() {
         };
         let options = SolveOptions::default();
         let result = problem.refine(&controls, &options).unwrap();
-        assert!(result.validation.feasible, "{:?}", result.validation);
+        assert!(result.is_verified(), "{:?}", result.replay);
         result.objective
     });
     for other in &income[1..] {
@@ -386,8 +386,9 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
                 .unwrap()
                 .reached(gap)
                 .schedule
+                .into_inner()
         };
-        assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+        assert!(schedule.is_verified(), "{:?}", schedule.replay);
         // Pumping in hour 0 both earns at the negative price and prevents
         // historical river arrivals from overflowing the 3,000 m³ forebay.
         assert!(schedule.commitment[1][0], "pump should run in hour 0");

@@ -386,7 +386,7 @@ fn cold_dispatch_restores_the_minimum_head_at_a_binding_discharge() {
         .unwrap()
         .reached(1e-5);
     assert!(result.schedule.validation.feasible);
-    assert!(result.schedule.time_error.as_ref().unwrap().converged());
+    assert!(result.schedule.is_verified());
     assert!(
         (result.schedule.objective - exact).abs() < 1e-3,
         "{} {exact} {:?}",
@@ -1043,7 +1043,7 @@ fn a_reserve_lasts_until_the_end_of_the_hour() {
         .unwrap()
         .reached(0.1)
         .schedule;
-    assert!(schedule.reserves.unwrap().shortfall_cost < 1e-6);
+    assert!(schedule.reserves.as_ref().unwrap().shortfall_cost < 1e-6);
 }
 
 fn hourly(hours: u8, price: impl Fn(f64) -> f64) -> (Vec<f64>, Series) {

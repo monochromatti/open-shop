@@ -87,7 +87,7 @@ fn unmet_case_gap_does_not_install_an_uncertified_plan() {
     let candidate = report.schedule.expect("a replayed candidate");
     assert!(report.bound.expect("a finite bound").relative_gap > 0.);
     assert!(candidate.validation.feasible);
-    assert!(candidate.time_error.unwrap().converged());
+    assert!(candidate.is_verified());
     assert!(problem.schedule().is_none());
 
     let accepted = problem

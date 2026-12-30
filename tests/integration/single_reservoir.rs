@@ -34,7 +34,7 @@ fn infeasible_start_is_reallocated_to_the_more_valuable_hour() {
             plan.objective
         );
         assert_eq!(plan.commitment, controls.commitment);
-        assert!(plan.validation.feasible);
+        assert!(plan.is_verified());
         replay_finer(&problem, &plan);
     }
 }
@@ -391,7 +391,7 @@ fn starting_controls_are_checked_against_the_current_case() {
     };
     let feasible = solve_from(&case).unwrap().schedule.unwrap();
     assert!(feasible.validation.feasible);
-    assert!(feasible.time_error.unwrap().converged());
+    assert!(feasible.is_verified());
     // With the unit required to run, no schedule can meet this minimum storage.
     prescribe(&mut case, "Unit", vec![true]);
     case.limits.push(

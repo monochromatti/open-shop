@@ -48,13 +48,18 @@ pub struct Schedule {
     /// How the nonlinear dispatch stopped; `None` for pure reconstruction.
     pub solver_status: Option<crate::SolverStatus>,
     pub iterations: usize,
+    /// Physical and operating errors on the time steps of this schedule.
     pub validation: Validation,
-    /// Independent finer-grid differences for an optimized schedule. None means
-    /// that time convergence has not been checked for these controls and states.
-    pub time_error: Option<crate::TimeIntegrationError>,
+    /// What finer steps showed. `None` if these controls were not replayed.
+    pub replay: Option<crate::Replay>,
 }
 
 impl Schedule {
+    /// Whether the schedule keeps every limit, on its own steps and on finer
+    /// ones, and the finer steps change it by no more than the accuracy.
+    pub fn is_verified(&self) -> bool {
+        self.validation.feasible && self.replay.as_ref().is_some_and(|r| r.passed())
+    }
     /// Production minus pumping consumption, MW, in control-interval order.
     pub fn net_power(&self, case: &ScheduleCase) -> Result<Vec<f64>, crate::Error> {
         self.time.validate_schedule(self)?;
@@ -88,8 +93,32 @@ impl Schedule {
     }
 }
 
+/// A schedule for which [`Schedule::is_verified`] holds. It can be read like
+/// any schedule, but not changed.
+#[derive(Clone, Debug, Serialize)]
+pub struct VerifiedSchedule(Schedule);
+
+impl VerifiedSchedule {
+    pub(crate) fn new(schedule: Schedule) -> Option<Self> {
+        schedule.is_verified().then_some(Self(schedule))
+    }
+
+    pub fn into_inner(self) -> Schedule {
+        self.0
+    }
+}
+
+impl std::ops::Deref for VerifiedSchedule {
+    type Target = Schedule;
+    fn deref(&self) -> &Schedule {
+        &self.0
+    }
+}
+
+/// Errors of a schedule on one choice of time steps.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Validation {
+    /// Whether the controls reproduce the schedule within every limit.
     pub feasible: bool,
     /// Maximum unadjusted water-balance error, m³/s.
     pub water_balance: f64,

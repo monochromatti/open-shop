@@ -5,42 +5,70 @@ use crate::numerics::accuracy::PHYSICAL;
 use crate::numerics::time_grid::map_rows;
 use crate::operation::limits::{Limit, Measure, Quantity, Window};
 use crate::{
-    Controls, Error, History, PreparedProblem, Schedule, ScheduleCase, SchedulingProblem,
-    TimeAccuracy,
+    Controls, Error, History, PreparedProblem, Schedule, ScheduleCase, ScheduleTime,
+    SchedulingProblem, TimeAccuracy, VerifiedSchedule,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-const STATE_VERSION: u32 = 4;
+const STATE_VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct State<C, P> {
+struct State<C> {
     version: u32,
     case: C,
-    start: Option<P>,
+    start: Option<SavedPlan>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Plan {
-    pub(crate) controls: Controls,
-    /// Time partitions of the controls. Absent for controls supplied by the
-    /// caller, which are reconstructed on the steps of the case.
-    pub(crate) time: Option<crate::ScheduleTime>,
-    verified_with: Option<TimeAccuracy>,
+/// What the next solve starts from.
+#[derive(Clone, Debug)]
+pub(crate) enum Plan {
+    /// Controls that current inputs may invalidate. Without `time`, they are
+    /// reconstructed on the steps of the case.
+    Controls {
+        controls: Controls,
+        time: Option<ScheduleTime>,
+    },
+    /// Controls that reproduce a verified schedule of the current inputs.
+    Verified {
+        controls: Controls,
+        schedule: Box<VerifiedSchedule>,
+        accuracy: TimeAccuracy,
+    },
+}
+
+/// A plan as it is stored. A schedule is verified again when it is loaded.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum SavedPlan {
+    Controls {
+        controls: Controls,
+        time: Option<ScheduleTime>,
+    },
+    Verified {
+        controls: Controls,
+        time: ScheduleTime,
+        accuracy: TimeAccuracy,
+    },
 }
 
 impl Plan {
-    fn verified(schedule: &Schedule, controls: Controls, accuracy: &TimeAccuracy) -> Self {
-        Self {
-            controls,
-            time: Some(schedule.time.clone()),
-            verified_with: Some(accuracy.clone()),
+    pub(crate) fn controls(&self) -> &Controls {
+        match self {
+            Plan::Controls { controls, .. } | Plan::Verified { controls, .. } => controls,
         }
     }
 
-    fn advance(&mut self, edge: usize, time: f64) {
-        let controls = &mut self.controls;
+    pub(crate) fn time(&self) -> Option<&ScheduleTime> {
+        match self {
+            Plan::Controls { time, .. } => time.as_ref(),
+            Plan::Verified { schedule, .. } => Some(&schedule.time),
+        }
+    }
+
+    /// The controls that remain after `edge` operating intervals, at `time`.
+    fn after(&self, edge: usize, time: f64) -> Self {
+        let mut controls = self.controls().clone();
         for row in &mut controls.commitment {
             row.drain(..edge);
         }
@@ -64,10 +92,14 @@ impl Plan {
                 row.drain(..first);
             }
         }
-        if let Some(partitions) = &mut self.time {
+        let mut partitions = self.time().cloned();
+        if let Some(partitions) = &mut partitions {
             partitions.advance(time);
         }
-        self.verified_with = None;
+        Plan::Controls {
+            controls,
+            time: partitions,
+        }
     }
 }
 
@@ -104,8 +136,11 @@ fn same_control_axes(a: &ScheduleCase, b: &ScheduleCase) -> bool {
 
 impl SchedulingProblem<'_> {
     /// The latest verified schedule for the current inputs, if one is available.
-    pub fn schedule(&self) -> Option<&Schedule> {
-        self.schedule.as_ref()
+    pub fn schedule(&self) -> Option<&VerifiedSchedule> {
+        match &self.plan {
+            Some(Plan::Verified { schedule, .. }) => Some(schedule.as_ref()),
+            _ => None,
+        }
     }
 
     /// Edit the input data and prepare the updated problem.
@@ -116,25 +151,21 @@ impl SchedulingProblem<'_> {
     pub fn update(&mut self, edit: impl FnOnce(&mut ScheduleCase)) -> Result<(), Error> {
         let mut case = self.case().clone();
         edit(&mut case);
-        let retain_start = self.plan.is_some() && same_control_axes(self.case(), &case);
         let mut next = Self::from_owned(case)?;
-        if let Some(mut start) = self.plan.take() {
-            if retain_start {
-                start.verified_with = None;
-                if self.problem.layout.components.node != next.problem.layout.components.node
-                    && start.time.is_some()
-                {
-                    let problem = &next.problem;
-                    start.time = Some(problem.time.clone());
-                }
-                next.plan = Some(start);
-            } else if let Ok(controls) = start.controls.for_case(self.case(), next.case(), 0.) {
-                next.plan = Some(Plan {
-                    controls,
-                    time: None,
-                    verified_with: None,
-                });
-            }
+        if let Some(plan) = &self.plan {
+            let (old, new) = (&self.problem, &next.problem);
+            next.plan = if same_control_axes(old.case(), new.case()) {
+                let same_components = old.layout.components.node == new.layout.components.node;
+                let time = |time| if same_components { time } else { &new.time };
+                Some(Plan::Controls {
+                    controls: plan.controls().clone(),
+                    time: plan.time().map(time).cloned(),
+                })
+            } else {
+                let mapped = plan.controls().for_case(old.case(), new.case(), 0.);
+                let time = None;
+                (mapped.ok()).map(|controls| Plan::Controls { controls, time })
+            };
         }
         *self = next;
         Ok(())
@@ -145,7 +176,7 @@ impl SchedulingProblem<'_> {
     /// become physical and operating history, and the remaining controls
     /// initialize the next solve.
     pub fn advance(&mut self, time: f64) -> Result<(), Error> {
-        let Some(schedule) = &self.schedule else {
+        let Some(plan @ Plan::Verified { schedule, .. }) = &self.plan else {
             return Err(Error::Input(
                 "advancing requires a verified schedule".into(),
             ));
@@ -153,10 +184,7 @@ impl SchedulingProblem<'_> {
         let case = self.problem.restart_case(schedule, time)?;
         let edge = self.case().grid.len() - case.grid.len();
         let mut next = Self::from_owned(case)?;
-        if let Some(mut start) = self.plan.take() {
-            start.advance(edge, time);
-            next.plan = Some(start);
-        }
+        next.plan = Some(plan.after(edge, time));
         *self = next;
         Ok(())
     }
@@ -170,12 +198,8 @@ impl SchedulingProblem<'_> {
     /// replaces them.
     pub fn start_from(&mut self, controls: Controls) -> Result<(), Error> {
         controls.validate_shape(&self.problem)?;
-        self.schedule = None;
-        self.plan = Some(Plan {
-            controls,
-            time: None,
-            verified_with: None,
-        });
+        let time = None;
+        self.plan = Some(Plan::Controls { controls, time });
         Ok(())
     }
 
@@ -188,51 +212,46 @@ impl SchedulingProblem<'_> {
         let mesh =
             crate::numerics::time_grid::TimeDiscretization::new(&self.case().grid, &schedule.grid)?;
         let controls = self.problem.held_controls(schedule, &mesh)?;
-        let plan = Plan::verified(schedule, controls, accuracy);
-        self.schedule = self.restore_schedule(&plan)?;
-        self.plan = Some(plan);
+        self.plan = Some(self.verified_plan(controls, &schedule.time, accuracy.clone())?);
         Ok(())
     }
 
-    pub(crate) fn remember(
-        &mut self,
-        schedule: &Schedule,
-        accuracy: &TimeAccuracy,
-    ) -> Result<(), Error> {
-        if schedule.validation.feasible
-            && schedule.time_error.as_ref().is_some_and(|e| e.converged())
-        {
-            self.plan = Some(Plan::verified(schedule, schedule.controls()?, accuracy));
-            self.schedule = Some(schedule.clone());
-        }
-        Ok(())
-    }
-
-    fn restore_schedule(&self, plan: &Plan) -> Result<Option<Schedule>, Error> {
-        let (Some(accuracy), Some(time)) = (&plan.verified_with, &plan.time) else {
-            return Ok(None);
-        };
-        let mut physical = self
-            .problem
-            .on_time(time, crate::deadline::Deadline::default())?
-            .reconstruct_before(&plan.controls, crate::deadline::Deadline::default())?;
-        let (fine, error) = self.validate_replay(&physical, accuracy)?;
-        if !physical.validation.feasible || !fine.validation.feasible || !error.converged() {
-            return Err(Error::Input(
-                "saved schedule failed physical verification".into(),
-            ));
-        }
-        physical.time_error = Some(error);
-        Ok(Some(physical))
+    fn verified_plan(
+        &self,
+        controls: Controls,
+        time: &ScheduleTime,
+        accuracy: TimeAccuracy,
+    ) -> Result<Plan, Error> {
+        let deadline = crate::deadline::Deadline::default();
+        let physical = (self.problem.on_time(time, deadline)?).reconstruct(&controls)?;
+        let schedule = VerifiedSchedule::new(self.verify(physical, &accuracy)?)
+            .ok_or_else(|| Error::Input("saved schedule failed physical verification".into()))?;
+        Ok(Plan::Verified {
+            controls,
+            schedule: Box::new(schedule),
+            accuracy,
+        })
     }
 }
 
 impl Serialize for SchedulingProblem<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let start = self.plan.clone().map(|plan| match plan {
+            Plan::Controls { controls, time } => SavedPlan::Controls { controls, time },
+            Plan::Verified {
+                controls,
+                schedule,
+                accuracy,
+            } => SavedPlan::Verified {
+                controls,
+                time: schedule.time.clone(),
+                accuracy,
+            },
+        });
         State {
             version: STATE_VERSION,
             case: self.case(),
-            start: self.plan.as_ref(),
+            start,
         }
         .serialize(serializer)
     }
@@ -240,7 +259,7 @@ impl Serialize for SchedulingProblem<'_> {
 
 impl<'de> Deserialize<'de> for SchedulingProblem<'_> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let state = State::<ScheduleCase, Plan>::deserialize(deserializer)?;
+        let state = State::<ScheduleCase>::deserialize(deserializer)?;
         if state.version != STATE_VERSION {
             return Err(de::Error::custom(format!(
                 "unsupported scheduling state version {}",
@@ -248,10 +267,18 @@ impl<'de> Deserialize<'de> for SchedulingProblem<'_> {
             )));
         }
         let mut problem = Self::from_owned(state.case).map_err(de::Error::custom)?;
-        if let Some(plan) = state.start {
-            problem.schedule = problem.restore_schedule(&plan).map_err(de::Error::custom)?;
-            problem.plan = Some(plan);
-        }
+        problem.plan = match state.start {
+            None => None,
+            Some(SavedPlan::Controls { controls, time }) => Some(Plan::Controls { controls, time }),
+            Some(SavedPlan::Verified {
+                controls,
+                time,
+                accuracy,
+            }) => {
+                let plan = problem.verified_plan(controls, &time, accuracy);
+                Some(plan.map_err(de::Error::custom)?)
+            }
+        };
         Ok(problem)
     }
 }

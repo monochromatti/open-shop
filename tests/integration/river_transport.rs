@@ -753,7 +753,7 @@ fn refinement_repairs_a_distributed_peak_hidden_between_endpoints() {
     assert!(!initial.validation.feasible);
     let options = SolveOptions::default();
     let result = problem.refine(&controls, &options).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.replay);
     replay_finer(&problem, &result);
     assert!(
         (result.objective - 386.0696).abs() < 0.01,
@@ -787,7 +787,7 @@ fn active_storage_limit_on_a_short_wave_can_be_optimized() {
         serde_json::from_slice(&serde_json::to_vec(&problem).unwrap()).unwrap();
     let restored = restored.schedule().unwrap();
     assert!(restored.validation.feasible);
-    assert!(restored.time_error.as_ref().unwrap().converged());
+    assert!(restored.is_verified());
     assert!((restored.objective - schedule.objective).abs() < 1e-6);
 }
 

@@ -4,7 +4,7 @@
 //! continuous-time error. Physical feasibility is checked on the finer replay.
 
 use crate::numerics::accuracy::PHYSICAL;
-use crate::{Error, PreparedProblem, Schedule};
+use crate::{Error, PreparedProblem, Schedule, Validation};
 use crate::{
     deadline::Deadline,
     model::time_layout::TimeSteps,
@@ -80,6 +80,21 @@ pub struct TimeIntegrationError {
     /// transport projection uses factor two, allowing first-order convergence.
     pub normalized_max: f64,
 }
+
+/// Outcome of a replay of the same controls on finer time steps.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Replay {
+    /// Errors on the finer steps.
+    pub validation: Validation,
+    /// Differences that the finer steps made.
+    pub time_error: TimeIntegrationError,
+}
+impl Replay {
+    pub fn passed(&self) -> bool {
+        self.validation.feasible && self.time_error.converged()
+    }
+}
+
 impl TimeIntegrationError {
     pub(crate) fn between(
         case: &crate::ScheduleCase,
@@ -519,59 +534,42 @@ impl PreparedProblem<'_> {
             .transpose()?;
         loop {
             if deadline.check().is_err() {
-                schedule.validation.feasible = false;
                 return Ok(schedule);
             }
             let current = problem.as_ref().unwrap_or(self);
-            let (fine, error, refinement) =
-                match current.replay_before(&schedule, accuracy, deadline) {
-                    Ok(value) => value,
-                    Err(Error::HydraulicStep { component, .. }) => {
-                        let mut steps = schedule.time.steps();
-                        let Some(grid) = steps.components.get_mut(component) else {
-                            schedule.validation.feasible = false;
+            let steps = match current.replay_before(&schedule, accuracy, deadline) {
+                Ok((fine, time_error, refinement)) => {
+                    let replay = schedule.replay.insert(Replay {
+                        validation: fine.validation.clone(),
+                        time_error,
+                    });
+                    let violated = !replay.validation.feasible;
+                    if replay.time_error.converged()
+                        || violated && matches!(mode, ReplayMode::UntilViolation)
+                    {
+                        return Ok(schedule);
+                    }
+                    let finer = Some((&fine, &refinement));
+                    match current.next_steps(&schedule, finer, accuracy, deadline) {
+                        Ok(steps) => steps,
+                        Err(error) if error.failed_attempt() && deadline.check().is_err() => {
                             return Ok(schedule);
-                        };
-                        *grid = bisect(grid);
-                        match self.reconstruct_refining(controls, steps, deadline) {
-                            Ok((p, next)) => {
-                                problem = Some(p);
-                                schedule = next;
-                                continue;
-                            }
-                            Err(error) if error.failed_replay() => {
-                                schedule.validation.feasible = false;
-                                return Ok(schedule);
-                            }
-                            Err(error) => return Err(error),
                         }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) if error.failed_attempt() => {
-                        schedule.validation.feasible = false;
+                }
+                Err(Error::HydraulicStep { component, .. }) => {
+                    let mut steps = schedule.time.steps();
+                    let Some(grid) = steps.components.get_mut(component) else {
                         return Ok(schedule);
-                    }
-                    Err(error) => return Err(error),
-                };
-            let converged = error.converged();
-            schedule.time_error = Some(error);
-            if converged
-                || (matches!(mode, ReplayMode::UntilViolation) && !fine.validation.feasible)
-            {
-                schedule.validation.feasible &= fine.validation.feasible;
-                return Ok(schedule);
-            }
-            let steps =
-                match current.next_steps(&schedule, Some((&fine, &refinement)), accuracy, deadline)
-                {
-                    Ok(steps) => steps,
-                    Err(error) if error.failed_attempt() && deadline.check().is_err() => {
-                        schedule.validation.feasible = false;
-                        return Ok(schedule);
-                    }
-                    Err(error) => return Err(error),
-                };
+                    };
+                    *grid = bisect(grid);
+                    steps
+                }
+                Err(error) if error.failed_attempt() => return Ok(schedule),
+                Err(error) => return Err(error),
+            };
             if steps == schedule.time.steps() {
-                schedule.validation.feasible = false;
                 return Ok(schedule);
             }
             match self.reconstruct_refining(controls, steps, deadline) {
@@ -579,13 +577,24 @@ impl PreparedProblem<'_> {
                     problem = Some(p);
                     schedule = next;
                 }
-                Err(error) if error.failed_replay() => {
-                    schedule.validation.feasible = false;
-                    return Ok(schedule);
-                }
+                Err(error) if error.failed_replay() => return Ok(schedule),
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Record in a schedule what a replay on finer time steps shows, so that
+    /// [`Schedule::is_verified`] tells whether it passed.
+    pub fn verify(&self, schedule: Schedule, accuracy: &TimeAccuracy) -> Result<Schedule, Error> {
+        let (fine, time_error) = self.validate_replay(&schedule, accuracy)?;
+        let validation = fine.validation;
+        Ok(Schedule {
+            replay: Some(Replay {
+                validation,
+                time_error,
+            }),
+            ..schedule
+        })
     }
 
     /// Reconstruct a schedule with bisected hydraulic cells, holding the

@@ -204,7 +204,7 @@ fn continuous(gate: Option<Element>, flow: Vec<f64>) -> ScheduleCase {
     c
 }
 
-fn solve_and_replay(c: &ScheduleCase) -> Schedule {
+fn solve_and_replay(c: &ScheduleCase) -> VerifiedSchedule {
     let s = solve(c);
     replay_finer(&SchedulingProblem::new(c).unwrap(), &s);
     s

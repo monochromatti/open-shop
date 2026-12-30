@@ -106,11 +106,10 @@ impl Solution {
                 })
             })
             .collect();
-        let converged = s.time_error.as_ref().is_some_and(|e| e.converged());
         Ok(json!({
             "objective": s.objective,
             "grid": s.operating_grid,
-            "verified": s.validation.feasible && converged,
+            "verified": s.is_verified(),
             "limits": s.limits,
             "income": self.problem.objective_components(s).map_err(raise)?,
             "bound": self.bound,
@@ -177,7 +176,7 @@ fn solve(
     };
     Ok(Solution {
         problem,
-        schedule,
+        schedule: schedule.into_inner(),
         bound: report.bound,
     })
 }
@@ -197,9 +196,8 @@ fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
     let controls: Controls = serde_json::from_str(controls).map_err(malformed)?;
     interruptible(py, move || {
         let problem = SchedulingProblem::from_owned(case)?;
-        let mut schedule = problem.reconstruct(&controls)?;
-        let (_, error) = problem.validate_replay(&schedule, &TimeAccuracy::default())?;
-        schedule.time_error = Some(error);
+        let schedule = problem.reconstruct(&controls)?;
+        let schedule = problem.verify(schedule, &TimeAccuracy::default())?;
         Ok(Solution {
             problem,
             schedule,

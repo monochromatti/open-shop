@@ -2,7 +2,10 @@
 
 use serde_json::json;
 use std::{fs::File, time::Instant};
-use straum::{Limit, Quantity, Schedule, ScheduleCase, SchedulingProblem, Series, SolveOptions};
+use straum::{
+    Limit, Quantity, Schedule, ScheduleCase, SchedulingProblem, Series, SolveOptions,
+    VerifiedSchedule,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -69,13 +72,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let warm = problem.solve(&options).map(|r| r.schedule);
     let warm_seconds = start.elapsed().as_secs_f64();
-    let outcome = |schedule: Result<Option<Schedule>, straum::Error>, elapsed| match schedule {
-        Ok(Some(schedule)) => json!({
-            "feasible": schedule.validation.feasible, "objective": schedule.objective, "seconds": elapsed,
-        }),
-        Ok(None) => json!({"error": "no verified schedule", "feasible": false, "seconds": elapsed}),
-        Err(error) => json!({"error": error.to_string(), "feasible": false, "seconds": elapsed}),
-    };
+    let outcome =
+        |schedule: Result<Option<VerifiedSchedule>, straum::Error>, elapsed| match schedule {
+            Ok(Some(schedule)) => json!({
+                "feasible": true, "objective": schedule.objective, "seconds": elapsed,
+            }),
+            Ok(None) => {
+                json!({"error": "no verified schedule", "feasible": false, "seconds": elapsed})
+            }
+            Err(error) => {
+                json!({"error": error.to_string(), "feasible": false, "seconds": elapsed})
+            }
+        };
     println!(
         "{}",
         json!({

@@ -14,7 +14,7 @@
 use crate::optimization::bound::{Candidate, Relaxation, Search};
 use crate::{
     BoundScope, Controls, Error, ObjectiveBound, PreparedProblem, Schedule, ScheduleTime,
-    SolveOptions, SolverStatus,
+    SolveOptions, SolverStatus, VerifiedSchedule,
     deadline::Deadline,
     optimization::start::{DiscreteControls, StartingPoint},
 };
@@ -25,9 +25,9 @@ use std::time::{Duration, Instant};
 /// preparation and include a warm-start replay.
 #[derive(Clone, Debug)]
 pub struct SolveReport {
-    /// The best schedule that passed reconstruction and finer replay. Absent
-    /// if none did, which does not establish infeasibility.
-    pub schedule: Option<Schedule>,
+    /// The best verified schedule. Absent if none was found, which does not
+    /// establish infeasibility.
+    pub schedule: Option<VerifiedSchedule>,
     /// Comparison of `schedule` with the upper bound, when both a verified
     /// schedule and a finite bound were found in time.
     pub bound: Option<ObjectiveBound>,
@@ -64,7 +64,7 @@ pub enum SearchStep {
 /// The schedule returned by one step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Trial {
-    /// Feasible after reconstruction, and finer replay converged.
+    /// See [`Schedule::is_verified`].
     pub verified: bool,
     pub objective: f64,
     pub iterations: usize,
@@ -74,8 +74,7 @@ pub struct Trial {
 impl Trial {
     fn of(schedule: &Schedule) -> Self {
         Self {
-            verified: schedule.validation.feasible
-                && schedule.time_error.as_ref().is_some_and(|e| e.converged()),
+            verified: schedule.is_verified(),
             objective: schedule.objective,
             iterations: schedule.iterations,
             solver_status: schedule.solver_status,
@@ -118,11 +117,10 @@ const INITIALIZATION_SHARE: f64 = 0.5;
 /// Controls to start from, with their time partitions if these are known.
 pub(super) type Start<'s> = (&'s Controls, Option<&'s ScheduleTime>);
 
-/// Result of a search: the best schedule, and an upper bound for the time steps
-/// of the case or the reason why there is none.
+/// Result of a search: the best verified schedule, and an upper bound for the
+/// time steps of the case or the reason why there is none.
 pub(super) struct Found {
-    /// Verified, or a supplied start that failed the limits or the replay.
-    pub schedule: Option<Schedule>,
+    pub schedule: Option<VerifiedSchedule>,
     pub relaxation: Result<Relaxation, Error>,
 }
 
@@ -171,7 +169,7 @@ impl PreparedProblem<'_> {
             }
             trace.record(SearchStep::WarmStart(reference.as_ref().map(Trial::of)));
         }
-        let mut best = reference.take_if(|s| s.validation.feasible);
+        let mut best = (reference.take_if(|s| s.is_verified())).and_then(VerifiedSchedule::new);
         let search = match &best {
             Some(plan) => Search::Improve(plan, scope),
             None => {
@@ -203,12 +201,15 @@ impl PreparedProblem<'_> {
             budget.time_limit = deadline.remaining();
             let result = self.dispatch(controls, None, &budget, deadline);
             trace.record(SearchStep::Dispatch(result.as_ref().ok().map(Trial::of)));
-            Some(result?)
-        } else {
+            VerifiedSchedule::new(result?)
+        } else if let Some(plan) = best.as_deref().or(reference.as_ref()) {
             // The search values plans only as accurately as it needs to compare them.
-            best.or(reference)
-                .map(|plan| self.refine_final(plan, options, trace, deadline))
-                .transpose()?
+            match (self.refine_final(plan, options, trace, deadline)?, best) {
+                (Some(refined), Some(best)) if refined.objective < best.objective => Some(best),
+                (refined, best) => refined.or(best),
+            }
+        } else {
+            None
         };
         Ok(Found {
             schedule,
@@ -253,9 +254,9 @@ impl PreparedProblem<'_> {
         max_relative_gap: f64,
         trace: &mut Trace,
         deadline: Deadline,
-    ) -> (Result<Relaxation, Error>, Option<Schedule>) {
+    ) -> (Result<Relaxation, Error>, Option<VerifiedSchedule>) {
         // The search values plans here, on other threads.
-        let shared = std::sync::Mutex::new((trace, None::<Schedule>));
+        let shared = std::sync::Mutex::new((trace, None::<VerifiedSchedule>));
         let dispatch = |candidate: &Candidate| -> Option<f64> {
             let mut budget = options.clone();
             budget.time_limit = deadline.remaining();
@@ -264,15 +265,14 @@ impl PreparedProblem<'_> {
             }
             let mut value: Option<f64> = None;
             let mut consider = |plan: &Schedule| {
-                let trial = Trial::of(plan);
                 let (trace, best) = &mut *shared.lock().unwrap();
-                if trial.verified {
+                trace.record(SearchStep::Dispatch(Some(Trial::of(plan))));
+                if let Some(plan) = VerifiedSchedule::new(plan.clone()) {
                     value = Some(value.map_or(plan.objective, |v| v.max(plan.objective)));
                     if best.as_ref().is_none_or(|s| plan.objective >= s.objective) {
-                        *best = Some(plan.clone());
+                        *best = Some(plan);
                     }
                 }
-                trace.record(SearchStep::Dispatch(Some(trial)));
             };
             let result = match &candidate.controls {
                 Some(controls) => self.refine_until(
@@ -324,36 +324,27 @@ impl PreparedProblem<'_> {
         })
     }
 
-    /// Dispatch once more from the result's own controls with the remaining
-    /// time. Keep the refinement only if it is verified and no worse.
+    /// Dispatch once more from the controls of `plan` with the remaining time.
+    /// Failure is an error only if `plan` is not verified itself.
     fn refine_final(
         &self,
-        result: Schedule,
+        plan: &Schedule,
         options: &SolveOptions,
         trace: &mut Trace,
         deadline: Deadline,
-    ) -> Result<Schedule, Error> {
+    ) -> Result<Option<VerifiedSchedule>, Error> {
         let remaining = options.time_limit - trace.started.elapsed().as_secs_f64();
         if remaining <= 0.01 {
-            return Ok(result);
+            return Ok(None);
         }
-        let start = StartingPoint::from_schedule(self, &result)?;
+        let start = StartingPoint::from_schedule(self, plan)?;
         let mut budget = options.clone();
         budget.time_limit = remaining;
         let refined = self.dispatch(start.controls.clone(), Some(&start), &budget, deadline);
         trace.record(SearchStep::Refinement(refined.as_ref().ok().map(Trial::of)));
-        let refined = match refined {
-            Ok(refined) => refined,
-            Err(error) if error.failed_replay() && result.validation.feasible => {
-                return Ok(result);
-            }
-            Err(error) => return Err(error),
-        };
-        if refined.validation.feasible
-            && (!result.validation.feasible || refined.objective >= result.objective)
-        {
-            return Ok(refined);
+        match refined {
+            Err(error) if error.failed_replay() && plan.is_verified() => Ok(None),
+            refined => refined.map(VerifiedSchedule::new),
         }
-        Ok(result)
     }
 }

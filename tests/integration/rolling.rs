@@ -40,7 +40,7 @@ fn rolling_replay_resumes_with_executed_water_history_and_future_forecast() {
     let mut restored = resume(&problem);
     let schedule = restored.schedule().unwrap();
     assert!((schedule.objective - first.objective).abs() < 1e-5);
-    assert!(schedule.time_error.as_ref().unwrap().converged());
+    assert!(schedule.is_verified());
 
     let time = 0.5;
     let index = schedule.grid.iter().position(|&t| t == time).unwrap();
@@ -249,7 +249,7 @@ fn warm_start_repairs_infeasible_inflow_and_production_changes() {
     ));
     let repaired = report.schedule.as_ref().unwrap();
     assert!(repaired.validation.feasible);
-    assert!(repaired.time_error.as_ref().unwrap().converged());
+    assert!(repaired.is_verified());
     assert!(repaired.net_power(problem.case()).unwrap()[0] <= target + 1e-3);
 }
 
@@ -288,7 +288,7 @@ fn update_warm_starts_across_longer_horizon_water_value_and_static_changes() {
     ));
     let updated = report.schedule.as_ref().unwrap();
     assert!(updated.validation.feasible);
-    assert!(updated.time_error.as_ref().unwrap().converged());
+    assert!(updated.is_verified());
     assert_eq!(updated.operating_grid, vec![0., 1., 2., 3., 4., 5., 6.]);
 }
 
@@ -338,7 +338,7 @@ fn controls_for_case_handles_added_objects_and_adapts_gate_positions() {
     ));
     let adapted = report.schedule.as_ref().unwrap();
     assert!(adapted.validation.feasible);
-    assert!(adapted.time_error.as_ref().unwrap().converged());
+    assert!(adapted.is_verified());
 
     // Shifted non-dyadic grids (20-minute steps) align without off-by-one drift.
     let mut third_a = reservoir_case();

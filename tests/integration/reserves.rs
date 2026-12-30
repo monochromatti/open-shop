@@ -88,7 +88,7 @@ fn unavailable_unit_includes_shortfall_cost_without_spinning_capacity() {
         .schedule
         .unwrap();
     assert!(schedule.validation.feasible);
-    let reserve = schedule.reserves.unwrap();
+    let reserve = schedule.reserves.as_ref().unwrap();
     assert!(reserve.revenue.abs() < 1e-7);
     assert!((reserve.shortfall_cost - 28.).abs() < 1e-7);
 }

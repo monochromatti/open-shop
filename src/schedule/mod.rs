@@ -26,8 +26,8 @@ mod tests;
 /// for subsequent forecast updates and rolling-horizon solves.
 pub struct SchedulingProblem<'a> {
     pub(crate) problem: PreparedProblem<'a>,
+    /// What the next solve starts from.
     plan: Option<state::Plan>,
-    schedule: Option<Schedule>,
 }
 
 impl<'a> SchedulingProblem<'a> {
@@ -36,7 +36,6 @@ impl<'a> SchedulingProblem<'a> {
         Ok(Self {
             problem: PreparedProblem::new(case)?,
             plan: None,
-            schedule: None,
         })
     }
 
@@ -45,7 +44,6 @@ impl<'a> SchedulingProblem<'a> {
         Ok(Self {
             problem: PreparedProblem::prepare(Cow::Owned(case))?,
             plan: None,
-            schedule: None,
         })
     }
 
@@ -74,7 +72,11 @@ impl<'a> SchedulingProblem<'a> {
                 None => true,
             };
             if save {
-                self.remember(schedule, &options.time_accuracy)?;
+                self.plan = Some(state::Plan::Verified {
+                    controls: schedule.controls()?,
+                    schedule: Box::new(schedule.clone()),
+                    accuracy: options.time_accuracy.clone(),
+                });
             }
         }
         Ok(report)
@@ -82,20 +84,27 @@ impl<'a> SchedulingProblem<'a> {
 
     fn start(&self) -> Option<solve::Start<'_>> {
         let plan = self.plan.as_ref()?;
-        Some((&plan.controls, plan.time.as_ref()))
+        Some((plan.controls(), plan.time()))
     }
 
     /// Improve continuous dispatch while holding discrete decisions fixed.
     /// A verified starting schedule is retained if refinement fails or lowers revenue.
+    /// [`Schedule::is_verified`] tells whether the result keeps every limit.
     pub fn refine(&self, controls: &Controls, options: &SolveOptions) -> Result<Schedule, Error> {
         self.problem.refine(controls, options)
     }
 
     /// Reconstruct prescribed controls without optimization.
-    /// Feasibility refers to the reconstruction grid; use `validate_replay`
-    /// to also check time convergence.
+    /// Feasibility refers to the reconstruction grid; use `verify` to also
+    /// check finer steps.
     pub fn reconstruct(&self, controls: &Controls) -> Result<Schedule, Error> {
         self.problem.reconstruct(controls)
+    }
+
+    /// Replay a schedule on finer steps, and record the outcome in it for
+    /// [`Schedule::is_verified`].
+    pub fn verify(&self, schedule: Schedule, accuracy: &TimeAccuracy) -> Result<Schedule, Error> {
+        self.problem.verify(schedule, accuracy)
     }
 
     /// Independently integrate controls on finer hydraulic and transport partitions.

@@ -534,13 +534,12 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
     }
     assert!(previous_error < 0.2);
     let optimized = p.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(optimized.validation.feasible, "{:?}", optimized.validation);
-    assert!(optimized.time_error.as_ref().unwrap().converged());
+    assert!(optimized.is_verified(), "{:?}", optimized.replay);
     assert!(
         (optimized.storage[0].last().unwrap() - exact).abs() < 1.,
         "end {:?}, exact {exact}, error {:?}",
         optimized.storage[0].last(),
-        optimized.time_error
+        optimized.replay
     );
     let (checked, error) = p
         .validate_replay(&optimized, &crate::TimeAccuracy::default())
@@ -553,8 +552,7 @@ fn small_reservoir_outlet_converges_to_analytic_decay_with_held_gate() {
     let p = PreparedProblem::new(&case).unwrap();
     assert!(!p.reconstruct(&controls).unwrap().validation.feasible);
     let result = p.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
-    assert!(result.time_error.as_ref().unwrap().converged());
+    assert!(result.is_verified(), "{:?}", result.replay);
     let exact = 500. * (-3.6f64).exp();
     assert!((result.storage[0].last().unwrap() - exact).abs() < 1.);
     assert!(result.storage[0].iter().all(|&v| v > 0.));
@@ -629,11 +627,9 @@ fn validation_finds_lost_water_and_flow_through_a_closed_gate() {
         .expect("verified schedule");
     assert!(result.validation.feasible, "{:?}", result.validation);
     let check = |change: &dyn Fn(&mut Schedule)| {
-        let mut changed = result.clone();
+        let mut changed = result.clone().into_inner();
         change(&mut changed);
-        crate::schedule::trajectory::evaluate(&problem.problem, changed, vec![], None, 1e-7)
-            .unwrap()
-            .validation
+        evaluated(&problem.problem, &changed).validation
     };
     // 36 m³ vanish within the hour.
     let lost = check(&|s| s.storage[0][1] -= 36.);
@@ -665,16 +661,32 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
         .solve(&SolveOptions::default())
         .unwrap()
         .schedule
-        .expect("verified schedule");
-    assert!(result.validation.feasible, "{:?}", result.validation);
+        .expect("verified schedule")
+        .into_inner();
     result.tunnel_flow[0][0] += 1e-5;
     result.storage[0][1] -= 3600. * 1e-5;
-    let checked =
-        crate::schedule::trajectory::evaluate(&problem.problem, result, vec![], None, 1e-7)
-            .unwrap();
+    let checked = evaluated(&problem.problem, &result);
     assert!(!checked.validation.feasible);
     assert!(checked.validation.water_balance < 1e-8);
     assert!(checked.validation.pressure_balance > 0.01);
+}
+
+/// Assess the states and flows of a schedule again after a change.
+fn evaluated(problem: &PreparedProblem<'_>, schedule: &crate::Schedule) -> crate::Schedule {
+    let nr = problem.case().system.reservoirs.len();
+    let nj = problem.data.topology.junctions.len();
+    let states = crate::hydraulics::HydraulicTrajectory {
+        storage: schedule.storage.clone(),
+        junction_head: schedule.head[nr..nr + nj].to_vec(),
+        columns: problem.routing.primary_column_values(
+            &schedule.unit_flow,
+            &schedule.tunnel_flow,
+            &schedule.river_withdrawal,
+        ),
+        iterations: 0,
+    };
+    let controls = schedule.controls().unwrap();
+    crate::schedule::trajectory::evaluate(problem, &controls, states, 1e-7).unwrap()
 }
 
 /// The square of so large a flow overflows, and the loss `0 · ∞` of a lossless
@@ -696,11 +708,8 @@ fn an_undefined_pressure_error_counts_as_infinite() {
     };
     let mut schedule = problem.reconstruct(&controls).unwrap();
     assert!(schedule.validation.pressure_balance < 1e-6);
-    let joint = vec![schedule.head[1].clone()];
     schedule.tunnel_flow[0][0] = 1e200;
-    let checked =
-        crate::schedule::trajectory::evaluate(&problem.problem, schedule, joint, None, 1e-7)
-            .unwrap();
+    let checked = evaluated(&problem.problem, &schedule);
     assert!(!checked.validation.feasible);
     assert_eq!(checked.validation.pressure_balance, f64::INFINITY);
 }

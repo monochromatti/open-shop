@@ -3,7 +3,10 @@
 use crate::numerics::accuracy::PHYSICAL;
 use crate::numerics::time_grid::map_rows;
 use crate::optimization::start::{DiscreteControls, StartingPoint};
-use crate::{Error, PreparedProblem, Schedule, Validation, deadline::Deadline};
+use crate::{
+    Error, PreparedProblem, Schedule, deadline::Deadline, hydraulics::HydraulicTrajectory,
+    schedule::trajectory::evaluate,
+};
 use oximo::expr::VarId;
 
 pub(crate) struct DispatchVariables {
@@ -229,9 +232,6 @@ impl DispatchVariables {
         tolerance: f64,
         deadline: Deadline,
     ) -> Result<Schedule, Error> {
-        let (case, routing) = (problem.case(), &problem.routing);
-        let layout = &problem.layout;
-        let river_mesh = |r| layout.outlet(r).unwrap_or_else(|| layout.river_base());
         let physical_controls = self.physical_controls(problem, controls, x, deadline)?;
         // The hydraulic reconstruction needs controls, not the optimizer's
         // storage/flow trajectory. Materialize the latter only when the
@@ -241,85 +241,30 @@ impl DispatchVariables {
             Err(error) if error.failed_replay() || matches!(error, Error::Input(_)) => {}
             Err(error) => return Err(error),
         }
-        let junction_head = self
-            .junction_head
-            .iter()
-            .map(|row| row.iter().map(|i| x[i.index()]).collect())
-            .collect();
-        let unit_flow = self
-            .flow
-            .iter()
-            .zip(&self.unit_flow_scale)
-            .map(|(row, scale)| row.iter().map(|i| scale * x[i.index()]).collect())
-            .collect();
-        let storage = self
-            .storage
-            .iter()
-            .enumerate()
-            .map(|(r, row)| {
-                let bounds = case.system.reservoirs[r].storage;
-                row.iter()
-                    .map(|i| bounds.min + (bounds.max - bounds.min) * x[i.index()])
-                    .collect()
-            })
-            .collect();
-        let tunnel_flow = self
-            .tunnel_flow
-            .iter()
-            .enumerate()
-            .map(|(e, row)| {
-                row.iter()
-                    .map(|i| self.tunnel_flow_scale[e] * x[i.index()])
-                    .collect()
-            })
-            .collect();
-        let mut schedule = Schedule {
-            grid: problem.mesh.grid.clone(),
-            time: problem.time.clone(),
-            operating_grid: case.grid.clone(),
-            storage,
-            unit_flow,
-            tunnel_flow,
-            tunnel_opening: map_rows(&physical_controls.tunnel_opening, |e, row| {
-                layout.tunnel(e).hold_row(row)
-            })?,
-            gate_adjustment_cost: 0.,
-            reserves: None,
-            river_withdrawal: (0..case.system.rivers.len())
-                .map(|e| vec![0.; river_mesh(e).dt.len()])
-                .collect(),
-            limits: Vec::new(),
-            river_release: Vec::new(),
-            river_arrival_volume: Vec::new(),
-            river_storage: Vec::new(),
-            unit_power: Vec::new(),
-            unit_head: Vec::new(),
-            plant_flow: Vec::new(),
-            plant_power: Vec::new(),
-            head: Vec::new(),
-            commitment: map_rows(&controls.unit_on, |g, row| {
-                layout.unit_flow(g).hold_row(row)
-            })?,
-            terminal_income: Vec::new(),
-            objective: 0.,
-            solver_status: None,
-            iterations: 0,
-            validation: Validation::default(),
-            time_error: None,
+        let values = |ids: &[VarId], base: f64, scale: f64| -> Vec<f64> {
+            ids.iter().map(|i| base + scale * x[i.index()]).collect()
         };
-        for (k, &river) in routing.outlets.iter().enumerate() {
-            schedule.river_withdrawal[river] = self.river_withdrawal[k]
-                .iter()
-                .map(|i| self.river_flow_scale[river] * x[i.index()])
-                .collect();
-        }
-        let mut schedule = crate::schedule::trajectory::evaluate(
-            problem,
-            schedule,
-            junction_head,
-            physical_controls.reserve_capacity.as_ref(),
-            tolerance.max(PHYSICAL),
-        )?;
+        let storage = self.storage.iter().zip(&problem.case().system.reservoirs);
+        let units = self.flow.iter().zip(&self.unit_flow_scale);
+        let tunnels = self.tunnel_flow.iter().zip(&self.tunnel_flow_scale);
+        let outlets = problem.routing.outlets.iter();
+        let outlets =
+            (self.river_withdrawal.iter()).zip(outlets.map(|&river| &self.river_flow_scale[river]));
+        let states = HydraulicTrajectory {
+            storage: storage
+                .map(|(ids, r)| values(ids, r.storage.min, r.storage.max - r.storage.min))
+                .collect(),
+            junction_head: (self.junction_head.iter())
+                .map(|ids| values(ids, 0., 1.))
+                .collect(),
+            columns: (units.chain(tunnels).chain(outlets))
+                .flat_map(|(ids, &scale)| values(ids, 0., scale))
+                .collect(),
+            iterations: 0,
+        };
+        let tolerance = tolerance.max(PHYSICAL);
+        let mut schedule = evaluate(problem, &physical_controls, states, tolerance)?;
+        // The controls do not reproduce this trajectory, whatever its errors.
         schedule.validation.feasible = false;
         Ok(schedule)
     }

@@ -3,10 +3,10 @@
 use super::validation::validate;
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
-    Controls, Error, ObjectiveComponents, PreparedProblem, Schedule, ScheduleCase,
+    Controls, Error, ObjectiveComponents, PreparedProblem, Schedule, ScheduleCase, Validation,
     deadline::Deadline,
     economics::gate_adjustment_cost,
-    hydraulics::hydraulic_heads,
+    hydraulics::{HydraulicTrajectory, hydraulic_heads},
     numerics::time_grid::{TimeDiscretization, map_rows},
     operation::limit_equations::LimitValues,
 };
@@ -102,28 +102,40 @@ impl MachineTrajectories {
     }
 }
 
+/// The schedule that follows from the controls and from states and flows on the
+/// steps of a problem.
 pub(crate) fn evaluate(
-    problem: &crate::PreparedProblem<'_>,
-    mut schedule: Schedule,
-    junction_head: Vec<Vec<f64>>,
-    reserve_capacity: Option<&crate::ReserveCapacity>,
+    problem: &PreparedProblem<'_>,
+    controls: &Controls,
+    states: HydraulicTrajectory,
     tolerance: f64,
-) -> Result<Schedule, crate::Error> {
-    schedule.time_error = None;
-    let (case, topology, routing, operating) = (
+) -> Result<Schedule, Error> {
+    let (case, topology, routing, operating, layout) = (
         problem.case(),
         &problem.data.topology,
         &problem.routing,
         &problem.data.operating,
+        &problem.layout,
     );
-    let columns = routing.physical_columns(&schedule);
-    schedule.river_release = routing
+    let mut columns = states.columns;
+    let rows = |ranges: &[std::ops::Range<usize>]| -> Vec<Vec<f64>> {
+        ranges.iter().map(|r| columns[r.clone()].to_vec()).collect()
+    };
+    let unit_flow = rows(&routing.columns.units);
+    let tunnel_flow = rows(&routing.columns.tunnels);
+    let mut river_withdrawal: Vec<_> = (0..case.system.rivers.len())
+        .map(|r| vec![0.; layout.outlet(r).unwrap_or(layout.river_base()).dt.len()])
+        .collect();
+    for (&river, row) in routing.outlets.iter().zip(rows(&routing.columns.outlets)) {
+        river_withdrawal[river] = row;
+    }
+    routing.complete_columns(&mut columns);
+    let river_release = routing
         .releases
         .iter()
         .enumerate()
         .map(|(e, series)| {
-            problem
-                .layout
+            layout
                 .river_arrival(e)
                 .grid
                 .windows(2)
@@ -131,48 +143,70 @@ pub(crate) fn evaluate(
                 .collect()
         })
         .collect();
-    schedule.river_arrival_volume = routing
+    let river_arrival_volume = routing
         .arrivals
         .iter()
         .enumerate()
         .map(|(e, row)| {
             row.iter()
-                .enumerate()
-                .map(|(t, rate)| {
-                    3600. * problem.layout.river_arrival(e).dt[t] * rate.value(&columns)
-                })
+                .zip(&layout.river_arrival(e).dt)
+                .map(|(rate, dt)| 3600. * dt * rate.value(&columns))
                 .collect()
         })
         .collect();
-    schedule.river_storage = routing
+    let river_storage = routing
         .inventory
         .iter()
         .map(|row| row.iter().map(|v| v.value(&columns)).collect())
         .collect();
-    schedule.head = hydraulic_heads(
+    let head = hydraulic_heads(
         case,
         operating,
         routing,
-        &problem.layout,
-        &schedule.storage,
+        layout,
+        &states.storage,
         &columns,
-        junction_head,
+        states.junction_head,
     );
-    let machines = MachineTrajectories::new(
-        case,
-        topology,
-        &problem.layout,
-        &schedule.head,
-        &schedule.unit_flow,
-    );
-    schedule.unit_head = machines.head;
-    schedule.unit_power = machines.power;
-    schedule.plant_flow = machines.plant_flow;
-    schedule.plant_power = machines.plant_power;
-    let reserves = problem
-        .data
-        .reserves
-        .assess(problem, &schedule, reserve_capacity)?;
+    let machines = MachineTrajectories::new(case, topology, layout, &head, &unit_flow);
+    // Limits, income and errors are assessed below from the physical rows.
+    let mut schedule = Schedule {
+        grid: problem.mesh.grid.clone(),
+        time: problem.time.clone(),
+        operating_grid: case.grid.clone(),
+        storage: states.storage,
+        unit_flow,
+        unit_power: machines.power,
+        unit_head: machines.head,
+        plant_flow: machines.plant_flow,
+        plant_power: machines.plant_power,
+        tunnel_flow,
+        tunnel_opening: map_rows(&controls.tunnel_opening, |e, row| {
+            layout.tunnel(e).hold_row(row)
+        })?,
+        gate_adjustment_cost: 0.,
+        river_withdrawal,
+        river_release,
+        river_arrival_volume,
+        river_storage,
+        head,
+        commitment: map_rows(&controls.commitment, |g, row| {
+            layout.unit_flow(g).hold_row(row)
+        })?,
+        limits: Vec::new(),
+        reserves: None,
+        terminal_income: Vec::new(),
+        objective: 0.,
+        solver_status: None,
+        iterations: states.iterations,
+        validation: Validation::default(),
+        replay: None,
+    };
+    let reserves =
+        problem
+            .data
+            .reserves
+            .assess(problem, &schedule, controls.reserve_capacity.as_ref())?;
     let reserve_error = reserves.violation;
     schedule.reserves = reserves.schedule;
     let values = OperatingValues::new(&schedule)?;
@@ -424,73 +458,11 @@ impl PreparedProblem<'_> {
     ) -> Result<Schedule, Error> {
         deadline.check()?;
         controls.validate(self)?;
-        let s = &self.case().system;
-        let layout = &self.layout;
-        let river_mesh = |e| layout.outlet(e).unwrap_or_else(|| layout.river_base());
-        let trajectory = self.integrate(controls, deadline)?;
-        let mut columns = trajectory.columns;
-        let mut schedule = Schedule {
-            grid: self.mesh.grid.clone(),
-            time: self.time.clone(),
-            operating_grid: self.case().grid.clone(),
-            storage: trajectory.storage,
-            unit_flow: self
-                .routing
-                .columns
-                .units
-                .iter()
-                .map(|range| columns[range.clone()].to_vec())
-                .collect(),
-            tunnel_opening: map_rows(&controls.tunnel_opening, |e, row| {
-                layout.tunnel(e).hold_row(row)
-            })?,
-            commitment: map_rows(&controls.commitment, |g, row| {
-                layout.unit_flow(g).hold_row(row)
-            })?,
-            tunnel_flow: self
-                .routing
-                .columns
-                .tunnels
-                .iter()
-                .map(|range| columns[range.clone()].to_vec())
-                .collect(),
-            river_withdrawal: (0..s.rivers.len())
-                .map(|e| vec![0.; river_mesh(e).dt.len()])
-                .collect(),
-            gate_adjustment_cost: 0.,
-            reserves: None,
-            limits: vec![],
-            river_release: vec![],
-            river_arrival_volume: vec![],
-            river_storage: vec![],
-            unit_power: vec![],
-            unit_head: vec![],
-            plant_flow: vec![],
-            plant_power: vec![],
-            head: vec![],
-            terminal_income: Vec::new(),
-            objective: 0.,
-            solver_status: None,
-            iterations: trajectory.iterations,
-            validation: Default::default(),
-            time_error: None,
-        };
-        for (k, &e) in self.routing.outlets.iter().enumerate() {
-            schedule.river_withdrawal[e]
-                .copy_from_slice(&columns[self.routing.columns.outlets[k].clone()]);
-        }
-        let nr = s.reservoirs.len();
-        let junctions = trajectory.head[nr..nr + self.data.topology.junctions.len()].to_vec();
+        let states = self.integrate(controls, deadline)?;
         deadline.check()?;
-        let mut physical = evaluate(
-            self,
-            schedule,
-            junctions,
-            controls.reserve_capacity.as_ref(),
-            PHYSICAL,
-        )?;
+        let mut physical = evaluate(self, controls, states, PHYSICAL)?;
         deadline.check()?;
-        self.routing.complete_columns(&mut columns);
+        let columns = self.routing.physical_columns(&physical);
         let paths = if self.routing.has_dispersion {
             self.routing
                 .storage_paths(&self.layout, &physical, deadline)?
@@ -567,19 +539,11 @@ mod tests {
         };
         let deadline = crate::deadline::Deadline::default();
         let local = problem.on_steps(&steps, deadline).unwrap();
-        let layout = &local.layout;
-        let state = local.integrate(&controls, deadline).unwrap();
-        let flow = vec![state.columns[local.routing.columns.units[0].clone()].to_vec()];
-        let machine = super::MachineTrajectories::new(
-            &case,
-            &problem.data.topology,
-            layout,
-            &state.head,
-            &flow,
-        );
-        let local = layout.plant(0).means(&machine.power, 0.).unwrap();
+        let plant = local.layout.plant(0);
+        let state = local.reconstruct(&controls).unwrap();
+        let power = plant.means(&state.unit_power, 0.).unwrap();
         let comparison = problem
-            .reconstruct_on_mesh(&controls, &layout.plant(0).grid, 1)
+            .reconstruct_on_mesh(&controls, &plant.grid, 1)
             .unwrap();
         assert!(comparison.validation.feasible);
         let common =
@@ -587,7 +551,7 @@ mod tests {
                 .unwrap()
                 .means(&comparison.unit_power, 0.)
                 .unwrap();
-        for (a, b) in local[0].iter().zip(&common[0]) {
+        for (a, b) in power[0].iter().zip(&common[0]) {
             assert!((a - b).abs() < 1e-9);
         }
         for (r, row) in state.storage.iter().enumerate() {

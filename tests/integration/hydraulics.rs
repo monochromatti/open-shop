@@ -369,7 +369,7 @@ fn a_measured_level_knot_cannot_hide_a_head_peak_between_control_edges() {
     assert!(!physical.validation.feasible);
     assert!(physical.validation.operating_limits > 0.1);
     let solution = problem.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(solution.validation.feasible, "{:?}", solution.validation);
+    assert!(solution.is_verified(), "{:?}", solution.replay);
     assert!((solution.unit_flow[0][0] - 12. / (0.00981 * 150. * 0.9)).abs() < 1e-5);
     assert!(
         problem
@@ -574,7 +574,7 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
     let initial = problem.reconstruct(&controls).unwrap();
     assert!(initial.validation.feasible);
     let result = problem.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.replay);
     assert!(result.objective > initial.objective + 100.);
     assert_eq!(result.commitment, controls.commitment);
     assert_eq!(result.tunnel_opening, controls.tunnel_opening);
@@ -587,7 +587,7 @@ fn continuous_refinement_improves_revenue_without_changing_discrete_controls() {
             },
         )
         .unwrap();
-    assert!(interrupted.validation.feasible);
+    assert!(interrupted.is_verified());
     assert!(interrupted.objective >= result.objective - 1e-6);
 }
 
@@ -605,7 +605,7 @@ fn continuous_refinement_cannot_remove_a_commitment_time_restriction() {
         .unwrap()
         .refine(&controls, &SolveOptions::default())
         .unwrap();
-    assert!(!result.validation.feasible);
+    assert!(!result.is_verified());
     assert_eq!(result.commitment, controls.commitment);
 }
 
@@ -622,7 +622,7 @@ fn continuous_refinement_restores_infeasible_flows_before_improving_revenue() {
     let problem = SchedulingProblem::new(&case).unwrap();
     assert!(!problem.reconstruct(&controls).unwrap().validation.feasible);
     let result = problem.refine(&controls, &SolveOptions::default()).unwrap();
-    assert!(result.validation.feasible, "{:?}", result.validation);
+    assert!(result.is_verified(), "{:?}", result.replay);
     assert!(
         result.unit_power[0]
             .iter()
@@ -992,4 +992,48 @@ fn a_level_limit_at_a_junction_restricts_the_flow_to_it() {
     let s = solve(&c);
     assert!((s.unit_flow[0][0] - 15.).abs() < 1e-3, "{:?}", s.unit_flow);
     assert!((s.unit_flow[0][1] - 40.).abs() < 1e-3);
+}
+
+#[test]
+fn a_limit_that_only_finer_steps_break_leaves_a_schedule_unverified() {
+    // The lake drains through a pipe. One step for the hour drains it slightly
+    // more than finer steps do, so a limit at its end can lie between the two.
+    let mut case = ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![lake("Lake", sloping(10., 1e-5))],
+            boundaries: vec![sea(0.)],
+            tunnels: vec![Tunnel::new(
+                "Pipe",
+                "Lake",
+                "Sea",
+                80.,
+                Element::loss(0.004),
+            )],
+            ..Default::default()
+        },
+        vec![0., 1.],
+        vec![0.],
+    );
+    let controls = Controls {
+        tunnel_opening: vec![vec![1.]],
+        ..Default::default()
+    };
+    let last = |s: &Schedule| *s.storage[0].last().unwrap();
+    let accuracy = TimeAccuracy::default();
+    let between = {
+        let problem = SchedulingProblem::new(&case).unwrap();
+        let schedule = problem.reconstruct(&controls).unwrap();
+        let (fine, _) = problem.validate_replay(&schedule, &accuracy).unwrap();
+        (last(&schedule) + last(&fine)) / 2.
+    };
+    let drained = Limit::new("Drained", Quantity::storage("Lake")).at(1.);
+    case.limits.push(drained.max(between));
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let schedule = problem.reconstruct(&controls).unwrap();
+    let schedule = problem.verify(schedule, &accuracy).unwrap();
+    assert!(schedule.validation.feasible, "{:?}", schedule.validation);
+    let replay = schedule.replay.as_ref().unwrap();
+    assert!(replay.time_error.converged(), "{replay:?}");
+    assert!(!replay.validation.feasible);
+    assert!(!schedule.is_verified());
 }

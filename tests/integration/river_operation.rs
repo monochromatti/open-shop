@@ -340,8 +340,8 @@ fn river_commitment_is_searched_and_refinement_holds_the_selected_states() {
     let options = SolveOptions::default();
     let solved = p.solve(&options).unwrap().schedule.unwrap();
     let refined = p.refine(&controls(vec![8., 0.]), &options).unwrap();
-    for s in [solved, refined] {
-        assert!(s.validation.feasible, "{:?}", s.validation);
+    for s in [&solved, &refined] {
+        assert!(s.is_verified(), "{:?}", s.replay);
         assert!((s.river_release[0][0] - 4.).abs() < 1e-5);
         assert!(s.river_release[0][1].abs() < 1e-6);
         assert!((s.objective + 14419.).abs() < 0.01);

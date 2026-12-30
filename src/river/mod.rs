@@ -644,11 +644,11 @@ mod tests {
             )
             .unwrap();
         assert!(
-            resolved.validation.feasible,
+            resolved.is_verified(),
             "{:?} {:?}",
-            resolved.validation, resolved.time_error
+            resolved.validation,
+            resolved.replay
         );
-        assert!(resolved.time_error.as_ref().unwrap().converged());
         // The basins need finer steps than the lake above them.
         assert!(resolved.time.node(1).len() > resolved.time.node(0).len());
         // Verify physical conservation over the entire watercourse, including
@@ -698,7 +698,6 @@ mod tests {
                     .all(|(a, b)| (a - b).abs() < 1e-5)
             );
         }
-        assert!(saved.validation.feasible && saved.time_error.as_ref().unwrap().converged());
         let k = resolved.time.node(1).iter().position(|&t| t == 2.).unwrap();
         let initial = resolved.storage[1][k];
         restored.advance(2.).unwrap();
