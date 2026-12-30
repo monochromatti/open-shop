@@ -4,11 +4,13 @@
 //! ```text
 //!   friction    loss ≥ 3 R q|q| Q − 2 R |q|³                 tangent at Q = q
 //!   passage     Q ≤ α H_s + β H_r + γ                        passages.rs
+//!   lakes       loss ≥ α H_a + β H_b + κ Q − c               losses.rs
 //!   unit        P ≤ α x + a q + c · on                       surface.rs
 //!   plant       Σ P ≤ α Σ x + Σ a_g q_g + Σ c_g on_g + c₀    units share a head
 //!   storage     E ≤ chord of Ψ over the volumes of one part of the tree
 //! ```
 
+use super::losses::LossStep;
 use super::passages::PassageStep;
 use super::surface::{Plane, PowerSurface, Reach};
 use crate::hydraulics::physics::WATER_WEIGHT;
@@ -28,6 +30,19 @@ pub(super) struct Cut {
 }
 
 impl Cut {
+    /// With the terms of each variable added up.
+    pub fn new(mut terms: Vec<(VarId, f64)>, upper: f64) -> Self {
+        terms.sort_unstable_by_key(|&(v, _)| v.index());
+        terms.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                kept.1 += next.1;
+            }
+            same
+        });
+        Self { terms, upper }
+    }
+
     /// `Σ terms − upper` at a point.
     pub fn excess(&self, x: impl Fn(VarId) -> f64) -> f64 {
         self.terms.iter().map(|&(v, a)| a * x(v)).sum::<f64>() - self.upper
@@ -104,6 +119,8 @@ pub(super) struct EnergyRows {
     pub stations: Vec<Vec<usize>>,
     pub tunnels: Vec<TunnelStep>,
     pub passages: Vec<PassageStep>,
+    /// Tunnels and passages between two bodies of water.
+    pub losses: Vec<LossStep>,
     pub stores: Vec<Store>,
     pub hours: Vec<f64>,
     /// Highest price, currency per MWh.
@@ -113,20 +130,40 @@ pub(super) struct EnergyRows {
 }
 
 impl EnergyRows {
-    /// Tangents and unit planes violated by a point of the master.
+    /// The power by which one law may be exceeded in each hydraulic step.
     ///
     /// The laws may together overstate income by `budget`. With equal parts,
     /// one law may be exceeded by the power that is worth its part at the
     /// highest price.
+    fn allowance(&self, budget: f64) -> impl Fn(usize) -> f64 {
+        let units = self.units.iter().flatten().count() + self.stations.len();
+        let conduits = self.tunnels.len() + self.passages.len() + self.losses.len();
+        let part = budget / (conduits + units * self.hours.len()).max(1) as f64;
+        move |t: usize| {
+            (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * WATER_WEIGHT)
+        }
+    }
+
+    /// Planes of flow, levels and loss between lakes that a point of the master
+    /// violates.
+    ///
+    /// They are kept apart from the other laws because they slow down a rough
+    /// solution. The volumes are narrowed by the income that such a solution
+    /// proves, so these planes would widen them.
+    pub(super) fn violated_losses(&self, x: impl Fn(VarId) -> f64, budget: f64) -> Vec<Cut> {
+        let excess = self.allowance(budget);
+        let planes = self.losses.iter().filter_map(|step| {
+            let tolerance = excess(step.t) / WATER_WEIGHT;
+            step.violated(&x, self.flow_scale, self.energy_scale, tolerance)
+        });
+        planes.collect()
+    }
+
+    /// Tangents and unit planes violated by a point of the master, where the
+    /// laws may together overstate income by `budget`.
     pub(super) fn violated(&self, x: impl Fn(VarId) -> f64, budget: f64) -> Vec<Cut> {
         let mut rows = Vec::new();
-        let steps = self.hours.len();
-        let units = self.units.iter().flatten().count() + self.stations.len();
-        let part =
-            budget / (self.tunnels.len() + self.passages.len() + units * steps).max(1) as f64;
-        let excess = |t: usize| {
-            (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * WATER_WEIGHT)
-        };
+        let excess = self.allowance(budget);
         for step in &self.tunnels {
             let share = step.chosen.map_or(1., &x);
             if share < PHYSICAL {

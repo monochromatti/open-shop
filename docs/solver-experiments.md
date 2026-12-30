@@ -291,6 +291,50 @@ orders of the variables tried. With the laws written after them it succeeds in a
 four. The laws therefore come last, but a start on a knot remains a weak spot of the
 solver.
 
+### Loss between two lakes in flow and both levels
+
+The bound tied the loss in a tunnel to its flow, and the flow to the levels. A
+small flow could thus run against the level difference at almost no cost and lift
+the lower lake. Planes `loss ≥ α H_a + β H_b + κ Q − c` below the actual loss
+`Q (H_a − H_b)` now follow where a solution violates them (`losses.rs`). Over a sill
+the simpler `loss ≥ |ΔH|^1.5 / √R` would be wrong, since two lakes below it differ in
+level without any flow.
+
+Paired `objective_bound` runs on identical saved schedules, four cores. The two
+rounds differ by 6 at most:
+
+| Case | Allowance (s) | Scope | Upper bound before → after | Gap before → after |
+| --- | ---: | --- | ---: | ---: |
+| `joined-lakes`, 7 days | 10 | Case | 462,748 → 462,291 | 0.104% → 0.005% |
+| `joined-lakes`, 7 days | 10 | Plan | 462,706 → 462,286 | 0.095% → 0.004% |
+| Tokke–Vinje, 15 March 2024, 7 days | 45 | Case | 1,744,277 → 1,743,747 | 9.062% → 9.029% |
+| Tokke–Vinje, 15 March 2024, 7 days | 45 | Plan | 1,647,054 → 1,646,315 | 2.983% → 2.937% |
+| Tokke–Vinje, 15 April 2020, 7 days | 45 | Case | 97,729 → 97,728 | 21.290% → 21.289% |
+| Tokke–Vinje, 15 April 2020, 7 days | 45 | Plan | 82,307 → 82,302 | 2.151% → 2.144% |
+| Tokke–Vinje, 1 September 2024, 7 days | 45 | Case | 5,795,820 → 5,795,014 | 0.366% → 0.352% |
+| Tokke–Vinje, 1 September 2024, 7 days | 45 | Plan | 5,789,751 → 5,788,957 | 0.261% → 0.247% |
+
+Three alternating cold runs of `check_gap` with a target of 0.01% reached it on
+`joined-lakes` after 2.3–2.6 s, where the version before stopped at 0.108% after the
+allowed 8 s. On Tokke–Vinje (30 s) income rose by 0.014% in March 2024 and 0.001% in
+September 2024. Bounds and times to the first schedule stayed within the spread
+between runs.
+
+**Why Tokke–Vinje gains so little.** The tunnel from Totak to Våmarvatn loses 81 MWh
+in the March schedule and 82 MWh in the bound, which is nothing beside a gap of 3 to
+9%. The price of friction is thus not what is missing. With the same on/off plan the
+bound sends 33.6 instead of 30.5 hm³ through this tunnel. Its generation at Vinje is
+worth about 360,000 more, mostly offset by the value of the water. Våmarvatn stands
+up to 0.6 m above Totak in more than half of the hours, also with the new planes:
+lifting water by so little costs almost no energy. A tighter bound must limit the flow by the levels, not price
+the loss.
+
+**Rough solutions.** The first version also added the planes in the two rough rounds
+whose prices narrow the volumes. With the plan fixed, March 2024 then ended at
+1,648,328, above the 1,647,054 without any planes: the rough bound rose from
+1,753,806 to 1,805,668, and the volumes stayed wider. Less steep planes (4 instead of
+30 losses per range) recovered only part of this and gained less otherwise.
+
 ### Prices of inflow, removed
 
 A former version priced an extra cubic metre of inflow by reservoir and hour, from
@@ -352,6 +396,7 @@ Vinjevatn, Byrtevatn and Venemo.
 | Remember the dispatched plans when the search starts again on finer steps | The best plan of a small watercourse in 11 instead of 10 of 14 runs, which is within the variation between runs |
 | Bound over time how far a tunnel can lift a lake above its supplier | The bound of the March 2024 week fell by 0.4%, those of four other cases by 0.07% at most. Most linear programs took up to twice as long |
 | Narrow the volumes again with the prices of the final linear program, as if the best income were known from the start | The bound of the March 2024 week fell by 0.4%, and by 0.03% more the next time |
+| Price stored energy, minimum flow or lake level more finely (toy models of one lake and unit, not Straum) | At most 0.02% of a gap that was already near zero. For a lake of 6 h at full flow all of its 0.45% came from fractional on/off decisions, and four chords instead of one closed nothing |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
 One known weakness remains. A dispatch can end where every small change raises

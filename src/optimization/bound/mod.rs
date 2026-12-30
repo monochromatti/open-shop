@@ -37,6 +37,7 @@ mod energy;
 mod gates;
 mod hydraulics;
 mod linearized;
+mod losses;
 mod master;
 mod model;
 mod passages;

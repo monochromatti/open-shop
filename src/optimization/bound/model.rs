@@ -16,7 +16,7 @@ use super::{
 use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
 use crate::optimization::{commitment, master::Master};
 use crate::{Bounds, Controls, Error, PreparedProblem, deadline::Deadline};
-use oximo::{ScipOptions, prelude::*, solvers::Scip};
+use oximo::{ScipOptions, expr::VarId, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
 
 /// Most linear programs solved before the tree or SCIP takes over.
@@ -346,7 +346,9 @@ impl Cuts<'_> {
                 smallest = Some(smallest.map_or(bound, |b: f64| b.min(bound)));
             }
             let allowed = budget(self.gap, self.feasible.unwrap_or(bound));
-            let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
+            let point = |v: VarId| solution.point[v.index()];
+            let mut rows = self.energy.violated(point, allowed);
+            rows.extend(self.energy.violated_losses(point, allowed));
             let settled = rows.is_empty() || (last - bound).abs() <= allowed;
             if accuracy <= finest && settled {
                 break;

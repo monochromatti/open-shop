@@ -10,6 +10,8 @@
 //!   tunnel      delivered = entering − loss,   loss ≥ R |Q|³
 //!   passage     the same with its least loss, and planes around its
 //!               discharge between two levels                  (passages.rs)
+//!   lakes       a tunnel or passage between two lakes: planes below the
+//!               loss Q (H_a − H_b) in the flow and both levels  (losses.rs)
 //!   junction    Σ drawn by units and leaving tunnels ≤ Σ delivered
 //!   unit        x + y = q h_source,   y ≥ q (h_outlet − lowest outlet head)
 //!               P ≤ α x + a q + c · on                              (surface.rs)
@@ -23,14 +25,15 @@
 //! the corners of their ranges (McCormick). Every row holds for all
 //! feasible schedules.
 //!
-//! The tangents to the loss and the unit planes are added where a solution
-//! of the master violates the physical law (cuts.rs).
+//! The tangents and planes below the loss and the unit planes are added where a
+//! solution of the master violates the physical law (cuts.rs).
 
 use super::{
     curves::upper_envelope,
     cuts::{EnergyRows, Store, TunnelStep, UnitRows, UnitStep},
     gates::{Branch, Gates, Position},
     hydraulics::Network,
+    losses::{Conduit, LossStep},
     passages::{End, PassageStep},
     relaxation::{storage_residual_bounds, tunnel_residual_bounds},
     surface::{PowerSurface, Reach},
@@ -283,6 +286,7 @@ impl<'m> Network<'_, 'm> {
         let mut units: Vec<_> = (0..nu).map(|g| account.power_law(g)).collect();
         let mut tunnels = Vec::new();
         let mut passages = Vec::new();
+        let mut losses = Vec::new();
         for (t, &j) in mesh.interval.iter().enumerate() {
             let mut step = account.step(t, j)?;
             for (g, rows) in units.iter_mut().enumerate() {
@@ -294,6 +298,7 @@ impl<'m> Network<'_, 'm> {
                 let branches = &mut gates.branches[e][t];
                 passages.extend(account.passage(&step, e, branches, &gates.positions[e][j])?);
                 tunnels.extend(account.convey(&mut step, e, x.into(), loss.into(), branches)?);
+                losses.extend(account.losses(&step, e, branches, &gates.positions[e][j])?);
             }
             for g in 0..nu {
                 account.deliver(&mut step, g);
@@ -320,6 +325,7 @@ impl<'m> Network<'_, 'm> {
             stations,
             tunnels,
             passages,
+            losses,
             stores,
             hours: mesh.dt.clone(),
             price: highest_price(problem),
@@ -700,6 +706,48 @@ impl<'a, 'm> Account<'a, 'm> {
             }
         });
         Ok(result.collect())
+    }
+
+    /// The loss at each open position of a conduit between two levels that
+    /// follow from storage. Nothing would be gained at a junction, whose head
+    /// has no closer estimate than its range.
+    fn losses(
+        &self,
+        step: &Step<'m>,
+        e: usize,
+        branches: &[Branch<'m>],
+        positions: &[Position],
+    ) -> Result<Vec<LossStep>, Error> {
+        let Some(link) = self.problem.data.topology.tunnels[e].receiving_link() else {
+            return Ok(vec![]);
+        };
+        if link.ends.iter().any(|&n| self.is_junction(n)) {
+            return Ok(vec![]);
+        }
+        let [source, target] = [self.end(step, link.ends[0])?, self.end(step, link.ends[1])?];
+        let laws = branches.iter().filter_map(|branch| {
+            let law = match link.loss.passage() {
+                Some(passage) => Conduit::Passage {
+                    passage: std::sync::Arc::clone(passage),
+                    openings: positions[branch.position].range,
+                },
+                None if branch.resistance > 0. && branch.resistance_max.is_finite() => {
+                    Conduit::Full(Bounds::new(branch.resistance, branch.resistance_max))
+                }
+                None => return None,
+            };
+            Some(LossStep {
+                t: step.t,
+                flow: id(branch.flow),
+                loss: branch.loss?,
+                chosen: branch.chosen,
+                range: branch.range,
+                source: source.clone(),
+                target: target.clone(),
+                law,
+            })
+        });
+        Ok(laws.collect())
     }
 
     /// Head of node `n` with its linear estimates.

@@ -522,6 +522,25 @@ fn shallow_lake_case() -> ScheduleCase {
     case
 }
 
+/// The plant draws from the smaller of two lakes, which an open tunnel joins.
+fn joined_lakes_case(tunnel: Passage) -> ScheduleCase {
+    let mut case = shallow_lake_case();
+    let lake = |name: &str, storage: f64, initial_storage: f64, slope: f64| Reservoir {
+        storage: Bounds::new(0., storage),
+        initial_storage,
+        water_value: 0.006,
+        ..lake(name, sloping(60., slope))
+    };
+    case.system.reservoirs = vec![
+        lake("Lake", 1e5, 4e4, 6e-5),
+        lake("Upper", 4e5, 2.4e5, 1.5e-5),
+    ];
+    let joining = Tunnel::new("Link", "Upper", "Lake", 40., tunnel);
+    case.system.tunnels.push(joining);
+    set_inflow(&mut case, "Upper", vec![4.; 3]);
+    case
+}
+
 /// The highest income over every on/off plan, each solved by itself, and the
 /// number of plans that can run.
 fn best_of_all_plans(case: &ScheduleCase, options: &SolveOptions) -> (f64, usize) {
@@ -547,15 +566,13 @@ fn best_of_all_plans(case: &ScheduleCase, options: &SolveOptions) -> (f64, usize
     (best, solved)
 }
 
-#[test]
-fn no_commitment_exceeds_the_reported_bound() {
-    let case = shallow_lake_case();
+fn assert_no_plan_exceeds_the_bound(case: &ScheduleCase, gaps: &[f64]) {
     let options = SolveOptions::default();
-    let (best, solved) = best_of_all_plans(&case, &options);
+    let (best, solved) = best_of_all_plans(case, &options);
     assert!(solved > 32, "only {solved} plans can run");
-    for gap in [1e-2, 1e-4] {
+    for &gap in gaps {
         // The power envelopes of a complete plan can leave some gap.
-        let result = SchedulingProblem::new(&case)
+        let result = SchedulingProblem::new(case)
             .unwrap()
             .solve(&SolveOptions {
                 max_relative_gap: Some(gap),
@@ -571,6 +588,25 @@ fn no_commitment_exceeds_the_reported_bound() {
         assert!(bound <= best * (1. + allowed), "{bound} far above {best}");
         assert!(value >= best - gap * best, "{value} against {best}");
     }
+}
+
+#[test]
+fn no_commitment_exceeds_the_reported_bound() {
+    assert_no_plan_exceeds_the_bound(&shallow_lake_case(), &[1e-2, 1e-4]);
+}
+
+#[test]
+fn no_commitment_exceeds_the_bound_of_lakes_joined_by_a_tunnel() {
+    assert_no_plan_exceeds_the_bound(
+        &joined_lakes_case(Element::loss(0.004).into()),
+        &[1e-2, 1e-4],
+    );
+}
+
+#[test]
+fn no_commitment_exceeds_the_bound_of_lakes_joined_over_a_sill() {
+    let sill = Passage::new(vec![Element::loss(0.004), Element::Sill { level: 62. }]);
+    assert_no_plan_exceeds_the_bound(&joined_lakes_case(sill), &[1e-2]);
 }
 
 #[test]

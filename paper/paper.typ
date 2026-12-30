@@ -2899,6 +2899,49 @@ narrower than that of the levels during the step, and @eq:volume-step
 limits the volumes themselves. In the spatial search the opening stays free within
 its range, so the bound may choose it anew in every hydraulic step.
 
+=== Loss between two lakes
+<sec:lake-loss>
+
+The friction tangents price the flow of a tunnel alone, and the rows of the level
+difference enclose the flow alone. Between two lakes a small flow against the level
+difference then costs almost nothing in the relaxation, and lifts the lower lake.
+The loss, however, is the product of both. With the levels $H_a, H_b$ at the ends,
+
+$ ell = Q (H_a - H_b). $
+
+For any slopes $alpha, beta, kappa$ let
+
+$ c = max (alpha H_a + beta H_b + kappa Q - Q (H_a - H_b)) $
+
+over all levels and flows that satisfy the law of the tunnel. Then
+$ell >= alpha H_a + beta H_b + kappa Q - c$ at each of them. As for the planes of
+@sec:passage-bounds, the slopes come from a linear program over a sample of the law,
+and only $c$ must be a bound.
+
+In a full tunnel $H_a - H_b = R Q abs(Q)$. With $beta = -alpha$ the levels drop
+out, and
+
+$ c = max_Q (alpha R Q abs(Q) + kappa Q - R abs(Q)^3) $
+
+lies at an end of the flow range, at $Q = 0$ or, with $Q = s r$ and $s = plus.minus 1$,
+at $3 r = s alpha plus.minus sqrt(alpha^2 + 3 s kappa \/ R)$. The maximand is linear in
+$R$, so the two extremes of the resistance suffice for a gate. For flow in one
+direction and $alpha = 2 a$, $kappa = -R a^2$ the plane is
+$ell >= 2 a (H_a - H_b) - R a^2 Q$, which restates $R Q (Q - a)^2 >= 0$.
+
+In a passage we use the level $N(H_r, q)$ that a flow $q >= 0$ into the level $H_r$
+needs. On a cell $[h_0, h_1] times [q_0, q_1]$ the supplying level lies between
+$N(h_0, q_0)$ at the widest opening and $N(h_1, q_1)$ at the narrowest. The
+maximand is linear in each of $H_a$, $H_b$ and $Q$, so on this box it is greatest at
+a corner. Halving the cell with the largest corner value approaches $c$ from above.
+Where both levels lie at or below the sill, $Q = 0$ and no loss belongs to their
+difference. The corners of that region enter $c$ too.
+
+With listed positions, let $m$ be the greatest value of $alpha H_a + beta H_b - c$ over
+the reachable levels. The loss of position $k$ is then at least
+$alpha H_a + beta H_b + kappa q_k - c - (1 - w_k) m$. The planes are left out of the rough
+solutions that narrow the volumes, because they lower the accuracy of those.
+
 === Pricing the continuous master before branching
 <sec:pricing>
 

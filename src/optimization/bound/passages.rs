@@ -90,7 +90,7 @@ impl End {
     }
 }
 
-fn value(form: &LinearTerms<'_>, x: impl Fn(VarId) -> f64) -> f64 {
+pub(super) fn value(form: &LinearTerms<'_>, x: impl Fn(VarId) -> f64) -> f64 {
     let terms = form.coeffs.iter().map(|&(v, a)| a * x(v));
     form.constant + terms.sum::<f64>()
 }
@@ -215,18 +215,7 @@ impl PassageStep {
             terms.push((chosen, -least / scale));
             upper -= least;
         }
-        terms.sort_unstable_by_key(|&(v, _)| v.index());
-        terms.dedup_by(|next, kept| {
-            let same = next.0 == kept.0;
-            if same {
-                kept.1 += next.1;
-            }
-            same
-        });
-        Cut {
-            terms,
-            upper: upper / scale,
-        }
+        Cut::new(terms, upper / scale)
     }
 }
 
@@ -251,14 +240,14 @@ struct Side<'a> {
 /// A part of the law: a range of the level that determines the other one, and
 /// a range of the flow with its magnitude.
 #[derive(Clone, Copy)]
-struct Cell {
-    /// Largest `Q − α H_s − β H_r` that it can hold.
-    ceiling: f64,
+pub(super) struct Cell {
+    /// Largest value of the sought quantity that it can hold.
+    pub ceiling: f64,
     /// Whether the flow leaves the supplying end.
-    supplied: bool,
-    level: Bounds,
+    pub supplied: bool,
+    pub level: Bounds,
     /// Magnitude of the flow.
-    flow: Bounds,
+    pub flow: Bounds,
 }
 
 impl Ord for Cell {
@@ -277,6 +266,65 @@ impl PartialEq for Cell {
     }
 }
 impl Eq for Cell {}
+
+/// An upper bound on the maximum over the cells and `floor`, at most `accuracy`
+/// above it unless the cells run out. `ceiling` bounds the values that a cell
+/// holds, exactly for a cell that is a point, and is none for an empty cell.
+pub(super) fn greatest(
+    cells: impl Iterator<Item = Cell>,
+    floor: f64,
+    accuracy: f64,
+    ceiling: impl Fn(&Cell) -> Option<f64>,
+    by_level: impl Fn(&Cell) -> bool,
+) -> f64 {
+    let mut attained = floor;
+    let mut open = BinaryHeap::new();
+    let mut add = |cell: Cell, open: &mut BinaryHeap<Cell>| {
+        if let Some(most) = ceiling(&cell) {
+            // The law itself at one corner of the cell.
+            let corner = Cell {
+                level: Bounds::new(cell.level.min, cell.level.min),
+                flow: Bounds::new(cell.flow.min, cell.flow.min),
+                ..cell
+            };
+            if let Some(value) = ceiling(&corner) {
+                attained = attained.max(value);
+            }
+            open.push(Cell {
+                ceiling: most,
+                ..cell
+            });
+        }
+        attained
+    };
+    let mut best = floor;
+    for cell in cells {
+        best = add(cell, &mut open);
+    }
+    for _ in 0..CELLS {
+        if open
+            .peek()
+            .is_none_or(|c: &Cell| c.ceiling <= best + accuracy)
+        {
+            break;
+        }
+        let cell = open.pop().unwrap();
+        let halves = |b: Bounds| {
+            let middle = 0.5 * (b.min + b.max);
+            [Bounds::new(b.min, middle), Bounds::new(middle, b.max)]
+        };
+        if by_level(&cell) {
+            for level in halves(cell.level) {
+                best = add(Cell { level, ..cell }, &mut open);
+            }
+        } else {
+            for flow in halves(cell.flow) {
+                best = add(Cell { flow, ..cell }, &mut open);
+            }
+        }
+    }
+    open.peek().map_or(floor, |c| c.ceiling.max(floor))
+}
 
 impl<'a> Side<'a> {
     fn new(
@@ -412,53 +460,17 @@ impl<'a> Side<'a> {
             .dry()
             .map(|[s, r]| -slopes[0] * s - slopes[1] * r)
             .unwrap_or(f64::NEG_INFINITY);
-        let mut attained = dry;
-        let mut open = BinaryHeap::new();
-        let mut add = |cell: Cell, open: &mut BinaryHeap<Cell>| {
-            if let Some(ceiling) = self.ceiling(&cell, slopes) {
-                // The law itself at one corner of the cell.
-                let corner = Cell {
-                    level: Bounds::new(cell.level.min, cell.level.min),
-                    flow: Bounds::new(cell.flow.min, cell.flow.min),
-                    ..cell
-                };
-                if let Some(value) = self.ceiling(&corner, slopes) {
-                    attained = attained.max(value);
-                }
-                open.push(Cell { ceiling, ..cell });
-            }
-            attained
-        };
-        let mut best = dry;
-        for cell in self.cells() {
-            best = add(cell, &mut open);
-        }
-        for _ in 0..CELLS {
-            if open
-                .peek()
-                .is_none_or(|c: &Cell| c.ceiling <= best + accuracy)
-            {
-                break;
-            }
-            let cell = open.pop().unwrap();
+        greatest(
+            self.cells(),
+            dry,
+            accuracy,
+            |cell| self.ceiling(cell, slopes),
             // Divide the direction that contributes more to the ceiling.
-            let slope = slopes[usize::from(cell.supplied)].abs();
-            let by_level = slope * (cell.level.max - cell.level.min);
-            let halves = |b: Bounds| {
-                let middle = 0.5 * (b.min + b.max);
-                [Bounds::new(b.min, middle), Bounds::new(middle, b.max)]
-            };
-            if by_level > cell.flow.max - cell.flow.min {
-                for level in halves(cell.level) {
-                    best = add(Cell { level, ..cell }, &mut open);
-                }
-            } else {
-                for flow in halves(cell.flow) {
-                    best = add(Cell { flow, ..cell }, &mut open);
-                }
-            }
-        }
-        open.peek().map_or(dry, |c| c.ceiling.max(dry))
+            |cell| {
+                let slope = slopes[usize::from(cell.supplied)].abs();
+                slope * (cell.level.max - cell.level.min) > cell.flow.max - cell.flow.min
+            },
+        )
     }
 
     /// Points `(H_s, H_r, Q)` of the law.
