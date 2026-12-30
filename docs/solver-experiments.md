@@ -98,6 +98,59 @@ The tree search does not get past its first node on week-long cases: for April
 simplex. The interior-point solver needs 2–7 seconds but cannot warm-start a
 neighbouring node.
 
+### Least flows met by whole units
+
+A river below a plant often needs a least flow, which a running unit supplies and
+a bypass must supply otherwise. The linear programs avoided the bypass by running
+the unit for a fraction of every hour. One row per limit now forbids it
+(`minimums.rs`): `bypass ≥ r (1 − on)` for one unit and a least flow `r`.
+
+The measurements in this section come from branch `claude/ecstatic-heisenberg-ijgzjr`,
+which also divides ranges in the search. A paired test without that division follows in
+"Why Tokke–Vinje keeps a wide gap".
+
+One day of Tokke–Vinje showed the cause. For 10 October 2022 the gap was 0.14%, but
+0.008% with the schedule's on/off plan kept, so the physics was not to blame. Lio
+ran at about 0.6 for ten hours to help supply the 14 m³/s that Vest-Vassdraget needs. The added
+rows lower the first linear program's bound by 0.09%.
+
+`check_gap` without a known schedule, old and new version side by side on two
+cores each. The three spring weeks ran twice with the same results:
+
+| Tokke–Vinje case | Allowance (s) | Gap before | Gap now | Income |
+| --- | ---: | ---: | ---: | ---: |
+| 15 April 2020, 7 days | 60 | 16.2% | 13.6% | +0.5% |
+| 15 March 2024, 7 days | 60 | 11.0% | 8.1% | +2.2% |
+| 15 April 2021, 7 days | 60 | 8.2% | 4.9% | +2.3% |
+| 16 January 2023, 1 day | 25 | 3.3% | 2.2% | +0.08% |
+| 10 October 2022, 1 day | 40 | 0.126% | 0.023–0.027% | +0.004% |
+| 16 October 2023, 1 day | 25 | 0.31% | 0.29% | equal |
+| 11 July 2022, 1 day | 25 | 0.35% | 0.35% | equal |
+| 5 June 2023, 1 day | 25 | 0.16% | 0.16% | equal |
+
+- The gain is largest where little water flows. In June 2023 the week's bound did
+  not change at all.
+- For the week of 10 October 2022, `objective_bound` with 60 seconds gives 0.327%
+  instead of 0.357% for a saved schedule. `check_gap` gave a 0.03% lower bound,
+  but 0.07% less income in its single run.
+- The one day still does not close: 0.018% after 420 seconds. The units of Vinje,
+  Songa and Kjela remain fractional in the hours of highest price.
+- The synthetic 24-hour cases have no such limits and did not change.
+
+SCIP's own cuts lead to the same rows, but only if its presolve may replace
+columns by sums of others (`presolving/donotaggr` off). The search forbids that
+so that it can read the ranges of volumes. With it forbidden, SCIP found no cuts at any
+separation setting, and the gap stayed at 0.12–0.14%. Adding the rows to the model
+serves the linear programs before the search too.
+
+Also tried on that day, without a clear gain: SCIP's fast (0.124%), default (0.132%)
+and aggressive (0.31%, still at the root after 40 seconds) separation. HiGHS on the root's linear rows left
+0.09% after 50 seconds, before the new rows.
+
+The bound stayed above known income in 111 runs with targets below that income. Of
+these, 54 were random cases with a least flow or power, with and without a price,
+and all of them used the new rows.
+
 ## Robustness
 
 **Settings.** Each of nine internal constants of the dispatch was multiplied
@@ -446,19 +499,18 @@ product of flow and head that is loose over a wide range of heads would look lik
 ### Why Tokke–Vinje keeps a wide gap
 
 **The schedules were poor.** Rivers here must carry a least flow. The linear program met it
-with a fraction of a unit in every hour, and the search takes its plans from there.
-Branch `claude/ecstatic-heisenberg-ijgzjr` (96a00f5) adds rows that let only whole units
-meet a least flow. We combined these rows with the planes above. Income of one cold solve
-with 60 s, next to 30 s solves with the planes alone:
+with a fraction of a unit in every hour, and the search takes its plans from there. The
+rows of "Least flows met by whole units" forbid that. `check_gap` without a known schedule,
+60 s, without and with these rows, in two alternating rounds:
 
-| Tokke–Vinje, 7 days | Planes alone | With least-flow rows |
-| --- | ---: | ---: |
-| 15 March 2024 | 1,603,617 | 1,658,817 |
-| 15 April 2020 | 83,956 | 93,992 |
+| Tokke–Vinje, 7 days | Income without → with | Upper bound without → with | Gap without → with |
+| --- | ---: | ---: | ---: |
+| 15 March 2024 | 1,603,617 → 1,658,817 | 1,772,791 → 1,762,238 and 1,762,296 | 10.55% → 6.24% |
+| 15 April 2020 | 83,956 → 93,992 | 98,204 and 98,202 → 96,617 | 16.97% → 2.79% |
+| 1 September 2024 | 5,775,048 → 5,774,898 | 5,797,506 and 5,797,573 → 5,796,646 | 0.39% → 0.38% |
 
-The new April schedule generates 21 GWh, where the old one generated 64.
-Running times differ, so the rows deserve a paired test before they are merged. Yet
-240 s instead of 45 s did not change the bounds, so time explains little there.
+The new April schedule generates 21 GWh, where the old one generated 64. More time does not
+replace the rows: 240 s instead of 45 s did not change the bounds.
 
 **What remains.** Bounds with both changes, 100 s, against the better schedules:
 
