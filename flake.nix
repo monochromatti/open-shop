@@ -1,5 +1,5 @@
 {
-  description = "Straum hydropower scheduling library";
+  description = "Fast hydropower scheduling with nonlinear hydraulics";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/419fe0f449b3fbe3bdd53d9840288db4509ec32e";
   inputs.rust-overlay = {
     url = "github:oxalica/rust-overlay";

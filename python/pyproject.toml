@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "straum"
-description = "Hydropower scheduling on connected watercourses"
+description = "Fast hydropower scheduling with nonlinear hydraulics"
 version = "0.9.0"
 license = "MIT"
 requires-python = ">=3.13"

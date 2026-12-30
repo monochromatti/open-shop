@@ -5,14 +5,9 @@ keeps the smaller points that have no issue.
 
 ## Solver
 
-- Find a first schedule sooner, above all on fourteen days and with spread-out
-  river arrivals into a small forebay
-  ([#111](https://github.com/monochromatti/straum/issues/111)).
 - Tighten the upper bound: water sent uphill between lakes, and a tree search that
   stops at its first linear program on week-long watercourses
   ([#112](https://github.com/monochromatti/straum/issues/112)).
-- Refine river arrivals only where the error is, on reaches whose travel time
-  depends on flow ([#107](https://github.com/monochromatti/straum/issues/107)).
 - Within a few seconds, small watercourses can miss their best plan, depending on
   which thread finishes first. Compare versions over repeated runs.
 - A schedule that misses a limit on the time steps of the case is compared with
@@ -28,9 +23,6 @@ keeps the smaller points that have no issue.
   ([#150](https://github.com/monochromatti/straum/issues/150)).
 - Import ProdRisk water values
   ([#155](https://github.com/monochromatti/straum/issues/155)).
-- Report the value of extra water on real watercourses, where the first-order
-  check still withholds it
-  ([#157](https://github.com/monochromatti/straum/issues/157)).
 
 ## Testing
 
