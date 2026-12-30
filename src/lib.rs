@@ -15,6 +15,8 @@ mod model;
 mod numerics;
 mod operation;
 mod optimization;
+#[cfg(feature = "record")]
+pub mod record;
 mod reserves;
 mod river;
 mod schedule;

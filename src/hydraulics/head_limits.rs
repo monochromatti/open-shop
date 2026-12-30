@@ -11,14 +11,15 @@ use crate::{Bounds, Efficiency, Unit, UnitMode};
 use num_dual::DualNum;
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
 /// A limit of a machine that a span of heads can exceed between its ends.
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum HeadSpanLimit {
     UpperPower,
     LowerPower,
     Efficiency,
     Flow,
 }
+#[derive(Debug)]
 pub(crate) struct HeadEnvelope {
     pub unit: Arc<Unit>,
     pub power: Bounds,
@@ -461,5 +462,66 @@ mod tests {
         assert!((gradient[0] - (f(a) - f(b)) / (2. * step)).abs() < 1e-8);
         assert!((h[(0, 0)] - (f(a) - 2. * f(x) + f(b)) / (step * step)).abs() < 1e-6);
         assert!(gradient[1].abs() + gradient[2].abs() < 1e-12);
+    }
+
+    /// Shaft power needs a limit between the ends of a head span exactly when it
+    /// does not rise with head at some flow: `q h η` of a turbine, `q h / η` of
+    /// a pump.
+    #[test]
+    fn power_is_limited_inside_a_head_span_where_it_does_not_rise_with_head() {
+        let heads = [40., 100., 160.];
+        let table = |values: [f64; 3]| {
+            let curve = |v: f64| crate::TableCurve::new(vec![1., 20.], vec![v, v]).unwrap();
+            Efficiency::Table(
+                crate::TurbineTable::new(
+                    heads.to_vec(),
+                    values.map(curve).to_vec(),
+                    vec![Bounds::new(1., 20.); 3],
+                    Default::default(),
+                )
+                .unwrap(),
+            )
+        };
+        let quadratic = |peak: f64, best_head: f64, head_curvature: f64| Efficiency::Quadratic {
+            peak,
+            best_flow: 10.,
+            flow_curvature: 0.0005,
+            best_head,
+            head_curvature,
+        };
+        let mut seen = [[false; 2]; 2];
+        for efficiency in [
+            table([0.8, 0.85, 0.9]),
+            table([0.2, 0.7, 0.9]),
+            table([0.9, 0.8, 0.3]),
+            quadratic(0.9, 100., 1e-5),
+            quadratic(0.9, 160., 5e-5),
+            quadratic(0.9, 40., 5e-5),
+        ] {
+            for (m, mode) in [UnitMode::Generate, UnitMode::Pump].into_iter().enumerate() {
+                let mut unit = Unit::new(
+                    "Unit",
+                    "Plant",
+                    Bounds::new(1., 20.),
+                    Bounds::new(0., 100.),
+                    Bounds::new(heads[0], heads[2]),
+                    efficiency.clone(),
+                );
+                unit.mode = mode;
+                let power = |q: f64, h: f64| match mode {
+                    UnitMode::Generate => q * h * efficiency.trial_value(q, h),
+                    UnitMode::Pump => q * h / efficiency.trial_value(q, h),
+                };
+                let falls = [1., 10., 20.].iter().any(|&q| {
+                    (0..120).any(|k| {
+                        let h = heads[0] + f64::from(k);
+                        power(q, h + 1.) < power(q, h)
+                    })
+                });
+                assert_eq!(required_constraints(&unit).head_span.power, falls);
+                seen[m][usize::from(falls)] = true;
+            }
+        }
+        assert_eq!(seen, [[true; 2]; 2]);
     }
 }

@@ -291,6 +291,53 @@ orders of the variables tried. With the laws written after them it succeeds in a
 four. The laws therefore come last, but a start on a knot remains a weak spot of the
 solver.
 
+### Behaviour that no test noticed
+
+Changing the code at random places showed behaviour whose removal passed every
+test. Each was then switched off in turn. A week of `fixed`, `small-forebay` and
+`mixed-valley` and a day of Tokke–Vinje were solved three times for 8 s each:
+
+| Switched off | Income | Upper bound |
+| --- | --- | --- |
+| Counting the timing of water entering a river when time steps are divided | within 0.03% | within 0.0001% |
+| Energy of water spilled from a lake, in the energy account | within 0.03% | within 0.0003% |
+| Limit at zero on tunnel flow into a river, in Newton's method | within 0.03% | within 0.0003% |
+
+Equal runs on Tokke–Vinje differ as much, some of them beside a running build. The
+rules stay, because they state the physics and cost nothing. None can make a bound
+invalid: leaving out spilled energy only loosens it. The time steps kept when a
+problem advances by an hour did not matter either: with or without them the first
+verified schedule came after 0.01–0.04 s, with the same income to 0.001%.
+
+Three rules did matter and now have a test. Without the transport resolution of
+the schedule, a restart placed 3,823 m³ of 43,285 m³ wrongly in time instead of 13 m³.
+The others are the check of the grid of a schedule and the rule for where the power
+of a pump rises with head.
+
+**Outlets beside a station.** The range of heads at which a junction balances its
+water was not computed if one of its tunnels discharged into a river. Such a tunnel
+now takes water by its own law and never returns any. One lake feeds a hub with a
+30 m³/s unit and an open outlet, over twelve hours, with a target gap of 1% and an
+allowance of 8 s (two equal runs each):
+
+| Loss factor of feeder, outlet | Before | After |
+| --- | ---: | ---: |
+| 0.02, 0.1 | 47% after 8 s | 0.4 s |
+| 0.02, 0.4 | 1.7–2.4 s | 0.1 s |
+| 0.01, 0.1 | 0.3–0.4 s | 0.1 s |
+| 0.005, 0.2 | 0.1 s | under 0.1 s |
+
+In 40 random cases of this kind no known schedule earned more than the new bound.
+Tokke–Vinje and the synthetic cases have no such outlet.
+
+A weakness remains. With a feeder loss of 0.06 the bound is still twice the income
+after 5 s, also without a river. Over 24 hours the gap of the first case fell from
+46% to 16% after 12 s, and stayed above 1% for 40 s. The schedules are good: a steady
+hour worked out by hand agrees with them. Probably the linear program lets the outlet
+pass less water than the head of the hub drives through it. Two attempts gave
+nothing: friction and head planes for the outlet in the energy account, and treating
+the outlet as no supplier when looking for the lake that feeds a unit.
+
 ### Loss between two lakes in flow and both levels
 
 The bound tied the loss in a tunnel to its flow, and the flow to the levels. A

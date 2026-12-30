@@ -22,9 +22,18 @@ num-dual = { version = "0.16", default-features = false, features = ["nalgebra"]
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+serde_json = { version = "1", optional = true }
+
+[features]
+# Record solver problems to compare revisions, see scripts/compare_problems.py.
+record = ["dep:serde_json"]
 
 [dev-dependencies]
 serde_json = "1"
+
+[[example]]
+name = "record"
+required-features = ["record"]
 
 # Optimizing across code units adds a third to the test build and little speed.
 [profile.dev]

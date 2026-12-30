@@ -485,6 +485,36 @@ fn finer_replay_refines_transport_without_new_gate_decisions() {
     assert!(errors[0] > 1. && errors[3] < errors[0] * 0.1, "{errors:?}");
 }
 #[test]
+fn a_restart_routes_the_remaining_water_as_the_schedule_did() {
+    let case = network(1);
+    let problem = SchedulingProblem::new(&case).unwrap();
+    let mut schedule = problem.reconstruct(&prescribed_releases()).unwrap();
+    for _ in 0..3 {
+        let replay = problem.validate_replay(&schedule, &TimeAccuracy::default());
+        schedule = replay.unwrap().0;
+    }
+    let outlet = |s: &Schedule, from: f64| -> f64 {
+        let volumes = s.river_arrival_volume[3].iter();
+        let steps = s.time.river_arrival(3).iter().zip(volumes);
+        steps.filter(|(t, _)| **t >= from).map(|(_, v)| v).sum()
+    };
+    let rest = problem.restart_case(&schedule, 0.5).unwrap();
+    let mut controls = prescribed_releases();
+    for row in &mut controls.river_withdrawal {
+        row.remove(0);
+    }
+    let error = |substeps: usize| {
+        let rest = ScheduleCase {
+            transport_substeps: substeps,
+            ..rest.clone()
+        };
+        let arrived = outlet(&reconstruct(&rest, &controls), 0.5);
+        (arrived - outlet(&schedule, 0.5)).abs()
+    };
+    // The finer replays divided the river steps of the case further.
+    assert!(error(rest.transport_substeps) < 0.1 * error(case.transport_substeps));
+}
+#[test]
 fn invalid_delay_domains_probabilities_and_subdivisions_are_rejected() {
     assert!(DelayCurve::new(0., vec![0., 1.], vec![0.9]).is_err());
     assert!(DelayCurve::new(0., vec![0., 1.], vec![1., 0.1]).is_err());
