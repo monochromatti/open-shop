@@ -691,22 +691,25 @@ impl LimitEquations {
         for (i, limit) in limits.iter().enumerate() {
             let input = &limit.input;
             let mut recorded = None;
-            match &limit.measured {
-                Measured::FlowOrPower(quantity) => {
+            match (&limit.measured, limit.place) {
+                (Measured::FlowOrPower(quantity), place) => {
                     recorded = record(&integrals, input, quantity)?;
-                    if let Place::Moments(stream) = limit.place {
+                    if let Place::Moments(stream) = place {
                         data.observe_moments(&integrals, limit, stream);
                     } else {
                         let windows = mean_windows(&integrals, input, quantity)?;
                         data.observe(case, i, limit, windows)?;
                     }
                 }
-                Measured::Stored(stored) if limit.place == Place::Windows => {
+                (Measured::Stored(stored), Place::Windows) => {
                     let windows = stored_windows(&integrals, input, *stored)?;
                     data.observe(case, i, limit, windows)?;
                 }
+                (_, Place::Windows | Place::Moments(_)) => {
+                    unreachable!("only a flow, power, storage or level has windows")
+                }
                 // Ranges and equations of the objects impose the others.
-                _ => {}
+                (_, Place::Narrowing | Place::LevelRange(_) | Place::Head | Place::OpenGates) => {}
             }
             data.recorded.push(recorded);
         }
