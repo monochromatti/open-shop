@@ -1,4 +1,4 @@
-# Straum
+<h1><img src="docs/images/straum.svg" alt="Straum" width="400"></h1>
 
 Straum is a Rust library for fast hydropower scheduling with nonlinear hydraulics.
 Given electricity prices, inflows, and operating limits, it chooses when units
