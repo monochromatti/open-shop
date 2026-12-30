@@ -238,7 +238,8 @@ pub(crate) fn constrain_hydraulics<'a>(
     zero: Expr<'a>,
 ) -> Result<(), Error> {
     use crate::{
-        numerics::LinearForm, optimization::constitutive::Equation, optimization::nlp::linear_form,
+        numerics::VariableForm, optimization::constitutive::Equation,
+        optimization::nlp::linear_form,
     };
     use std::sync::Arc;
     let case = problem.case();
@@ -307,7 +308,7 @@ pub(crate) fn constrain_hydraulics<'a>(
                 let mut change = zero;
                 // Activation changes the discharge of the plant, not the
                 // scheduled levels.
-                let mut plant_flow = LinearForm::default();
+                let mut plant_flow = VariableForm::default();
                 for (i, &g) in members.iter().enumerate() {
                     let q = reserve_q[[d, flow_index[offset + i] + t]];
                     let scale = s.units[g].flow.max.max(1.);

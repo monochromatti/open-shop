@@ -521,10 +521,7 @@ fn reference_fluxes(
                     coefficients,
                 };
                 let column = if q.coefficients.is_empty() {
-                    LinearForm {
-                        constant: fraction.data(q.constant).value,
-                        ..Default::default()
-                    }
+                    LinearForm::constant(fraction.data(q.constant).value)
                 } else {
                     let index = primary_columns + transfers.len();
                     transfers.push(TransferEquation::Fraction {

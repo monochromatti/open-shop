@@ -40,7 +40,7 @@ use crate::{
         head_limits::{HeadEnvelope, HeadLimit},
         machine_head,
     },
-    numerics::{LinearForm, time_grid::TimeDiscretization},
+    numerics::{VariableForm, time_grid::TimeDiscretization},
     operation::data::{TunnelPosition, output_range, output_scales},
     optimization::{
         constitutive::{Equation, PhysicalFunction, Term},
@@ -238,8 +238,8 @@ impl<'m> Variables<'m> {
 }
 
 /// `scale x`, as an input of a physical law.
-fn scaled(x: Var<'_>, scale: f64) -> LinearForm {
-    LinearForm::variable(x.var_id().unwrap().index(), scale)
+fn scaled(x: Var<'_>, scale: f64) -> VariableForm {
+    VariableForm::variable(x.var_id().unwrap().index(), scale)
 }
 
 fn middle(range: Bounds) -> f64 {
@@ -568,7 +568,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         Ok(())
     }
 
-    fn opening(&self, at: &Instant<'_>, e: usize) -> Result<Option<LinearForm>, Error> {
+    fn opening(&self, at: &Instant<'_>, e: usize) -> Result<Option<VariableForm>, Error> {
         self.held.gate[e][at.j]
             .map(|b| nlp::linear_form(self.m, b))
             .transpose()
@@ -611,10 +611,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         let above = (flow.min < limits.min).then_some(above);
         for (limit, bounds) in below.into_iter().chain(above) {
             let heads = [nlp::linear_form(m, source)?, nlp::linear_form(m, target)?];
-            let limit = LinearForm {
-                constant: limit,
-                ..Default::default()
-            };
+            let limit = VariableForm::constant(limit);
             let residual = Equation::tunnel(p, e, position, heads, limit, self.opening(at, e)?);
             self.laws
                 .extend(residual.map(|law| Equation { bounds, ..law }));

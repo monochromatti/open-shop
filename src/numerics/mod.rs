@@ -4,19 +4,41 @@ pub(crate) mod accuracy;
 pub(crate) mod curve;
 pub(crate) mod time_grid;
 
-/// Sparse affine expression `c + Σᵢ aᵢ xᵢ` in physical rates or numerical variables.
+use std::{collections::BTreeMap, marker::PhantomData};
+
+/// `xᵢ` is a discharge in m³/s, a column of `river::DischargeColumns` or a
+/// transfer after them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Discharge;
+
+/// `xᵢ` is a variable of an optimization model, in the units of the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ModelVariable;
+
+/// Sparse affine expression `c + Σᵢ aᵢ xᵢ`. `X` tells what `xᵢ` is, so that an
+/// index of one kind cannot be taken for another.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct LinearForm {
+pub(crate) struct LinearForm<X = Discharge> {
     pub constant: f64,
-    pub coefficients: std::collections::BTreeMap<usize, f64>,
+    pub coefficients: BTreeMap<usize, f64>,
+    over: PhantomData<X>,
 }
 
-impl LinearForm {
-    pub fn variable(index: usize, coefficient: f64) -> Self {
+pub(crate) type VariableForm = LinearForm<ModelVariable>;
+
+impl<X> LinearForm<X> {
+    pub fn new(constant: f64, coefficients: BTreeMap<usize, f64>) -> Self {
         Self {
-            constant: 0.,
-            coefficients: std::collections::BTreeMap::from([(index, coefficient)]),
+            constant,
+            coefficients,
+            over: PhantomData,
         }
+    }
+    pub fn constant(value: f64) -> Self {
+        Self::new(value, BTreeMap::new())
+    }
+    pub fn variable(index: usize, coefficient: f64) -> Self {
+        Self::new(0., [(index, coefficient)].into())
     }
     pub fn scaled(mut self, scale: f64) -> Self {
         self.constant *= scale;

@@ -10,6 +10,7 @@ pub(crate) mod sqp;
 
 use std::sync::Arc;
 
+use crate::numerics::{LinearForm, VariableForm};
 use crate::optimization::constitutive::{Equation, Nlp};
 use oximo::{
     Model,
@@ -65,19 +66,18 @@ impl SolverStatus {
 pub(crate) fn linear_form(
     model: &Model,
     expression: oximo::expr::Expr<'_>,
-) -> Result<crate::numerics::LinearForm, Error> {
+) -> Result<VariableForm, Error> {
     let arena = model.arena();
     let linear = extract_linear(&arena, expression.id())
         .ok_or_else(|| Error::Model("local physical input must be affine".into()))?;
-    Ok(crate::numerics::LinearForm {
-        constant: linear.constant,
-        coefficients: linear.coeffs.iter().map(|(i, c)| (i.index(), *c)).collect(),
-    })
+    let coefficients = linear.coeffs.iter().map(|(i, c)| (i.index(), *c));
+    Ok(VariableForm::new(linear.constant, coefficients.collect()))
 }
 
-/// Convert a prepared sparse linear form at the equation-assembly boundary.
+/// A form in discharges as an expression of the model, from the expression of
+/// every discharge.
 pub(crate) fn linear_expression<'a>(
-    form: &crate::numerics::LinearForm,
+    form: &LinearForm,
     columns: &[oximo::expr::Expr<'a>],
     zero: oximo::expr::Expr<'a>,
 ) -> oximo::expr::Expr<'a> {

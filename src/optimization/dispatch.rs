@@ -50,7 +50,7 @@ use crate::operation::points::{HeldDispatch, OperatingPoints};
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve, UnitMode,
     deadline::Deadline,
-    numerics::LinearForm,
+    numerics::VariableForm,
     optimization::{Var, rows},
     river::TransferEquation,
 };
@@ -467,7 +467,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     m.set_initial(rf[[k]], value / flow_scale)?;
                     let input = release(columns, flow);
                     self.laws.push(Equation {
-                        linear: LinearForm::variable(var_index(rf[[k]]), -flow_scale),
+                        linear: VariableForm::variable(var_index(rf[[k]]), -flow_scale),
                         terms: vec![unary(
                             PhysicalFunction::Transfer(fraction.clone()),
                             nlp::linear_form(m, input)?,
@@ -671,13 +671,13 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             reservoir.level.trial_level(reservoir.initial_storage),
                         )?;
                         self.laws.push(Equation {
-                            linear: LinearForm::variable(var_index(level), -1.),
+                            linear: VariableForm::variable(var_index(level), -1.),
                             terms: vec![unary(
                                 PhysicalFunction::Table(Arc::new(c.clone())),
-                                LinearForm {
-                                    constant: reservoir.storage.min,
-                                    coefficients: [(var_index(storage), range)].into(),
-                                },
+                                VariableForm::new(
+                                    reservoir.storage.min,
+                                    [(var_index(storage), range)].into(),
+                                ),
                                 1.,
                             )],
                             bounds: Bounds::new(0., 0.),
@@ -762,29 +762,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
                         .start
                         .map_or(c.trial_mean_level(before, after), |p| p.head[r][t]);
                     m.set_initial(level, guess.clamp(lo, hi))?;
-                    let path = {
-                        let arena = m.arena();
-                        vertices
-                            .iter()
-                            .map(|(fraction, volume)| {
-                                let linear = oximo::expr::extract_linear(&arena, volume.id())
-                                    .ok_or_else(|| {
-                                        Error::Model("storage path must be affine".into())
-                                    })?;
-                                Ok((
-                                    *fraction,
-                                    LinearForm {
-                                        constant: linear.constant,
-                                        coefficients: linear
-                                            .coeffs
-                                            .iter()
-                                            .map(|(v, c)| (v.index(), *c))
-                                            .collect(),
-                                    },
-                                ))
-                            })
-                            .collect::<Result<Vec<_>, Error>>()?
-                    };
+                    let path = (vertices.iter())
+                        .map(|&(fraction, volume)| Ok((fraction, nlp::linear_form(m, volume)?)))
+                        .collect::<Result<_, Error>>()?;
                     self.laws.push(
                         StorageHeadEquation {
                             curve: self.x.curves[k].clone(),
@@ -846,7 +826,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let volume = path[j].1 * (1. - w) + path[j + 1].1 * w;
                 let input = nlp::linear_form(m, volume)?;
                 self.laws.push(Equation {
-                    linear: LinearForm::variable(var_index(floor), -1.),
+                    linear: VariableForm::variable(var_index(floor), -1.),
                     terms: vec![Term {
                         function: PhysicalFunction::StorageMean(curve.clone()),
                         inputs: [input.clone(), input, Default::default()],
@@ -941,8 +921,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     e,
                     law,
                     [source?, target?],
-                    LinearForm::variable(var_index(tunnel_flow), scale),
-                    self.x.gate[e][j].map(|b| LinearForm::variable(var_index(b), 1.)),
+                    VariableForm::variable(var_index(tunnel_flow), scale),
+                    self.x.gate[e][j].map(|b| VariableForm::variable(var_index(b), 1.)),
                 ));
             }
         }
@@ -1052,9 +1032,9 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     if u.head.min < 0. {
                         constraint!(m, flow * head_var / unit_scale >= 0.);
                     }
-                    let q_form = LinearForm::variable(var_index(q), unit_scale);
-                    let h_form = LinearForm::variable(var_index(head_var), 1.);
-                    let mut plant_flow = LinearForm::default();
+                    let q_form = VariableForm::variable(var_index(q), unit_scale);
+                    let h_form = VariableForm::variable(var_index(head_var), 1.);
+                    let mut plant_flow = VariableForm::default();
                     for &i in &topology.plant_units[plant] {
                         let q = var_index(self.unit_flow_at(i, mesh.grid[t]));
                         plant_flow.coefficients.insert(q, self.scale.unit[i]);
@@ -1094,7 +1074,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                                     .clamp(limits.power.min / scale, limits.power.max / scale),
                             )?;
                             self.laws.push(Equation {
-                                linear: LinearForm::variable(var_index(power_var), -1.),
+                                linear: VariableForm::variable(var_index(power_var), -1.),
                                 terms: std::mem::take(&mut energy),
                                 bounds: Bounds::new(0., 0.),
                             });
@@ -1106,7 +1086,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
                             machine.clone(),
                             q_form,
                             h_form,
-                            LinearForm::variable(var_index(power_var), scale),
+                            VariableForm::variable(var_index(power_var), scale),
                             unit_scale,
                             scale,
                             operating.machine_domains[g],
@@ -1472,7 +1452,7 @@ fn var_index(var: Var<'_>) -> usize {
     var.var_id().unwrap().index()
 }
 
-fn unary(function: PhysicalFunction, input: LinearForm, weight: f64) -> Term {
+fn unary(function: PhysicalFunction, input: VariableForm, weight: f64) -> Term {
     Term {
         function,
         inputs: [input, Default::default(), Default::default()],
