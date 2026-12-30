@@ -18,7 +18,10 @@ use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
 use crate::optimization::{commitment, master::Master};
 use crate::{Bounds, Controls, Error, PreparedProblem, deadline::Deadline};
 use oximo::{ScipOptions, prelude::*, solvers::Scip};
-use std::time::{Duration, Instant};
+use std::{
+    ops::ControlFlow,
+    time::{Duration, Instant},
+};
 
 /// Most linear programs solved before the tree or SCIP takes over.
 const CUT_ROUNDS: usize = 30;
@@ -27,9 +30,30 @@ const CUT_ROUNDS: usize = 30;
 /// the relaxation of the whole.
 const WINDOW_SHARE: f64 = 0.8;
 
+/// SCIP's own tolerance, for rows that are not linear.
+const CURVED: f64 = 1e-6;
+
+/// Shares of the bound's excess over the known schedule. Once a round of cuts
+/// gains less than the first, narrower volumes gain more than another round;
+/// below the second, more rounds are of no use either.
+const SLOW: f64 = 0.2;
+const SETTLED: f64 = 0.01;
+
+/// The volumes are narrowed again if a better schedule can lose at most this
+/// share of what it could lose before, and if the time left is this many times
+/// the time since they were narrowed last.
+const LESS_ROOM: f64 = 0.95;
+const TIME_AGAIN: f64 = 1.2;
+
 /// Income of a schedule that exceeds its limits by as much as replay accepts.
 fn bound_margin(value: f64) -> f64 {
     PHYSICAL * value.abs().max(1.)
+}
+
+/// Income, in units of the objective, that a schedule at least as good as
+/// `value` can lose against a program with this upper bound.
+fn schedule_budget(upper_bound: f64, value: f64, income_unit: f64) -> f64 {
+    (upper_bound - value + bound_margin(value)).max(0.) / income_unit
 }
 
 fn objective_upper_bound(dual: Option<f64>, scale: f64) -> Option<f64> {
@@ -43,6 +67,7 @@ fn solver_options(
     feasible: Option<f64>,
     max_relative_gap: f64,
     scale: f64,
+    tolerance: f64,
 ) -> ScipOptions {
     let options = ScipOptions::default()
         .time_limit(time_limit)
@@ -53,9 +78,7 @@ fn solver_options(
         // Presolving after a restart reports a dual bound below the optimum,
         // which the limit below would accept.
         .int_param("presolving/maxrestarts", 0)
-        // Its presolver counts on rows holding within this tolerance. The
-        // reachable volumes can be a narrow part of a column's unit.
-        .real_param("numerics/feastol", LINEAR)
+        .real_param("numerics/feastol", tolerance)
         .heuristics(oximo::ScipSetting::Off)
         .verbose(false);
     // SCIP's relative MIP gap uses its own primal solution. Here
@@ -105,6 +128,7 @@ impl PreparedProblem<'_> {
         dispatch: &Dispatch<'_>,
         known: Option<Known>,
     ) -> Result<Relaxation, Error> {
+        let begun = Instant::now();
         let income_unit = self.income_unit();
         let (feasible, fixed) = (search.value(), search.fixed_commitment()?);
 
@@ -151,9 +175,11 @@ impl PreparedProblem<'_> {
             let known = Some(Known {
                 volumes,
                 upper_bound,
+                budget,
             });
             return self.relax(search, deadline, max_relative_gap, dispatch, known);
         }
+        let allowed = known.as_ref().map(|k| k.budget);
         let known = known.map(|k| k.upper_bound);
         let prior = match search {
             Search::Tighten(_, bound) => Some(bound),
@@ -193,15 +219,54 @@ impl PreparedProblem<'_> {
         // branch on heads and flows of the coupled equations.
         let remaining = || Duration::from_secs_f64(deadline.remaining());
         let mut last = None;
+        let mut again = None;
+        let mut before = f64::INFINITY;
         let linear = cuts.tighten(deadline, deadline, |program, solution| {
+            let mut next = ControlFlow::Continue(());
+            if let Some(value) = feasible
+                && let Some((bound, columns)) = solution.priced(&model, &program.ranges())
+                && let Some(bound) = objective_upper_bound(Some(bound), income_unit)
+            {
+                let gain = (before - bound).abs() / (bound - value).max(0.);
+                before = bound;
+                // Closer rows leave a better schedule less to lose, which
+                // narrows the volumes, and these bring the rows closer.
+                let room = schedule_budget(bound, value, income_unit);
+                if gain <= SLOW
+                    && allowed.is_some_and(|allowed| room <= LESS_ROOM * allowed)
+                    && deadline.remaining() >= TIME_AGAIN * begun.elapsed().as_secs_f64()
+                    && relative_gap(bound, value) > max_relative_gap
+                {
+                    let volumes = master.affordable_volumes(self, &model, &columns, room);
+                    again = Some((volumes, room));
+                }
+                if again.is_some() || gain <= SETTLED {
+                    next = ControlFlow::Break(());
+                }
+            }
             last = Some((program, solution));
+            next
         })?;
         let mut upper_bound = smallest(smallest(prior, known), linear);
+        if let (Some((volumes, budget)), Some(upper_bound)) = (again, upper_bound) {
+            let known = Some(Known {
+                volumes,
+                upper_bound: feasible.map_or(upper_bound, |value| upper_bound.max(value)),
+                budget,
+            });
+            return self.relax(search, deadline, max_relative_gap, dispatch, known);
+        }
         let mut coupled_upper_bound = None;
         let closed = |bound: Option<f64>| matches!((bound, feasible), (Some(b), Some(v)) if relative_gap(b, v) <= max_relative_gap);
         let mut solver = Scip::new();
-        let mut solve = || -> Result<Option<f64>, Error> {
-            let options = solver_options(remaining(), feasible, max_relative_gap, income_unit);
+        let mut solve = |tolerance: f64| -> Result<Option<f64>, Error> {
+            let options = solver_options(
+                remaining(),
+                feasible,
+                max_relative_gap,
+                income_unit,
+                tolerance,
+            );
             let result = solver
                 .solve(&model, &options)
                 .map_err(|error| Error::Solver(error.to_string()))?;
@@ -250,7 +315,9 @@ impl PreparedProblem<'_> {
         if !closed(upper_bound) && !remaining().is_zero() {
             // Narrowed volumes only preserve schedules earning at least
             // `feasible`, so a lower bound there proves no schedule beats it.
-            let linear_scip = narrowed_floor(solve()?);
+            // SCIP's presolver counts on rows holding within its tolerance,
+            // and the reachable volumes can be a narrow part of a unit.
+            let linear_scip = narrowed_floor(solve(LINEAR)?);
             upper_bound = smallest(upper_bound, linear_scip);
             if !closed(upper_bound) && remaining().as_secs_f64() > 0.01 {
                 let pressure = network.constrain_envelopes(self, &model, &heads)?;
@@ -258,7 +325,10 @@ impl PreparedProblem<'_> {
                     network.constrain(self, &model, &pressure, &target_levels, &gates)?;
                 objective!(model, Max, (value - gate_cost) / income_unit);
                 if remaining().as_secs_f64() > 0.01 {
-                    coupled_upper_bound = narrowed_floor(solve()?);
+                    // Its linear programs hold within 1e-9 at best. Asked for
+                    // 1e-9 or 1e-8 in curved equations, SCIP has cut off good
+                    // schedules, so it keeps its own tolerance here.
+                    coupled_upper_bound = narrowed_floor(solve(CURVED)?);
                     upper_bound = smallest(upper_bound, coupled_upper_bound);
                 }
             }
@@ -274,6 +344,9 @@ impl PreparedProblem<'_> {
 struct Known {
     volumes: Vec<Vec<Bounds>>,
     upper_bound: f64,
+    /// Income that a better schedule can lose against the program with the
+    /// prices behind the volumes, in units of the objective.
+    budget: f64,
 }
 
 fn smallest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -345,18 +418,18 @@ impl Cuts<'_> {
             accuracy *= GAP_SHARE;
         }
         let (upper, columns) = best?;
-        let budget = (upper - value + bound_margin(value)).max(0.) / self.income_unit;
+        let budget = schedule_budget(upper, value, self.income_unit);
         Some((upper.max(value), columns, budget))
     }
 
     /// Solve and cut until no law is violated by more than the gap allows or
     /// the bound settles. `visit` receives each linear program with its
-    /// solution. Returns the smallest bound.
+    /// solution and says whether to go on. Returns the smallest bound.
     fn tighten(
         &self,
         limit: Deadline,
         hard_limit: Deadline,
-        mut visit: impl FnMut(Program, Solution),
+        mut visit: impl FnMut(Program, Solution) -> ControlFlow<()>,
     ) -> Result<Option<f64>, Error> {
         let mut smallest = None;
         let mut last = f64::INFINITY;
@@ -383,7 +456,7 @@ impl Cuts<'_> {
             };
             let bound = solution.bound(self.model, &program.ranges());
             let point = solution.point.clone();
-            visit(program, solution);
+            let next = visit(program, solution);
             let Some(bound) = objective_upper_bound(bound, self.income_unit) else {
                 break;
             };
@@ -393,7 +466,7 @@ impl Cuts<'_> {
             let allowed = budget(self.gap, self.feasible.unwrap_or(bound));
             let rows = self.energy.violated(|v| point[v.index()], allowed);
             let settled = rows.is_empty() || (last - bound).abs() <= allowed;
-            if accuracy <= finest && settled {
+            if next.is_break() || accuracy <= finest && settled {
                 break;
             }
             self.add(rows);
@@ -419,7 +492,10 @@ impl Cuts<'_> {
         #[cfg(feature = "record")]
         if crate::record::recording() {
             crate::record::linear_problem(self.model, self.implied_upper);
-            let record = |_, solution: Solution| crate::record::linear_solution(&solution.point);
+            let record = |_, solution: Solution| {
+                crate::record::linear_solution(&solution.point);
+                ControlFlow::Continue(())
+            };
             self.tighten(deadline, deadline, record)?;
             return Err(Error::TimeLimit);
         }
@@ -447,6 +523,7 @@ impl Cuts<'_> {
                 } else {
                     waiting = Some(start);
                 }
+                ControlFlow::Continue(())
             })?;
             if let Some(start) = waiting {
                 dispatcher.complete(start);

@@ -1165,3 +1165,52 @@ fn a_least_river_flow_is_met_by_a_whole_unit_or_a_bypass() {
     assert!(bound.upper_bound >= exact - 0.01, "{exact} {bound:?}");
     assert!(bound.upper_bound <= exact + 1., "{exact} {bound:?}");
 }
+
+/// Two machines share a tunnel and discharge at least 8 m³/s, which costs
+/// 0.2 · 8² = 12.8 m of head. An hour earns `q (0.8829 p (1 − 0.002 q²) − 70)`
+/// from one machine, so it pays above a price of 90.9 only. Half a machine with
+/// half the flow would lose a quarter of that head and pay from 82.
+#[test]
+fn a_tunnel_carries_the_least_flow_of_a_machine_or_none() {
+    let hours = 48;
+    let (grid, prices) = hourly(hours, |t| 88. + 8. * (1.7 * t).sin());
+    let price = prices.clone();
+    let mut case = penstock_case();
+    case.grid = grid;
+    case.prices = prices;
+    let lake = &mut case.system.reservoirs[0];
+    lake.storage = Bounds::new(0., 4_000_000.);
+    lake.initial_storage = lake.storage.max;
+    lake.water_value = 70. / 3600.;
+    case.system.units[0].flow.min = 8.;
+    let mut second = case.system.units[0].clone();
+    (second.name, second.plant) = ("Second unit".into(), "Second plant".into());
+    case.system.units.push(second);
+    let plant = Plant::new("Second plant", "Intake", "Sea");
+    case.system.plants.push(plant);
+    let income = |t: usize| 8. * (0.8829 * price.at(t as f64).unwrap() * 0.872 - 70.);
+    let on: Vec<bool> = (0..usize::from(hours)).map(|t| income(t) > 0.).collect();
+    assert!(on.iter().any(|&on| on) && !on.iter().all(|&on| on));
+    let problem = Problem::new(&case).unwrap();
+    let schedule = |on: &[bool]| {
+        let off = vec![false; on.len()];
+        let flow = on.iter().map(|&on| if on { 8. } else { 0. }).collect();
+        let controls = Controls {
+            commitment: vec![on.to_vec(), off],
+            unit_flow: vec![flow, vec![0.; on.len()]],
+            tunnel_opening: vec![vec![1.; on.len()]],
+            ..Default::default()
+        };
+        problem.reconstruct(&controls).unwrap()
+    };
+    // Compared with a worse schedule, a bound that is too low would show.
+    let worse = schedule(&vec![false; on.len()]);
+    let exact = worse.objective + (0..on.len()).map(|t| income(t).max(0.)).sum::<f64>();
+    assert!((schedule(&on).objective - exact).abs() < 0.01, "{exact}");
+    assert!(worse.objective < exact - 20., "{exact}");
+    let bound = problem
+        .objective_bound(&worse, BoundScope::Case, 5.)
+        .unwrap();
+    assert!(bound.upper_bound >= exact - 0.01, "{exact} {bound:?}");
+    assert!(bound.upper_bound <= exact + 1., "{exact} {bound:?}");
+}

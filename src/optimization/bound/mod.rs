@@ -11,7 +11,8 @@
 //!                 stop if (U − v) / max(1, |v|) meets the target
 //!                 the prices also limit the volumes that a better schedule
 //!                 can reach, and the relaxation is built again on these
-//!                 (dual.rs)
+//!                 (dual.rs); a bound of a known schedule repeats this while
+//!                 the closer rows leave less room for a better one
 //! 3. plan search  the relaxation with energy conserved through the pressure
 //!                 network (energy.rs), gate positions (gates.rs) and planes
 //!                 around the discharge of passages (passages.rs); branch

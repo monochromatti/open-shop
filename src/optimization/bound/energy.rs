@@ -7,7 +7,8 @@
 //! ```text
 //!   reservoir   Ψ(V) = ∫ (level(v) − D) dv   gives   dΨ/dt = h (inflow − outflow), so
 //!               Σ leaving energy ≤ (Ψ(V[t]) − Ψ(V[t+1])) / T + arriving energy
-//!   tunnel      delivered = entering − loss,   loss ≥ R |Q|³
+//!   tunnel      delivered = entering − loss,   loss ≥ R |Q|³,
+//!               Q = 0 unless a machine behind it runs, and then |Q| ≥ least flow
 //!   passage     the same with its least loss, and planes around its
 //!               discharge between two levels                  (passages.rs)
 //!   junction    Σ drawn by units and leaving tunnels ≤ Σ delivered
@@ -20,8 +21,9 @@
 //! head ranges in every step. The level increases with volume, so `Ψ` is
 //! convex: tangents bound it below, and a chord over the reachable volumes
 //! bounds it above. Products of a flow and a head use the planes through
-//! the corners of their ranges (McCormick). Every row holds for all
-//! feasible schedules.
+//! the corners of their ranges (McCormick). A machine is off or draws at least
+//! its least flow, and its state brings those planes closer. Every row holds
+//! for all feasible schedules.
 //!
 //! The tangents to the loss and the unit planes are added where a solution
 //! of the master violates the physical law (cuts.rs).
@@ -38,7 +40,7 @@ use super::{
 };
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::model::PreparedTunnel;
-use crate::numerics::accuracy::{EQUATION, LINEAR};
+use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL};
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve, UnitMode,
     numerics::LinearForm,
@@ -367,6 +369,8 @@ struct Account<'a, 'm> {
     group: Vec<usize>,
     /// Datum of each node's network.
     datum: Vec<f64>,
+    /// Units that take or give all water of each tunnel.
+    behind: Vec<Option<Machines>>,
     s: f64,
     /// Every product of a flow and a head, for closer planes in the tree.
     products: RefCell<Vec<Product>>,
@@ -414,6 +418,9 @@ impl<'a, 'm> Account<'a, 'm> {
             domains,
             datum: group.iter().map(|&k| datum[k]).collect(),
             group,
+            behind: (0..problem.case().system.tunnels.len())
+                .map(|e| machines_behind(problem, e))
+                .collect(),
             s: master.flow_scale * network.head_unit,
             products: RefCell::default(),
             drops: RefCell::default(),
@@ -498,6 +505,25 @@ impl<'a, 'm> Account<'a, 'm> {
             reach,
             side,
         });
+    }
+
+    /// Planes on both sides of `y = q h` for a flow that is zero at `u = 0` and at
+    /// least `a` at `u = 1`. With `w = h_max − h_min`,
+    ///
+    /// ```text
+    ///   (q − a u)(h_max − h) ≥ 0,   u (h_max − h) ≥ h_max − h − (1 − u) w
+    ///   (q − a u)(h − h_min) ≥ 0,   u (h − h_min) ≥ h − h_min − (1 − u) w
+    /// ```
+    fn product_running(&self, y: Expr<'m>, q: Expr<'m>, (u, a): (Expr<'m>, f64), h: Head<'m>) {
+        let (s, w) = (self.s, h.range.max - h.range.min);
+        if a <= 0. || a * w / s < PHYSICAL {
+            return;
+        }
+        let idle = -u * w + w;
+        let least = (h.above - h.range.max + idle) * a;
+        constraint!(self.model, y / s <= (q * h.range.max + least) / s);
+        let least = (h.below - h.range.min - idle) * a;
+        constraint!(self.model, y / s >= (q * h.range.min + least) / s);
     }
 
     /// The power law of a generating unit over all heads and discharges it
@@ -598,6 +624,9 @@ impl<'a, 'm> Account<'a, 'm> {
         let (resistance, root) = supply_resistance(problem, source, j);
         self.product(t, x + y, q, flow, from, Side::Below);
         self.product(t, x + y, q, flow, from, Side::Above);
+        let least = problem.unit_discharge_bounds(g, j).min;
+        let on = self.master.on[[g, j]].into();
+        self.product_running(x + y, q, (on, least), from);
         let supply = if reservoirs.contains(&source) {
             None
         } else if reservoirs.contains(&root) {
@@ -701,6 +730,11 @@ impl<'a, 'm> Account<'a, 'm> {
         self.product(t, x, q, flow, from, Side::Below);
         self.product(t, x - loss, q, flow, to, Side::Below);
         self.product(t, x - loss, q, flow, to, Side::Above);
+        let running = self.machines_run(e, step.j)?;
+        if let Some(running) = running {
+            self.product_running(x, q, running, from);
+            self.product_running(x - loss, q, running, to);
+        }
         step.leaving[a] = step.leaving[a] + x;
         step.leaving[b] = step.leaving[b] - x + loss;
 
@@ -758,7 +792,10 @@ impl<'a, 'm> Account<'a, 'm> {
                     t,
                     flow: id(branch.flow),
                     loss: id(share),
-                    chosen: branch.chosen,
+                    running: match branch.chosen {
+                        Some(chosen) => Some(chosen),
+                        None => running.map(|r| id(r.0)),
+                    },
                     resistance: branch.resistance,
                     range: flow,
                 });
@@ -768,6 +805,38 @@ impl<'a, 'm> Account<'a, 'm> {
             constraint!(model, sum == lost);
         }
         Ok(laws)
+    }
+
+    /// A column that is one while any machine behind tunnel `e` runs, and the
+    /// least flow of the tunnel then. `None` if the tunnel can also carry other
+    /// water. The column never exceeds the number of running plants, so it falls
+    /// to zero with them.
+    fn machines_run(&self, e: usize, j: usize) -> Result<Option<(Expr<'m>, f64)>, Error> {
+        let Some(machines) = &self.behind[e] else {
+            return Ok(None);
+        };
+        let units = &machines.units;
+        let unit_plants = &self.problem.data.topology.unit_plants;
+        let mut plants: Vec<usize> = units.iter().map(|&g| unit_plants[g]).collect();
+        plants.dedup();
+        let running = match (&units[..], &plants[..]) {
+            (&[g], _) => self.master.on[[g, j]].into(),
+            (_, &[p]) => self.master.plant_on[[p, j]].into(),
+            _ => {
+                let running = column(self.model, Bounds::new(0., 1.))?;
+                let plants = plants.iter().map(|&p| self.master.plant_on[[p, j]]);
+                let sum = plants.fold(self.network.zero, |sum, on| sum + on);
+                constraint!(self.model, running <= sum);
+                running
+            }
+        };
+        let least = |&g: &usize| self.problem.unit_discharge_bounds(g, j).min;
+        let least = if machines.along {
+            units.iter().map(least).fold(f64::INFINITY, f64::min)
+        } else {
+            0.
+        };
+        Ok(Some((running, least)))
     }
 
     /// The open positions of a passage between the heads of this step.
@@ -1147,6 +1216,48 @@ impl<'a, 'm> Account<'a, 'm> {
         }
         supply
     }
+}
+
+/// Units behind a tunnel, without which no water flows in it.
+struct Machines {
+    units: Vec<usize>,
+    /// Whether all of them move water from the tunnel's source to its target.
+    along: bool,
+}
+
+/// The units on the side of tunnel `e` that no other water can reach, so that
+/// the tunnel stands still with them. `None` if both sides have other water.
+fn machines_behind(problem: &PreparedProblem<'_>, e: usize) -> Option<Machines> {
+    let topology = &problem.data.topology;
+    let [a, b] = topology.tunnels[e].receiving_link()?.ends;
+    // `draw` is the sign of a unit that moves water away from `start` along
+    // the tunnel's direction.
+    let enclosed = |start: usize, draw: f64| -> Option<Machines> {
+        let mut nodes = vec![start];
+        let mut units = Vec::new();
+        let mut along = true;
+        let mut next = 0;
+        while let Some(&n) = nodes.get(next) {
+            next += 1;
+            if !topology.nodes.junctions().contains(&n) {
+                return None;
+            }
+            for &(g, sign) in &topology.unit_incidence[n] {
+                units.push(g);
+                along &= sign == draw;
+            }
+            for &(k, _) in topology.tunnel_incidence[n].iter().filter(|f| f.0 != e) {
+                let far = topology.tunnels[k].receiving_link()?.across(n);
+                if !nodes.contains(&far) {
+                    nodes.push(far);
+                }
+            }
+        }
+        units.sort_unstable();
+        units.dedup();
+        (!units.is_empty()).then_some(Machines { units, along })
+    };
+    enclosed(b, -1.).or_else(|| enclosed(a, 1.))
 }
 
 /// Resistance met by all water drawn at `node`, and the node it leads to.

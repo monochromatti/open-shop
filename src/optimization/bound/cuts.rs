@@ -2,7 +2,8 @@
 //! violates them.
 //!
 //! ```text
-//!   friction    loss ≥ 3 R q|q| Q − 2 R |q|³                 tangent at Q = q
+//!   friction    loss ≥ 3 R q|q| Q − 2 R |q|³ w               tangent at Q = q,
+//!                                                            no flow at w = 0
 //!   passage     Q ≤ α H_s + β H_r + γ                        passages.rs
 //!   unit        P ≤ α x + a q + c · on                       surface.rs
 //!   plant       Σ P ≤ α Σ x + Σ a_g q_g + Σ c_g on_g + c₀    units share a head
@@ -60,15 +61,17 @@ pub(super) struct UnitRows {
     pub steps: Vec<Option<UnitStep>>,
 }
 
-/// Friction `loss · w² ≥ R|q|³` of the discharge through one gate position,
-/// with `w = 1` where the gate has no choice.
+/// Friction `loss · w² ≥ R|q|³` of the discharge through one gate position.
+/// `w` is one while the position is chosen, or, without a choice, while a
+/// machine behind the tunnel runs.
 #[derive(Clone)]
 pub(super) struct TunnelStep {
     /// Hydraulic step.
     pub t: usize,
     pub flow: VarId,
     pub loss: VarId,
-    pub chosen: Option<VarId>,
+    /// `w`, or one if water can always flow.
+    pub running: Option<VarId>,
     pub resistance: f64,
     pub range: Bounds,
 }
@@ -223,7 +226,7 @@ impl EnergyRows {
             (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * WATER_WEIGHT)
         };
         for step in &self.tunnels {
-            let share = step.chosen.map_or(1., &x);
+            let share = step.running.map_or(1., &x);
             if share < PHYSICAL {
                 continue;
             }
@@ -617,15 +620,15 @@ impl EnergyRows {
     }
 
     fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Cut {
-        // R|Q|³ ≥ 3 R q|q| Q − 2 R |q|³, with equality at Q = q. A gate
-        // position not chosen carries no water, which scales the constant.
+        // R|Q|³ ≥ 3 R q|q| Q − 2 R |q|³, with equality at Q = q. Without
+        // flow at `w = 0`, the constant can be scaled by `w`.
         let r = step.resistance / self.energy_scale;
         let constant = 2. * r * q.abs().powi(3);
         let mut terms = vec![
             (step.flow, 3. * r * q * q.abs() * self.flow_scale),
             (step.loss, -1.),
         ];
-        let upper = match step.chosen {
+        let upper = match step.running {
             Some(w) => {
                 terms.push((w, -constant));
                 0.

@@ -2781,6 +2781,26 @@ Friction is convex in the discharge, so tangents at a trial flow $x$ give
 
 $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
 
+Water flows in many tunnels only while a machine behind them runs. Without this
+the linear program runs a machine for a fraction $u$ of the time at a fraction of
+the flow, and pays $u^3$ instead of $u$ times the friction. Let $u$ be the
+state of the only machine behind the tunnel, or a column in $[0,1]$ at most the sum of the
+states of all of them. Since $Q=0$ at $u=0$, the constant may be scaled by $u$:
+
+$ ell >= 3 R x abs(x) Q - 2 R abs(x)^3 u. $
+
+The flow is then also at least $a u$, where $a$ is the smallest least flow of
+these machines, provided that none of them pumps against the others. With head
+range $w=h_max-h_min$, the products $(Q - a u)(h_max - h) >= 0$ and
+$(Q - a u)(h-h_min) >= 0$ give two more planes. Because $u$ is
+zero or one, $u(h_max-h) >= h_max - h - (1-u) w$, and likewise for $h-h_min$. Hence
+
+$ Q h &<= Q h_max - a (h_max - h - (1-u) w), \
+  Q h &>= Q h_min + a (h - h_min - (1-u) w). $
+
+They hold for every running and idle machine, and at $u=1$ they are the McCormick
+planes for a flow of at least $a$.
+
 At a node of the search the ranges of flows, heads and volumes are shorter
 than those of the case, and we draw the planes again on them. For
 $Q in [underline(Q),overline(Q)]$ and $h in [underline(h),overline(h)]$ the
@@ -3025,6 +3045,11 @@ tightening~@belotti2010. The argument holds for any prices, so a rough
 solution of the first linear program suffices. We then build the relaxation
 again with the narrower ranges. Its bound covers every schedule that earns
 more than $L$, and the larger of the two values bounds all schedules.
+
+Tangent planes added on these ranges lower $U$ and so leave a better schedule
+less to lose. When bounding a known schedule we therefore narrow the volumes
+again once new planes gain little, as long as $U - L$ has fallen by at least a
+twentieth and enough time remains.
 
 === Commands from the search relaxation
 <sec:recovery>

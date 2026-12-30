@@ -261,6 +261,75 @@ The bound stayed above known income in 111 runs with targets below that income. 
 these, 54 were random cases with a least flow or power, with and without a price,
 and all of them used the new rows.
 
+With two cores only one starting plan is developed over a week, which accounts for most of
+the gaps in the table. On four cores this version reached 2.8%, 6.6% and 2.2% in
+45 seconds for the three spring weeks.
+
+### Friction and flows of running machines
+
+The spring weeks are dry, so machines run briefly and at part load. The
+multipliers of the linear program show which laws carry the gap to a schedule: turbine
+power 28–40%, products of flow and head about 20%, tunnel friction 19%. The
+last two were loose because half a machine could run with half the flow, at an
+eighth of the friction instead of half. Water moves in a penstock only while a
+machine behind it runs, so the friction tangents and the products now know
+the state of these machines (`energy.rs`). `objective_bound` for one saved schedule
+per week, 30–45 seconds on two cores:
+
+| Tokke–Vinje, 7 days | Before | + friction | + products | + volumes again | Plan kept, before | Plan kept, now |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 15 April 2020 | 2.28% | 2.06% | 2.01% | 2.01% | 0.40% | 0.32% |
+| 15 March 2024 | 4.77% | 4.49% | 4.41% | 4.24% | 3.14% | 2.53% |
+| 15 April 2021 | 1.61% | 1.44% | 1.27% | 1.23% | 0.66% | 0.45% |
+
+The last step narrows the reachable volumes again with the prices of the closer
+program. It also needed the cut rounds to stop once they gain little: with no
+requested gap, seven of ten rounds in March gained 13 of 73,000 and
+used half of the time.
+
+`check_gap` without a known schedule. The weeks used four cores and 45 seconds, and a
+second round gave the same incomes. The days used two cores and 20 seconds, side by side:
+
+| Tokke–Vinje case | Gap before | Gap now | Income |
+| --- | ---: | ---: | ---: |
+| 15 April 2020, 7 days | 2.80% | 2.34% | +0.005% |
+| 15 March 2024, 7 days | 6.58% | 5.45% | +0.62% |
+| 15 April 2021, 7 days | 2.16% | 1.38% | +0.25% |
+| 10 October 2022, 1 day | 0.029–0.038% | 0.010%, closed in 16–18 s | +0.0002–0.007% |
+| 16 January 2023, 1 day | 2.18% | 1.24% | +0.09% |
+| 16 October 2023, 1 day | 0.29% | 0.26% | equal |
+| 11 July 2022, 1 day | 0.35% | 0.33% | equal |
+| 5 June 2023, 1 day | 0.16% | 0.13% | +0.002% |
+
+- On two cores the three weeks earned 0.4%, 1.1% and 1.1% less than before, although
+  their upper bounds fell by 0.4–0.5%. A single starting plan decides the income there.
+- Synthetic weeks, 30 seconds: `small-forebay` 4.0% → 2.9%, `mixed-valley` 0.110% →
+  0.102%, `adjustable-gates` unchanged. Of the synthetic days, `shared-tunnel`
+  took 7–9 instead of 4–6 seconds to close, and the others were equal.
+- After this the largest part in March is Førsvatn, whose level may lie anywhere
+  between 828 and 883 m, since a river could empty Langesæ into it.
+- `objective_bound` for a known March schedule ends 1.8% below the bound of
+  `check_gap`, whose search starts without an income and so cannot narrow the
+  volumes. Narrowing them once it has found one was not tried.
+
+To look for a bound that is too low, `objective_bound` was told that a known schedule earns
+0.1% or 2% less than it does, for 55 random cases. This found an
+older error. For the coupled equations we asked SCIP for a feasibility tolerance of
+1e-9, which its linear programs reach only just. It then cut off the known schedule or
+stopped with an error:
+
+| Tolerance for the coupled equations | Correct of 110 | Median gap |
+| --- | ---: | ---: |
+| 1e-9 (before) | 107 | 0.0051% |
+| 1e-8 | 108 | 0.0044% |
+| 1e-7 | 110 | 0.0025% |
+| 1e-6, SCIP's default (now) | 110 | 0.0016% |
+
+One of the failures also occurred without the new rows. The search for plans uses
+linear rows only and was not affected: 111 runs with targets below a known income
+gave no bound that was too low. SCIP's bound for the coupled equations remains
+a floating-point result, not a proof.
+
 ## Robustness
 
 **Settings.** Each of nine internal constants of the dispatch was multiplied
@@ -583,7 +652,8 @@ Vinjevatn, Byrtevatn and Venemo.
 | Keep every processor busy with new plans near the latest linear program | Up to 11% less income in the April 2020 week and 5% or more in two days of March 2024. The processors also solve these programs, and more plans leave less time for each |
 | Remember the dispatched plans when the search starts again on finer steps | The best plan of a small watercourse in 11 instead of 10 of 14 runs, which is within the variation between runs |
 | Bound over time how far a tunnel can lift a lake above its supplier | The bound of the March 2024 week fell by 0.4%, those of four other cases by 0.07% at most. Most linear programs took up to twice as long |
-| Narrow the volumes again with the prices of the final linear program, as if the best income were known from the start | The bound of the March 2024 week fell by 0.4%, and by 0.03% more the next time |
+| Narrow the volumes again with the prices of the final linear program, as if the best income were known from the start | The bound of the March 2024 week fell by 0.4%, and by 0.03% more the next time. `objective_bound` now does this while it gains, see above |
+| Limit the volumes of key lakes with linear programs of their own, `min ± V` with income at least that of the known schedule | On the March 2024 week Førsvatn's greatest volume fell from 0.38 to 0.29 of its range, but least volumes did not move. The bound after 100 seconds was 1,724,272 against 1,724,045 without, since 14 programs took 26 seconds. Stopping them after 15 iterations gave useless limits, as did an accuracy of 1e-2 without scaling the objective |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
 One known weakness remains. A dispatch can end where every small change raises
