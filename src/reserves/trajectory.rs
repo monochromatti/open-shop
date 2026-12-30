@@ -2,8 +2,11 @@
 
 use super::{Output, ReserveCapacity, ReserveData, ReserveSchedule, response_allowance};
 use crate::numerics::accuracy::{EQUATION, ROUNDING};
-use crate::operation::limits::{Directed, Direction};
-use crate::{Error, PreparedProblem, operation::limits::Machine};
+use crate::{
+    Error, PreparedProblem,
+    model::PreparedPlant,
+    operation::limits::{Directed, Direction, Machine},
+};
 use nalgebra::{DMatrix, DVector};
 use num_dual::{Dual64, DualNum};
 
@@ -189,7 +192,6 @@ impl ReserveData {
                 };
                 let mesh = layout.plant(p);
                 let [source, target] = plant.ends;
-                let outlet = plant.outlet.as_deref();
                 let sign = direction.sign();
                 for (t, &j) in mesh.interval.iter().enumerate() {
                     let mut units = Vec::new();
@@ -279,7 +281,7 @@ impl ReserveData {
                     let point = StationResponse {
                         units: units.iter().map(|&g| &s.units[g]).collect(),
                         upstream,
-                        outlet,
+                        plant,
                         receiving,
                         requested_power,
                     };
@@ -341,7 +343,7 @@ struct StationResponse<'a> {
     units: Vec<&'a crate::Unit>,
     /// Scheduled source level, m; activation does not move it.
     upstream: f64,
-    outlet: Option<&'a crate::hydraulics::passage::PreparedPassage>,
+    plant: &'a PreparedPlant,
     /// Scheduled receiving level, m; activation does not move it.
     receiving: f64,
     requested_power: Vec<f64>,
@@ -353,15 +355,11 @@ impl StationResponse<'_> {
         q: &'a [D],
     ) -> impl Iterator<Item = D> + 'a {
         let total = q.iter().copied().fold(D::from(0.), |sum, q| sum + q);
-        let receiving = D::from(self.receiving);
-        let outlet = self
-            .outlet
-            .map_or(receiving, |passage| passage.outlet_level(total, receiving));
-        let upstream = D::from(self.upstream);
+        let heads = [self.upstream, self.receiving].map(D::from);
         self.units
             .iter()
             .zip(q.iter().copied())
-            .map(move |(unit, q)| upstream - outlet - q * q * unit.loss_factor)
+            .map(move |(unit, q)| self.plant.net_head(unit, q, total, heads))
     }
 
     fn residual<D: DualNum<Primitive = f64> + Copy>(&self, q: &[D]) -> Vec<D> {

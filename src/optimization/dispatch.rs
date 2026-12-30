@@ -1010,14 +1010,13 @@ impl<'a, 'm> Formulation<'a, 'm> {
                                 })
                         })
                         .sum();
-                    let downstream = topology.plants[plant].outlet_level(total_flow, receiving);
                     let q0 = self
                         .start
                         .map_or((u.flow.min + u.flow.max) / 2., q_guess)
                         .clamp(u.flow.min, u.flow.max);
-                    let h0 = ((upstream - downstream - u.loss_factor * q0 * q0)
-                        * u.mode.power_sign())
-                    .clamp(u.head.min, u.head.max);
+                    let h0 = topology.plants[plant]
+                        .net_head(u, q0, total_flow, [upstream, receiving])
+                        .clamp(u.head.min, u.head.max);
                     m.set_initial(head_var, h0)?;
                     let guess = u.trial_power(q0, h0);
                     let p0 = if guess.is_finite() {

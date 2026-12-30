@@ -114,6 +114,19 @@ impl PreparedPlant {
             None => receiving,
         }
     }
+    /// Head across the machine of one unit, positive in its direction:
+    ///
+    /// ```text
+    ///   h = ±(H_source − H_outlet(ΣQ, H_target) − r q²)
+    /// ```
+    ///
+    /// `flow` is the discharge q of the unit, `total` that of the plant, and
+    /// `heads` are those of the source and the target.
+    pub fn net_head<D: Number>(&self, unit: &super::Unit, flow: D, total: D, heads: [D; 2]) -> D {
+        let [source, target] = heads;
+        let outlet = self.outlet_level(total, target);
+        (source - outlet - flow * flow * unit.loss_factor) * unit.mode.power_sign()
+    }
     /// Range of `outlet_level`.
     pub fn outlet_levels(&self, flow: Bounds, receiving: Bounds) -> Bounds {
         match &self.outlet {

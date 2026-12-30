@@ -84,12 +84,10 @@ impl MachineTrajectories {
                 let total: f64 = q.iter().sum();
                 let receiving = head[target][layout.node(target).cell_at(time)];
                 let upstream = head[source][layout.node(source).cell_at(time)];
-                let downstream = plant.outlet_level(total, receiving);
                 let mut plant_power = 0.;
                 for (i, &g) in members.iter().enumerate() {
                     let u = &s.units[g];
-                    let h = (upstream - downstream - u.loss_factor * q[i].powi(2))
-                        * u.mode.power_sign();
+                    let h = plant.net_head(u, q[i], total, [upstream, receiving]);
                     let power = u.trial_power(q[i], h);
                     values.head[g].push(h);
                     values.power[g].push(power);
