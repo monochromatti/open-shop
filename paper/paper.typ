@@ -1,11 +1,11 @@
-#import "style.typ": article, title-block, abstract-block, accent, muted, rule
+#import "cover.typ": cover
+#import "style.typ": article, accent, muted, rule
 #show: article
 
-#title-block[
+#cover[
   Short-term hydropower planning \
   with nonlinear hydraulics
-]
-#abstract-block[
+][
   Short-term hydropower planning determines when to generate electricity,
   pump water and hold capacity in reserve. The operator must weigh current
   revenue against the future value of stored water across a network of
@@ -19,7 +19,6 @@
   schedule can violate storage limits between operating decisions.
 ]
 
-#pagebreak()
 #outline()
 #pagebreak(weak: true)
 

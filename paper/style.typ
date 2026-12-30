@@ -61,20 +61,3 @@
   }
   body
 }
-
-#let title-block(body) = block(below: 20pt)[
-  #set par(justify: false, leading: 0.5em, first-line-indent: 0pt)
-  #text(size: 26pt, fill: accent, body)
-]
-
-#let abstract-block(body) = block(
-  width: 100%,
-  inset: (top: 9pt, bottom: 10pt),
-  stroke: (top: 0.6pt + rule, bottom: 0.6pt + rule),
-)[
-  #set text(size: 10pt)
-  #set par(leading: 0.55em, first-line-indent: 0pt)
-  #text(size: 9pt, weight: "bold", fill: accent, smallcaps[Abstract])
-  #parbreak()
-  #body
-]
