@@ -510,7 +510,8 @@ pub(super) fn tunnel_residual_bounds(flow: Bounds, resistance: f64, slope: f64) 
 ///   Q(H) = Σ_e sign(h_e − H) √(|h_e − H| / R_e),
 /// ```
 ///
-/// which falls with `H`, and must equal what the units draw. The least
+/// which falls with `H`, and must equal what the units draw. A tunnel that
+/// discharges into a river only takes water: its term is at most zero. The least
 /// supply, from the lowest heads `h_e` through the narrowest openings, thus
 /// bounds `H` from below, and the greatest supply from above.
 fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bounds]) -> Bounds {
@@ -522,7 +523,7 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
     }
     let mut supplies = Vec::new();
     for &(e, _) in &topology.tunnel_incidence[n] {
-        let Some(link) = topology.tunnels[e].receiving_link() else {
+        let Some(link) = topology.tunnels[e].link() else {
             return heads[n];
         };
         let LossLaw::Pressurized(_) = link.loss else {
@@ -540,18 +541,20 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
             })
             .fold(0., f64::max);
         let capacity = problem.data.operating.tunnels[e][j].capacity;
-        supplies.push((heads[link.across(n)], [least, greatest], capacity));
+        let inflow = if link.river.is_some() { 0. } else { capacity };
+        let supply = Bounds::new(-capacity, inflow);
+        supplies.push((heads[link.across(n)], [least, greatest], supply));
     }
     let flow = |drop: f64, resistance: f64| match drop {
         0. => 0.,
         _ => drop.signum() * (drop.abs() / resistance).sqrt(),
     };
     let supply = |h: f64, most: bool| -> f64 {
-        let through = |&(head, [least, greatest], capacity): &(Bounds, [f64; 2], f64)| {
+        let through = |&(head, [least, greatest], supply): &(Bounds, [f64; 2], Bounds)| {
             let drop = if most { head.max } else { head.min } - h;
             // Less resistance brings more water in, or takes more out.
             let resistance = if (drop > 0.) == most { least } else { greatest };
-            flow(drop, resistance).clamp(-capacity, capacity)
+            flow(drop, resistance).clamp(supply.min, supply.max)
         };
         supplies.iter().map(through).sum()
     };
@@ -874,5 +877,69 @@ impl StorageDomains {
             cell,
             mean_level,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lake at 100 m feeds a hub through `R = 0.02`. A tunnel with `R = 0.1`
+    /// leads on to a tailwater at 20 m, where a river takes the water. A unit draws
+    /// up to 30 m³/s from the hub, whose head then solves
+    /// `√((100 − H) / 0.02) = √((H − 20) / 0.1) + q`.
+    #[test]
+    fn a_junction_that_feeds_a_river_has_the_heads_that_balance_its_water() {
+        let case: crate::ScheduleCase = serde_json::from_value(serde_json::json!({
+            "grid": [0., 1.],
+            "prices": 50.,
+            "system": {
+                "reservoirs": [{
+                    "name": "Lake", "initial_storage": 5e5, "water_value": 0.,
+                    "storage": { "min": 0., "max": 1e6 },
+                    "level": {
+                        "kind": "polynomial", "elevation": 100., "slope": 0.,
+                        "reference_volume": 0., "curvature": 0.
+                    }
+                }],
+                "boundaries": [{ "name": "Tail", "head": 20. }, { "name": "Sea", "head": 0. }],
+                "tunnels": [
+                    { "name": "Feeder", "source": "Lake", "target": "Hub", "capacity": 100.,
+                      "passage": [{ "kind": "loss", "factor": 0.02 }] },
+                    { "name": "Outlet", "source": "Hub", "target": "Tail", "capacity": 100.,
+                      "passage": [{ "kind": "loss", "factor": 0.1 }],
+                      "discharge_river": "Reach" }
+                ],
+                "rivers": [{
+                    "name": "Reach", "source": "Outfall", "target": "Sea", "capacity": 100.,
+                    "transport": { "kind": "fixed", "delay": 0. }
+                }],
+                "plants": [{ "name": "Station", "source": "Hub", "target": "Sea" }],
+                "units": [{
+                    "name": "Unit", "plant": "Station",
+                    "flow": { "min": 0., "max": 30. }, "power": { "min": 0., "max": 80. },
+                    "head": { "min": 1., "max": 150. },
+                    "efficiency": {
+                        "kind": "quadratic", "peak": 0.9, "best_flow": 15.,
+                        "flow_curvature": 0., "best_head": 0., "head_curvature": 0.
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        let problem = PreparedProblem::new(&case).unwrap();
+        let topology = &problem.data.topology;
+        let hub = topology.nodes.junction(0);
+        let heads: Vec<_> = (0..topology.nodes.len())
+            .map(|n| match n {
+                0 => Bounds::new(100., 100.),
+                n if n == hub => Bounds::new(0., 100.),
+                n => [20., 0.].map(|h| Bounds::new(h, h))[n - hub - 1],
+            })
+            .collect();
+        let range = junction_heads(&problem, hub, 0, &heads);
+        let drawn = |h: f64| ((100. - h) / 0.02).sqrt() - ((h - 20.) / 0.1).sqrt();
+        assert!(drawn(range.max).abs() < 1e-6, "{range:?}");
+        assert!((drawn(range.min) - 30.).abs() < 1e-6, "{range:?}");
     }
 }
